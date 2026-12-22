@@ -12,8 +12,10 @@
 //!
 //! On macOS this reads the LaunchAgents directories
 //! (`~/Library/LaunchAgents`, `/Library/LaunchAgents`,
-//! `/System/Library/LaunchAgents`): XML plists parsed by the
-//! pure parser below, `Disabled=true` is the off switch, and
+//! `/System/Library/LaunchAgents`): XML and binary
+//! (`bplist00`) plists parsed by the pure parsers below and
+//! in [`crate::startup_binary`], `Disabled=true` is the off
+//! switch, and
 //! the trigger keys (`RunAtLoad`, `KeepAlive`, intervals,
 //! calendar, watch paths) are reported as written — an agent
 //! with no trigger is labelled on-demand, not "runs at login".
@@ -22,8 +24,10 @@
 //! read-only here because editing them needs administrator
 //! rights and copying one into the user folder would duplicate
 //! its label. LaunchDaemons (boot-time, root) and Login Items
-//! (managed by macOS, no plist) are not shown, and binary
-//! plists are counted as skipped, never guessed at.
+//! (managed by macOS, no plist) are not shown. Malformed
+//! plists (either format) are counted as skipped in the scan
+//! note, never guessed at; toggling a binary plist rewrites
+//! it in binary form, preserving every modelled value.
 //!
 //! On Windows this reads the per-user and common (all-users)
 //! Startup folders: files directly in a folder run at login,
@@ -41,9 +45,15 @@
 //! `StartupApproved` state Task Manager itself writes are not
 //! read, so an app Windows starts (or suppresses) that way is
 //! not shown (or may show enabled here while Windows has it
-//! suppressed). `.lnk` shortcut targets are not resolved — the
-//! shortcut file itself is what is listed, never a guessed
-//! target. This backend has never run on real Windows; it is
+//! suppressed). `.lnk` shortcut targets are resolved for
+//! display by the MS-SHLLINK parser in
+//! [`crate::startup_binary`] (LinkInfo local/network target,
+//! environment-block target verbatim, relative path); a
+//! shortcut whose target cannot be read stays listed with
+//! that said, never with a guessed target, and the target
+//! rides in the command-line field so the agent surface
+//! withholds it without the cmdline grant. This backend has
+//! never run on real Windows; it is
 //! pure path/file logic tested on Linux with temp directories.
 //! No startup-impact
 //! figure is shown: impact would need measured boot timings we
@@ -1202,6 +1212,10 @@ pub const MAX_STARTUP_DIR_ITEMS: usize = 8192;
 pub const MAX_DESKTOP_BYTES: u64 = 256 * 1024;
 /// Largest LaunchAgent plist read (real ones are a few KiB).
 pub const MAX_PLIST_BYTES: u64 = 1024 * 1024;
+/// Largest `.lnk` shortcut read for target resolution (real
+/// ones are a few KiB; property-store-heavy ones stay well
+/// under this).
+pub const MAX_LNK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Read at most `cap` bytes of a regular file. Non-regular
 /// files (FIFOs, devices, sockets — opening one could block
@@ -1458,9 +1472,12 @@ pub fn scan_startup() -> StartupScan {
     }
 }
 
-/// One value from an XML property list. Only the shapes a
-/// LaunchAgent uses are modelled; `data`/`date` keep their raw
-/// text so nothing is silently reinterpreted.
+/// One value from a property list (XML or binary). Only the
+/// shapes a LaunchAgent uses are modelled. XML `data`/`date`
+/// keep their raw text in `Other` so nothing is silently
+/// reinterpreted; the binary parser produces the typed
+/// `Data`/`Date`/`Uid`/`Null` forms so a binary toggle
+/// rewrite can preserve them exactly.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlistValue {
     String(String),
@@ -1469,6 +1486,11 @@ pub enum PlistValue {
     Real(f64),
     Array(Vec<PlistValue>),
     Dict(Vec<(String, PlistValue)>),
+    Data(Vec<u8>),
+    /// Seconds since 2001-01-01 (CoreFoundation epoch).
+    Date(f64),
+    Uid(u64),
+    Null,
     Other(String),
 }
 
@@ -1547,8 +1569,9 @@ fn decode_xml_entities(text: &str) -> String {
 /// Minimal strict XML-plist parser: enough for launchd plists,
 /// with depth/element caps so a hostile or corrupt file fails
 /// closed (`None`) instead of looping or ballooning. Binary
-/// plists (`bplist00`) are not parsed here; callers count them
-/// as skipped.
+/// plists (`bplist00`) are parsed by
+/// [`crate::startup_binary::parse_binary_plist_dict`] under
+/// the same budgets.
 struct PlistParser<'a> {
     text: &'a str,
     pos: usize,
@@ -1800,12 +1823,27 @@ fn quote_arg(arg: &str) -> String {
     }
 }
 
-/// Parse one LaunchAgent plist. `None` when the plist is
-/// malformed or carries no `Label` (launchd requires one;
-/// without it there is nothing identifiable to show).
+/// Parse one LaunchAgent plist (XML text). `None` when the
+/// plist is malformed or carries no `Label` (launchd
+/// requires one; without it there is nothing identifiable
+/// to show).
 pub fn parse_launch_agent(text: &str) -> Option<ParsedLaunchAgent> {
-    let dict = parse_plist_dict(text)?;
-    let get = |k: &str| plist_get(&dict, k);
+    parse_launch_agent_dict(&parse_plist_dict(text)?)
+}
+
+/// Parse one LaunchAgent plist from raw bytes: binary
+/// (`bplist00`) or XML, by content. Same `None` policy as
+/// [`parse_launch_agent`].
+pub fn parse_launch_agent_bytes(bytes: &[u8]) -> Option<ParsedLaunchAgent> {
+    if bytes.starts_with(b"bplist00") {
+        parse_launch_agent_dict(&crate::startup_binary::parse_binary_plist_dict(bytes)?)
+    } else {
+        parse_launch_agent(std::str::from_utf8(bytes).ok()?)
+    }
+}
+
+fn parse_launch_agent_dict(dict: &[(String, PlistValue)]) -> Option<ParsedLaunchAgent> {
+    let get = |k: &str| plist_get(dict, k);
     let label = get("Label")?.as_str()?.trim().to_string();
     if label.is_empty() {
         return None;
@@ -1916,8 +1954,9 @@ pub fn launch_agent_dirs_from_env(home: Option<&str>) -> Option<(PathBuf, Vec<Pa
 /// Unlike XDG there is no shadowing rule to apply: a user agent
 /// and a system agent with the same label are both listed (the
 /// user one flagged), because which one launchd honours is not
-/// something this tab can claim. Binary or malformed plists are
-/// counted in the scan note, never silently dropped.
+/// something this tab can claim. Malformed plists (XML or
+/// binary) are counted in the scan note, never silently
+/// dropped.
 pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan {
     let mut entries: Vec<StartupEntry> = Vec::new();
     let mut skipped = 0usize;
@@ -1943,15 +1982,8 @@ pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Startu
                 skipped += 1;
                 continue;
             };
-            if bytes.starts_with(b"bplist00") {
-                skipped += 1;
-                continue;
-            }
             in_dir += 1;
-            let Some(parsed) = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(parse_launch_agent)
-            else {
+            let Some(parsed) = parse_launch_agent_bytes(&bytes) else {
                 skipped += 1;
                 continue;
             };
@@ -2003,7 +2035,7 @@ pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Startu
             let mut parts: Vec<String> = Vec::new();
             if skipped > 0 {
                 parts.push(format!(
-                    "{skipped} plist{} skipped (binary, oversized or unreadable)",
+                    "{skipped} plist{} skipped (malformed, oversized or unreadable)",
                     if skipped == 1 { "" } else { "s" }
                 ));
             }
@@ -2109,6 +2141,89 @@ fn read_windows_startup_dir(
                 &sanitize_single_line(&name),
                 crate::bounded::MAX_NAME_CHARS,
             );
+            // A .lnk's target is resolved for display (never
+            // executed or expanded). The target and arguments
+            // ride in `exec` — the command-line field the
+            // agent surface withholds without its grant — so
+            // `comment` stays free of paths. A shortcut whose
+            // target cannot be read stays listed, labelled,
+            // with the shortcut file itself as the command.
+            let (comment, exec, icon) = if is_shortcut {
+                match read_bounded_bytes(&path, MAX_LNK_BYTES)
+                    .map_err(|_| ())
+                    .and_then(|bytes| {
+                        crate::startup_binary::parse_windows_shortcut(&bytes).map_err(|_| ())
+                    }) {
+                    Ok(shortcut) => {
+                        // Windows-style quoting for display: wrap
+                        // a spaced target in quotes, backslashes
+                        // stay single (they are path separators,
+                        // not escapes, in a Windows command line).
+                        let mut command = if shortcut
+                            .target
+                            .chars()
+                            .any(|c| c.is_whitespace() || c == '"')
+                        {
+                            format!("\"{}\"", shortcut.target.replace('"', "\\\""))
+                        } else {
+                            shortcut.target.clone()
+                        };
+                        if let Some(args) = &shortcut.arguments {
+                            command.push(' ');
+                            command.push_str(args);
+                        }
+                        let comment = shortcut
+                            .comment
+                            .as_deref()
+                            .map(|c| {
+                                crate::bounded::truncate_chars(
+                                    &sanitize_single_line(c),
+                                    crate::bounded::MAX_NAME_CHARS,
+                                )
+                            })
+                            .filter(|c| !c.trim().is_empty())
+                            .unwrap_or_else(|| "Shortcut (.lnk)".into());
+                        let icon = shortcut
+                            .icon_location
+                            .as_deref()
+                            .map(|i| {
+                                crate::bounded::truncate_chars(
+                                    &sanitize_single_line(i),
+                                    crate::bounded::MAX_NAME_CHARS,
+                                )
+                            })
+                            .unwrap_or_default();
+                        (
+                            comment,
+                            crate::bounded::truncate_chars(
+                                &crate::bounded::redact_cmdline(&sanitize_display(&command)),
+                                crate::bounded::MAX_CMDLINE_CHARS,
+                            ),
+                            icon,
+                        )
+                    }
+                    Err(()) => (
+                        "Shortcut (.lnk) — target could not be read".into(),
+                        crate::bounded::truncate_chars(
+                            &path.display().to_string(),
+                            crate::bounded::MAX_CMDLINE_CHARS,
+                        ),
+                        String::new(),
+                    ),
+                }
+            } else {
+                (
+                    format!(
+                        "File in the {} Startup folder",
+                        source.label().to_ascii_lowercase()
+                    ),
+                    crate::bounded::truncate_chars(
+                        &path.display().to_string(),
+                        crate::bounded::MAX_CMDLINE_CHARS,
+                    ),
+                    String::new(),
+                )
+            };
             entries.push(StartupEntry {
                 // Scope + state + file name: the same file name
                 // can exist enabled and disabled, and in both
@@ -2122,21 +2237,9 @@ fn read_windows_startup_dir(
                     }
                 ),
                 name,
-                comment: if is_shortcut {
-                    "Shortcut (.lnk) — target not resolved".into()
-                } else {
-                    format!(
-                        "File in the {} Startup folder",
-                        source.label().to_ascii_lowercase()
-                    )
-                },
-                // The file itself, as written. A .lnk's binary
-                // target is never parsed or guessed at.
-                exec: crate::bounded::truncate_chars(
-                    &path.display().to_string(),
-                    crate::bounded::MAX_CMDLINE_CHARS,
-                ),
-                icon: String::new(),
+                comment,
+                exec,
+                icon,
                 path,
                 source,
                 kind: StartupKind::WindowsStartupFolder,
@@ -2181,12 +2284,12 @@ pub fn scan_windows_startup_dirs(user_dir: &Path, common_dir: &Path) -> StartupS
         note: Some(if truncated {
             format!(
                 "Startup folders only — registry Run keys and StartupApproved \
-                 are not read, and .lnk targets are not resolved; \
+                 are not read; \
                  scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
             )
         } else {
             "Startup folders only — registry Run keys and StartupApproved \
-             are not read, and .lnk targets are not resolved"
+             are not read"
                 .into()
         }),
     }
@@ -2508,6 +2611,12 @@ pub fn filter_startup<'a>(entries: &'a [StartupEntry], query: &str) -> Vec<&'a S
 /// symlink) is owner-only `0600` on Unix, since autostart
 /// overrides/plists can carry sensitive Exec/environment data.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+/// [`write_atomic`] for binary content (a rewritten binary
+/// plist); identical temp/rename/permission discipline.
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -2566,9 +2675,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
                 return Err(format!("cannot set permissions on {}: {e}", tmp.display()));
             }
         }
-        let written = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all());
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -2636,19 +2743,21 @@ fn set_launch_agent_enabled(
     }
     let bytes = read_bounded_bytes(&entry.path, MAX_PLIST_BYTES)?;
     if bytes.starts_with(b"bplist00") {
-        return Err(format!(
-            "{} is a binary plist; it cannot be rewritten safely here.",
-            entry.path.display()
-        ));
+        // Binary form is preserved: the rewrite re-encodes
+        // every modelled value and verifies the result
+        // parses back before it lands (startup_binary).
+        let next = crate::startup_binary::set_binary_plist_disabled(&bytes, !enabled)?;
+        write_atomic_bytes(&entry.path, &next)?;
+    } else {
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            format!(
+                "{} is not UTF-8 XML; refusing to edit it.",
+                entry.path.display()
+            )
+        })?;
+        let next = set_plist_disabled(text, !enabled)?;
+        write_atomic(&entry.path, &next)?;
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| {
-        format!(
-            "{} is not UTF-8 XML; refusing to edit it.",
-            entry.path.display()
-        )
-    })?;
-    let next = set_plist_disabled(text, !enabled)?;
-    write_atomic(&entry.path, &next)?;
     Ok(format!(
         "{} {} — set Disabled={} in {} (takes effect at next login).",
         entry.name,
@@ -3184,6 +3293,143 @@ mod tests {
     }
 
     #[test]
+    fn binary_launch_agent_scans_and_toggles_in_binary_form() {
+        let base = temp_dir("agent-binary");
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&sys).unwrap();
+        let dict = vec![
+            (
+                "Label".into(),
+                PlistValue::String("com.example.BinarySync".into()),
+            ),
+            (
+                "ProgramArguments".into(),
+                PlistValue::Array(vec![
+                    PlistValue::String("/usr/local/bin/binary-sync".into()),
+                    PlistValue::String("--token=secret".into()),
+                ]),
+            ),
+            ("RunAtLoad".into(), PlistValue::Bool(true)),
+            ("Blob".into(), PlistValue::Data(vec![9, 8, 7])),
+        ];
+        let bytes = crate::startup_binary::write_binary_plist_dict(&dict).unwrap();
+        std::fs::write(user.join("com.example.BinarySync.plist"), &bytes).unwrap();
+        let scan = scan_launch_agents_in(&user, std::slice::from_ref(&sys));
+        assert_eq!(scan.entries.len(), 1, "{:?}", scan.note);
+        let entry = scan.entries[0].clone();
+        assert_eq!(entry.name, "com.example.BinarySync");
+        assert_eq!(entry.status, StartupStatus::Enabled);
+        assert!(entry.comment.contains("runs at login"), "{}", entry.comment);
+        // Exec is redacted like the XML path.
+        assert!(entry.exec.contains("binary-sync"), "{}", entry.exec);
+        assert!(!entry.exec.contains("secret"), "{}", entry.exec);
+        // Toggle: still binary, Disabled flipped, Blob kept.
+        let msg = set_startup_enabled(&entry, false, &user).unwrap();
+        assert!(msg.contains("Disabled=true"), "{msg}");
+        let after = std::fs::read(user.join("com.example.BinarySync.plist")).unwrap();
+        assert!(after.starts_with(b"bplist00"));
+        let parsed = crate::startup_binary::parse_binary_plist_dict(&after).unwrap();
+        assert_eq!(
+            parsed.iter().find(|(k, _)| k == "Blob").map(|(_, v)| v),
+            Some(&PlistValue::Data(vec![9, 8, 7]))
+        );
+        let scan = scan_launch_agents_in(&user, std::slice::from_ref(&sys));
+        assert_eq!(scan.entries[0].status, StartupStatus::Disabled);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_scan_resolves_lnk_target_into_exec_not_comment() {
+        // Minimal MS-SHLLINK file: LinkInfo Unicode local
+        // base + suffix, StringData name/arguments.
+        fn push_u16(out: &mut Vec<u8>, v: u16) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_u32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn utf16z(s: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for unit in s.encode_utf16().chain(std::iter::once(0)) {
+                push_u16(&mut out, unit);
+            }
+            out
+        }
+        let base_u = utf16z(r"C:\Program Files\Sync");
+        let suffix_u = utf16z("sync.exe");
+        let header = 0x24usize;
+        let base_off = header + 1;
+        let suffix_off = base_off + base_u.len();
+        let link_info_size = suffix_off + suffix_u.len();
+        let mut bytes = Vec::new();
+        push_u32(&mut bytes, 76);
+        bytes.extend_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46,
+        ]);
+        // HasLinkInfo | HasName | HasArguments | IsUnicode.
+        push_u32(&mut bytes, 0x02 | 0x04 | 0x20 | 0x80);
+        push_u32(&mut bytes, 0);
+        bytes.extend_from_slice(&[0u8; 24]);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, 1);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, link_info_size as u32);
+        push_u32(&mut bytes, header as u32);
+        push_u32(&mut bytes, 0b01);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, header as u32);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, header as u32);
+        push_u32(&mut bytes, base_off as u32);
+        push_u32(&mut bytes, suffix_off as u32);
+        bytes.push(0);
+        bytes.extend_from_slice(&base_u);
+        bytes.extend_from_slice(&suffix_u);
+        for value in ["Sync Thing", "--daemon --token=secret"] {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            push_u16(&mut bytes, units.len() as u16);
+            for unit in units {
+                push_u16(&mut bytes, unit);
+            }
+        }
+        push_u32(&mut bytes, 0);
+
+        let base = temp_dir("win-lnk");
+        let (user, common) = (base.join("user"), base.join("common"));
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("Sync Thing.lnk"), &bytes).unwrap();
+        let scan = scan_windows_startup_dirs(&user, &common);
+        assert_eq!(scan.entries.len(), 1);
+        let entry = &scan.entries[0];
+        assert_eq!(entry.comment, "Sync Thing");
+        assert!(
+            entry.exec.contains(r"C:\Program Files\Sync\sync.exe"),
+            "{}",
+            entry.exec
+        );
+        assert!(entry.exec.contains("--daemon"), "{}", entry.exec);
+        // Arguments are redacted, and no path rides in the
+        // comment the agent surface shows without a grant.
+        assert!(!entry.exec.contains("secret"), "{}", entry.exec);
+        assert!(
+            !entry.comment.contains("Program Files"),
+            "{}",
+            entry.comment
+        );
+        assert!(
+            !scan.note.as_deref().unwrap().contains(".lnk targets"),
+            "{:?}",
+            scan.note
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn set_plist_disabled_handles_nested_and_duplicate_keys() {
         // A nested Disabled (inside KeepAlive) is not the switch.
         let text = "<plist><dict><key>Label</key><string>com.example.X</string>\
@@ -3309,11 +3555,12 @@ mod tests {
         assert_eq!(sync.source.label(), "User");
         assert_eq!(sync.status, StartupStatus::Enabled);
         assert!(sync.can_toggle());
-        // The shortcut file itself is the command; no target
-        // is parsed out of the .lnk or invented.
+        // These are not real .lnk bytes: the entry stays
+        // listed, labelled unreadable, with the shortcut
+        // file itself as the command — no invented target.
         assert_eq!(sync.exec, user.join("Sync Thing.lnk").display().to_string());
         assert!(
-            sync.comment.contains("target not resolved"),
+            sync.comment.contains("target could not be read"),
             "{}",
             sync.comment
         );

@@ -5456,8 +5456,9 @@ fn sample_windows_startup() -> StartupScan {
         StartupEntry {
             id: id.into(),
             name: name.into(),
-            exec: path.into(),
-            comment: "Shortcut (.lnk) — target not resolved".into(),
+            // Resolved .lnk target, as the real scan reports it.
+            exec: format!("C:\\Program Files\\{name}\\{}.exe", name.replace(' ', "")),
+            comment: "Shortcut (.lnk)".into(),
             icon: String::new(),
             status,
             source,
