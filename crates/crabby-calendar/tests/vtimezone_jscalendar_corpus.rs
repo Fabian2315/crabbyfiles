@@ -677,3 +677,308 @@ fn vtimezone_truncation_and_mutation_sweep_never_panics() {
         }
     }
 }
+
+// ---- Depth pass (2026-12-22, chief lane 3): DST/recurrence
+// interaction, floating vs zoned, hostile TZIDs, JSCalendar
+// conversion lossiness. The corpus above pins definitions; these
+// pin what events do across transitions and what conversion must
+// never drop silently.
+
+fn single_event_doc(body: &str) -> String {
+    format!("BEGIN:VCALENDAR\nVERSION:2.0\n{body}END:VCALENDAR\n")
+}
+
+#[test]
+fn weekly_series_across_dst_exdate_utc_form_and_rdate() {
+    // Wall time stays 09:00 across the Mar 8 2026 spring-forward;
+    // the UTC instant shifts. EXDATE in UTC form names the
+    // Mar 16 occurrence; RDATE adds Mar 20.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:w\nDTSTART;TZID=America/New_York:20260302T090000\n\
+         DTEND;TZID=America/New_York:20260302T100000\nRRULE:FREQ=WEEKLY;COUNT=4\n\
+         EXDATE:20260316T130000Z\nRDATE;TZID=America/New_York:20260320T090000\n\
+         SUMMARY:W\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let ev = &imp.events[0];
+    let occ = ev.occurrences_between(
+        DateTime::at(Date::new(2026, 3, 1).unwrap(), 0, 0),
+        DateTime::at(Date::new(2026, 4, 1).unwrap(), 0, 0),
+    );
+    let walls: Vec<String> = occ.iter().map(|o| o.start.iso()).collect();
+    assert_eq!(
+        walls,
+        [
+            "2026-03-02 09:00",
+            "2026-03-09 09:00",
+            "2026-03-20 09:00",
+            "2026-03-23 09:00"
+        ]
+    );
+    let utcs: Vec<String> = occ
+        .iter()
+        .map(|o| ev.timezone.wall_to_utc(o.start).unwrap().iso())
+        .collect();
+    assert_eq!(
+        utcs,
+        [
+            "2026-03-02 14:00",
+            "2026-03-09 13:00",
+            "2026-03-20 13:00",
+            "2026-03-23 13:00"
+        ]
+    );
+    // Export/re-import keeps EXDATE/RDATE in the series frame.
+    let out = write_ics(&imp.calendar, &imp.events, stamp());
+    let imp2 = parse_ics(&out, "c", "Cal", "#000000").unwrap();
+    assert!(imp2.warnings.is_empty(), "{:?}", imp2.warnings);
+    assert_eq!(imp2.events[0].exdates, ev.exdates);
+    assert_eq!(imp2.events[0].rdates, ev.rdates);
+}
+
+#[test]
+fn gap_and_overlap_event_wall_times_survive_round_trip() {
+    // RFC 5545 section 3.3.5: gap read under the pre-transition
+    // offset, ambiguous under the earlier occurrence. The wall
+    // time as written is what export must carry back.
+    for (start, utc) in [
+        ("20260308T023000", "2026-03-08 07:30"),
+        ("20261101T013000", "2026-11-01 05:30"),
+    ] {
+        let ics = single_event_doc(&format!(
+            "BEGIN:VEVENT\nUID:g\nDTSTART;TZID=America/New_York:{start}\n\
+             DTEND;TZID=America/New_York:{start}\nSUMMARY:G\nEND:VEVENT\n"
+        ));
+        let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+        let ev = &imp.events[0];
+        assert_eq!(ev.timezone.wall_to_utc(ev.start).unwrap().iso(), utc);
+        let out = write_ics(&imp.calendar, &imp.events, stamp());
+        assert!(
+            out.contains(&format!("DTSTART;TZID=America/New_York:{start}")),
+            "{out}"
+        );
+        let imp2 = parse_ics(&out, "c", "Cal", "#000000").unwrap();
+        assert_eq!(
+            imp2.events[0]
+                .timezone
+                .wall_to_utc(imp2.events[0].start)
+                .unwrap()
+                .iso(),
+            utc
+        );
+    }
+}
+
+#[test]
+fn floating_and_all_day_series_exdate_in_own_frame() {
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:f\nDTSTART:20260302T090000\nDTEND:20260302T100000\n\
+         RRULE:FREQ=WEEKLY;COUNT=3\nEXDATE:20260309T090000\nSUMMARY:F\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:d\nDTSTART;VALUE=DATE:20260302\nDTEND;VALUE=DATE:20260303\n\
+         RRULE:FREQ=WEEKLY;COUNT=3\nEXDATE;VALUE=DATE:20260309\nSUMMARY:D\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    for ev in &imp.events {
+        assert_eq!(ev.timezone.kind, TzKind::Floating, "{}", ev.title);
+        assert!(ev.timezone.wall_to_utc(ev.start).is_none());
+        let occ = ev.occurrences_between(
+            DateTime::at(Date::new(2026, 3, 1).unwrap(), 0, 0),
+            DateTime::at(Date::new(2026, 4, 1).unwrap(), 0, 0),
+        );
+        assert_eq!(occ.len(), 2, "{} EXDATE removed one", ev.title);
+    }
+    assert!(!imp.events[0].all_day && imp.events[1].all_day);
+    let out = write_ics(&imp.calendar, &imp.events, stamp());
+    assert!(out.contains("DTSTART:20260302T090000"), "{out}");
+    assert!(out.contains("DTSTART;VALUE=DATE:20260302"), "{out}");
+    assert!(out.contains("EXDATE;VALUE=DATE:20260309"), "{out}");
+}
+
+#[test]
+fn hostile_tzid_forms_fail_or_resolve_explicitly() {
+    // Globally-defined marker resolves to the IANA zone.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:h\nDTSTART;TZID=/America/New_York:20260115T090000\nSUMMARY:H\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.events[0].timezone.kind, TzKind::NamedResolved);
+    assert_eq!(
+        imp.events[0]
+            .timezone
+            .wall_to_utc(imp.events[0].start)
+            .unwrap()
+            .iso(),
+        "2026-01-15 14:00"
+    );
+    // Unknown global TZID keeps the marker verbatim, unresolved.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:h\nDTSTART;TZID=/Custom/Nowhere:20260115T090000\nSUMMARY:H\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    assert_eq!(imp.events[0].timezone.id, "/Custom/Nowhere");
+    assert_eq!(imp.events[0].timezone.kind, TzKind::NamedUnresolved);
+    assert!(!imp.warnings.is_empty());
+    // TZID on a DATE value: floating calendar date, named warning,
+    // never midnight-in-zone.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:h\nDTSTART;VALUE=DATE;TZID=America/New_York:20260115\nSUMMARY:H\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    assert_eq!(imp.events[0].timezone.kind, TzKind::Floating);
+    assert!(imp.events[0].all_day);
+    assert!(
+        imp.warnings
+            .iter()
+            .any(|w| w.contains("floating calendar date")),
+        "{:?}",
+        imp.warnings
+    );
+    // Case-mismatched TZID is a different (unknown) zone: honest
+    // unresolved + warning, not a guessed match.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:h\nDTSTART;TZID=america/new_york:20260115T090000\nSUMMARY:H\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    assert_eq!(imp.events[0].timezone.kind, TzKind::NamedUnresolved);
+    assert!(!imp.warnings.is_empty());
+    // Empty TZID parameter is malformed, not floating.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:h\nDTSTART;TZID=:20260115T090000\nSUMMARY:H\nEND:VEVENT\n",
+    );
+    assert!(parse_ics(&ics, "c", "Cal", "#000000").is_err());
+}
+
+#[test]
+fn jscalendar_conversion_lossiness_is_named_not_silent() {
+    let rep = import_jscalendar(
+        r#"{"@type":"Event","uid":"u","title":"X","start":"2026-03-02T09:00:00",
+            "description":"hi","descriptionContentType":"text/html","locale":"en-US",
+            "useDefaultAlerts":true,
+            "excludedRecurrenceRules":[{"@type":"RecurrenceRule","frequency":"weekly"}],
+            "locations":{"l1":{"@type":"Location","name":"Office","coordinates":"geo:1,2","description":"floor 3"}},
+            "links":{"a":{"@type":"Link","href":"https://example.com/f.pdf","rel":"enclosure"},
+                     "b":{"@type":"Link","href":"https://example.com","rel":"alternate"},
+                     "c":{"@type":"Link","href":"https://example.com/2","rel":"alternate"}},
+            "participants":{"p1":{"@type":"Participant","name":"Ada","roles":{"attendee":true,"chair":true},
+              "sendTo":{"imip":"mailto:ada@example.com"},"participationStatus":"accepted",
+              "participationComment":"see you","expectReply":true}},
+            "alerts":{"a1":{"@type":"Alert","trigger":{"@type":"OffsetTrigger","offset":"-PT15M"},
+              "acknowledged":"2026-03-01T00:00:00Z"}},
+            "recurrenceOverrides":{"not-a-date":{"excluded":true}}}"#,
+        "c",
+    )
+    .unwrap();
+    for needle in [
+        "descriptionContentType",
+        "locale",
+        "useDefaultAlerts",
+        "excludedRecurrenceRules",
+        "location coordinates",
+        "location description",
+        "enclosure link",
+        "extra links",
+        "participant participationComment",
+        "participant expectReply",
+        "participant name",
+        "participant roles",
+        "alert acknowledged",
+        "not a LocalDateTime",
+    ] {
+        assert!(
+            rep.losses.iter().any(|l| l.contains(needle)),
+            "missing loss {needle:?} in {:?}",
+            rep.losses
+        );
+    }
+    // What does map, maps exactly.
+    let ev = &rep.events[0];
+    assert_eq!(ev.location, "Office");
+    assert_eq!(ev.url, "https://example.com");
+    assert_eq!(ev.attendees, ["ada@example.com"]);
+}
+
+#[test]
+fn jscalendar_rdates_recurrence_id_fixed_offset_and_all_day_duration_round_trip() {
+    // RDATE + EXDATE series: extra dates ride the vendor property.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:w\nDTSTART;TZID=America/New_York:20260302T090000\n\
+         DTEND;TZID=America/New_York:20260302T100000\nRRULE:FREQ=WEEKLY;COUNT=4\n\
+         EXDATE;TZID=America/New_York:20260316T090000\n\
+         RDATE;TZID=America/New_York:20260320T090000\nSUMMARY:W\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    let exported = export_jscalendar_group(&imp.events, "g");
+    assert!(exported.contains("crabbyfiles.com:rdates"), "{exported}");
+    let rep = import_jscalendar(&exported, "c").unwrap();
+    assert!(rep.losses.is_empty(), "{:?}", rep.losses);
+    assert_eq!(rep.events[0].rdates, imp.events[0].rdates);
+    assert_eq!(rep.events[0].exdates, imp.events[0].exdates);
+
+    // Override identity: recurrenceId + recurrenceIdTimeZone.
+    let rep = import_jscalendar(
+        r#"{"@type":"Event","uid":"w","title":"Moved","start":"2026-03-16T10:00:00",
+            "duration":"PT1H","timeZone":"America/New_York",
+            "recurrenceId":"2026-03-16T09:00:00","recurrenceIdTimeZone":"America/New_York"}"#,
+        "c",
+    )
+    .unwrap();
+    assert!(rep.losses.is_empty(), "{:?}", rep.losses);
+    assert_eq!(
+        rep.events[0].recurrence_id.unwrap().iso(),
+        "2026-03-16 09:00"
+    );
+    let exported = export_jscalendar_group(&rep.events, "g");
+    assert!(
+        exported.contains("\"recurrenceId\":\"2026-03-16T09:00:00\""),
+        "{exported}"
+    );
+    let rep2 = import_jscalendar(&exported, "c").unwrap();
+    assert_eq!(rep2.events[0].recurrence_id, rep.events[0].recurrence_id);
+
+    // Fixed offset: synthesized definition carries the offset.
+    let ics = single_event_doc(
+        "BEGIN:VEVENT\nUID:fx\nDTSTART;TZID=\"UTC+05:30\":20260115T090000\n\
+         DTEND;TZID=\"UTC+05:30\":20260115T100000\nSUMMARY:Fx\nEND:VEVENT\n",
+    );
+    let imp = parse_ics(&ics, "c", "Cal", "#000000").unwrap();
+    let exported = export_jscalendar_group(&imp.events, "g");
+    assert!(exported.contains(VTIMEZONE_VENDOR_PROP), "{exported}");
+    let rep = import_jscalendar(&exported, "c").unwrap();
+    assert!(rep.losses.is_empty(), "{:?}", rep.losses);
+    assert_eq!(
+        rep.events[0]
+            .timezone
+            .wall_to_utc(rep.events[0].start)
+            .unwrap()
+            .iso(),
+        "2026-01-15 03:30"
+    );
+
+    // All-day with a sub-day duration must not become one day.
+    let rep = import_jscalendar(
+        r#"{"@type":"Event","uid":"u","title":"X","start":"2026-03-02T00:00:00","duration":"PT12H","showWithoutTime":true}"#,
+        "c",
+    )
+    .unwrap();
+    assert_eq!(rep.events[0].end.iso(), "2026-03-02 12:00");
+    let exported = export_jscalendar_group(&rep.events, "g");
+    assert!(exported.contains("\"duration\":\"PT12H\""), "{exported}");
+    let rep2 = import_jscalendar(&exported, "c").unwrap();
+    assert_eq!(rep2.events[0].end, rep.events[0].end);
+
+    // showWithoutTime at 09:30: kept as written, loss named.
+    let rep = import_jscalendar(
+        r#"{"@type":"Event","uid":"u","title":"X","start":"2026-03-02T09:30:00","showWithoutTime":true,"timeZone":"America/New_York"}"#,
+        "c",
+    )
+    .unwrap();
+    assert_eq!(rep.events[0].start.iso(), "2026-03-02 09:30");
+    assert!(
+        rep.losses.iter().any(|l| l.contains("non-midnight")),
+        "{:?}",
+        rep.losses
+    );
+}

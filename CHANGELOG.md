@@ -95,6 +95,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   boundaries, hostile framing corpus, handshake validation,
   state-machine flows, deterministic roundtrip/mutation
   corpus.
+### Calendar VTIMEZONE/JSCalendar depth: DST series, hostile TZIDs, named conversion losses (#827)
+- Weekly series across spring-forward, UTC-form EXDATE, RDATE,
+  gap/overlap event wall times, and floating/all-day EXDATE
+  frames are now pinned by corpus tests alongside the existing
+  18-zone VTIMEZONE / 19-zone JSCalendar round-trips.
+- Fixes: a globally-defined TZID (`/America/New_York`, RFC 5545
+  section 3.2.19) resolves to its IANA zone instead of staying
+  offset-unresolved (unknown global TZIDs keep the marker
+  verbatim); TZID on a VALUE=DATE is read as a floating calendar
+  date with a warning instead of midnight-in-zone.
+- JSCalendar conversion lossiness is named, never silent:
+  descriptionContentType, locale, useDefaultAlerts,
+  excludedRecurrenceRules, location coordinates/description,
+  enclosure/extra links, participant comment/expectReply/name/
+  extra roles, alert acknowledged state, and invalid excluded
+  recurrence-override dates all report losses. recurrenceId /
+  recurrenceIdTimeZone now map onto the local override identity;
+  RDATE extra dates and fixed-offset zones ride vendor
+  properties (`crabbyfiles.com:rdates`, synthesized VTIMEZONE
+  definition) so Crabby round-trips are exact — other
+  implementations ignore those properties and lose the extra
+  dates / see only the offset name, a documented limit. An
+  all-day event with a non-one-day duration no longer
+  re-imports as exactly one day; showWithoutTime with a
+  non-midnight start is kept as written and loss-named.
 
 ### Files: reserved names with compound extensions (2026-12-20, #754)
 - **Safe-name suggestions check the first-dot stem**: `CON.a.b`

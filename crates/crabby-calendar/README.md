@@ -100,6 +100,21 @@ sets the first day of week (also a sidebar toggle, persisted).
   warning instead of failing. Merge import plans before it
   applies and resolves duplicate ids inside one import by
   highest SEQUENCE.
+- `jscalendar` — RFC 8984 Event/Task/Group import/export.
+  Conversion losses are reported by name, never silently
+  dropped (descriptionContentType, locale, useDefaultAlerts,
+  excludedRecurrenceRules, location coordinates, enclosure
+  links, participant comment/expectReply/extra roles, alert
+  acknowledged state, and similar). Known limits: JSCalendar
+  has no RDATE or fixed-offset zone, so extra occurrence dates
+  and fixed-offset/custom zone definitions ride vendor
+  properties (`crabbyfiles.com:rdates`,
+  `crabbyfiles.com:vtimezone`) that other implementations
+  ignore — Crabby round-trips are exact, foreign readers lose
+  the extra dates and see only the zone name. Recurrence
+  overrides beyond exclusions need separate component import
+  and are loss-reported. Corpus:
+  `tests/vtimezone_jscalendar_corpus.rs` (issue #827).
 - `agent` — semantic facade: occurrence/summary reads, audited
   details reads, create/update/delete behind permissions +
   confirmation.

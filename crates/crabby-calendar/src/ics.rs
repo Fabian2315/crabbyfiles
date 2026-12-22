@@ -942,7 +942,22 @@ fn zone_for_tzid(
     if let Some(definition) = lookup_definition(definitions, tzid) {
         return TimeZone::vtimezone_defined(definition.clone());
     }
-    let zone = TimeZone::named(tzid);
+    // A leading '/' is the RFC 5545 section 3.2.19 globally-defined
+    // marker: `/America/New_York` names the same zone as the bare
+    // IANA name, so resolve the stripped name when it is known.
+    // An unknown stripped name keeps the original TZID verbatim
+    // (marker included) so export round-trips what was written.
+    let zone = match tzid.strip_prefix('/') {
+        Some(stripped) => {
+            let stripped_zone = TimeZone::named(stripped);
+            if stripped_zone.kind == TzKind::NamedUnresolved {
+                TimeZone::named(tzid)
+            } else {
+                stripped_zone
+            }
+        }
+        None => TimeZone::named(tzid),
+    };
     if zone.kind == TzKind::NamedUnresolved {
         warnings.push(format!(
             "line {line}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table and no VTIMEZONE definition); times shown as wall time"
@@ -1001,7 +1016,19 @@ fn decode_time_prop(
     let zone = if is_utc {
         TimeZone::utc()
     } else if let Some(tzid) = prop.param("TZID") {
-        zone_for_tzid(tzid, prop.line, definitions, warnings)
+        if value_is_date {
+            // RFC 5545 section 3.2.19: TZID MUST NOT be applied to
+            // DATE values; a date is a floating calendar day, and
+            // reading its midnight in the named zone would shift
+            // the instant (and the day, west of UTC) silently.
+            warnings.push(format!(
+                "line {}: {} VALUE=DATE carries TZID={tzid:?}; read as a floating calendar date",
+                prop.line, prop.name
+            ));
+            TimeZone::floating()
+        } else {
+            zone_for_tzid(tzid, prop.line, definitions, warnings)
+        }
     } else {
         TimeZone::floating()
     };
