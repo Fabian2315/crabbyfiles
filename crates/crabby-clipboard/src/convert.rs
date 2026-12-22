@@ -1284,7 +1284,23 @@ fn from_base(base: f64, unit: &str, dimension: Dimension) -> f64 {
 }
 
 /// Convert a quantity to another unit of the same dimension.
+/// A hand-built quantity is re-validated: non-finite
+/// values, unknown source units, and unit/dimension
+/// mismatches refuse instead of silently converting with
+/// a factor of 1.
 pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, String> {
+    if !quantity.value.is_finite() {
+        return Err("quantity value is not finite".into());
+    }
+    let (_, source_dimension, _) =
+        lookup_unit(quantity.unit).ok_or_else(|| format!("unknown unit {:?}", quantity.unit))?;
+    if source_dimension != quantity.dimension {
+        return Err(format!(
+            "unit {:?} is not a {} unit",
+            quantity.unit,
+            quantity.dimension.label()
+        ));
+    }
     let (unit, dimension, _) =
         lookup_unit(to_unit).ok_or_else(|| format!("unknown unit {to_unit:?}"))?;
     if dimension != quantity.dimension {
@@ -1294,8 +1310,12 @@ pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, S
             dimension.label()
         ));
     }
+    let value = from_base(to_base(quantity), unit, dimension);
+    if !value.is_finite() {
+        return Err("converted quantity is not finite".into());
+    }
     Ok(Quantity {
-        value: from_base(to_base(quantity), unit, dimension),
+        value,
         unit,
         dimension,
     })

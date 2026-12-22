@@ -27,7 +27,7 @@
 //! stripped and counted, never echoed. Caps and
 //! char-boundary safety throughout; no panics.
 
-use crate::model::{looks_sensitive, Entry};
+use crate::model::{looks_sensitive, secret_key_strength, Entry};
 
 /// Input byte cap.
 pub const MAX_SMART_INPUT_BYTES: usize = 512 * 1024;
@@ -253,11 +253,20 @@ fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
                     false
                 } else {
                     // A secret riding in a kept parameter
-                    // must not pass (checked per value: the
-                    // whole-URL detector flags any long URL
-                    // containing a digit).
+                    // must not pass. The value is checked,
+                    // and so is the whole decoded pair when
+                    // the (decoded) parameter name itself
+                    // names a secret: `api_key=hunter2x`
+                    // names the secret in the name while
+                    // the value alone reads benign. Checking
+                    // every pair whole would flag ordinary
+                    // long values (`url=javascript:…`) as
+                    // long mixed tokens.
                     let value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
-                    if looks_sensitive(&percent_decode(value, true)) {
+                    if looks_sensitive(&percent_decode(value, true))
+                        || (secret_key_strength(&decoded_name).is_some()
+                            && looks_sensitive(&percent_decode(pair, true)))
+                    {
                         kept_secret = true;
                     }
                     true

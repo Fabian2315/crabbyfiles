@@ -982,7 +982,11 @@ pub fn backoff_schedule(
     let mut state = seed ^ 0xa076_1d64_78bd_642f;
     for i in 0..attempts {
         let shift = (i as u32).min(40);
-        let grown = base_ms.checked_shl(shift).unwrap_or(u64::MAX);
+        // Saturating multiplication, not a shift:
+        // `checked_shl` only validates the shift amount,
+        // so a huge base shifted left silently wraps to a
+        // small (even zero) delay and a retry storm.
+        let grown = base_ms.saturating_mul(1u64 << shift);
         let delay = grown.min(cap_ms);
         // xorshift64* for jitter; deterministic in seed.
         state ^= state >> 12;

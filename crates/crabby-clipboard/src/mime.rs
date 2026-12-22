@@ -284,15 +284,39 @@ pub fn parse_accept(header: &str) -> Result<Vec<AcceptEntry>, String> {
                     return Err("duplicate q parameter".into());
                 }
                 seen_q = true;
-                let q = seg.split_once('=').map(|(_, v)| v).unwrap_or("");
-                let value: f64 = q
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid q value {q:?}"))?;
-                if !(0.0..=1.0).contains(&value) {
-                    return Err(format!("q value {value} out of range 0..=1"));
+                let q = seg.split_once('=').map(|(_, v)| v).unwrap_or("").trim();
+                // Strict RFC 9110 qvalue grammar:
+                // `"0" ["." 0*3DIGIT] / "1" ["." 0*3"0"]`.
+                // A float parse would also accept `1e-1`,
+                // `+0.5`, `NaN`-adjacent spellings and
+                // 4+-decimal values that round across the
+                // q=0 refusal boundary (`0.0004` -> 0).
+                let (whole, frac) = match q.split_once('.') {
+                    Some((whole, frac)) => (whole, Some(frac)),
+                    None => (q, None),
+                };
+                let frac_ok = match frac {
+                    None => true,
+                    Some(frac) => {
+                        frac.len() <= 3
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                            && (whole != "1" || frac.bytes().all(|b| b == b'0'))
+                    }
+                };
+                if !matches!(whole, "0" | "1") || !frac_ok {
+                    return Err(format!("invalid q value {q:?}"));
                 }
-                quality_milli = (value * 1000.0).round() as u32;
+                let frac_milli: u32 = match frac {
+                    None => 0,
+                    Some(frac) => {
+                        let mut digits = frac.to_string();
+                        while digits.len() < 3 {
+                            digits.push('0');
+                        }
+                        digits.parse().unwrap_or(0)
+                    }
+                };
+                quality_milli = if whole == "1" { 1000 } else { frac_milli };
             } else {
                 range_part.push(';');
                 range_part.push_str(seg);
@@ -367,8 +391,17 @@ pub fn negotiate_mime(
             if spec == u32::MAX {
                 continue;
             }
-            if chosen.is_none_or(|(s, _)| spec >= s) {
-                chosen = Some((spec, entry.quality_milli));
+            // Most specific range wins; on a specificity
+            // tie the lowest quality wins, so a duplicated
+            // range cannot override an explicit q=0
+            // refusal (`text/plain;q=0, text/plain;q=1`).
+            match chosen {
+                None => chosen = Some((spec, entry.quality_milli)),
+                Some((s, _)) if spec > s => chosen = Some((spec, entry.quality_milli)),
+                Some((s, q)) if spec == s && entry.quality_milli < q => {
+                    chosen = Some((spec, entry.quality_milli));
+                }
+                _ => {}
             }
         }
         match chosen {

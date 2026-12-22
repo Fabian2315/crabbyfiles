@@ -2342,6 +2342,11 @@ pub struct SchemaCensus {
 
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_SCHEMA_REF_HOPS: usize = 64;
+/// Shared validation-step budget across the whole
+/// validation, including probe/scratch validators for
+/// combinators and `contains`: `$ref` + `oneOf` chains
+/// otherwise double work per level with no bound.
+const MAX_SCHEMA_STEPS: usize = 100_000;
 const MAX_PATTERN_STEPS: usize = 100_000;
 
 const SUPPORTED_KEYWORDS: &[&str] = &[
@@ -2781,6 +2786,8 @@ struct Validator<'a> {
     truncated: bool,
     keywords_checked: usize,
     unsupported: HashSet<String>,
+    /// Remaining shared step budget (see MAX_SCHEMA_STEPS).
+    budget: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl<'a> Validator<'a> {
@@ -2834,6 +2841,14 @@ impl<'a> Validator<'a> {
         depth: usize,
         ref_hops: usize,
     ) -> bool {
+        // Fail closed when the shared budget is exhausted:
+        // a partial validation must never report valid.
+        let remaining = self.budget.get();
+        if remaining == 0 {
+            self.fail(path, "budget-exceeded");
+            return false;
+        }
+        self.budget.set(remaining - 1);
         if depth > MAX_SCHEMA_DEPTH {
             self.fail(path, "max-depth");
             return false;
@@ -2957,9 +2972,13 @@ impl<'a> Validator<'a> {
                         valid = false;
                     }
                     None => {
+                        // Unsupported/over-budget pattern:
+                        // fail closed rather than valid.
                         if self.unsupported.len() < MAX_LEAP21_LISTED {
                             self.unsupported.insert("pattern(unsupported)".to_string());
                         }
+                        self.fail(path, "pattern-unsupported");
+                        valid = false;
                     }
                 }
             }
@@ -2999,7 +3018,7 @@ impl<'a> Validator<'a> {
                 self.keywords_checked += 1;
                 let mut seen: HashSet<u64> = HashSet::new();
                 let mut unique = true;
-                for item in items.iter().take(4_096) {
+                for item in items.iter() {
                     // Hash the canonical debug shape; values
                     // themselves are not retained.
                     if !seen.insert(fnv1a(&format!("{item:?}"))) {
@@ -3040,8 +3059,9 @@ impl<'a> Validator<'a> {
                     truncated: false,
                     keywords_checked: 0,
                     unsupported: HashSet::new(),
+                    budget: self.budget.clone(),
                 };
-                let found = items.iter().take(4_096).any(|item| {
+                let found = items.iter().any(|item| {
                     probe.errors.clear();
                     probe.validate(contains, item, path, depth + 1, ref_hops)
                 });
@@ -3079,7 +3099,7 @@ impl<'a> Validator<'a> {
                 Some(DataValue::Obj(props)) => Some(props),
                 _ => None,
             };
-            for (key, value) in pairs.iter().take(4_096) {
+            for (key, value) in pairs.iter() {
                 let child = format!("{path}/{}", safe_path_segment(key));
                 let mut matched = false;
                 if let Some(props) = properties {
@@ -3130,6 +3150,7 @@ impl<'a> Validator<'a> {
                 truncated: false,
                 keywords_checked: 0,
                 unsupported: HashSet::new(),
+                budget: this.budget.clone(),
             };
             let ok = scratch.validate(sub, instance, path, depth + 1, ref_hops);
             this.keywords_checked += scratch.keywords_checked;
@@ -3141,7 +3162,7 @@ impl<'a> Validator<'a> {
             ok
         };
         if let Some(DataValue::Arr(subs)) = schema.get("allOf") {
-            for sub in subs.iter().take(256) {
+            for sub in subs.iter() {
                 self.keywords_checked += 1;
                 if !self.validate(sub, instance, path, depth + 1, ref_hops) {
                     valid = false;
@@ -3150,14 +3171,14 @@ impl<'a> Validator<'a> {
         }
         if let Some(DataValue::Arr(subs)) = schema.get("anyOf") {
             self.keywords_checked += 1;
-            if !subs.iter().take(256).any(|sub| probe(self, sub)) {
+            if !subs.iter().any(|sub| probe(self, sub)) {
                 self.fail(path, "anyOf");
                 valid = false;
             }
         }
         if let Some(DataValue::Arr(subs)) = schema.get("oneOf") {
             self.keywords_checked += 1;
-            let matches = subs.iter().take(256).filter(|sub| probe(self, sub)).count();
+            let matches = subs.iter().filter(|sub| probe(self, sub)).count();
             if matches != 1 {
                 self.fail(path, "oneOf");
                 valid = false;
@@ -3204,6 +3225,7 @@ fn schema_validate_unchecked(
         truncated: false,
         keywords_checked: 0,
         unsupported: HashSet::new(),
+        budget: std::rc::Rc::new(std::cell::Cell::new(MAX_SCHEMA_STEPS)),
     };
     let valid = validator.validate(&schema, &instance, "", 0, 0);
     let mut errors = validator.errors;
