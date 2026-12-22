@@ -229,6 +229,37 @@ fn box_mean(field: &[f32], w: usize, h: usize, radius: usize) -> Option<Vec<f32>
     Some(out)
 }
 
+/// Box mean in f64 end to end (guided-filter products of
+/// large finite fields overflow f32 and were laundered
+/// to a plausible zero field — proof17).
+fn box_mean_f64(field: &[f64], w: usize, h: usize, radius: usize) -> Option<Vec<f64>> {
+    if w.checked_mul(h).is_none_or(|n| n != field.len() || n == 0) {
+        return None;
+    }
+    let sw = w.checked_add(1)?;
+    let mut sat = vec![0f64; sw.checked_mul(h.checked_add(1)?)?];
+    for y in 0..h {
+        let mut row = 0f64;
+        for x in 0..w {
+            row += field[y * w + x];
+            sat[(y + 1) * sw + x + 1] = sat[y * sw + x + 1] + row;
+        }
+    }
+    let r = radius.min(w.max(h)) as i64;
+    let mut out = vec![0f64; w * h];
+    for y in 0..h {
+        let y0 = (y as i64 - r).max(0) as usize;
+        let y1 = ((y as i64 + r + 1).min(h as i64)) as usize;
+        for x in 0..w {
+            let x0 = (x as i64 - r).max(0) as usize;
+            let x1 = ((x as i64 + r + 1).min(w as i64)) as usize;
+            let sum = sat[y1 * sw + x1] - sat[y0 * sw + x1] - sat[y1 * sw + x0] + sat[y0 * sw + x0];
+            out[y * w + x] = sum / ((x1 - x0) * (y1 - y0)) as f64;
+        }
+    }
+    Some(out)
+}
+
 /// Separable Gaussian blur of a field (edge-clamped), sigma
 /// in pixels. Radius is `ceil(3*sigma)`, capped.
 /// Kernel-tap budget for one separable blur (both
@@ -341,7 +372,8 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 /// same geometry. `eps` is the regularisation (variance
 /// threshold): windows whose guidance variance is well below
 /// `eps` are smoothed flat; strong guidance edges survive.
-/// Radius is capped at [`MAX_GUIDED_RADIUS`].
+/// Radius at most [`MAX_GUIDED_RADIUS`], `eps` in `(0, 10]`,
+/// fields finite — otherwise refused.
 pub fn guided_filter_field(
     guide: &[f32],
     input: &[f32],
@@ -356,34 +388,45 @@ pub fn guided_filter_field(
     if width.checked_mul(height)? > MAX_LEAP15_PIXELS {
         return None;
     }
-    let r = (radius.min(MAX_GUIDED_RADIUS)) as usize;
-    let eps = sane(eps, 1e-8, 10.0, 0.01) as f64;
-    let clean = |f: &[f32]| -> Vec<f32> {
-        f.iter()
-            .map(|v| if v.is_finite() { *v } else { 0.0 })
-            .collect()
-    };
-    let guide = clean(guide);
-    let input = clean(input);
-    let mean_i = box_mean(&guide, width, height, r)?;
-    let mean_p = box_mean(&input, width, height, r)?;
-    let ip: Vec<f32> = guide.iter().zip(&input).map(|(a, b)| a * b).collect();
-    let mean_ip = box_mean(&ip, width, height, r)?;
-    let ii: Vec<f32> = guide.iter().map(|a| a * a).collect();
-    let mean_ii = box_mean(&ii, width, height, r)?;
-    let n = width * height;
-    let mut a_field = vec![0f32; n];
-    let mut b_field = vec![0f32; n];
-    for i in 0..n {
-        let cov = mean_ip[i] as f64 - mean_i[i] as f64 * mean_p[i] as f64;
-        let var = (mean_ii[i] as f64 - mean_i[i] as f64 * mean_i[i] as f64).max(0.0);
-        let a = cov / (var + eps);
-        a_field[i] = a as f32;
-        b_field[i] = (mean_p[i] as f64 - a * mean_i[i] as f64) as f32;
+    // Parameters/fields refuse instead of being sanitised
+    // into a different filter (proof17).
+    if radius > MAX_GUIDED_RADIUS
+        || !(eps > 0.0 && eps <= 10.0)
+        || guide.iter().chain(input.iter()).any(|v| !v.is_finite())
+    {
+        return None;
     }
-    let mean_a = box_mean(&a_field, width, height, r)?;
-    let mean_b = box_mean(&b_field, width, height, r)?;
-    Some((0..n).map(|i| mean_a[i] * guide[i] + mean_b[i]).collect())
+    let r = radius as usize;
+    let eps = eps as f64;
+    let guide: Vec<f64> = guide.iter().map(|&v| v as f64).collect();
+    let input: Vec<f64> = input.iter().map(|&v| v as f64).collect();
+    let mean_i = box_mean_f64(&guide, width, height, r)?;
+    let mean_p = box_mean_f64(&input, width, height, r)?;
+    let ip: Vec<f64> = guide.iter().zip(&input).map(|(a, b)| a * b).collect();
+    let mean_ip = box_mean_f64(&ip, width, height, r)?;
+    let ii: Vec<f64> = guide.iter().map(|a| a * a).collect();
+    let mean_ii = box_mean_f64(&ii, width, height, r)?;
+    let n = width * height;
+    let mut a_field = vec![0f64; n];
+    let mut b_field = vec![0f64; n];
+    for i in 0..n {
+        let cov = mean_ip[i] - mean_i[i] * mean_p[i];
+        let var = (mean_ii[i] - mean_i[i] * mean_i[i]).max(0.0);
+        let a = cov / (var + eps);
+        a_field[i] = a;
+        b_field[i] = mean_p[i] - a * mean_i[i];
+    }
+    let mean_a = box_mean_f64(&a_field, width, height, r)?;
+    let mean_b = box_mean_f64(&b_field, width, height, r)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = mean_a[i] * guide[i] + mean_b[i];
+        if !v.is_finite() || v.abs() > f32::MAX as f64 {
+            return None;
+        }
+        out.push(v as f32);
+    }
+    Some(out)
 }
 
 /// Self-guided smoothing of a canvas: each channel is guided
@@ -440,15 +483,17 @@ pub fn guided_feather(canvas: &Canvas, mask: &[f32], radius: u32, eps: f32) -> O
 
 /// Detail enhancement: guided base layer plus `amount` times
 /// the detail residual (`amount` 1 = identity, >1 boosts
-/// texture, 0 = base only). Amount is clamped to `0..=8`.
+/// texture, 0 = base only). Amount in `0..=8`.
 pub fn guided_detail_enhance(
     canvas: &Canvas,
     radius: u32,
     eps: f32,
     amount: f32,
 ) -> Option<Canvas> {
+    if !(0.0..=8.0).contains(&amount) {
+        return None;
+    }
     let (w, h, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
-    let amount = sane(amount, 0.0, 8.0, 1.0);
     let guide = luma_field(canvas);
     let fields = channel_fields(canvas);
     let mut out: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -1712,7 +1757,8 @@ pub struct SensorDefect {
 /// Detect hot/dead pixels in raw Bayer samples: a sample
 /// deviating from the median of its same-channel neighbours
 /// (distance-2 axial + diagonal) by more than `threshold`
-/// is a defect. Capped at [`MAX_SENSOR_DEFECTS`] reports.
+/// is a defect. More than [`MAX_SENSOR_DEFECTS`] defects
+/// refuses rather than truncating the scan.
 pub fn detect_sensor_defects(
     raw: &[f32],
     width: usize,
@@ -1723,13 +1769,22 @@ pub fn detect_sensor_defects(
     if !checked_field(raw, width, height) || width.checked_mul(height)? > MAX_LEAP15_PIXELS {
         return None;
     }
-    let threshold = sane(threshold, 0.001, 1.0, 0.25);
+    // False-clean audits refuse (proof17): invalid raw
+    // samples, a substituted threshold, or geometry too
+    // small for every pixel to have >= 3 same-channel
+    // neighbours (below 3x3 some pixels are unaudited).
+    if width < 3
+        || height < 3
+        || !(0.0..=1.0).contains(&threshold)
+        || raw.iter().any(|v| !(0.0..=1.0).contains(v))
+    {
+        return None;
+    }
     let at = |x: i64, y: i64| -> Option<f32> {
         if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
             None
         } else {
-            let v = raw[y as usize * width + x as usize];
-            Some(if v.is_finite() { v } else { 0.0 })
+            Some(raw[y as usize * width + x as usize])
         }
     };
     let mut defects = Vec::new();
@@ -1765,8 +1820,12 @@ pub fn detect_sensor_defects(
                     expected: median,
                     hot: value > median,
                 });
-                if defects.len() >= MAX_SENSOR_DEFECTS {
-                    return Some(defects);
+                if defects.len() > MAX_SENSOR_DEFECTS {
+                    // Truncated scan: indistinguishable from
+                    // complete, and correction would leave
+                    // the rest defective while reporting
+                    // success. Refuse (proof17).
+                    return None;
                 }
             }
         }
@@ -1785,7 +1844,7 @@ pub fn correct_sensor_defects(
     threshold: f32,
 ) -> Option<(Vec<f32>, usize)> {
     let defects = detect_sensor_defects(raw, width, height, pattern, threshold)?;
-    let mut out: Vec<f32> = raw.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect();
+    let mut out: Vec<f32> = raw.to_vec();
     for d in &defects {
         out[d.y * width + d.x] = d.expected.clamp(0.0, 1.0);
     }
@@ -1940,6 +1999,11 @@ pub struct SensorReport {
 
 pub fn sensor_report(canvas: &Canvas, threshold: f32) -> Option<SensorReport> {
     let (w, h, _) = checked(canvas, MAX_LEAP15_PIXELS)?;
+    // Corner/centre patches need room to be distinct;
+    // a 1x1 "perfect audit" is false-ready (proof17).
+    if w < 16 || h < 16 {
+        return None;
+    }
     let raw = luma_field(canvas);
     let defects = detect_sensor_defects(&raw, w, h, BayerPattern::Rggb, threshold)?;
     let hot = defects.iter().filter(|d| d.hot).count();
@@ -2691,10 +2755,12 @@ mod tests {
 
     #[test]
     fn guided_field_hostile_inputs() {
-        assert!(guided_filter_field(&[f32::NAN; 16], &[0.5; 16], 4, 4, 2, f32::NAN).is_some());
+        // Refused, not sanitised (proof17).
+        assert!(guided_filter_field(&[f32::NAN; 16], &[0.5; 16], 4, 4, 2, f32::NAN).is_none());
         assert!(guided_filter_field(&[0.0; 3], &[0.0; 16], 4, 4, 2, 0.01).is_none());
         assert!(guided_filter_field(&[], &[], 0, 0, 2, 0.01).is_none());
-        let big = guided_filter_field(&[0.5; 64], &[0.5; 64], 8, 8, u32::MAX, -1.0).unwrap();
+        assert!(guided_filter_field(&[0.5; 64], &[0.5; 64], 8, 8, u32::MAX, -1.0).is_none());
+        let big = guided_filter_field(&[0.5; 64], &[0.5; 64], 8, 8, 8, 0.01).unwrap();
         assert!(big.iter().all(|v| (*v - 0.5).abs() < 1e-4));
     }
 

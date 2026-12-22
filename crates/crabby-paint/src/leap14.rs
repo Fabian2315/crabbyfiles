@@ -60,7 +60,7 @@
 //! deterministic for a given seed, and no function panics on
 //! untrusted input (all indexing is bounds-derived).
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -3328,7 +3328,7 @@ impl Default for QuiltSpec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuiltReport {
     pub blocks_placed: usize,
-    /// Mean overlap SSD (per pixel, RGB) of chosen blocks.
+    /// Mean overlap SSD (per pixel, premultiplied RGBA) of chosen blocks.
     pub mean_overlap_error: f64,
 }
 
@@ -3341,15 +3341,31 @@ pub struct QuiltReport {
 pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltReport)> {
     let (sw, sh, _) = checked(sample, MAX_LEAP14_PIXELS)?;
     let (ow, oh) = (spec.output_width as usize, spec.output_height as usize);
-    if ow == 0 || oh == 0 || ow.checked_mul(oh)? > MAX_QUILT_PIXELS {
+    if ow == 0
+        || oh == 0
+        || spec.output_width > MAX_CANVAS_DIM
+        || spec.output_height > MAX_CANVAS_DIM
+        || ow.checked_mul(oh)? > MAX_QUILT_PIXELS
+    {
         return None;
     }
-    let block = (spec.block.clamp(2, MAX_QUILT_BLOCK)) as usize;
+    // Spec fields refuse instead of being silently
+    // rewritten into a different quilting (proof17).
+    if spec.block < 2 || spec.block > MAX_QUILT_BLOCK {
+        return None;
+    }
+    let block = spec.block as usize;
     if block > sw || block > sh {
         return None;
     }
-    let overlap = (spec.overlap as usize).clamp(1, block - 1);
-    let tolerance = sane(spec.tolerance, 0.0, 10.0, 0.1) as f64;
+    if spec.overlap == 0 || spec.overlap as usize >= block {
+        return None;
+    }
+    let overlap = spec.overlap as usize;
+    if !(0.0..=10.0).contains(&spec.tolerance) {
+        return None;
+    }
+    let tolerance = spec.tolerance as f64;
     // Candidate search work cap: positions * blocks placed
     // * block area. The inner scan visits the whole
     // block x block square for every candidate (only the
@@ -3370,15 +3386,18 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
     if work > MAX_QUILT_WORK {
         return None;
     }
-    let sample_rgb: Vec<[f64; 3]> = sample
+    // Premultiplied RGBA: discarding alpha resurrects
+    // transparent sample pixels as opaque (proof17).
+    let sample_rgb: Vec<[f64; 4]> = sample
         .pixels
         .iter()
         .map(|&p| {
+            let a = alpha(p) as f64 / 255.0;
             let c = rgb(p);
-            [c[0] as f64, c[1] as f64, c[2] as f64]
+            [c[0] as f64 * a, c[1] as f64 * a, c[2] as f64 * a, a]
         })
         .collect();
-    let mut out: Vec<Option<[f64; 3]>> = vec![None; ow * oh];
+    let mut out: Vec<Option<[f64; 4]>> = vec![None; ow * oh];
     let mut rng = Rng::new(spec.seed);
     let mut placed = 0usize;
     let mut error_sum = 0.0f64;
@@ -3406,7 +3425,7 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
                             }
                             if let Some(existing) = out[yy * ow + xx] {
                                 let cand = sample_rgb[(sy + y) * sw + (sx + x)];
-                                for ch in 0..3 {
+                                for ch in 0..4 {
                                     let d = existing[ch] - cand[ch];
                                     ssd += d * d;
                                 }
@@ -3441,7 +3460,7 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
                             match out[yy * ow + xx] {
                                 Some(existing) => {
                                     let cand = sample_rgb[(sy + y) * sw + (sx + x)];
-                                    (0..3)
+                                    (0..4)
                                         .map(|ch| {
                                             let d = existing[ch] - cand[ch];
                                             d * d
@@ -3475,7 +3494,7 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
                             match out[yy * ow + xx] {
                                 Some(existing) => {
                                     let cand = sample_rgb[(sy + y) * sw + (sx + x)];
-                                    (0..3)
+                                    (0..4)
                                         .map(|ch| {
                                             let d = existing[ch] - cand[ch];
                                             d * d
@@ -3521,8 +3540,8 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
     let pixels: Vec<u32> = out
         .iter()
         .map(|p| match p {
-            Some(c) => pack(0xff, [c[0] as f32, c[1] as f32, c[2] as f32]),
-            None => 0xFF00_0000,
+            Some(c) => pack_premultiplied([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]),
+            None => 0,
         })
         .collect();
     let report = QuiltReport {

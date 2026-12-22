@@ -156,6 +156,18 @@ fn canonical(color: u32) -> u32 {
     }
 }
 
+/// Effective colour for verdicts: premultiplied over
+/// black, extending proof5's alpha-0 = black. Without
+/// this, alpha-1 white vs alpha-1 black audits as
+/// 21:1 AAA although both are 99.6% transparent
+/// (proof17). Alpha-preserving transforms
+/// (simulate/daltonize) do not use this.
+fn effective(color: u32) -> u32 {
+    let (alpha, srgb) = channels(color);
+    let k = alpha as f32 / 255.0;
+    pack(0xff, [srgb[0] * k, srgb[1] * k, srgb[2] * k])
+}
+
 fn channels(color: u32) -> (u32, [f32; 3]) {
     (
         color >> 24,
@@ -336,7 +348,7 @@ pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
     let (mut aa, mut aa_large, mut aaa) = (0usize, 0usize, 0usize);
     for i in 0..colors.len() {
         for j in (i + 1)..colors.len() {
-            let ratio = contrast_ratio(canonical(colors[i]), canonical(colors[j]));
+            let ratio = contrast_ratio(effective(colors[i]), effective(colors[j]));
             let pair = ContrastPair {
                 foreground: i,
                 background: j,
@@ -374,7 +386,7 @@ pub fn audit_palette_contrast(colors: &[u32]) -> ContrastAudit {
 /// its contrast ratio — the common "label on a swatch"
 /// decision, made by the numbers.
 pub fn best_text_on(background: u32) -> (u32, f32) {
-    let background = canonical(background);
+    let background = effective(background);
     let on_black = contrast_ratio(0xff00_0000, background);
     let on_white = contrast_ratio(0xffff_ffff, background);
     if on_black >= on_white {
@@ -418,10 +430,10 @@ pub fn confusable_pairs(
     } else {
         collapsed.max(0.0)
     };
-    let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(canonical(c))).collect();
+    let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(effective(c))).collect();
     let sim_labs: Vec<Lab> = colors
         .iter()
-        .map(|&c| argb_to_lab(simulate_color(c, deficiency, 1.0)))
+        .map(|&c| argb_to_lab(effective(simulate_color(c, deficiency, 1.0))))
         .collect();
     let mut out = Vec::new();
     for i in 0..colors.len() {

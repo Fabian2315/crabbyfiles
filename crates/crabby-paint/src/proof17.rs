@@ -81,13 +81,15 @@ mod tests {
 
     #[test]
     fn proof17_exemplar_known_and_hole_alpha() {
-        let mut c = flat(5, 5, 0x80ff_ffff);
-        let mut hole = vec![false; 25];
-        hole[12] = true;
-        c.pixels[12] = 0;
+        // 9x9: a 5x5 centre hole has no fully-known source
+        // patch at radius 1 and legitimately refuses.
+        let mut c = flat(9, 9, 0x80ff_ffff);
+        let mut hole = vec![false; 81];
+        hole[40] = true;
+        c.pixels[40] = 0;
         let out = exemplar_inpaint(&c, &hole, 1).unwrap();
         assert_eq!(out.pixels[0], 0x80ff_ffff, "known pixel darkened");
-        assert_eq!(out.pixels[12], 0x80ff_ffff, "hole fill invisible/wrong");
+        assert_eq!(out.pixels[40], 0x80ff_ffff, "hole fill invisible/wrong");
     }
 
     #[test]
