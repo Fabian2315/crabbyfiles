@@ -859,6 +859,18 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
         );
     }
 
+    // Terminal control injection: a bracketed-paste
+    // terminator ends the paste early so the rest executes
+    // as typed input, and OSC 52 writes the clipboard.
+    // Plain colour codes are only ansi-escapes below.
+    if work.contains("\u{1b}[201~") || work.contains("\u{1b}[200~") || work.contains("\u{1b}]52;") {
+        plan.warn(
+            "terminal-control-injection",
+            "content carries a bracketed-paste terminator or OSC 52 clipboard sequence".into(),
+            PasteRisk::High,
+        );
+    }
+
     // ANSI escapes: meaningful only in a terminal, and even
     // there pasted escapes can spoof prompts or set titles.
     if work.contains('\u{1b}') {

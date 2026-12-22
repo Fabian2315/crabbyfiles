@@ -1450,11 +1450,17 @@ pub fn parse_quantity(text: &str) -> Result<Quantity, String> {
     }
     let (unit, dimension, _) =
         lookup_unit(unit_raw).ok_or_else(|| format!("unknown unit {unit_raw:?}"))?;
-    Ok(Quantity {
+    let quantity = Quantity {
         value,
         unit,
         dimension,
-    })
+    };
+    // A temperature below absolute zero is not a quantity
+    // that exists; refuse instead of reporting it ready.
+    if dimension == Dimension::Temperature && to_base(quantity) < -273.15 - 1e-9 {
+        return Err(format!("{t:?} is below absolute zero"));
+    }
+    Ok(quantity)
 }
 
 fn to_base(quantity: Quantity) -> f64 {
@@ -1507,6 +1513,9 @@ pub fn convert_quantity(quantity: Quantity, to_unit: &str) -> Result<Quantity, S
             quantity.dimension.label(),
             dimension.label()
         ));
+    }
+    if quantity.dimension == Dimension::Temperature && to_base(quantity) < -273.15 - 1e-9 {
+        return Err("quantity is below absolute zero".into());
     }
     let value = from_base(to_base(quantity), unit, dimension);
     if !value.is_finite() {

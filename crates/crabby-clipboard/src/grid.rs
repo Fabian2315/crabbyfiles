@@ -273,14 +273,27 @@ fn json_string(text: &str) -> String {
     out
 }
 
-/// JSON array of objects keyed by header, with duplicate or
-/// empty headers made unique instead of silently overwriting
-/// a column. Values stay strings: typing is the consumer's
+/// JSON array of objects keyed by header. Duplicate or
+/// empty headers refuse (as in `structured::table_to_json`)
+/// instead of being silently renamed to `a_2`/`column_3`:
+/// the consumer would key on names that were never in the
+/// source. Values stay strings: typing is the consumer's
 /// decision, and a leading-zero code must not become a
 /// number by accident.
 pub fn grid_to_json_records(table: &Table) -> Result<String, String> {
     validate_grid(table)?;
-    let keys = unique_keys(&table.header);
+    let mut seen: Vec<&str> = Vec::with_capacity(table.header.len());
+    for header in &table.header {
+        let key = header.trim();
+        if key.is_empty() {
+            return Err("grid JSON records need non-empty headers".into());
+        }
+        if seen.contains(&key) {
+            return Err(format!("duplicate column name {key:?}"));
+        }
+        seen.push(key);
+    }
+    let keys: Vec<String> = table.header.iter().map(|h| h.trim().to_string()).collect();
     let mut out = String::from("[\n");
     for (r, row) in table.rows.iter().enumerate() {
         out.push_str("  {");
@@ -327,6 +340,26 @@ pub fn parse_grid_number(cell: &str) -> Option<f64> {
     let t = cell.trim().trim_end_matches('%').trim();
     if t.is_empty() || t.len() > 40 {
         return None;
+    }
+    // Commas are thousands separators only, in strict
+    // 1-3/3/3 grouping in the integer part. `1,00`,
+    // `12,34` and `1.000,5` are ambiguous (decimal comma
+    // in much of the world) and must not be silently
+    // reinterpreted as 100 / 1234 / 1.0005.
+    if t.contains(',') {
+        let unsigned = t.strip_prefix(['-', '+']).unwrap_or(t);
+        let int_part = unsigned.split(['.', 'e', 'E']).next().unwrap_or(unsigned);
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let grouping_ok = groups.len() >= 2
+            && (1..=3).contains(&groups[0].len())
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            && !unsigned[int_part.len()..].contains(',');
+        if !grouping_ok {
+            return None;
+        }
     }
     let cleaned: String = t.chars().filter(|c| *c != ',').collect();
     let body = cleaned
@@ -795,9 +828,7 @@ mod tests {
             header: vec!["a".into(), "a".into(), "".into()],
             rows: vec![vec!["1".into(), "2".into(), "3".into()]],
         };
-        let json = grid_to_json_records(&dup).unwrap();
-        assert!(json.contains("\"a_2\": \"2\""));
-        assert!(json.contains("\"column_3\": \"3\""));
+        assert!(grid_to_json_records(&dup).is_err());
     }
 
     #[test]

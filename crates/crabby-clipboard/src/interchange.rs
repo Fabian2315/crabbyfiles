@@ -1395,6 +1395,37 @@ fn inspect_bmp(
             }
         }
     }
+    // Declared file size must match the actual input; a
+    // header claiming 1000 bytes over a 54-byte payload is
+    // truncated, not clean. Zero means "unspecified" in
+    // some writers and stays tolerated.
+    if let Some(declared) = le_u32_at(bytes, 2) {
+        if declared != 0 && declared as usize != bytes.len() {
+            problems.push(format!(
+                "BMP declared file size {declared} does not match input {}",
+                bytes.len()
+            ));
+        }
+    }
+    if dib_size >= 40 {
+        let width = le_u32_at(bytes, 18).map(|v| v as i32).unwrap_or(0);
+        let height = le_u32_at(bytes, 22).map(|v| v as i32).unwrap_or(0);
+        let bpp = le_u16_at(bytes, 28).unwrap_or(0) as u64;
+        let compression = le_u32_at(bytes, 30).unwrap_or(0);
+        if width <= 0 || height == 0 {
+            problems.push("BMP has zero or negative dimensions".into());
+        } else if compression == 0 && bpp > 0 {
+            // Uncompressed pixel data: rows padded to a
+            // 4-byte stride. Less data than that is a
+            // truncated image, however clean the header.
+            let stride = ((width as u64 * bpp + 31) / 32) * 4;
+            let needed = stride.saturating_mul(height.unsigned_abs() as u64);
+            let available = bytes.len().saturating_sub(data_offset) as u64;
+            if available < needed {
+                problems.push("BMP pixel data is truncated".into());
+            }
+        }
+    }
     if data_offset > bytes.len() {
         problems.push("BMP pixel data offset is beyond input".into());
     } else if data_offset > 0 {
@@ -1669,6 +1700,9 @@ mod tests {
         bmp[22..26].copy_from_slice(&(-2i32).to_le_bytes()); // height top-down
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&[0u8; 24]); // 4x2 24bpp pixels
+        let size = bmp.len() as u32;
+        bmp[2..6].copy_from_slice(&size.to_le_bytes());
         let container = inspect_image_container(&bmp).unwrap();
         assert_eq!(container.info.format, ImageFormat::Bmp);
         assert!(container.flags.contains(&"top-down"));

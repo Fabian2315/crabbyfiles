@@ -286,7 +286,19 @@ impl DedupeIndex {
     /// Build an index over the non-sensitive entries of
     /// `history` at the given shingle width.
     pub fn build(history: &History, width: usize) -> DedupeIndex {
-        let width = width.clamp(1, 8);
+        // An invalid width is not clamped into a different
+        // matching rule: the index stays empty and query
+        // refuses (build has no Result to report through).
+        if !(1..=8).contains(&width) {
+            return DedupeIndex {
+                entries: Vec::new(),
+                shingles: Vec::new(),
+                bands: HashMap::new(),
+                width,
+                withheld: 0,
+                truncated: history.entries.len(),
+            };
+        }
         let mut index = DedupeIndex {
             entries: Vec::new(),
             shingles: Vec::new(),
@@ -410,6 +422,9 @@ impl DedupeIndex {
         // different matching rule.
         if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
             return Err(format!("threshold {threshold} outside 0..=1"));
+        }
+        if !(1..=8).contains(&self.width) {
+            return Err(format!("shingle width {} outside 1..=8", self.width));
         }
         let shingles = shingle_set(text, self.width);
         let signature = minhash_signature(&shingles);

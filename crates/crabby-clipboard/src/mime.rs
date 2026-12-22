@@ -146,7 +146,10 @@ pub fn canonicalize_mime(input: &str) -> Result<MimeType, String> {
     for part in parts {
         let part = part.trim();
         if part.is_empty() {
-            continue;
+            // `text/html;` / `text/html;;charset=…`: an
+            // empty parameter is malformed, not a no-op
+            // to silently drop.
+            return Err("empty MIME parameter".into());
         }
         let (name, value) = part
             .split_once('=')
@@ -259,7 +262,9 @@ pub fn parse_accept(header: &str) -> Result<Vec<AcceptEntry>, String> {
     for part in header.split(',') {
         let part = part.trim();
         if part.is_empty() {
-            continue;
+            // `,text/html` / `text/html,,text/plain`: an
+            // empty entry is a broken peer, not a no-op.
+            return Err("empty Accept entry".into());
         }
         if out.len() >= MAX_FORMAT_ENTRIES {
             return Err(format!("Accept exceeds {MAX_FORMAT_ENTRIES} entries"));

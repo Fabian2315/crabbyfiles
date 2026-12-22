@@ -371,6 +371,7 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     let mut seen_begin = false;
     let mut seen_end = false;
     let mut properties = 0usize;
+    let mut seen_singletons: Vec<&str> = Vec::new();
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
@@ -389,6 +390,27 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             return Err("card exceeds the property limit".into());
         }
         let prop = parse_property(line)?;
+        // Singleton properties (VERSION/FN/N/ORG/TITLE/
+        // NOTE): a duplicate must not silently overwrite
+        // the first value.
+        if matches!(
+            prop.name.as_str(),
+            "VERSION" | "FN" | "N" | "ORG" | "TITLE" | "NOTE"
+        ) {
+            if seen_singletons.contains(&prop.name.as_str()) {
+                card.warnings
+                    .push(format!("duplicate {} property", prop.name));
+                continue;
+            }
+            seen_singletons.push(match prop.name.as_str() {
+                "VERSION" => "VERSION",
+                "FN" => "FN",
+                "N" => "N",
+                "ORG" => "ORG",
+                "TITLE" => "TITLE",
+                _ => "NOTE",
+            });
+        }
         match prop.name.as_str() {
             "VERSION" => card.version = prop.value.trim().to_string(),
             "FN" => card.full_name = prop.text(),
@@ -440,6 +462,10 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
     }
     if card.version.is_empty() {
         return Err("vCard has no VERSION".into());
+    }
+    if !matches!(card.version.as_str(), "2.1" | "3.0" | "4.0") {
+        card.warnings
+            .push(format!("unknown vCard version {:?}", card.version));
     }
     if card.full_name.is_empty() {
         if !card.given_name.is_empty() || !card.family_name.is_empty() {
@@ -884,6 +910,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut closed_event = false;
     let mut closed_calendar = false;
     let mut properties = 0usize;
+    let mut seen_dtstamp = false;
+    let mut seen_singletons: Vec<&'static str> = Vec::new();
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
         match upper.as_str() {
@@ -919,7 +947,34 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             return Err("event exceeds the property limit".into());
         }
         let prop = parse_property(line)?;
+        // Singleton properties: a duplicate must not
+        // silently overwrite the first value.
+        let singleton: Option<&'static str> = match prop.name.as_str() {
+            "UID" => Some("UID"),
+            "SUMMARY" => Some("SUMMARY"),
+            "LOCATION" => Some("LOCATION"),
+            "DESCRIPTION" => Some("DESCRIPTION"),
+            "STATUS" => Some("STATUS"),
+            "DTSTART" => Some("DTSTART"),
+            "DTEND" => Some("DTEND"),
+            "DTSTAMP" => Some("DTSTAMP"),
+            "RRULE" => Some("RRULE"),
+            _ => None,
+        };
+        if let Some(name) = singleton {
+            if seen_singletons.contains(&name) {
+                event.warnings.push(format!("duplicate {name} property"));
+                continue;
+            }
+            seen_singletons.push(name);
+        }
         match prop.name.as_str() {
+            "DTSTAMP" => {
+                // Required by RFC 5545; validate the shape
+                // but keep no value.
+                parse_card_datetime(&prop.value)?;
+                seen_dtstamp = true;
+            }
             "UID" => event.uid = prop.text(),
             "SUMMARY" => event.summary = prop.text(),
             "LOCATION" => event.location = prop.text(),
@@ -947,6 +1002,9 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     }
     if event.uid.is_empty() {
         event.warnings.push("event has no UID".into());
+    }
+    if !seen_dtstamp {
+        event.warnings.push("event has no DTSTAMP".into());
     }
     Ok(event)
 }
@@ -1127,7 +1185,7 @@ mod tests {
         assert_eq!(card.warnings.len(), 2); // bad email + no FN
     }
 
-    const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1@example.com\r\nDTSTART:20261220T150000Z\r\nDTEND:20261220T163000Z\r\nSUMMARY:Team sync\\, weekly\r\nLOCATION:Room 3\r\nSTATUS:CONFIRMED\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=10;BYDAY=MO,WE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1@example.com\r\nDTSTAMP:20261201T120000Z\r\nDTSTART:20261220T150000Z\r\nDTEND:20261220T163000Z\r\nSUMMARY:Team sync\\, weekly\r\nLOCATION:Room 3\r\nSTATUS:CONFIRMED\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=10;BYDAY=MO,WE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     #[test]
     fn icalendar_parses_event_and_duration() {
