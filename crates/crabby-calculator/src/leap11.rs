@@ -294,12 +294,46 @@ pub fn nelson_aalen_survival(cum_hazard: f64) -> Option<f64> {
     }
 }
 
+/// Validate a caller-supplied curve against the invariants
+/// `kaplan_meier` produces: forged points (survival > 1,
+/// negative times, non-monotone steps) must not be dressed
+/// up as RMST/quantile answers.
+fn check_curve(curve: &[SurvivalPoint]) -> Option<()> {
+    if curve.len() > MAX_SURVIVAL_N {
+        return None;
+    }
+    let mut prev_time = 0.0f64;
+    let mut prev_survival = 1.0f64;
+    let mut prev_hazard = 0.0f64;
+    for p in curve {
+        if !p.time.is_finite()
+            || p.time < prev_time
+            || !(0.0..=1.0).contains(&p.survival)
+            || p.survival > prev_survival
+            || !p.variance.is_finite()
+            || p.variance < 0.0
+            || !p.cum_hazard.is_finite()
+            || p.cum_hazard < prev_hazard
+            || p.events == 0
+            || p.events > p.at_risk
+            || p.censored > p.at_risk - p.events
+        {
+            return None;
+        }
+        prev_time = p.time;
+        prev_survival = p.survival;
+        prev_hazard = p.cum_hazard;
+    }
+    Some(())
+}
+
 /// Right-continuous step evaluation of a Kaplan–Meier curve:
 /// S(t) for `t` before the first event is 1.
 pub fn survival_at(curve: &[SurvivalPoint], t: f64) -> Option<f64> {
-    if !t.is_finite() || t < 0.0 || curve.len() > MAX_SURVIVAL_N {
+    if !t.is_finite() || t < 0.0 {
         return None;
     }
+    check_curve(curve)?;
     let mut s = 1.0;
     for p in curve {
         if p.time <= t {
@@ -318,6 +352,7 @@ pub fn survival_quantile(curve: &[SurvivalPoint], q: f64) -> Option<f64> {
     if !q.is_finite() || q <= 0.0 || q >= 1.0 {
         return None;
     }
+    check_curve(curve)?;
     curve.iter().find(|p| p.survival <= 1.0 - q).map(|p| p.time)
 }
 
@@ -346,9 +381,10 @@ pub fn conditional_survival(curve: &[SurvivalPoint], t1: f64, t2: f64) -> Option
 /// that extrapolation should pass tau at or before the last
 /// observed time).
 pub fn restricted_mean_survival(curve: &[SurvivalPoint], tau: f64) -> Option<f64> {
-    if !tau.is_finite() || tau < 0.0 || curve.len() > MAX_SURVIVAL_N {
+    if !tau.is_finite() || tau < 0.0 {
         return None;
     }
+    check_curve(curve)?;
     let mut area = 0.0;
     let mut prev_t = 0.0;
     let mut prev_s = 1.0;
@@ -989,6 +1025,12 @@ pub fn banzhaf_indices(weights: &[f64], quota: f64) -> Option<Vec<f64>> {
     if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
         return None;
     }
+    // Scale by the largest weight/quota: coalition totals
+    // overflow at 1e308 weights though every comparison is
+    // homogeneous.
+    let scale = weights.iter().fold(quota, |m, w| m.max(*w));
+    let weights: Vec<f64> = weights.iter().map(|w| w / scale).collect();
+    let quota = quota / scale;
     let mut swings = vec![0u64; n];
     for mask in 0..(1usize << n) {
         let total: f64 = (0..n)
@@ -2059,7 +2101,30 @@ fn routh_array_flagged(coeffs: &[f64]) -> Option<(Vec<Vec<f64>>, bool)> {
         return Some((vec![vec![coeffs[0].abs()]], false));
     }
     let sign = if coeffs[0] < 0.0 { -1.0 } else { 1.0 };
-    let a: Vec<f64> = coeffs.iter().map(|v| v * sign).collect();
+    // Normalise by the largest coefficient: the array is
+    // homogeneous, and an absolute epsilon substitution
+    // dwarfed a 1e-200 leading coefficient, flipping the
+    // RHP count for a rescaled polynomial.
+    let max_abs = coeffs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs == 0.0 {
+        return None;
+    }
+    // Only at extreme scale (where row products over/
+    // underflow) — ordinary arrays keep their historical
+    // values. Power-of-two scale so the division is exact
+    // and exact zero rows stay exact (dividing by 3 turned
+    // the zero-row special case into rounding dust).
+    let scale = if (1e-100..=1e100).contains(&max_abs) {
+        1.0
+    } else {
+        let exp_bits = (max_abs.to_bits() >> 52) & 0x7ff;
+        if exp_bits == 0 {
+            f64::MIN_POSITIVE
+        } else {
+            f64::from_bits(exp_bits << 52)
+        }
+    };
+    let a: Vec<f64> = coeffs.iter().map(|v| v * sign / scale).collect();
     let cols = n / 2 + 1;
     let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
     let mut row0 = vec![0.0; cols];
@@ -2075,7 +2140,14 @@ fn routh_array_flagged(coeffs: &[f64]) -> Option<(Vec<Vec<f64>>, bool)> {
     if n >= 1 {
         rows.push(row1);
     }
-    let eps = 1e-10;
+    // Epsilon must be small against the smallest nonzero
+    // coefficient, not absolute: the eps -> 0+ limit sign
+    // is decided by terms of that magnitude.
+    let min_nonzero = a
+        .iter()
+        .filter(|v| **v != 0.0)
+        .fold(1.0f64, |m, v| m.min(v.abs()));
+    let eps = min_nonzero * 1e-10;
     let mut had_zero_row = false;
     for r in 2..=n {
         // Zero-row special case on the previous row: replace

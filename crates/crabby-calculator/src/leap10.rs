@@ -1631,13 +1631,17 @@ pub fn mmck_queue(lambda: f64, mu: f64, servers: u32, capacity: u32) -> Option<Q
     }
     let probs: Vec<f64> = weights.iter().map(|x| x / total).collect();
     let prob_blocked = probs[capacity as usize];
-    let lambda_eff = lambda * (1.0 - prob_blocked);
     let mean_system: f64 = probs.iter().enumerate().map(|(n, p)| n as f64 * p).sum();
     let mean_busy: f64 = probs
         .iter()
         .enumerate()
         .map(|(n, p)| (n.min(servers as usize)) as f64 * p)
         .sum();
+    // Throughput = mu * mean busy servers. The textbook
+    // lambda * (1 - prob_blocked) cancels to exactly 0
+    // when blocking rounds to 1 at high load, reporting
+    // zero sojourn/wait for a permanently full system.
+    let lambda_eff = mu * mean_busy;
     let mean_queue = mean_system - mean_busy;
     let prob_wait: f64 = probs[servers as usize..].iter().sum();
     let m = QueueMetrics {
@@ -2368,7 +2372,9 @@ pub fn amortization_with_extra(
         }
         extra = extra.min(balance);
         balance -= extra;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2412,7 +2418,9 @@ fn amortization_with_extra_baseline(
         let interest = balance * r;
         interest_total += interest;
         balance -= payment.min(balance + interest) - interest;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             break;
         }
     }
@@ -2590,7 +2598,9 @@ pub fn graduated_schedule(
         };
         let principal_paid = pay - interest;
         balance -= principal_paid;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2665,7 +2675,9 @@ pub fn adjustable_rate_schedule(
         };
         let principal_paid = pay - interest;
         balance -= principal_paid;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2725,7 +2737,9 @@ pub fn interest_only_schedule(
         };
         let principal_paid = pay - interest;
         balance -= principal_paid;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2825,7 +2839,9 @@ pub fn biweekly_payoff(
         total_interest += interest;
         let pay = half.min(balance + interest);
         balance -= pay - interest;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         periods += 1;

@@ -1787,6 +1787,15 @@ pub fn binary_knapsack_bb(
     // items first: always take them).
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
+        // Zero-weight positive-value items have infinite
+        // density and must sort first; treating their weight
+        // as 1 let a non-fitting item precede them, and the
+        // fractional bound then broke before counting them.
+        let free_a = weights[a] == 0 && values[a] > 0;
+        let free_b = weights[b] == 0 && values[b] > 0;
+        if free_a != free_b {
+            return free_b.cmp(&free_a);
+        }
         let lhs = values[a] as i128 * weights[b].max(1) as i128;
         let rhs = values[b] as i128 * weights[a].max(1) as i128;
         rhs.cmp(&lhs).then(a.cmp(&b))
@@ -1794,12 +1803,19 @@ pub fn binary_knapsack_bb(
     let w: Vec<i128> = order.iter().map(|&i| weights[i] as i128).collect();
     let v: Vec<i128> = order.iter().map(|&i| values[i] as i128).collect();
     // Fractional bound from position `idx` with remaining capacity.
+    // Suffix sums of zero-weight values: always takeable, so
+    // the bound must include them even past the fractional
+    // break item.
+    let mut suffix_free = vec![0i128; n + 1];
+    for i in (0..n).rev() {
+        suffix_free[i] = suffix_free[i + 1] + if w[i] == 0 { v[i] } else { 0 };
+    }
     let fractional_bound = |idx: usize, remaining: i128, current: i128| -> i128 {
-        let mut bound = current;
+        let mut bound = current + suffix_free[idx];
         let mut room = remaining;
         for i in idx..n {
             if w[i] == 0 {
-                bound += v[i];
+                continue;
             } else if w[i] <= room {
                 room -= w[i];
                 bound += v[i];
@@ -1946,6 +1962,11 @@ pub fn lcp_array(text: &[u8], sa: &[usize]) -> Option<Vec<usize>> {
     checked_text(text)?;
     let n = text.len();
     if sa.len() != n {
+        return None;
+    }
+    // Kasai's algorithm assumes a true suffix array; a mere
+    // permutation produced wrong LCPs. Validate exactly.
+    if suffix_array(text)? != sa {
         return None;
     }
     let mut rank = vec![0usize; n];
@@ -3278,11 +3299,25 @@ impl Sha256 {
             return None;
         }
         self.total_len = new_total;
-        self.buffer.extend_from_slice(data);
-        while self.buffer.len() >= 64 {
-            let block: Vec<u8> = self.buffer.drain(..64).collect();
-            sha256_compress(&mut self.state, &block);
+        // Process blocks by offset: draining 64 bytes at a
+        // time from the front of a large buffer is quadratic
+        // (a single 16 MiB update at the allowed cap moved
+        // terabytes). Only the <64-byte tail is buffered.
+        let mut input = data;
+        if !self.buffer.is_empty() {
+            let take = (64 - self.buffer.len()).min(input.len());
+            self.buffer.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.buffer.len() == 64 {
+                let block = std::mem::take(&mut self.buffer);
+                sha256_compress(&mut self.state, &block);
+            }
         }
+        let mut chunks = input.chunks_exact(64);
+        for block in &mut chunks {
+            sha256_compress(&mut self.state, block);
+        }
+        self.buffer.extend_from_slice(chunks.remainder());
         Some(())
     }
 
@@ -3610,20 +3645,31 @@ pub fn merkle_verify_inclusion(leaf: &[u8], proof: &MerkleProof, root: &[u8; 32]
     {
         return false;
     }
-    // Expected proof length for this tree shape.
-    let mut expected = 0usize;
+    // Expected proof shape for this tree: the sibling side
+    // at each level is determined by the leaf index, so a
+    // proof relabelled to another index must fail. Siblings
+    // are stored innermost-first; the walk below collects
+    // outermost-first, hence the reverse comparison.
+    let mut expected_sides: Vec<bool> = Vec::new();
     let (mut count, mut index) = (proof.leaf_count, proof.leaf_index);
     while count > 1 {
         let split = largest_power_of_two_below(count);
         if index < split {
+            expected_sides.push(false);
             count = split;
         } else {
+            expected_sides.push(true);
             index -= split;
             count -= split;
         }
-        expected += 1;
     }
-    if proof.siblings.len() != expected {
+    if proof.siblings.len() != expected_sides.len()
+        || proof
+            .siblings
+            .iter()
+            .map(|(_, is_left)| *is_left)
+            .ne(expected_sides.iter().rev().copied())
+    {
         return false;
     }
     let Some(mut hash) = merkle_leaf_hash(leaf) else {
