@@ -15,6 +15,23 @@ if [ -n "$ROOT" ]; then
   if [ "$ROOT" = "/" ] || [ -L "$ROOT" ] || [ ! -d "$ROOT" ]; then
     echo "branding hook: refusing CRABBY_BRANDING_ROOT $ROOT" >&2; exit 1
   fi
+  # Canonicalise: /tmp/../.. or a symlinked ancestor spells
+  # past the checks above and aims these writes at the host.
+  ROOT=$(cd "$ROOT" && pwd -P) || exit 1
+  if [ "$ROOT" = "/" ]; then
+    echo "branding hook: refusing CRABBY_BRANDING_ROOT /" >&2; exit 1
+  fi
+  # Parent components of every destination must be plain
+  # directories: a symlinked etc/ or usr/local/bin/ redirects
+  # the writes/chmods outside the fixture tree.
+  for d in etc etc/lightdm etc/lightdm/lightdm.conf.d etc/skel \
+           etc/skel/.config etc/skel/.config/openbox \
+           usr usr/local usr/local/bin; do
+    if [ -L "$ROOT/$d" ] || { [ -e "$ROOT/$d" ] && [ ! -d "$ROOT/$d" ]; }; then
+      echo "branding hook: refusing non-directory component $ROOT/$d" >&2
+      exit 1
+    fi
+  done
 fi
 # Never write through a symlink: Debian ships /etc/os-release as a link
 # to ../usr/lib/os-release, so a plain `cat >` would overwrite Debian's
@@ -22,18 +39,19 @@ fi
 # branding destination would redirect this root write. Replace a
 # symlinked destination with a regular file first.
 write_plain() {
-  if [ -L "$1" ]; then
+  # A directory/fifo/device at the destination is not a file
+  # to brand: refuse instead of blocking on a fifo. A symlink
+  # or regular file is removed first, then created with
+  # noclobber: `cat >` on a hardlinked destination would
+  # truncate the other link's file outside the tree, and a
+  # link planted after the rm must refuse, not be followed.
+  if [ -L "$1" ] || [ -f "$1" ]; then
     rm -f "$1"
-  fi
-  # A directory/fifo/device at the destination is not a file to
-  # brand: refuse instead of blocking on a fifo or failing
-  # halfway through the hook with earlier files already written
-  # is still possible, but never write through a special file.
-  if [ -e "$1" ] && [ ! -f "$1" ]; then
+  elif [ -e "$1" ]; then
     echo "branding hook: refusing non-regular destination $1" >&2
     exit 1
   fi
-  cat > "$1"
+  ( set -C; cat > "$1" )
 }
 write_plain "$ROOT/etc/os-release" <<'OSR'
 PRETTY_NAME="Crabby Linux (prototype, based on Debian)"
@@ -53,10 +71,7 @@ ISSUE
 # Console/network login banners + hostname file, so branding holds
 # even where the live boot parameters are not applied (installed
 # system, recovery shell, ssh). Honest prototype wording throughout.
-if [ -L "$ROOT/etc/issue.net" ]; then
-  rm -f "$ROOT/etc/issue.net"
-fi
-cp "$ROOT/etc/issue" "$ROOT/etc/issue.net"
+write_plain "$ROOT/etc/issue.net" < "$ROOT/etc/issue"
 write_plain "$ROOT/etc/motd" <<'MOTD'
 Welcome to Crabby Linux (prototype, based on Debian trixie).
 First-boot setup runs once per home; re-run it by removing

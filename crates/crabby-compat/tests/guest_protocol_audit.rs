@@ -195,7 +195,7 @@ fn seed_messages() -> Vec<AgentMessage> {
         },
         AgentMessage::Hello {
             version: PROTOCOL_VERSION,
-            agent_name: String::new(),
+            agent_name: "a".into(),
             caps: 0,
         },
         AgentMessage::HelloAck {
@@ -263,7 +263,7 @@ fn seed_messages() -> Vec<AgentMessage> {
             guest_to_host: false,
             name: "n".repeat(128), // exactly MAX_NAME_BYTES
             size: MAX_FILE_BYTES,
-            sha256: [0; 32],
+            sha256: [0x5A; 32],
         },
         AgentMessage::FileAccept { transfer_id: 1 },
         AgentMessage::FileChunk {

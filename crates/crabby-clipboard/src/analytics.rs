@@ -23,7 +23,9 @@
 //! in the future or before the epoch are bucketed, never
 //! subtracted blindly; no slicing at non-char boundaries.
 
-use crate::model::{classify, looks_sensitive, Entry, EntryKind, History, Source};
+use crate::model::{
+    classify, looks_sensitive, secret_key_strength, Entry, EntryKind, History, Source,
+};
 
 /// Entries considered by one analytics/audit/simulation run.
 /// Histories cap far below this in practice; the bound keeps
@@ -484,12 +486,24 @@ pub fn classify_deep(text: &str) -> Result<Classification, String> {
     // Entry-level classification still refuses sensitive
     // entries first, so the agent surface is unaffected.
     let exact = text.trim();
-    let exact_identifier = is_uuid(exact)
-        || is_mac(exact)
-        || date_shape(exact).is_some()
-        || (exact.starts_with('<') && exact.ends_with('>'))
+    // Bracketed structured shapes (JSON/XML/HTML/list)
+    // whose every segment is benign are also exempt:
+    // their markup alone trips the long-mixed-token rule
+    // (`<note><to>A</to></note>`). Wrapping a secret in
+    // braces/brackets/angle brackets (`{"api_key": …}`,
+    // `[password = …]`, `{ghp_…}`) must not bypass the
+    // refusal, so any segment naming a secret or itself
+    // looking sensitive cancels the exemption.
+    let bracketed = (exact.starts_with('<') && exact.ends_with('>'))
         || (exact.starts_with('{') && exact.ends_with('}'))
         || (exact.starts_with('[') && exact.ends_with(']'));
+    let bracketed_benign = bracketed
+        && exact
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|segment| !segment.is_empty())
+            .all(|segment| secret_key_strength(segment).is_none() && !looks_sensitive(segment));
+    let exact_identifier =
+        is_uuid(exact) || is_mac(exact) || date_shape(exact).is_some() || bracketed_benign;
     if !exact_identifier && looks_sensitive(text) {
         return Err("refused: sensitive-looking text is not classified".into());
     }
@@ -946,7 +960,10 @@ pub fn usage_analytics(history: &History, now_unix: i64) -> UsageAnalytics {
                 stale_unpinned += 1;
             }
         }
-        let day_start = entry.created_unix.div_euclid(SECS_PER_DAY) * SECS_PER_DAY;
+        let day_start = entry
+            .created_unix
+            .div_euclid(SECS_PER_DAY)
+            .saturating_mul(SECS_PER_DAY);
         match per_day.iter_mut().find(|(d, _, _)| *d == day_start) {
             Some((_, n, b)) => {
                 *n += 1;
@@ -954,7 +971,7 @@ pub fn usage_analytics(history: &History, now_unix: i64) -> UsageAnalytics {
             }
             None => per_day.push((day_start, 1, entry.text.len())),
         }
-        let hour_start = entry.created_unix.div_euclid(3600) * 3600;
+        let hour_start = entry.created_unix.div_euclid(3600).saturating_mul(3600);
         match per_hour.iter_mut().find(|(h, _)| *h == hour_start) {
             Some((_, n)) => *n += 1,
             None => per_hour.push((hour_start, 1)),
@@ -1001,7 +1018,7 @@ pub fn usage_analytics(history: &History, now_unix: i64) -> UsageAnalytics {
         let first = per_day[0].0;
         let xs: Vec<f64> = per_day
             .iter()
-            .map(|(d, _, _)| (d - first) as f64 / SECS_PER_DAY as f64)
+            .map(|(d, _, _)| d.saturating_sub(first) as f64 / SECS_PER_DAY as f64)
             .collect();
         let ys: Vec<f64> = per_day.iter().map(|(_, n, _)| *n as f64).collect();
         let n = xs.len() as f64;

@@ -36,7 +36,11 @@ pub struct DaemonSpec {
 
 fn argv_safe_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
-    p.is_absolute() && !s.contains([',', '\n', '\r']) && !s.chars().any(|c| c.is_control())
+    p.is_absolute()
+        && !s.contains([',', '\n', '\r'])
+        && !s
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
 }
 
 /// Parse and validate one planned daemon argv. Only the exact
@@ -650,5 +654,24 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("did not create"), "{err}");
         assert!(!socket.exists());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_daemon_socket_format_chars_refused() {
+        let shared = std::env::temp_dir();
+        let argv: Vec<String> = vec![
+            "virtiofsd".into(),
+            format!("--socket-path={}/evil\u{202e}.sock", shared.display()),
+            format!("--shared-dir={}", shared.display()),
+            "--cache=auto".into(),
+        ];
+        assert!(
+            parse_daemon_argv(&argv).is_err(),
+            "format-char daemon socket accepted"
+        );
     }
 }

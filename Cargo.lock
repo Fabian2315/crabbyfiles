@@ -589,6 +589,7 @@ dependencies = [
 name = "crabby-shell"
 version = "0.2.0"
 dependencies = [
+ "crabby-calendar",
  "crabby-quicksettings",
  "crabby-suite-ui",
  "crabby-text",
@@ -863,6 +864,7 @@ version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "blake2",
  "chacha20poly1305",
  "curve25519-dalek",
  "ed25519-dalek",

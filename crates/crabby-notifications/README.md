@@ -147,6 +147,21 @@ Mouse wheel scrolls lists.
 - Unknown apps are allowed on first post (OS convention) and
   appear in Apps to be tightened. This is separate from the
   agent API, which is deny-by-default.
+- Silenced notifications (focus / DND / quiet hours /
+  banners-off) also queue into a bounded, title-only digest
+  (`src/digest.rs`): policy interval (default 1h), flush
+  threshold (20) and max age (7d), per-app/total caps with
+  oldest-non-critical eviction, grouped summary rendering
+  (critical groups first, repeat counts, bounded body, no
+  body text ever). Handling the live item (read, dismiss,
+  action, clear, expiry) removes it from the digest;
+  transient items never queue. The queue and policy persist
+  in the shared store (`digestcfg`/`digest` lines, older
+  binaries skip them) and three-way merge with deletion
+  winning and policy conflicts resolving restrictively.
+  This is the center-side queue for its own store; the shell
+  crate's scheduled-digest planner is a separate surface and
+  the two are not unified yet.
 
 ## Semantic agent API
 
@@ -192,8 +207,21 @@ library facade, not a network endpoint.
   casual impersonation and privilege inheritance, it does
   not prove provenance.
 - No sound engine yet, so there are no per-app sound settings.
-- Quiet-hours/schedule clock uses a fixed local UTC offset
-  (env / system `date`, `--offset-min` override); there is no
-  timezone database, so DST transitions are not applied.
+- The digest model is not yet driven by the GUI: nothing
+  calls `take_due_digest` on a timer or banners the summary,
+  there is no per-app digest opt-out (global policy only),
+  and no agent verb exposes it yet.
+- Quiet-hours/schedule clock is DST-aware (`src/tz.rs`):
+  pure-Rust TZif v1-v4 reader + POSIX footer rules over the
+  host zoneinfo, resolved `--tz NAME` > `--offset-min` >
+  `CRABBY_TZ_OFFSET_SECS` > `TZ` (name or POSIX rule) >
+  `/etc/localtime` > fixed offset from system `date`. The
+  GUI/D-Bus/post paths re-evaluate the offset every tick /
+  post, so a DST transition applies without a restart.
+  Limits: no bundled tzdata (hosts without zoneinfo files,
+  e.g. stock Windows, fall back to the fixed offset unless
+  `TZ` carries a POSIX rule), leap seconds are validated
+  but not applied, and a POSIX DST name without start/end
+  rules is refused rather than guessed.
 
 See `docs/NOTIFICATIONS.md` for the full design.
