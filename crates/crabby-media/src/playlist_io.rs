@@ -960,7 +960,11 @@ fn xml_unescape(s: &str) -> String {
     while let Some(idx) = rest.find('&') {
         out.push_str(&rest[..idx]);
         let tail = &rest[idx..];
-        let Some(end) = tail.find(';').filter(|&e| e <= 12) else {
+        // Search only the entity window: scanning for ';'
+        // to end-of-string per '&' made a bare-ampersand
+        // flood quadratic in the playlist byte cap.
+        let window = &tail[..tail.len().min(13)];
+        let Some(end) = window.find(';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -2331,5 +2335,40 @@ mod acceptance_tests {
         let parsed = parse_m3u("#EXTM3U\nhttps://example.invalid/live.mp3\n");
         assert!(parsed.entries[0].is_remote());
         assert_eq!(parsed.entries[0].local_path(base), None);
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    #[test]
+    fn proof218b_xspf_ampersand_flood_is_linear() {
+        // Entity decoding searched for ';' to end-of-string
+        // per '&': a location full of bare ampersands (no
+        // ';' anywhere) was quadratic in the 8 MiB cap.
+        let mut text =
+            String::from("<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track><location>");
+        text.push_str(&"&".repeat(300_000));
+        text.push_str("</location></track></trackList></playlist>");
+        let start = std::time::Instant::now();
+        let parsed = parse_xspf(&text);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "ampersand flood took {elapsed:?}"
+        );
+        // Overlong location: skipped and counted, not kept.
+        assert!(parsed.entries.is_empty());
+        assert_eq!(parsed.skipped_lines, 1);
+        // Real entities still decode.
+        let parsed = parse_xspf(
+            "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track>\
+             <location>a&amp;b.mp3</location><title>&#65;&#x42;</title>\
+             </track></trackList></playlist>",
+        );
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].location, "a&b.mp3");
+        assert_eq!(parsed.entries[0].title.as_deref(), Some("AB"));
     }
 }

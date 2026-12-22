@@ -470,22 +470,11 @@ fn id3_skip_description(encoding: u8, body: &[u8], start: usize) -> Option<usize
 }
 
 fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
-    if head.len() < 10 {
-        return None;
-    }
-    let version = head[3];
-    if !(3..=4).contains(&version) {
-        // ID3v2.2 frames use 6-byte headers and 3-char ids
-        // (ULT/SLT); parsing them with the v2.3+ layout
-        // invents frames from payload bytes. Not extracted
-        // rather than extracted wrong.
-        return None;
-    }
-    let tag_size = ((head[6] as usize & 0x7f) << 21)
-        | ((head[7] as usize & 0x7f) << 14)
-        | ((head[8] as usize & 0x7f) << 7)
-        | (head[9] as usize & 0x7f);
-    let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+    // Shared guard: v2.2/unknown majors, unsynchronisation
+    // or extended-header layouts, reserved header flags,
+    // and non-syncsafe sizes are not extracted rather than
+    // extracted wrong (see track::id3_tag_frames).
+    let (version, tag) = crate::track::id3_tag_frames(head)?;
     let mut unsynced: Option<Lyrics> = None;
     let mut at = 0usize;
     while at + 10 <= tag.len() {
@@ -493,18 +482,13 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         if id[0] == 0 {
             break;
         }
-        let size = if version >= 4 {
-            ((tag[at + 4] as usize & 0x7f) << 21)
-                | ((tag[at + 5] as usize & 0x7f) << 14)
-                | ((tag[at + 6] as usize & 0x7f) << 7)
-                | (tag[at + 7] as usize & 0x7f)
-        } else {
-            u32::from_be_bytes(tag[at + 4..at + 8].try_into().ok()?) as usize
+        let Some(size) = crate::track::id3_frame_size(version, &tag[at + 4..at + 8]) else {
+            break;
         };
         let Some(body) = tag.get(at + 10..at + 10 + size) else {
             break;
         };
-        if id == b"SYLT" && body.len() > 6 {
+        if id == b"SYLT" && body.len() > 6 && crate::track::id3_frame_body_plain(tag[at + 9]) {
             // encoding, language(3), timestamp format,
             // content type, description, then
             // (text, u32 timestamp) entries. An unknown
@@ -570,7 +554,11 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                 }
             }
         }
-        if id == b"USLT" && body.len() > 4 && unsynced.is_none() {
+        if id == b"USLT"
+            && body.len() > 4
+            && unsynced.is_none()
+            && crate::track::id3_frame_body_plain(tag[at + 9])
+        {
             let encoding = body[0];
             if let Some(start) = id3_skip_description(encoding, body, 4) {
                 let (text, capped) = id3_text(encoding, &body[start..]);
@@ -1183,5 +1171,66 @@ mod proof178_tests {
         assert_eq!(l.title.as_deref(), Some("Song"));
         assert_eq!(l.offset_ms, 1000);
         assert_eq!(l.lines[0].at_secs, Some(11.0));
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    fn id3_uslt(version: u8, header_flags: u8, frame_format_flags: u8) -> Vec<u8> {
+        let mut body = vec![3u8];
+        body.extend_from_slice(b"eng\0");
+        body.extend_from_slice(b"hello lyric");
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"USLT");
+        if version >= 4 {
+            let size = body.len();
+            tag.extend_from_slice(&[
+                ((size >> 21) & 0x7f) as u8,
+                ((size >> 14) & 0x7f) as u8,
+                ((size >> 7) & 0x7f) as u8,
+                (size & 0x7f) as u8,
+            ]);
+        } else {
+            tag.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        tag.extend_from_slice(&[0, frame_format_flags]);
+        tag.extend_from_slice(&body);
+        let mut head = b"ID3".to_vec();
+        head.extend_from_slice(&[version, 0, header_flags]);
+        let total = tag.len();
+        head.extend_from_slice(&[
+            ((total >> 21) & 0x7f) as u8,
+            ((total >> 14) & 0x7f) as u8,
+            ((total >> 7) & 0x7f) as u8,
+            (total & 0x7f) as u8,
+        ]);
+        head.extend_from_slice(&tag);
+        head
+    }
+
+    #[test]
+    fn proof218b_id3_lyrics_refuse_unreadable_layouts() {
+        // Honest tag still extracts.
+        let lyrics = embedded_from_bytes(&id3_uslt(3, 0, 0)).unwrap();
+        assert_eq!(lyrics.lines[0].text, "hello lyric");
+        // Unsynchronisation / extended-header layouts and
+        // compressed/encrypted/grouped frames are not the
+        // plain layout parsed here: no invented lyrics.
+        for (version, header_flags, format) in [
+            (3u8, 0x80u8, 0u8),
+            (3, 0x40, 0),
+            (3, 0x01, 0),
+            (3, 0, 0x80),
+            (3, 0, 0x40),
+            (4, 0, 0x08),
+            (4, 0, 0x02),
+        ] {
+            assert!(
+                embedded_from_bytes(&id3_uslt(version, header_flags, format)).is_none(),
+                "v{version} header {header_flags:#04x} format {format:#04x}"
+            );
+        }
     }
 }
