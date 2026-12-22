@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Settings: display scaling + accessibility propagation depth (2026-12-21)
+- Display scale model completed: named presets 100/125/150/175/200%
+  (slider steps no longer carry a 0 sentinel), exact integer
+  edge-based logical/physical conversion (half away from zero;
+  adjacent windows share physical edges at fractional scales),
+  DPI per preset, hostile stored percents clamped for geometry
+  while validation still reports them, 175% recommendation tier.
+- Mixed-DPI window placement: monitor ownership by largest
+  overlap (primary tie-break, nearest-centre rescue for stranded
+  windows), move-between-monitors preserving logical size and
+  relative position, clamp-inside with title-bar pinning for
+  oversized windows, physical/logical rect conversion and
+  scale-change suggested rects. Display config parse hardened:
+  duplicate keys first-wins, BOM, canonical monitor ids, monitor
+  cap, position clamp + validation bound, NaN gamma refused.
+- Accessibility: high-contrast palettes now replace every theme
+  token (pressed/accent states, focus ring, divider, disabled
+  text, shadow previously leaked from the base theme); reduced
+  transparency opaque-ifies pressed/divider; host-side flips
+  (OS high contrast / reduce motion / text scale) propagate via
+  a resolved-settings diff instead of reporting "no change";
+  high contrast forces an always-visible >=2px focus ring;
+  host text-scale 0 means "no report"; follow-system config is
+  line-order independent. AI-assisted (Muse, chief lane 5).
+  Honest limits: model-level only — real Windows per-monitor-v2
+  and Wayland fractional-scale hardware proof still owed.
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
