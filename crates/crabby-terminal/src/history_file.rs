@@ -705,7 +705,11 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
                 if !entry.paths.is_empty() {
                     out.push_str("  paths:\n");
                     for path in &entry.paths {
-                        out.push_str(&format!("    - {}\n", path.replace('\\', "\\\\")));
+                        // Escape newlines too: a path carrying
+                        // one injected whole `- cmd:` records
+                        // into the exported file (proof round 6).
+                        let escaped = path.replace('\\', "\\\\").replace('\n', "\\n");
+                        out.push_str(&format!("    - {escaped}\n"));
                     }
                 }
             }

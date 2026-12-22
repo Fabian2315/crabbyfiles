@@ -84,10 +84,10 @@ pub fn best_file_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
         "STRING",
         "TEXT",
     ] {
-        if let Some(found) = offered
-            .iter()
-            .find(|o| o.split(';').next().unwrap_or("").trim() == want)
-        {
+        // Exact target identity: a padded or parameter-carrying
+        // second spelling is a different atom, and interpreting
+        // its payload as the canonical target is a false claim.
+        if let Some(found) = offered.iter().find(|&&o| o == want) {
             return Some(found);
         }
     }
@@ -121,7 +121,19 @@ pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
     out.extend_from_slice(&[0; 12]);
     out.extend_from_slice(&1i32.to_le_bytes()); // fWide
     for path in paths.iter().take(crate::dnd::MAX_DROP_PATHS) {
-        for unit in path.display().to_string().encode_utf16() {
+        // Skip identities a strict receiver drops or rewrites:
+        // non-UTF-8 (lossy display), control/format chars, and
+        // paths past the decoder's per-path cap.
+        let Some(text) = path.to_str() else { continue };
+        if text.is_empty()
+            || text.encode_utf16().count() > 32_768
+            || text
+                .chars()
+                .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+        {
+            continue;
+        }
+        for unit in text.encode_utf16() {
             out.extend_from_slice(&unit.to_le_bytes());
         }
         out.extend_from_slice(&[0, 0]);
@@ -137,35 +149,90 @@ pub fn decode_cf_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
         return out;
     }
     let offset = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    if offset < 20 {
+        return out; // body must not reinterpret the header
+    }
     let wide = i32::from_le_bytes(data[16..20].try_into().unwrap()) != 0;
     let Some(body) = data.get(offset..) else {
         return out;
     };
+    // The list must end with an empty entry and carry nothing but
+    // NUL padding after it: a truncated list must not paste as if
+    // complete (parity with windows_drag::decode_cf_hdrop).
+    let clean = |text: &str| {
+        !text
+            .chars()
+            .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+    };
     if wide {
+        if body.len() % 2 != 0 {
+            return Vec::new();
+        }
         let mut current: Vec<u16> = Vec::new();
+        let mut oversize = false;
+        let mut terminated = false;
         for pair in body.chunks_exact(2) {
             let unit = u16::from_le_bytes([pair[0], pair[1]]);
+            if terminated {
+                if unit != 0 {
+                    return Vec::new(); // garbage after terminator
+                }
+                continue;
+            }
             if unit == 0 {
-                if current.is_empty() {
-                    break;
+                if current.is_empty() && !oversize {
+                    terminated = true;
+                    continue;
                 }
-                out.push(PathBuf::from(String::from_utf16_lossy(&current)));
+                // Oversize paths are dropped whole (truncation
+                // would name a different file); lone surrogates
+                // are dropped, not lossily rewritten with FFFD.
+                if !oversize && out.len() < crate::dnd::MAX_DROP_PATHS {
+                    if let Ok(text) = String::from_utf16(&current) {
+                        if clean(&text) {
+                            out.push(PathBuf::from(text));
+                        }
+                    }
+                }
                 current.clear();
-                if out.len() >= crate::dnd::MAX_DROP_PATHS {
-                    break;
-                }
-            } else if current.len() <= 32_768 {
+                oversize = false;
+            } else if current.len() < 32_768 {
                 current.push(unit);
+            } else {
+                oversize = true;
             }
         }
+        if !terminated {
+            return Vec::new();
+        }
     } else {
+        // Empty entry = double NUL (a lone trailing NUL only ends
+        // the last path); a single NUL alone is the empty list.
+        if body.is_empty() || (body != [0] && !body.ends_with(&[0, 0])) {
+            return Vec::new();
+        }
+        let mut terminated = false;
         for chunk in body.split(|&b| b == 0) {
-            if chunk.is_empty() || out.len() >= crate::dnd::MAX_DROP_PATHS {
-                break;
+            if terminated {
+                if !chunk.is_empty() {
+                    return Vec::new(); // garbage after terminator
+                }
+                continue;
             }
-            if chunk.len() <= 32_768 {
-                out.push(PathBuf::from(String::from_utf8_lossy(chunk).into_owned()));
+            if chunk.is_empty() {
+                terminated = true;
+                continue;
             }
+            if chunk.len() <= 32_768 && out.len() < crate::dnd::MAX_DROP_PATHS {
+                if let Ok(text) = std::str::from_utf8(chunk) {
+                    if clean(text) {
+                        out.push(PathBuf::from(text));
+                    }
+                }
+            }
+        }
+        if !terminated {
+            return Vec::new();
         }
     }
     out
@@ -304,12 +371,14 @@ impl OwnedClipboard {
         if target == "TARGETS" {
             return None;
         }
-        let essence = target.split(';').next().unwrap_or("").trim();
+        // Exact match only: essence matching served UTF-8 bytes
+        // under a foreign-charset claim (text/plain;charset=
+        // iso-8859-1) and under padded second spellings. Both
+        // text/plain and text/plain;charset=utf-8 are owned
+        // entries, so no aliasing is needed.
         self.entries
             .iter()
-            .find(|(name, _)| {
-                name.split(';').next().unwrap_or("").trim() == essence || *name == target
-            })
+            .find(|(name, _)| *name == target)
             .map(|(_, bytes)| bytes.clone())
     }
 }
@@ -537,10 +606,17 @@ mod tests {
     #[test]
     fn owned_files_multi_target() {
         let mut c = OwnedClipboard::new();
+        #[cfg(not(windows))]
         let paths = vec![
             PathBuf::from("/tmp/a b.txt"),
             PathBuf::from("relative.txt"),
             PathBuf::from("/tmp/c.txt"),
+        ];
+        #[cfg(windows)]
+        let paths = vec![
+            PathBuf::from(r"C:\tmp\a b.txt"),
+            PathBuf::from("relative.txt"),
+            PathBuf::from(r"C:\tmp\c.txt"),
         ];
         assert!(c.set_files(&paths, true));
         assert_eq!(c.files().map(|(p, cut)| (p.len(), cut)), Some((2, true)));
@@ -551,11 +627,25 @@ mod tests {
         assert!(targets.contains(&CRABBY_CLIP_TARGET));
         // Cut rides the GNOME target; plain text is plain paths.
         let gnome = String::from_utf8(c.serve(GNOME_COPIED_FILES).unwrap()).unwrap();
-        assert!(gnome.starts_with("cut\nfile:///tmp/a%20b.txt"), "{gnome}");
-        assert_eq!(
-            c.serve("UTF8_STRING"),
-            Some(b"/tmp/a b.txt\n/tmp/c.txt".to_vec())
-        );
+        #[cfg(not(windows))]
+        {
+            assert!(gnome.starts_with("cut\nfile:///tmp/a%20b.txt"), "{gnome}");
+            assert_eq!(
+                c.serve("UTF8_STRING"),
+                Some(b"/tmp/a b.txt\n/tmp/c.txt".to_vec())
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                gnome.starts_with("cut\nfile:///C:/tmp/a%20b.txt"),
+                "{gnome}"
+            );
+            assert_eq!(
+                c.serve("UTF8_STRING"),
+                Some(b"C:\\tmp\\a b.txt\nC:\\tmp\\c.txt".to_vec())
+            );
+        }
         let marker = String::from_utf8(c.serve(CRABBY_CLIP_TARGET).unwrap()).unwrap();
         assert!(marker.starts_with("crabbyfiles-clipboard-v1:cut\n"));
         assert!(c.serve("image/png").is_none());
@@ -581,5 +671,122 @@ mod tests {
         assert_eq!(decode_cf_hdrop_paths(&bytes), paths);
         assert!(decode_cf_hdrop_paths(&[0; 4]).is_empty());
         assert!(decode_cf_hdrop_paths(&bytes[..24]).len() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    fn hdrop(offset: u32, wide: bool, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&offset.to_le_bytes());
+        v.extend_from_slice(&[0; 12]);
+        v.extend_from_slice(&(wide as i32).to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+    #[test]
+    fn proof40_hdrop_header_offset_truncation_and_lossy_refused() {
+        // Offset inside the 20-byte header reinterprets header as paths.
+        assert!(decode_cf_hdrop_paths(&hdrop(4, false, b"/etc/passwd\0\0")).is_empty());
+        // Oversize wide path dropped whole, never truncated to a
+        // different (existing) file identity.
+        let mut body = Vec::new();
+        for _ in 0..40_000 {
+            body.extend_from_slice(&('a' as u16).to_le_bytes());
+        }
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(decode_cf_hdrop_paths(&hdrop(20, true, &body)).is_empty());
+        // Lone surrogate / invalid UTF-8 identities dropped, not FFFD.
+        let body = [0x00, 0xD8, 0, 0, 0, 0];
+        assert!(decode_cf_hdrop_paths(&hdrop(20, true, &body)).is_empty());
+        assert!(decode_cf_hdrop_paths(&hdrop(20, false, b"/tmp/\xff\0\0")).is_empty());
+        assert_eq!(
+            decode_cf_hdrop_paths(&hdrop(20, false, b"/tmp/a\0\0")),
+            vec![PathBuf::from("/tmp/a")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof52_tests {
+    use super::*;
+    fn hdrop(wide: bool, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&20u32.to_le_bytes());
+        v.extend_from_slice(&[0; 12]);
+        v.extend_from_slice(&(wide as i32).to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+    fn wide_body(paths: &[&str], terminate: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in paths {
+            for u in p.encode_utf16() {
+                body.extend_from_slice(&u.to_le_bytes());
+            }
+            body.extend_from_slice(&[0, 0]);
+        }
+        if terminate {
+            body.extend_from_slice(&[0, 0]);
+        }
+        body
+    }
+    #[test]
+    fn proof52_hdrop_truncated_or_dirty_list_refused() {
+        // No final empty entry: a truncated list must not paste as
+        // if complete (parity with windows_drag decode_cf_hdrop).
+        assert!(decode_cf_hdrop_paths(&hdrop(true, &wide_body(&["C:\\a"], false))).is_empty());
+        assert!(decode_cf_hdrop_paths(&hdrop(false, b"/tmp/a\0")).is_empty());
+        // Odd trailing byte / garbage after the terminator.
+        let mut body = wide_body(&["C:\\a"], true);
+        body.push(0x41);
+        assert!(decode_cf_hdrop_paths(&hdrop(true, &body)).is_empty());
+        let mut body = wide_body(&["C:\\a"], true);
+        body.extend_from_slice(&wide_body(&["C:\\b"], true));
+        assert!(decode_cf_hdrop_paths(&hdrop(true, &body)).is_empty());
+        // Control/format characters never reach file operations.
+        assert!(decode_cf_hdrop_paths(&hdrop(true, &wide_body(&["C:\\a\nb"], true))).is_empty());
+        assert!(
+            decode_cf_hdrop_paths(&hdrop(true, &wide_body(&["C:\\\u{202e}evil"], true))).is_empty()
+        );
+        assert!(decode_cf_hdrop_paths(&hdrop(false, b"/tmp/a\tb\0\0")).is_empty());
+        // Well-formed still decodes.
+        assert_eq!(
+            decode_cf_hdrop_paths(&hdrop(true, &wide_body(&["C:\\a"], true))),
+            vec![PathBuf::from("C:\\a")]
+        );
+    }
+    #[test]
+    fn proof52_encode_hdrop_skips_unroundtrippable_paths() {
+        let ok = PathBuf::from("C:\\ok");
+        let paths = vec![
+            PathBuf::from("C:\\a\nb"),
+            PathBuf::from("C:\\\u{202e}evil"),
+            PathBuf::from("x".repeat(40_000)),
+            ok.clone(),
+        ];
+        assert_eq!(decode_cf_hdrop_paths(&encode_cf_hdrop(&paths)), vec![ok]);
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_clipboard_target_exact_identity() {
+        let mut c = OwnedClipboard::new();
+        c.set("hello".into());
+        // Exact offered targets still serve.
+        assert_eq!(c.serve("text/plain"), Some(b"hello".to_vec()));
+        assert_eq!(c.serve("text/plain;charset=utf-8"), Some(b"hello".to_vec()));
+        // Essence matching served UTF-8 bytes under a foreign
+        // charset claim and under padded second spellings.
+        assert_eq!(c.serve("text/plain;charset=iso-8859-1"), None);
+        assert_eq!(c.serve(" text/plain "), None);
+        assert_eq!(c.serve("text/plain;"), None);
+        assert_eq!(best_file_target(&[" text/uri-list"]), None);
+        assert_eq!(best_file_target(&["text/uri-list;charset=utf-8"]), None);
+        assert_eq!(best_file_target(&["text/uri-list"]), Some("text/uri-list"));
     }
 }

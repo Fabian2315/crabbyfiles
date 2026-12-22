@@ -254,9 +254,25 @@ impl Document {
     /// Display label for a page (`/PageLabels`, else the
     /// physical 1-based number).
     pub fn page_label(&self, index: usize) -> String {
-        crate::scan::page_labels(&self.scan.page_label_ranges, self.page_count())
-            .get(index)
-            .cloned()
+        // Compute the one label instead of building every
+        // page's label: callers loop this per page
+        // (list_pages, export_text, outline rows), so the
+        // whole-vector build made them quadratic in page
+        // count. Semantics mirror scan::page_labels
+        // (empty label falls back to physical numbering).
+        if index >= self.page_count() {
+            // saturating: page_label(usize::MAX) panicked on
+            // index + 1.
+            return index.saturating_add(1).to_string();
+        }
+        // Scan output is sorted/deduped by start_page, so
+        // binary-search it directly.
+        let ranges = &self.scan.page_label_ranges;
+        let idx = ranges.partition_point(|r| r.start_page <= index);
+        let range = idx.checked_sub(1).map(|i| &ranges[i]);
+        range
+            .map(|r| r.label(index))
+            .filter(|l| !l.is_empty())
             .unwrap_or_else(|| (index + 1).to_string())
     }
 
@@ -686,18 +702,66 @@ pub fn safe_attachment_name(name: &str) -> String {
     let cleaned: String = base
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            // Bidi/format spoofing chars (U+202E and friends)
+            // reorder the displayed name/extension.
+            let spoofing_format = matches!(c,
+        '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+        | '\u{feff}');
+            if c.is_control()
+                || spoofing_format
+                || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            {
                 '_'
             } else {
                 c
             }
         })
         .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    // Trailing dots/spaces are stripped by Windows, which
+    // would silently rename the saved file (and can turn
+    // "name.txt..." into a different name than reported).
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim()
+        .trim_end_matches(['.', ' ']);
     if trimmed.is_empty() {
-        "attachment".to_string()
+        return "attachment".to_string();
+    }
+    // Cap by bytes, not chars: 200 multibyte chars can
+    // exceed the 255-byte filename limit and fail the save.
+    let mut out = String::new();
+    for c in trimmed.chars().take(200) {
+        if out.len() + c.len_utf8() > 200 {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim_end_matches(['.', ' ']).to_string();
+    if out.is_empty() {
+        return "attachment".to_string();
+    }
+    // Windows reserved device names (with or without an
+    // extension) cannot be created there; prefix instead
+    // of handing back a name the save will refuse.
+    // "CON .txt": Windows strips the stem's trailing
+    // space, so the reserved check must too.
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or(&out)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+        "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+        "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        format!("_{out}")
     } else {
-        trimmed.chars().take(200).collect()
+        out
     }
 }
 
@@ -1533,5 +1597,50 @@ mod tests {
             safe_attachment_name("report (final).pdf"),
             "report (final).pdf"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_page_label_huge_index_does_not_panic() {
+        let doc = Document::sample();
+        let label = doc.page_label(usize::MAX);
+        assert!(!label.is_empty());
+    }
+
+    #[test]
+    fn proof19_safe_attachment_name_reserved_trailing_and_bytes() {
+        assert_ne!(
+            safe_attachment_name("CON.txt").to_ascii_uppercase(),
+            "CON.TXT"
+        );
+        assert_ne!(safe_attachment_name("nul").to_ascii_uppercase(), "NUL");
+        let trailing = safe_attachment_name("report.txt...   ");
+        assert!(
+            !trailing.ends_with('.') && !trailing.ends_with(' '),
+            "{trailing:?}"
+        );
+        let wide = safe_attachment_name(&"é".repeat(200));
+        assert!(
+            wide.len() <= 255,
+            "filename {} bytes exceeds filesystem limit",
+            wide.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_attachment_name_spoofing_and_reserved() {
+        let spoof = safe_attachment_name("report\u{202e}fdp.exe");
+        assert!(!spoof.contains('\u{202e}'), "{spoof:?}");
+        assert_eq!(safe_attachment_name("CONIN$.txt"), "_CONIN$.txt");
+        assert_eq!(safe_attachment_name("COM0.txt"), "_COM0.txt");
+        assert_eq!(safe_attachment_name("CON .txt"), "_CON .txt");
     }
 }

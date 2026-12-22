@@ -499,6 +499,16 @@ fn scan_refs(body: &[u8], mut f: impl FnMut(u32, (usize, usize))) {
     let mut i = 0usize;
     while i < body.len() {
         match body[i] {
+            b'/' => {
+                // Name token: consume it whole. `/stream` is a
+                // name, not the stream keyword, and `/3 0 R`
+                // is a name `3` followed by numbers, not a
+                // reference to rewrite.
+                i += 1;
+                while i < body.len() && !is_delimiter(body[i]) {
+                    i += 1;
+                }
+            }
             b'(' => i = skip_literal_string(body, i),
             b'<' if body.get(i + 1) == Some(&b'<') => i += 2,
             b'<' => {
@@ -648,6 +658,13 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
     if page_count == 0 {
         return err("document has no pages");
     }
+    // A range typed in a dialog is short (same cap as the
+    // print range): a flood must not be split/trimmed term
+    // by term, and errors must not echo unbounded input.
+    const MAX_RANGE_TEXT: usize = 8192;
+    if text.len() > MAX_RANGE_TEXT {
+        return err("page range is too long");
+    }
     let mut groups = Vec::new();
     // Aggregate selected pages across all groups: per-group
     // and per-output caps alone still allow 1000 groups of
@@ -666,13 +683,13 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
             let a: usize = a
                 .trim()
                 .parse()
-                .map_err(|_| MergeError(format!("bad page range {term:?}")))?;
+                .map_err(|_| MergeError("bad page range".into()))?;
             let b: usize = b
                 .trim()
                 .parse()
-                .map_err(|_| MergeError(format!("bad page range {term:?}")))?;
+                .map_err(|_| MergeError("bad page range".into()))?;
             if a == 0 || b == 0 || a > page_count || b > page_count {
-                return err(format!("page range {term:?} outside 1..={page_count}"));
+                return err(format!("page range outside 1..={page_count}"));
             }
             let count = a.abs_diff(b) + 1;
             total_selected = total_selected.saturating_add(count);
@@ -689,7 +706,7 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
         } else {
             let p: usize = term
                 .parse()
-                .map_err(|_| MergeError(format!("bad page number {term:?}")))?;
+                .map_err(|_| MergeError("bad page number".into()))?;
             if p == 0 || p > page_count {
                 return err(format!("page {p} outside 1..={page_count}"));
             }
@@ -914,5 +931,36 @@ mod proof13_tests {
         let data = b"%PDF-1.7\n5 0 obj\n<< /A 1 >> % endobj stream\nendobj\n";
         let raw = raw_objects(data);
         assert!(String::from_utf8_lossy(&raw[&5]).contains("/A 1"));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_split_range_text_and_error_echo_bounded() {
+        let err = parse_page_groups(&"x".repeat(100_000), 10).unwrap_err();
+        assert!(err.0.len() < 200, "error echoes input: {}", err.0.len());
+        let term = format!("{}-2", "9".repeat(5_000));
+        let err = parse_page_groups(&term, 10).unwrap_err();
+        assert!(err.0.len() < 200, "error echoes term: {}", err.0.len());
+        assert!(parse_page_groups(&"1,".repeat(10_000), 10).is_err());
+        assert_eq!(
+            parse_page_groups("1-3,5", 10).unwrap(),
+            vec![vec![0, 1, 2], vec![4]]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_name_tokens_are_not_refs_or_stream() {
+        let map: BTreeMap<u32, u32> = [(3, 9), (4, 10)].into_iter().collect();
+        let out = rewrite_refs(b"<< /X /3 0 R /Annots [4 0 R] >>", &map);
+        assert_eq!(out, b"<< /X /3 0 R /Annots [10 0 R] >>".to_vec());
+        let out = rewrite_refs(b"<< /X /stream\n/Annots [4 0 R] >>", &map);
+        assert_eq!(out, b"<< /X /stream\n/Annots [10 0 R] >>".to_vec());
     }
 }

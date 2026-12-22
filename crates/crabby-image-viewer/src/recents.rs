@@ -18,6 +18,12 @@ pub struct Recents {
 impl Recents {
     /// Record an opened photo (moves it to the front).
     pub fn record(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return; // an empty path is not a recent
+        }
+        // Forged state could hold an unbounded vec; cap
+        // before the retain scan, not after it.
+        self.paths.truncate(MAX_RECENTS);
         self.paths.retain(|p| p != &path);
         self.paths.insert(0, path);
         self.paths.truncate(MAX_RECENTS);
@@ -25,16 +31,79 @@ impl Recents {
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer recent photos\n");
-        for p in &self.paths {
-            for c in p.display().to_string().chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    c => out.push(c),
+        let mut written: Vec<&PathBuf> = Vec::new();
+        for p in self.paths.iter() {
+            if written.len() >= MAX_RECENTS {
+                break;
+            }
+            // Skip what the loader would drop or dedupe
+            // (empty/duplicate paths) so the persisted list
+            // matches the in-memory one, and stay inside the
+            // bounded-load cap: one forged huge path used to
+            // make the whole file unloadable.
+            if p.as_os_str().is_empty() || written.contains(&p) {
+                continue;
+            }
+            let mark = out.len();
+            // A path equal to the header line (or starting
+            // with '#') is escaped so the loader does not
+            // read it as the header/comment.
+            #[cfg(unix)]
+            let starts_hash = {
+                use std::os::unix::ffi::OsStrExt;
+                p.as_os_str().as_bytes().first() == Some(&b'#')
+            };
+            #[cfg(not(unix))]
+            let starts_hash = p.to_str().is_some_and(|s| s.starts_with('#'));
+            if starts_hash {
+                out.push('\\');
+            }
+            // display() mangled non-UTF8 names into U+FFFD,
+            // so the recent reopened a different (or no)
+            // file. Valid-UTF8 paths keep the readable form;
+            // other Unix paths round-trip byte-exact as
+            // \xNN escapes.
+            #[cfg(unix)]
+            let raw: Option<Vec<u8>> = {
+                use std::os::unix::ffi::OsStrExt;
+                let bytes = p.as_os_str().as_bytes();
+                if std::str::from_utf8(bytes).is_ok() {
+                    None
+                } else {
+                    Some(bytes.to_vec())
+                }
+            };
+            #[cfg(not(unix))]
+            let raw: Option<Vec<u8>> = None;
+            if let Some(bytes) = raw {
+                for &b in &bytes {
+                    match b {
+                        b'\\' => out.push_str("\\\\"),
+                        b'\n' => out.push_str("\\n"),
+                        b'\r' => out.push_str("\\r"),
+                        0x20..=0x7e => out.push(b as char),
+                        _ => out.push_str(&format!("\\x{b:02x}")),
+                    }
+                }
+            } else {
+                for c in p.display().to_string().chars() {
+                    match c {
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        c => out.push(c),
+                    }
                 }
             }
             out.push('\n');
+            if out.len() as u64 > crate::safeio::MAX_PREFS_BYTES {
+                // Skip this entry, not every later valid
+                // recent: one forged huge path dropped the
+                // rest of the list while save reported Ok.
+                out.truncate(mark);
+                continue;
+            }
+            written.push(p);
         }
         out
     }
@@ -49,21 +118,51 @@ impl Recents {
             if line.is_empty() || line == "# Crabby Image Viewer recent photos" {
                 continue;
             }
-            let mut s = String::new();
-            let mut chars = line.chars();
+            // Decode to bytes so \xNN escapes restore
+            // non-UTF8 Unix paths exactly; plain text is
+            // its own UTF-8 bytes.
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut chars = line.chars().peekable();
             while let Some(c) = chars.next() {
                 if c == '\\' {
                     match chars.next() {
-                        Some('n') => s.push('\n'),
-                        Some('r') => s.push('\r'),
-                        Some(other) => s.push(other),
-                        None => s.push('\\'),
+                        Some('n') => bytes.push(b'\n'),
+                        Some('r') => bytes.push(b'\r'),
+                        Some('x') => {
+                            // Peek, don't consume: an invalid
+                            // escape (`\xZZ`) used to eat the
+                            // following characters, mangling
+                            // the path instead of keeping it
+                            // literal.
+                            let mut probe = chars.clone();
+                            let hi = probe.next().and_then(|c| c.to_digit(16));
+                            let lo = probe.next().and_then(|c| c.to_digit(16));
+                            match (hi, lo) {
+                                (Some(hi), Some(lo)) => {
+                                    chars = probe;
+                                    bytes.push((hi * 16 + lo) as u8);
+                                }
+                                _ => bytes.extend_from_slice(b"\\x"),
+                            }
+                        }
+                        Some(other) => {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                        }
+                        None => bytes.push(b'\\'),
                     }
                 } else {
-                    s.push(c);
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 }
             }
-            let p = PathBuf::from(s);
+            #[cfg(unix)]
+            let p = {
+                use std::os::unix::ffi::OsStringExt;
+                PathBuf::from(std::ffi::OsString::from_vec(bytes))
+            };
+            #[cfg(not(unix))]
+            let p = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
             if !r.paths.contains(&p) {
                 r.paths.push(p);
             }

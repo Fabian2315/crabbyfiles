@@ -242,6 +242,7 @@ class Validator:
         self.require_binaries = require_binaries
         self.problems = []
         self.defines = {}
+        self.define_lines = {}
         self.sections = {}      # name -> [(lineno, line)]
         self.section_order = []
         self.build_outputs = []  # repo-relative target/release paths
@@ -254,6 +255,7 @@ class Validator:
     # -- parsing -------------------------------------------------
     def parse(self, text):
         current = None
+        conditional_depth = 0
         for lineno, line in logical_lines(text):
             stripped = line.strip()
             if current == "Code":
@@ -265,9 +267,34 @@ class Validator:
             if problem:
                 self.err(f"line {lineno}: {problem}: {stripped!r}")
             if stripped.startswith(("#ifexist", "#ifndef",
-                                     "#endif", "#error")):
+                                     "#ifdef")):
+                conditional_depth += 1
+                continue
+            if stripped.startswith("#endif"):
+                conditional_depth -= 1
+                if conditional_depth < 0:
+                    self.err(f"line {lineno}: #endif without a "
+                             "conditional")
+                    conditional_depth = 0
+                continue
+            if stripped.startswith("#error"):
                 # Inno preprocessor directives (stub-marker
                 # guard); presence pinned in check_setup.
+                continue
+            if stripped.startswith("#") and \
+                    not stripped.startswith("#define"):
+                self.err(f"line {lineno}: unsupported preprocessor "
+                         f"directive {stripped.split()[0]!r}")
+                continue
+            if conditional_depth:
+                # An entry/section/#define inside #ifexist is
+                # conditional in ISCC; counting it as
+                # unconditional shipped an installer missing
+                # the wrapped binary. Only the stub-marker
+                # #error guard may live inside a conditional.
+                self.err(f"line {lineno}: conditional entry "
+                         f"inside a preprocessor conditional: "
+                         f"{stripped!r}")
                 continue
             if stripped.startswith("#define"):
                 m = re.match(r'#define\s+([A-Za-z_]\w*)\s+(.+)$', stripped)
@@ -278,6 +305,7 @@ class Validator:
                 if name in self.defines:
                     self.err(f"line {lineno}: duplicate #define {name}")
                 self.defines[name] = value
+                self.define_lines[name] = lineno
                 continue
             if stripped.startswith("[") and stripped.endswith("]"):
                 current = stripped[1:-1]
@@ -293,6 +321,9 @@ class Validator:
                          f"{stripped!r}")
                 continue
             self.sections[current].append((lineno, stripped))
+        if conditional_depth:
+            self.err("unclosed preprocessor conditional "
+                     "(missing #endif)")
         for required in ("Setup", "Types", "Components", "Files"):
             if required not in self.sections:
                 self.err(f"missing required section [{required}]")
@@ -308,6 +339,15 @@ class Validator:
             if m.group(1) not in self.defines:
                 self.err(f"line {lineno}: unknown define "
                          f"{{#{m.group(1)}}}")
+                return value
+            if self.define_lines.get(m.group(1), 0) > lineno:
+                # ISCC's preprocessor is sequential: collecting
+                # every #define first let use-before-define
+                # resolve from a later definition.
+                self.err(f"line {lineno}: define "
+                         f"{{#{m.group(1)}}} used before its "
+                         f"#define on line "
+                         f"{self.define_lines[m.group(1)]}")
                 return value
             value = value[:m.start()] + self.defines[m.group(1)] + \
                 value[m.end():]

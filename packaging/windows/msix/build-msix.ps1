@@ -74,14 +74,15 @@ function Assert-PlainDirectory([string]$Path, [string]$What) {
 if ($StubBinary -and $BinaryPath) {
   throw "-StubBinary and -BinaryPath conflict: pass only one"
 }
-if ($IdentityName -notmatch '^[A-Za-z0-9][A-Za-z0-9.\-]{2,49}$') {
+if ($IdentityName -notmatch '^[A-Za-z0-9][A-Za-z0-9.\-]{1,48}[A-Za-z0-9]$' -or $IdentityName -match '\.\.') {
   throw "IdentityName '$IdentityName' invalid: 3-50 chars, letters/digits/period/hyphen (Partner Center identity name)"
 }
-if ($Publisher -notmatch '^CN=[A-Za-z0-9][A-Za-z0-9 .,\-_]{0,254}$') {
+if ($Publisher -notmatch '^CN=[A-Za-z0-9](?:[A-Za-z0-9 .,\-_]{0,253}[A-Za-z0-9])?$') {
   throw "Publisher '$Publisher' invalid: expected CN=<name or GUID> with no XML-special characters"
 }
 if ($PublisherDisplayName.Length -lt 1 -or $PublisherDisplayName.Length -gt 256 -or
-    $PublisherDisplayName -match '["<>&\p{Cc}]') {
+    $PublisherDisplayName -match '["<>&{}\p{Cc}]' -or
+    $PublisherDisplayName -ne $PublisherDisplayName.Trim()) {
   throw "PublisherDisplayName invalid: 1-256 chars, no XML-special or control characters"
 }
 if (-not $OutDir) { $OutDir = Join-Path $repo "dist\msix" }
@@ -93,13 +94,24 @@ if ($OutDir -match '^[A-Za-z]:\\?$' -or $OutDir -match '^\\\\[^\\]+\\[^\\]+\\?$'
 # --- Version: Store requires 4-part, major >= 1, revision = 0,
 # each part 0-65535 (MakeAppx rejects larger parts late).
 if (-not $Version) {
-  $cargo = Get-Content (Join-Path $repo "crates\app\Cargo.toml") -Raw
-  if ($cargo -notmatch 'version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') { throw "cannot read version from crates/app/Cargo.toml" }
-  $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3]
+  # Anchor to the [package] section: a version-looking string in a
+  # comment or a dependency table must not mask the real version.
+  $cargoVersion = $null; $inPackage = $false
+  foreach ($line in Get-Content (Join-Path $repo "crates\app\Cargo.toml")) {
+    if ($line -match '^\s*\[(.+)\]\s*(#.*)?$') {
+      $inPackage = ($Matches[1] -eq "package"); continue
+    }
+    if ($inPackage -and $line -match '^\s*version\s*=\s*"(\d{1,5})\.(\d{1,5})\.(\d{1,5})"\s*(#.*)?$') {
+      $cargoVersion = @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+      break
+    }
+  }
+  if (-not $cargoVersion) { throw "cannot read [package] version from crates/app/Cargo.toml" }
+  $maj = $cargoVersion[0]; $min = $cargoVersion[1]; $pat = $cargoVersion[2]
   if ($maj -eq 0) { $maj = 1 }  # 0.2.0 -> 1.2.0.0 while pre-1.0
   $Version = "$maj.$min.$pat.0"
 }
-if ($Version -notmatch '^([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.0$' -or
+if ($Version -notmatch '^([1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.0$' -or
     [int]$Matches[1] -gt 65535 -or [int]$Matches[2] -gt 65535 -or [int]$Matches[3] -gt 65535) {
   throw "MSIX version '$Version' invalid: need major>=1, revision 0, each part <=65535 (e.g. 1.2.0.0)"
 }
@@ -189,7 +201,7 @@ $manifest = $manifest.Replace("{{IDENTITY_NAME}}", $IdentityName)
 $manifest = $manifest.Replace("{{PUBLISHER}}", $Publisher)
 $manifest = $manifest.Replace("{{PUBLISHER_DISPLAY_NAME}}", $PublisherDisplayName)
 $manifest = $manifest.Replace("{{VERSION}}", $Version)
-if ($manifest -match '\{\{') { throw "unsubstituted token left in manifest" }
+if ($manifest -match '\{\{' -or $manifest -match '\}\}') { throw "unsubstituted token left in manifest" }
 [IO.File]::WriteAllText((Join-Path $stage "AppxManifest.xml"), $manifest, (New-Object Text.UTF8Encoding($false)))
 
 Copy-Item (Join-Path $repo "LICENSE") (Join-Path $stage "LICENSE.txt")

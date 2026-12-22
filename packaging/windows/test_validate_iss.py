@@ -213,6 +213,24 @@ class FixtureTests(unittest.TestCase):
                     'Flags: unchecked\n\n[Files]')
         self.assert_fails("unbalanced double quotes")
 
+    def test_conditional_entry_and_late_define(self):
+        # A [Files] entry inside #ifexist is conditional in
+        # ISCC; counting it as unconditional shipped an
+        # installer missing that binary.
+        self.iss.write_text(self.original.replace(
+            'Source: "{#RepoRoot}\\target\\release\\'
+            'crabby-terminal.exe"',
+            '#ifexist "definitely-not-here-xyz"\n'
+            'Source: "{#RepoRoot}\\target\\release\\'
+            'crabby-terminal.exe"', 1) + "\n#endif\n")
+        self.assert_fails("conditional")
+        # Defines are sequential in ISCC: use before #define
+        # must not resolve from a later definition.
+        self.iss.write_text(self.original.replace(
+            "[Setup]\n", "[Setup]\nAppPublisherURL={#LateUrl}\n",
+            1) + '\n#define LateUrl "https://example.com"\n')
+        self.assert_fails("LateUrl")
+
 
 class WingetDraftTests(unittest.TestCase):
     def test_draft_is_clearly_unsigned_unpublished_placeholder(self):

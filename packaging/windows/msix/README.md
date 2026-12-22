@@ -17,7 +17,13 @@ What is ready in this folder:
   `assets/icons/crabbyfiles-512.png`, substitutes identity tokens,
   packs an **unsigned** `.msix` with MakeAppx. `-StubBinary` for CI
   pack proof, `-SelfSign` for local sideload smoke only.
-- `test-msix.py` — static manifest/version checks (any OS).
+- `test-msix.py` — static manifest/version checks (any OS),
+  including seeded-defect self-tests: each run mutates the
+  manifest/script/README in memory (hardcoded identity,
+  duplicate elements, wrong-namespace capability, comment-
+  masked protocol/validation, swapped logo sizes, masked
+  exit checks, ...) and fails unless every seed is caught.
+  Static only: it cannot prove MakeAppx/Store acceptance.
 - `.github/workflows/msix.yml` — Windows CI pack proof on every
   change here; `workflow_dispatch` with `full_build` + identity
   inputs produces the real submission package as an artifact.
@@ -122,3 +128,8 @@ $19 individual / $99 company fees are waived). Conditions:
   read-only: confirm CrabbyFiles writes settings/index only under
   the user profile on Windows (real-hardware check, step 4).
 - x64 only for now; add an ARM64 package/bundle later if wanted.
+- The workflow's `full_build` path builds only `-p crabbyfiles`,
+  not `crabby-shell-dll`, so `build-msix.ps1` will refuse the
+  missing `crabby_shell.dll` there until the workflow also builds
+  the DLL (workflow file is outside this folder; integrator to
+  fix). The stub pack proof is unaffected.

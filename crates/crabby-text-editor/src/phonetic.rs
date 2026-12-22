@@ -374,14 +374,14 @@ pub fn keyboard_distance(a: &str, b: &str) -> usize {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let (n, m) = (a.len(), b.len());
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in 0..=n {
-        dp[i][0] = i * 10;
-    }
-    for j in 0..=m {
-        dp[0][j] = j * 10;
-    }
+    // Three rolling rows (transposition needs i-2): the full
+    // (n+1)x(m+1) Vec<Vec<_>> allocated a row Vec per char,
+    // per candidate word in the ranker.
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev: Vec<usize> = (0..=m).map(|j| j * 10).collect();
+    let mut cur = vec![0usize; m + 1];
     for i in 1..=n {
+        cur[0] = i * 10;
         for j in 1..=m {
             let sub_cost = if a[i - 1] == b[j - 1] {
                 0
@@ -390,16 +390,45 @@ pub fn keyboard_distance(a: &str, b: &str) -> usize {
             } else {
                 10
             };
-            let mut best = (dp[i - 1][j] + 10)
-                .min(dp[i][j - 1] + 10)
-                .min(dp[i - 1][j - 1] + sub_cost);
+            let mut best = (prev[j] + 10)
+                .min(cur[j - 1] + 10)
+                .min(prev[j - 1] + sub_cost);
             if i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(dp[i - 2][j - 2] + 5);
+                best = best.min(prev2[j - 2] + 5);
             }
-            dp[i][j] = best;
+            cur[j] = best;
         }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
     }
-    dp[n][m]
+    prev[m]
+}
+
+/// Levenshtein distance capped at `cap`: returns `cap + 1`
+/// as soon as the distance provably exceeds `cap` (row
+/// minimum past the cap), so hopeless candidates in the
+/// ranker do not pay the full DP. Exact at or below `cap`.
+fn edit_distance_capped(a: &[char], b: &[char], cap: usize) -> usize {
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > cap {
+        return cap + 1;
+    }
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=m {
+            let sub = prev[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = sub.min(prev[j] + 1).min(cur[j - 1] + 1);
+            row_min = row_min.min(cur[j]);
+        }
+        if row_min > cap {
+            return cap + 1;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
 }
 
 /// Plain Levenshtein distance (capped words), for the ranker
@@ -698,6 +727,7 @@ pub fn rank_suggestions<'a>(
     let q_nysiis = nysiis_lite(&query_lc);
     let q_meta = metaphone_lite(&query_lc);
     let q_stem = stem_lite(&query_lc);
+    let query_chars: Vec<char> = query_lc.chars().collect();
     let mut out: Vec<Suggestion> = Vec::new();
     for word in words.into_iter().take(MAX_RANK_WORDS) {
         let w_lc: String = word
@@ -718,9 +748,14 @@ pub fn rank_suggestions<'a>(
         if len_diff > 4 && !sounds_like {
             continue;
         }
-        let edit = edit_distance(&query_lc, &w_lc);
+        let word_chars: Vec<char> = w_lc.chars().collect();
+        let edit =
+            edit_distance_capped(&query_chars, &word_chars, if sounds_like { 20 } else { 4 });
         if edit > 4 && !sounds_like {
             continue;
+        }
+        if edit > 20 {
+            continue; // score cannot recover past this
         }
         let kbd = keyboard_distance(&query_lc, &w_lc);
         let same_family = !q_stem.is_empty() && stem_lite(&w_lc) == q_stem;

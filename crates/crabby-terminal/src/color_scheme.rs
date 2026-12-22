@@ -33,15 +33,9 @@ pub const MAX_SCHEME_LINE_CHARS: usize = 512;
 /// surroundings; never echoed into a warning (scheme text is
 /// untrusted input to the status bar / log).
 fn is_hidden_format(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    // Shared set (proof round 2); the private copy missed
+    // shorthand/musical format controls and U+FFFC.
+    crate::proof2::is_hidden_format(c)
 }
 
 /// Untrusted text quoted in a warning/error: controls and
@@ -245,12 +239,32 @@ impl Rgb {
     }
 }
 
+/// A plain decimal as written in a scheme file: digits
+/// with an optional fractional part (`50`, `50.5`). Float
+/// spellings Rust's parser also accepts — `1e2`, `.5`,
+/// `5.`, `inf` — are not scheme-file grammar.
+fn parse_plain_decimal(p: &str) -> Option<f32> {
+    let (whole, frac) = match p.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (p, None),
+    };
+    if whole.is_empty()
+        || whole.len() > 6
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    p.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 fn parse_component(p: &str) -> Option<u8> {
     if let Some(pct) = p.strip_suffix('%') {
-        let v: f32 = pct.parse().ok()?;
+        let v = parse_plain_decimal(pct)?;
         // Out-of-range percentages are refused, not clamped:
         // a typo'd scheme must warn, not silently repaint.
-        if !v.is_finite() || !(0.0..=100.0).contains(&v) || pct.starts_with(['+', '-']) {
+        if !(0.0..=100.0).contains(&v) {
             return None;
         }
         Some((v / 100.0 * 255.0).round() as u8)
@@ -268,15 +282,10 @@ fn parse_component(p: &str) -> Option<u8> {
 /// [0, 1] or a percentage in [0, 100]. Validated even though
 /// the value is then ignored.
 fn valid_alpha(p: &str) -> bool {
-    if p.is_empty() || p.starts_with(['+', '-']) {
-        return false;
-    }
     if let Some(pct) = p.strip_suffix('%') {
-        pct.parse::<f32>()
-            .is_ok_and(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+        parse_plain_decimal(pct).is_some_and(|v| (0.0..=100.0).contains(&v))
     } else {
-        p.parse::<f32>()
-            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+        parse_plain_decimal(p).is_some_and(|v| (0.0..=1.0).contains(&v))
     }
 }
 
@@ -513,11 +522,11 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
     let mut scheme = ColorScheme::default();
     let mut warnings = Vec::new();
     let mut applied = 0usize;
+    // The cap counts content lines, as in keybindings: a
+    // long comment header must not push the scheme itself
+    // past the cap and silently drop it.
+    let mut seen_lines = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
-        if lineno >= MAX_SCHEME_LINES {
-            warnings.push(format!("more than {MAX_SCHEME_LINES} lines; rest ignored"));
-            break;
-        }
         if raw.chars().take(MAX_SCHEME_LINE_CHARS + 1).count() > MAX_SCHEME_LINE_CHARS {
             warnings.push(format!(
                 "line {}: longer than {MAX_SCHEME_LINE_CHARS} characters; ignored",
@@ -528,6 +537,11 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
         let line = strip_comment(raw).trim();
         if line.is_empty() {
             continue;
+        }
+        seen_lines += 1;
+        if seen_lines > MAX_SCHEME_LINES {
+            warnings.push(format!("more than {MAX_SCHEME_LINES} lines; rest ignored"));
+            break;
         }
         let Some((key, value)) = line.split_once('=') else {
             warnings.push(format!("line {}: expected 'key = color'", lineno + 1));
@@ -1100,5 +1114,30 @@ no equals here
             assert!(problems.len() <= 8);
             assert_warnings_clean(&problems);
         }
+    }
+    #[test]
+    fn hostile_scheme_spellings() {
+        // Float spellings are not scheme grammar.
+        for bad in [
+            "rgb(1e2%, 0%, 0%)",
+            "rgb(.5%, 0%, 0%)",
+            "rgb(50.%, 0%, 0%)",
+            "rgba(0, 0, 0, 1e-1)",
+            "rgba(0, 0, 0, .5)",
+            "rgba(0, 0, 0, inf)",
+        ] {
+            assert!(Rgb::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Rgb::parse("rgb(50.5%, 0%, 0%)").is_ok());
+        assert!(Rgb::parse("rgba(0, 0, 0, 0.5)").is_ok());
+        // Comment header does not consume the line cap.
+        let mut text = "# header\n".repeat(MAX_SCHEME_LINES + 100);
+        text.push_str("background = #112233\n");
+        let parsed = parse_scheme(&text);
+        assert_eq!(parsed.applied, 1);
+        assert_eq!(parsed.scheme.background, Rgb::new(0x11, 0x22, 0x33));
+        // Duplicate key: last wins.
+        let parsed = parse_scheme("background = #000000\nbg = #ffffff\n");
+        assert_eq!(parsed.scheme.background, Rgb::WHITE);
     }
 }
