@@ -162,6 +162,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   through the existing LIST path, SETMETADATA values must
   be quoted-string-safe text, and real Cyrus/Dovecot proof
   is owed (see `docs/TESTING_BACKLOG.md`).
+### Office: Sheets odd-coupon bonds + AMORDEGRC (2026-12-22)
+- **ODDFPRICE/ODDFYIELD/ODDLPRICE/ODDLYIELD and AMORDEGRC
+  are real evaluated functions** (AI-assisted,
+  Roshan-directed; chief lane 4), closing the documented
+  remainder of the securities family (previously absent,
+  so odd-coupon bond and French degressive-depreciation
+  workbooks imported them as dead names). One
+  quasi-coupon cashflow model in
+  `crates/crabby-office/src/bond_funcs.rs` covers odd
+  short and long first coupons (quasi periods anchored
+  on the first coupon date) and odd last coupons
+  (anchored on last interest, Excel simple-interest
+  final-period discount), yields by bisection/algebraic
+  inversion, all five day-count bases, elementwise
+  broadcast, bare .xlsx/.ods spelling. AMORDEGRC applies
+  the life-band coefficient to a declining book with
+  whole-unit rounding and 50%/100% final-period rates;
+  basis 2 and short-life inputs refuse `#NUM!`. Honest
+  limits: Excel/LibreOffice recalculation of quasi-period
+  month-end corners and AMORDEGRC salvage interaction in
+  the final periods unverified (testing backlog); no GUI
+  function-picker entry.
 ### Office: Sheets securities/bond financial family (2026-12-22)
 - **DAYS360/YEARFRAC, COUP*, ACCRINT, PRICE/YIELD/DURATION,
   DISC/TBILL* and AMORLINC are real evaluated functions**

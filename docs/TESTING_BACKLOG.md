@@ -6182,8 +6182,16 @@ app, the testing still owed before the app can be called done.
       ACCRINT calc_method=FALSE before first interest, and
       YEARFRAC with reversed dates (refused #NUM! here).
 - [ ] Real Windows/macOS proof and GUI function-picker
-      entry for the family; ODDF*/ODDL*/AMORDEGRC still
-      absent.
+      entry for the family.
+- [ ] Excel/LibreOffice recalculation check for the
+      odd-coupon ODDFPRICE/ODDFYIELD/ODDLPRICE/ODDLYIELD
+      and AMORDEGRC family (chief lane 4, 2026-12-22
+      16:41 EST), especially quasi-coupon month-end
+      anchoring, a maturity off the regular ODDF
+      schedule, basis-1/3 normal-length denominators,
+      and AMORDEGRC salvage interaction in the 50%/100%
+      final periods and coefficient bands at exact
+      integer lives.
 
 ## Notes reminder daemon (2026-12-22, chief/1341-lane5)
 - [x] Offline tests `-j2`, own target dir,

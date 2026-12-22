@@ -3,8 +3,10 @@
 //! schedule family, `ACCRINT`/`ACCRINTM`,
 //! `PRICE`/`PRICEDISC`/`PRICEMAT`,
 //! `YIELD`/`YIELDDISC`/`YIELDMAT`, `DURATION`/`MDURATION`,
-//! `DISC`/`INTRATE`/`RECEIVED`, the `TBILL*` family and
-//! `AMORLINC`.
+//! `DISC`/`INTRATE`/`RECEIVED`, the `TBILL*` family,
+//! `AMORLINC`, and (chief lane 4, 2026-12-22 16:41 EST)
+//! the odd-coupon family `ODDFPRICE`/`ODDFYIELD`/
+//! `ODDLPRICE`/`ODDLYIELD` plus `AMORDEGRC`.
 //!
 //! All 25 names were entirely absent (zero occurrences in
 //! this crate), so fixed-income workbooks imported them as
@@ -35,13 +37,23 @@
 //!   frequency, basis, or non-positive rate/price/redemption
 //!   where Excel refuses are `#NUM!`.
 //!
-//! Honest limits: `ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/
-//! `ODDLYIELD` (odd first/last coupon) and `AMORDEGRC` are
-//! still absent; Excel/LibreOffice recalculation of the
+//! Odd coupons use one quasi-coupon cashflow model
+//! (see `quasi_fraction`): odd-short and odd-long first
+//! coupons are the same construction, `ODDFYIELD`
+//! inverts `ODDFPRICE` by bisection, and the odd-last
+//! pair uses Excel's simple-interest final-period
+//! discount with its algebraic inverse. `AMORDEGRC`
+//! applies the French life-band coefficient (by
+//! rounded-up life) to a declining book with whole-unit
+//! rounding and 50%/100% final-period rates.
+//!
+//! Honest limits: Excel/LibreOffice recalculation of the
 //! edge semantics (basis-1 denominators, `TBILLEQ` beyond
 //! 182 days, February 30/360 corners, `ACCRINT`
-//! calc-method corners) is unverified (testing backlog);
-//! no GUI function-picker entry.
+//! calc-method corners, odd-coupon quasi-period corners
+//! at month ends, `AMORDEGRC` salvage interaction in the
+//! final periods) is unverified (testing backlog); no
+//! GUI function-picker entry.
 
 use crate::sheet::CellValue;
 
@@ -388,6 +400,180 @@ fn price_from_yield(sched: &Schedule, rate: f64, yld: f64, redemption: f64, freq
         price += coupon / base.powf(k as f64 - 1.0 + w);
     }
     price - coupon * (sched.a / sched.e)
+}
+
+/// Fraction of a coupon period spanned by `[from, to]`,
+/// measured over the quasi-coupon periods anchored on
+/// `anchor` (the first-coupon date for `ODDF*`, the
+/// last-interest date for `ODDL*`): each overlapped
+/// quasi period contributes its overlapped day count over
+/// its normal length `NL` (actual length for basis 1,
+/// `365/frequency` for basis 3, `360/frequency`
+/// otherwise), and a fully overlapped quasi period
+/// contributes exactly 1. This is Excel's
+/// `sum(DCi/NLi)` / `sum(Ai/NLi)` construction; it
+/// reduces to `DFC/E`, `A/E` and `DSC/E` for an odd
+/// short first coupon and to `Nq + DSC/E` for an odd
+/// long one, so one cashflow model covers both.
+fn quasi_fraction(anchor: i64, freq: i64, from: i64, to: i64, basis: i64) -> Result<f64, String> {
+    if from >= to {
+        return Ok(0.0);
+    }
+    let step = 12 / freq;
+    let (ay, am, _) = ymd(anchor);
+    let (fy, fm, _) = ymd(from);
+    // Start one quasi period before the estimate so the
+    // period containing `from` is never skipped.
+    let mut k = ((fy - ay) * 12 + fm as i64 - am as i64).div_euclid(step) - 1;
+    let mut total = 0.0;
+    for _ in 0..40_000 {
+        let p_start = anchored_date(anchor, k * step).ok_or_else(|| "#NUM!".to_string())?;
+        if p_start >= to {
+            return Ok(total);
+        }
+        let p_end = anchored_date(anchor, (k + 1) * step).ok_or_else(|| "#NUM!".to_string())?;
+        if p_end > from {
+            let nl = match basis {
+                1 => (p_end - p_start) as f64,
+                3 => 365.0 / freq as f64,
+                _ => 360.0 / freq as f64,
+            };
+            let overlap_start = from.max(p_start);
+            let overlap_end = to.min(p_end);
+            if overlap_start == p_start && overlap_end == p_end {
+                total += 1.0;
+            } else if overlap_end > overlap_start {
+                total += day_count(overlap_start, overlap_end, basis) / nl;
+            }
+        }
+        k += 1;
+    }
+    Err("#NUM!".into())
+}
+
+/// Clean price for an odd first coupon (`ODDFPRICE`):
+/// the first coupon is scaled by the quasi-coupon
+/// fraction from issue to first coupon, regular coupons
+/// follow on the first-coupon-anchored schedule to
+/// maturity, every cashflow is discounted by its
+/// quasi-coupon fraction from settlement, and accrued
+/// interest (issue to settlement, same fraction) is
+/// subtracted. A maturity off the regular schedule pays
+/// a final coupon scaled by the fraction from the
+/// previous regular coupon date.
+#[allow(clippy::too_many_arguments)]
+fn oddf_price(
+    settlement: i64,
+    maturity: i64,
+    issue: i64,
+    first: i64,
+    rate: f64,
+    yld: f64,
+    redemption: f64,
+    freq: i64,
+    basis: i64,
+) -> Result<f64, String> {
+    let coupon = 100.0 * rate / freq as f64;
+    let first_amount = coupon * quasi_fraction(first, freq, issue, first, basis)?;
+    let accrued = coupon * quasi_fraction(first, freq, issue, settlement, basis)?;
+    let w = quasi_fraction(first, freq, settlement, first, basis)?;
+    let step = 12 / freq;
+    let base = 1.0 + yld / freq as f64;
+    let mut price = -accrued;
+    let mut k = 0i64;
+    loop {
+        if k > 40_000 {
+            return Err("#NUM!".into());
+        }
+        let pay = anchored_date(first, k * step).ok_or_else(|| "#NUM!".to_string())?;
+        if pay >= maturity {
+            // Final cashflow at maturity: a regular coupon
+            // when maturity is on the schedule, otherwise a
+            // coupon scaled by the stub fraction from the
+            // previous regular date (or the first coupon
+            // date itself when maturity precedes the second
+            // regular date).
+            let (amount, exponent) = if pay == maturity {
+                (
+                    if k == 0 { first_amount } else { coupon } + redemption,
+                    w + k as f64,
+                )
+            } else {
+                let prev = if k == 0 {
+                    first
+                } else {
+                    anchored_date(first, (k - 1) * step).ok_or_else(|| "#NUM!".to_string())?
+                };
+                let stub = quasi_fraction(first, freq, prev, maturity, basis)?;
+                (coupon * stub + redemption, w + (k - 1).max(0) as f64 + stub)
+            };
+            price += amount / base.powf(exponent);
+            return Ok(price);
+        }
+        let amount = if k == 0 { first_amount } else { coupon };
+        price += amount / base.powf(w + k as f64);
+        k += 1;
+    }
+}
+
+/// Clean price for an odd last coupon (`ODDLPRICE`):
+/// settlement is inside the final odd period, so the
+/// only cashflow is redemption plus a final coupon
+/// scaled by the quasi-coupon fraction from last
+/// interest to maturity, discounted with Excel's
+/// simple-interest final-period form
+/// `1 + (yld/frequency) * remaining_fraction`, minus
+/// accrued interest from last interest to settlement.
+#[allow(clippy::too_many_arguments)]
+fn oddl_price(
+    settlement: i64,
+    maturity: i64,
+    last: i64,
+    rate: f64,
+    yld: f64,
+    redemption: f64,
+    freq: i64,
+    basis: i64,
+) -> Result<f64, String> {
+    let coupon = 100.0 * rate / freq as f64;
+    let final_amount = coupon * quasi_fraction(last, freq, last, maturity, basis)?;
+    let accrued = coupon * quasi_fraction(last, freq, last, settlement, basis)?;
+    let remaining = quasi_fraction(last, freq, settlement, maturity, basis)?;
+    let denom = 1.0 + (yld / freq as f64) * remaining;
+    if denom <= 0.0 {
+        return Err("#NUM!".into());
+    }
+    Ok((redemption + final_amount) / denom - accrued)
+}
+
+/// Invert a decreasing price-from-yield function by
+/// bisection (the `YIELD`/`ODDFYIELD` construction):
+/// no bracket, `#NUM!`, never an invented rate.
+fn yield_by_bisection(
+    freq: i64,
+    target_price: f64,
+    price_at: impl Fn(f64) -> Result<f64, String>,
+) -> Result<f64, String> {
+    let mut lo = -(freq as f64) + 1e-9;
+    let mut hi = 1.0f64;
+    while price_at(hi)? > target_price {
+        hi *= 2.0;
+        if hi > 1e9 {
+            return Err("#NUM!".into());
+        }
+    }
+    if price_at(lo)? < target_price {
+        return Err("#NUM!".into());
+    }
+    for _ in 0..200 {
+        let mid = (lo + hi) / 2.0;
+        if price_at(mid)? > target_price {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((lo + hi) / 2.0)
 }
 
 fn finite(n: f64) -> R {
@@ -757,6 +943,91 @@ pub fn eval_bond_family(name: &str, values: &[CellValue]) -> R {
                 }
             }
         }
+        "ODDFPRICE" | "ODDFYIELD" => {
+            // ODDFPRICE(settlement, maturity, issue,
+            // first_coupon, rate, yld, redemption,
+            // frequency, [basis]); ODDFYIELD swaps yld for
+            // price. Excel requires
+            // maturity > first_coupon > settlement > issue.
+            arity(values, 8, 9)?;
+            let settlement = date(&values[0])?;
+            let maturity = date(&values[1])?;
+            let issue = date(&values[2])?;
+            let first = date(&values[3])?;
+            let rate = num(&values[4])?;
+            let sixth = num(&values[5])?;
+            let redemption = num(&values[6])?;
+            let freq = frequency(&values[7])?;
+            let basis = basis(values, 8)?;
+            if rate < 0.0
+                || redemption <= 0.0
+                || !(maturity > first && first > settlement && settlement > issue)
+            {
+                return Err("#NUM!".into());
+            }
+            if name == "ODDFPRICE" {
+                if sixth < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                finite(oddf_price(
+                    settlement, maturity, issue, first, rate, sixth, redemption, freq, basis,
+                )?)
+            } else {
+                if sixth <= 0.0 {
+                    return Err("#NUM!".into());
+                }
+                finite(yield_by_bisection(freq, sixth, |y| {
+                    oddf_price(
+                        settlement, maturity, issue, first, rate, y, redemption, freq, basis,
+                    )
+                })?)
+            }
+        }
+        "ODDLPRICE" | "ODDLYIELD" => {
+            // ODDLPRICE(settlement, maturity, last_interest,
+            // rate, yld, redemption, frequency, [basis]);
+            // ODDLYIELD swaps yld for price. Excel requires
+            // maturity > settlement > last_interest.
+            arity(values, 7, 8)?;
+            let settlement = date(&values[0])?;
+            let maturity = date(&values[1])?;
+            let last = date(&values[2])?;
+            let rate = num(&values[3])?;
+            let fifth = num(&values[4])?;
+            let redemption = num(&values[5])?;
+            let freq = frequency(&values[6])?;
+            let basis = basis(values, 7)?;
+            if rate < 0.0 || redemption <= 0.0 || !(maturity > settlement && settlement > last) {
+                return Err("#NUM!".into());
+            }
+            if name == "ODDLPRICE" {
+                if fifth < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                finite(oddl_price(
+                    settlement, maturity, last, rate, fifth, redemption, freq, basis,
+                )?)
+            } else {
+                if fifth <= 0.0 {
+                    return Err("#NUM!".into());
+                }
+                // Algebraic inverse of the simple-interest
+                // final-period discount (Excel's ODDLYIELD
+                // form); a price at or below negative
+                // accrued interest has no yield.
+                let coupon = 100.0 * rate / freq as f64;
+                let final_amount = coupon * quasi_fraction(last, freq, last, maturity, basis)?;
+                let accrued = coupon * quasi_fraction(last, freq, last, settlement, basis)?;
+                let remaining = quasi_fraction(last, freq, settlement, maturity, basis)?;
+                if fifth + accrued <= 0.0 || remaining <= 0.0 {
+                    return Err("#NUM!".into());
+                }
+                finite(
+                    ((redemption + final_amount) / (fifth + accrued) - 1.0) * freq as f64
+                        / remaining,
+                )
+            }
+        }
         "AMORLINC" => {
             // AMORLINC(cost, date_purchased, first_period,
             // salvage, period, rate, [basis]): linear
@@ -786,6 +1057,71 @@ pub fn eval_bond_family(name: &str, values: &[CellValue]) -> R {
             let annual = cost * rate;
             let already = first_amount + (period - 1) as f64 * annual;
             finite(annual.min(depreciable - already).max(0.0))
+        }
+        "AMORDEGRC" => {
+            // AMORDEGRC(cost, date_purchased, first_period,
+            // salvage, period, rate, [basis]): French
+            // degressive depreciation. The coefficient is
+            // set by the rounded-up life `ceil(1/rate)`:
+            // 1.5 for 3-4 years, 2 for 5-6, 2.5 beyond 6;
+            // a life rounding to under 3 years (rate above
+            // 1/2) is `#NUM!`, as is basis 2 (Excel's table
+            // for this function has no actual/360). Period
+            // 0 is prorated over the first period; later
+            // periods take the boosted rate of the declining
+            // book value, every charge rounded to whole
+            // units; the rate grows to 50% of book for the
+            // period preceding the last and 100% for the
+            // last (period `ceil(1/rate) - 1`), so total
+            // depreciation can exceed cost minus salvage;
+            // periods past the last return 0.
+            arity(values, 6, 7)?;
+            let cost = num(&values[0])?;
+            let purchased = date(&values[1])?;
+            let first_period = date(&values[2])?;
+            let salvage = num(&values[3])?;
+            let period = num(&values[4])?.trunc() as i64;
+            let rate = num(&values[5])?;
+            let basis = basis(values, 6)?;
+            if cost < 0.0
+                || salvage < 0.0
+                || salvage > cost
+                || period < 0
+                || rate <= 0.0
+                || basis == 2
+                || first_period <= purchased
+            {
+                return Err("#NUM!".into());
+            }
+            let life = (1.0 / rate).ceil();
+            if !life.is_finite() || life < 3.0 || life > 40_000.0 {
+                return Err("#NUM!".into());
+            }
+            let life = life as i64;
+            let coefficient = match life {
+                3..=4 => 1.5,
+                5..=6 => 2.0,
+                _ => 2.5,
+            };
+            let boosted = rate * coefficient;
+            if period >= life {
+                return finite(0.0);
+            }
+            let mut book = cost;
+            let mut charge = 0.0;
+            for p in 0..=period {
+                charge = if p == 0 {
+                    (cost * boosted * yearfrac(purchased, first_period, basis)?).round()
+                } else if p == life - 1 {
+                    book.round()
+                } else if p == life - 2 {
+                    (book * 0.5).round()
+                } else {
+                    (book * boosted).round()
+                };
+                book -= charge;
+            }
+            finite(charge)
         }
         _ => Err("#NAME?".into()),
     }
@@ -1231,6 +1567,364 @@ mod tests {
             ),
             Err("#NUM!".into())
         );
+    }
+
+    #[test]
+    fn odd_coupon_examples() {
+        // Microsoft: ODDFPRICE(2008-11-11, 2021-03-01,
+        // 2008-10-15, 2009-03-01, 7.85%, 6.25%, 100, 2, 1)
+        // = 113.60 (odd short first coupon, basis 1).
+        let price = eval(
+            "ODDFPRICE",
+            &[
+                d(2008, 11, 11),
+                d(2021, 3, 1),
+                d(2008, 10, 15),
+                d(2009, 3, 1),
+                n(0.0785),
+                n(0.0625),
+                n(100.0),
+                n(2.0),
+                n(1.0),
+            ],
+        );
+        assert!((price - 113.59771747).abs() < 1e-6, "got {price}");
+        // ODDFYIELD inverts it at the same yield.
+        approx(
+            eval(
+                "ODDFYIELD",
+                &[
+                    d(2008, 11, 11),
+                    d(2021, 3, 1),
+                    d(2008, 10, 15),
+                    d(2009, 3, 1),
+                    n(0.0785),
+                    n(price),
+                    n(100.0),
+                    n(2.0),
+                    n(1.0),
+                ],
+            ),
+            0.0625,
+        );
+        // Microsoft: ODDFYIELD(2008-11-11, 2021-03-01,
+        // 2008-10-15, 2009-03-01, 5.75%, 84.50, 100, 2, 0)
+        // = 7.72%.
+        let yld = eval(
+            "ODDFYIELD",
+            &[
+                d(2008, 11, 11),
+                d(2021, 3, 1),
+                d(2008, 10, 15),
+                d(2009, 3, 1),
+                n(0.0575),
+                n(84.5),
+                n(100.0),
+                n(2.0),
+                n(0.0),
+            ],
+        );
+        assert!((yld - 0.07724554).abs() < 1e-6, "got {yld}");
+        // Odd long first coupon, basis 0: issue 2008-01-15,
+        // settlement 2008-06-15, first coupon 2009-03-01
+        // (quasi periods Sep/Mar), maturity 2011-03-01,
+        // 6% coupon at 6% yield. First coupon is scaled by
+        // 46/180 + 2 quasi periods, accrued is 2.50, and
+        // settlement is 76/180 + 1 periods before the first
+        // coupon; the cashflow sum is 99.87131870.
+        approx(
+            eval(
+                "ODDFPRICE",
+                &[
+                    d(2008, 6, 15),
+                    d(2011, 3, 1),
+                    d(2008, 1, 15),
+                    d(2009, 3, 1),
+                    n(0.06),
+                    n(0.06),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
+            ),
+            99.87131870,
+        );
+        // Microsoft: ODDLPRICE(2008-02-07, 2008-06-15,
+        // 2007-10-15, 3.75%, 4.05%, 100, 2, 0) = 99.88.
+        approx(
+            eval(
+                "ODDLPRICE",
+                &[
+                    d(2008, 2, 7),
+                    d(2008, 6, 15),
+                    d(2007, 10, 15),
+                    n(0.0375),
+                    n(0.0405),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
+            ),
+            99.87828601,
+        );
+        // Microsoft: ODDLYIELD(2008-04-20, 2008-06-15,
+        // 2007-12-24, 3.75%, 99.875, 100, 2, 0) = 4.52%
+        // (0.04519).
+        approx(
+            eval(
+                "ODDLYIELD",
+                &[
+                    d(2008, 4, 20),
+                    d(2008, 6, 15),
+                    d(2007, 12, 24),
+                    n(0.0375),
+                    n(99.875),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
+            ),
+            0.04519224,
+        );
+        // Odd long last coupon, basis 0: last interest
+        // 2007-10-15, settlement 2008-07-15, maturity
+        // 2009-01-15, 6% coupon at 4% yield. Final coupon
+        // scaled by 450/180, accrued 4.50, one full quasi
+        // period remaining: 107.50/1.02 - 4.50.
+        approx(
+            eval(
+                "ODDLPRICE",
+                &[
+                    d(2008, 7, 15),
+                    d(2009, 1, 15),
+                    d(2007, 10, 15),
+                    n(0.06),
+                    n(0.04),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
+            ),
+            107.5 / 1.02 - 4.5,
+        );
+        // A regular first period reduces to PRICE: issue
+        // exactly one quasi period before the first coupon
+        // and settlement after issue.
+        let odd = eval(
+            "ODDFPRICE",
+            &[
+                d(2008, 2, 15),
+                d(2017, 11, 15),
+                d(2007, 11, 15),
+                d(2008, 5, 15),
+                n(0.0575),
+                n(0.065),
+                n(100.0),
+                n(2.0),
+                n(0.0),
+            ],
+        );
+        approx(
+            odd,
+            eval(
+                "PRICE",
+                &[
+                    d(2008, 2, 15),
+                    d(2017, 11, 15),
+                    n(0.0575),
+                    n(0.065),
+                    n(100.0),
+                    n(2.0),
+                    n(0.0),
+                ],
+            ),
+        );
+        // Refusals: date order, negative rate/yield,
+        // non-positive price/redemption, bad frequency.
+        for (name, args) in [
+            (
+                "ODDFPRICE",
+                vec![
+                    d(2009, 3, 1),
+                    d(2021, 3, 1),
+                    d(2008, 10, 15),
+                    d(2008, 11, 11),
+                    n(0.0785),
+                    n(0.0625),
+                    n(100.0),
+                    n(2.0),
+                ],
+            ),
+            (
+                "ODDFYIELD",
+                vec![
+                    d(2008, 11, 11),
+                    d(2021, 3, 1),
+                    d(2008, 10, 15),
+                    d(2009, 3, 1),
+                    n(0.0575),
+                    n(0.0),
+                    n(100.0),
+                    n(2.0),
+                ],
+            ),
+            (
+                "ODDLPRICE",
+                vec![
+                    d(2007, 10, 15),
+                    d(2008, 6, 15),
+                    d(2007, 10, 15),
+                    n(0.0375),
+                    n(0.0405),
+                    n(100.0),
+                    n(2.0),
+                ],
+            ),
+            (
+                "ODDLYIELD",
+                vec![
+                    d(2008, 4, 20),
+                    d(2008, 6, 15),
+                    d(2007, 12, 24),
+                    n(-0.0375),
+                    n(99.875),
+                    n(100.0),
+                    n(2.0),
+                ],
+            ),
+            (
+                "ODDLPRICE",
+                vec![
+                    d(2008, 2, 7),
+                    d(2008, 6, 15),
+                    d(2007, 10, 15),
+                    n(0.0375),
+                    n(0.0405),
+                    n(100.0),
+                    n(3.0),
+                ],
+            ),
+        ] {
+            assert_eq!(eval_bond_family(name, &args), Err("#NUM!".into()), "{name}");
+        }
+        assert_eq!(
+            eval_bond_family(
+                "ODDFPRICE",
+                &[
+                    d(2008, 11, 11),
+                    d(2021, 3, 1),
+                    d(2008, 10, 15),
+                    d(2009, 3, 1),
+                    n(0.0785),
+                    n(0.0625),
+                    n(100.0),
+                ],
+            ),
+            Err("#VALUE!".into())
+        );
+    }
+
+    #[test]
+    fn amordegrc_examples() {
+        // Microsoft: cost 2400, purchased 2008-08-19, first
+        // period ends 2008-12-31, salvage 300, rate 15%,
+        // basis 1. Life 6.67 years rounds to 7, coefficient
+        // 2.5, boosted rate 37.5%. Period 0 is prorated
+        // 134/366 and rounded; period 1 is Microsoft's 776.
+        let at = |period: f64, rate: f64, basis: f64| {
+            eval(
+                "AMORDEGRC",
+                &[
+                    n(2400.0),
+                    d(2008, 8, 19),
+                    d(2008, 12, 31),
+                    n(300.0),
+                    n(period),
+                    n(rate),
+                    n(basis),
+                ],
+            )
+        };
+        approx(at(0.0, 0.15, 1.0), 330.0);
+        approx(at(1.0, 0.15, 1.0), 776.0);
+        approx(at(2.0, 0.15, 1.0), 485.0);
+        approx(at(3.0, 0.15, 1.0), 303.0);
+        approx(at(4.0, 0.15, 1.0), 190.0);
+        // Preceding-last period takes 50% of book, last
+        // takes 100%; past the last period is zero. Total
+        // (2400) exceeds cost minus salvage, as documented
+        // for the final-period rules.
+        approx(at(5.0, 0.15, 1.0), 158.0);
+        approx(at(6.0, 0.15, 1.0), 158.0);
+        approx(at(7.0, 0.15, 1.0), 0.0);
+        approx(at(20.0, 0.15, 1.0), 0.0);
+        // Rate 30%: life 3.33 rounds to 4, coefficient 1.5.
+        approx(at(1.0, 0.30, 1.0), 902.0);
+        // Rate 40%: life 2.5 rounds to 3, coefficient 1.5,
+        // and period 1 is already the preceding-last
+        // period at 50% of book (Excel-reported 937).
+        approx(at(1.0, 0.40, 1.0), 937.0);
+        // Five-year life, salvage 0, half-year first
+        // period: the full schedule sums to cost.
+        let schedule: Vec<f64> = (0..6)
+            .map(|p| {
+                eval(
+                    "AMORDEGRC",
+                    &[
+                        n(10_000.0),
+                        d(2025, 7, 1),
+                        d(2026, 1, 1),
+                        n(0.0),
+                        n(p as f64),
+                        n(0.2),
+                        n(0.0),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(schedule, vec![2000.0, 3200.0, 1920.0, 1440.0, 1440.0, 0.0]);
+        // Refusals: basis 2, life rounding under 3 years
+        // (rate 50%), negative period, salvage over cost.
+        for args in [
+            vec![
+                n(2400.0),
+                d(2008, 8, 19),
+                d(2008, 12, 31),
+                n(300.0),
+                n(1.0),
+                n(0.15),
+                n(2.0),
+            ],
+            vec![
+                n(2400.0),
+                d(2008, 8, 19),
+                d(2008, 12, 31),
+                n(300.0),
+                n(1.0),
+                n(0.5),
+                n(1.0),
+            ],
+            vec![
+                n(2400.0),
+                d(2008, 8, 19),
+                d(2008, 12, 31),
+                n(300.0),
+                n(-1.0),
+                n(0.15),
+                n(1.0),
+            ],
+            vec![
+                n(2400.0),
+                d(2008, 8, 19),
+                d(2008, 12, 31),
+                n(3000.0),
+                n(1.0),
+                n(0.15),
+                n(1.0),
+            ],
+        ] {
+            assert_eq!(eval_bond_family("AMORDEGRC", &args), Err("#NUM!".into()));
+        }
     }
 
     #[test]

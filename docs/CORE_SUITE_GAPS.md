@@ -19,9 +19,16 @@ nothing here claims real-Windows/Mac proof.
   coupon schedules, accrued interest, price/yield/duration,
   discount and T-bill formulas, elementwise broadcast, bare
   .xlsx/.ods spellings. VM tests only.
-- Still open: odd-coupon `ODDF*`/`ODDL*` and `AMORDEGRC`
-  absent, Excel/LibreOffice recalculation of edge semantics
-  unverified, no GUI function-picker entry, no
+- Odd-coupon `ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/
+  `ODDLYIELD` and `AMORDEGRC` closed 2026-12-22 16:41
+  EST (chief lane 4): quasi-coupon cashflow model,
+  bisection/algebraic yield inverses, French degressive
+  depreciation with life-band coefficient and 50%/100%
+  final periods.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry, no
+  real Windows/macOS proof.
+
 ## Notes reminders fire while closed (2026-12-22, chief lane 5)
 
 - Closed: reminders were in-app only; nothing fired while
