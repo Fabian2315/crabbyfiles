@@ -15,13 +15,15 @@
 //!
 //! Honest limits: the D-Bus server center is not merged with
 //! the GUI center yet (`--serve-dbus` runs it headless), banners
-//! are drawn by this window rather than the OS, and there is no
+//! are drawn by this window rather than the OS, and the digest model (`digest`) is not yet
+//! driven by a GUI timer, and there is no
 //! sound engine, so per-app sound preferences do not exist yet.
 
 pub mod a11y;
 pub mod agent;
 pub mod banner;
 pub mod dbus_server;
+pub mod digest;
 pub mod i18n;
 pub mod model;
 pub mod persist;
@@ -38,6 +40,10 @@ pub use banner::{Banner, BannerOutcome, BannerPolicy, BannerQueue};
 pub use dbus_server::{
     classify_sender_identity, exe_slug, is_unique_sender_name, IdentityVerdict, NotificationServer,
     OutgoingSignal, Reply as DBusReply, SenderCredentials,
+};
+pub use digest::{
+    merge_digest, DigestEntry, DigestGroup, DigestPolicy, DigestQueue, DigestSummary,
+    MAX_DIGEST_ENTRIES, MAX_DIGEST_PER_APP,
 };
 pub use i18n::Locale;
 pub use model::{

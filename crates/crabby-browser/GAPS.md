@@ -182,7 +182,19 @@ what is real today; this file is the owed list.
   hosting, the `chrome.*`/`browser.*` API surface, options/
   popup/action UI, update checks, and per-extension storage
   isolation. Validating a manifest grants and executes
-  nothing.
+  nothing. The declarativeNetRequest static-ruleset model
+  landed on top of it (2026-12-22, `src/declarative_net.rs`):
+  ruleset parse/validate with collected diagnostics, Chrome
+  `urlFilter`/`regexFilter` matching, all six actions,
+  priority + action-precedence evaluation, redirect
+  transform/regex-substitution resolution, and merged
+  modifyHeaders ops. Still owed there: wiring into the
+  network stack (evaluation returns a decision; nothing is
+  blocked or rewritten yet), loading rulesets from an
+  installed extension, dynamic/session rules and the
+  `updateDynamicRules`/`getMatchedRules` APIs, a compiled
+  rule index (evaluation is a linear scan), and host-access
+  permission enforcement at request time.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no

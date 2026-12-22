@@ -7,6 +7,145 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: archive-as-folder browsing tree (2026-12-22)
+- **Archive browsing is indexed, not quadratic.** The virtual
+  folder rows were rebuilt per navigation by re-normalizing
+  every entry and linear-searching rows (O(entries x rows) on
+  a flat archive). New core `archive_browse::ArchiveTree`
+  indexes the listing once (hash map + arena, pre-sorted
+  children); the session caches it, so navigation is
+  O(children). Browsing and extraction now share one name
+  normalizer, which also rejects control-character names.
+- **Hostile listings stop lying.** Duplicate file entries show
+  the effective last copy extraction would leave, flagged with
+  a duplicate count, instead of a summed size pointing at the
+  last entry. A path that is both a file and a folder is
+  navigable and flagged either arrival order. Siblings
+  equivalent under case/normalization folding (colliding on
+  Windows/macOS) are flagged. Folder sizes saturate with an
+  overflow flag instead of unchecked `+=` on declared sizes,
+  and the session total saturates too. Depth (256) and node
+  (1M) budgets skip with named reasons in diagnostics.
+- Core gains bounded whole-archive `search`, `lookup`,
+  `is_dir_path`, breadcrumbs/parent helpers. Honest limits:
+  the archive is still read whole into memory; a conflict
+  row's file entry is reachable via extraction selection, not
+  separately openable; equivalence is canonical fold, not NTFS
+  upcase tables. VM tests only, no real-Windows proof.
+### Browser: declarativeNetRequest static-ruleset model (2026-12-22)
+- **New `crates/crabby-browser/src/declarative_net.rs`** (AI-assisted,
+  Roshan-directed), building on the extension manifest model: the
+  manifest recorded `declarative_net_request.rule_resources` but no
+  rule could be parsed or evaluated. Now a static ruleset JSON file
+  parses/validates with every diagnostic collected (path-annotated,
+  duplicate keys refused via the manifest model's strict bounded JSON
+  parser, invalid rules dropped and reported, `is_valid()` as the
+  loader gate) and evaluates against a request context.
+- **Rules**: id/priority (unique positive ids), actions block / allow /
+  allowAllRequests (frame-only, per-frame state consumed via the
+  request context) / upgradeScheme / redirect (url, extensionPath,
+  transform with queryTransform, regexSubstitution) / modifyHeaders
+  (append allowlist, remove-with-value and CRLF values refused, ops
+  merged across matching rules). Conditions: `urlFilter` (Chrome
+  `||`/`|` anchors, `*`, `^` separator incl. end-of-URL, case rule),
+  `regexFilter` (own regex engine; RE2-incompatible backreferences /
+  lookaround / atomic groups refused by name), resource types (Chrome
+  default: all except `main_frame`), request/initiator domains with
+  dot-boundary matching (legacy `domains` aliases warned),
+  first/third-party via the public-suffix site rule, methods, tab ids.
+  Highest priority wins; ties break allow > block > upgradeScheme >
+  redirect > modifyHeaders.
+- **Honest limits**: model only -- not wired into the network stack,
+  no extension install/runtime to load rulesets from, no dynamic or
+  session rules, no matched-rules feedback, linear-scan evaluation
+  (no compiled index), labeled caps (30,000 rules, 16 MiB file,
+  filter/URL match lengths). Evaluating a ruleset blocks or rewrites
+  nothing by itself. See `crates/crabby-browser/GAPS.md`.
+### Mail+Calendar: CardDAV Digest authentication (2026-12-22)
+- **CardDAV can now sign in to Digest-only servers.**
+  `crates/crabby-mail/src/dav_digest.rs` adds bounded RFC 7235
+  `WWW-Authenticate` challenge parsing (duplicate known params
+  refused, never first-wins) and an RFC 7616 Digest responder:
+  MD5/MD5-sess/SHA-256/SHA-256-sess (SHA-256 preferred),
+  `qop=auth` with `auth-int` accepted and other qop values
+  refused by name, RFC 2069 no-qop form, bounded `stale=true`
+  retries with no wrong-password retry loop, `charset=UTF-8`
+  `username*`, `userhash=true`, nonce-count that increments
+  per request and never wraps. Wired into the CardDAV
+  transport: `DavAuth::Digest` never sends the password, the
+  GUI's Basic session upgrades to Digest when a 401 offers it
+  (Radicale/DAViCal/Baikal-style servers), a Bearer token is
+  never downgraded into a Digest password hash, redirects
+  recompute the Digest `uri`, and the session reports the
+  scheme the server accepted.
+- Calendar's CalDAV Digest responder gained the same
+  `userhash` handling, and its `Debug` now redacts the
+  password (it previously derived `Debug` over the secret).
+- Honest limits: no SHA-512-256 (named refusal), no
+  `auth-conf`, challenge `domain` ignored (credentials stay
+  pinned to the configured origin), MD5 only where the server
+  mandates it, no OAuth flow, and no real-server proof yet —
+  RFC 7616 worked example plus mock-stream tests only.
+### Office: XLSX/ODS formula spellings — AVG alias, MODE.MULT/UNICHAR/UNICODE (2026-12-22, Chief lane 4)
+- **#771 audit note:** Backup restore-fidelity tree-diff
+  already landed 2026-12-21 (test
+  `issue771_restore_fidelity_tree_diff_on_clean_tree`,
+  TESTING_BACKLOG checked); the issue is closable by the
+  integrator. This lane took the next Office fidelity gap.
+- **`AVG` no longer exports as `#NAME?` in Excel.** The
+  Crabby-only alias was written verbatim into XLSX `<f>`
+  (ODS already converted it); `xlsx_formula_text` now
+  writes `AVERAGE`, covering cell, conditional-formatting
+  and data-validation formulas. String literals, longer
+  identifiers (`MYAVG`) and a bare defined-name reference
+  named `AVG` are untouched. Reimport returns `=AVERAGE(...)`
+  as a live formula.
+- **`MODE.MULT`, `UNICHAR`, `UNICODE` join the `_xlfn.`
+  table both ways.** They were implemented in the evaluator
+  but missing from the spelling tables: export wrote them
+  bare (Excel expects `_xlfn.MODE.MULT` etc.) and the XLSX
+  importer refused Excel's prefixed spelling, keeping only
+  the cached value. ODS export now writes
+  `COM.MICROSOFT.MODE.MULT` (like `MODE.SNGL`) and the ODS
+  importer maps `COM.MICROSOFT.MODE.MULT/UNICHAR/UNICODE`
+  back to live formulas.
+- Honest limits: spelling tables are still hand-maintained
+  per function family (a future function needs its row in
+  export + import); LibreOffice recalculation of
+  `COM.MICROSOFT.MODE.MULT` is unverified headless, as with
+  the rest of the 2010 family; no real Excel/Word proof.
+  AI-assisted (Muse) under Roshan's direction.
+### Notifications: silenced-notification digest queue (2026-12-22)
+- **What DND silenced now gets summarized.** Notifications
+  delivered silently (focus / do-not-disturb / quiet hours /
+  per-app banners-off) queue into a bounded, title-only
+  digest in `crates/crabby-notifications/src/digest.rs`:
+  policy interval (default 1h), early-flush threshold (20),
+  max age (7d, stale entries drop instead of summarizing),
+  500-entry / 100-per-app caps with oldest-non-critical
+  eviction (a flooding app evicts its own entries first),
+  replacement updates in place without deferring the flush,
+  and grouped summary rendering (critical-bearing groups
+  first, newest distinct titles with repeat counts, "+N
+  more" overflow, 1000-char body cap, bodies never copied
+  into the digest). Handling the live item (read, dismiss,
+  action, clear, expiry, cap eviction) removes its digest
+  entry; transient items never queue; a banners-off critical
+  is queued and flagged. Queue + policy persist in the
+  shared store (`digestcfg`/`digest` lines; first valid
+  policy row wins, duplicate/orphan/bad-urgency rows skipped,
+  older binaries skip the unknown lines) and three-way merge
+  with deletion winning and policy conflicts resolving
+  restrictively. Hostile-input tests cover oversized/bidi
+  fields, extreme timestamps/policy values, flooding, and
+  crafted store rows.
+- Honest limits: model only — the GUI does not yet call
+  `take_due_digest` on a timer or banner the summary, the
+  policy is global (no per-app opt-out), no agent verb
+  exposes it, and it is not unified with the shell crate's
+  scheduled-digest planner. No hardware proof claimed.
+  (AI-assisted, Roshan-directed.)
+
 ### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
 - **Per-volume trash actually resolves now.** `Trash::for_path`
   was a stub that always returned the home trash; it now
