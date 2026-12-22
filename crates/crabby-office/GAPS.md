@@ -1029,3 +1029,28 @@ subdocument is read/merged/expanded, nothing is
 played, and no cell is read or sparkline drawn.
 
 Leap-47 closed: sheets solver, writer text boxes, equations and sheets array formulas as recorded editor models (GUI panels, CLI, agent verbs, 0600 sidecars). Real interop remains open: nothing is solved, placed, typeset or evaluated.
+
+Leap-48 closed (chief lane 4, 2026-12-22): Sheets
+`TEXTBEFORE`/`TEXTAFTER` and `VALUETOTEXT`/`ARRAYTOTEXT`
+as real evaluated functions (previously absent). Delimiter
+may be a scalar, range or array constant (a delimiter list;
+longest wins at one position, occurrences never overlap,
+negative instance scans from the end so overlapping
+delimiters segment in reverse), `instance_num` (0 or beyond
+text length is `#VALUE!`, beyond occurrences `#N/A`),
+`match_mode` case folding (Unicode lowercase), `match_end`
+virtual end occurrence, lazy `if_not_found` of any type,
+empty delimiter matches immediately and empty text returns
+empty, per Microsoft's documented semantics. An array text
+broadcasts/spills while an array delimiter stays a list.
+`VALUETOTEXT` concise/strict (strict quotes text, doubling
+embedded quotes; blanks coerce to `0`; an error value
+becomes its code as text, a cycle still propagates) and
+broadcasts elementwise; `ARRAYTOTEXT` concise is the
+row-major `, `-joined list, strict the `{a,b;c,d}`
+array-constant spelling, both capped at 32,767 chars with
+`#VALUE!`. All four carry `_xlfn.` in .xlsx and
+`COM.MICROSOFT.*` in .ods and strip back on import;
+Excel/LibreOffice recalculation of those spellings is
+unverified (testing backlog), and no GUI function-picker
+entry was added (formulas type and evaluate as written).

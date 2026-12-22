@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office: TEXTBEFORE/TEXTAFTER + VALUETOTEXT/ARRAYTOTEXT (2026-12-22)
+- **Sheets gains the four modern text functions as real
+  evaluated functions** (AI-assisted, Roshan-directed; chief
+  lane 4). `TEXTBEFORE`/`TEXTAFTER` support delimiter lists
+  (scalar/range/array constant), positive/negative
+  `instance_num`, case-insensitive `match_mode`, `match_end`,
+  lazy `if_not_found`, empty-delimiter/empty-text rules, and
+  broadcast over an array text while an array delimiter stays
+  a list. `VALUETOTEXT` (concise/strict, error values become
+  their code as text) broadcasts elementwise;
+  `ARRAYTOTEXT` renders concise row-major lists or strict
+  `{a,b;c,d}` array-constant text. All four round-trip the
+  `.xlsx` `_xlfn.` and `.ods` `COM.MICROSOFT.*` spellings.
+- Honest limits: Excel/LibreOffice recalculation of the new
+  spellings unverified; no GUI function-picker entry added.
 ### Notes: persisted UI preferences + full Organize paging (2026-12-22)
 - **Sort order and panel state are no longer session-only**
   (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
