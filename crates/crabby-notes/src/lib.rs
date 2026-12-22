@@ -19,6 +19,7 @@
 
 pub mod agent;
 pub mod attachments;
+pub mod date_picker;
 pub mod dedup;
 pub mod editing;
 pub mod enex;
@@ -47,6 +48,7 @@ pub use attachments::{
     audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
     verify as verify_attachment, AttachmentReport, Integrity,
 };
+pub use date_picker::{DatePicker, PickerDay, MONTH_NAMES, WEEKDAY_HEADERS};
 pub use dedup::{
     apply_merge as apply_dedup_merge, find_duplicates, normalize_tokens,
     plan_merge as plan_dedup_merge, DedupReport, MergePlan, MergeReport, NearPair,

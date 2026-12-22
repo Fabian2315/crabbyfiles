@@ -320,8 +320,25 @@ nothing here claims real-Windows/Mac proof.
 - Still open: neither key is the real NTFS upcase / APFS fold
   table; identical-spelling pairs already on both sides are
   reported but not blocked (nothing to copy or delete);
-  non-UTF-8 names are skipped as partial scans, not compared;
   no real APFS/NTFS/Windows proof yet.
+- Closed (2026-12-22, chief lane 1, same day): non-UTF-8
+  names are compared byte-exactly instead of skipped as
+  partial scans. Relative paths percent-escape each invalid
+  byte as `%NN` (literal `%` as `%25`, so the encoding is
+  injective and escape-lookalike names stay distinct);
+  scanning (including non-UTF-8 directories), hashing,
+  collision/rename detection, and sync planning/apply all
+  work over the encoded paths, apply decodes back to the
+  exact OS name and refuses crafted escapes decoding to a
+  separator/NUL/`..`, the report counts `non_utf8_entries`
+  (agent `files.compare_folders` surfaces it, no catalog
+  change; sensitive-name exclusion judged on decoded
+  names), and a mirror sync no longer refuses deletes for a
+  whole tree because of one legacy-encoded name. Still open:
+  non-Unix unpaired-surrogate names keep the partial-scan
+  treatment (no byte form to escape); Explorer dialog shows
+  the escaped spelling without a dedicated badge yet; no
+  real legacy-encoded volume or Windows/macOS proof.
 
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 

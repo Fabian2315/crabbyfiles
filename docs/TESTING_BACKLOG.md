@@ -45,6 +45,24 @@ app, the testing still owed before the app can be called done.
 - [ ] Windows/macOS: daemon lock + tick behaviour on real
       hardware (try_lock semantics, path handling); no
       service/LaunchAgent installer exists yet.
+## Files folder-compare non-UTF-8 names (2026-12-22, chief lane 1 1511)
+- [x] Offline targeted tests: `cargo test -p crabby-core --lib
+      chief1511` 7/7 (encode/decode injectivity incl.
+      escape-lookalike and truncated tails, crafted-escape
+      root-escape refusal, identical/different byte names with
+      hashing, non-UTF-8 directory walk + mirror sync
+      byte-exact copy/delete, hidden exclusion + rename
+      candidate, case collision over escaped names);
+      `folder_compare` 50/50; agent compare/sensitive test
+      1/1; `cargo check -p crabby-agent` clean. VM/Linux only.
+- [ ] Real legacy-encoded volume (e.g. Shift-JIS/Latin-1 names
+      on removable media) compare + mirror sync on real
+      hardware; Explorer dialog escaped-spelling display and
+      execute-sync path with such names (Light/Dark/Glass).
+- [ ] Windows unpaired-surrogate names: still partial-scan by
+      design (no byte form); verify on real Windows that the
+      scan reports partial and mirror deletes stay refused,
+      and macOS/APFS behaviour for byte names it normalizes.
 
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
@@ -140,6 +158,16 @@ app, the testing still owed before the app can be called done.
       folder showing its localized name in the listing, and
       escaping/UNC/env-var icon references staying
       badge-only (never loaded) for untrusted folders.
+## Task Manager LaunchDaemons owed (2026-12-22 15:11 EST, chief/1511-lane5b)
+- [ ] Real-Mac proof: LaunchDaemon scan against real
+      `/Library/LaunchDaemons` + `/System/Library/LaunchDaemons`
+      (Apple + third-party installer daemons, binary plists,
+      `UserName` variants), merged agent/daemon list in the
+      Startup tab Light/Dark/Glass, read-only refusal, and a
+      HOME-unset launch still listing daemons. Offline:
+      startup tests (parse/scan/merge/toggle-refusal) +
+      `startup-macos` sample renders only.
+
 ## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
 - [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
       `Disabled` toggle on a real Mac (plutil-written and
@@ -499,6 +527,17 @@ app, the testing still owed before the app can be called done.
       file download still allowed by design
 
 ### Mail (chief)
+
+- [ ] Mail IMAP access extensions owed proof (2026-12-22,
+      chief lane 3): offline mock-server tests cover BINARY
+      (RFC 3516), CATENATE (RFC 4469), MULTIAPPEND (RFC 3502),
+      APPENDLIMIT (RFC 7889), UNSELECT (RFC 3691), SAVEDATE
+      (RFC 8514), PREVIEW (RFC 8970), OBJECTID (RFC 8474) and
+      STATUS=SIZE (RFC 8438) wire shapes plus local refusal
+      when unadvertised. Still owed real-server proof
+      (Cyrus/Dovecot/Gmail advertisement variants, CATENATE
+      URL resolution, APPENDLIMIT [TOOBIG] behaviour) and
+      sync/GUI wiring.
 
 - [ ] Mail SMTP submission extensions owed proof
       (2026-12-22, chief lane 3): offline mock-server tests
@@ -1129,6 +1168,14 @@ app, the testing still owed before the app can be called done.
       palette-quantized, visually verified)
 
 ### Notes (Tejaswi)
+
+- [ ] Notes graphical date picker (2026-12-22, chief lane 5):
+      real-host click/keyboard/AT pass over the Remind-panel
+      calendar (month/year nav, spill-day pick, Today, time
+      steppers) on Windows/macOS/Wayland, screen reader
+      announcement of day cells; VM unit + headless
+      Light/Dark/Glass render proof only so far. Picker is
+      UTC and English-chrome like the typed field it feeds.
 
 - [ ] Notes window/scroll prefs (2026-12-22, chief lane 5):
       real-host resize-drag then relaunch restores size and
@@ -4157,7 +4204,9 @@ app, the testing still owed before the app can be called done.
       office.writer_mail_merge_preview; real
       pointer/screen reader/high-DPI, native-speaker
       review of es/fr/de
-- [ ] Backup recovery kit: split-share generation, real
+- [ ] Backup recovery kit: split-share GUI ceremony /
+      real-holder printing proof (core + CLI landed
+      2026-12-22, offline tests only), real
       escrow/institution handoff, GUI first-recording
       fingerprint entry, real backup targets/restores on
       Windows/macOS/Linux; live-host bus
@@ -6210,3 +6259,71 @@ app, the testing still owed before the app can be called done.
       installed by this bundle), sleep/resume catch-up on
       real hardware, Windows/macOS lock-reclaim behaviour
       (non-Linux stale lock is refused for manual removal).
+## Browser extension install/consent/management flow (2026-12-22, chief/1511-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_install` -- 14 passed,
+      0 failed (fresh-install acknowledgement inventory,
+      missing/unoffered ack refusal without consuming the
+      proposal, swapped-package consent-binding refusal,
+      cancel/expiry audit, undeclared optional grants,
+      update escalation diff + re-consent, silent-update
+      eligibility + downgrade ack, policy blockers
+      (developer mode/store channel/blocklist/allowlist/
+      contradictory policy), enterprise force-install ack
+      waiver + management lock, disable/enable/uninstall
+      confirmation + cleanup plan, must-disable listing,
+      persistence round-trip + tamper refusal, pending cap +
+      clock regression, 2,000-round seeded hostile decision
+      sweep); `rustfmt` clean on the new module, no new
+      warnings in touched files.
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      890 passed, 0 failed (876 base + 14 new).
+- [ ] GUI Light/Dark/Glass screenshots owed with the future
+      install prompt / extension management page rendering
+      these proposals and plans (no UI in this bundle).
+- [ ] Real-host proof still owed: shell executing uninstall
+      cleanup steps beside the registry removal, extension
+      runtime executing installed code under sandbox on
+      Windows/macOS/Linux, and Roshan's real-Windows Browser
+      TLS ROOT-store retest (not claimed by this bundle).
+## Mail IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22, chief lane 3)
+- [ ] Real-server proof owed: Cyrus/Dovecot/Gmail
+      advertisement spellings (ESEARCH/ESORT/SORT/
+      THREAD=/SEARCHRES), ESORT ALL wire ordering vs
+      compacted ranges, THREAD dummy-root shapes from a
+      real mailbox, and SEARCHRES `$` lifetime across
+      SELECT/EXPUNGE/other-client changes. Mock-server and
+      parser tests only so far; sync/GUI wiring owed
+      separately (plain UID SEARCH remains the live path).
+## Backup template/set materialization (2026-12-22, chief lane 4)
+- [x] Offline VM: `cargo test --offline -j2 -p crabby-backup`
+      469 lib + 34 bin passed, then 7/7 new
+      `job_materialize` tests after adding the CLI-flag
+      test (470 lib total; strict retention/path labels,
+      disabled-job creation, duplicate refusal byte-identical
+      file, GFS-label refusal writes nothing, set
+      refuse/skip/rename all-or-nothing, malformed jobs file
+      never overwritten, apply flags require `--jobs`).
+- [ ] Real Windows/macOS proof owed: `~/...` expansion
+      against a real profile home, jobs-file atomic save on
+      NTFS/APFS, GUI instantiate/apply surfaces (not in this
+      bundle), agent-bus verbs.
+## Browser Reporting API client model (2026-12-22, chief/1511-lane2b)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib reporting::` 15/15; full
+      `crabby-browser --lib` 891/891 (876 base + 15);
+      `rustfmt` clean on the new module, no new warnings.
+- [ ] Engine/fetch wiring proof: enqueue at CSP/COOP/COEP
+      violation sites and transmit planned deliveries
+      against a real reporting endpoint (model only so far).
+- [ ] Real-Windows Browser proof incl. TLS ROOT-store
+      retest (still owed by Roshan; not claimed here).
+## Backup retention pinning (2026-12-22, chief lane 4 NEXT-2)
+- [ ] Real-host proof owed: pin a snapshot on a real
+      Windows/macOS job directory, run retention past it,
+      confirm it survives and the history entry names it;
+      corrupt the restore-tags book and confirm retention
+      refuses without pruning. VM unit tests only so far.
+- [ ] GUI pin/unpin surface (health dialog) screenshots
+      Light/Dark/Glass owed; CLI + agent paths only in
+      this bundle.

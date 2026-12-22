@@ -9,9 +9,9 @@
 //! never credentials: any secret-like key or value in an
 //! import refuses the whole import, and exporting a set
 //! whose labels carry secret material refuses too.
-//! Importing records the set in this book only; it creates
-//! no job, writes no jobs file and runs no backup (job
-//! creation stays in the editor / jobs file). Persistence
+//! Importing records the set in this book only; real
+//! materialization into disabled jobs-file jobs lives in
+//! [`crate::job_materialize`] (`--set-apply`). Persistence
 //! is strict atomic owner-only (0600); symlink / corrupt /
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
@@ -558,7 +558,7 @@ impl BackupSets {
             }
         }
         lines.push(
-            "Portable definitions only: secrets are excluded, importing creates no job and no backup runs."
+            "Portable definitions only: secrets are excluded; importing records the set, --set-apply materializes disabled jobs into the jobs file, and no backup runs."
                 .into(),
         );
         lines
@@ -574,7 +574,7 @@ impl BackupSets {
                     sources: vec!["~/Documents".into(), "~/Desktop".into()],
                     destination: "/media/backup/crabby".into(),
                     schedule: "daily 02:00".into(),
-                    retention: "gfs 7d/4w/6m".into(),
+                    retention: "keep 7/30".into(),
                     exclusions: 12,
                 },
                 SetJob {
@@ -582,7 +582,7 @@ impl BackupSets {
                     sources: vec!["~/Pictures".into()],
                     destination: "/media/backup/photos".into(),
                     schedule: "weekly 0 03:00".into(),
-                    retention: "gfs 4w/12m".into(),
+                    retention: "keep 4/365".into(),
                     exclusions: 3,
                 },
             ],

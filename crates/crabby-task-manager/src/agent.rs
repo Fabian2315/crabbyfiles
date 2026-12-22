@@ -201,6 +201,9 @@ pub struct StartupSummary {
     pub name: String,
     pub comment: String,
     pub exec: String,
+    /// Mechanism label, e.g. "LaunchAgent" / "LaunchDaemon"
+    /// (empty on the unsupported-platform placeholder row).
+    pub kind: &'static str,
     pub source: &'static str,
     pub status: &'static str,
     pub enabled: bool,
@@ -991,6 +994,7 @@ impl AgentApi {
                 name: String::new(),
                 comment: String::new(),
                 exec: String::new(),
+                kind: "",
                 source: "",
                 status: "",
                 enabled: false,
@@ -1028,6 +1032,7 @@ impl AgentApi {
                 } else {
                     String::new()
                 },
+                kind: e.kind.label(),
                 source: e.source.label(),
                 status: e.status.label(),
                 enabled: e.status.is_enabled(),
@@ -2663,6 +2668,7 @@ mod tests {
             }],
             user_dir: "/home/u/.config/autostart".into(),
             system_dirs: vec!["/etc/xdg/autostart".into()],
+            daemon_dirs: Vec::new(),
             supported: true,
             note: None,
         };
@@ -2672,6 +2678,7 @@ mod tests {
         let listed = api.list_startup_apps(now).unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].enabled && listed[0].supported);
+        assert_eq!(listed[0].kind, "XDG autostart");
         assert_eq!(listed[0].exec, "", "Exec is a command line: withheld");
         assert!(api.audit().is_empty(), "no cmdline read, no audit entry");
         // With the cmdline grant the Exec line is included + audited,

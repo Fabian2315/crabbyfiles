@@ -183,7 +183,15 @@ temp directories:
   `--envelope-migrate` (v1 to v2), credentials only from
   `--password-env`/`--password-file` (and `--new-password-*` /
   `--recovery-key-*`), never argv; generated recovery keys
-  print exactly once; outputs refuse to overwrite. The agent
+  print exactly once; outputs refuse to overwrite.
+  Split shares (Leap-34 completion, `src/shamir.rs`):
+  `--recovery-shares-split <t>of<n>` splits the recovery
+  key (env/file only) into printable Shamir GF(256)
+  threshold shares with split-id + checksum binding;
+  `--recovery-shares-combine <file>` reconstructs from
+  any t (duplicate/mixed/insufficient/typo shares refuse
+  by name); `--recovery-share-inspect <file>` prints
+  non-secret share facts only. The agent
   facade reads headers via `envelope_inspect` (no credential
   through the facade); a GUI envelope dialog and bus
   registration remain owed. PBKDF2 is not memory-hard (Argon2
@@ -268,6 +276,25 @@ temp directories:
   the job's `snapshots/` directory (empty directories inside go
   with the snapshot), never the newest, and never runs implicitly
   during a backup.
+  A snapshot pinned in the job's restore-tags book
+  (`--restore-tags <job-dir> --tags-pin <snapshot-id>`, Leap-42)
+  is never pruned — pin wins over keep-last/keep-days, kept
+  candidates are named in history, and an unreadable
+  restore-tags book refuses retention fail-closed rather than
+  pruning blind. `--tags-unpin <snapshot-id>` ends the
+  protection; pinning a non-snapshot id refuses.
+
+- **Template instantiate / set apply** — recorded job
+  templates (Leap-37) and backup sets (Leap-38) materialize
+  into real jobs: `--job-templates <dir>
+  --template-instantiate-apply <template>=<job> --jobs
+  <path>` and `--backup-set <dir> --set-apply <name> --jobs
+  <path> [--set-strategy refuse|skip|rename]`. Created jobs
+  are disabled and no backup runs. Schedule labels use the
+  jobs-file grammar, retention labels must read
+  `keep <keep-last>[/<keep-days>]`, paths must be absolute
+  or `~/...`; anything else refuses by name and writes
+  nothing (set apply is all-or-nothing).
 
 Snapshot layout:
 

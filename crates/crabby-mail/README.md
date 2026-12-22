@@ -152,6 +152,26 @@ client (implicit TLS and STARTTLS; no downgrade path):
   logged or persisted. All command/header interpolation is
   injection-checked; response sizes are capped.
 
+## IMAP search extensions: ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
+
+`src/imap_esearch.rs` + `ImapClient` methods in
+`src/protocol.rs`: ESEARCH `RETURN (MIN MAX ALL COUNT)`
+(RFC 4731 — aggregates without transferring the full UID
+list; ALL kept in wire order as ranges, expansion capped
+and refused rather than truncated, COUNT/MIN/MAX
+disagreements reported as warnings), ESORT (RFC 5267) and
+SORT (RFC 5256; ARRIVAL/CC/DATE/FROM/SIZE/SUBJECT/TO plus
+DISPLAYFROM/DISPLAYTO from RFC 5957, REVERSE per key),
+THREAD REFERENCES/ORDEREDSUBJECT (RFC 5256; bounded
+nested-tree parsing, dummy roots for missing parents),
+and SEARCHRES (RFC 5182) `SAVE` with `UID FETCH/STORE/
+COPY/MOVE $` on the saved result. Every command is
+capability-gated by name — an unadvertised extension is
+refused locally, nothing sent. Honest limits: protocol
+layer only, sync/GUI still use plain `UID SEARCH` and
+local sort/thread; no PARTIAL (RFC 9394) / FUZZY
+(RFC 6203); no real-server proof yet.
+
 ## Live wiring (account setup -> sync -> outbox)
 
 `src/wiring.rs` connects the pieces into one GUI state machine:
@@ -707,3 +727,26 @@ the existing LIST path rather than namespace prefixes,
 SETMETADATA values must be quoted-string-safe text (no
 literal upload), and real Cyrus/Dovecot proof is still
 owed.
+## IMAP access extensions (2026-12-22)
+
+`src/imap_access.rs` plus `ImapClient` methods in
+`src/protocol.rs` cover the standard message-access/append
+extensions that previously had no code: BINARY (RFC 3516,
+decoded part fetch chunked under a caller cap with
+BINARY.SIZE verification, `BINARY` literal8 APPEND),
+CATENATE (RFC 4469, TEXT literals + validated credential-free
+`imap://` URL parts, so forwarding need not re-upload the
+original), MULTIAPPEND (RFC 3502, per-message flags/date,
+APPENDUID set capped at messages sent), APPENDLIMIT
+(RFC 7889, `APPENDLIMIT=n` pre-flight refusal; bare token
+means unpublished limit), UNSELECT (RFC 3691, local selection
+clears only on tagged OK), SAVEDATE (RFC 8514), PREVIEW
+(RFC 8970, length/FUZZY parameters, fuzzy marker preserved),
+OBJECTID (RFC 8474 EMAILID/THREADID, charset/length
+validated) and STATUS SIZE (RFC 8438) + MAILBOXID via
+`status_extended`. Every command is capability-gated by
+name: an unadvertised extension is refused locally with
+`MailError::Unsupported` and nothing is sent. Honest limits:
+protocol layer only -- sync/GUI still use `BODY.PEEK`
+re-fetch and single APPEND, no URLAUTH (RFC 4467) minting,
+no real-server proof yet.

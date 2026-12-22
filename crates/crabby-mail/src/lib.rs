@@ -56,6 +56,13 @@ pub fn now_unix() -> i64 {
 
 pub mod charset_mb;
 mod charset_mb_tables;
+pub mod imap_access;
+pub use imap_access::{
+    parse_append_limit, parse_binary_section, parse_extended_status_line, parse_imap_date_time,
+    parse_message_meta, parse_multi_appenduid, preview_param, valid_object_id,
+    validate_catenate_parts, validate_catenate_url, AppendLimit, BinarySection, CatenatePart,
+    ExtendedFolderStatus, MessageMeta, MultiAppendResult,
+};
 pub mod pop3;
 pub use pop3::{
     plan_pop3_download, Pop3AuthMethod, Pop3Capabilities, Pop3Client, Pop3Downloaded,
@@ -411,6 +418,14 @@ pub mod mailbox;
 pub use mailbox::{
     canonical_mailbox, is_valid_mailbox, parse_mailbox as parse_addr_spec, MailDomain, Mailbox,
     MAX_DOMAIN_BYTES, MAX_LOCAL_BYTES, MAX_MAILBOX_BYTES,
+};
+pub mod imap_esearch;
+pub use imap_esearch::{
+    capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_sort_line,
+    parse_thread_line, sort_keys_wire, validate_saved_ref, validate_search_charset, EsearchResult,
+    EsearchReturn, SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode, MAX_CHARSET_BYTES,
+    MAX_ESEARCH_RANGES, MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_SORT_KEYS, MAX_SORT_RESULTS,
+    MAX_THREAD_NODES,
 };
 pub mod search_index;
 pub mod threading;

@@ -439,11 +439,21 @@ Honest limits / not yet:
 
 - Leap-34 recovery kit is a plan/printable summary only:
   it identifies a backup by key fingerprint and records
-  an escrow choice, but no escrow service is contacted,
-  split-share generation is not implemented, and the GUI
-  cannot do first recording (fingerprint entry is
-  CLI/agent so secret-shaped input stays out of the
-  window). Passphrase/key material is never handled here.
+  an escrow choice, but no escrow service is contacted
+  and the GUI cannot do first recording (fingerprint
+  entry is CLI/agent so secret-shaped input stays out of
+  the window). Split-share generation is implemented
+  (2026-12-22, `src/shamir.rs`): own pure-Rust Shamir
+  sharing over GF(256), printable `CRABSHARE1-<t>of<n>-`
+  shares bound by a random split id + checksum, CLI
+  `--recovery-shares-split/combine` + `--recovery-share-
+  inspect`, key only from env/file, shares/recovered key
+  print exactly once and are never stored. Honest limits:
+  no GUI split/combine ceremony, no agent-facade share
+  verb (by design), shares are bearer secrets (any t
+  holders reconstruct; lost/extra shares cannot be
+  revoked without re-splitting a rotated key), and no
+  real-holder/printing proof yet.
 
 - Leap-35 transfer windows record and assess a per-job
   bandwidth/schedule policy (throttle, allowed hours,
@@ -465,17 +475,33 @@ Honest limits / not yet:
   filesystem measurements.
 - Leap-37 job cloning/templates record reusable job
   shapes (sources, destination, schedule, retention,
-  exclusion count, 0600) with clone/instantiate plans,
-  but instantiating is a plan only: it creates no job,
-  writes no jobs file and runs no backup. Templates are
-  recorded beside one job, not shared across machines.
+  exclusion count, 0600) with clone/instantiate plans.
+  Materialization landed (chief lane 4, 2026-12-22):
+  `--template-instantiate-apply <template>=<job> --jobs
+  <path>` creates the real job in the jobs file, disabled,
+  with strict schedule/retention/path label parsing
+  (free-form retention text such as GFS shorthand and
+  relative/`~user` paths refuse by name; `~/...` expands
+  against `$HOME`), duplicate name/id refusal, and the
+  recorded exclusion count reported as not carried
+  (count only, no patterns). No backup runs; enabling is
+  a separate editor step. Templates are recorded beside
+  one job, not shared across machines; GUI instantiate
+  and agent-bus verbs remain open.
 - Leap-38 backup set export/import records portable JSON
   job definitions (0600 book) with strict validation and
-  a refuse/skip/rename conflict plan, but importing
-  records the set only: it creates no job, writes no jobs
-  file and runs no backup. Sets are recorded beside one
-  job; cross-machine transfer is the exported JSON text
-  itself (secrets excluded, secret fields refuse).
+  a refuse/skip/rename conflict plan; importing records
+  the set only. Materialization landed (chief lane 4,
+  2026-12-22): `--set-apply <name> --jobs <path>` creates
+  every job of a recorded set in the jobs file, disabled,
+  all-or-nothing under the conflict strategy (refuse /
+  skip / deterministic rename), with the same strict
+  label parsing as template instantiate and a malformed
+  existing jobs file never overwritten. No backup runs.
+  Sets are recorded beside one job; cross-machine
+  transfer is the exported JSON text itself (secrets
+  excluded, secret fields refuse); GUI apply and
+  agent-bus verbs remain open.
 
 - Leap-39 alternate-location restore remap and job
   dependency/order graph are recorded plans (0600 books
@@ -509,10 +535,22 @@ Honest limits / not yet:
 - Leap-42 restore-point tagging/pinning and job
   priority/queue are recorded books (0600 beside one
   job): tags/pins with a retention plan and priorities/
-  weights/queue states with a run-order plan. No
-  snapshot is pinned, expired or deleted and no
-  scheduler is touched; backend pinning/expiry and
-  queue execution remain owed daemon/service work.
+  weights/queue states with a run-order plan.
+  Backend pinning landed (chief lane 4 NEXT-2,
+  2026-12-22): a pinned point naming a real snapshot id
+  is never pruned by `apply_retention` (pin wins over
+  keep-last/keep-days candidates, kept candidates named
+  in history), an unreadable/malformed/symlinked
+  restore-tags book refuses retention fail-closed, and
+  `--restore-tags <job-dir> --tags-pin <snapshot-id>` /
+  `--tags-unpin <snapshot-id>` (plus agent
+  `restore_tags_record` `pin:`/`unpin:`) pin/unpin a
+  real catalog snapshot with day/size derived from its
+  manifest (typo/non-snapshot ids refuse). Expiry of
+  unpinned points stays with the retention policy (no
+  new deletion path); recorded points naming no real
+  snapshot pin nothing. Queue execution and a GUI
+  pin/unpin surface remain owed.
 
 Leap-44 closed: job health scoring from recorded
 facts (success/failure days, 30-day outcomes,

@@ -2808,14 +2808,14 @@ impl AgentApi {
             ),
             mk(
                 "restore_tags_plan",
-                "Recorded restore points with tags and pins plus retention plan for a job directory; recorded points only, nothing pinned or deleted on any backend",
+                "Recorded restore points with tags and pins plus retention plan for a job directory; pinned real snapshots are never pruned by retention, nothing deleted",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
             ),
             mk(
                 "restore_tags_record",
-                "Record one restore point (point|day|size-mb|tags|pinned|note) or pin/unpin/tag step in the job directory; duplicates and illegal repeats refuse, nothing is pinned or deleted",
+                "Record one restore point (point|day|size-mb|tags|pinned|note) or pin/unpin/tag step in the job directory; pin:<snapshot-id> pins a real snapshot against retention pruning; duplicates and illegal repeats refuse, nothing is deleted",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -3956,7 +3956,7 @@ impl AgentApi {
             "restore_tags_plan",
             format!("read restore tags for job {job_id}"),
             true,
-            "recorded points only; nothing pinned or deleted",
+            "pinned real snapshots are kept by retention; nothing deleted",
         );
         Ok(lines)
     }
@@ -3972,6 +3972,39 @@ impl AgentApi {
     ) -> Result<Vec<String>, String> {
         self.gate("restore_tags_record", confirmed, now)?;
         let job = self.job(job_id)?.clone();
+        // pin:<id> / unpin:<id> go through the backend pin
+        // path when the id names a real snapshot (recorded
+        // or not), so the protection retention enforces is
+        // exactly what was asked for; other specs are
+        // recorded-point steps as before.
+        if let Some(id) = entry_spec.strip_prefix("pin:") {
+            let line = crate::pin_snapshot(&job, id).map_err(|e| e.to_string())?;
+            self.log(
+                now,
+                "restore_tags_record",
+                format!("pinned snapshot {id} for job {job_id}"),
+                true,
+                "pinned against retention pruning; nothing deleted",
+            );
+            return Ok(vec![
+                line,
+                format!("Retention will never prune snapshot {id:?} while pinned."),
+            ]);
+        }
+        if let Some(id) = entry_spec.strip_prefix("unpin:") {
+            let line = crate::unpin_snapshot(&job, id).map_err(|e| e.to_string())?;
+            self.log(
+                now,
+                "restore_tags_record",
+                format!("unpinned snapshot {id} for job {job_id}"),
+                true,
+                "pin removed; nothing deleted",
+            );
+            return Ok(vec![
+                line,
+                format!("Retention may prune snapshot {id:?} again."),
+            ]);
+        }
         let mut book = crate::load_restore_tags(&job.job_dir())?.unwrap_or_default();
         let lines = book.apply_record(entry_spec)?;
         crate::save_restore_tags(&job.job_dir(), &book)
@@ -3981,7 +4014,7 @@ impl AgentApi {
             "restore_tags_record",
             format!("recorded restore point for job {job_id}"),
             true,
-            "recorded points only; nothing pinned or deleted",
+            "recorded point; pinned real snapshots are kept by retention, nothing deleted",
         );
         Ok(lines)
     }

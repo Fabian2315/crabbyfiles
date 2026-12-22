@@ -401,6 +401,25 @@ Real today:
   `WebSocket` constructor or live socket yet, no
   `permessage-deflate`, handshake redirects not followed
   (see GAPS.md).
+- **Reporting API client model** (`src/reporting.rs`):
+  endpoint groups from `Reporting-Endpoints` and legacy
+  `Report-To` (https-only endpoints, loopback-http
+  exception, credentials/fragments refused, `max_age`
+  expiry, `include_subdomains` scoping, priority/weighted
+  endpoint choice), NEL policies with deterministic
+  success/failure sampling, typed report bodies
+  (`csp-violation`, `coop`, `coep`, `deprecation`,
+  `intervention`, `crash`, `network-error`) redacted at
+  construction (cross-origin blocked URIs reduce to their
+  origin, credentials/fragments never enter a report), a
+  bounded per-origin queue with dedupe coalescing, delivery
+  planning (`application/reports+json` batches with
+  age/expires, legacy `application/csp-report` for
+  `report-uri`), outcome handling (410 removes the
+  endpoint, 429/5xx/transport retry with backoff), and
+  bounded persistence re-validated on load. Model only:
+  nothing is transmitted yet and engine hookup at each
+  violation site is owed (see GAPS.md).
 - **Extension manifest model** (`src/extensions.rs`):
   MV2/MV3 `manifest.json` parse/validate (strict bounded
   JSON, duplicate keys refused, every diagnostic collected
@@ -436,6 +455,24 @@ Real today:
   bounded persistence re-validated on load. Decides only:
   no runtime executes extension code and decisions are not
   yet wired into the live fetch path (see GAPS.md).
+- **Extension install/consent/management flow**
+  (`src/extension_install.rs`): the decision layer driving
+  the registry -- install proposals (identity, source/vetting,
+  risk-ordered consent inventory, required vs optional
+  permissions/hosts, capability inventory, package
+  diagnostics, update escalation diff), separate named
+  acknowledgements (unsigned/unpacked source, downgrade,
+  vetting downgrade, permission/host escalation, all-urls,
+  unknown/critical permissions, URL overrides, devtools,
+  externally-connectable), fingerprint-bound single-use
+  expiring consent (a swapped package cannot reuse it),
+  silent-update eligibility, enterprise policy
+  (blocklist/allowlist/force-installed/developer mode/
+  unsigned-sideload switch), gated enable/disable/uninstall
+  plans with data-cleanup steps, and a bounded audit log
+  with re-validated persistence (pending consent never
+  persists). Decides only: no GUI prompt is drawn and no
+  extension code executes (see GAPS.md).
 - **Per-extension storage isolation**
   (`src/extension_storage.rs`): the `chrome.storage` model
   -- local/sync/session/managed areas isolated by
@@ -725,6 +762,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   registry: consent-gated install/update, grants, DNR
   dynamic/session rules, cross-extension evaluation,
   persistence.
+- `src/extension_install.rs` -- extension install/consent/
+  management flow: proposals, acknowledgements, escalation
+  diffs, enterprise policy, audit, persistence.
 - `src/extension_storage.rs` -- per-extension
   `chrome.storage` model: local/sync/session/managed
   isolation, quotas, write-rate limits, persistence.
@@ -751,6 +791,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   nosniff, COOP/COEP/CORP, Permissions-Policy,
   X-Frame-Options.
 - `src/web_security.rs` -- CSP, mixed content, CORS, SRI.
+- `src/reporting.rs` -- Reporting API client model:
+  endpoint groups, NEL, report queue, delivery planning.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/webapi.rs` -- pure byte/text web-platform rules
   (base64, encoding, typed arrays, Blob, DOMException,

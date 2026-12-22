@@ -437,6 +437,39 @@ what is real today; this file is the owed list.
   backing models, `i18n.getMessage` locale-catalog loading,
   `runtime.getContexts`, native messaging, and
   real-Windows proof.
+  The install/consent/management flow model landed beside
+  the registry (2026-12-22, `src/extension_install.rs`):
+  proposal construction over an inspected package (identity,
+  source/vetting, risk-ordered consent inventory, required
+  vs optional permissions/host patterns, capability
+  inventory, package diagnostics, named policy/channel
+  blockers), separate per-item acknowledgements (unsigned/
+  unpacked source, version/vetting downgrade, permission/
+  host escalation on update via an escalation diff against
+  the installed copy, all-urls access, unknown/critical
+  permissions, chrome URL overrides, devtools page,
+  externally-connectable exposure), consent bound to a
+  fingerprint of the exact package (identity, version,
+  manifest surface, every entry path/size/SHA-256),
+  single-use and expiring, with undeclared optional grants
+  and unoffered acknowledgements refused whole,
+  silent-update eligibility for no-escalation updates,
+  enterprise policy (blocklist with reasons, allowlist,
+  force-installed IDs the user cannot disable/uninstall
+  with audited acknowledgement waiver, developer-mode and
+  unsigned-sideload switches, must-disable listing), gated
+  enable/disable/uninstall plans naming data-cleanup steps
+  (contexts, shell state, storage areas, package files,
+  registry entry), and a bounded audit log plus bounded
+  persistence re-validated whole on load (pending consent
+  is session-only). Still owed: everything that makes an
+  extension run -- a GUI prompt/management page rendering
+  these proposals and plans, executing the cleanup steps
+  beside the registry removal, the `chrome.*`/`browser.*`
+  API surface, options/popup/action UI, and wiring registry
+  decisions into the live fetch path. The flow model
+  decides and audits; it draws nothing and executes no
+  extension code.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no
@@ -462,8 +495,20 @@ what is real today; this file is the owed list.
   graph), COEP `credentialless` credential omission
   (same-site cross-origin loads may still carry cookies;
   third-party cookies are already blocked by default),
-  COOP/COEP `report-to` reporting (no reporting client,
-  same as CSP), an iframe model for XFO/`frame-ancestors`
+  COOP/COEP `report-to` reporting (the client model landed
+  2026-12-22, `src/reporting.rs`: `Reporting-Endpoints` /
+  legacy `Report-To` endpoint groups, NEL policies with
+  deterministic sampling, typed redacted report bodies for
+  csp-violation/coop/coep/deprecation/intervention/crash/
+  network-error, bounded dedupe-coalescing queue, delivery
+  planning with priority/weighted endpoint choice and
+  `application/reports+json` + legacy
+  `application/csp-report` shapes, 410 endpoint removal and
+  backoff retry, bounded persistence re-validated on load;
+  still owed is the wiring -- enqueueing at each violation
+  site in the engine and transmitting planned deliveries
+  from the fetch layer, plus a `ReportingObserver` JS
+  surface), an iframe model for XFO/`frame-ancestors`
   to refuse in, `crossorigin` attribute modes on element
   loads (all element loads are no-cors today), and
   real-Windows proof of the whole network path (the TLS
