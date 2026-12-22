@@ -376,17 +376,23 @@ pub struct SchemeReport {
 
 impl SchemeReport {
     pub fn failures(&self) -> Vec<&ColorCheck> {
-        self.checks.iter().filter(|c| !c.passes).collect()
+        self.checks
+            .iter()
+            .filter(|c| !c.passes || !c.ratio.is_finite() || c.ratio < self.min_ratio)
+            .collect()
     }
 
     pub fn passes(&self) -> bool {
-        self.checks.iter().all(|c| c.passes)
+        // No checks is not a pass, and a forged check whose
+        // ratio is NaN or below the demand does not pass
+        // however its `passes` flag is set (proof round 10).
+        !self.checks.is_empty() && self.failures().is_empty()
     }
 
     /// The worst ratio in the scheme (the number a settings
     /// UI would show as "minimum contrast").
     pub fn worst_ratio(&self) -> f32 {
-        if self.checks.is_empty() {
+        if self.checks.is_empty() || self.checks.iter().any(|c| !c.ratio.is_finite()) {
             0.0
         } else {
             self.checks
@@ -409,7 +415,14 @@ impl SchemeReport {
             let list: Vec<String> = failures
                 .iter()
                 .take(4)
-                .map(|c| format!("{} {:.1}:1", c.name, c.ratio))
+                .map(|c| {
+                    let ratio = if c.ratio.is_finite() {
+                        format!("{:.1}:1", c.ratio)
+                    } else {
+                        "n/a".to_string()
+                    };
+                    format!("{} {ratio}", echo(&c.name))
+                })
                 .collect();
             let more = if failures.len() > 4 {
                 format!(", +{} more", failures.len() - 4)
@@ -522,6 +535,8 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
     let mut scheme = ColorScheme::default();
     let mut warnings = Vec::new();
     let mut applied = 0usize;
+    let mut seen_slots: Vec<u8> = Vec::new();
+    let mut warned_slots: Vec<u8> = Vec::new();
     // The cap counts content lines, as in keybindings: a
     // long comment header must not push the scheme itself
     // past the cap and silently drop it.
@@ -552,7 +567,7 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
         // Resolve the slot first: an unknown key earns one
         // warning, not an alpha warning about a value that
         // was never going to be applied.
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
         enum Slot {
             Background,
             Foreground,
@@ -587,6 +602,30 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
                 echo(value)
             ));
         }
+        // Duplicate slots (aliases included) still last-win,
+        // as scheme layering expects, but never silently: the
+        // earlier line is dead and the user should know.
+        let slot_id = match slot {
+            Slot::Background => 0,
+            Slot::Foreground => 1,
+            Slot::Cursor => 2,
+            Slot::SelectionBackground => 3,
+            Slot::SelectionForeground => 4,
+            Slot::Ansi(i) => 5 + i as u8,
+        };
+        if seen_slots.contains(&slot_id) {
+            if !warned_slots.contains(&slot_id) {
+                warned_slots.push(slot_id);
+                warnings.push(format!(
+                    "line {}: duplicate key '{}'; last value wins",
+                    lineno + 1,
+                    echo(&key)
+                ));
+            }
+        } else {
+            seen_slots.push(slot_id);
+            applied += 1;
+        }
         match slot {
             Slot::Background => scheme.background = color,
             Slot::Foreground => scheme.foreground = color,
@@ -595,7 +634,6 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
             Slot::SelectionForeground => scheme.selection_foreground = color,
             Slot::Ansi(i) => scheme.ansi[i] = color,
         }
-        applied += 1;
     }
     ParsedScheme {
         scheme,
@@ -877,8 +915,10 @@ no equals here
     fn hostile_scheme_text_is_bounded() {
         let text = "background = #000000\n".repeat(MAX_SCHEME_LINES + 10);
         let parsed = parse_scheme(&text);
-        assert_eq!(parsed.applied, MAX_SCHEME_LINES);
-        assert_eq!(parsed.warnings.len(), 1);
+        // One distinct slot applied; one duplicate warning
+        // (not one per line) plus the line-cap warning.
+        assert_eq!(parsed.applied, 1);
+        assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
         let _ = parse_scheme("\u{0} = \u{1f980}\n= =\n");
         // Blend with non-finite t does not panic or wrap.
         assert_eq!(Rgb::BLACK.blend(Rgb::WHITE, f32::NAN), Rgb::BLACK);

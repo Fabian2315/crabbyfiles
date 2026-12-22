@@ -553,9 +553,15 @@ impl EnvSet {
         out
     }
 
-    /// dotenv serialisation (round-trips through `parse_dotenv`).
+    /// dotenv serialisation (round-trips through `parse_dotenv`,
+    /// including explicit unsets, written as
+    /// `# crabby-unset: NAME` comments — inert to other dotenv
+    /// readers, honoured by ours).
     pub fn to_dotenv(&self, redact_secrets: bool) -> String {
         let mut out = String::new();
+        for name in &self.unsets {
+            out.push_str(&format!("# crabby-unset: {name}\n"));
+        }
         for (k, v) in &self.vars {
             let secret = name_looks_secret(k) || value_looks_secret(v);
             if redact_secrets && secret {
@@ -617,6 +623,13 @@ pub fn parse_dotenv(text: &str) -> DotenvReport {
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
+        if let Some(name) = line.strip_prefix("# crabby-unset:") {
+            let name = name.trim();
+            if let Err(e) = report.set.unset(name) {
+                report.errors.push((line_no, e.to_string()));
+            }
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }

@@ -254,23 +254,40 @@ pub fn detect_format(bytes: &[u8]) -> HistoryFormat {
     let mut extended = 0usize;
     let mut fish = 0usize;
     let mut bash_ts = 0usize;
+    let mut nonempty = 0usize;
+    let mut first: Option<HistoryFormat> = None;
     for line in text.lines().take(200) {
-        if parse_extended_header(line).is_some() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        nonempty += 1;
+        let shape = if parse_extended_header(line).is_some() {
             extended += 1;
+            Some(HistoryFormat::ZshExtended)
         } else if line.starts_with("- cmd:") {
             fish += 1;
+            Some(HistoryFormat::Fish)
         } else if bash_timestamp(line).is_some() {
             bash_ts += 1;
+            Some(HistoryFormat::Bash)
+        } else {
+            None
+        };
+        if first.is_none() {
+            first = Some(shape.unwrap_or(HistoryFormat::ZshPlain));
         }
     }
-    if fish > 0 && fish >= extended {
-        HistoryFormat::Fish
-    } else if extended > 0 {
-        HistoryFormat::ZshExtended
-    } else if bash_ts > 0 {
-        HistoryFormat::Bash
-    } else {
-        HistoryFormat::ZshPlain
+    // One marker-shaped line inside a plain history must not
+    // hijack the whole file: the marker format must open the
+    // file or dominate the sample (proof round 10).
+    match first {
+        Some(format @ (HistoryFormat::Fish | HistoryFormat::ZshExtended)) => format,
+        _ if fish >= 2 && fish * 3 >= nonempty => HistoryFormat::Fish,
+        _ if extended * 2 > nonempty && extended > 0 => HistoryFormat::ZshExtended,
+        _ if bash_ts > 0 && (first == Some(HistoryFormat::Bash) || bash_ts * 2 >= nonempty) => {
+            HistoryFormat::Bash
+        }
+        _ => HistoryFormat::ZshPlain,
     }
 }
 
@@ -538,6 +555,8 @@ fn fish_unescape(text: &str) -> String {
 fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
     let mut current: Option<(String, Option<i64>, Vec<String>)> = None;
     let mut in_paths = false;
+    let mut seen_when = false;
+    let mut seen_paths = false;
     let flush = |current: &mut Option<(String, Option<i64>, Vec<String>)>, sink: &mut EntrySink| {
         if let Some((command, when, paths)) = current.take() {
             sink.offer(&command, when, None, paths);
@@ -550,13 +569,27 @@ fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
             flush(&mut current, sink);
             current = Some((fish_unescape(cmd.trim_start()), None, Vec::new()));
             in_paths = false;
+            seen_when = false;
+            seen_paths = false;
         } else if let Some(when) = text.trim_start().strip_prefix("when:") {
-            if let Some((_, slot, _)) = current.as_mut() {
+            // A duplicate field is malformed and keeps the
+            // first value: a garbage duplicate must not erase
+            // a valid timestamp (proof round 10).
+            if current.is_none() || seen_when {
+                report.malformed = report.malformed.saturating_add(1);
+            } else if let Some((_, slot, _)) = current.as_mut() {
                 *slot = when.trim().parse::<i64>().ok().and_then(valid_timestamp);
+                seen_when = true;
             }
             in_paths = false;
         } else if text.trim_start() == "paths:" {
-            in_paths = true;
+            if current.is_none() || seen_paths {
+                report.malformed = report.malformed.saturating_add(1);
+                in_paths = false;
+            } else {
+                seen_paths = true;
+                in_paths = true;
+            }
         } else if in_paths {
             if let Some(path) = text.trim_start().strip_prefix("- ") {
                 if let Some((_, _, paths)) = current.as_mut() {
@@ -643,7 +676,9 @@ pub struct ExportPlan {
 
 pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPlan {
     let mut plan = ExportPlan {
-        entries: entries.len(),
+        // The plan describes what serialise will write, which
+        // is capped at MAX_ENTRIES — not the forged length.
+        entries: entries.len().min(MAX_ENTRIES),
         ..Default::default()
     };
     for entry in entries.iter().take(MAX_ENTRIES) {
@@ -664,7 +699,12 @@ pub fn export_plan(entries: &[HistoryEntry], target: HistoryFormat) -> ExportPla
         }
         let line = (entry.command.len() as u64)
             .saturating_add(24)
-            .saturating_add(entry.paths.iter().map(|p| p.len() as u64 + 4).sum::<u64>());
+            .saturating_add(
+                entry
+                    .paths
+                    .iter()
+                    .fold(0u64, |acc, p| acc.saturating_add(p.len() as u64 + 4)),
+            );
         plan.estimated_bytes = plan.estimated_bytes.saturating_add(line);
     }
     plan
@@ -678,7 +718,7 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
     for entry in entries.iter().take(MAX_ENTRIES) {
         match target {
             HistoryFormat::Bash => {
-                if let Some(ts) = entry.started_at {
+                if let Some(ts) = entry.started_at.filter(|ts| *ts >= 0) {
                     out.push_str(&format!("#{ts}\n"));
                 }
                 out.push_str(&entry.command);
@@ -691,7 +731,7 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
             HistoryFormat::ZshExtended => {
                 out.push_str(&format!(
                     ": {}:{};{}\n",
-                    entry.started_at.unwrap_or(0),
+                    entry.started_at.unwrap_or(0).max(0),
                     entry.elapsed_secs.unwrap_or(0),
                     entry.command.replace('\n', "\\\n")
                 ));
@@ -699,12 +739,17 @@ pub fn serialise(entries: &[HistoryEntry], target: HistoryFormat) -> String {
             HistoryFormat::Fish => {
                 let escaped = entry.command.replace('\\', "\\\\").replace('\n', "\\n");
                 out.push_str(&format!("- cmd: {escaped}\n"));
-                if let Some(ts) = entry.started_at {
+                if let Some(ts) = entry.started_at.filter(|ts| *ts >= 0) {
                     out.push_str(&format!("  when: {ts}\n"));
                 }
                 if !entry.paths.is_empty() {
                     out.push_str("  paths:\n");
                     for path in &entry.paths {
+                        // The byte cap binds inside one entry's
+                        // path list too, not just between entries.
+                        if out.len() > MAX_HISTORY_BYTES {
+                            break;
+                        }
                         // Escape newlines too: a path carrying
                         // one injected whole `- cmd:` records
                         // into the exported file (proof round 6).

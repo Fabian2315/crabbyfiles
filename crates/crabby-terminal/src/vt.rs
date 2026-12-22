@@ -638,6 +638,10 @@ pub(crate) fn classify_escape(intermediates: &[u8], final_byte: u8) -> SequenceK
     if intermediates.is_empty() && final_byte == b'c' {
         return SequenceKind::HostCommand; // RIS full reset
     }
+    if intermediates.is_empty() && final_byte == b'Z' {
+        // DECID: elicits a DA response on the input stream.
+        return SequenceKind::Query;
+    }
     if matches!(
         intermediates.first(),
         Some(b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/')
@@ -684,6 +688,9 @@ pub(crate) fn classify_csi(
         // XTVERSION (CSI > q), kitty keyboard query (CSI ? u).
         (Some(b'>'), [], b'q') => return SequenceKind::Query,
         (Some(b'?'), _, b'u') => return SequenceKind::Query,
+        // Kitty keyboard push/set/pop (CSI >/= /< … u) is mode
+        // state, not the benign edit plain CSI u is.
+        (Some(b'>' | b'=' | b'<'), _, b'u') => return SequenceKind::Mode,
         // DECREQTPARM (CSI Ps x with no intermediate; the
         // $ x / * x forms below are rect fill / DECSACE).
         (_, [], b'x') => return SequenceKind::Query,
