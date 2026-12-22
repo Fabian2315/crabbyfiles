@@ -265,36 +265,47 @@ pub fn indent_guides(
 ) -> Vec<LineGuides> {
     let tab = tab_width.clamp(1, 16);
     let unit = indent_unit.clamp(1, 16);
-    let lines: Vec<&str> = text.split('\n').collect();
-    let indents: Vec<(usize, bool)> = lines.iter().map(|l| indent_of(l, tab)).collect();
+    if count == 0 {
+        return Vec::new();
+    }
+    let indents: Vec<(usize, bool)> = text.split('\n').map(|l| indent_of(l, tab)).collect();
     // Effective indent per line: blanks inherit min(above, below)
     // non-blank indent so guides pass through empty rows at the
     // shallower level instead of vanishing or overreaching.
-    let effective = |i: usize| -> usize {
-        let (indent, blank) = indents[i];
-        if !blank {
-            return indent;
+    // Two linear sweeps precompute the neighbours: searching
+    // above+below per blank line was quadratic on a blank
+    // flood (and on every viewport frame inside one).
+    let mut effective = vec![0usize; indents.len()];
+    let mut above: Option<usize> = None;
+    for (i, &(indent, blank)) in indents.iter().enumerate() {
+        if blank {
+            effective[i] = above.unwrap_or(usize::MAX);
+        } else {
+            effective[i] = indent;
+            above = Some(indent);
         }
-        let above = (0..i).rev().find(|&j| !indents[j].1).map(|j| indents[j].0);
-        let below = (i + 1..lines.len())
-            .find(|&j| !indents[j].1)
-            .map(|j| indents[j].0);
-        match (above, below) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => 0,
+    }
+    let mut below: Option<usize> = None;
+    for (i, &(indent, blank)) in indents.iter().enumerate().rev() {
+        if blank {
+            effective[i] = match below {
+                Some(b) => effective[i].min(b),
+                None if effective[i] == usize::MAX => 0,
+                None => effective[i],
+            };
+        } else {
+            below = Some(indent);
         }
-    };
+    }
     let caret_indent = caret_line
-        .filter(|&c| c < lines.len())
-        .map(|c| effective(c));
+        .filter(|&c| c < indents.len())
+        .map(|c| effective[c]);
     let mut out = Vec::new();
     for line_no in start_line..start_line.saturating_add(count) {
-        if line_no >= lines.len() {
+        if line_no >= indents.len() {
             break;
         }
-        let indent = effective(line_no);
+        let indent = effective[line_no];
         let columns = guide_columns(indent, unit);
         // Active guide: on the caret line and lines of its block,
         // the guide at the caret's indent level (deepest guide
@@ -599,5 +610,18 @@ mod tests {
             assert_eq!(WhitespaceMode::from_name(mode.name()), Some(mode));
         }
         assert_eq!(WhitespaceMode::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn proof6_indent_guides_blank_flood_linear() {
+        // Effective-indent lookup rescanned above+below for
+        // every blank line: quadratic on a blank flood.
+        let text = "\n".repeat(100_000);
+        let guides = indent_guides(&text, 0, 100_000, 4, 4, None);
+        assert_eq!(guides.len(), 100_000);
+        assert!(guides.iter().all(|g| g.blank && g.columns.is_empty()));
+        // Neighbour inheritance still works.
+        let guides = indent_guides("    a\n\n  b", 0, 3, 2, 4, None);
+        assert_eq!(guides[1].columns, vec![0]);
     }
 }

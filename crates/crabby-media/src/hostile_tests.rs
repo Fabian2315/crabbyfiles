@@ -275,7 +275,11 @@ fn ogg_stream_flood_is_capped() {
         ));
     }
     let parsed = crate::ogg::parse_ogg(&data).unwrap();
-    assert!(parsed.streams.len() <= 1024, "streams {}", parsed.streams.len());
+    assert!(
+        parsed.streams.len() <= 1024,
+        "streams {}",
+        parsed.streams.len()
+    );
     assert!(parsed.bad_pages > 0, "excess pages counted bad/dropped");
 }
 
@@ -284,9 +288,15 @@ fn wav_aiff_forged_format_fields_rejected() {
     use crate::decoder::test_fixtures::wav_bytes;
     use std::io::Cursor;
     // Float WAV claiming 16 bits used to decode as silence.
-    assert!(crate::decoder::WavDecoder::new(Cursor::new(wav_bytes(44_100, 2, 16, 3, &[0; 64]))).is_err());
+    assert!(
+        crate::decoder::WavDecoder::new(Cursor::new(wav_bytes(44_100, 2, 16, 3, &[0; 64])))
+            .is_err()
+    );
     // Int WAV claiming 12 bits used to decode as 16-bit.
-    assert!(crate::decoder::WavDecoder::new(Cursor::new(wav_bytes(44_100, 2, 12, 1, &[0; 64]))).is_err());
+    assert!(
+        crate::decoder::WavDecoder::new(Cursor::new(wav_bytes(44_100, 2, 12, 1, &[0; 64])))
+            .is_err()
+    );
     // Absurd channels / rate.
     let mut wav = wav_bytes(44_100, 2, 16, 1, &[0; 64]);
     wav[22..24].copy_from_slice(&10_000u16.to_le_bytes()); // channels

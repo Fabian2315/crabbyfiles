@@ -626,7 +626,37 @@ pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettin
         );
         return a.finish("Environment");
     }
-    for var in &s.set.user {
+    // Forged pub vectors: dedupe first-wins (matching
+    // `get()`/`effective()`; sequential apply was
+    // last-wins), cap the count, and refuse loader/startup
+    // injection variables outright.
+    const REFUSED_VARS: &[&str] = &[
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "PYTHONSTARTUP",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+    ];
+    let mut applied_names = std::collections::HashSet::new();
+    for var in s.set.user.iter().take(MAX_VARS_PER_SCOPE) {
+        if !applied_names.insert(var.name.as_str()) {
+            a.leg_refused(
+                &format!("variable {}", var.name),
+                "duplicate variable; first value wins",
+            );
+            continue;
+        }
+        if REFUSED_VARS.contains(&var.name.as_str()) {
+            a.leg_refused(
+                &format!("variable {}", var.name),
+                "loader/startup injection variable refused",
+            );
+            continue;
+        }
         if !valid_env_name(&var.name) {
             a.leg_refused(
                 &format!("variable {}", var.name),
@@ -942,5 +972,38 @@ mod integrity_tests {
         // Ordinary expansion is not truncated.
         let e3 = s.expand("hi $L0");
         assert!(!e3.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+    #[test]
+    fn proof7_apply_env_duplicates_first_wins_and_loader_vars_refused() {
+        let mut s = EnvSettings::default();
+        for (name, value) in [
+            ("CRABBY_DEMO", "first"),
+            ("CRABBY_DEMO", "second"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+        ] {
+            s.set.user.push(EnvVar {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        assert_eq!(s.set.get("CRABBY_DEMO"), Some("first"));
+        let mock = MockRunner::new().on(
+            &[
+                "systemctl",
+                "--user",
+                "set-environment",
+                "CRABBY_DEMO=first",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_env_host_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.applied_legs, 1, "{}", out.message);
+        assert!(out.message.contains("LD_PRELOAD"), "{}", out.message);
     }
 }

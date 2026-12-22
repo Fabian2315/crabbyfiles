@@ -320,6 +320,10 @@ pub struct DigestChallenge {
     pub qops: Vec<String>,
     pub stale: bool,
     pub charset_utf8: bool,
+    /// `userhash=true` (RFC 7616 §3.4.4): send
+    /// `username=H(username:realm)` plus `userhash=true`
+    /// instead of the clear username.
+    pub userhash: bool,
 }
 
 impl DigestChallenge {
@@ -360,6 +364,10 @@ impl DigestChallenge {
                 .param("charset")
                 .map(|v| v.eq_ignore_ascii_case("UTF-8"))
                 .unwrap_or(false),
+            userhash: challenge
+                .param("userhash")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         })
     }
 
@@ -383,14 +391,26 @@ impl DigestChallenge {
 }
 
 /// Stateful Digest responder: one challenge, nonce-count
-/// increments per request (RFC 7616 section 3.4).
-#[derive(Clone, Debug)]
+/// increments per request (RFC 7616 section 3.4). The
+/// password is redacted from `Debug`.
+#[derive(Clone)]
 pub struct DigestResponder {
     challenge: DigestChallenge,
     username: String,
     password: String,
     cnonce: String,
     nc: u32,
+}
+
+impl fmt::Debug for DigestResponder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DigestResponder")
+            .field("challenge", &self.challenge)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("nc", &self.nc)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DigestResponder {
@@ -460,9 +480,14 @@ impl DigestResponder {
             None => alg.hash_hex(&format!("{ha1}:{}:{ha2}", challenge.nonce)),
         };
         let mut out = String::from("Digest ");
-        // RFC 7616 section 3.4.4: with charset=UTF-8 a
-        // non-ASCII username travels as RFC 5987 username*.
-        if challenge.charset_utf8 && !self.username.is_ascii() {
+        if challenge.userhash {
+            // RFC 7616 section 3.4.4: username carries the
+            // hash, and userhash=true says so.
+            let hashed = alg.hash_hex(&format!("{}:{}", self.username, challenge.realm));
+            out.push_str(&format!("username={}, userhash=true, ", quoted(&hashed)));
+        } else if challenge.charset_utf8 && !self.username.is_ascii() {
+            // RFC 7616 section 3.4.4: with charset=UTF-8 a
+            // non-ASCII username travels as RFC 5987 username*.
             out.push_str(&format!(
                 "username*=UTF-8''{}, ",
                 percent_encode_userinfo(&self.username)
@@ -841,5 +866,25 @@ mod tests {
         );
         // Debug never carries the secret.
         assert!(!format!("{auto:?}").contains("pw\""));
+    }
+
+    #[test]
+    fn userhash_and_responder_debug_redaction() {
+        // RFC 7616 section 3.4.4 userhash: username carries
+        // H(username:realm), clear username never sent.
+        let mut r = responder(
+            "Digest realm=\"testrealm@host.com\", nonce=\"n1\", qop=\"auth\", userhash=true",
+            "0a4f113b",
+        );
+        let auth = r.authorization("GET", "/dav/", "").unwrap();
+        assert!(
+            auth.contains("username=\"74f54fe2c8045a5ffda7d02fd97f1716\", userhash=true"),
+            "{auth}"
+        );
+        assert!(!auth.contains("Mufasa"), "{auth}");
+        // Responder Debug redacts the password.
+        let debug = format!("{r:?}");
+        assert!(!debug.contains("Circle Of Life"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 }

@@ -2072,18 +2072,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             Color::rgb(0x4c, 0xc2, 0xff).with_alpha(12),
         );
     }
-    // Tab bar: navy chrome in every theme.
-    suite::panel_gradient(
+    // Tab bar: flat shared chrome + hairline divider.
+    let pal = suite::palette(t.kind);
+    suite::panel(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_bar_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        pal.chrome,
         t.is_glass(),
     );
-    p.fill_rect(
-        Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0),
-        suite::palette(t.kind).accent,
-    );
+    p.fill_rect(Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0), pal.divider);
     for (i, tab) in app
         .tabs
         .iter()
@@ -2096,7 +2093,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if active {
             p.rounded_rect(r, 8.0, pane_bg(app));
         } else {
-            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
+            p.rounded_rect(r, 6.0, if hov { pal.hover } else { pal.chip });
         }
         if active {
             p.fill_rect(
@@ -2172,9 +2169,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.center().y + 5.0,
             13.5,
             if active {
+                // Active tab merges with the dark pane below.
                 Color::rgb(0xe6, 0xed, 0xf3)
             } else {
-                Color::rgb(0xc9, 0xd6, 0xe6)
+                pal.on_chrome_muted
             },
         );
         let mut meta = HitMeta::button(format!(
@@ -3031,18 +3029,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 t.text_muted,
             );
         }
-        // Status bar: navy chrome, focused pane's session.
-        suite::panel_gradient(
+        // Status bar: flat chrome, focused pane's session.
+        let pal = suite::palette(t.kind);
+        suite::panel(
             &mut p,
             Rect::new(0.0, h - status_h(), w, status_h()),
-            suite::palette(t.kind).chrome_top,
-            suite::palette(t.kind).chrome_bottom,
+            pal.chrome,
             t.is_glass(),
         );
-        p.fill_rect(
-            Rect::new(0.0, h - status_h(), w, 1.0),
-            suite::palette(t.kind).accent,
-        );
+        p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), pal.divider);
         let (status_text, cols, rows, focus_label) = match &app.split {
             Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => (
                 secondary.status.clone(),
@@ -3066,14 +3061,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             12.0,
             (w - 560.0).max(80.0),
         );
-        text.draw(
-            &mut p,
-            &status,
-            12.0,
-            h - 9.0,
-            12.0,
-            Color::rgb(0xc9, 0xd6, 0xe6),
-        );
+        text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, pal.on_chrome);
         let focused_tab = match &app.split {
             Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => secondary,
             _ => tab,
@@ -3125,7 +3113,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - rw - 18.0,
             h - 9.0,
             12.0,
-            Color::rgb(0x9d, 0xb0, 0xc6),
+            pal.on_chrome_muted,
         );
         app.hits.push_semantic(
             Rect::new(0.0, h - status_h(), w, status_h()),
@@ -3693,6 +3681,47 @@ fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
     ))
 }
 
+/// `O_NONBLOCK` for the config open, per OS: the value is
+/// NOT portable across unix. Linux/Android (asm-generic)
+/// use `0o4000`; Darwin and the BSDs use `0x0004` — on
+/// macOS `0o4000` is `O_EXLOCK`, so passing the Linux value
+/// there would take an exclusive lock instead of opening
+/// non-blocking and the FIFO-swap protection would not
+/// exist. Linux alpha/mips/parisc/sparc also override the
+/// generic value, so they (and any other unix whose value
+/// is not pinned here) get `None`: a plain open behind the
+/// metadata gate, never a guessed flag that could mean
+/// something else.
+fn o_nonblock_flag() -> Option<i32> {
+    if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "alpha",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "parisc",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )) {
+        Some(0o4000)
+    } else if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        Some(0x0004)
+    } else {
+        None
+    }
+}
+
 /// Bounded config-file read for keybindings/scheme: regular
 /// files only (a FIFO would block), 256 KiB cap, lossy
 /// UTF-8 (the parsers report bad lines; invalid bytes must
@@ -3706,10 +3735,25 @@ fn read_config_text(path: &std::path::Path) -> Option<String> {
     // re-check plus the capped `take` below keep the
     // regular-file/size bounds even if the path is swapped
     // or the file grows between the gate and the read.
-    if !std::fs::metadata(path).ok()?.is_file() {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 256 * 1024 {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    // Open non-blocking where the platform allows: the
+    // metadata gate alone has a TOCTOU hole — swap the path
+    // for a FIFO between gate and open and a blocking open
+    // hangs startup until a writer appears. O_NONBLOCK
+    // makes that open return at once, and the post-open
+    // is_file re-check then refuses it. (Reading a regular
+    // file is unaffected by the flag.)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = o_nonblock_flag() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flag);
+    }
+    let file = options.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -3755,13 +3799,18 @@ fn take_mouse_report(
 /// env var (`off` disables, a path wins), else the named
 /// file beside the session file when it exists.
 fn config_path(env_key: &str, session_path: &Option<PathBuf>, file_name: &str) -> Option<PathBuf> {
-    match std::env::var(env_key).as_deref() {
-        Ok("off") => None,
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(_) => session_path
-            .as_ref()
-            .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
-            .filter(|p| p.exists()),
+    use crabby_terminal::proof2::{config_env, ConfigEnv};
+    match std::env::var_os(env_key) {
+        // A non-UTF-8 value is a path, not "off" and not unset.
+        Some(value) if value.to_str().is_none() => Some(PathBuf::from(value)),
+        value => match config_env(value.as_deref().and_then(|v| v.to_str())) {
+            ConfigEnv::Disabled => None,
+            ConfigEnv::Path(path) => Some(PathBuf::from(path)),
+            ConfigEnv::Unset => session_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
+                .filter(|p| p.exists()),
+        },
     }
 }
 
@@ -3785,6 +3834,12 @@ fn report_mouse(
     modifiers: Modifiers,
     target: Option<PaneId>,
 ) -> Option<PaneId> {
+    // Hostile geometry (NaN/inf pointer or window size from
+    // a broken platform event) reports nothing rather than
+    // a clamped click in a corner cell.
+    if !pt.x.is_finite() || !pt.y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
     let area = body_area(w, h);
     if target.is_none() && !area.contains(pt) {
         return None;
@@ -3814,7 +3869,7 @@ fn report_mouse(
             button,
             kind,
             col: pos.col as u32 + 1,
-            row: (pos.line - tab.top_line()) as u32 + 1,
+            row: pos.line.saturating_sub(tab.top_line()) as u32 + 1,
             pixel: Some((
                 (pt.x - rect.x()).max(0.0) as u32 + 1,
                 (pt.y - rect.y()).max(0.0) as u32 + 1,
@@ -4207,18 +4262,7 @@ fn parse_args() -> (ProfileKind, PathBuf, Option<Locale>) {
 fn cli_safe(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-            {
+            if c.is_control() || crabby_terminal::proof3::is_spoof_format(c) {
                 '\u{fffd}'
             } else {
                 c
@@ -4325,11 +4369,23 @@ fn main() {
     // names one explicitly (screenshot QA stays reproducible).
     let qa_run = std::env::var_os("CRABBY_TERMINAL_DEMO").is_some()
         || std::env::var_os("CRABBY_TERMINAL_RENDER").is_some();
-    let session_path = match std::env::var("CRABBY_TERMINAL_SESSION").as_deref() {
-        Ok("off") => None,
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(_) if qa_run => None,
-        Err(_) => default_session_path(),
+    // Same grammar as the other config-path vars
+    // (proof2::config_env): `off` in any case/spacing
+    // disables, empty/whitespace means unset, and a
+    // non-UTF-8 value is a path. The exact-match version
+    // treated `OFF`, ` off ` and `` as literal paths and
+    // silently fell back to the default for non-UTF-8.
+    let session_path = match std::env::var_os("CRABBY_TERMINAL_SESSION") {
+        Some(value) if value.to_str().is_none() => Some(PathBuf::from(value)),
+        value => {
+            use crabby_terminal::proof2::{config_env, ConfigEnv};
+            match config_env(value.as_deref().and_then(|v| v.to_str())) {
+                ConfigEnv::Disabled => None,
+                ConfigEnv::Path(path) => Some(PathBuf::from(path)),
+                ConfigEnv::Unset if qa_run => None,
+                ConfigEnv::Unset => default_session_path(),
+            }
+        }
     };
     if let Some(path) = &session_path {
         // Library load: bounded read, non-regular files
@@ -4410,12 +4466,16 @@ fn main() {
         }
         if let Some(tab) = app.tabs.active_mut() {
             match tab.kind {
-                ProfileKind::Bash => tab.send_text(
+                ProfileKind::Bash => {
+                    tab.send_text(
                     "clear; printf '\\033[1;32mCrabby Terminal\\033[0m - standalone, own engine, real PTY\\n'; pwd; ls -1 | head -6\r",
-                ),
-                ProfileKind::PowerShell => tab.send_text(
+                    );
+                }
+                ProfileKind::PowerShell => {
+                    tab.send_text(
                     "Write-Host 'Crabby Terminal — standalone, own engine, real PTY' -ForegroundColor Green; Get-Location; Get-ChildItem | Select-Object -First 6 Name\r",
-                ),
+                    );
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -4442,12 +4502,16 @@ fn main() {
         }
         if let Some((_, session)) = &mut app.split {
             match session.kind {
-                ProfileKind::Bash => session.send_text(
+                ProfileKind::Bash => {
+                    session.send_text(
                     "clear; printf '\\033[1;36mpane 2\\033[0m - split session, own PTY\\n'; echo focus: Alt+arrows, resize: drag divider\r",
-                ),
-                ProfileKind::PowerShell => session.send_text(
+                    );
+                }
+                ProfileKind::PowerShell => {
+                    session.send_text(
                     "Write-Host 'pane 2 - split session, own PTY' -ForegroundColor Cyan; Write-Host 'focus: Alt+arrows, resize: drag divider'\r",
-                ),
+                    );
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -5305,8 +5369,11 @@ fn main() {
                         };
                         if let Some(session) = session {
                             if session.wants_alternate_scroll() {
-                                session.send_wheel_keys(delta_y > 0.0, lines);
-                                handled = true;
+                                // Only handled when the keys
+                                // actually reached a live PTY;
+                                // a dead tab falls through to
+                                // scrollback scrolling below.
+                                handled = session.send_wheel_keys(delta_y > 0.0, lines);
                             }
                         }
                     }
@@ -6324,6 +6391,16 @@ mod tests {
     #[test]
     fn mouse_drag_and_release_stay_with_pressed_pane() {
         let mut app = test_app();
+        // Routing is only observable when a press can really
+        // be reported: a missing-profile tab has no PTY and
+        // send_mouse now honestly returns false (proof
+        // round 5). Give the primary pane a live shell.
+        let Some(resolved) = resolve_current(ProfileKind::Bash) else {
+            return;
+        };
+        let live = TabSession::spawn(ProfileKind::Bash, Some(resolved), &app.cwd, 100, 30);
+        let index = app.tabs.push(live);
+        app.tabs.activate(index);
         app.toggle_split(SplitOrientation::SideBySide, 100, 30);
         assert!(app.split.is_some());
         if let Some(tab) = app.tabs.active_mut() {
@@ -6395,5 +6472,96 @@ mod tests {
         assert!(!app.apply_render_state("scrollback"));
         assert!(!app.find_open);
         assert!(app.notice.is_none());
+    }
+    #[test]
+    fn o_nonblock_flag_matches_target_os() {
+        // Pin the per-OS value: a regression to one unix-wide
+        // constant (the Linux 0o4000 on macOS, where it is
+        // O_EXLOCK) must fail here on the affected target.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "alpha",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "parisc",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0o4000));
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0x0004));
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        assert_eq!(o_nonblock_flag(), None);
+    }
+
+    #[test]
+    fn read_config_text_refuses_non_regular_and_oversized() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-terminal-proof2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Directory, missing file, oversized file: refused.
+        assert_eq!(read_config_text(&dir), None);
+        assert_eq!(read_config_text(&dir.join("missing.conf")), None);
+        let big = dir.join("big.conf");
+        std::fs::write(&big, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        assert_eq!(read_config_text(&big), None);
+        // A regular file at the cap reads back.
+        let ok = dir.join("ok.conf");
+        std::fs::write(&ok, "find = Ctrl+Shift+F\n").unwrap();
+        assert_eq!(
+            read_config_text(&ok).as_deref(),
+            Some("find = Ctrl+Shift+F\n")
+        );
+        #[cfg(unix)]
+        {
+            // FIFO and symlink-to-FIFO: refused without
+            // blocking (this test completing is the proof).
+            let fifo = dir.join("fifo.conf");
+            let _ = std::fs::remove_file(&fifo);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                assert_eq!(read_config_text(&fifo), None);
+                let link = dir.join("link.conf");
+                let _ = std::fs::remove_file(&link);
+                if std::os::unix::fs::symlink(&fifo, &link).is_ok() {
+                    assert_eq!(read_config_text(&link), None);
+                }
+            }
+            // Symlink to a regular file is fine.
+            let link = dir.join("ok-link.conf");
+            let _ = std::fs::remove_file(&link);
+            if std::os::unix::fs::symlink(&ok, &link).is_ok() {
+                assert!(read_config_text(&link).is_some());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

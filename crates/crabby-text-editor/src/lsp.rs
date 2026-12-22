@@ -139,7 +139,6 @@ const MAX_JSON_DEPTH: usize = 128;
 // ------------------------------------------------------------------ JSON
 
 /// Minimal JSON value: enough for JSON-RPC, bounded on parse.
-#[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
@@ -147,6 +146,122 @@ pub enum Json {
     Str(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
+}
+
+// Iterative Clone/PartialEq/Drop and depth-guarded Debug:
+// the enum is public, so a host-built deep value must not
+// overflow the stack when cloned, compared, formatted, or
+// dropped (server-parsed values are depth-capped).
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        let mut stack: Vec<(&Json, bool)> = vec![(self, false)];
+        let mut done: Vec<Json> = Vec::new();
+        while let Some((value, visited)) = stack.pop() {
+            match value {
+                Json::Null => done.push(Json::Null),
+                Json::Bool(b) => done.push(Json::Bool(*b)),
+                Json::Num(n) => done.push(Json::Num(*n)),
+                Json::Str(s) => done.push(Json::Str(s.clone())),
+                Json::Array(items) => {
+                    if visited {
+                        let children = done.split_off(done.len() - items.len());
+                        done.push(Json::Array(children));
+                    } else {
+                        stack.push((value, true));
+                        for item in items.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+                Json::Object(entries) => {
+                    if visited {
+                        let values = done.split_off(done.len() - entries.len());
+                        let cloned = entries.iter().map(|(k, _)| k.clone()).zip(values).collect();
+                        done.push(Json::Object(cloned));
+                    } else {
+                        stack.push((value, true));
+                        for (_, item) in entries.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+            }
+        }
+        done.pop().unwrap_or(Json::Null)
+    }
+}
+impl PartialEq for Json {
+    fn eq(&self, other: &Json) -> bool {
+        let mut stack: Vec<(&Json, &Json)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Json::Null, Json::Null) => {}
+                (Json::Bool(x), Json::Bool(y)) if x == y => {}
+                (Json::Num(x), Json::Num(y)) if x == y => {}
+                (Json::Str(x), Json::Str(y)) if x == y => {}
+                (Json::Array(xs), Json::Array(ys)) if xs.len() == ys.len() => {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (Json::Object(xs), Json::Object(ys)) if xs.len() == ys.len() => {
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        stack.push((vx, vy));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl std::fmt::Debug for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("\u{2026}");
+        }
+        match self {
+            Json::Null => f.write_str("Null"),
+            Json::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Json::Num(n) => f.debug_tuple("Num").field(n).finish(),
+            Json::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            Json::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            Json::Object(entries) => f.debug_tuple("Object").field(entries).finish(),
+        }
+    }
+}
+impl Drop for Json {
+    fn drop(&mut self) {
+        let mut stack: Vec<Json> = Vec::new();
+        match self {
+            Json::Array(items) => stack.append(items),
+            Json::Object(entries) => stack.extend(entries.drain(..).map(|(_, v)| v)),
+            _ => {}
+        }
+        while let Some(mut value) = stack.pop() {
+            match &mut value {
+                Json::Array(items) => stack.append(items),
+                Json::Object(entries) => stack.extend(entries.drain(..).map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Json {
@@ -217,44 +332,60 @@ impl Json {
     }
 
     fn write(&self, out: &mut String) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(true) => out.push_str("true"),
-            Json::Bool(false) => out.push_str("false"),
-            Json::Num(n) => {
-                if !n.is_finite() {
-                    // Never emit `inf`/`NaN`: that is not JSON
-                    // and would corrupt the frame (command
-                    // arguments are echoed back to the server).
-                    out.push_str("null");
-                } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-                    out.push_str(&format!("{}", *n as i64));
-                } else {
-                    out.push_str(&format!("{n}"));
-                }
-            }
-            Json::Str(s) => write_json_string(s, out),
-            Json::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write(out);
-                }
-                out.push(']');
-            }
-            Json::Object(fields) => {
-                out.push('{');
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
+        // Iterative: forged deep values must not overflow.
+        enum Work<'a> {
+            Value(&'a Json),
+            Close(char),
+            Comma,
+            Key(&'a str),
+        }
+        let mut stack: Vec<Work> = vec![Work::Value(self)];
+        while let Some(work) = stack.pop() {
+            match work {
+                Work::Comma => out.push(','),
+                Work::Close(ch) => out.push(ch),
+                Work::Key(k) => {
                     write_json_string(k, out);
                     out.push(':');
-                    v.write(out);
                 }
-                out.push('}');
+                Work::Value(value) => match value {
+                    Json::Null => out.push_str("null"),
+                    Json::Bool(true) => out.push_str("true"),
+                    Json::Bool(false) => out.push_str("false"),
+                    Json::Num(n) => {
+                        if !n.is_finite() {
+                            // Never emit `inf`/`NaN`: that is not
+                            // JSON and would corrupt the frame.
+                            out.push_str("null");
+                        } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                            out.push_str(&format!("{}", *n as i64));
+                        } else {
+                            out.push_str(&format!("{n}"));
+                        }
+                    }
+                    Json::Str(s) => write_json_string(s, out),
+                    Json::Array(items) => {
+                        out.push('[');
+                        stack.push(Work::Close(']'));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Value(item));
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                    Json::Object(fields) => {
+                        out.push('{');
+                        stack.push(Work::Close('}'));
+                        for (i, (k, v)) in fields.iter().enumerate().rev() {
+                            stack.push(Work::Value(v));
+                            stack.push(Work::Key(k));
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -303,8 +434,8 @@ fn parse_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, Stri
             }
             loop {
                 skip_ws(bytes, pos);
-                let key = match parse_value(bytes, pos, depth + 1)? {
-                    Json::Str(s) => s,
+                let key = match &mut parse_value(bytes, pos, depth + 1)? {
+                    Json::Str(s) => std::mem::take(s),
                     _ => return Err("object key is not a string".into()),
                 };
                 skip_ws(bytes, pos);
@@ -704,10 +835,10 @@ pub struct Diagnostic {
 /// or compromised server must not be able to spoof labels,
 /// reorder displayed text, or hide characters in it.
 fn is_display_hostile(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    // The crate-wide canonical set (proof9): the local copy
+    // missed soft hyphen, deprecated formats, tag chars,
+    // Egyptian format controls, specials and noncharacters.
+    crate::unicode_audit::is_display_hostile(c)
 }
 
 /// Single-line server display text, capped in chars.
@@ -1040,10 +1171,12 @@ fn parse_text_edit_items(items: &[Json]) -> Result<Vec<TextEdit>, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceEdit {
     pub changes: Vec<(String, Vec<TextEdit>)>,
-    /// Document version each `documentChanges` entry was computed
-    /// against, per URI (sorted like `changes`). `None` is the
-    /// spec's "version unknown" (null or absent); URIs that only
-    /// appear in the unversioned `changes` map have no entry.
+    /// Document version the edits for each URI were computed
+    /// against, per URI (sorted like `changes`). `None` means
+    /// unknown: null/absent version, unversioned `changes`
+    /// edits, or a mix — unknown always wins over a known
+    /// version, so a version is only reported when *every*
+    /// edit for the URI was computed against it.
     pub versions: Vec<(String, Option<i64>)>,
 }
 
@@ -1062,9 +1195,8 @@ impl WorkspaceEdit {
     pub fn is_empty(&self) -> bool {
         self.edit_count() == 0
     }
-    /// Version recorded for `uri`: outer `None` = the server gave
-    /// no version information for it at all, inner `None` = it
-    /// explicitly said the version is unknown.
+    /// Version recorded for `uri`: outer `None` = no edits for
+    /// it, inner `None` = version unknown (see `versions`).
     pub fn version_for(&self, uri: &str) -> Option<Option<i64>> {
         self.versions
             .iter()
@@ -1101,6 +1233,10 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
     }
     let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
     let mut versions: Vec<(String, Option<i64>)> = Vec::new();
+    // URIs with edits from the unversioned `changes` map:
+    // their version is unknown no matter what a
+    // documentChanges entry claims.
+    let mut unversioned: Vec<String> = Vec::new();
     let mut total = 0usize;
     let mut total_bytes = 0usize;
     let mut add = |by_uri: &mut Vec<(String, Vec<TextEdit>)>,
@@ -1146,7 +1282,11 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
             let items = edits
                 .as_array()
                 .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
-            add(&mut by_uri, uri, parse_text_edit_items(items)?)?;
+            let parsed = parse_text_edit_items(items)?;
+            if !parsed.is_empty() && !unversioned.iter().any(|u| u == uri) {
+                unversioned.push(uri.to_string());
+            }
+            add(&mut by_uri, uri, parsed)?;
         }
     }
     if let Some(document_changes) = result.get("documentChanges") {
@@ -1194,28 +1334,43 @@ pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<Workspace
                     ))
                 }
             };
-            match versions.iter_mut().find(|(u, _)| u == uri) {
-                Some((_, existing)) => match (*existing, version) {
-                    (Some(a), Some(b)) if a != b => {
-                        return Err(format!(
-                            "{what} edits {uri} at two document versions ({a} and {b}); refused"
-                        ))
-                    }
-                    (None, Some(_)) => *existing = version,
-                    _ => {}
-                },
-                None => versions.push((uri.to_string(), version)),
-            }
             let edits = item
                 .get("edits")
                 .and_then(Json::as_array)
                 .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
-            add(&mut by_uri, uri, parse_text_edit_items(edits)?)?;
+            let parsed = parse_text_edit_items(edits)?;
+            // An entry with no edits must not supply (or
+            // downgrade) a version for other edits. Unknown
+            // wins over known; two different known versions
+            // still refuse as mixed snapshots.
+            if !parsed.is_empty() {
+                match versions.iter_mut().find(|(u, _)| u == uri) {
+                    Some((_, existing)) => match (*existing, version) {
+                        (Some(a), Some(b)) if a != b => {
+                            return Err(format!(
+                                "{what} edits {uri} at two document versions ({a} and {b}); refused"
+                            ))
+                        }
+                        (Some(_), None) => *existing = None,
+                        _ => {}
+                    },
+                    None => versions.push((uri.to_string(), version)),
+                }
+            }
+            add(&mut by_uri, uri, parsed)?;
         }
     }
     by_uri.retain(|(_, edits)| !edits.is_empty());
     by_uri.sort_by(|a, b| a.0.cmp(&b.0));
     versions.retain(|(uri, _)| by_uri.iter().any(|(u, _)| u == uri));
+    for uri in &unversioned {
+        if by_uri.iter().any(|(u, _)| u == uri) {
+            match versions.iter_mut().find(|(u, _)| u == uri) {
+                Some((_, existing)) => *existing = None,
+                None => versions.push((uri.clone(), None)),
+            }
+        }
+    }
     versions.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(WorkspaceEdit {
         changes: by_uri,
@@ -1665,60 +1820,19 @@ impl Diagnostic {
     }
 }
 
-/// Strict LSP position -> byte offset for edit application.
-/// Unlike [`position_to_offset`] (navigation: clamp and snap),
-/// an out-of-document line/column or a column inside a surrogate
-/// pair is an error: the edit set was computed against some other
-/// text and must not be applied to this one. The position just
-/// past a trailing newline (start of the empty final line) and
-/// the end of the last line are valid, per spec.
-fn strict_position_to_offset(
-    text: &str,
-    line_starts: &[usize],
-    position: Position,
-) -> Result<usize, String> {
-    // Line starts are indexed once per edit set: resolving
-    // each edit by rescanning from the document start made
-    // applying N edits O(N * document).
-    let Some(&line_start) = line_starts.get(position.line as usize) else {
-        return Err(format!(
-            "edit line {} is past the end of the document",
-            position.line + 1
-        ));
-    };
-    let line_end = line_starts
-        .get(position.line as usize + 1)
-        .map(|next| next - 1)
-        .unwrap_or(text.len());
-    let mut units = 0u32;
-    for (i, ch) in text[line_start..line_end].char_indices() {
-        if units == position.character {
-            return Ok(line_start + i);
-        }
-        let width = ch.len_utf16() as u32;
-        if units + width > position.character {
-            return Err(format!(
-                "edit column {} on line {} lands inside a surrogate pair",
-                position.character + 1,
-                position.line + 1
-            ));
-        }
-        units += width;
-    }
-    if units == position.character {
-        return Ok(line_end);
-    }
-    Err(format!(
-        "edit column {} on line {} is past the end of the line",
-        position.character + 1,
-        position.line + 1
-    ))
-}
-
 /// Validate `edits` against `text` and resolve them to sorted
 /// byte ranges: (start, end, server index, normalised
 /// replacement). Shared by [`apply_text_edits`] and
 /// [`map_offset_through_edits`] so both see the same edit set.
+///
+/// Strict position rules: unlike [`position_to_offset`]
+/// (navigation: clamp and snap), an out-of-document
+/// line/column or a column inside a surrogate pair is an
+/// error — the edit set was computed against some other
+/// text and must not be applied to this one. Endpoints are
+/// resolved in one sorted pass per line: resolving each
+/// endpoint by rescanning its line from the start was
+/// quadratic for many edits on one long line.
 fn resolve_text_edits(
     text: &str,
     edits: &[TextEdit],
@@ -1745,12 +1859,75 @@ fn resolve_text_edits(
             .filter(|(_, b)| *b == b'\n')
             .map(|(i, _)| i + 1),
     );
+    // (line, character, edit index, is_end)
+    let mut endpoints: Vec<(u32, u32, usize, bool)> = Vec::with_capacity(edits.len() * 2);
+    for (i, edit) in edits.iter().enumerate() {
+        endpoints.push((edit.range.start.line, edit.range.start.character, i, false));
+        endpoints.push((edit.range.end.line, edit.range.end.character, i, true));
+    }
+    endpoints.sort_by_key(|&(line, character, i, is_end)| (line, character, i, is_end));
+    let mut offsets: Vec<(usize, usize)> = vec![(0, 0); edits.len()];
+    let mut idx = 0usize;
+    while idx < endpoints.len() {
+        let line = endpoints[idx].0;
+        let group_start = idx;
+        while idx < endpoints.len() && endpoints[idx].0 == line {
+            idx += 1;
+        }
+        let group = &endpoints[group_start..idx];
+        let Some(&line_start) = line_starts.get(line as usize) else {
+            return Err(format!(
+                "text edit {}: edit line {} is past the end of the document",
+                group[0].2,
+                u64::from(line) + 1
+            ));
+        };
+        let line_end = line_starts
+            .get(line as usize + 1)
+            .map(|next| next - 1)
+            .unwrap_or(text.len());
+        let mut next = 0usize;
+        let mut units = 0u32;
+        let assign =
+            |offsets: &mut Vec<(usize, usize)>, ep: (u32, u32, usize, bool), off: usize| {
+                if ep.3 {
+                    offsets[ep.2].1 = off;
+                } else {
+                    offsets[ep.2].0 = off;
+                }
+            };
+        for (i, ch) in text[line_start..line_end].char_indices() {
+            while next < group.len() && group[next].1 == units {
+                assign(&mut offsets, group[next], line_start + i);
+                next += 1;
+            }
+            let width = ch.len_utf16() as u32;
+            if next < group.len() && group[next].1 < units + width {
+                return Err(format!(
+                    "text edit {}: edit column {} on line {} lands inside a surrogate pair",
+                    group[next].2,
+                    u64::from(group[next].1) + 1,
+                    u64::from(line) + 1
+                ));
+            }
+            units += width;
+        }
+        while next < group.len() && group[next].1 == units {
+            assign(&mut offsets, group[next], line_end);
+            next += 1;
+        }
+        if next < group.len() {
+            return Err(format!(
+                "text edit {}: edit column {} on line {} is past the end of the line",
+                group[next].2,
+                u64::from(group[next].1) + 1,
+                u64::from(line) + 1
+            ));
+        }
+    }
     let mut resolved: Vec<(usize, usize, usize, String)> = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
-        let start = strict_position_to_offset(text, &line_starts, edit.range.start)
-            .map_err(|e| format!("text edit {i}: {e}"))?;
-        let end = strict_position_to_offset(text, &line_starts, edit.range.end)
-            .map_err(|e| format!("text edit {i}: {e}"))?;
+        let (start, end) = offsets[i];
         if end < start {
             return Err(format!("text edit {i} ends before it starts"));
         }
@@ -2072,7 +2249,16 @@ pub fn uri_for_path(path: &Path) -> String {
 /// Inverse of [`uri_for_path`]; `None` for non-file URIs.
 pub fn path_for_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    // Authority must be empty or exactly "localhost":
+    // "file://evil/path" and "file://localhostevil/path"
+    // otherwise strip to a relative path inside the cwd.
+    let rest = if rest.starts_with("localhost/") {
+        &rest["localhost".len()..]
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0;
@@ -2386,13 +2572,13 @@ impl LspClient {
     }
 
     fn answer_server_request(&mut self, id: i64, method: &str, params: &Json) {
-        let reply = |client: &mut LspClient, body: Json| {
+        let reply = |client: &mut LspClient, mut body: Json| {
             let mut fields = vec![
                 ("jsonrpc".to_string(), Json::Str("2.0".into())),
                 ("id".to_string(), Json::Num(id as f64)),
             ];
-            if let Json::Object(extra) = body {
-                fields.extend(extra);
+            if let Json::Object(extra) = &mut body {
+                fields.append(extra);
             }
             let _ = client.send(&Json::Object(fields));
         };
@@ -2454,21 +2640,24 @@ impl LspClient {
                                 }
                                 self.registered.insert(name.to_string());
                                 if name == "workspace/executeCommand" {
-                                    if let Some(commands) = item
-                                        .get("registerOptions")
-                                        .and_then(|o| o.get("commands"))
-                                        .and_then(Json::as_array)
-                                    {
-                                        self.dynamic_execute_commands = Some(
-                                            commands
-                                                .iter()
-                                                .filter_map(Json::as_str)
-                                                .filter(|c| c.len() <= 512)
-                                                .take(1024)
-                                                .map(str::to_string)
-                                                .collect(),
-                                        );
-                                    }
+                                    // Registration without a
+                                    // commands list declares an
+                                    // empty set, not allow-all.
+                                    self.dynamic_execute_commands = Some(
+                                        item.get("registerOptions")
+                                            .and_then(|o| o.get("commands"))
+                                            .and_then(Json::as_array)
+                                            .map(|commands| {
+                                                commands
+                                                    .iter()
+                                                    .filter_map(Json::as_str)
+                                                    .filter(|c| c.len() <= 512)
+                                                    .take(1024)
+                                                    .map(str::to_string)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default(),
+                                    );
                                 }
                                 if name == "textDocument/didChange" {
                                     if let Some(kind) = item
@@ -2816,14 +3005,30 @@ impl LspClient {
             ),
         ]);
         let result = self.call("initialize", params, timeout)?;
-        self.capabilities = result.get("capabilities").cloned().unwrap_or(Json::Null);
+        // A non-object result (or one without a capabilities
+        // object) is a broken server, not a successful
+        // initialize with null capabilities.
+        let Some(capabilities) = result.get("capabilities") else {
+            return Err("initialize result has no capabilities object".into());
+        };
+        if !matches!(capabilities, Json::Object(_)) {
+            return Err("initialize capabilities is not an object".into());
+        }
+        self.capabilities = capabilities.clone();
         self.sync_kind = SyncKind::from_capabilities(&self.capabilities);
         if let Some(info) = result.get("serverInfo") {
-            self.server_name = info.get("name").and_then(Json::as_str).map(str::to_string);
-            self.server_version = info
-                .get("version")
-                .and_then(Json::as_str)
-                .map(str::to_string);
+            // Server-controlled strings: cap and strip control
+            // characters before they reach UI/logs.
+            let clean = |v: Option<&Json>| {
+                v.and_then(Json::as_str).map(|s| {
+                    s.chars()
+                        .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
+                        .take(256)
+                        .collect::<String>()
+                })
+            };
+            self.server_name = clean(info.get("name"));
+            self.server_version = clean(info.get("version"));
         }
         self.notify("initialized", Json::obj(vec![]))?;
         self.initialized = true;
@@ -2887,7 +3092,7 @@ impl LspClient {
     /// never opened, or the server declared sync none.
     pub fn did_change(&mut self, uri: &str, text: &str) -> Result<bool, String> {
         let sync_kind = self.sync_kind();
-        let Some(doc) = self.open.get_mut(uri) else {
+        let Some(doc) = self.open.get(uri) else {
             return Ok(false);
         };
         if doc.text == text {
@@ -2909,26 +3114,31 @@ impl LspClient {
                 None => ContentChange::full(text),
             }),
         };
-        doc.version += 1;
-        let version = doc.version;
-        doc.text = text.to_string();
-        let Some(change) = change else {
-            return Ok(false);
-        };
-        self.notify(
-            "textDocument/didChange",
-            Json::obj(vec![
-                (
-                    "textDocument",
-                    Json::obj(vec![
-                        ("uri", Json::Str(uri.into())),
-                        ("version", Json::Num(version as f64)),
-                    ]),
-                ),
-                ("contentChanges", Json::Array(vec![change.to_json()])),
-            ]),
-        )?;
-        Ok(true)
+        let version = doc.version + 1;
+        // Notify before mutating local state: mutating first
+        // meant a failed write left local text/version ahead
+        // of the server, and a retry reported "unchanged"
+        // and never sent the change (silent desync).
+        if let Some(change) = change {
+            self.notify(
+                "textDocument/didChange",
+                Json::obj(vec![
+                    (
+                        "textDocument",
+                        Json::obj(vec![
+                            ("uri", Json::Str(uri.into())),
+                            ("version", Json::Num(version as f64)),
+                        ]),
+                    ),
+                    ("contentChanges", Json::Array(vec![change.to_json()])),
+                ]),
+            )?;
+        }
+        if let Some(doc) = self.open.get_mut(uri) {
+            doc.version = version;
+            doc.text = text.to_string();
+        }
+        Ok(sync_kind != SyncKind::None)
     }
 
     /// Version last sent to the server for an open document, if
@@ -2953,17 +3163,22 @@ impl LspClient {
     }
 
     pub fn did_close(&mut self, uri: &str) -> Result<(), String> {
-        if self.open.remove(uri).is_none() {
+        if !self.open.contains_key(uri) {
             return Ok(());
         }
-        self.diagnostics.remove(uri);
+        // Notify before dropping local state, so a failed
+        // write can be retried instead of becoming a
+        // false-success no-op.
         self.notify(
             "textDocument/didClose",
             Json::obj(vec![(
                 "textDocument",
                 Json::obj(vec![("uri", Json::Str(uri.into()))]),
             )]),
-        )
+        )?;
+        self.open.remove(uri);
+        self.diagnostics.remove(uri);
+        Ok(())
     }
 
     pub fn is_open(&self, uri: &str) -> bool {
@@ -3250,10 +3465,12 @@ impl LspClient {
         command: &LspCommand,
         timeout: Duration,
     ) -> Result<(), String> {
-        // When the server declared its executable commands
-        // (static provider options or a dynamic registration),
-        // only those may run: a code action naming some other
-        // command is not executed on its say-so.
+        // Only commands the server declared (static provider
+        // options or a dynamic registration) may run. No
+        // declaration at all — absent provider, provider
+        // without a commands list, malformed commands — is
+        // not allow-all: absence was treated as permission
+        // and any command could be executed.
         let declared: Option<HashSet<String>> =
             if let Some(commands) = &self.dynamic_execute_commands {
                 Some(commands.clone())
@@ -3274,8 +3491,9 @@ impl LspClient {
             } else {
                 None
             };
-        if let Some(declared) = declared {
-            if !declared.contains(&command.command) {
+        match declared {
+            Some(declared) if declared.contains(&command.command) => {}
+            _ => {
                 return Err(format!(
                     "language server did not declare command {:?}; not executed",
                     sanitize_display(&command.command, 128)
@@ -4886,6 +5104,141 @@ mod tests {
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].type_name(), "keyword");
     }
+    #[test]
+    fn proof8_execute_command_requires_declared_commands() {
+        // A server that never declared executeCommandProvider
+        // (or declared it without a commands list) could still
+        // get any command executed: absence of a declaration
+        // was treated as allow-all.
+        for caps in [
+            r#"{}"#,
+            r#"{"executeCommandProvider":{}}"#,
+            r#"{"executeCommandProvider":true}"#,
+            r#"{"executeCommandProvider":{"commands":"fix.all"}}"#,
+        ] {
+            let (mut client, written, tx) = test_client();
+            let caps = caps.to_string();
+            let caps_reply = caps.clone();
+            let seen = fake_server(written.clone(), tx, move |method| match method {
+                "initialize" => {
+                    Json::parse(&format!(r#"{{"capabilities":{caps_reply}}}"#)).unwrap()
+                }
+                _ => Json::Null,
+            });
+            client.initialize(None, Duration::from_secs(5)).unwrap();
+            let command = LspCommand {
+                title: "Fix".into(),
+                command: "fix.all".into(),
+                arguments: Vec::new(),
+            };
+            assert!(
+                client
+                    .execute_command(&command, Duration::from_secs(5))
+                    .is_err(),
+                "caps {caps} must not execute"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !seen.lock().unwrap().iter().any(|m| {
+                    m.get("method").and_then(Json::as_str) == Some("workspace/executeCommand")
+                }),
+                "caps {caps}: command was sent to the server"
+            );
+        }
+        // Dynamic registration without a commands list is not
+        // a declaration either.
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx.clone(), |method| match method {
+            "initialize" => Json::parse(r#"{"capabilities":{}}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        tx.send(Ok(Json::parse(
+            r#"{"jsonrpc":"2.0","id":99,"method":"client/registerCapability",
+                "params":{"registrations":[{"id":"1",
+                  "method":"workspace/executeCommand",
+                  "registerOptions":{}}]}}"#,
+        )
+        .unwrap()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        client.poll();
+        let command = LspCommand {
+            title: "Fix".into(),
+            command: "fix.all".into(),
+            arguments: Vec::new(),
+        };
+        assert!(client
+            .execute_command(&command, Duration::from_secs(5))
+            .is_err());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!seen.lock().unwrap().iter().any(|m| {
+            m.get("method").and_then(Json::as_str) == Some("workspace/executeCommand")
+        }));
+    }
+
+    #[test]
+    fn proof8_workspace_edit_version_mixing_and_did_change_retry() {
+        // Unversioned `changes` merged with a versioned
+        // documentChanges entry reported the version as if it
+        // covered every edit.
+        let edit = Json::parse(
+            r#"{"changes":{"file:///a.rs":[{"range":{"start":{"line":0,"character":0},
+              "end":{"line":0,"character":1}},"newText":"x"}]},
+              "documentChanges":[{"textDocument":{"uri":"file:///a.rs","version":999},
+              "edits":[]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&edit).unwrap();
+        assert_eq!(edit.version_for("file:///a.rs"), Some(None));
+        // Versioned + unversioned documentChanges for one URI:
+        // unknown wins, never upgrades to the known version.
+        let edit = Json::parse(
+            r#"{"documentChanges":[
+              {"textDocument":{"uri":"file:///a.rs","version":null},
+               "edits":[{"range":{"start":{"line":0,"character":0},
+                 "end":{"line":0,"character":1}},"newText":"x"}]},
+              {"textDocument":{"uri":"file:///a.rs","version":999},
+               "edits":[{"range":{"start":{"line":0,"character":0},
+                 "end":{"line":0,"character":1}},"newText":"y"}]}]}"#,
+        )
+        .unwrap();
+        let edit = parse_workspace_edit(&edit).unwrap();
+        assert_eq!(edit.version_for("file:///a.rs"), Some(None));
+        // did_change mutated local text/version before notify:
+        // a failed write then a retry reported "unchanged" and
+        // the change was never sent. did_close likewise.
+        struct ToggleWriter(std::sync::Arc<std::sync::Mutex<bool>>);
+        impl Write for ToggleWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if *self.0.lock().unwrap() {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "down"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let failing = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let (_tx, rx) = channel();
+        let mut client = LspClient::from_transport(Box::new(ToggleWriter(failing.clone())), rx);
+        let uri = "file:///a.rs";
+        client.did_open(uri, Language::Rust, "one").unwrap();
+        *failing.lock().unwrap() = true;
+        assert!(client.did_change(uri, "two").is_err());
+        assert_eq!(client.document_version(uri), Some(1));
+        *failing.lock().unwrap() = false;
+        assert_eq!(client.did_change(uri, "two"), Ok(true));
+        assert_eq!(client.document_version(uri), Some(2));
+        *failing.lock().unwrap() = true;
+        assert!(client.did_close(uri).is_err());
+        assert!(client.is_open(uri));
+        *failing.lock().unwrap() = false;
+        client.did_close(uri).unwrap();
+        assert!(!client.is_open(uri));
+    }
 }
 
 #[cfg(test)]
@@ -5413,5 +5766,80 @@ mod proof_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn proof7b_uri_authority_and_edit_extremes() {
+        assert_eq!(path_for_uri("file://evil/path"), None);
+        assert_eq!(path_for_uri("file://localhostevil/path"), None);
+        assert_eq!(
+            path_for_uri("file://localhost/home/u").unwrap(),
+            PathBuf::from("/home/u")
+        );
+        assert_eq!(
+            path_for_uri("file:///home/u").unwrap(),
+            PathBuf::from("/home/u")
+        );
+        let bad = TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: u32::MAX,
+                },
+                end: Position {
+                    line: 0,
+                    character: u32::MAX,
+                },
+            },
+            new_text: "x".into(),
+        };
+        assert!(apply_text_edits("abc", &[bad]).is_err());
+        // Many inserts on one long line resolve in one pass.
+        let text = "a".repeat(50_000);
+        let edits: Vec<TextEdit> = (0..50_000u32)
+            .map(|c| TextEdit {
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: c,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: c,
+                    },
+                },
+                new_text: "b".into(),
+            })
+            .collect();
+        let out = apply_text_edits(&text, &edits).unwrap();
+        assert_eq!(out.len(), 100_000);
+        assert!(out.starts_with("babab"));
+    }
+
+    #[test]
+    fn proof7b_deep_json_traits() {
+        let mut v = Json::Null;
+        for _ in 0..100_000 {
+            v = Json::Array(vec![v]);
+        }
+        let cloned = v.clone();
+        assert!(cloned == v);
+        assert!(format!("{v:?}").contains('\u{2026}'));
+        assert!(v.to_string_compact().starts_with("[[["));
+        drop(cloned);
+        drop(v);
+    }
+    #[test]
+    fn proof9_display_sanitizer_canonical_format_set() {
+        let title = "Fix\u{e0041}\u{206a}\u{13430}\u{00ad}\u{180e}\u{fff9}\u{fdd0}\u{2065}x";
+        let shown = sanitize_display(title, 100);
+        assert!(
+            shown.starts_with("Fix") && shown.ends_with('x'),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.chars().any(crate::unicode_audit::is_display_hostile),
+            "{shown:?}"
+        );
+        assert_eq!(sanitize_multiline("a\u{e0080}b\nc", 100), "a b\nc");
     }
 }

@@ -140,10 +140,13 @@ fn luma(canvas: &Canvas) -> Option<Vec<f32>> {
             .pixels
             .iter()
             .map(|&px| {
+                // Alpha-weighted: invisible stored RGB votes
+                // for no edge.
+                let a = ((px >> 24) & 0xff) as f32 / 255.0;
                 let r = ((px >> 16) & 0xff) as f32;
                 let g = ((px >> 8) & 0xff) as f32;
                 let b = (px & 0xff) as f32;
-                (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 * a
             })
             .collect(),
     )
@@ -506,6 +509,19 @@ pub fn vanishing_point_ransac(
         return None;
     }
     let tolerance = tolerance.clamp(0.1, 256.0);
+    // Charge iterations x lines (proof round 8): each
+    // was capped separately (100k x 4096), and every
+    // inlier scan recomputed cos/sin per line. Normals
+    // are precomputed once and iterations clamp to the
+    // product budget.
+    const MAX_RANSAC_WORK: usize = 33_554_432;
+    let iterations = iterations
+        .clamp(1, 100_000)
+        .min((MAX_RANSAC_WORK / lines.len()).max(1) as u32);
+    let normals: Vec<(f32, f32)> = lines
+        .iter()
+        .map(|l| (l.theta.cos(), l.theta.sin()))
+        .collect();
     let mut state = seed.max(1);
     let mut next = move || {
         state ^= state << 13;
@@ -513,9 +529,10 @@ pub fn vanishing_point_ransac(
         state ^= state << 17;
         state
     };
-    let intersect = |l1: &HoughLine, l2: &HoughLine| -> Option<(f32, f32)> {
-        let (a1, b1) = (l1.theta.cos(), l1.theta.sin());
-        let (a2, b2) = (l2.theta.cos(), l2.theta.sin());
+    let intersect = |i: usize, j: usize| -> Option<(f32, f32)> {
+        let (l1, l2) = (&lines[i], &lines[j]);
+        let (a1, b1) = normals[i];
+        let (a2, b2) = normals[j];
         let det = a1 * b2 - a2 * b1;
         if det.abs() < 1e-6 {
             return None;
@@ -526,13 +543,13 @@ pub fn vanishing_point_ransac(
         ))
     };
     let mut best: Option<((f32, f32), Vec<usize>)> = None;
-    for _ in 0..iterations.clamp(1, 100_000) {
+    for _ in 0..iterations {
         let i = (next() % lines.len() as u64) as usize;
         let j = (next() % lines.len() as u64) as usize;
         if i == j {
             continue;
         }
-        let Some(point) = intersect(&lines[i], &lines[j]) else {
+        let Some(point) = intersect(i, j) else {
             continue;
         };
         if point.0.abs() > 1e6 || point.1.abs() > 1e6 {
@@ -541,7 +558,10 @@ pub fn vanishing_point_ransac(
         let inliers: Vec<usize> = lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.distance(point.0, point.1).abs() <= tolerance)
+            .filter(|(idx, l)| {
+                let (nx, ny) = normals[*idx];
+                (point.0 * nx + point.1 * ny - l.rho).abs() <= tolerance
+            })
             .map(|(idx, _)| idx)
             .collect();
         if best.as_ref().map_or(true, |(_, b)| inliers.len() > b.len()) {

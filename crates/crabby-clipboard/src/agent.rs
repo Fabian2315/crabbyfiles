@@ -1360,13 +1360,44 @@ impl AgentApi {
         Ok(health)
     }
 
-    /// Counts/byte totals only; sensitive entries contribute
-    /// counts, never content. Read permission required.
+    /// Counts/byte totals only. Read permission required.
+    /// Without sensitive-read permission the totals cover
+    /// non-sensitive entries only and `sensitive` reports
+    /// 0, exactly like `health`: folding sensitive entries
+    /// into the totals would let a plain-read caller infer
+    /// their count and size from how the totals move.
     pub fn stats(&self) -> Result<HistoryStats, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read clipboard history".into());
         }
-        Ok(self.history.stats())
+        if self.permissions.can_read_sensitive {
+            return Ok(self.history.stats());
+        }
+        let mut stats = HistoryStats {
+            total: 0,
+            pinned: 0,
+            sensitive: 0,
+            total_bytes: 0,
+            unpinned_bytes: 0,
+            byte_budget: self.history.stats().byte_budget,
+            total_copies: 0,
+        };
+        for entry in self
+            .history
+            .entries
+            .iter()
+            .filter(|e| !Self::effective_sensitive(e))
+        {
+            stats.total += 1;
+            if entry.pinned {
+                stats.pinned += 1;
+            } else {
+                stats.unpinned_bytes = stats.unpinned_bytes.saturating_add(entry.text.len());
+            }
+            stats.total_bytes = stats.total_bytes.saturating_add(entry.text.len());
+            stats.total_copies = stats.total_copies.saturating_add(entry.copy_count);
+        }
+        Ok(stats)
     }
 
     /// Export the whole history in `format`. Read permission
@@ -1976,7 +2007,7 @@ impl AgentApi {
             true,
             "content was disclosed to the caller; nothing changed",
         );
-        Ok(serialize_bundle(&bundle))
+        serialize_bundle(&bundle)
     }
 
     /// Validate a transformation recipe spec without running
@@ -4048,7 +4079,9 @@ mod tests {
         assert!(api.pin(note_id, true, 100).is_err());
         assert!(api.clear_sensitive(true, 100).is_err());
         let stats = api.stats().unwrap();
-        assert_eq!((stats.total, stats.sensitive), (3, 1));
+        // Plain-read stats cover non-sensitive entries only:
+        // sensitive totals are not an oracle (proof8).
+        assert_eq!((stats.total, stats.sensitive), (2, 0));
         // Full model grammar through list: unicode, phrase,
         // exclude, kind alias, source filter; no secret probe.
         assert_eq!(api.list("CAF\u{c9}").unwrap().len(), 1);
@@ -4231,9 +4264,11 @@ mod tests {
         with_secret.add("password: hunter2hunter2", Source::Captured, 40);
         let api = AgentApi::new(with_secret, AgentPermissions::default());
         assert_eq!(api.health().unwrap(), baseline);
-        // Full totals remain available via stats.
-        assert_eq!(api.stats().unwrap().sensitive, 2);
-        assert_eq!(api.stats().unwrap().total, 4);
+        // Stats withhold sensitive totals from plain-read
+        // callers too (proof8); only sensitive-read
+        // permission sees full totals.
+        assert_eq!(api.stats().unwrap().sensitive, 0);
+        assert_eq!(api.stats().unwrap().total, 2);
     }
 
     #[test]
@@ -5263,17 +5298,20 @@ mod proof_tests {
         // and Semver carried the range text itself, so a
         // "content-free" summary leaked entry content into
         // logs/CLI output.
+        // (Not a stated credential: `hunter2x is the
+        // passphrase …` is sensitive by detection now, so
+        // the content-free check uses plain repeated prose.)
         let e = entry(
             1,
-            "hunter2x is the passphrase hunter2x is the passphrase",
+            "correct horse battery staple correct horse battery staple",
             false,
         );
         let lines = inventory_entry_summary(&e, InventoryKind::Ngram).unwrap();
         assert!(
-            lines.iter().all(|l| !l.contains("hunter2x")),
+            lines.iter().all(|l| !l.contains("correct")),
             "ngram summary leaked content: {lines:?}"
         );
-        assert!(lines.iter().all(|l| !l.contains("passphrase")));
+        assert!(lines.iter().all(|l| !l.contains("battery")));
         let e = entry(2, "^1.2.3 || ~2.0.0", false);
         let lines = inventory_entry_summary(&e, InventoryKind::Semver).unwrap();
         assert!(

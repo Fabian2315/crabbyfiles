@@ -1,14 +1,29 @@
-//! Checksum manifests (`SHA256SUMS`): create and verify SHA-256
-//! integrity manifests for a folder tree, interoperable with GNU
-//! `sha256sum -c` and BSD `shasum -a 256 -c`.
+//! Checksum manifests (`SHA256SUMS` and friends): create and
+//! verify integrity manifests for a folder tree, interoperable
+//! with GNU `*sum -c`, BSD `shasum -c`, and SFV tools.
 //!
-//! Format (GNU): one line per file, `<64 hex> *<relative path>`
+//! Algorithms: SHA-256 (the create default), SHA-512, SHA-384,
+//! and the legacy SHA-1 / MD5 / CRC-32 (SFV) that real-world
+//! downloads still ship (`MD5SUMS`, `SHA1SUMS`, `*.sfv`,
+//! single-file `*.iso.md5` sidecars). Legacy algorithms are
+//! verify-only in spirit: they are accepted so an existing
+//! manifest can be checked, every entry carries its algorithm,
+//! and reports count weak entries separately so a clean MD5
+//! verify is never presented as SHA-256-grade assurance.
+//! Mixed-algorithm manifests parse line by line (digest length
+//! and BSD tag name the algorithm).
+//!
+//! Format (GNU): one line per file, `<hex> *<relative path>`
 //! (binary marker; the two-space text marker is accepted on
 //! parse). Paths use `/` separators. A line whose path contains a
 //! backslash, newline, or carriage return is prefixed with `\`
 //! and those characters are escaped (`\\`, `\n`, `\r`), exactly as
 //! GNU coreutils writes them. BSD-style `SHA256 (<path>) = <hex>`
-//! lines are accepted on parse. Blank lines and `#` comment lines
+//! lines (MD5/SHA1/SHA384/SHA512 tags too), SFV lines
+//! (`<path> <8 hex>`, `;` comments), and -- when the manifest
+//! file name is known via [`parse_manifest_named`] -- a bare
+//! digest sidecar (`ubuntu.iso.sha256` holding only the hex)
+//! are accepted on parse. Blank lines and `#` comment lines
 //! are skipped (GNU warns on those; tolerating them makes
 //! hand-annotated manifests verify instead of failing).
 //!
@@ -28,7 +43,9 @@
 //!   per-file byte cap) and cancellable; hitting a bound sets
 //!   `truncated` so "clean" is never claimed for a partial run.
 //!
-//! Honest limits: only SHA-256 (no MD5/SHA-1 legacy manifests);
+//! Honest limits: MD5/SHA-1/CRC-32 are collision-broken and
+//! prove only accidental-corruption detection, never
+//! authenticity (flagged via [`ChecksumAlg::is_weak`]);
 //! non-UTF-8 file names cannot be represented in the text format
 //! and are reported skipped on build; a file that changes while
 //! being hashed produces the digest of the bytes actually read.
@@ -37,11 +54,14 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sha256::{hash_file_capped, to_hex};
+use crate::sha256::to_hex;
 
 /// Conventional manifest file name written at a folder root.
 pub const MANIFEST_NAME: &str = "SHA256SUMS";
-/// Names probed, in order, when looking for a manifest in a folder.
+/// Names probed, in order, when looking for a manifest in a
+/// folder. Strongest first: a folder shipping both `SHA256SUMS`
+/// and `MD5SUMS` verifies against SHA-256, never the weaker
+/// file by accident of listing order.
 pub const MANIFEST_CANDIDATES: &[&str] = &[
     "SHA256SUMS",
     "SHA256SUMS.txt",
@@ -49,15 +69,250 @@ pub const MANIFEST_CANDIDATES: &[&str] = &[
     "sha256sums.txt",
     "SHA256SUM",
     "checksums.sha256",
+    "SHA512SUMS",
+    "SHA512SUMS.txt",
+    "sha512sums",
+    "checksums.sha512",
+    "SHA384SUMS",
+    "checksums.sha384",
+    "SHA1SUMS",
+    "SHA1SUMS.txt",
+    "sha1sums",
+    "checksums.sha1",
+    "MD5SUMS",
+    "MD5SUMS.txt",
+    "md5sums",
+    "md5sums.txt",
+    "MD5SUM",
+    "checksums.md5",
+    "checksums.sfv",
+    "CRC32SUMS",
 ];
 
-/// One manifest line: digest plus `/`-separated relative path.
+/// Digest algorithm of one manifest entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ChecksumAlg {
+    Sha256,
+    Sha512,
+    Sha384,
+    Sha1,
+    Md5,
+    /// CRC-32 as written by SFV tools (8 hex chars).
+    Crc32,
+}
+
+impl ChecksumAlg {
+    /// All algorithms, strongest first.
+    pub const ALL: [ChecksumAlg; 6] = [
+        ChecksumAlg::Sha256,
+        ChecksumAlg::Sha512,
+        ChecksumAlg::Sha384,
+        ChecksumAlg::Sha1,
+        ChecksumAlg::Md5,
+        ChecksumAlg::Crc32,
+    ];
+
+    /// Stable machine-readable tag for agent/catalog surfaces.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ChecksumAlg::Sha256 => "sha256",
+            ChecksumAlg::Sha512 => "sha512",
+            ChecksumAlg::Sha384 => "sha384",
+            ChecksumAlg::Sha1 => "sha1",
+            ChecksumAlg::Md5 => "md5",
+            ChecksumAlg::Crc32 => "crc32",
+        }
+    }
+
+    /// Human label as written in BSD tags / tool names.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ChecksumAlg::Sha256 => "SHA-256",
+            ChecksumAlg::Sha512 => "SHA-512",
+            ChecksumAlg::Sha384 => "SHA-384",
+            ChecksumAlg::Sha1 => "SHA-1",
+            ChecksumAlg::Md5 => "MD5",
+            ChecksumAlg::Crc32 => "CRC-32",
+        }
+    }
+
+    /// Hex characters in this algorithm's digest.
+    pub fn hex_len(&self) -> usize {
+        match self {
+            ChecksumAlg::Sha256 => 64,
+            ChecksumAlg::Sha512 => 128,
+            ChecksumAlg::Sha384 => 96,
+            ChecksumAlg::Sha1 => 40,
+            ChecksumAlg::Md5 => 32,
+            ChecksumAlg::Crc32 => 8,
+        }
+    }
+
+    /// Collision-broken / non-cryptographic: a match proves the
+    /// bytes are probably uncorrupted, never that they are the
+    /// publisher's bytes. SHA-1, MD5 and CRC-32 are weak.
+    pub fn is_weak(&self) -> bool {
+        matches!(
+            self,
+            ChecksumAlg::Sha1 | ChecksumAlg::Md5 | ChecksumAlg::Crc32
+        )
+    }
+
+    /// Algorithm named by a BSD tag (`SHA256`, `MD5`, ...),
+    /// case-insensitive, dashes ignored.
+    pub fn from_bsd_tag(tag: &str) -> Option<ChecksumAlg> {
+        match tag.to_ascii_uppercase().replace('-', "").as_str() {
+            "SHA256" => Some(ChecksumAlg::Sha256),
+            "SHA512" => Some(ChecksumAlg::Sha512),
+            "SHA384" => Some(ChecksumAlg::Sha384),
+            "SHA1" => Some(ChecksumAlg::Sha1),
+            "MD5" => Some(ChecksumAlg::Md5),
+            _ => None,
+        }
+    }
+
+    /// Algorithm implied by a manifest file name extension
+    /// (`*.md5`, `*.sha256sum`, `*.sfv`, ...), if any.
+    pub fn from_manifest_name(name: &str) -> Option<ChecksumAlg> {
+        let lower = name.to_ascii_lowercase();
+        for (suffix, alg) in [
+            (".sha256sum", ChecksumAlg::Sha256),
+            (".sha256", ChecksumAlg::Sha256),
+            (".sha512sum", ChecksumAlg::Sha512),
+            (".sha512", ChecksumAlg::Sha512),
+            (".sha384sum", ChecksumAlg::Sha384),
+            (".sha384", ChecksumAlg::Sha384),
+            (".sha1sum", ChecksumAlg::Sha1),
+            (".sha1", ChecksumAlg::Sha1),
+            (".md5sum", ChecksumAlg::Md5),
+            (".md5", ChecksumAlg::Md5),
+            (".sfv", ChecksumAlg::Crc32),
+        ] {
+            if lower.ends_with(suffix) {
+                return Some(alg);
+            }
+        }
+        // Conventional whole-folder names carry it in the stem.
+        let stem = lower.strip_suffix(".txt").unwrap_or(&lower);
+        match stem {
+            "sha256sums" | "sha256sum" => Some(ChecksumAlg::Sha256),
+            "sha512sums" | "sha512sum" => Some(ChecksumAlg::Sha512),
+            "sha384sums" | "sha384sum" => Some(ChecksumAlg::Sha384),
+            "sha1sums" | "sha1sum" => Some(ChecksumAlg::Sha1),
+            "md5sums" | "md5sum" => Some(ChecksumAlg::Md5),
+            "crc32sums" => Some(ChecksumAlg::Crc32),
+            _ => None,
+        }
+    }
+
+    /// Algorithm whose digest is exactly `len` hex chars. Every
+    /// supported length is unique, so a GNU line names its
+    /// algorithm by digest length alone.
+    pub fn from_hex_len(len: usize) -> Option<ChecksumAlg> {
+        ChecksumAlg::ALL
+            .into_iter()
+            .find(|alg| alg.hex_len() == len)
+    }
+}
+
+impl Default for ChecksumAlg {
+    fn default() -> Self {
+        ChecksumAlg::Sha256
+    }
+}
+
+/// One manifest line: algorithm, digest, and `/`-separated
+/// relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestEntry {
-    /// Lowercase 64-char hex SHA-256.
-    pub sha256_hex: String,
+    pub algorithm: ChecksumAlg,
+    /// Lowercase hex digest (`algorithm.hex_len()` chars).
+    pub digest_hex: String,
     /// Relative path with `/` separators (never absolute, no `..`).
     pub path: String,
+}
+
+impl ManifestEntry {
+    pub fn new(algorithm: ChecksumAlg, digest_hex: String, path: String) -> ManifestEntry {
+        ManifestEntry {
+            algorithm,
+            digest_hex: digest_hex.to_ascii_lowercase(),
+            path,
+        }
+    }
+
+    /// SHA-256 entry (the create default).
+    pub fn sha256(digest_hex: String, path: String) -> ManifestEntry {
+        ManifestEntry::new(ChecksumAlg::Sha256, digest_hex, path)
+    }
+
+    pub fn is_weak(&self) -> bool {
+        self.algorithm.is_weak()
+    }
+}
+
+/// Streaming digest of one file under `algorithm`, bounded by
+/// `cap` bytes read. `Ok(None)` = the file grew past the cap
+/// while hashing (same contract as the SHA-256-only helper this
+/// replaces). Never loads the file into memory.
+fn hash_file_alg_capped(
+    path: &Path,
+    algorithm: ChecksumAlg,
+    cap: u64,
+) -> std::io::Result<Option<(String, u64)>> {
+    use std::io::Read as _;
+    enum Hasher {
+        Sha256(foundation::crypto::Sha256),
+        Sha512(foundation::crypto::Sha512),
+        Sha384(foundation::crypto::Sha512),
+        Sha1(foundation::crypto::Sha1),
+        Md5(crate::smb::Md5),
+        Crc32(u32),
+    }
+    impl Hasher {
+        fn update(&mut self, data: &[u8]) {
+            match self {
+                Hasher::Sha256(h) => h.update(data),
+                Hasher::Sha512(h) | Hasher::Sha384(h) => h.update(data),
+                Hasher::Sha1(h) => h.update(data),
+                Hasher::Md5(h) => h.update(data),
+                Hasher::Crc32(crc) => *crc = crate::archive::crc32_update(*crc, data),
+            }
+        }
+        fn finalize_hex(self) -> String {
+            match self {
+                Hasher::Sha256(h) => to_hex(&h.finalize()),
+                Hasher::Sha512(h) => to_hex(&h.finalize()),
+                Hasher::Sha384(h) => to_hex(&h.finalize_sha384()),
+                Hasher::Sha1(h) => to_hex(&h.finalize()),
+                Hasher::Md5(h) => to_hex(&h.finalize()),
+                Hasher::Crc32(crc) => format!("{:08x}", crc ^ 0xFFFF_FFFF),
+            }
+        }
+    }
+    let mut hasher = match algorithm {
+        ChecksumAlg::Sha256 => Hasher::Sha256(foundation::crypto::Sha256::new()),
+        ChecksumAlg::Sha512 => Hasher::Sha512(foundation::crypto::Sha512::new()),
+        ChecksumAlg::Sha384 => Hasher::Sha384(foundation::crypto::Sha512::new_sha384()),
+        ChecksumAlg::Sha1 => Hasher::Sha1(foundation::crypto::Sha1::new()),
+        ChecksumAlg::Md5 => Hasher::Md5(crate::smb::Md5::new()),
+        ChecksumAlg::Crc32 => Hasher::Crc32(0xFFFF_FFFF),
+    };
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > cap {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some((hasher.finalize_hex(), total)))
 }
 
 /// Why an entry was left out of a built manifest.
@@ -127,6 +382,10 @@ pub struct ManifestOptions {
     /// One path to leave out entirely (the manifest file itself
     /// when it lives inside the tree being hashed).
     pub exclude: Option<PathBuf>,
+    /// Digest algorithm for every entry. SHA-256 unless the
+    /// caller explicitly asks for another (weak algorithms are
+    /// never chosen implicitly).
+    pub algorithm: ChecksumAlg,
 }
 
 impl Default for ManifestOptions {
@@ -137,6 +396,7 @@ impl Default for ManifestOptions {
             include_hidden: false,
             max_file_bytes: None,
             exclude: None,
+            algorithm: ChecksumAlg::Sha256,
         }
     }
 }
@@ -310,13 +570,14 @@ pub fn build_manifest(
                 });
                 continue;
             }
-            match hash_file_capped(&path, cap) {
-                Ok(Some((digest, bytes))) => {
+            match hash_file_alg_capped(&path, options.algorithm, cap) {
+                Ok(Some((digest_hex, bytes))) => {
                     build.total_bytes = build.total_bytes.saturating_add(bytes);
-                    build.entries.push(ManifestEntry {
-                        sha256_hex: to_hex(&digest),
-                        path: parts.join("/"),
-                    });
+                    build.entries.push(ManifestEntry::new(
+                        options.algorithm,
+                        digest_hex,
+                        parts.join("/"),
+                    ));
                 }
                 Ok(None) => {
                     // Grew past the cap between stat and hash.
@@ -345,17 +606,26 @@ pub fn build_manifest(
     build
 }
 
-/// Format entries as a GNU `sha256sum` manifest (binary marker,
-/// `\`-escaping when a path needs it). Order is preserved;
-/// `build_manifest` already sorts.
+/// Format entries as a GNU `*sum` manifest (binary marker,
+/// `\`-escaping when a path needs it); CRC-32 entries use the
+/// SFV shape (`<path> <8 uppercase hex>`) every SFV tool reads.
+/// Order is preserved; `build_manifest` already sorts. A mixed
+/// manifest round-trips through [`parse_manifest`].
 pub fn format_manifest(entries: &[ManifestEntry]) -> String {
     let mut out = String::new();
     for entry in entries {
+        if entry.algorithm == ChecksumAlg::Crc32 {
+            out.push_str(&entry.path);
+            out.push(' ');
+            out.push_str(&entry.digest_hex.to_ascii_uppercase());
+            out.push('\n');
+            continue;
+        }
         let needs_escape = entry.path.contains(['\\', '\n', '\r']);
         if needs_escape {
             out.push('\\');
         }
-        out.push_str(&entry.sha256_hex);
+        out.push_str(&entry.digest_hex);
         out.push_str(" *");
         if needs_escape {
             for c in entry.path.chars() {
@@ -390,8 +660,47 @@ pub struct ManifestParse {
     pub errors: Vec<ManifestError>,
 }
 
-fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate an escaped-line path (GNU `\`-prefixed form): a
+/// literal backslash inside one component is a legal Unix name
+/// and is kept, but drive/UNC/traversal/control rejection is
+/// the same as a plain line, because on Windows a backslash is
+/// a separator and `..\evil` escapes the root there.
+fn normalize_escaped_path(raw_path: &str) -> Result<String, String> {
+    let unescaped = unescape_path(raw_path)?;
+    let ub = unescaped.as_bytes();
+    if unescaped.starts_with('/')
+        || unescaped.starts_with('\\')
+        || (ub.len() >= 2 && ub[1] == b':' && ub[0].is_ascii_alphabetic())
+    {
+        return Err("absolute path not allowed".to_string());
+    }
+    if unescaped
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err("path contains a control character".to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in unescaped.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err("path escapes the folder (..)".to_string()),
+            _ => {
+                if part.split('\\').any(|seg| seg == ".." || seg == ".") {
+                    return Err("path escapes the folder (..)".to_string());
+                }
+                parts.push(part)
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty path".to_string());
+    }
+    Ok(parts.join("/"))
 }
 
 /// Validate + normalize a manifest path. Returns the `/`-separated
@@ -402,6 +711,11 @@ fn normalize_manifest_path(raw: &str) -> Result<String, String> {
     }
     if raw.contains('\0') {
         return Err("path contains NUL".to_string());
+    }
+    // Other controls cannot be represented in the text format
+    // (only \\n / \\r, via escaping); a tab is a legal name char.
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err("path contains a control character".to_string());
     }
     // Windows drive / UNC / rooted paths are never relative.
     let bytes = raw.as_bytes();
@@ -443,97 +757,120 @@ fn unescape_path(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Parse manifest text (GNU or BSD lines). Never panics on hostile
-/// input; every bad line becomes a `ManifestError`.
+/// Parse manifest text (GNU, BSD, or SFV lines, any supported
+/// algorithm, mixed allowed). Never panics on hostile input;
+/// every bad line becomes a `ManifestError`.
 pub fn parse_manifest(text: &str) -> ManifestParse {
+    parse_manifest_named(text, None)
+}
+
+/// [`parse_manifest`] plus the manifest's own file name, which
+/// unlocks the bare-digest sidecar form: `ubuntu.iso.sha256`
+/// (or `.md5` / `.sha1` / `.sha512` / `.sfv`) holding only the
+/// hex digest names its target by stripping the algorithm
+/// extension. A bare digest without that name context is an
+/// error, never a guess -- and a conventional stem
+/// (`checksums.sha256`, `SHA256SUMS.txt`) names no target, so a
+/// bare digest there stays an error too.
+pub fn parse_manifest_named(text: &str, manifest_name: Option<&str>) -> ManifestParse {
+    let hint_alg = manifest_name.and_then(ChecksumAlg::from_manifest_name);
+    let sidecar_target = manifest_name.and_then(sidecar_target_name);
     let mut parse = ManifestParse::default();
-    let mut seen: HashSet<String> = HashSet::new();
+    // Duplicate = same path under the same algorithm. The same
+    // path under two algorithms is a legitimate mixed manifest
+    // (verify checks both); a repeat of one pair is ambiguous.
+    let mut seen: HashSet<(ChecksumAlg, String)> = HashSet::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
         let parsed: Result<ManifestEntry, String> = (|| {
-            // BSD: SHA256 (<path>) = <hex>
-            if let Some(rest) = line.strip_prefix("SHA256 (") {
-                let Some((path, hex)) = rest.rsplit_once(") = ") else {
-                    return Err("malformed BSD checksum line".to_string());
+            // BSD: MD5 (<path>) = <hex> / SHA256 (...) = <hex> / ...
+            if let Some(entry) = parse_bsd_line(line)? {
+                return Ok(entry);
+            }
+            // Bare digest sidecar: the whole line is one digest
+            // and the file name names algorithm + target. The
+            // digest length must agree with the name's algorithm
+            // (a `.sha256` file holding an MD5 is malformed, not
+            // reinterpreted).
+            if is_hex(trimmed) {
+                return match (hint_alg, &sidecar_target) {
+                    (Some(alg), Some(target)) if trimmed.len() == alg.hex_len() => {
+                        Ok(ManifestEntry::new(
+                            alg,
+                            trimmed.to_string(),
+                            normalize_manifest_path(target)?,
+                        ))
+                    }
+                    (Some(alg), Some(_)) => Err(format!(
+                        "bare digest is not {} hex characters for {}",
+                        alg.hex_len(),
+                        alg.label()
+                    )),
+                    _ => Err("bare digest without a target file name".to_string()),
                 };
-                let hex = hex.trim();
-                if !is_hex64(hex) {
-                    return Err("digest is not 64 hex characters".to_string());
-                }
-                return Ok(ManifestEntry {
-                    sha256_hex: hex.to_ascii_lowercase(),
-                    path: normalize_manifest_path(path)?,
-                });
             }
             let (escaped, body) = match line.strip_prefix('\\') {
                 Some(rest) => (true, rest),
                 None => (false, line),
             };
-            if body.len() < 67 {
-                return Err("line too short for a SHA-256 entry".to_string());
-            }
-            let (hex, rest) = body.split_at(64);
-            if !is_hex64(hex) {
-                return Err("digest is not 64 hex characters".to_string());
-            }
-            let mut rest_chars = rest.chars();
-            if rest_chars.next() != Some(' ') {
-                return Err("missing space after digest".to_string());
-            }
-            let marker = rest_chars.next();
-            if marker != Some(' ') && marker != Some('*') {
-                return Err("missing text/binary marker after digest".to_string());
-            }
-            let raw_path = rest_chars.as_str();
-            if raw_path.is_empty() {
-                return Err("empty path".to_string());
-            }
-            // In an escaped line a literal backslash was written
-            // `\\`, so unescape first, then validate. In a plain
-            // line a backslash is a Windows separator.
-            let path = if escaped {
-                let unescaped = unescape_path(raw_path)?;
-                // A literal backslash inside a single component is
-                // a legal Unix name; keep it, but still reject
-                // traversal components split on `/` only.
-                if unescaped.starts_with('/') {
-                    return Err("absolute path not allowed".to_string());
+            // GNU: <hex> <space|*>path, algorithm by digest length.
+            // The digest is the leading hex run; it must be
+            // followed by space + marker so a path that merely
+            // starts with hex letters is not misread.
+            let hex_len = body.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if let Some(alg) = ChecksumAlg::from_hex_len(hex_len).filter(|alg| {
+                *alg != ChecksumAlg::Crc32 && body.as_bytes().get(hex_len) == Some(&b' ')
+            }) {
+                let (hex, rest) = body.split_at(hex_len);
+                let mut rest_chars = rest.chars();
+                if rest_chars.next() != Some(' ') {
+                    return Err("missing space after digest".to_string());
                 }
-                let mut parts: Vec<&str> = Vec::new();
-                for part in unescaped.split('/') {
-                    match part {
-                        "" | "." => {}
-                        ".." => {
-                            return Err("path escapes the folder (..)".to_string());
-                        }
-                        _ => parts.push(part),
-                    }
+                let marker = rest_chars.next();
+                if marker != Some(' ') && marker != Some('*') {
+                    return Err("missing text/binary marker after digest".to_string());
                 }
-                if parts.is_empty() {
+                let raw_path = rest_chars.as_str();
+                if raw_path.is_empty() {
                     return Err("empty path".to_string());
                 }
-                parts.join("/")
-            } else {
-                normalize_manifest_path(raw_path)?
-            };
-            Ok(ManifestEntry {
-                sha256_hex: hex.to_ascii_lowercase(),
-                path,
-            })
+                let path = if escaped {
+                    normalize_escaped_path(raw_path)?
+                } else {
+                    normalize_manifest_path(raw_path)?
+                };
+                return Ok(ManifestEntry::new(alg, hex.to_string(), path));
+            }
+            if escaped {
+                return Err("escaped line without a digest".to_string());
+            }
+            // SFV: <path> <8 hex>. The digest is the final
+            // whitespace-separated token; everything before it is
+            // the path (spaces included). Only tried when the GNU
+            // shape did not match, so `deadbeef *file` style lines
+            // are never reinterpreted as SFV.
+            if let Some(entry) = parse_sfv_line(line)? {
+                return Ok(entry);
+            }
+            Err("unrecognized checksum line".to_string())
         })();
         match parsed {
             Ok(entry) => {
-                if seen.insert(entry.path.clone()) {
+                if seen.insert((entry.algorithm, entry.path.clone())) {
                     parse.entries.push(entry);
                 } else {
                     parse.errors.push(ManifestError {
                         line: line_no,
-                        reason: format!("duplicate entry for {}", entry.path),
+                        reason: format!(
+                            "duplicate {} entry for {}",
+                            entry.algorithm.label(),
+                            entry.path
+                        ),
                     });
                 }
             }
@@ -544,6 +881,90 @@ pub fn parse_manifest(text: &str) -> ManifestParse {
         }
     }
     parse
+}
+
+/// BSD tagged line, if this line has that shape. `Ok(None)` =
+/// not BSD-shaped (try other forms); `Err` = BSD-shaped but
+/// malformed/unsafe, reported rather than reinterpreted.
+fn parse_bsd_line(line: &str) -> Result<Option<ManifestEntry>, String> {
+    let Some(open) = line.find(" (") else {
+        return Ok(None);
+    };
+    let Some(alg) = ChecksumAlg::from_bsd_tag(&line[..open]) else {
+        return Ok(None);
+    };
+    let rest = &line[open + 2..];
+    let Some((path, hex)) = rest.rsplit_once(") = ") else {
+        return Err("malformed BSD checksum line".to_string());
+    };
+    let hex = hex.trim();
+    if hex.len() != alg.hex_len() || !is_hex(hex) {
+        return Err(format!(
+            "digest is not {} hex characters for {}",
+            alg.hex_len(),
+            alg.label()
+        ));
+    }
+    Ok(Some(ManifestEntry::new(
+        alg,
+        hex.to_string(),
+        normalize_manifest_path(path)?,
+    )))
+}
+
+/// SFV line (`<path> <8 hex>`), if this line has that shape.
+fn parse_sfv_line(line: &str) -> Result<Option<ManifestEntry>, String> {
+    let Some((path, hex)) = line.rsplit_once([' ', '\t']) else {
+        return Ok(None);
+    };
+    let hex = hex.trim();
+    if hex.len() != ChecksumAlg::Crc32.hex_len() || !is_hex(hex) {
+        return Ok(None);
+    }
+    let path = path.trim_end();
+    if path.is_empty() {
+        return Err("empty path".to_string());
+    }
+    Ok(Some(ManifestEntry::new(
+        ChecksumAlg::Crc32,
+        hex.to_string(),
+        normalize_manifest_path(path)?,
+    )))
+}
+
+/// Target file named by a sidecar manifest name:
+/// `ubuntu.iso.sha256` -> `ubuntu.iso`. `None` for conventional
+/// whole-folder names (`checksums.sha256`, `SHA256SUMS`,
+/// `md5sums.txt`), whose stem names no single target.
+fn sidecar_target_name(manifest_name: &str) -> Option<String> {
+    let lower = manifest_name.to_ascii_lowercase();
+    let stem = [
+        ".sha256sum",
+        ".sha512sum",
+        ".sha384sum",
+        ".sha1sum",
+        ".md5sum",
+        ".sha256",
+        ".sha512",
+        ".sha384",
+        ".sha1",
+        ".md5",
+        ".sfv",
+    ]
+    .iter()
+    .find_map(|suffix| {
+        lower
+            .strip_suffix(suffix)
+            .map(|_| &manifest_name[..manifest_name.len() - suffix.len()])
+    })?;
+    if stem.is_empty() {
+        return None;
+    }
+    match stem.to_ascii_lowercase().as_str() {
+        "checksums" | "checksum" | "sums" | "sha256sums" | "sha512sums" | "sha384sums"
+        | "sha1sums" | "md5sums" | "crc32sums" => None,
+        _ => Some(stem.to_string()),
+    }
 }
 
 /// Per-entry verification outcome.
@@ -599,6 +1020,7 @@ impl VerifyStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyEntry {
     pub path: String,
+    pub algorithm: ChecksumAlg,
     pub status: VerifyStatus,
 }
 
@@ -621,6 +1043,34 @@ impl VerifyReport {
 
     pub fn failed_count(&self) -> usize {
         self.results.len() - self.ok_count()
+    }
+
+    /// Entries checked under a weak algorithm (SHA-1/MD5/CRC-32),
+    /// whatever their outcome.
+    pub fn weak_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.algorithm.is_weak())
+            .count()
+    }
+
+    /// Entries that verified OK under a weak algorithm. A clean
+    /// report with `weak_ok_count() == ok_count()` proves only
+    /// accidental-corruption detection; surfaces must say so
+    /// instead of presenting it as strong verification.
+    pub fn weak_ok_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.algorithm.is_weak() && r.status.is_ok())
+            .count()
+    }
+
+    /// Distinct algorithms present, strongest first.
+    pub fn algorithms(&self) -> Vec<ChecksumAlg> {
+        ChecksumAlg::ALL
+            .into_iter()
+            .filter(|alg| self.results.iter().any(|r| r.algorithm == *alg))
+            .collect()
     }
 
     /// Every entry verified and the run was not cut short. An
@@ -660,6 +1110,7 @@ pub fn verify_manifest(
         let status = verify_one(root, canon_root.as_deref(), entry, options);
         report.results.push(VerifyEntry {
             path: entry.path.clone(),
+            algorithm: entry.algorithm,
             status,
         });
     }
@@ -675,7 +1126,20 @@ fn verify_one(
     // Re-validate: no absolute, no `..`, no empty. Backslashes in
     // a component are literal Unix name characters here (the
     // parser already normalized separators), so split on `/`.
-    if entry.path.is_empty() || entry.path.starts_with('/') {
+    let pb = entry.path.as_bytes();
+    if entry.path.is_empty()
+        || entry.path.starts_with('/')
+        || entry.path.starts_with('\\')
+        || (pb.len() >= 2 && pb[1] == b':' && pb[0].is_ascii_alphabetic())
+        || entry
+            .path
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        || entry
+            .path
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg == ".")
+    {
         return VerifyStatus::EscapesRoot;
     }
     let mut full = root.to_path_buf();
@@ -712,10 +1176,17 @@ fn verify_one(
     if meta.len() > cap {
         return VerifyStatus::TooLarge { size: meta.len() };
     }
-    match hash_file_capped(&full, cap) {
-        Ok(Some((digest, _))) => {
-            let actual = to_hex(&digest);
-            if actual.eq_ignore_ascii_case(&entry.sha256_hex) {
+    // A hand-built entry whose digest cannot belong to its
+    // algorithm never matches; report mismatch with the actual
+    // digest instead of hashing under a wrong-length claim.
+    if entry.digest_hex.len() != entry.algorithm.hex_len() || !is_hex(&entry.digest_hex) {
+        return VerifyStatus::Mismatch {
+            actual_hex: String::new(),
+        };
+    }
+    match hash_file_alg_capped(&full, entry.algorithm, cap) {
+        Ok(Some((actual, _))) => {
+            if actual.eq_ignore_ascii_case(&entry.digest_hex) {
                 VerifyStatus::Ok
             } else {
                 VerifyStatus::Mismatch { actual_hex: actual }
@@ -727,14 +1198,14 @@ fn verify_one(
     }
 }
 
-/// True for names conventionally holding a SHA-256 manifest.
+/// True for names conventionally holding a checksum manifest
+/// of any supported algorithm (`SHA256SUMS`, `MD5SUMS`,
+/// `release.iso.sha512`, `files.sfv`, ...).
 pub fn is_manifest_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
     MANIFEST_CANDIDATES
         .iter()
         .any(|c| c.eq_ignore_ascii_case(name))
-        || lower.ends_with(".sha256")
-        || lower.ends_with(".sha256sum")
+        || ChecksumAlg::from_manifest_name(name).is_some()
 }
 
 /// First conventional manifest present in `dir`, if any.
@@ -799,8 +1270,8 @@ mod tests {
         assert!(!build.truncated && !build.cancelled);
         let paths: Vec<&str> = build.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["b.txt", "sub/a.txt"]);
-        assert_eq!(build.entries[0].sha256_hex, sha256_hex(b"bravo"));
-        assert_eq!(build.entries[1].sha256_hex, sha256_hex(b"alpha"));
+        assert_eq!(build.entries[0].digest_hex, sha256_hex(b"bravo"));
+        assert_eq!(build.entries[1].digest_hex, sha256_hex(b"alpha"));
         assert_eq!(build.total_bytes, 10);
         assert_eq!(build.skipped_by_tag(), [("hidden", 2)]);
 
@@ -877,22 +1348,10 @@ mod tests {
     #[test]
     fn format_parse_round_trip_with_escapes() {
         let entries = vec![
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"a"),
-                path: "plain.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"b"),
-                path: "with space.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"c"),
-                path: "back\\slash.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"d"),
-                path: "new\nline.txt".to_string(),
-            },
+            ManifestEntry::sha256(sha256_hex(b"a"), "plain.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"b"), "with space.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"c"), "back\\slash.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"d"), "new\nline.txt".to_string()),
         ];
         let text = format_manifest(&entries);
         // GNU shape: binary marker; escaped lines start with `\`.
@@ -917,7 +1376,7 @@ mod tests {
         assert!(parse.errors.is_empty(), "{:?}", parse.errors);
         assert_eq!(parse.entries.len(), 3);
         assert_eq!(parse.entries[0].path, "text-mode.txt");
-        assert_eq!(parse.entries[1].sha256_hex, hex_b);
+        assert_eq!(parse.entries[1].digest_hex, hex_b);
         assert_eq!(parse.entries[2].path, "bsd name.txt");
     }
 
@@ -954,28 +1413,82 @@ mod tests {
     }
 
     #[test]
+    fn proof68_escaped_path_hostile() {
+        let hex = sha256_hex(b"a");
+        let bs = '\\';
+        // Escaped (GNU) lines must get the same drive/UNC/
+        // traversal/control rejection as plain lines: on Windows
+        // a backslash is a separator, so a literal "..\<name>"
+        // component escapes the root there even though it is one
+        // Unix component. In the manifest text each literal
+        // backslash is written doubled.
+        for raw_path in [
+            format!("..{bs}{bs}evil.txt"),
+            format!("sub{bs}{bs}..{bs}{bs}..{bs}{bs}evil.txt"),
+            format!("C:{bs}{bs}windows{bs}{bs}evil.txt"),
+            format!("{bs}{bs}{bs}{bs}server{bs}{bs}share.txt"),
+            "a\u{0}b.txt".to_string(),
+            "a\u{1}b.txt".to_string(),
+            "a\u{7f}b.txt".to_string(),
+        ] {
+            let text = format!("{bs}{hex} *{raw_path}\n");
+            let parse = parse_manifest(&text);
+            assert!(
+                parse.entries.is_empty(),
+                "accepted {raw_path:?}: {:?}",
+                parse.entries
+            );
+            assert_eq!(parse.errors.len(), 1, "{raw_path:?}");
+            assert!(
+                !parse.errors[0].reason.contains("digest"),
+                "rejected for wrong reason {raw_path:?}: {:?}",
+                parse.errors
+            );
+        }
+        // Plain lines: other control characters are not
+        // representable either (only \n / \r via escaping).
+        let parse = parse_manifest(&format!("{hex} *a\u{1}b.txt\n"));
+        assert!(parse.entries.is_empty());
+        // Legitimate escaped backslash name still parses.
+        let parse = parse_manifest(&format!("{bs}{hex} *back{bs}{bs}slash.txt\n"));
+        assert_eq!(parse.entries.len(), 1, "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].path, format!("back{bs}slash.txt"));
+        // Hand-built entries re-validated in verify: same refusal.
+        let dir = TempDir::new("proof68-verify");
+        dir.write("real.txt", b"real");
+        for path in [
+            format!("..{bs}real.txt"),
+            format!("C:{bs}real.txt"),
+            format!("{bs}{bs}server{bs}share.txt"),
+            "a\u{0}b.txt".to_string(),
+        ] {
+            let entries = vec![ManifestEntry::sha256(sha256_hex(b"real"), path.clone())];
+            let report = verify_manifest(
+                dir.path(),
+                &entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert_eq!(
+                report.results[0].status,
+                VerifyStatus::EscapesRoot,
+                "{path:?}"
+            );
+            assert!(!report.is_clean());
+        }
+    }
+
+    #[test]
     fn verify_ok_mismatch_missing_and_not_regular() {
         let dir = TempDir::new("verify");
         dir.write("ok.txt", b"same");
         dir.write("changed.txt", b"new content");
         std::fs::create_dir_all(dir.path().join("adir")).unwrap();
         let entries = vec![
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"same"),
-                path: "ok.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"old content"),
-                path: "changed.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"gone"),
-                path: "gone.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"dir"),
-                path: "adir".to_string(),
-            },
+            ManifestEntry::sha256(sha256_hex(b"same"), "ok.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"old content"), "changed.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"gone"), "gone.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"dir"), "adir".to_string()),
         ];
         let report = verify_manifest(
             dir.path(),
@@ -1008,18 +1521,9 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("portal")).unwrap();
         let entries = vec![
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"outside"),
-                path: "link.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"outside"),
-                path: "portal/secret.txt".to_string(),
-            },
-            ManifestEntry {
-                sha256_hex: sha256_hex(b"real"),
-                path: "../real.txt".to_string(),
-            },
+            ManifestEntry::sha256(sha256_hex(b"outside"), "link.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"outside"), "portal/secret.txt".to_string()),
+            ManifestEntry::sha256(sha256_hex(b"real"), "../real.txt".to_string()),
         ];
         let report = verify_manifest(
             dir.path(),
@@ -1068,10 +1572,10 @@ mod tests {
         dir.write("big.bin", &[9u8; 64]);
         let report = verify_manifest(dir.path(), &[], &VerifyOptions::default(), &no_cancel());
         assert!(!report.is_clean());
-        let entries = vec![ManifestEntry {
-            sha256_hex: sha256_hex(&[9u8; 64]),
-            path: "big.bin".to_string(),
-        }];
+        let entries = vec![ManifestEntry::sha256(
+            sha256_hex(&[9u8; 64]),
+            "big.bin".to_string(),
+        )];
         let report = verify_manifest(
             dir.path(),
             &entries,
@@ -1106,5 +1610,287 @@ mod tests {
             find_manifest(dir.path()),
             Some(dir.path().join(MANIFEST_NAME))
         );
+    }
+
+    // --- multi-algorithm manifests (chief lane 1, 2026-12-22) ---
+
+    const MD5_ABC: &str = "900150983cd24fb0d6963f7d28e17f72";
+    const SHA1_ABC: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    const SHA384_ABC: &str = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7";
+    const SHA512_ABC: &str = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+    const CRC32_ABC: &str = "352441c2";
+
+    #[test]
+    fn parse_mixed_algorithms_gnu_bsd_sfv() {
+        let text = format!(
+            "{MD5_ABC} *md5.txt\n\
+             {SHA1_ABC}  sha1.txt\n\
+             {SHA512_ABC} *sha512.txt\n\
+             SHA384 (bsd name.txt) = {SHA384_ABC}\n\
+             MD5 (bsd-md5.txt) = {MD5_ABC}\n\
+             ; sfv comment\n\
+             sfv file.txt {CRC32_ABC}\n\
+             {MD5_ABC} *md5.txt\n"
+        );
+        let parse = parse_manifest(&text);
+        // Last line repeats the MD5 pair: one duplicate error,
+        // every other line parses with its own algorithm.
+        assert_eq!(parse.errors.len(), 1, "{:?}", parse.errors);
+        assert!(parse.errors[0].reason.contains("duplicate MD5"));
+        let algs: Vec<ChecksumAlg> = parse.entries.iter().map(|e| e.algorithm).collect();
+        assert_eq!(
+            algs,
+            [
+                ChecksumAlg::Md5,
+                ChecksumAlg::Sha1,
+                ChecksumAlg::Sha512,
+                ChecksumAlg::Sha384,
+                ChecksumAlg::Md5,
+                ChecksumAlg::Crc32,
+            ]
+        );
+        assert_eq!(parse.entries[3].path, "bsd name.txt");
+        assert_eq!(parse.entries[5].path, "sfv file.txt");
+        assert!(parse.entries[0].is_weak());
+        assert!(!parse.entries[2].is_weak());
+    }
+
+    #[test]
+    fn same_path_two_algorithms_is_not_a_duplicate() {
+        let text = format!("{MD5_ABC} *a.txt\n{} *a.txt\n", sha256_hex(b"abc"));
+        let parse = parse_manifest(&text);
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        assert_eq!(parse.entries.len(), 2);
+    }
+
+    #[test]
+    fn verify_each_algorithm_and_weak_accounting() {
+        let dir = TempDir::new("algs");
+        dir.write("a.txt", b"abc");
+        let entries = vec![
+            ManifestEntry::new(ChecksumAlg::Md5, MD5_ABC.into(), "a.txt".into()),
+            ManifestEntry::new(ChecksumAlg::Sha1, SHA1_ABC.into(), "a.txt".into()),
+            ManifestEntry::new(ChecksumAlg::Sha512, SHA512_ABC.into(), "a.txt".into()),
+            ManifestEntry::new(ChecksumAlg::Sha384, SHA384_ABC.into(), "a.txt".into()),
+            ManifestEntry::new(ChecksumAlg::Crc32, CRC32_ABC.into(), "a.txt".into()),
+            ManifestEntry::sha256(sha256_hex(b"abc"), "a.txt".into()),
+        ];
+        let report = verify_manifest(
+            dir.path(),
+            &entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert!(report.is_clean(), "{:?}", report.results);
+        assert_eq!(report.ok_count(), 6);
+        assert_eq!(report.weak_count(), 3);
+        assert_eq!(report.weak_ok_count(), 3);
+        assert_eq!(report.algorithms().len(), 6);
+
+        // Tamper: every algorithm mismatches, none passes.
+        dir.write("a.txt", b"abd");
+        let report = verify_manifest(
+            dir.path(),
+            &entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert_eq!(report.ok_count(), 0);
+        assert_eq!(report.weak_ok_count(), 0);
+    }
+
+    #[test]
+    fn build_with_algorithm_round_trips_including_sfv() {
+        let dir = TempDir::new("build-alg");
+        dir.write("a.txt", b"abc");
+        dir.write("sub/b.txt", b"123456789");
+        for alg in ChecksumAlg::ALL {
+            let build = build_manifest(
+                dir.path(),
+                &ManifestOptions {
+                    algorithm: alg,
+                    ..ManifestOptions::default()
+                },
+                &no_cancel(),
+            );
+            assert_eq!(build.entries.len(), 2, "{alg:?}");
+            assert!(build.entries.iter().all(|e| e.algorithm == alg));
+            assert!(build
+                .entries
+                .iter()
+                .all(|e| e.digest_hex.len() == alg.hex_len()));
+            let text = format_manifest(&build.entries);
+            if alg == ChecksumAlg::Crc32 {
+                assert!(text.contains("a.txt 352441C2"), "{text}");
+                assert!(text.contains("sub/b.txt CBF43926"), "{text}");
+            }
+            let parse = parse_manifest(&text);
+            assert!(parse.errors.is_empty(), "{alg:?}: {:?}", parse.errors);
+            assert_eq!(parse.entries, build.entries, "{alg:?}");
+            let report = verify_manifest(
+                dir.path(),
+                &parse.entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert!(report.is_clean(), "{alg:?}: {:?}", report.results);
+            assert_eq!(report.weak_ok_count(), if alg.is_weak() { 2 } else { 0 });
+        }
+        // Default build stays SHA-256.
+        let build = build_manifest(dir.path(), &ManifestOptions::default(), &no_cancel());
+        assert!(build
+            .entries
+            .iter()
+            .all(|e| e.algorithm == ChecksumAlg::Sha256));
+    }
+
+    #[test]
+    fn bare_digest_sidecar_needs_name_context() {
+        let hex = sha256_hex(b"abc");
+        // No name: a bare digest names nothing, error.
+        let parse = parse_manifest(&format!("{hex}\n"));
+        assert!(parse.entries.is_empty());
+        assert_eq!(parse.errors.len(), 1);
+        // Sidecar name: target + algorithm from the file name.
+        let parse = parse_manifest_named(&format!("{hex}\n"), Some("ubuntu.iso.sha256"));
+        assert!(parse.errors.is_empty(), "{:?}", parse.errors);
+        assert_eq!(parse.entries[0].path, "ubuntu.iso");
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Sha256);
+        // MD5 sidecar, uppercase hex tolerated.
+        let parse = parse_manifest_named(
+            &format!("{}\n", MD5_ABC.to_ascii_uppercase()),
+            Some("setup.exe.md5"),
+        );
+        assert_eq!(parse.entries[0].path, "setup.exe");
+        assert_eq!(parse.entries[0].algorithm, ChecksumAlg::Md5);
+        assert_eq!(parse.entries[0].digest_hex, MD5_ABC);
+        // Digest length disagreeing with the name is malformed,
+        // never reinterpreted under the other algorithm.
+        let parse = parse_manifest_named(&format!("{MD5_ABC}\n"), Some("ubuntu.iso.sha256"));
+        assert!(parse.entries.is_empty());
+        assert_eq!(parse.errors.len(), 1);
+        // Conventional stems name no target.
+        for name in ["checksums.sha256", "SHA256SUMS.txt", "md5sums.md5"] {
+            let parse = parse_manifest_named(&format!("{hex}\n"), Some(name));
+            assert!(parse.entries.is_empty(), "{name}");
+        }
+        // Traversal in the sidecar stem is refused like any path.
+        let parse = parse_manifest_named(&format!("{hex}\n"), Some("../evil.sha256"));
+        assert!(parse.entries.is_empty());
+    }
+
+    #[test]
+    fn hostile_lines_never_reinterpreted() {
+        // BSD tag with wrong-length digest, SFV-shaped traversal,
+        // GNU line with a digest length no algorithm owns, and a
+        // hex-prefixed path are all errors, not reinterpretations.
+        let text = format!(
+            "MD5 (a.txt) = {SHA1_ABC}\n\
+             ../escape.txt {CRC32_ABC}\n\
+             {} *a.txt\n\
+             deadbeefcafe not-a-manifest.txt\n\
+             SHA224 (a.txt) = {}\n",
+            "a".repeat(48),
+            "b".repeat(56),
+        );
+        let parse = parse_manifest(&text);
+        assert!(parse.entries.is_empty(), "{:?}", parse.entries);
+        assert_eq!(parse.errors.len(), 5, "{:?}", parse.errors);
+    }
+
+    #[test]
+    fn manifest_names_cover_legacy_and_strongest_wins() {
+        for name in [
+            "MD5SUMS",
+            "SHA1SUMS.txt",
+            "SHA512SUMS",
+            "release.iso.md5",
+            "release.iso.sha1",
+            "release.iso.sha512",
+            "files.sfv",
+            "checksums.md5",
+        ] {
+            assert!(is_manifest_name(name), "{name}");
+        }
+        assert!(!is_manifest_name("notes.md5.txt"));
+        assert_eq!(
+            ChecksumAlg::from_manifest_name("MD5SUMS"),
+            Some(ChecksumAlg::Md5)
+        );
+        assert_eq!(
+            ChecksumAlg::from_manifest_name("x.sfv"),
+            Some(ChecksumAlg::Crc32)
+        );
+
+        let dir = TempDir::new("find-legacy");
+        dir.write("MD5SUMS", b"");
+        assert_eq!(find_manifest(dir.path()), Some(dir.path().join("MD5SUMS")));
+        dir.write("SHA512SUMS", b"");
+        assert_eq!(
+            find_manifest(dir.path()),
+            Some(dir.path().join("SHA512SUMS"))
+        );
+        dir.write("SHA256SUMS", b"");
+        assert_eq!(
+            find_manifest(dir.path()),
+            Some(dir.path().join("SHA256SUMS"))
+        );
+    }
+
+    #[test]
+    fn streaming_hashes_cross_block_boundaries() {
+        // 200_001 bytes: many 64-byte MD5/SHA blocks and several
+        // 64 KiB read chunks, odd tail. Streaming digest must
+        // equal the one-shot digest for every algorithm.
+        let dir = TempDir::new("streaming");
+        let data: Vec<u8> = (0..200_001u32).map(|i| (i % 251) as u8).collect();
+        dir.write("big.bin", &data);
+        for alg in ChecksumAlg::ALL {
+            let build = build_manifest(
+                dir.path(),
+                &ManifestOptions {
+                    algorithm: alg,
+                    ..ManifestOptions::default()
+                },
+                &no_cancel(),
+            );
+            let expected = match alg {
+                ChecksumAlg::Sha256 => sha256_hex(&data),
+                ChecksumAlg::Sha512 => to_hex(&foundation::crypto::sha512(&data)),
+                ChecksumAlg::Sha384 => to_hex(&foundation::crypto::sha384(&data)),
+                ChecksumAlg::Sha1 => to_hex(&foundation::crypto::sha1(&data)),
+                ChecksumAlg::Md5 => to_hex(&crate::smb::md5(&data)),
+                ChecksumAlg::Crc32 => format!("{:08x}", crate::archive::crc32(&data)),
+            };
+            assert_eq!(build.entries[0].digest_hex, expected, "{alg:?}");
+            assert_eq!(build.total_bytes, data.len() as u64);
+        }
+        // MD5 padding edges: lengths around the 56-byte boundary.
+        for len in [55usize, 56, 57, 63, 64, 65, 119, 120, 128] {
+            let data = vec![b'x'; len];
+            let mut hasher = crate::smb::Md5::new();
+            hasher.update(&data[..len / 2]);
+            hasher.update(&data[len / 2..]);
+            assert_eq!(hasher.finalize(), crate::smb::md5(&data), "len {len}");
+        }
+    }
+
+    #[test]
+    fn wrong_length_hand_built_digest_never_matches() {
+        let dir = TempDir::new("wrong-len");
+        dir.write("a.txt", b"abc");
+        let entries = vec![ManifestEntry::new(
+            ChecksumAlg::Md5,
+            sha256_hex(b"abc"),
+            "a.txt".into(),
+        )];
+        let report = verify_manifest(
+            dir.path(),
+            &entries,
+            &VerifyOptions::default(),
+            &no_cancel(),
+        );
+        assert_eq!(report.ok_count(), 0);
+        assert_eq!(report.results[0].status.tag(), "mismatch");
     }
 }

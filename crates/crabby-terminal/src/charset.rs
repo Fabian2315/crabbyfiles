@@ -349,12 +349,15 @@ impl CharsetState {
     /// *not* consume a single shift (SS2 followed by a
     /// control still applies to the next printable).
     pub fn translate(&mut self, byte: u8) -> Option<char> {
+        // gl/gr are pub fields: a forged slot must not index
+        // past the G array (proof round 4). Out-of-range
+        // falls back to the power-on slot for that side.
         match byte {
             0x20..=0x7e => {
                 let slot = self.single_shift.take().unwrap_or(self.gl);
-                Some(self.g[slot].map_gl(byte))
+                Some(self.g[slot.min(3)].map_gl(byte))
             }
-            0xa0..=0xff => Some(self.g[self.gr].map_gr(byte)),
+            0xa0..=0xff => Some(self.g[self.gr.min(3)].map_gr(byte)),
             _ => None,
         }
     }
@@ -442,7 +445,9 @@ impl PendingWrap {
 
     fn print_at_line_start(&mut self, width: usize) -> PrintOutcome {
         let last = self.cols - 1;
-        if self.col + width > self.cols {
+        // col/width are caller-controlled: checked, never
+        // wrapping into a false "fits" (proof round 4).
+        if self.col > last || width > self.cols - self.col {
             // Wide char straddling the margin.
             if self.autowrap && self.col == last {
                 self.pending = true;
@@ -450,7 +455,7 @@ impl PendingWrap {
             }
             return PrintOutcome::DoesNotFit;
         }
-        if self.col + width == self.cols {
+        if width == self.cols - self.col {
             self.col = last;
             if self.autowrap {
                 self.pending = true;

@@ -35,6 +35,7 @@
 //! remains the only execution-shaped path.
 
 use crate::manifest::{sha256_hex, verify_rendered, Refusal, MANIFEST_SCHEMA};
+use crate::model::is_format_char;
 use crate::probe::{ProbedDisk, TargetRefusal};
 use std::path::Path;
 
@@ -489,7 +490,8 @@ fn is_hex64(s: &str) -> bool {
 }
 
 /// Strict inverse of `model::json_str`: only the escapes that
-/// function emits (`\"`, `\\`, `\n`, `\u00xx`) are accepted.
+/// function emits (`\"`, `\\`, `\n`, `\uXXXX` for control/
+/// format chars) are accepted, and those chars never appear raw.
 fn unquote_json_str(s: &str) -> Option<String> {
     let inner = s.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
@@ -515,14 +517,15 @@ fn unquote_json_str(s: &str) -> Option<String> {
                     // controls as \u00xx (lowercase): accepting
                     // \u000a or \u000A too would give one value
                     // several sealed spellings/digests.
-                    if n >= 0x20 || n == 0x0a {
+                    let ch = char::from_u32(n)?;
+                    if n == 0x0a || !((n < 0x20) || n == 0x7f || is_format_char(ch)) {
                         return None;
                     }
-                    out.push(char::from_u32(n)?);
+                    out.push(ch);
                 }
                 _ => return None,
             },
-            c if (c as u32) < 0x20 => return None,
+            c if (c as u32) < 0x20 || c == '\u{7f}' || is_format_char(c) => return None,
             c => out.push(c),
         }
     }

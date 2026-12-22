@@ -16,11 +16,10 @@
 //! silent English fallback), then `CRABBY_CALCULATOR_LANG` /
 //! `CRABBY_CALCULATOR_LOCALE`, then `CRABBY_LANG` /
 //! `CRABBY_LOCALE`, then the OS locale variables
-//! (`LC_ALL`/`LC_MESSAGES`/`LANG`, lenient), parsed
-//! with `foundation::i18n::Locale` so region tags (`es-MX`,
-//! `de_DE.UTF-8`) resolve to their language.
-
-use foundation::i18n::Locale;
+//! (`LC_ALL`/`LC_MESSAGES`/`LANG`, lenient), region tags (`es-MX`,
+//! `de_DE.UTF-8`) resolve to their language by matching the
+//! raw language subtag (strict resolution must not degrade
+//! garbage tags to English).
 
 /// Languages with a complete Calculator catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +48,18 @@ impl Lang {
         if tag.trim().is_empty() {
             return None;
         }
-        let locale = Locale::parse(tag.trim());
-        match locale.language.as_str() {
+        // Match the raw language subtag ourselves:
+        // Locale::parse degrades an unparseable language
+        // to English, so strict resolution accepted
+        // garbage ("123", "!!!", "klingon") as English
+        // instead of returning None.
+        let tag = tag.trim();
+        let language = tag
+            .split(['-', '_', '@', '.'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match language.as_str() {
             "en" => Some(Lang::En),
             "es" => Some(Lang::Es),
             "fr" => Some(Lang::Fr),
@@ -73,7 +82,15 @@ impl Lang {
         ] {
             if let Some(v) = get(var) {
                 let v = v.trim();
-                if !v.is_empty() && v != "C" && v != "POSIX" {
+                // Neutral locales in any spelling (C, C.UTF-8,
+                // POSIX.utf8, ...) carry no language choice:
+                // keep searching instead of shadowing LANG.
+                let language = v
+                    .split(['-', '_', '@', '.'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !v.is_empty() && language != "c" && language != "posix" {
                     return Lang::from_tag(v);
                 }
             }
