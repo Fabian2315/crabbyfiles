@@ -5313,20 +5313,22 @@ fn describe_undo(action: &ops::UndoAction) -> String {
                 ("to", &to.file_name().unwrap_or_default().to_string_lossy()),
             ],
         ),
-        ops::UndoAction::Move { from, to } => i18n::tf(
+        ops::UndoAction::Move { from, to, .. } => i18n::tf(
             "ops.undo_move",
             &[
                 ("from", &from.display().to_string()),
                 ("to", &to.display().to_string()),
             ],
         ),
-        ops::UndoAction::Copy { from, to } => i18n::tf(
-            "ops.undo_copy",
-            &[
-                ("from", &from.display().to_string()),
-                ("to", &to.display().to_string()),
-            ],
-        ),
+        ops::UndoAction::Copy { from, to, .. } | ops::UndoAction::CopyMerge { from, to, .. } => {
+            i18n::tf(
+                "ops.undo_copy",
+                &[
+                    ("from", &from.display().to_string()),
+                    ("to", &to.display().to_string()),
+                ],
+            )
+        }
         ops::UndoAction::Trash { original, .. } => i18n::tf(
             "ops.undo_delete",
             &[("path", &original.display().to_string())],

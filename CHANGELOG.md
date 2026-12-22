@@ -7,6 +7,35 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: atomic Replace + exact undo/redo (2026-12-22)
+- **Replace no longer destroys the replaced item.** Copy/move
+  Replace (sequential and parallel queue paths, plus
+  `UndoStack::move_item` overwrite) stages the replaced item —
+  or, for a folder merge, each overwritten child — in a sibling
+  `.crabby-replaced-*` stash before overwriting. Undo restores
+  the replaced item exactly and redo swaps the copy/move back;
+  previously undo of a replace copy trashed the whole
+  destination (including pre-existing merge extras) and the
+  overwritten original was gone for good.
+- **Folder-merge undo is surgical**: added entries are removed,
+  overwritten children restored, extra pre-existing destination
+  children untouched. Same-hardlink merge children are left
+  alone. Type-mismatch Replace (folder onto file/link, file
+  onto folder) now replaces instead of always failing.
+- **Incomplete Replace rolls back**: a failed, partial,
+  cancelled, or verification-failed replace restores the
+  destination to its pre-operation state instead of leaving a
+  half-merge. A tampered/occupied stash slot refuses undo
+  without touching the destination, and the undo record is
+  kept for retry.
+- Honest limits: the stash is retained while the action is
+  undoable (no automatic garbage collection yet, like trash);
+  merge folder mode/mtime changes are not restored by undo;
+  replace/merge actions are not journaled, so after a restart
+  undo falls back to manual restore from the named stash;
+  per-file conflict prompts inside a merge are still not
+  offered (top-level prompt only, as Explorer).
+
 ### Files: reserved names with compound extensions (2026-12-20, #754)
 - **Safe-name suggestions check the first-dot stem**: `CON.a.b`
   now becomes `CON_.a.b`, matching the filename audit's reserved

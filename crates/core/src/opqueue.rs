@@ -15,11 +15,20 @@
 //! [`OpEvent::Conflict`]; the answer may apply to all remaining
 //! conflicts in that job.
 //!
+//! Replace is atomic and undoable: the replaced item (or each
+//! overwritten child of a folder merge) is staged in a sibling
+//! `.crabby-replaced-*` stash before overwriting, an incomplete
+//! replace rolls the destination back to its pre-operation
+//! state, and undo restores the replaced item exactly (redo
+//! swaps it back). The stash is retained while the action is
+//! undoable; no automatic stash garbage collection yet.
+//!
 //! Honest limits: conflicts are prompted per top-level item (a folder
 //! merged into an existing folder overwrites same-named children
-//! silently, matching Explorer's merge; per-file prompts inside a
-//! merge are not offered yet, though the ops layer supports
-//! merge-with-skip/fail for hosts that drive it directly); pause
+//! without per-file prompts, matching Explorer's merge prompt;
+//! per-file prompts inside a merge are not offered yet, though
+//! the ops layer supports merge-with-skip/fail for hosts that
+//! drive it directly); pause
 //! takes effect between copy chunks / delete items / verify hash
 //! chunks, so a single same-volume `rename` is not interruptible
 //! mid-flight; verification hashes whole files after the copy, so
@@ -31,8 +40,8 @@
 //! as independent files).
 
 use crate::ops::{
-    copy_path, delete_path_report_progress, move_path, move_to_trash_progress, unique_destination,
-    ConflictPolicy, OpProgress, UndoAction,
+    copy_path, delete_path_report_progress, move_path, move_to_trash_progress, prepare_replace,
+    unique_destination, ConflictPolicy, OpProgress, ReplacePlan, UndoAction,
 };
 use crate::sha256::Sha256;
 use std::path::{Path, PathBuf};
@@ -424,6 +433,17 @@ fn run_item(
             if !control.wait_while_paused() {
                 return ItemResult::Cancelled;
             }
+            // Stage whatever Replace would overwrite before
+            // touching it; an incomplete replace rolls back.
+            let plan = match prepare_replace(src, &dest, job.kind == JobKind::Move) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    return ItemResult::Error(format!(
+                        "{}: could not stage replaced item: {e}",
+                        src.display()
+                    ))
+                }
+            };
             let policy = ConflictPolicy::Overwrite;
             let mut progress_cb = |p: &OpProgress| report(p, false);
             let result = if job.kind == JobKind::Copy {
@@ -433,33 +453,49 @@ fn run_item(
             };
             let actual = match result {
                 Ok(Some(p)) => p,
-                Ok(None) => return ItemResult::Skipped,
-                Err(crate::ops::OpError::Cancelled) => return ItemResult::Cancelled,
-                Err(e) => return ItemResult::Error(format!("{}: {e}", src.display())),
+                Ok(None) => {
+                    let _ = plan.rollback(&dest);
+                    return ItemResult::Skipped;
+                }
+                Err(crate::ops::OpError::Cancelled) => {
+                    if let Err(rollback) = plan.rollback(&dest) {
+                        return ItemResult::Error(format!(
+                            "{}: cancelled; rollback also failed: {rollback}",
+                            src.display()
+                        ));
+                    }
+                    return ItemResult::Cancelled;
+                }
+                Err(e) => {
+                    if let Err(rollback) = plan.rollback(&dest) {
+                        return ItemResult::Error(format!(
+                            "{}: {e}; rollback also failed: {rollback}",
+                            src.display()
+                        ));
+                    }
+                    return ItemResult::Error(format!("{}: {e}", src.display()));
+                }
             };
             if job.verify && job.kind == JobKind::Copy {
                 report(&item_progress(src, 1), true);
                 if let Err(e) = verify_tree_controlled(src, &actual, control) {
-                    if control.is_cancelled() {
+                    let cancelled = control.is_cancelled();
+                    if let Err(rollback) = plan.rollback(&actual) {
+                        return ItemResult::Error(format!(
+                            "{}: verification failed: {e}; rollback also failed: {rollback}",
+                            src.display()
+                        ));
+                    }
+                    if cancelled {
                         return ItemResult::Cancelled;
                     }
                     return ItemResult::Error(format!(
-                        "{}: verification failed: {e} (copy kept at {})",
-                        src.display(),
-                        actual.display()
+                        "{}: verification failed: {e} (destination restored)",
+                        src.display()
                     ));
                 }
             }
-            let undo = match job.kind {
-                JobKind::Copy => UndoAction::Copy {
-                    from: src.to_path_buf(),
-                    to: actual,
-                },
-                _ => UndoAction::Move {
-                    from: src.to_path_buf(),
-                    to: actual,
-                },
-            };
+            let undo = plan.undo_action(job.kind == JobKind::Move, src, &actual);
             ItemResult::Done(Some(undo))
         }
     }
@@ -502,9 +538,10 @@ struct PlannedItem {
     item: usize,
     src: PathBuf,
     dest: PathBuf,
-    /// Replaced destination staged aside during a parallel move,
-    /// restored if the copy leg fails, deleted once it lands.
-    staged: Option<PathBuf>,
+    /// Replaced destination item(s) staged aside before the
+    /// copy/move starts; rolled back if the item does not
+    /// complete, recorded in the undo action if it does.
+    replace: ReplacePlan,
 }
 
 #[derive(Clone)]
@@ -825,12 +862,18 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
             break;
         }
         match plan_item(id, &job, src, &control, &mut remembered, events) {
-            Ok(dest) => planned.push(PlannedItem {
-                item,
-                src: src.clone(),
-                dest,
-                staged: None,
-            }),
+            Ok(dest) => match prepare_replace(src, &dest, job.kind == JobKind::Move) {
+                Ok(replace) => planned.push(PlannedItem {
+                    item,
+                    src: src.clone(),
+                    dest,
+                    replace,
+                }),
+                Err(e) => outcome.errors.push(format!(
+                    "{}: could not stage replaced item: {e}",
+                    src.display()
+                )),
+            },
             Err(ItemResult::Skipped) => outcome.skipped += 1,
             Err(ItemResult::Cancelled) => {
                 outcome.cancelled = true;
@@ -841,6 +884,16 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
         }
     }
     if outcome.cancelled {
+        // Items already staged for Replace must not stay staged:
+        // restore every destination before reporting.
+        for plan in &planned {
+            if let Err(e) = plan.replace.rollback(&plan.dest) {
+                outcome.errors.push(format!(
+                    "{}: rollback after cancel failed: {e}",
+                    plan.src.display()
+                ));
+            }
+        }
         let _ = events.send(OpEvent::Finished {
             id,
             kind: job.kind,
@@ -853,9 +906,23 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
     // only cross-device failures enter the copy engine.
     let mut to_copy: Vec<PlannedItem> = Vec::new();
     if job.kind == JobKind::Move {
-        for plan in planned {
+        let mut planned = planned.into_iter().peekable();
+        while let Some(plan) = planned.next() {
             if !control.wait_while_paused() {
                 outcome.cancelled = true;
+                // Restore this item, everything not yet started,
+                // and every cross-device item staged so far.
+                for pending in std::iter::once(plan)
+                    .chain(planned)
+                    .chain(to_copy.drain(..))
+                {
+                    if let Err(e) = pending.replace.rollback(&pending.dest) {
+                        outcome.errors.push(format!(
+                            "{}: rollback after cancel failed: {e}",
+                            pending.src.display()
+                        ));
+                    }
+                }
                 break;
             }
             if let Some(parent) = plan.dest.parent() {
@@ -863,52 +930,17 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            // Replace semantics without destroying the old item
-            // before the replacement is known-good: stage it
-            // aside (as ops::move_path does), rename, then delete
-            // the staged copy. A cross-device failure keeps the
-            // staged copy for restore if the copy leg fails.
-            let mut plan = plan;
-            if plan.dest != plan.src && std::fs::symlink_metadata(&plan.dest).is_ok() {
-                let mut attempt = 0u32;
-                let staged = loop {
-                    let candidate = plan.dest.with_file_name(format!(
-                        ".crabby-staged-{}-{}-{attempt}",
-                        std::process::id(),
-                        plan.item
-                    ));
-                    if std::fs::symlink_metadata(&candidate).is_err() {
-                        break candidate;
-                    }
-                    attempt += 1;
-                };
-                match std::fs::rename(&plan.dest, &staged) {
-                    Ok(()) => plan.staged = Some(staged),
-                    Err(e) => {
-                        outcome.errors.push(format!(
-                            "{}: could not stage destination: {e}",
-                            plan.src.display()
-                        ));
-                        continue;
-                    }
-                }
-            }
+            // The replaced item is already staged in the plan's
+            // stash (phase 1); a same-volume rename lands into
+            // the absent name and the stash becomes the undo
+            // record. A cross-device failure keeps the plan for
+            // rollback if the copy leg fails.
             match std::fs::rename(&plan.src, &plan.dest) {
                 Ok(()) => {
-                    if let Some(staged) = plan.staged.take() {
-                        if let Err(e) = remove_any_pub(&staged) {
-                            outcome.errors.push(format!(
-                                "moved to {}, but the replaced item remains at {}: {e}",
-                                plan.dest.display(),
-                                staged.display()
-                            ));
-                        }
-                    }
                     outcome.done += 1;
-                    outcome.undo.push(UndoAction::Move {
-                        from: plan.src,
-                        to: plan.dest,
-                    });
+                    outcome
+                        .undo
+                        .push(plan.replace.undo_action(true, &plan.src, &plan.dest));
                 }
                 Err(_) => to_copy.push(plan),
             }
@@ -1221,18 +1253,14 @@ fn copy_planned_parallel(
             && !item_failed[plan.item].load(Ordering::SeqCst)
             && !outcome.cancelled;
         if !complete {
-            // Restore a staged replaced destination: drop the
-            // partial replacement and put the old item back.
-            if let Some(staged) = &plan.staged {
-                if std::fs::symlink_metadata(&plan.dest).is_ok() {
-                    let _ = remove_any_pub(&plan.dest);
-                }
-                if let Err(e) = std::fs::rename(staged, &plan.dest) {
-                    outcome.errors.push(format!(
-                        "replaced item could not be restored and remains at {}: {e}",
-                        staged.display()
-                    ));
-                }
+            // Atomic Replace: an item that did not complete
+            // (failed, partial, or cancelled) restores its
+            // destination to the pre-operation state instead of
+            // leaving a half-merged tree with the old item gone.
+            if let Err(e) = plan.replace.rollback(&plan.dest) {
+                outcome
+                    .errors
+                    .push(format!("{}: rollback failed: {e}", plan.src.display()));
             }
             continue;
         }
@@ -1243,28 +1271,23 @@ fn copy_planned_parallel(
                     "{}: copied but could not remove source: {e}",
                     plan.src.display()
                 ));
+                // The destination landed and the replaced item
+                // is staged; record undo even though the move
+                // is reported as an error, so neither is stranded.
+                outcome
+                    .undo
+                    .push(plan.replace.undo_action(true, &plan.src, &plan.dest));
                 continue;
             }
-            if let Some(staged) = &plan.staged {
-                if let Err(e) = remove_any_pub(staged) {
-                    outcome.errors.push(format!(
-                        "moved to {}, but the replaced item remains at {}: {e}",
-                        plan.dest.display(),
-                        staged.display()
-                    ));
-                }
-            }
             outcome.done += 1;
-            outcome.undo.push(UndoAction::Move {
-                from: plan.src,
-                to: plan.dest,
-            });
+            outcome
+                .undo
+                .push(plan.replace.undo_action(true, &plan.src, &plan.dest));
         } else {
             outcome.done += 1;
-            outcome.undo.push(UndoAction::Copy {
-                from: plan.src,
-                to: plan.dest,
-            });
+            outcome
+                .undo
+                .push(plan.replace.undo_action(false, &plan.src, &plan.dest));
         }
     }
 }
@@ -1700,6 +1723,14 @@ mod tests {
         }
         stack.undo().unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(dest_dir.join("a.txt")).unwrap(),
+            b"old",
+            "undo of a replace-move restores the replaced item"
+        );
+        stack.redo().unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"new");
         let _ = id;
     }
 
@@ -2150,5 +2181,129 @@ mod tests {
         let outcome = drain_until_finished(&rx, id);
         assert_eq!(outcome.done, 1, "{:?}", outcome.errors);
         assert!(!dir.path().join("tree").exists());
+    }
+    // ---- Atomic Replace through the queue (chief 0111 lane1) ----
+
+    fn run_answering_replace(
+        queue: &mut OpQueue,
+        rx: &Receiver<OpEvent>,
+        job: OpJob,
+    ) -> JobOutcome {
+        let (_id, _ctl) = queue.submit(job);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                OpEvent::Conflict { reply, .. } => {
+                    reply
+                        .send(ConflictAnswer::all(ConflictChoice::Replace))
+                        .unwrap();
+                }
+                OpEvent::Finished { outcome, .. } => return outcome,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_merge_replace_undo_keeps_extras() {
+        let dir = TempDir::new("opqueue-merge-replace");
+        dir.write("src/tree/keep.txt", b"new-keep");
+        dir.write("src/tree/added.txt", b"added");
+        let dest_dir = dir.mkdir("dest");
+        dir.write("dest/tree/keep.txt", b"old-keep");
+        dir.write("dest/tree/extra.txt", b"extra");
+        let src = dir.path().join("src/tree");
+        let (mut queue, rx) = OpQueue::spawn();
+        let outcome = run_answering_replace(
+            &mut queue,
+            &rx,
+            OpJob::new(JobKind::Copy, vec![src], dest_dir.clone()),
+        );
+        assert_eq!(outcome.done, 1, "{:?}", outcome.errors);
+        let dest = dest_dir.join("tree");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"new-keep");
+        let mut stack = crate::ops::UndoStack::new();
+        for action in outcome.undo {
+            stack.push(action);
+        }
+        stack.undo().unwrap();
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"old-keep");
+        assert_eq!(
+            std::fs::read(dest.join("extra.txt")).unwrap(),
+            b"extra",
+            "extra destination child survives merge undo"
+        );
+        assert!(!dest.join("added.txt").exists());
+        stack.redo().unwrap();
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"new-keep");
+        assert_eq!(std::fs::read(dest.join("added.txt")).unwrap(), b"added");
+        assert_eq!(std::fs::read(dest.join("extra.txt")).unwrap(), b"extra");
+    }
+
+    #[test]
+    fn sequential_copy_replace_undo_restores_replaced() {
+        let dir = TempDir::new("opqueue-seq-replace");
+        let src = dir.write("src/a.txt", b"new");
+        let dest_dir = dir.mkdir("dest");
+        std::fs::write(dest_dir.join("a.txt"), b"old").unwrap();
+        let (mut queue, rx) = OpQueue::spawn();
+        let outcome = run_answering_replace(
+            &mut queue,
+            &rx,
+            OpJob::new(JobKind::Copy, vec![src], dest_dir.clone()).with_parallel(false),
+        );
+        assert_eq!(outcome.done, 1, "{:?}", outcome.errors);
+        assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"new");
+        let mut stack = crate::ops::UndoStack::new();
+        for action in outcome.undo {
+            stack.push(action);
+        }
+        stack.undo().unwrap();
+        assert_eq!(
+            std::fs::read(dest_dir.join("a.txt")).unwrap(),
+            b"old",
+            "sequential replace undo restores the replaced file"
+        );
+        stack.redo().unwrap();
+        assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sequential_merge_partial_failure_rolls_back() {
+        // A fifo child makes the merge copy fail partway; the
+        // destination must return to its pre-operation state
+        // instead of keeping a half-merge with the old file gone.
+        let dir = TempDir::new("opqueue-merge-rollback");
+        dir.write("src/tree/keep.txt", b"new-keep");
+        dir.write("src/tree/added.txt", b"added");
+        let fifo = dir.path().join("src/tree/pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dest_dir = dir.mkdir("dest");
+        dir.write("dest/tree/keep.txt", b"old-keep");
+        dir.write("dest/tree/extra.txt", b"extra");
+        let src = dir.path().join("src/tree");
+        let (mut queue, rx) = OpQueue::spawn();
+        let outcome = run_answering_replace(
+            &mut queue,
+            &rx,
+            OpJob::new(JobKind::Copy, vec![src], dest_dir.clone()).with_parallel(false),
+        );
+        assert_eq!(outcome.done, 0, "{:?}", outcome.errors);
+        assert!(!outcome.errors.is_empty());
+        let dest = dest_dir.join("tree");
+        assert_eq!(
+            std::fs::read(dest.join("keep.txt")).unwrap(),
+            b"old-keep",
+            "overwritten child restored after partial merge"
+        );
+        assert_eq!(std::fs::read(dest.join("extra.txt")).unwrap(), b"extra");
+        assert!(
+            !dest.join("added.txt").exists(),
+            "added partial copy rolled back"
+        );
     }
 }

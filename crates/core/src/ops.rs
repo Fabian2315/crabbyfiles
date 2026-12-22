@@ -3,6 +3,20 @@
 //!
 //! Delete-to-trash moves items into a `.trash` directory (fallback until
 //! platform trash integration lands), which makes delete undoable.
+//!
+//! Replace is atomic and undoable through the queue / undo-stack
+//! paths: the item being replaced (or, for a folder merge, each
+//! overwritten child) is staged in a sibling `.crabby-replaced-*`
+//! stash before anything is overwritten. An incomplete replace
+//! rolls the destination back to its pre-operation state; a
+//! completed one records the stash in its [`UndoAction`], so undo
+//! restores the replaced item exactly and redo swaps it back.
+//! The stash is retained while the action is undoable (like a
+//! trashed item); there is no automatic stash garbage collection
+//! yet, and folder metadata (mode/mtime) changed by a merge is
+//! not restored by undo. Direct `copy_path`/`move_path` calls
+//! with [`ConflictPolicy::Overwrite`] keep their lower-level
+//! semantics (move stages only until the replacement lands).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -1578,6 +1592,379 @@ fn move_to_trash_in_mode(
         .ok_or_else(|| OpError::InvalidInput("trash move skipped".into()))
 }
 
+/// A prepared Replace: the destination item(s) that would be
+/// overwritten are already staged aside, so the copy/move that
+/// follows writes into absent names (or merges into a folder
+/// whose conflicting children are staged). Complete the
+/// operation and record [`ReplacePlan::undo_action`], or call
+/// [`ReplacePlan::rollback`] to restore the destination exactly
+/// as it was. Dropping a plan without either leaves the stash
+/// in place, named `.crabby-replaced-*` next to the destination,
+/// so the replaced item is recoverable by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplacePlan {
+    /// Destination did not exist; nothing staged.
+    None,
+    /// Whole destination item staged at `<stash>/before`.
+    Whole { stash: PathBuf },
+    /// Folder merge: overwritten children staged under
+    /// `<stash>/before/<relative path>`; `added`/`replaced`
+    /// are destination paths (topmost entries only).
+    Merge {
+        stash: PathBuf,
+        added: Vec<PathBuf>,
+        replaced: Vec<PathBuf>,
+    },
+}
+
+impl ReplacePlan {
+    /// The undo record for a completed copy/move under this plan.
+    pub(crate) fn undo_action(&self, is_move: bool, from: &Path, to: &Path) -> UndoAction {
+        match self {
+            ReplacePlan::None => {
+                if is_move {
+                    UndoAction::Move {
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        replaced: None,
+                    }
+                } else {
+                    UndoAction::Copy {
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        replaced: None,
+                    }
+                }
+            }
+            ReplacePlan::Whole { stash } => {
+                if is_move {
+                    UndoAction::Move {
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        replaced: Some(stash.clone()),
+                    }
+                } else {
+                    UndoAction::Copy {
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        replaced: Some(stash.clone()),
+                    }
+                }
+            }
+            ReplacePlan::Merge {
+                stash,
+                added,
+                replaced,
+            } => UndoAction::CopyMerge {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                added: added.clone(),
+                replaced: replaced.clone(),
+                stash: stash.clone(),
+            },
+        }
+    }
+
+    /// Restore the destination to its pre-operation state after
+    /// an incomplete replace: remove what landed at `dest`
+    /// (whole plan) or the merge's added entries, then move the
+    /// staged item(s) back. Every step is attempted; failures
+    /// name the stash so nothing is silently lost.
+    pub(crate) fn rollback(&self, dest: &Path) -> OpResult<()> {
+        match self {
+            ReplacePlan::None => Ok(()),
+            ReplacePlan::Whole { stash } => {
+                check_stash_root(stash)?;
+                if fs::symlink_metadata(dest).is_ok() {
+                    remove_any(dest)?;
+                }
+                let before = stash.join("before");
+                if fs::symlink_metadata(&before).is_ok() {
+                    if let Some(parent) = dest.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::rename(&before, dest).map_err(|e| {
+                        OpError::InvalidInput(format!(
+                            "replaced item could not be restored to {} and remains at {}: {e}",
+                            dest.display(),
+                            before.display()
+                        ))
+                    })?;
+                }
+                let _ = fs::remove_dir(stash);
+                Ok(())
+            }
+            ReplacePlan::Merge {
+                stash,
+                added,
+                replaced,
+            } => {
+                check_stash_root(stash)?;
+                let mut failures: Vec<String> = Vec::new();
+                for path in added.iter().rev() {
+                    if fs::symlink_metadata(path).is_ok() {
+                        if let Err(e) = remove_any(path) {
+                            failures.push(format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+                for path in replaced {
+                    let Ok(rel) = path.strip_prefix(dest) else {
+                        failures.push(format!("{}: outside merge destination", path.display()));
+                        continue;
+                    };
+                    let staged = stash.join("before").join(rel);
+                    if fs::symlink_metadata(&staged).is_err() {
+                        continue; // already restored (retry)
+                    }
+                    if fs::symlink_metadata(path).is_ok() {
+                        if let Err(e) = remove_any(path) {
+                            failures.push(format!("{}: {e}", path.display()));
+                            continue;
+                        }
+                    }
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = fs::rename(&staged, path) {
+                        failures.push(format!(
+                            "replaced item remains at {}: {e}",
+                            staged.display()
+                        ));
+                    }
+                }
+                if failures.is_empty() {
+                    let _ = fs::remove_dir_all(stash);
+                    Ok(())
+                } else {
+                    Err(OpError::InvalidInput(format!(
+                        "rollback incomplete (stash {}): {}",
+                        stash.display(),
+                        failures.join("; ")
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// The stash root must be a real directory we created, never a
+/// symlink someone planted at a guessed name: swaps rename
+/// through it, and following a link would move items outside
+/// the destination folder.
+fn check_stash_root(stash: &Path) -> OpResult<()> {
+    match fs::symlink_metadata(stash) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(OpError::InvalidInput(format!(
+            "replaced-item stash {} is not a real folder; refusing to use it",
+            stash.display()
+        ))),
+        Err(_) => Err(OpError::InvalidInput(format!(
+            "replaced-item stash {} is missing",
+            stash.display()
+        ))),
+    }
+}
+
+fn new_stash_root(dest: &Path) -> OpResult<PathBuf> {
+    for _ in 0..16 {
+        let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let name = format!(".crabby-replaced-{}-{seq}-{nanos}", std::process::id());
+        let candidate = match dest.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+            _ => PathBuf::from(name),
+        };
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(OpError::InvalidInput(
+        "could not create a unique replaced-item stash".into(),
+    ))
+}
+
+fn src_is_dir_deref(src: &Path) -> bool {
+    match fs::symlink_metadata(src) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::metadata(src).map(|t| t.is_dir()).unwrap_or(false)
+        }
+        Ok(m) => m.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn dest_is_real_dir(dest: &Path) -> bool {
+    fs::symlink_metadata(dest)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Same hardlinked file on both sides (Unix): a merge copy
+/// leaves it untouched, so it is neither added nor replaced.
+fn same_hardlink(src: &Path, dest: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(src), fs::symlink_metadata(dest)) {
+            (Ok(a), Ok(b)) => {
+                a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dest);
+        false
+    }
+}
+
+/// Walk a folder merge without staging anything: topmost added
+/// entries (destination absent; descendants ride along) and
+/// overwritten leaf children (destination present and the copy
+/// would overwrite it). Type mismatches the copy refuses
+/// (folder onto file/link, file onto folder) are neither:
+/// they stay in place and the copy reports them, after which
+/// the caller rolls the whole merge back. Bounded depth and
+/// ancestor-cycle checked like the copy itself.
+fn plan_merge(
+    src: &Path,
+    dest: &Path,
+    depth: usize,
+    ancestors: &mut Vec<PathBuf>,
+    added: &mut Vec<PathBuf>,
+    replaced: &mut Vec<PathBuf>,
+) -> OpResult<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(OpError::InvalidInput(format!(
+            "folder nesting too deep to copy safely: {}",
+            src.display()
+        )));
+    }
+    let canon = fs::canonicalize(src).unwrap_or_else(|_| normalized_absolute(src));
+    if ancestors.contains(&canon) {
+        return Err(OpError::InvalidInput(format!(
+            "cannot copy {}: it links back to an ancestor folder",
+            src.display()
+        )));
+    }
+    ancestors.push(canon);
+    let result = (|| -> OpResult<()> {
+        let mut entries: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            entries.push((entry.path(), entry.file_name()));
+        }
+        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        for (child_src, name) in entries {
+            let child_dest = dest.join(&name);
+            if fs::symlink_metadata(&child_dest).is_err() {
+                added.push(child_dest);
+                continue;
+            }
+            if same_hardlink(&child_src, &child_dest) {
+                continue;
+            }
+            if src_is_dir_deref(&child_src) && dest_is_real_dir(&child_dest) {
+                plan_merge(
+                    &child_src,
+                    &child_dest,
+                    depth + 1,
+                    ancestors,
+                    added,
+                    replaced,
+                )?;
+            } else if src_is_dir_deref(&child_src) || dest_is_real_dir(&child_dest) {
+                // Type mismatch: copy refuses this child; leave
+                // the destination child exactly where it is.
+                continue;
+            } else {
+                replaced.push(child_dest);
+            }
+        }
+        Ok(())
+    })();
+    ancestors.pop();
+    result
+}
+
+/// Stage whatever a Replace of `dest` by `src` would overwrite.
+/// Moves never merge (whole item); copies merge folder into
+/// folder. Call only after the user/policy chose Replace (or
+/// the destination is known absent, which stages nothing).
+pub(crate) fn prepare_replace(src: &Path, dest: &Path, is_move: bool) -> OpResult<ReplacePlan> {
+    if fs::symlink_metadata(dest).is_err() {
+        return Ok(ReplacePlan::None);
+    }
+    if !is_move && src_is_dir_deref(src) && dest_is_real_dir(dest) {
+        let mut added = Vec::new();
+        let mut replaced = Vec::new();
+        plan_merge(src, dest, 0, &mut Vec::new(), &mut added, &mut replaced)?;
+        let stash = new_stash_root(dest)?;
+        // Stage overwritten children; on any failure put back
+        // the ones already staged and report, destination
+        // untouched overall.
+        let mut staged: Vec<PathBuf> = Vec::new();
+        for path in &replaced {
+            let rel = path.strip_prefix(dest).unwrap_or(path.as_path());
+            let slot = stash.join("before").join(rel);
+            let step = (|| -> OpResult<()> {
+                if let Some(parent) = slot.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(path, &slot)?;
+                Ok(())
+            })();
+            if let Err(e) = step {
+                let plan = ReplacePlan::Merge {
+                    stash: stash.clone(),
+                    added: Vec::new(),
+                    replaced: staged,
+                };
+                let _ = plan.rollback(dest);
+                return Err(e);
+            }
+            staged.push(path.clone());
+        }
+        return Ok(ReplacePlan::Merge {
+            stash,
+            added,
+            replaced,
+        });
+    }
+    let stash = new_stash_root(dest)?;
+    if let Err(e) = fs::rename(dest, stash.join("before")) {
+        let _ = fs::remove_dir(&stash);
+        return Err(e.into());
+    }
+    Ok(ReplacePlan::Whole { stash })
+}
+
+/// Swap `dest` with a stash slot (`before`/`after`), creating
+/// the slot's parent. Refuses when the slot is already occupied
+/// (a tampered or half-swapped stash must never overwrite).
+fn swap_with_slot(dest: &Path, slot: &Path) -> OpResult<()> {
+    if fs::symlink_metadata(slot).is_ok() {
+        return Err(OpError::InvalidInput(format!(
+            "replaced-item stash slot {} is already occupied",
+            slot.display()
+        )));
+    }
+    if let Some(parent) = slot.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(dest, slot)?;
+    Ok(())
+}
+
 /// One undoable action.
 #[derive(Debug, Clone)]
 pub enum UndoAction {
@@ -1588,11 +1975,37 @@ pub enum UndoAction {
     Move {
         from: PathBuf,
         to: PathBuf,
+        /// Stash root holding the replaced destination item at
+        /// `<stash>/before` while applied, when the move replaced
+        /// an existing item. Undo moves `to` back to `from` and
+        /// restores the replaced item; redo swaps again.
+        replaced: Option<PathBuf>,
     },
     /// A copy created `to` from `from`; undo removes the copy.
+    /// When the copy replaced an existing item, `replaced` is
+    /// the stash root (`<stash>/before` = replaced item while
+    /// applied, `<stash>/after` = the copy while undone) and
+    /// undo/redo swap the two exactly instead of deleting.
     Copy {
         from: PathBuf,
         to: PathBuf,
+        replaced: Option<PathBuf>,
+    },
+    /// A copy merged folder `from` into existing folder `to`.
+    /// `added` are the topmost destination entries the merge
+    /// created, `replaced` the destination children it
+    /// overwrote (staged under `<stash>/before/<relative path>`
+    /// while applied; added entries park under
+    /// `<stash>/after/<relative path>` while undone). Extra
+    /// pre-existing destination children are never touched by
+    /// undo/redo. Folder mode/mtime changes from the merge are
+    /// not restored.
+    CopyMerge {
+        from: PathBuf,
+        to: PathBuf,
+        added: Vec<PathBuf>,
+        replaced: Vec<PathBuf>,
+        stash: PathBuf,
     },
     Trash {
         original: PathBuf,
@@ -1628,10 +2041,10 @@ impl UndoAction {
                 from.file_name().unwrap_or_default().to_string_lossy(),
                 to.file_name().unwrap_or_default().to_string_lossy()
             ),
-            UndoAction::Move { from, to } => {
+            UndoAction::Move { from, to, .. } => {
                 format!("Move {} → {}", from.display(), to.display())
             }
-            UndoAction::Copy { from, to } => {
+            UndoAction::Copy { from, to, .. } | UndoAction::CopyMerge { from, to, .. } => {
                 format!("Copy {} → {}", from.display(), to.display())
             }
             UndoAction::Trash { original, .. } => {
@@ -1653,13 +2066,150 @@ impl UndoAction {
     fn undo(&self) -> OpResult<()> {
         let cancel = AtomicBool::new(false);
         match self {
-            UndoAction::Rename { from, to } | UndoAction::Move { from, to } => {
+            UndoAction::Rename { from, to } => {
                 move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
-            UndoAction::Copy { to, .. } => {
+            UndoAction::Move {
+                from,
+                to,
+                replaced: None,
+            } => {
+                move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            UndoAction::Move {
+                from,
+                to,
+                replaced: Some(stash),
+            } => {
+                check_stash_root(stash)?;
+                let before = stash.join("before");
+                // Retry-safe: a half-finished undo may already
+                // have moved `to` back to `from`.
+                if fs::symlink_metadata(to).is_ok() {
+                    if let Some(parent) = from.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+                }
+                if fs::symlink_metadata(&before).is_ok() {
+                    if fs::symlink_metadata(to).is_ok() {
+                        return Err(OpError::InvalidInput(format!(
+                            "cannot restore replaced item: {} is occupied again (stash {})",
+                            to.display(),
+                            stash.display()
+                        )));
+                    }
+                    fs::rename(&before, to).map_err(|e| {
+                        OpError::InvalidInput(format!(
+                            "replaced item remains at {}: {e}",
+                            before.display()
+                        ))
+                    })?;
+                }
+            }
+            UndoAction::Copy {
+                to, replaced: None, ..
+            } => {
                 // Remove the copy (to trash, so a mistaken undo is
                 // itself recoverable).
                 move_to_trash(to)?;
+            }
+            UndoAction::Copy {
+                to,
+                replaced: Some(stash),
+                ..
+            } => {
+                check_stash_root(stash)?;
+                let before = stash.join("before");
+                let after = stash.join("after");
+                if fs::symlink_metadata(&before).is_ok() {
+                    // Applied state (or retry after parking the
+                    // copy): park the copy, restore the replaced.
+                    if fs::symlink_metadata(to).is_ok() {
+                        swap_with_slot(to, &after)?;
+                    }
+                    fs::rename(&before, to).map_err(|e| {
+                        OpError::InvalidInput(format!(
+                            "replaced item remains at {}: {e}",
+                            before.display()
+                        ))
+                    })?;
+                } else if fs::symlink_metadata(&after).is_err() {
+                    return Err(OpError::InvalidInput(format!(
+                        "replaced-item stash {} holds neither the replaced item nor the copy",
+                        stash.display()
+                    )));
+                }
+            }
+            UndoAction::CopyMerge {
+                to,
+                added,
+                replaced,
+                stash,
+                ..
+            } => {
+                check_stash_root(stash)?;
+                let mut failures: Vec<String> = Vec::new();
+                // Park added entries (deepest recorded first is
+                // unnecessary: added are topmost, independent).
+                for path in added {
+                    let Ok(rel) = path.strip_prefix(to) else {
+                        failures.push(format!("{}: outside merge destination", path.display()));
+                        continue;
+                    };
+                    let slot = stash.join("after").join(rel);
+                    if fs::symlink_metadata(path).is_ok() && fs::symlink_metadata(&slot).is_err() {
+                        if let Err(e) = swap_with_slot(path, &slot) {
+                            failures.push(format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+                for path in replaced {
+                    let Ok(rel) = path.strip_prefix(to) else {
+                        failures.push(format!("{}: outside merge destination", path.display()));
+                        continue;
+                    };
+                    let staged = stash.join("before").join(rel);
+                    if fs::symlink_metadata(&staged).is_err() {
+                        continue; // already restored (retry)
+                    }
+                    // Park the merged copy in the after slot so
+                    // redo swaps it back exactly.
+                    let slot = stash.join("after").join(rel);
+                    if fs::symlink_metadata(path).is_ok() {
+                        if fs::symlink_metadata(&slot).is_ok() {
+                            failures.push(format!(
+                                "{} occupied and stash slot {} already filled; replaced item remains at {}",
+                                path.display(),
+                                slot.display(),
+                                staged.display()
+                            ));
+                            continue;
+                        }
+                        if let Err(e) = swap_with_slot(path, &slot) {
+                            failures.push(format!("{}: {e}", path.display()));
+                            continue;
+                        }
+                    }
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = fs::rename(&staged, path) {
+                        failures.push(format!(
+                            "replaced item remains at {}: {e}",
+                            staged.display()
+                        ));
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(OpError::InvalidInput(format!(
+                        "merge undo incomplete (stash {}): {}",
+                        stash.display(),
+                        failures.join("; ")
+                    )));
+                }
             }
             UndoAction::Chmod { path, from, .. } => {
                 crate::permissions::set_unix_mode(path, *from)
@@ -1703,11 +2253,135 @@ impl UndoAction {
     fn redo(&self) -> OpResult<()> {
         let cancel = AtomicBool::new(false);
         match self {
-            UndoAction::Rename { from, to } | UndoAction::Move { from, to } => {
+            UndoAction::Rename { from, to } => {
                 move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
-            UndoAction::Copy { from, to } => {
+            UndoAction::Move {
+                from,
+                to,
+                replaced: None,
+            } => {
+                move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            UndoAction::Move {
+                from,
+                to,
+                replaced: Some(stash),
+            } => {
+                check_stash_root(stash)?;
+                let before = stash.join("before");
+                // Retry-safe: a half-finished redo may already
+                // have staged the restored item aside again.
+                if fs::symlink_metadata(to).is_ok()
+                    && fs::symlink_metadata(&before).is_err()
+                    && fs::symlink_metadata(from).is_ok()
+                {
+                    swap_with_slot(to, &before)?;
+                }
+                if fs::symlink_metadata(from).is_ok() {
+                    move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+                } else if fs::symlink_metadata(to).is_err() {
+                    return Err(OpError::InvalidInput(format!(
+                        "cannot redo move: neither {} nor {} exists (stash {})",
+                        from.display(),
+                        to.display(),
+                        stash.display()
+                    )));
+                }
+            }
+            UndoAction::Copy {
+                from,
+                to,
+                replaced: None,
+            } => {
                 copy_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            UndoAction::Copy {
+                to,
+                replaced: Some(stash),
+                ..
+            } => {
+                check_stash_root(stash)?;
+                let before = stash.join("before");
+                let after = stash.join("after");
+                if fs::symlink_metadata(&after).is_ok() {
+                    if fs::symlink_metadata(to).is_ok() {
+                        swap_with_slot(to, &before)?;
+                    }
+                    fs::rename(&after, to).map_err(|e| {
+                        OpError::InvalidInput(format!(
+                            "undone copy remains at {}: {e}",
+                            after.display()
+                        ))
+                    })?;
+                } else if fs::symlink_metadata(&before).is_err() {
+                    return Err(OpError::InvalidInput(format!(
+                        "replaced-item stash {} holds neither the replaced item nor the copy",
+                        stash.display()
+                    )));
+                }
+            }
+            UndoAction::CopyMerge {
+                to,
+                added,
+                replaced,
+                stash,
+                ..
+            } => {
+                check_stash_root(stash)?;
+                let mut failures: Vec<String> = Vec::new();
+                for path in replaced {
+                    let Ok(rel) = path.strip_prefix(to) else {
+                        failures.push(format!("{}: outside merge destination", path.display()));
+                        continue;
+                    };
+                    let slot = stash.join("before").join(rel);
+                    if fs::symlink_metadata(path).is_ok() && fs::symlink_metadata(&slot).is_err() {
+                        if let Err(e) = swap_with_slot(path, &slot) {
+                            failures.push(format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+                // Swap the parked merged copies back over the
+                // restored originals (now staged in before/).
+                for path in replaced {
+                    let Ok(rel) = path.strip_prefix(to) else {
+                        continue;
+                    };
+                    let slot = stash.join("after").join(rel);
+                    if fs::symlink_metadata(&slot).is_ok() && fs::symlink_metadata(path).is_err() {
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Err(e) = fs::rename(&slot, path) {
+                            failures
+                                .push(format!("merged copy remains at {}: {e}", slot.display()));
+                        }
+                    }
+                }
+                // Added entries swap back exactly from the stash.
+                for path in added {
+                    let Ok(rel) = path.strip_prefix(to) else {
+                        failures.push(format!("{}: outside merge destination", path.display()));
+                        continue;
+                    };
+                    let slot = stash.join("after").join(rel);
+                    if fs::symlink_metadata(&slot).is_ok() && fs::symlink_metadata(path).is_err() {
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Err(e) = fs::rename(&slot, path) {
+                            failures.push(format!("added item remains at {}: {e}", slot.display()));
+                        }
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(OpError::InvalidInput(format!(
+                        "merge redo incomplete (stash {}): {}",
+                        stash.display(),
+                        failures.join("; ")
+                    )));
+                }
             }
             UndoAction::Chmod { path, to, .. } => {
                 crate::permissions::set_unix_mode(path, *to)
@@ -1882,14 +2556,32 @@ impl UndoStack {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(&OpProgress),
     ) -> OpResult<Option<PathBuf>> {
-        let result = move_path(src, dest, policy, cancel, progress)?;
-        if let Some(actual) = &result {
-            self.push(UndoAction::Move {
-                from: src.to_path_buf(),
-                to: actual.clone(),
-            });
+        // Overwrite preserves the replaced item for undo, like
+        // the queue path; other policies never overwrite.
+        let plan = if policy == ConflictPolicy::Overwrite {
+            prepare_replace(src, dest, true)?
+        } else {
+            ReplacePlan::None
+        };
+        let result = move_path(src, dest, policy, cancel, progress);
+        match result {
+            Ok(Some(actual)) => {
+                self.push(plan.undo_action(true, src, &actual));
+                Ok(Some(actual))
+            }
+            Ok(None) => {
+                let _ = plan.rollback(dest);
+                Ok(None)
+            }
+            Err(e) => {
+                if let Err(rollback) = plan.rollback(dest) {
+                    return Err(OpError::InvalidInput(format!(
+                        "{e}; rollback also failed: {rollback}"
+                    )));
+                }
+                Err(e)
+            }
         }
-        Ok(result)
     }
 
     pub fn trash(&mut self, path: &Path, trash: &Path) -> OpResult<PathBuf> {
@@ -2935,5 +3627,284 @@ mod tests {
             remaining > 0 && remaining < 6,
             "partial delete: {remaining} left"
         );
+    }
+    // ---- Replace staging / merge undo (chief 0111 lane1) ----
+
+    fn stash_dirs(parent: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with(".crabby-replaced-")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn replace_copy_undo_restores_replaced_and_redo_swaps_back() {
+        let dir = TempDir::new("replace-copy-undo");
+        let src = dir.write("src/a.txt", b"new");
+        let dest = dir.write("dest/a.txt", b"old");
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        assert!(!dest.exists(), "replaced item staged before copy");
+        copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        let mut stack = UndoStack::new();
+        stack.push(plan.undo_action(false, &src, &dest));
+        stack.undo().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"old", "undo restores replaced");
+        assert_eq!(fs::read(&src).unwrap(), b"new", "source untouched");
+        stack.redo().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new", "redo swaps copy back");
+        stack.undo().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"old", "second undo still exact");
+    }
+
+    #[test]
+    fn replace_move_undo_restores_both_sides() {
+        let dir = TempDir::new("replace-move-undo");
+        let src = dir.write("src/a.txt", b"new");
+        let dest = dir.write("dest/a.txt", b"old");
+        let mut stack = UndoStack::new();
+        stack
+            .move_item(
+                &src,
+                &dest,
+                ConflictPolicy::Overwrite,
+                &no_cancel(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        stack.undo().unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"new", "moved item back");
+        assert_eq!(fs::read(&dest).unwrap(), b"old", "replaced item restored");
+        stack.redo().unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+    }
+
+    #[test]
+    fn merge_copy_undo_keeps_extras_and_restores_overwritten() {
+        let dir = TempDir::new("merge-copy-undo");
+        dir.write("src/tree/keep.txt", b"new-keep");
+        dir.write("src/tree/sub/deep.txt", b"new-deep");
+        dir.write("src/tree/added.txt", b"added");
+        dir.write("src/tree/newdir/inner.txt", b"inner");
+        let dest = dir.mkdir("dest/tree");
+        dir.write("dest/tree/keep.txt", b"old-keep");
+        dir.write("dest/tree/sub/deep.txt", b"old-deep");
+        dir.write("dest/tree/extra.txt", b"extra");
+        dir.write("dest/tree/sub/extra-deep.txt", b"extra-deep");
+        let src = dir.path().join("src/tree");
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        assert!(matches!(plan, ReplacePlan::Merge { .. }), "{plan:?}");
+        copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"new-keep");
+        assert_eq!(fs::read(dest.join("added.txt")).unwrap(), b"added");
+        let mut stack = UndoStack::new();
+        stack.push(plan.undo_action(false, &src, &dest));
+        stack.undo().unwrap();
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"old-keep");
+        assert_eq!(fs::read(dest.join("sub/deep.txt")).unwrap(), b"old-deep");
+        assert_eq!(
+            fs::read(dest.join("extra.txt")).unwrap(),
+            b"extra",
+            "pre-existing extra survives undo"
+        );
+        assert_eq!(
+            fs::read(dest.join("sub/extra-deep.txt")).unwrap(),
+            b"extra-deep"
+        );
+        assert!(!dest.join("added.txt").exists(), "added entry removed");
+        assert!(!dest.join("newdir").exists(), "added tree removed");
+        stack.redo().unwrap();
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"new-keep");
+        assert_eq!(fs::read(dest.join("sub/deep.txt")).unwrap(), b"new-deep");
+        assert_eq!(fs::read(dest.join("added.txt")).unwrap(), b"added");
+        assert_eq!(fs::read(dest.join("newdir/inner.txt")).unwrap(), b"inner");
+        assert_eq!(fs::read(dest.join("extra.txt")).unwrap(), b"extra");
+    }
+
+    #[test]
+    fn merge_rollback_restores_destination_after_partial_failure() {
+        let dir = TempDir::new("merge-rollback");
+        dir.write("src/tree/keep.txt", b"new-keep");
+        dir.write("src/tree/added.txt", b"added");
+        let dest = dir.mkdir("dest/tree");
+        dir.write("dest/tree/keep.txt", b"old-keep");
+        dir.write("dest/tree/extra.txt", b"extra");
+        let src = dir.path().join("src/tree");
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        // Simulate a partial merge: one added file landed, the
+        // overwritten child landed, then the operation failed.
+        fs::write(dest.join("added.txt"), b"added").unwrap();
+        fs::write(dest.join("keep.txt"), b"new-keep").unwrap();
+        plan.rollback(&dest).unwrap();
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"old-keep");
+        assert_eq!(fs::read(dest.join("extra.txt")).unwrap(), b"extra");
+        assert!(!dest.join("added.txt").exists());
+        assert!(
+            stash_dirs(dest.parent().unwrap()).is_empty(),
+            "rollback cleans the stash"
+        );
+    }
+
+    #[test]
+    fn whole_replace_rollback_and_type_mismatch_replace() {
+        let dir = TempDir::new("replace-mismatch");
+        // Folder onto an existing file: Replace stages the file
+        // away so the folder can land (previously always failed).
+        dir.write("src/tree/inner.txt", b"inner");
+        let dest = dir.write("dest/tree", b"old-file");
+        let src = dir.path().join("src/tree");
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("inner.txt")).unwrap(), b"inner");
+        let mut stack = UndoStack::new();
+        stack.push(plan.undo_action(false, &src, &dest));
+        stack.undo().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"old-file");
+        stack.redo().unwrap();
+        assert_eq!(fs::read(dest.join("inner.txt")).unwrap(), b"inner");
+        // Rollback of an incomplete whole replace.
+        let src2 = dir.write("src2/b.txt", b"new");
+        let dest2 = dir.write("dest2/b.txt", b"old");
+        let plan2 = prepare_replace(&src2, &dest2, false).unwrap();
+        fs::write(&dest2, b"partial").unwrap();
+        plan2.rollback(&dest2).unwrap();
+        assert_eq!(fs::read(&dest2).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_symlink_destination_restores_link_not_target() {
+        let dir = TempDir::new("replace-symlink");
+        let target = dir.write("elsewhere.txt", b"target-bytes");
+        let src = dir.write("src/a.txt", b"new");
+        let dest_dir = dir.mkdir("dest");
+        let dest = dest_dir.join("a.txt");
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"target-bytes",
+            "link target never written through"
+        );
+        let mut stack = UndoStack::new();
+        stack.push(plan.undo_action(false, &src, &dest));
+        stack.undo().unwrap();
+        assert_eq!(fs::read_link(&dest).unwrap(), target, "link restored");
+        stack.redo().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn tampered_stash_refuses_undo_without_touching_destination() {
+        let dir = TempDir::new("replace-tampered");
+        let src = dir.write("src/a.txt", b"new");
+        let dest = dir.write("dest/a.txt", b"old");
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        let ReplacePlan::Whole { stash } = &plan else {
+            panic!("whole plan expected");
+        };
+        let stash = stash.clone();
+        copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        // Hostile: pre-plant the after slot.
+        fs::write(stash.join("after"), b"planted").unwrap();
+        let mut stack = UndoStack::new();
+        stack.push(plan.undo_action(false, &src, &dest));
+        assert!(stack.undo().is_err(), "occupied slot must refuse");
+        assert_eq!(fs::read(&dest).unwrap(), b"new", "destination untouched");
+        assert_eq!(
+            fs::read(stash.join("before")).unwrap(),
+            b"old",
+            "replaced item still in stash"
+        );
+        // Record kept for retry once the plant is removed.
+        fs::remove_file(stash.join("after")).unwrap();
+        stack.undo().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_same_hardlink_child_is_left_alone() {
+        let dir = TempDir::new("merge-hardlink");
+        let shared = dir.write("src/tree/shared.txt", b"shared");
+        dir.write("src/tree/added.txt", b"added");
+        let dest = dir.mkdir("dest/tree");
+        fs::hard_link(&shared, dest.join("shared.txt")).unwrap();
+        let src = dir.path().join("src/tree");
+        let plan = prepare_replace(&src, &dest, false).unwrap();
+        if let ReplacePlan::Merge { replaced, .. } = &plan {
+            assert!(
+                replaced.is_empty(),
+                "same-inode child is not replaced: {replaced:?}"
+            );
+        } else {
+            panic!("merge plan expected: {plan:?}");
+        }
+        copy_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut stack = UndoStack::new();
+        stack.push(plan.undo_action(false, &src, &dest));
+        stack.undo().unwrap();
+        assert_eq!(fs::read(dest.join("shared.txt")).unwrap(), b"shared");
+        assert!(!dest.join("added.txt").exists());
     }
 }

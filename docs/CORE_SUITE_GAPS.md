@@ -2893,6 +2893,24 @@ execution above is claimed.
   Artifact picker, real screen
   reader/Windows/Mac/high-DPI proof still owed.
 
+- Explorer: atomic Replace + exact undo/redo (2026-12-22,
+  chief/0111-lane1). Copy/move Replace stages the replaced
+  item (folder merge: each overwritten child) in a sibling
+  `.crabby-replaced-*` stash before overwriting, in both the
+  sequential and parallel queue paths; incomplete replaces
+  (failed/partial/cancelled/verify-failed) roll the
+  destination back, merge undo removes only added entries
+  and restores overwritten children leaving pre-existing
+  extras untouched, and undo/redo swap the replaced item
+  exactly. Previously replace undo destroyed the replaced
+  original (and, for merges, the whole destination tree).
+  Limits: stash retained while undoable with no GC yet,
+  merge folder mode/mtime not restored, replace/merge
+  actions not journaled (restart = manual stash restore),
+  no per-file prompts inside a merge, Linux-tested only
+  (Windows/macOS case-insensitive and cross-volume proof
+  owed in docs/TESTING_BACKLOG.md).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer

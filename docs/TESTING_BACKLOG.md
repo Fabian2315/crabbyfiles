@@ -30,6 +30,21 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
+- [ ] Real-host proof: Replace staging/undo/redo on Windows
+      (case-insensitive volume name spellings, folder onto
+      junction/link, read-only destination trees) and macOS
+      (case-insensitive APFS, symlink replace), cross-volume
+      replace move with rollback, and large-tree merge
+      rollback cost/cancel behaviour on real hardware. Offline
+      chief0111 tests cover the model on Linux (sequential +
+      parallel queue, merge extras, partial-failure rollback,
+      tampered stash, symlink/hardlink children).
+- [ ] Stash lifecycle: `.crabby-replaced-*` retention/GC policy
+      when undo history is dropped or the app restarts
+      (replace/merge actions are not journaled yet), and
+      merge folder mode/mtime restoration on undo.
+
 ## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
 - [ ] Real-host proof: rename detection and unreadable-folder
       partial-scan refusal on Windows/macOS (case-insensitive
