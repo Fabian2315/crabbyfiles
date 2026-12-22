@@ -127,14 +127,17 @@ fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             let nul = body.iter().position(|&b| b == 0)?;
-            if nul == 0 {
+            // Spec-shaped name and exact zlib accounting:
+            // a 5 KB "name" or bytes past the Adler are
+            // payload, not a profile claim to trust.
+            if !crate::metadata::iccp_name_ok(&body[..nul]) {
                 return None;
             }
             // name, compression byte (0 = zlib), compressed profile
             if body.get(nul + 1) != Some(&0) {
                 return None;
             }
-            let raw = render::image::inflate_zlib_limited(&body[nul + 2..], MAX_PROFILE).ok()?;
+            let raw = crate::metadata::inflate_zlib_exact(&body[nul + 2..], MAX_PROFILE)?;
             if raw.len() > MAX_PROFILE {
                 return None;
             }
@@ -271,6 +274,10 @@ struct Profile {
     primaries: Option<[[f64; 3]; 3]>, // rXYZ, gXYZ, bXYZ columns
     trc: Option<[Trc; 3]>,
     lut: Option<LutKind>,
+    /// An A2B0 tag is present even if unparseable: it is
+    /// the authoritative transform, so name/primaries
+    /// passthrough must not fire past it.
+    has_a2b0: bool,
 }
 
 /// Parsed A2B0 lut8/lut16. Table/CLUT values normalized 0..1;
@@ -858,6 +865,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         _ => None,
     };
     let pcs_lab = &pcs == b"Lab ";
+    let has_a2b0 = tag(b"A2B0").is_some();
     let lut = tag(b"A2B0").and_then(|t| {
         parse_lut(t, pcs_lab)
             .map(LutKind::Mft)
@@ -872,6 +880,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         primaries,
         trc,
         lut,
+        has_a2b0,
     })
 }
 
@@ -1012,6 +1021,25 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
                 if d <= 1.0 && params[1] * d.clamp(0.0, 1.0) + params[2] < -1e-9 {
                     return None;
                 }
+                // No downward discontinuity at the breakpoint:
+                // probes step over a collapse band just above
+                // d (0.45 -> 0 at d=0.53125 looked monotone at
+                // 1/16 probes). An upward step is still a
+                // non-decreasing curve; a collapse inverts a
+                // band of values.
+                if (0.0..=1.0).contains(&d) {
+                    let (g, a, b, c) = (params[0], params[1], params[2], params[3]);
+                    let (e, f) = if kind == 4 {
+                        (params[5], params[6])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let left = c * d + f;
+                    let right = (a * d + b).max(0.0).powf(g) + e;
+                    if !left.is_finite() || !right.is_finite() || right < left - 0.02 {
+                        return None;
+                    }
+                }
             }
             // Probe the curve: type 3/4 evaluate (aX+b)^g
             // for X>=d with no base check, so b=-0.5, d=0
@@ -1066,14 +1094,17 @@ fn is_srgb(profile: &Profile) -> bool {
     // no transform data at all. sRGB primaries with a
     // linear TRC are linear-light, not sRGB, and an A2B0
     // LUT is authoritative over both name and primaries.
-    if profile.lut.is_some() {
+    if profile.lut.is_some() || profile.has_a2b0 {
         return false;
     }
     match (&profile.primaries, &profile.trc) {
         (Some(p), Some(trc)) => {
-            p.iter()
-                .zip(SRGB_PRIMARIES.iter())
-                .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01))
+            // sRGB primaries in a CMYK/GRAY data space do
+            // not make the pixels sRGB.
+            profile.space == *b"RGB "
+                && p.iter()
+                    .zip(SRGB_PRIMARIES.iter())
+                    .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01))
                 && trc.iter().all(trc_is_srgb_like)
         }
         (None, None) => {

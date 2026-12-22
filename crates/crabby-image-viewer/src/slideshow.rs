@@ -159,6 +159,11 @@ impl SlideshowSettings {
 
     pub fn from_text(text: &str) -> Self {
         let mut s = Self::default();
+        let d = Self::default();
+        // Duplicate keys are ambiguous (see ViewerPrefs):
+        // repeated known key resets to default, repeated
+        // preserved key keeps only its first line.
+        let mut seen: Vec<(String, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -167,7 +172,29 @@ impl SlideshowSettings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
+            let key = k.trim();
+            let vl0 = v.trim().to_ascii_lowercase();
+            let valid = match key {
+                "interval_secs" => v.trim().parse::<u64>().is_ok(),
+                "loop" | "shuffle" => parse_on_off(v.trim()).is_some(),
+                _ => false,
+            };
+            if let Some((_, first)) = seen.iter().find(|(x, _)| x == key) {
+                if !(valid && *first != vl0) {
+                    continue;
+                }
+                match key {
+                    "interval_secs" => s.interval_secs = d.interval_secs,
+                    "loop" => s.loop_on = d.loop_on,
+                    "shuffle" => s.shuffle = d.shuffle,
+                    _ => {}
+                }
+                continue;
+            }
+            if valid || !matches!(key, "interval_secs" | "loop" | "shuffle") {
+                seen.push((key.to_string(), vl0));
+            }
+            match (key, v.trim()) {
                 ("interval_secs", v) => {
                     if let Ok(n) = v.parse::<u64>() {
                         s.interval_secs = n;
