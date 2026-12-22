@@ -16,13 +16,18 @@
 //! * `Vary` responses other than `Accept-Encoding` are not stored
 //!   (we always send the same Accept-Encoding), `Vary: *` never;
 //!   there is no multi-variant secondary key yet.
-//! * Responses to authorized requests are not stored, and an
-//!   authorized request does not reuse a stored response (the
-//!   RFC 9111 `public`/`s-maxage`/`must-revalidate` reuse
-//!   exceptions are not modeled, so this is conservative).
-//! * `stale-while-revalidate` / `stale-if-error`, request
-//!   `Cache-Control`, and fetch() cache modes are not modeled:
-//!   a stale entry always revalidates synchronously or refetches.
+//! * Responses to authorized requests are stored/reused only
+//!   under the RFC 9111 section 3.5 exceptions (`public`,
+//!   `s-maxage`, or `must-revalidate` in the response).
+//! * `stale-while-revalidate` / `stale-if-error` (RFC 5861),
+//!   request `Cache-Control` (RFC 9111 5.2.1, plus legacy
+//!   `Pragma: no-cache`), and fetch() cache modes are modeled
+//!   in [`HttpCache::decide`]. Because fetch is synchronous,
+//!   stale-while-revalidate serves the stale entry and then
+//!   revalidates before returning (the caller still gets the
+//!   stale body; the next request gets the refreshed entry),
+//!   rather than on a background thread. `must-revalidate`
+//!   and response `no-cache` forbid serving stale at all.
 //! * SameSite is host/site based, not schemeful: an http
 //!   top-level and https subresource on one registrable domain
 //!   still count as same-site, and the Lax POST grace window
@@ -927,6 +932,20 @@ pub struct CacheEntry {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub must_revalidate: bool,
+    /// Corrected age (Age header / apparent age) already
+    /// subtracted from `freshness_lifetime` at store time, so
+    /// request `max-age`/`min-fresh` compare against true age.
+    pub initial_age: i64,
+    /// RFC 5861 windows, seconds past the freshness lifetime.
+    pub stale_while_revalidate: Option<i64>,
+    pub stale_if_error: Option<i64>,
+    /// Response said `no-cache`: never serve without
+    /// revalidation, stale windows do not apply.
+    pub no_cache_response: bool,
+    /// Response carried a section 3.5 authorized-reuse
+    /// exception (`public` / `s-maxage` / `must-revalidate`).
+    pub authorized_reuse: bool,
+    pub immutable: bool,
 }
 
 impl CacheEntry {
@@ -935,6 +954,59 @@ impl CacheEntry {
         // never served without revalidation (see lookup), but a
         // fresh one is served normally.
         now - self.stored_at < self.freshness_lifetime
+    }
+    /// Current age in seconds (RFC 9111 5.1, resident time plus
+    /// the corrected age at store time).
+    pub fn age(&self, now: i64) -> i64 {
+        self.initial_age + (now - self.stored_at).max(0)
+    }
+    /// Seconds past the freshness lifetime (0 while fresh).
+    pub fn staleness(&self, now: i64) -> i64 {
+        ((now - self.stored_at) - self.freshness_lifetime).max(0)
+    }
+    fn stale_serving_forbidden(&self) -> bool {
+        self.must_revalidate || self.no_cache_response
+    }
+    /// Within the RFC 5861 stale-while-revalidate window.
+    pub fn in_swr_window(&self, now: i64) -> bool {
+        !self.is_fresh(now)
+            && !self.stale_serving_forbidden()
+            && self
+                .stale_while_revalidate
+                .map(|w| self.staleness(now) <= w)
+                .unwrap_or(false)
+    }
+    /// May this stale entry answer when revalidation/refetch
+    /// fails? `status` is the error status when the network
+    /// produced one (RFC 5861: 500/502/503/504), `None` for a
+    /// transport failure. A 4xx is a real answer, never masked.
+    pub fn stale_if_error_applies(&self, now: i64, status: Option<u16>) -> bool {
+        if self.is_fresh(now) || self.stale_serving_forbidden() {
+            return false;
+        }
+        if let Some(status) = status {
+            if !matches!(status, 500 | 502 | 503 | 504) {
+                return false;
+            }
+        }
+        self.stale_if_error
+            .map(|w| self.staleness(now) <= w)
+            .unwrap_or(false)
+    }
+    /// Copy with an RFC 9111 `Warning: 110` (stale) or `111`
+    /// (revalidation failed) header for a stale serve.
+    pub fn with_stale_warning(mut self, revalidation_failed: bool) -> CacheEntry {
+        self.headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("warning"));
+        self.headers.push((
+            "Warning".into(),
+            if revalidation_failed {
+                "111 - \"Revalidation Failed\"".into()
+            } else {
+                "110 - \"Response is Stale\"".into()
+            },
+        ));
+        self
     }
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -959,6 +1031,137 @@ pub enum CacheLookup {
     /// Stale but revalidatable / reusable after a 304.
     Stale(CacheEntry),
     Miss,
+}
+
+/// fetch() cache mode (WHATWG Fetch `RequestCache`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    #[default]
+    Default,
+    NoStore,
+    Reload,
+    NoCache,
+    ForceCache,
+    OnlyIfCached,
+}
+
+impl CacheMode {
+    pub fn parse(value: &str) -> Option<CacheMode> {
+        Some(match value {
+            "default" => CacheMode::Default,
+            "no-store" => CacheMode::NoStore,
+            "reload" => CacheMode::Reload,
+            "no-cache" => CacheMode::NoCache,
+            "force-cache" => CacheMode::ForceCache,
+            "only-if-cached" => CacheMode::OnlyIfCached,
+            _ => return None,
+        })
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CacheMode::Default => "default",
+            CacheMode::NoStore => "no-store",
+            CacheMode::Reload => "reload",
+            CacheMode::NoCache => "no-cache",
+            CacheMode::ForceCache => "force-cache",
+            CacheMode::OnlyIfCached => "only-if-cached",
+        }
+    }
+}
+
+/// Request `Cache-Control` directives (RFC 9111 5.2.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestCacheDirectives {
+    pub no_store: bool,
+    pub no_cache: bool,
+    pub only_if_cached: bool,
+    /// Accept only a response whose age is at most this.
+    pub max_age: Option<i64>,
+    /// Accept stale up to this many seconds; `Some(None)` is a
+    /// bare `max-stale` (any staleness).
+    pub max_stale: Option<Option<i64>>,
+    /// Accept only a response fresh for at least this longer.
+    pub min_fresh: Option<i64>,
+}
+
+impl RequestCacheDirectives {
+    pub fn parse(headers: &[(String, String)]) -> RequestCacheDirectives {
+        let mut out = RequestCacheDirectives::default();
+        for value in header_values(headers, "cache-control") {
+            for part in split_list(value) {
+                let part = part.to_ascii_lowercase();
+                let (name, arg) = match part.split_once('=') {
+                    Some((n, v)) => (
+                        n.trim().to_string(),
+                        Some(v.trim().trim_matches('"').trim().to_string()),
+                    ),
+                    None => (part.trim().to_string(), None),
+                };
+                match name.as_str() {
+                    "no-store" => out.no_store = true,
+                    "no-cache" => out.no_cache = true,
+                    "only-if-cached" => out.only_if_cached = true,
+                    "max-age" => {
+                        if let Some(n) = delta_seconds(arg.as_deref()) {
+                            out.max_age = Some(out.max_age.map_or(n, |old| old.min(n)));
+                        }
+                    }
+                    "min-fresh" => {
+                        if let Some(n) = delta_seconds(arg.as_deref()) {
+                            out.min_fresh = Some(out.min_fresh.map_or(n, |old| old.max(n)));
+                        }
+                    }
+                    "max-stale" => {
+                        // Bare max-stale accepts any staleness;
+                        // a bounded one keeps the tightest bound.
+                        let bound = arg.as_deref().and_then(|v| delta_seconds(Some(v)));
+                        out.max_stale = Some(match (out.max_stale, bound) {
+                            (Some(Some(old)), Some(n)) => Some(old.min(n)),
+                            (Some(existing), _) => existing,
+                            (None, b) => b,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Legacy Pragma: no-cache counts only when no
+        // Cache-Control header is present at all (RFC 9111 5.4).
+        if header_values(headers, "cache-control").is_empty()
+            && header_values(headers, "pragma").iter().any(|v| {
+                split_list(v)
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case("no-cache"))
+            })
+        {
+            out.no_cache = true;
+        }
+        out
+    }
+}
+
+/// What the cache says to do with one request.
+#[derive(Debug)]
+pub enum CacheDecision {
+    /// Serve this entry without a network round trip first.
+    /// `revalidate_after` is the stale-while-revalidate case:
+    /// serve stale, then revalidate to refresh the entry.
+    Serve {
+        entry: CacheEntry,
+        stale: bool,
+        revalidate_after: bool,
+    },
+    /// Entry exists but must be revalidated (conditional when
+    /// it has validators, full refetch otherwise). It remains
+    /// the stale-if-error fallback candidate.
+    Revalidate { entry: CacheEntry },
+    /// No usable entry; go to the network. `stale_fallback`
+    /// is set only when an entry exists that stale-if-error
+    /// could still rescue (e.g. reload past a stale entry).
+    Network { stale_fallback: Option<CacheEntry> },
+    /// only-if-cached with nothing usable: a network error,
+    /// never a network request.
+    OnlyIfCachedMiss,
 }
 
 pub const DEFAULT_CACHE_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -1024,6 +1227,22 @@ struct CacheControl {
     private: bool,
     must_revalidate: bool,
     max_age: Option<i64>,
+    public: bool,
+    s_maxage: Option<i64>,
+    immutable: bool,
+    stale_while_revalidate: Option<i64>,
+    stale_if_error: Option<i64>,
+}
+
+/// Parse a delta-seconds argument: digits only, capped at a
+/// year. A malformed value (`-5`, `6.0`, `60s`) invalidates
+/// that directive, never the whole header.
+fn delta_seconds(arg: Option<&str>) -> Option<i64> {
+    let v = arg?;
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<i64>().ok().map(|n| n.min(366 * 86400))
 }
 
 /// Parse every `Cache-Control` field line as one list.
@@ -1050,22 +1269,33 @@ fn parse_cache_control(headers: &[(String, String)]) -> CacheControl {
                 "no-cache" => cc.no_cache = true,
                 "private" => cc.private = true,
                 "must-revalidate" | "proxy-revalidate" => cc.must_revalidate = true,
+                "public" => cc.public = true,
+                "immutable" => cc.immutable = true,
+                // Duplicate delta-seconds directives take the
+                // smallest, never the most permissive.
                 "max-age" => {
-                    // Cap at a year (the immutable-asset
-                    // convention): an overflowing or absurd
-                    // max-age must not pin a response forever.
-                    if let Some(n) = arg
-                        .as_deref()
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .map(|n| n.clamp(0, 366 * 86400))
-                    {
+                    if let Some(n) = delta_seconds(arg.as_deref()) {
                         cc.max_age = Some(cc.max_age.map_or(n, |old| old.min(n)));
                     }
                 }
-                // Shared-cache directive; a private browser
-                // cache ignores it (RFC 9111 5.2.2), as it does
-                // `public`, `immutable`, `no-transform`, and the
-                // stale-* extensions (not modeled; see GAPS.md).
+                "s-maxage" => {
+                    if let Some(n) = delta_seconds(arg.as_deref()) {
+                        cc.s_maxage = Some(cc.s_maxage.map_or(n, |old| old.min(n)));
+                    }
+                }
+                "stale-while-revalidate" => {
+                    if let Some(n) = delta_seconds(arg.as_deref()) {
+                        cc.stale_while_revalidate =
+                            Some(cc.stale_while_revalidate.map_or(n, |old| old.min(n)));
+                    }
+                }
+                "stale-if-error" => {
+                    if let Some(n) = delta_seconds(arg.as_deref()) {
+                        cc.stale_if_error = Some(cc.stale_if_error.map_or(n, |old| old.min(n)));
+                    }
+                }
+                // `no-transform` and unknown extensions are
+                // ignored, as RFC 9111 requires.
                 _ => {}
             }
         }
@@ -1088,10 +1318,17 @@ pub const MAX_HEURISTIC_FRESHNESS_SECS: i64 = 24 * 3600;
 /// `max-age=3600` is stale on arrival, not fresh for an hour.
 /// An unparseable `Expires` is already expired (RFC 9111
 /// 5.3), never a reason to fall through to heuristic freshness.
-fn freshness_lifetime(headers: &[(String, String)], stored_at: i64) -> (i64, bool) {
+/// (remaining freshness, must_revalidate, corrected initial age)
+fn freshness_lifetime(headers: &[(String, String)], stored_at: i64) -> (i64, bool, i64) {
     let cc = parse_cache_control(headers);
+    let date0 = header_value(headers, "date").and_then(parse_http_date);
+    let apparent0 = date0.map_or(0, |d| (stored_at - d).max(0));
+    let age0 = header_value(headers, "age")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
     if cc.no_cache {
-        return (0, true);
+        return (0, true, apparent0.max(age0));
     }
     let date = header_value(headers, "date").and_then(parse_http_date);
     let apparent_age = date.map_or(0, |d| (stored_at - d).max(0));
@@ -1101,23 +1338,35 @@ fn freshness_lifetime(headers: &[(String, String)], stored_at: i64) -> (i64, boo
         .max(0);
     let corrected_age = apparent_age.max(age_header);
     if let Some(max_age) = cc.max_age {
-        return ((max_age - corrected_age).max(0), cc.must_revalidate);
+        return (
+            (max_age - corrected_age).max(0),
+            cc.must_revalidate,
+            corrected_age,
+        );
     }
     if let Some(expires_raw) = header_value(headers, "expires") {
         return match parse_http_date(expires_raw) {
             Some(expires) => {
                 let lifetime = expires - date.unwrap_or(stored_at);
-                ((lifetime - corrected_age).max(0), cc.must_revalidate)
+                (
+                    (lifetime - corrected_age).max(0),
+                    cc.must_revalidate,
+                    corrected_age,
+                )
             }
-            None => (0, cc.must_revalidate),
+            None => (0, cc.must_revalidate, corrected_age),
         };
     }
     if let Some(lm) = header_value(headers, "last-modified").and_then(parse_http_date) {
         let heuristic =
             ((date.unwrap_or(stored_at) - lm).max(0) / 10).min(MAX_HEURISTIC_FRESHNESS_SECS);
-        return ((heuristic - corrected_age).max(0), cc.must_revalidate);
+        return (
+            (heuristic - corrected_age).max(0),
+            cc.must_revalidate,
+            corrected_age,
+        );
     }
-    (0, cc.must_revalidate)
+    (0, cc.must_revalidate, corrected_age)
 }
 
 /// Cache key for a URL: the parsed/normalized form (host
@@ -1270,14 +1519,137 @@ impl HttpCache {
         let entry = entry.clone();
         if entry.is_fresh(now) {
             CacheLookup::Fresh(entry)
-        } else if entry.etag.is_some() || entry.last_modified.is_some() {
-            CacheLookup::Stale(entry)
         } else {
-            // Stale with no validators: keep it only as a 304
-            // target is impossible, so drop it.
-            self.remove(&key);
-            CacheLookup::Miss
+            // Stale entries are retained even without validators:
+            // stale-if-error, force-cache and only-if-cached can
+            // still use them, and eviction bounds the cost.
+            CacheLookup::Stale(entry)
         }
+    }
+
+    /// Full cache decision for one GET/HEAD request, combining
+    /// the fetch() cache mode, request directives, freshness,
+    /// RFC 5861 stale windows and the authorized-reuse rule.
+    /// The caller owns store policy: `NoStore` mode or a
+    /// request `no-store` must not store the response;
+    /// `Reload`/`NoCache` responses are stored normally.
+    pub fn decide(
+        &mut self,
+        url: &str,
+        now: i64,
+        mode: CacheMode,
+        directives: &RequestCacheDirectives,
+        authorized: bool,
+    ) -> CacheDecision {
+        if mode == CacheMode::NoStore || directives.no_store {
+            return CacheDecision::Network {
+                stale_fallback: None,
+            };
+        }
+        let key = cache_key(url);
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return if mode == CacheMode::OnlyIfCached || directives.only_if_cached {
+                CacheDecision::OnlyIfCachedMiss
+            } else {
+                CacheDecision::Network {
+                    stale_fallback: None,
+                }
+            };
+        };
+        entry.last_access = now;
+        let entry = entry.clone();
+        // An authorized request may only reuse a response the
+        // origin marked reusable for it (RFC 9111 3.5); other
+        // entries are invisible, including as stale fallbacks,
+        // and only-if-cached misses rather than leaking one.
+        if authorized && !entry.authorized_reuse {
+            return if mode == CacheMode::OnlyIfCached || directives.only_if_cached {
+                CacheDecision::OnlyIfCachedMiss
+            } else {
+                CacheDecision::Network {
+                    stale_fallback: None,
+                }
+            };
+        }
+        let fresh = entry.is_fresh(now);
+        let only_cached = mode == CacheMode::OnlyIfCached || directives.only_if_cached;
+        if mode == CacheMode::Reload {
+            // Reload bypasses reuse but a stale-if-error entry
+            // may still rescue a failed reload. A fresh
+            // immutable entry is the one exception browsers
+            // make: reload does not revalidate it.
+            if fresh && entry.immutable {
+                return CacheDecision::Serve {
+                    entry,
+                    stale: false,
+                    revalidate_after: false,
+                };
+            }
+            return CacheDecision::Network {
+                stale_fallback: (!fresh).then_some(entry),
+            };
+        }
+        if mode == CacheMode::ForceCache || only_cached {
+            // Stale is fine; response no-cache still forbids
+            // serving without revalidation, so only-if-cached
+            // misses and force-cache revalidates in that case.
+            if !entry.no_cache_response {
+                return CacheDecision::Serve {
+                    stale: !fresh,
+                    entry,
+                    revalidate_after: false,
+                };
+            }
+            return if only_cached {
+                CacheDecision::OnlyIfCachedMiss
+            } else {
+                CacheDecision::Revalidate { entry }
+            };
+        }
+        // Default / NoCache mode with request directives.
+        let revalidate_first = mode == CacheMode::NoCache
+            || directives.no_cache
+            || entry.no_cache_response
+            || directives
+                .max_age
+                .map(|max| entry.age(now) > max)
+                .unwrap_or(false)
+            || directives
+                .min_fresh
+                .map(|min| entry.freshness_lifetime - (now - entry.stored_at) < min)
+                .unwrap_or(false);
+        if fresh && !revalidate_first {
+            return CacheDecision::Serve {
+                entry,
+                stale: false,
+                revalidate_after: false,
+            };
+        }
+        if !fresh && !revalidate_first {
+            // Request max-stale explicitly accepts this staleness
+            // (but never past must-revalidate / no-cache).
+            let max_stale_ok = !entry.stale_serving_forbidden()
+                && match directives.max_stale {
+                    Some(None) => true,
+                    Some(Some(bound)) => entry.staleness(now) <= bound,
+                    None => false,
+                };
+            if max_stale_ok {
+                return CacheDecision::Serve {
+                    entry,
+                    stale: true,
+                    revalidate_after: false,
+                };
+            }
+            if entry.in_swr_window(now) {
+                return CacheDecision::Serve {
+                    entry,
+                    stale: true,
+                    revalidate_after: true,
+                };
+            }
+        }
+        CacheDecision::Revalidate { entry }
     }
 
     /// Drop any entry for `url` (unsafe-method invalidation).
@@ -1293,9 +1665,8 @@ impl HttpCache {
     }
 
     /// Decide storability and store a GET response. Returns true
-    /// when stored. `request_had_authorization` is honored by
-    /// the caller passing it in; response directives are parsed
-    /// here. Only [`cacheable_status`] statuses are stored, and
+    /// when stored. `request_had_authorization` gates storage
+    /// per RFC 9111 3.5; response directives are parsed here. Only [`cacheable_status`] statuses are stored, and
     /// only with explicit/heuristic freshness or a validator to
     /// revalidate with -- except permanent redirects (301/308),
     /// which browsers retain heuristically even without explicit
@@ -1310,13 +1681,16 @@ impl HttpCache {
         request_had_authorization: bool,
     ) -> bool {
         let key = cache_key(url);
-        if !cacheable_status(status)
-            || body.len() > MAX_CACHE_ENTRY_BYTES
-            || request_had_authorization
-        {
+        if !cacheable_status(status) || body.len() > MAX_CACHE_ENTRY_BYTES {
             return false;
         }
         let cc = parse_cache_control(headers);
+        // RFC 9111 3.5: an authorized response is storable only
+        // when it carries public / s-maxage / must-revalidate.
+        let authorized_reuse = cc.public || cc.s_maxage.is_some() || cc.must_revalidate;
+        if request_had_authorization && !authorized_reuse {
+            return false;
+        }
         if cc.no_store {
             self.remove(&key);
             return false;
@@ -1336,12 +1710,18 @@ impl HttpCache {
                 return false;
             }
         }
-        let (lifetime, must_revalidate) = freshness_lifetime(headers, now);
+        let (lifetime, must_revalidate, initial_age) = freshness_lifetime(headers, now);
         let etag = header_value(headers, "etag").map(|v| v.to_string());
         let last_modified = header_value(headers, "last-modified").map(|v| v.to_string());
         let permanent_redirect =
             matches!(status, 301 | 308) && header_value(headers, "location").is_some();
-        if lifetime == 0 && etag.is_none() && last_modified.is_none() && !permanent_redirect {
+        if lifetime == 0
+            && etag.is_none()
+            && last_modified.is_none()
+            && !permanent_redirect
+            && cc.stale_while_revalidate.is_none()
+            && cc.stale_if_error.is_none()
+        {
             return false; // nothing reusable
         }
         // A permanent redirect without explicit freshness gets
@@ -1370,6 +1750,12 @@ impl HttpCache {
             etag,
             last_modified,
             must_revalidate,
+            initial_age,
+            stale_while_revalidate: cc.stale_while_revalidate,
+            stale_if_error: cc.stale_if_error,
+            no_cache_response: cc.no_cache,
+            authorized_reuse,
+            immutable: cc.immutable,
         };
         if let Some(dir) = &self.disk_dir {
             let _ = write_entry_file(dir, &entry);
@@ -1409,9 +1795,18 @@ impl HttpCache {
         }
         entry.stored_at = now;
         entry.last_access = now;
-        let (lifetime, must) = freshness_lifetime(&entry.headers.clone(), now);
+        let merged = entry.headers.clone();
+        let (lifetime, must, initial_age) = freshness_lifetime(&merged, now);
         entry.freshness_lifetime = lifetime;
         entry.must_revalidate = must;
+        entry.initial_age = initial_age;
+        let cc_merged = parse_cache_control(&merged);
+        entry.stale_while_revalidate = cc_merged.stale_while_revalidate;
+        entry.stale_if_error = cc_merged.stale_if_error;
+        entry.no_cache_response = cc_merged.no_cache;
+        entry.authorized_reuse =
+            cc_merged.public || cc_merged.s_maxage.is_some() || cc_merged.must_revalidate;
+        entry.immutable = cc_merged.immutable;
         if let Some(etag) = header_value(headers_304, "etag") {
             entry.etag = Some(etag.to_string());
         }
@@ -1433,6 +1828,81 @@ impl HttpCache {
             let _ = write_entry_file(dir, &out);
         }
         Some(out)
+    }
+
+    /// A HEAD response for `url`: update the stored GET entry's
+    /// headers/freshness in place (RFC 9111 4.3.5 allows a HEAD
+    /// to update stored header fields), never its body. A HEAD
+    /// saying `no-store`, or varying on an unmodelled field,
+    /// removes the entry. Returns true when an entry was
+    /// updated or removed. No entry is created from a HEAD
+    /// alone: there is no body to serve later.
+    pub fn head_update(
+        &mut self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        now: i64,
+    ) -> bool {
+        let key = cache_key(url);
+        if !self.entries.contains_key(&key) {
+            return false;
+        }
+        let cc = parse_cache_control(headers);
+        let vary_unmodelled = header_values(headers, "vary").iter().any(|vary| {
+            split_list(vary)
+                .iter()
+                .any(|f| !f.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+        if cc.no_store || vary_unmodelled {
+            self.remove(&key);
+            return true;
+        }
+        // Only a successful HEAD refreshes; an error HEAD is
+        // not evidence the stored GET body changed.
+        if !(200..300).contains(&status) {
+            return false;
+        }
+        let entry = self.entries.get_mut(&key).expect("checked above");
+        for (k, v) in headers {
+            if is_unstorable_header(k) {
+                continue;
+            }
+            if let Some(slot) = entry
+                .headers
+                .iter_mut()
+                .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+            {
+                slot.1 = v.clone();
+            } else {
+                entry.headers.push((k.clone(), v.clone()));
+            }
+        }
+        entry.stored_at = now;
+        entry.last_access = now;
+        let merged = entry.headers.clone();
+        let (lifetime, must, initial_age) = freshness_lifetime(&merged, now);
+        entry.freshness_lifetime = lifetime;
+        entry.must_revalidate = must;
+        entry.initial_age = initial_age;
+        let cc_merged = parse_cache_control(&merged);
+        entry.stale_while_revalidate = cc_merged.stale_while_revalidate;
+        entry.stale_if_error = cc_merged.stale_if_error;
+        entry.no_cache_response = cc_merged.no_cache;
+        entry.authorized_reuse =
+            cc_merged.public || cc_merged.s_maxage.is_some() || cc_merged.must_revalidate;
+        entry.immutable = cc_merged.immutable;
+        if let Some(etag) = header_value(headers, "etag") {
+            entry.etag = Some(etag.to_string());
+        }
+        if let Some(lm) = header_value(headers, "last-modified") {
+            entry.last_modified = Some(lm.to_string());
+        }
+        let out = entry.clone();
+        if let Some(dir) = &self.disk_dir.clone() {
+            let _ = write_entry_file(dir, &out);
+        }
+        true
     }
 
     fn evict_to_cap(&mut self) {
@@ -1518,7 +1988,25 @@ fn encode_entry(e: &CacheEntry) -> Vec<u8> {
     }
     put_u32(&mut out, e.body.len() as u32);
     out.extend_from_slice(&e.body);
+    // v2 tail: stale windows / reuse flags / initial age.
+    // v1 readers stop after the body and ignore the tail.
+    put_i64(&mut out, e.initial_age);
+    put_opt_i64(&mut out, e.stale_while_revalidate);
+    put_opt_i64(&mut out, e.stale_if_error);
+    out.push(u8::from(e.no_cache_response));
+    out.push(u8::from(e.authorized_reuse));
+    out.push(u8::from(e.immutable));
     out
+}
+
+fn put_opt_i64(out: &mut Vec<u8>, v: Option<i64>) {
+    match v {
+        Some(n) => {
+            out.push(1);
+            put_i64(out, n);
+        }
+        None => out.push(0),
+    }
 }
 
 struct Reader<'a> {
@@ -1579,6 +2067,40 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
         return None;
     }
     let body = r.take(body_len)?.to_vec();
+    // v2 tail when present; a v1 entry derives the same fields
+    // from its stored headers instead.
+    let cc = parse_cache_control(&headers);
+    let (initial_age, swr, sie, no_cache_response, authorized_reuse, immutable) =
+        if r.pos < data.len() {
+            let initial_age = r.i64()?;
+            let opt = |r: &mut Reader| -> Option<Option<i64>> {
+                match r.take(1)?[0] {
+                    0 => Some(None),
+                    1 => Some(Some(r.i64()?)),
+                    _ => None,
+                }
+            };
+            let swr = opt(&mut r)?;
+            let sie = opt(&mut r)?;
+            let flags = r.take(3)?;
+            (
+                initial_age,
+                swr,
+                sie,
+                flags[0] != 0,
+                flags[1] != 0,
+                flags[2] != 0,
+            )
+        } else {
+            (
+                0,
+                cc.stale_while_revalidate,
+                cc.stale_if_error,
+                cc.no_cache,
+                cc.public || cc.s_maxage.is_some() || cc.must_revalidate,
+                cc.immutable,
+            )
+        };
     Some(CacheEntry {
         url,
         status,
@@ -1590,6 +2112,12 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
         etag,
         last_modified,
         must_revalidate,
+        initial_age,
+        stale_while_revalidate: swr,
+        stale_if_error: sie,
+        no_cache_response,
+        authorized_reuse,
+        immutable,
     })
 }
 
@@ -2720,5 +3248,484 @@ mod tests {
             cache.lookup("https://e.com/a", NOW + 41),
             CacheLookup::Miss
         ));
+    }
+
+    fn decide(
+        cache: &mut HttpCache,
+        url: &str,
+        now: i64,
+        mode: CacheMode,
+        req_cc: Option<&str>,
+        authorized: bool,
+    ) -> CacheDecision {
+        let headers: Vec<(String, String)> = req_cc
+            .map(|v| vec![("Cache-Control".into(), v.into())])
+            .unwrap_or_default();
+        cache.decide(
+            url,
+            now,
+            mode,
+            &RequestCacheDirectives::parse(&headers),
+            authorized,
+        )
+    }
+
+    #[test]
+    fn cache_stale_while_revalidate_and_if_error_windows() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        assert!(cache.store(
+            "https://e.com/swr",
+            200,
+            &headers(&[(
+                "Cache-Control",
+                "max-age=10, stale-while-revalidate=60, stale-if-error=120"
+            )]),
+            b"v1",
+            NOW,
+            false
+        ));
+        // Fresh: plain serve.
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/swr",
+                NOW + 5,
+                CacheMode::Default,
+                None,
+                false
+            ),
+            CacheDecision::Serve {
+                stale: false,
+                revalidate_after: false,
+                ..
+            }
+        ));
+        // Inside SWR window: serve stale + revalidate after.
+        match decide(
+            &mut cache,
+            "https://e.com/swr",
+            NOW + 30,
+            CacheMode::Default,
+            None,
+            false,
+        ) {
+            CacheDecision::Serve {
+                entry,
+                stale,
+                revalidate_after,
+            } => {
+                assert!(stale && revalidate_after);
+                assert_eq!(entry.body, b"v1");
+                assert!(entry.stale_if_error_applies(NOW + 30, Some(503)));
+                assert!(entry.stale_if_error_applies(NOW + 30, None));
+                // A 404 is a real answer, never masked by stale.
+                assert!(!entry.stale_if_error_applies(NOW + 30, Some(404)));
+            }
+            other => panic!("expected SWR serve, got {other:?}"),
+        }
+        // Past SWR but inside SIE: revalidate first, fallback held.
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/swr",
+                NOW + 100,
+                CacheMode::Default,
+                None,
+                false
+            ),
+            CacheDecision::Revalidate { .. }
+        ));
+        // Past both windows: SIE no longer applies.
+        match decide(
+            &mut cache,
+            "https://e.com/swr",
+            NOW + 500,
+            CacheMode::Default,
+            None,
+            false,
+        ) {
+            CacheDecision::Revalidate { entry } => {
+                assert!(!entry.stale_if_error_applies(NOW + 500, Some(500)));
+            }
+            other => panic!("expected revalidate, got {other:?}"),
+        }
+        // must-revalidate and no-cache forbid stale serving even
+        // with generous stale windows.
+        for (path, cc) in [
+            (
+                "mr",
+                "max-age=10, must-revalidate, stale-while-revalidate=600, stale-if-error=600",
+            ),
+            (
+                "nc",
+                "no-cache, stale-while-revalidate=600, stale-if-error=600",
+            ),
+        ] {
+            let url = format!("https://e.com/{path}");
+            assert!(cache.store(
+                &url,
+                200,
+                &headers(&[("Cache-Control", cc), ("ETag", "\"e\"")]),
+                b"x",
+                NOW,
+                false
+            ));
+            match decide(&mut cache, &url, NOW + 30, CacheMode::Default, None, false) {
+                CacheDecision::Revalidate { entry } => {
+                    assert!(!entry.stale_if_error_applies(NOW + 30, Some(503)));
+                    assert!(!entry.in_swr_window(NOW + 30));
+                }
+                other => panic!("{path}: expected revalidate, got {other:?}"),
+            }
+        }
+        // Malformed stale windows are ignored directives.
+        assert!(cache.store(
+            "https://e.com/bad",
+            200,
+            &headers(&[(
+                "Cache-Control",
+                "max-age=10, stale-while-revalidate=-5, stale-if-error=6.0"
+            )]),
+            b"x",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/bad",
+                NOW + 30,
+                CacheMode::Default,
+                None,
+                false
+            ),
+            CacheDecision::Revalidate { .. }
+        ));
+    }
+
+    #[test]
+    fn cache_request_directives_and_modes() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        assert!(cache.store(
+            "https://e.com/a",
+            200,
+            &headers(&[("Cache-Control", "max-age=600"), ("ETag", "\"e\"")]),
+            b"body",
+            NOW,
+            false
+        ));
+        let url = "https://e.com/a";
+        // Request no-cache / max-age=0 / min-fresh force revalidation of a fresh entry.
+        for req in ["no-cache", "max-age=0", "min-fresh=1000"] {
+            assert!(
+                matches!(
+                    decide(
+                        &mut cache,
+                        url,
+                        NOW + 10,
+                        CacheMode::Default,
+                        Some(req),
+                        false
+                    ),
+                    CacheDecision::Revalidate { .. }
+                ),
+                "{req}"
+            );
+        }
+        // max-age above the age and small min-fresh still serve.
+        assert!(matches!(
+            decide(
+                &mut cache,
+                url,
+                NOW + 10,
+                CacheMode::Default,
+                Some("max-age=60, min-fresh=60"),
+                false
+            ),
+            CacheDecision::Serve { stale: false, .. }
+        ));
+        // Modes: no-store and reload bypass; no-cache revalidates;
+        // force-cache/only-if-cached serve even stale.
+        assert!(matches!(
+            decide(&mut cache, url, NOW + 10, CacheMode::NoStore, None, false),
+            CacheDecision::Network {
+                stale_fallback: None
+            }
+        ));
+        assert!(matches!(
+            decide(&mut cache, url, NOW + 10, CacheMode::Reload, None, false),
+            CacheDecision::Network {
+                stale_fallback: None
+            }
+        ));
+        assert!(matches!(
+            decide(&mut cache, url, NOW + 10, CacheMode::NoCache, None, false),
+            CacheDecision::Revalidate { .. }
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                url,
+                NOW + 5000,
+                CacheMode::ForceCache,
+                None,
+                false
+            ),
+            CacheDecision::Serve { stale: true, .. }
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                url,
+                NOW + 5000,
+                CacheMode::OnlyIfCached,
+                None,
+                false
+            ),
+            CacheDecision::Serve { stale: true, .. }
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/missing",
+                NOW,
+                CacheMode::OnlyIfCached,
+                None,
+                false
+            ),
+            CacheDecision::OnlyIfCachedMiss
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/missing",
+                NOW,
+                CacheMode::Default,
+                Some("only-if-cached"),
+                false
+            ),
+            CacheDecision::OnlyIfCachedMiss
+        ));
+        // Request max-stale accepts bounded / unbounded staleness.
+        assert!(matches!(
+            decide(
+                &mut cache,
+                url,
+                NOW + 700,
+                CacheMode::Default,
+                Some("max-stale=200"),
+                false
+            ),
+            CacheDecision::Serve { stale: true, .. }
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                url,
+                NOW + 700,
+                CacheMode::Default,
+                Some("max-stale=50"),
+                false
+            ),
+            CacheDecision::Revalidate { .. }
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                url,
+                NOW + 99999,
+                CacheMode::Default,
+                Some("max-stale"),
+                false
+            ),
+            CacheDecision::Serve { stale: true, .. }
+        ));
+        // Pragma: no-cache applies only without Cache-Control.
+        let pragma = vec![("Pragma".into(), "no-cache".into())];
+        assert!(RequestCacheDirectives::parse(&pragma).no_cache);
+        let both = vec![
+            ("Pragma".into(), "no-cache".into()),
+            ("Cache-Control".into(), "max-age=60".into()),
+        ];
+        assert!(!RequestCacheDirectives::parse(&both).no_cache);
+        // Immutable fresh entry survives reload.
+        assert!(cache.store(
+            "https://e.com/imm",
+            200,
+            &headers(&[("Cache-Control", "max-age=600, immutable")]),
+            b"i",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/imm",
+                NOW + 10,
+                CacheMode::Reload,
+                None,
+                false
+            ),
+            CacheDecision::Serve { stale: false, .. }
+        ));
+    }
+
+    #[test]
+    fn cache_authorized_reuse_exceptions_and_head_update() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        // Authorized response without an exception: not stored.
+        assert!(!cache.store(
+            "https://e.com/priv",
+            200,
+            &headers(&[("Cache-Control", "max-age=600")]),
+            b"secret",
+            NOW,
+            true
+        ));
+        // Each section 3.5 exception makes it storable/reusable.
+        for (path, cc) in [
+            ("pub", "max-age=600, public"),
+            ("sm", "max-age=600, s-maxage=600"),
+            ("mr", "max-age=600, must-revalidate"),
+        ] {
+            let url = format!("https://e.com/{path}");
+            assert!(
+                cache.store(
+                    &url,
+                    200,
+                    &headers(&[("Cache-Control", cc)]),
+                    b"ok",
+                    NOW,
+                    true
+                ),
+                "{path}"
+            );
+            assert!(
+                matches!(
+                    decide(&mut cache, &url, NOW + 10, CacheMode::Default, None, true),
+                    CacheDecision::Serve { .. }
+                ),
+                "{path} authorized reuse"
+            );
+        }
+        // A plain entry is invisible to an authorized request.
+        assert!(cache.store(
+            "https://e.com/plain",
+            200,
+            &headers(&[("Cache-Control", "max-age=600")]),
+            b"plain",
+            NOW,
+            false
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/plain",
+                NOW + 10,
+                CacheMode::Default,
+                None,
+                true
+            ),
+            CacheDecision::Network {
+                stale_fallback: None
+            }
+        ));
+        assert!(matches!(
+            decide(
+                &mut cache,
+                "https://e.com/plain",
+                NOW + 10,
+                CacheMode::OnlyIfCached,
+                None,
+                true
+            ),
+            CacheDecision::OnlyIfCachedMiss
+        ));
+        // HEAD refreshes freshness/headers, keeps the body.
+        assert!(cache.head_update(
+            "https://e.com/plain",
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=600"),
+                ("ETag", "\"new\""),
+                ("X-Rev", "2")
+            ]),
+            NOW + 5000
+        ));
+        match decide(
+            &mut cache,
+            "https://e.com/plain",
+            NOW + 5010,
+            CacheMode::Default,
+            None,
+            false,
+        ) {
+            CacheDecision::Serve {
+                entry,
+                stale: false,
+                ..
+            } => {
+                assert_eq!(entry.body, b"plain");
+                assert_eq!(entry.etag.as_deref(), Some("\"new\""));
+                assert_eq!(entry.header("x-rev"), Some("2"));
+            }
+            other => panic!("expected fresh serve after HEAD, got {other:?}"),
+        }
+        // HEAD no-store removes; HEAD on a miss creates nothing;
+        // error HEAD leaves the entry alone.
+        assert!(!cache.head_update("https://e.com/plain", 500, &headers(&[]), NOW + 5020));
+        assert!(cache.head_update(
+            "https://e.com/plain",
+            200,
+            &headers(&[("Cache-Control", "no-store")]),
+            NOW + 5030
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/plain", NOW + 5031),
+            CacheLookup::Miss
+        ));
+        assert!(!cache.head_update(
+            "https://e.com/never",
+            200,
+            &headers(&[("Cache-Control", "max-age=600")]),
+            NOW
+        ));
+    }
+
+    #[test]
+    fn cache_entry_v2_tail_roundtrip_and_v1_compat() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        assert!(cache.store(
+            "https://e.com/v2",
+            200,
+            &headers(&[(
+                "Cache-Control",
+                "max-age=10, stale-while-revalidate=60, stale-if-error=120, public"
+            )]),
+            b"body",
+            NOW,
+            false
+        ));
+        let entry = match cache.lookup("https://e.com/v2", NOW) {
+            CacheLookup::Fresh(e) => e,
+            other => panic!("{other:?}"),
+        };
+        let decoded = decode_entry(&encode_entry(&entry)).expect("v2 decode");
+        assert_eq!(decoded.stale_while_revalidate, Some(60));
+        assert_eq!(decoded.stale_if_error, Some(120));
+        assert!(decoded.authorized_reuse);
+        // Truncating the v2 tail yields a v1 entry whose fields
+        // are re-derived from the stored headers.
+        let mut bytes = encode_entry(&entry);
+        bytes.truncate(bytes.len() - (8 + 9 + 9 + 3));
+        let v1 = decode_entry(&bytes).expect("v1 decode");
+        assert_eq!(v1.stale_while_revalidate, Some(60));
+        assert_eq!(v1.body, b"body");
+        // Warning header on stale serves.
+        let warned = entry.with_stale_warning(true);
+        assert_eq!(
+            warned.header("warning"),
+            Some("111 - \"Revalidation Failed\"")
+        );
     }
 }

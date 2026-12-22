@@ -7,6 +7,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: HTTP cache directives depth (2026-12-22)
+- **RFC 5861 stale windows, request directives and fetch()
+  cache modes are real** (AI-assisted, Roshan-directed):
+  `stale-while-revalidate` serves stale (`Warning: 110`) then
+  revalidates synchronously before returning (fetch is
+  synchronous; no background thread), `stale-if-error`
+  rescues transport failures and 500/502/503/504
+  (`Warning: 111`, never masking a 4xx), both forbidden by
+  `must-revalidate`/response `no-cache`. Request
+  `Cache-Control` (`no-store`/`no-cache`/`max-age`/
+  `max-stale`/`min-fresh`/`only-if-cached`, legacy
+  `Pragma: no-cache`) and fetch() `cache:` modes
+  (`default`/`no-store`/`reload`/`no-cache`/`force-cache`/
+  `only-if-cached`) are wired end to end; GET/HEAD fetch()
+  now uses the HTTP cache. Authorized responses store/reuse
+  only under the RFC 9111 section 3.5 exceptions
+  (`public`/`s-maxage`/`must-revalidate`), fresh `immutable`
+  entries survive reload, HEAD updates/removes the stored
+  GET entry, and the cache-entry disk format gained a v2
+  tail (v1 entries still load). Honest limits: no async
+  background revalidation, no multi-variant `Vary`, no `Age`
+  synthesis on hits, no real-Windows proof (retest owed).
+
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
   folder rows were rebuilt per navigation by re-normalizing

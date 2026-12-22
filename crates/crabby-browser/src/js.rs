@@ -17570,6 +17570,8 @@ impl<'d> Interp<'d> {
                             credentials: CredentialsMode::Omit,
                             referrer_url: referrer_url.clone(),
                             referrer_policy: Some(referrer_policy),
+                            // Preflights are never cached.
+                            cache: crate::netstate::CacheMode::NoStore,
                         };
                         match fetch_api(&url, &document_url, &preflight) {
                             Ok(fetched) if (200..300).contains(&fetched.status) => {
@@ -17609,6 +17611,7 @@ impl<'d> Interp<'d> {
                     credentials,
                     referrer_url,
                     referrer_policy: Some(referrer_policy),
+                    cache: crate::netstate::CacheMode::parse(&cache).unwrap_or_default(),
                 };
                 match fetch_api(&url, &document_url, &request) {
                     Ok(fetched) => {

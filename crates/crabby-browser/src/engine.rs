@@ -74,10 +74,13 @@
 //! JS `fetch()` ([`fetch_api`]) carries a real request init:
 //! method, custom headers (forbidden hop-by-hop/identity headers
 //! refused), string/`URLSearchParams`/`FormData` bodies, and
-//! `redirect: follow|manual|error`; the `Response` exposes
-//! status/statusText/headers and resolves (not rejects) on
-//! non-2xx, as in browsers. Fetch-API requests bypass the HTTP
-//! cache (custom headers make cache reuse unsafe here).
+//! `redirect: follow|manual|error` and `cache:` modes; the
+//! `Response` exposes status/statusText/headers and resolves
+//! (not rejects) on non-2xx, as in browsers. GET/HEAD
+//! Fetch-API requests use the HTTP cache like navigations
+//! (request `Cache-Control`, RFC 5861 stale windows and the
+//! authorized-reuse exceptions all apply; ranged, conditional
+//! and body-carrying requests bypass reuse).
 //!
 //! Cookies and the HTTP cache live in [`crate::netstate`] and are
 //! wired into fetch: `Set-Cookie` is stored (including on
@@ -15694,6 +15697,7 @@ fn redirect_next_request(status: u16, request: &HttpRequest, cross_origin: bool)
         get.credentials = request.credentials;
         get.referrer_url = request.referrer_url.clone();
         get.referrer_policy = request.referrer_policy;
+        get.cache = request.cache;
         get
     } else {
         request.clone()
@@ -16182,6 +16186,9 @@ pub struct HttpRequest {
     /// Explicit referrer policy (fetch() `referrerPolicy`
     /// init, form document). `None` uses the context's.
     pub referrer_policy: Option<ReferrerPolicy>,
+    /// fetch() cache mode; navigations/subresources use the
+    /// default (normal HTTP cache behaviour).
+    pub cache: crate::netstate::CacheMode,
 }
 
 impl HttpRequest {
@@ -16196,6 +16203,7 @@ impl HttpRequest {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -16209,6 +16217,7 @@ impl HttpRequest {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         }
     }
     /// Ranged GET for download resume (Leap-19): `Range:
@@ -17444,24 +17453,56 @@ fn fetch_http_via_ctx(
         }
     }
 
-    // HTTP cache: fresh GET entries never touch the network;
-    // stale ones revalidate with their validators.
-    let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
-    // Fetch-API requests bypass the cache: custom headers/body
-    // make a stored GET response the wrong answer. Ranged
-    // GETs bypass too (Leap-19): a fresh full-body cache hit
-    // is not a 206, and revalidation validators must not
-    // fight If-Range. Authorized GETs bypass as well (RFC 9111
-    // 3.5): a stored response must not be replayed to a request
-    // carrying Authorization, and its validators must not be
-    // sent either. (This used to pass `false` for
-    // request_had_authorization at store time, caching
-    // authorized responses for later unauthenticated reuse.)
+    // HTTP cache decision (netstate::HttpCache::decide):
+    // fresh entries never touch the network, stale ones
+    // revalidate with their validators, RFC 5861 stale
+    // windows and fetch() cache modes / request directives
+    // are all honored there. Ranged GETs bypass reuse
+    // (Leap-19: a fresh full-body hit is not a 206, and
+    // validators must not fight If-Range), as do requests
+    // carrying their own conditionals or a body. Authorized
+    // requests only reuse section 3.5-marked responses.
     let authorized = request_has_authorization(request);
-    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() && !authorized {
-        let lookup = lock_net().cache.lookup(url, now);
-        match lookup {
-            crate::netstate::CacheLookup::Fresh(entry) => {
+    let directives = crate::netstate::RequestCacheDirectives::parse(&request.headers);
+    let may_store = request.cache != crate::netstate::CacheMode::NoStore && !directives.no_store;
+    let has_conditional = request.headers.iter().any(|(name, _)| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "if-none-match" | "if-modified-since" | "if-match" | "if-unmodified-since"
+        )
+    });
+    let cache_eligible = request.is_get_or_head()
+        && request.body.is_empty()
+        && !request.has_range()
+        && !has_conditional;
+    let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
+    if cache_eligible {
+        use crate::netstate::CacheDecision;
+        let decision = lock_net()
+            .cache
+            .decide(url, now, request.cache, &directives, authorized);
+        match decision {
+            CacheDecision::Serve {
+                entry,
+                stale,
+                revalidate_after,
+            } => {
+                let mut warning_failed = false;
+                if revalidate_after {
+                    // stale-while-revalidate: the caller gets
+                    // the stale body; revalidate synchronously
+                    // (fetch is synchronous; no background
+                    // thread) so the next request is fresh.
+                    // Reload mode cannot recurse into SWR.
+                    let mut revalidate = request.clone();
+                    revalidate.cache = crate::netstate::CacheMode::Reload;
+                    revalidate.headers.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("cache-control")
+                            && !name.eq_ignore_ascii_case("pragma")
+                    });
+                    warning_failed =
+                        fetch_http_via_ctx(url, redirects, proxy, kind, &revalidate, ctx).is_err();
+                }
                 // A cached https response's STS header still
                 // counts (browsers process it from cache);
                 // observe_response itself refuses non-https.
@@ -17471,12 +17512,44 @@ fn fetch_http_via_ctx(
                         state.save_hsts();
                     }
                 }
+                let entry = if stale {
+                    entry.with_stale_warning(warning_failed)
+                } else {
+                    entry
+                };
+                let entry = if request.is_get() {
+                    entry
+                } else {
+                    // HEAD from cache: headers only, no body.
+                    let mut head = entry;
+                    head.body = Vec::new();
+                    head
+                };
                 return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
             }
-            crate::netstate::CacheLookup::Stale(entry) => stale_entry = Some(entry),
-            crate::netstate::CacheLookup::Miss => {}
+            CacheDecision::Revalidate { entry } => stale_entry = Some(entry),
+            CacheDecision::Network { stale_fallback } => stale_entry = stale_fallback,
+            CacheDecision::OnlyIfCachedMiss => {
+                return Err(FetchError::Unsupported(
+                    "only-if-cached: no cached response for this URL".into(),
+                ));
+            }
         }
     }
+    // stale-if-error rescue for the network attempt below.
+    let stale_rescue = |status: Option<u16>| -> Option<crate::netstate::CacheEntry> {
+        stale_entry
+            .as_ref()
+            .filter(|e| e.stale_if_error_applies(now, status))
+            .cloned()
+            .map(|e| {
+                let mut e = e.with_stale_warning(true);
+                if !request.is_get() {
+                    e.body = Vec::new(); // HEAD rescue: headers only
+                }
+                e
+            })
+    };
 
     let mut path = parsed.path.clone();
     if let Some(q) = &parsed.query {
@@ -17589,34 +17662,53 @@ fn fetch_http_via_ctx(
     let mut wire = head.into_bytes();
     wire.extend_from_slice(&request.body);
 
-    let raw = if secure {
-        // Existing foundation TLS 1.3 client: system roots,
-        // hostname verification, ALPN http/1.1. No downgrade.
-        let roots = foundation::tls_client::RootStore::system_cached()
-            .map_err(|e| FetchError::Tls(e.to_string()))?;
-        let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
-        config.timeout = Some(FETCH_TIMEOUT);
-        let mut stream = match proxy {
-            Some(proxy) => {
-                let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
-                foundation::tls_client::TlsStream::connect_over(tcp, &parsed.host, &config)
-                    .map_err(|e| FetchError::Tls(e.to_string()))?
+    let raw_result: FetchResult<Vec<u8>> = (|| {
+        if secure {
+            // Existing foundation TLS 1.3 client: system roots,
+            // hostname verification, ALPN http/1.1. No downgrade.
+            let roots = foundation::tls_client::RootStore::system_cached()
+                .map_err(|e| FetchError::Tls(e.to_string()))?;
+            let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
+            config.timeout = Some(FETCH_TIMEOUT);
+            let mut stream = match proxy {
+                Some(proxy) => {
+                    let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
+                    foundation::tls_client::TlsStream::connect_over(tcp, &parsed.host, &config)
+                        .map_err(|e| FetchError::Tls(e.to_string()))?
+                }
+                None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
+                    .map_err(|e| FetchError::Tls(e.to_string()))?,
+            };
+            stream.write_all(&wire).map_err(io_err)?;
+            read_capped(&mut stream, kind)
+        } else {
+            let (connect_host, connect_port) = match proxy {
+                Some(p) => (p.host.as_str(), p.port),
+                None => (parsed.host.as_str(), port),
+            };
+            let mut stream = tcp_connect(connect_host, connect_port)?;
+            stream.write_all(&wire).map_err(io_err)?;
+            read_capped(&mut stream, kind)
+        }
+    })();
+    let raw = match raw_result {
+        Ok(raw) => raw,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
             }
-            None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
-                .map_err(|e| FetchError::Tls(e.to_string()))?,
-        };
-        stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream, kind)?
-    } else {
-        let (connect_host, connect_port) = match proxy {
-            Some(p) => (p.host.as_str(), p.port),
-            None => (parsed.host.as_str(), port),
-        };
-        let mut stream = tcp_connect(connect_host, connect_port)?;
-        stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream, kind)?
+            None => return Err(e),
+        },
     };
-    let response = parse_http_response(&raw)?;
+    let response = match parse_http_response(&raw) {
+        Ok(response) => response,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
+            }
+            None => return Err(e),
+        },
+    };
 
     // HSTS is observed from every https response, redirects
     // included, before status handling (a login redirect
@@ -17651,8 +17743,23 @@ fn fetch_http_via_ctx(
         }
     }
 
-    if response.status == 304 && kind != FetchKind::FetchApi {
+    // stale-if-error: a 500/502/503/504 answer is replaced by
+    // the stale entry inside its window (cookies/HSTS above
+    // still processed, as browsers do). The error response is
+    // not stored over the entry it failed to replace.
+    if let Some(entry) = stale_rescue(Some(response.status)) {
+        return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
+    }
+
+    if response.status == 304 && stale_entry.is_some() {
         if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
+            let entry = if request.is_get() {
+                entry
+            } else {
+                let mut head = entry;
+                head.body = Vec::new();
+                head
+            };
             return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
         }
         return Err(FetchError::Http {
@@ -17683,8 +17790,9 @@ fn fetch_http_via_ctx(
                 // this hop entirely (netstate decides freshness;
                 // temporary 302/303/307 are refused there).
                 if request.is_get()
-                    && kind != FetchKind::FetchApi
+                    && may_store
                     && !request.has_range()
+                    && !has_conditional
                     && crate::netstate::cacheable_status(response.status)
                 {
                     if let Ok(decoded) = decode_response_body(&response) {
@@ -17719,10 +17827,26 @@ fn fetch_http_via_ctx(
     // non-2xx refusal: an explicitly-fresh 404 is cacheable
     // even though this load fails, and the next load must
     // reproduce the failure from cache (cached_entry_result).
-    let response_body = decode_response_body(&response)?;
+    let response_body = match decode_response_body(&response) {
+        Ok(body) => body,
+        Err(e) => match stale_rescue(None) {
+            Some(entry) => {
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx)
+            }
+            None => return Err(e),
+        },
+    };
+    if request.method.eq_ignore_ascii_case("HEAD") && may_store && !authorized {
+        // HEAD updates/removes the stored GET entry; it never
+        // creates one (no body to serve later).
+        lock_net()
+            .cache
+            .head_update(url, response.status, &response.headers, now);
+    }
     if request.is_get()
-        && kind != FetchKind::FetchApi
+        && may_store
         && !request.has_range()
+        && !has_conditional
         && crate::netstate::cacheable_status(response.status)
         && response_body.len() <= MAX_BODY_BYTES
     {
@@ -19577,6 +19701,161 @@ mod tests {
     }
 
     #[test]
+    fn cache_stale_windows_modes_and_head_against_local_server() {
+        use crate::netstate::CacheMode;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let respond = |stream: &mut TcpStream, status: &str, cc: &str, body: &str| {
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n\
+                             Cache-Control: {cc}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            };
+            // 1: /swr first fill, immediately stale but in window.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /swr "));
+            respond(
+                &mut s,
+                "200 OK",
+                "max-age=0, stale-while-revalidate=600",
+                "v1",
+            );
+            // 2: SWR revalidation (caller still got v1).
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /swr "));
+            respond(&mut s, "200 OK", "max-age=600", "v2");
+            // 3: /sie first fill.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /sie "));
+            respond(&mut s, "200 OK", "max-age=0, stale-if-error=600", "good");
+            // 4: /sie refetch fails 503 -> stale rescue.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /sie "));
+            respond(&mut s, "503 Service Unavailable", "no-store", "down");
+            // 5: /mode fill via fetch_api.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /mode "));
+            respond(&mut s, "200 OK", "max-age=600", "m1");
+            // 6: reload bypasses the fresh entry.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /mode "));
+            respond(&mut s, "200 OK", "max-age=600", "m2");
+            // 7: request Cache-Control: no-cache revalidates.
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_request(&mut s);
+            assert!(req.contains("GET /mode "), "{req}");
+            assert!(
+                req.to_ascii_lowercase().contains("cache-control: no-cache"),
+                "{req}"
+            );
+            respond(&mut s, "200 OK", "max-age=600", "m3");
+            // 8: /nostore fill is not stored.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /nostore "));
+            respond(&mut s, "200 OK", "max-age=600", "n1");
+            // 9: /head GET fill, stale with validator.
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("GET /head "));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                  Cache-Control: max-age=0\r\nETag: \"h1\"\r\n\
+                  Content-Length: 4\r\n\r\nhead",
+            )
+            .unwrap();
+            // 10: HEAD refreshes freshness (no body on the wire).
+            let (mut s, _) = listener.accept().unwrap();
+            assert!(read_request(&mut s).contains("HEAD /head "));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                  Cache-Control: max-age=600\r\nETag: \"h1\"\r\n\
+                  Content-Length: 4\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        // SWR: stale v1 served, revalidation refreshes to v2.
+        assert_eq!(fetch(&format!("{base}/swr")).unwrap().body, "v1");
+        let stale = fetch(&format!("{base}/swr")).unwrap();
+        assert_eq!(stale.body, "v1", "SWR serves stale first");
+        assert!(stale.from_cache);
+        assert!(stale
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.starts_with("110")));
+        assert_eq!(fetch(&format!("{base}/swr")).unwrap().body, "v2");
+        // SIE: 503 replaced by stale entry with Warning 111.
+        assert_eq!(fetch(&format!("{base}/sie")).unwrap().body, "good");
+        let rescued = fetch(&format!("{base}/sie")).unwrap();
+        assert_eq!(rescued.body, "good");
+        assert!(rescued.from_cache);
+        assert!(rescued
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.starts_with("111")));
+        // fetch_api cache modes.
+        let mut req = HttpRequest::get();
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m1"
+        );
+        let hit = fetch_api(&format!("{base}/mode"), &base, &req).unwrap();
+        assert_eq!(hit.body, "m1");
+        assert!(hit.from_cache, "fetch() GET uses the HTTP cache");
+        req.cache = CacheMode::Reload;
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m2"
+        );
+        req.cache = CacheMode::Default;
+        req.headers = vec![("Cache-Control".into(), "no-cache".into())];
+        assert_eq!(
+            fetch_api(&format!("{base}/mode"), &base, &req)
+                .unwrap()
+                .body,
+            "m3"
+        );
+        req.headers = Vec::new();
+        req.cache = CacheMode::NoStore;
+        assert_eq!(
+            fetch_api(&format!("{base}/nostore"), &base, &req)
+                .unwrap()
+                .body,
+            "n1"
+        );
+        req.cache = CacheMode::OnlyIfCached;
+        assert!(
+            fetch_api(&format!("{base}/nostore"), &base, &req).is_err(),
+            "no-store response must not be stored"
+        );
+        assert!(
+            fetch_api(&format!("{base}/never"), &base, &req).is_err(),
+            "only-if-cached miss is an error, not a request"
+        );
+        // HEAD update: stale GET entry becomes fresh.
+        assert_eq!(fetch(&format!("{base}/head")).unwrap().body, "head");
+        let mut head = HttpRequest::get();
+        head.method = "HEAD".into();
+        head.cache = CacheMode::Reload;
+        let head_res = fetch_api(&format!("{base}/head"), &base, &head).unwrap();
+        assert_eq!(head_res.status, 200);
+        let after = fetch(&format!("{base}/head")).unwrap();
+        assert_eq!(after.body, "head");
+        assert!(after.from_cache, "HEAD refreshed the GET entry");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn form_post_then_303_redirect_with_cookie() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -19701,6 +19980,7 @@ mod tests {
             credentials: CredentialsMode::SameOrigin,
             referrer_url: None,
             referrer_policy: None,
+            cache: crate::netstate::CacheMode::Default,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),
