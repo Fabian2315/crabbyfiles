@@ -150,6 +150,19 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer PDF info dictionary (2026-12-22, chief lane 1)
+- [ ] Real-producer corpus: PDFs from Acrobat/Chrome/LibreOffice/
+      qpdf (xref streams, object streams, linearized, hybrid)
+      read/edit/strip, then re-opened in a strict reader;
+      Ghostscript 10.02 + poppler pdfinfo verified 2026-12-22,
+      rest still owed
+- [ ] Signed/encrypted real files: refusal wording in Properties
+      dialog; `/ByteRange` text inside a content stream false-
+      positive check
+- [ ] Properties dialog PDF Details tab Light/Dark/Glass +
+      real-Windows/Mac proof; agent `files.properties` on a real
+      profile
+
 ## Explorer file-operations safety (2026-12-20, chief lane1)
 - [ ] Real-Windows/macOS proof: parallel copy/move replace over
       destination symlinks and junctions, staged-replace restore

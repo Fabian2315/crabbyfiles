@@ -7,6 +7,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: PDF info-dictionary editing (2026-12-22)
+- **PDF Title/Author/Subject/Keywords/Year are editable in
+  Properties** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented read-only gap. Core `properties` gains
+  `TagFormat::Pdf`: strict trailer/startxref parsing for
+  classic-xref and xref-stream files, info-dict read
+  (PDFDocEncoding + UTF-16BE, literal/hex strings), and
+  edit/remove/strip as an appended incremental update — original
+  bytes are never touched, unknown info keys are preserved,
+  `/ID` is carried and `/ModDate` stamped, a missing info object
+  is created, no-op edits append nothing, and strip removes the
+  catalog XMP `/Metadata` reference. Encrypted PDFs and signed
+  PDFs refuse with typed errors; Album/Track/Composer (no info
+  equivalent) refuse per-file. Wired through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags`/`strip_metadata`
+  dispatch, so the Properties dialog and agent
+  `files.properties` gain PDF with no catalog change. Honest
+  limits: XMP packet contents are not edited and earlier
+  revisions retain stripped values until a rewrite; verified
+  on spec-built fixtures plus one Ghostscript-produced PDF
+  read back with poppler `pdfinfo` on the VM (broader producer
+  corpus and real-Windows proof still owed).
+
 ### Notes: persisted UI preferences + full Organize paging (2026-12-22)
 - **Sort order and panel state are no longer session-only**
   (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
