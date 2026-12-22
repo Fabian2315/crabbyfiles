@@ -19,6 +19,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   spellings, Unicode and length boundaries, empty names and case
   collisions. All 512 seeded inputs now pass audit, including
   long extensions whose fallback stem must fit the component budget.
+### Terminal: document shipped shortcuts (2026-12-20, #776)
+- **Terminal README keybindings audited against code**: document
+  the default bindings and override format, including
+  fresh-shell reopen/duplicate behavior, active-tab find and
+  secondary-pane closing. State the Windows punctuation-event
+  limitation and the X11 bookmark-key layout verification gap.
 
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
