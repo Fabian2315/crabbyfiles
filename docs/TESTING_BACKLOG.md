@@ -737,6 +737,12 @@ app, the testing still owed before the app can be called done.
       2026-12-22): Excel/LibreOffice recalculation of the `_xlfn.` /
       `COM.MICROSOFT.*` spellings and edge semantics (empty
       delimiter, match_end, blank coercion) against real Excel
+- [ ] REGEXTEST/REGEXEXTRACT/REGEXREPLACE (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the
+      `_xlfn.` / `COM.MICROSOFT.*` spellings and edge semantics
+      (return_mode 2 non-participating groups, empty-match
+      enumeration, occurrence past the match count, replacement
+      `$` refs) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 

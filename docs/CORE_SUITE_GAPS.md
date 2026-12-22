@@ -8,6 +8,20 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets regex functions (2026-12-22, chief lane 4)
+
+- Closed: `REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` were
+  absent (no evaluation, no `_xlfn.`/`COM.MICROSOFT.*`
+  spellings). Now real evaluated functions over a bounded
+  pure-Rust backtracking engine (`regex_funcs.rs`): spill
+  modes for all-matches and capture groups, occurrence and
+  replacement-reference semantics, step budget instead of
+  catastrophic hangs. VM tests only.
+- Still open: lookbehind refused, atomic/possessive parsed
+  as plain/greedy, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry, no real-hardware
+  proof.
+
 ## Notes preferences / Organize reach (2026-12-22, chief lane 5)
 
 - Closed: sort order and panel state were session-only, and

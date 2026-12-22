@@ -86,6 +86,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   than reinterpreted as JIS X 0212, no real-provider
   Japanese mailbox corpus proof yet, Mail real-Windows
   launch retest still owed.
+### Office: Sheets REGEXTEST/REGEXEXTRACT/REGEXREPLACE (2026-12-22)
+- **Excel's regex functions are real evaluated functions**
+  (AI-assisted, Roshan-directed; chief lane 4), previously
+  absent entirely. New bounded pure-Rust backtracking engine
+  (`crates/crabby-office/src/regex_funcs.rs`, no new deps):
+  classes/ranges/POSIX classes, `\d\w\s` + negations,
+  anchors and `\b`, capturing/non-capturing/named groups,
+  alternation, greedy/lazy quantifiers incl. `{n,m}`,
+  backreferences, lookahead, inline `(?i)`/`(?m)`/`(?s)`
+  flags, `\Q...\E`; a hard step budget turns catastrophic
+  patterns into `#VALUE!` instead of a hung recalc.
+  `REGEXTEST(text,pattern,[case_sensitivity])`,
+  `REGEXEXTRACT(text,pattern,[return_mode],[case_sensitivity])`
+  (mode 0 first match broadcasting over array text, mode 1
+  all matches spilling down a column, mode 2 capture groups
+  spilling across a row; no match `#N/A`), and
+  `REGEXREPLACE(text,pattern,replacement,[occurrence],
+  [case_sensitivity])` (occurrence 0 = all, negative counts
+  from the end, `$1`/`$&`/`$$`/`${name}` replacement refs).
+  All three carry `_xlfn.` in .xlsx and `COM.MICROSOFT.*` in
+  .ods and strip back to live functions on import. Honest
+  limits: lookbehind is a compile error (`#VALUE!`), atomic
+  groups parse as plain groups, possessive quantifiers as
+  greedy; Excel/LibreOffice recalculation unverified (testing
+  backlog); no GUI function-picker entry yet.
 
 ### Clipboard proof round 9 + Media playlist tests (2026-12-22)
 - **Clipboard hostile/false-ready depth** (Remy, PR #878,

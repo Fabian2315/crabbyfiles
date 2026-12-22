@@ -5,7 +5,8 @@ pure Rust, no webview, no telemetry. Real document, spreadsheet
 and presentation models (not a viewer): rich-text paragraphs with
 styles/lists/tables, a formula engine with 40+ functions including
 the `*IFS` family, XLOOKUP/XMATCH and
-TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT, and decks with layouts,
+TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT and
+REGEXTEST/REGEXEXTRACT/REGEXREPLACE, and decks with layouts,
 shapes, speaker notes and presenter view.
 
 Formats: imports `.docx` / `.xlsx` / `.pptx` and `.odt` / `.ods` /

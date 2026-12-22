@@ -781,6 +781,7 @@ pub fn is_spill_function(name: &str) -> bool {
             | "CHOOSECOLS"
             | "CHOOSEROWS"
             | "TEXTSPLIT"
+            | "REGEXEXTRACT"
             | "TRANSPOSE"
             | "MODE.MULT"
             | "TREND"
