@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
+- **Checksum verify/create covers SHA-224, BLAKE2b-512 and
+  BLAKE2s-256** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented gap left by the multi-algorithm
+  manifest bundle. Core `checksum` gains the three
+  `ChecksumAlg` variants: SHA-224 by its unique 56-hex length,
+  BLAKE2 by manifest-name hint (`B2SUMS`/`BLAKE2SUMS`/`*.b2`/
+  `*.b2s`, length-checked per line -- unnamed 128/64-hex GNU
+  lines still read as SHA-512/SHA-256, never guessed) and BSD
+  `BLAKE2B512`/`BLAKE2S256` tags; candidates and bare-digest
+  sidecars cover `SHA224SUMS`/`*.sha224`/`*.b2`/`*.b2s`, lookup
+  strongest-first. Foundation gains streaming
+  `Sha224`/`Blake2b512`/`Blake2s256` (existing `sha2`; `blake2
+  =0.11.0` promoted from the argon2 backend already in the
+  tree, no new package, sequential unkeyed mode only --
+  BLAKE2sp tree mode stays own code). Explorer and agent
+  verify pick it up through the existing named-parse path;
+  none of the three counts as weak. Honest limits: create UI
+  still SHA-256 only, and no real-download/`b2sum`-producer
+  corpus proof yet (VM vector tests: FIPS 180-4 / RFC 7693).
+
 ### Clipboard proof round 9 + Media playlist tests (2026-12-22)
 - **Clipboard hostile/false-ready depth** (Remy, PR #878,
   AI-assisted): proof round 9 across bundle/crdtmerge/exchange/
