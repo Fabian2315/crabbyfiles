@@ -838,7 +838,7 @@ fn proof16_zip_7875_uid_wider_than_u32_zero_size() {
 }
 
 #[test]
-fn proof16_zip_asi_sizdev_and_ntfs_zero_times() {
+fn proof16_zip_asi_sizdev_and_ntfs_epoch_times() {
     // ASi regular file carrying a device number.
     let mut rest = Vec::new();
     rest.extend_from_slice(&0o100644u16.to_be_bytes());
@@ -858,11 +858,16 @@ fn proof16_zip_asi_sizdev_and_ntfs_zero_times() {
         "ASi sizdev on regular file audited clean: {:?}",
         audit_zip(&data).findings
     );
-    // NTFS FILETIMEs all zero: an unset claim readers split on.
+    // NTFS FILETIMEs at the 1601 epoch (non-zero but
+    // pre-Unix-epoch): readers clamp/wrap them to unset
+    // or a negative time. (All-zero is the established
+    // unset spelling and stays clean.)
     let mut ntfs_body = vec![0u8; 4];
     ntfs_body.extend_from_slice(&1u16.to_le_bytes());
     ntfs_body.extend_from_slice(&24u16.to_le_bytes());
-    ntfs_body.extend_from_slice(&[0u8; 24]);
+    for _ in 0..3 {
+        ntfs_body.extend_from_slice(&1u64.to_le_bytes());
+    }
     let ntfs = extra16(0x000a, &ntfs_body);
     let data = build_zip16(&Zip16 {
         local_extra: ntfs.clone(),
@@ -871,7 +876,7 @@ fn proof16_zip_asi_sizdev_and_ntfs_zero_times() {
     });
     assert!(
         any_non_info(&audit_zip(&data).findings),
-        "NTFS all-zero FILETIMEs audited clean: {:?}",
+        "NTFS epoch FILETIMEs audited clean: {:?}",
         audit_zip(&data).findings
     );
 }
@@ -1170,7 +1175,8 @@ fn proof16_entry_detail_mode_spellings_convert() {
     for detail in ["mode 100755", "Mode 100755", "mode: 100755", "mode 0100755"] {
         let mut entry = forged_entry(0, "tool", 2);
         entry.detail = detail.into();
-        let doc = doc16(vec![entry]);
+        let mut doc = doc16(vec![entry]);
+        doc.format = ArchiveKind::Core(ArchiveFormat::Tar);
         let warnings = doc.conversion_warnings(&[0]);
         assert!(
             warnings.iter().any(|w| w.contains("executable")),

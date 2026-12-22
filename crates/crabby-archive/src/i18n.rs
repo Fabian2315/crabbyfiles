@@ -84,14 +84,16 @@ impl Locale {
             let mut ok = true;
             let mut seen_script = false;
             let mut seen_region = false;
+            let mut seen_variants: Vec<String> = Vec::new();
             for part in &parts[1..] {
                 if part.len() == 4
                     && part.bytes().all(|b| b.is_ascii_alphabetic())
                     && !seen_script
                     && !seen_region
+                    && seen_variants.is_empty()
                 {
                     seen_script = true;
-                } else if territory_ok(part) && !seen_region {
+                } else if territory_ok(part) && !seen_region && seen_variants.is_empty() {
                     seen_region = true;
                 } else if ((5..=8).contains(&part.len())
                     && part.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -99,7 +101,15 @@ impl Locale {
                         && part.as_bytes()[0].is_ascii_digit()
                         && part.bytes().all(|b| b.is_ascii_alphanumeric()))
                 {
-                    // Variant subtag.
+                    // Variant subtag: BCP 47 order is
+                    // lang[-script][-region][-variant...]
+                    // and a variant may not repeat.
+                    let variant = part.to_ascii_lowercase();
+                    if seen_variants.contains(&variant) {
+                        ok = false;
+                    } else {
+                        seen_variants.push(variant);
+                    }
                 } else {
                     ok = false;
                 }

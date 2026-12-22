@@ -26,9 +26,9 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 17] = [
+const ARCHIVE_EXTS: [&str; 25] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio", "cab",
-    "rpm", "lz4", "ar",
+    "rpm", "lz4", "ar", "jar", "war", "apk", "epub", "txz", "tbz2", "dmg", "img",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -119,7 +119,13 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     }
     // name.<archive-ext>.NNN (7-Zip / generic numeric split)
     if let Some((stem, digits)) = lower.rsplit_once('.') {
-        if digits.len() >= 3 && has_archive_ext(stem) {
+        // The base before the archive extension must be a
+        // name: `.zip.001` is an extension with a volume
+        // suffix, not a split set (as `.part1.rar`).
+        let base_ok = stem
+            .rsplit_once('.')
+            .is_some_and(|(base, _)| !base.is_empty());
+        if digits.len() >= 3 && base_ok && has_archive_ext(stem) {
             if let Some(index) = volume_index(digits) {
                 return Some(SplitVolume {
                     scheme: "numeric (.001)",
@@ -397,19 +403,97 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 // Strong-encryption header extra (0x0017)
                 // is an encryption claim even with bit 6
                 // clear; flag-only counting called it plain.
+                // The extra field must tile exactly: an
+                // overshooting subfield can hide a strong/
+                // AES extra behind it, and a WinZip AES
+                // extra (0x9901) must agree with method 99
+                // in both directions.
+                let extra_claims = |extra: &[u8]| -> Option<(bool, bool)> {
+                    let mut strong_extra = false;
+                    let mut aes_extra = false;
+                    let mut at = 0usize;
+                    while at < extra.len() {
+                        let tag = u16le(extra, at)?;
+                        let len = u16le(extra, at + 2)? as usize;
+                        let body = extra.get(at + 4..at + 4 + len)?;
+                        match tag {
+                            0x0017 => strong_extra = true,
+                            0x9901 => {
+                                if body.len() != 7 || &body[2..4] != b"AE" {
+                                    return None;
+                                }
+                                aes_extra = true;
+                            }
+                            _ => {}
+                        }
+                        at += 4 + len;
+                    }
+                    Some((strong_extra, aes_extra))
+                };
                 {
                     let extra_at = pos + 46 + nl as usize;
-                    let extra_end = extra_at + el as usize;
-                    let mut at = extra_at;
-                    while at + 4 <= extra_end {
-                        let (Some(tag), Some(len)) = (u16le(data, at), u16le(data, at + 2)) else {
-                            break;
-                        };
-                        if tag == 0x0017 && method != 99 {
-                            entry_encrypted = true;
-                            strong = true;
+                    let extra = data.get(extra_at..extra_at + el as usize);
+                    match extra.and_then(extra_claims) {
+                        Some((strong_extra, aes_extra)) => {
+                            if strong_extra && method != 99 {
+                                entry_encrypted = true;
+                                strong = true;
+                            }
+                            if aes_extra && method != 99 {
+                                ok = false;
+                            }
                         }
-                        at += 4 + len as usize;
+                        None => ok = false,
+                    }
+                }
+                // The local header is what streaming readers
+                // honour: its flags/method/encryption extras
+                // must agree with the directory, or the
+                // encryption count is unknown, not plain.
+                {
+                    let local = u32le(data, pos + 42).unwrap_or(0xffff_ffff);
+                    if local != 0xffff_ffff {
+                        let local = local as usize;
+                        let local_head = (
+                            data.get(local..local + 4),
+                            u16le(data, local + 6),
+                            u16le(data, local + 8),
+                            u16le(data, local + 26),
+                            u16le(data, local + 28),
+                        );
+                        match local_head {
+                            (
+                                Some(b"PK\x03\x04"),
+                                Some(local_flags),
+                                Some(local_method),
+                                Some(lnl),
+                                Some(lel),
+                            ) => {
+                                if local_flags != flags || local_method != method {
+                                    ok = false;
+                                }
+                                if local_flags & 0x0040 != 0 && local_method != 99 {
+                                    strong = true;
+                                }
+                                let extra_at = local + 30 + lnl as usize;
+                                let extra = data.get(extra_at..extra_at + lel as usize);
+                                match extra.and_then(extra_claims) {
+                                    Some((strong_extra, aes_extra)) => {
+                                        if strong_extra && method != 99 {
+                                            strong = true;
+                                            if !entry_encrypted {
+                                                ok = false;
+                                            }
+                                        }
+                                        if aes_extra && method != 99 {
+                                            ok = false;
+                                        }
+                                    }
+                                    None => ok = false,
+                                }
+                            }
+                            _ => ok = false,
+                        }
                     }
                 }
                 if entry_encrypted {
@@ -670,7 +754,12 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
                 probe.pax_headers += 1;
                 variant = TarVariant::Pax;
             }
-            b'L' | b'K' | b'N' => probe.gnu_longnames += 1,
+            b'L' | b'K' | b'N' => {
+                probe.gnu_longnames += 1;
+                if variant != TarVariant::Pax {
+                    variant = TarVariant::Gnu;
+                }
+            }
             b'S' => probe.sparse_entries += 1,
             _ => {}
         }
@@ -894,6 +983,7 @@ impl ArchiveProbe {
             .as_ref()
             .is_some_and(|z| z.multi_disk || z.disk_number != 0)
             || self.split.is_some()
+            || self.container == Some("thin ar (external members)")
     }
 
     /// Short suffix for the status bar, empty when nothing notable.
@@ -903,8 +993,31 @@ impl ArchiveProbe {
             if z.zip64 {
                 parts.push("ZIP64".to_string());
             }
-            if z.multi_disk {
+            if z.multi_disk || z.disk_number != 0 {
                 parts.push(format!("multi-disk (disk {})", z.disk_number as u64 + 1));
+            }
+            // Geometry/flag contradictions a real probe
+            // cannot produce: counts past the walk cap
+            // quoted as walked, entries with no directory,
+            // classic-range values without ZIP64, a
+            // comment longer than the EOCD field, strong
+            // encryption beside zero encrypted entries,
+            // AES/encrypted presence disagreeing.
+            let zip_inconsistent = (z.entries_total > MAX_PROBE_CD_ENTRIES
+                && z.encrypted_entries.is_some())
+                || (z.entries_total > 0
+                    && z.central_dir_size == 0
+                    && z.encrypted_entries.is_some())
+                || z.comment_len > 0xffff
+                || (!z.zip64
+                    && (z.entries_total > 0xffff
+                        || z.central_dir_size > 0xffff_ffff
+                        || z.central_dir_offset > 0xffff_ffff
+                        || z.disk_number > 0xffff))
+                || (z.strong_encryption && z.encrypted_entries == Some(0))
+                || z.aes_entries.is_none() != z.encrypted_entries.is_none();
+            if zip_inconsistent {
+                parts.push("inconsistent ZIP probe".to_string());
             }
             if z.strong_encryption {
                 parts.push("strong encryption".to_string());
@@ -912,11 +1025,12 @@ impl ArchiveProbe {
             if z.directory_disagreement {
                 parts.push("ZIP directory disagreement".to_string());
             }
-            let encrypted_consistent = z.encrypted_entries.is_some_and(|n| {
-                !z.strong_encryption_unknown
-                    && n as u64 <= z.entries_total
-                    && z.aes_entries.is_none_or(|aes| aes <= n)
-            });
+            let encrypted_consistent = !zip_inconsistent
+                && z.encrypted_entries.is_some_and(|n| {
+                    !z.strong_encryption_unknown
+                        && n as u64 <= z.entries_total
+                        && z.aes_entries.is_none_or(|aes| aes <= n)
+                });
             if z.encrypted_entries.is_none() || !encrypted_consistent {
                 parts.push("encryption unknown".to_string());
             }
@@ -930,10 +1044,22 @@ impl ArchiveProbe {
             }
         }
         if let Some(s) = &self.split {
-            parts.push(match s.index {
-                Some(i) => format!("split volume {i}"),
-                None => "split volume".to_string(),
-            });
+            // Index 0, is_first contradicting the index, an
+            // empty base/scheme: no real detection produces
+            // these, and quoting them plainly is false-ready.
+            let split_inconsistent = s.index == Some(0)
+                || s.base_name.is_empty()
+                || s.scheme.is_empty()
+                || (s.is_first && s.index.is_some_and(|i| i != 1))
+                || (!s.is_first && s.index == Some(1));
+            if split_inconsistent {
+                parts.push("inconsistent split volume".to_string());
+            } else {
+                parts.push(match s.index {
+                    Some(i) => format!("split volume {i}"),
+                    None => "split volume".to_string(),
+                });
+            }
         }
         if let Some(c) = self.container {
             // Public field: never embed it raw in a
@@ -942,46 +1068,105 @@ impl ArchiveProbe {
         }
         if let Some(t) = &self.tar {
             parts.push(t.variant.label().to_string());
-            if t.malformed_pax_headers > 0 {
-                parts.push(format!(
-                    "{} malformed pax header(s)",
-                    t.malformed_pax_headers
-                ));
-            }
-            if t.bad_checksums > 0 {
-                parts.push(format!("{} bad header checksum(s)", t.bad_checksums));
-            }
-            if t.truncated {
-                parts.push("truncated".to_string());
-            }
-            if t.scan_capped {
-                parts.push("header scan capped".to_string());
-            }
-            if t.trailing_nonzero_bytes > 0 {
-                parts.push("data after end-of-archive marker".to_string());
-            }
-            if t.missing_end_marker || t.short_end_marker {
-                parts.push("missing/short end-of-archive marker".to_string());
-            }
-            if t.bad_magic_headers > 0 {
-                parts.push("bad tar header magic/version".to_string());
-            }
-            if t.sparse_entries > 0 {
-                parts.push(format!(
-                    "{} sparse entr{}",
-                    t.sparse_entries,
-                    if t.sparse_entries == 1 { "y" } else { "ies" }
-                ));
-            }
-            if t.dangling_overrides > 0 {
-                parts.push("dangling pax/GNU override".to_string());
+            // Counts a real bounded walk cannot produce
+            // (subsets past the headers scanned, dangling
+            // past one, capped scan not at the cap, pax
+            // variant with no pax headers, both end-marker
+            // shapes at once) are not quoted as facts.
+            let tar_inconsistent = t.malformed_pax_headers > t.pax_headers
+                || t.pax_headers > t.headers_scanned
+                || t.gnu_longnames > t.headers_scanned
+                || t.sparse_entries > t.headers_scanned
+                || t.bad_magic_headers > t.headers_scanned
+                || t.bad_checksums > t.headers_scanned + 1
+                || t.dangling_overrides > 1
+                || (t.scan_capped && t.headers_scanned != MAX_PROBE_TAR_HEADERS)
+                || (t.missing_end_marker && t.short_end_marker)
+                || (t.variant == TarVariant::Pax && t.pax_headers == 0);
+            if tar_inconsistent {
+                parts.push("inconsistent tar probe".to_string());
+            } else {
+                if t.malformed_pax_headers > 0 {
+                    parts.push(format!(
+                        "{} malformed pax header(s)",
+                        t.malformed_pax_headers
+                    ));
+                }
+                if t.bad_checksums > 0 {
+                    parts.push(format!("{} bad header checksum(s)", t.bad_checksums));
+                }
+                if t.truncated {
+                    parts.push("truncated".to_string());
+                }
+                if t.scan_capped {
+                    parts.push("header scan capped".to_string());
+                }
+                if t.trailing_nonzero_bytes > 0 {
+                    parts.push("data after end-of-archive marker".to_string());
+                }
+                if t.missing_end_marker || t.short_end_marker {
+                    parts.push("missing/short end-of-archive marker".to_string());
+                }
+                if t.bad_magic_headers > 0 {
+                    parts.push("bad tar header magic/version".to_string());
+                }
+                if t.sparse_entries > 0 {
+                    parts.push(format!(
+                        "{} sparse entr{}",
+                        t.sparse_entries,
+                        if t.sparse_entries == 1 { "y" } else { "ies" }
+                    ));
+                }
+                if t.dangling_overrides > 0 {
+                    parts.push("dangling pax/GNU override".to_string());
+                }
+                if t.gnu_longnames > 0 {
+                    parts.push(format!(
+                        "{} GNU longname/longlink header(s)",
+                        t.gnu_longnames
+                    ));
+                }
             }
         }
         if let Some(g) = &self.gzip {
-            if let Some(name) = &g.original_name {
-                if crate::unsafe_entry_name(name) {
-                    parts.push("gzip unsafe original name".to_string());
+            // Summary parity with probe_archive/strict
+            // audit: a forged/restored probe must not read
+            // clean beside findings derivation would warn.
+            match &g.original_name {
+                Some(name) if name.is_empty() => parts.push("gzip empty original name".to_string()),
+                Some(name) if crate::unsafe_entry_name(name) => {
+                    parts.push("gzip unsafe original name".to_string())
                 }
+                Some(name) if name.contains(['/', '\\']) => {
+                    parts.push("gzip original name with directory components".to_string())
+                }
+                Some(name) if crate::analysis::windows_hostile_name(name) => {
+                    parts.push("gzip Windows-hostile original name".to_string())
+                }
+                _ => {}
+            }
+            if g.name_encoding_unknown {
+                parts.push("gzip original name encoding unknown".to_string());
+            }
+            match &g.comment {
+                Some(comment) if comment.is_empty() => parts.push("gzip empty comment".to_string()),
+                Some(comment)
+                    if comment
+                        .chars()
+                        .any(|c| c.is_control() || crate::is_invisible_format(c)) =>
+                {
+                    parts.push("gzip comment with control/format characters".to_string())
+                }
+                _ => {}
+            }
+            if g.comment_encoding_unknown {
+                parts.push("gzip comment encoding unknown".to_string());
+            }
+            if g.mtime_unix > i32::MAX as u32 {
+                parts.push("gzip MTIME past signed 32-bit boundary".to_string());
+            }
+            if (19..=254).contains(&g.os_byte) {
+                parts.push("gzip unassigned OS id".to_string());
             }
         }
         // Warnings are findings, not decoration: a summary
@@ -1150,7 +1335,122 @@ fn smuggled_zip_local(data: &[u8], z: &ZipProbe) -> Option<(usize, String)> {
     if cursor < cd_start {
         regions.push((cursor, cd_start));
     }
-    smuggled_local_in(data, &regions, cd_start)
+    if let Some(found) = smuggled_local_in(data, &regions, cd_start) {
+        return Some(found);
+    }
+    // Between the central directory's end and the EOCD
+    // (ZIP64 record/locator aside) no local entry may
+    // hide either: streaming readers extract it, the
+    // directory never names it. An empty directory at
+    // offset 0 makes the whole prefix that gap.
+    let gap_end = find_eocd(data).unwrap_or(data.len());
+    if pos < gap_end {
+        return smuggled_local_in(data, &[(pos, gap_end)], data.len());
+    }
+    None
+}
+
+/// A method-99 entry without a well-formed WinZip AES
+/// extra, or an AES extra on a non-AES method: the
+/// directory claim cannot be decrypted as described.
+fn zip_aes_extra_mismatch(data: &[u8], z: &ZipProbe) -> bool {
+    if z.multi_disk || z.entries_total > MAX_PROBE_CD_ENTRIES {
+        return false;
+    }
+    let Ok(mut pos) = usize::try_from(z.central_dir_offset) else {
+        return false;
+    };
+    for _ in 0..z.entries_total {
+        if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+            return false;
+        }
+        let (Some(method), Some(nl), Some(el), Some(cl)) = (
+            u16le(data, pos + 10),
+            u16le(data, pos + 28),
+            u16le(data, pos + 30),
+            u16le(data, pos + 32),
+        ) else {
+            return false;
+        };
+        let extra_at = pos + 46 + nl as usize;
+        let Some(extra) = data.get(extra_at..extra_at + el as usize) else {
+            return false;
+        };
+        let mut aes_extra = false;
+        let mut at = 0usize;
+        while at + 4 <= extra.len() {
+            let (Some(tag), Some(len)) = (u16le(extra, at), u16le(extra, at + 2)) else {
+                break;
+            };
+            let len = len as usize;
+            if tag == 0x9901 {
+                aes_extra = extra
+                    .get(at + 4..at + 4 + len)
+                    .is_some_and(|body| body.len() == 7 && &body[2..4] == b"AE");
+                if !aes_extra {
+                    return true;
+                }
+            }
+            at += 4 + len;
+        }
+        if aes_extra != (method == 99) {
+            return true;
+        }
+        let Some(next) = pos.checked_add(46 + nl as usize + el as usize + cl as usize) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
+/// A GNU longname/longlink body naming a hostile
+/// destination/target (bounded walk; a header whose
+/// checksum or extent cannot be trusted stops it).
+fn tar_hostile_longname(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    for _ in 0..MAX_PROBE_TAR_HEADERS {
+        let Some(block) = data.get(pos..pos + 512) else {
+            return false;
+        };
+        if block.iter().all(|&b| b == 0) || !tar_checksum_ok(block) {
+            return false;
+        }
+        let Some(size) = tar_octal(&block[124..136]) else {
+            return false;
+        };
+        let body_at = pos + 512;
+        let Some(body) = data.get(body_at..body_at.saturating_add(size as usize)) else {
+            return false;
+        };
+        if matches!(block[156], b'L' | b'K' | b'N') {
+            let text = body.split(|&b| b == 0).next().unwrap_or(body);
+            let embedded = body[text.len()..].iter().any(|&b| b != 0);
+            let hostile = embedded || std::str::from_utf8(text).is_err() || {
+                let text = String::from_utf8_lossy(text);
+                if block[156] == b'K' {
+                    crate::classify_link_target("a", Some("symlink"), &text).escapes()
+                } else {
+                    crate::unsafe_entry_name(&text) || crate::analysis::windows_hostile_name(&text)
+                }
+            };
+            if hostile {
+                return true;
+            }
+        }
+        let padded = size.div_ceil(512).saturating_mul(512);
+        let Some(next) = (pos as u64)
+            .checked_add(512)
+            .and_then(|p| p.checked_add(padded))
+        else {
+            return false;
+        };
+        if next > data.len() as u64 {
+            return false;
+        }
+        pos = next as usize;
+    }
+    false
 }
 
 /// Probe `data` under display name `file_name` (the name is only
@@ -1175,18 +1475,6 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
     // the tar verdict: probe tar whenever the first block
     // is a plausible tar header, ZIP finding or not.
     probe.tar = probe_tar(data);
-    if probe.zip.is_some() && probe.tar.is_some() {
-        probe.warnings.push(
-            "both a ZIP end-of-directory and a TAR header are present;              the file is ambiguous/forged and neither verdict is clean"
-                .into(),
-        );
-        if let Some(z) = &mut probe.zip {
-            z.directory_disagreement = true;
-            z.encrypted_entries = None;
-            z.aes_entries = None;
-            z.strong_encryption_unknown = true;
-        }
-    }
     probe.gzip = probe_gzip(data);
     probe.container = if crabby_core::deb::is_deb(data) {
         Some("DEB package")
@@ -1214,6 +1502,32 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             "thin ar archive: members are external files and cannot be listed from this image"
                 .into(),
         );
+    }
+    // Mutually exclusive format claims (ZIP+TAR, ar+ZIP,
+    // gzip+container, ...): the file is a polyglot and
+    // neither verdict is clean, whatever pair it is.
+    {
+        let claims = [
+            probe.zip.is_some(),
+            probe.tar.is_some(),
+            probe.gzip.is_some(),
+            probe.container.is_some(),
+        ]
+        .iter()
+        .filter(|c| **c)
+        .count();
+        if claims > 1 {
+            probe.warnings.push(
+                "multiple archive formats claim this file; it is ambiguous/forged and no verdict is clean"
+                    .into(),
+            );
+            if let Some(z) = &mut probe.zip {
+                z.directory_disagreement = true;
+                z.encrypted_entries = None;
+                z.aes_entries = None;
+                z.strong_encryption_unknown = true;
+            }
+        }
     }
 
     // Package honesty at probe time (before listing): scripts
@@ -1257,16 +1571,21 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         }
     }
     if probe.container == Some("Microsoft Cabinet") {
-        if let Ok(listed) = crabby_core::cab::list_cab(data) {
-            let list_only = listed
-                .iter()
-                .filter(|e| e.unsupported_reason().is_some())
-                .count();
-            if list_only > 0 {
-                probe.warnings.push(format!(
+        match crabby_core::cab::list_cab(data) {
+            Err(e) => probe
+                .warnings
+                .push(format!("cabinet metadata unreadable: {e}")),
+            Ok(listed) => {
+                let list_only = listed
+                    .iter()
+                    .filter(|e| e.unsupported_reason().is_some())
+                    .count();
+                if list_only > 0 {
+                    probe.warnings.push(format!(
                     "{list_only} cabinet entr{} list only (Quantum/LZX or continued across cabinets)",
                     if list_only == 1 { "y" } else { "ies" }
                 ));
+                }
             }
         }
     }
@@ -1445,6 +1764,46 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 .push("gzip stored comment is not valid UTF-8".into());
         }
     }
+    if let Some(g) = &probe.gzip {
+        // Header fields strict audit judges are probe
+        // facts too: empty extra, undefined XFL, unassigned
+        // OS id, MTIME past the signed boundary.
+        if data.get(3).is_some_and(|flags| flags & 0x04 != 0) && u16le(data, 10) == Some(0) {
+            probe
+                .warnings
+                .push("gzip FEXTRA flag set but the extra field is empty".into());
+        }
+        if data.get(8).is_some_and(|xfl| !matches!(xfl, 0 | 2 | 4)) {
+            probe.warnings.push("gzip undefined XFL value".into());
+        }
+        if (19..=254).contains(&g.os_byte) {
+            probe.warnings.push("gzip unassigned OS id".into());
+        }
+        if g.mtime_unix > i32::MAX as u32 {
+            probe
+                .warnings
+                .push("gzip MTIME is past the signed 32-bit boundary".into());
+        }
+    }
+    if let Some(z) = &probe.zip {
+        if zip_aes_extra_mismatch(data, z) {
+            probe
+                .warnings
+                .push("WinZip AES extra missing/malformed for the directory method claim".into());
+        }
+    }
+    if probe.tar.is_some() {
+        if tar_hostile_longname(data) {
+            probe
+                .warnings
+                .push("GNU longname/longlink header names a hostile destination/target".into());
+        }
+        if data.len() >= 512 && data[..100].iter().all(|&b| b == 0) {
+            probe
+                .warnings
+                .push("tar header with an empty entry name".into());
+        }
+    }
     // Recognized-but-truncated/invalid shapes are named,
     // not silent: a bare magic with no readable structure
     // is not a clean empty archive.
@@ -1478,6 +1837,58 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         probe
             .warnings
             .push("ar signature with no members: empty or truncated archive".into());
+    }
+    if (data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n")) && data.len() > 8 {
+        // Walk member extents: a partial header/body is a
+        // truncated archive, not a clean container label.
+        let mut pos = 8usize;
+        let mut truncated = false;
+        while pos < data.len() {
+            let Some(header) = data.get(pos..pos + 60) else {
+                truncated = true;
+                break;
+            };
+            if &header[58..60] != b"`\n" {
+                truncated = true;
+                break;
+            }
+            let size_text = String::from_utf8_lossy(&header[48..58]);
+            let Ok(size) = size_text.trim_matches(' ').parse::<usize>() else {
+                truncated = true;
+                break;
+            };
+            let Some(next) = pos
+                .checked_add(60)
+                .and_then(|p| p.checked_add(size))
+                .map(|p| p + (size % 2))
+            else {
+                truncated = true;
+                break;
+            };
+            if next > data.len() {
+                truncated = true;
+                break;
+            }
+            pos = next;
+        }
+        if truncated {
+            probe
+                .warnings
+                .push("ar member table is truncated or malformed".into());
+        }
+    }
+    if data.len() < 512
+        && data.len() >= 263
+        && (&data[257..263] == b"ustar\0" || &data[257..263] == b"ustar ")
+    {
+        probe
+            .warnings
+            .push("tar magic present but the header block is truncated".into());
+    }
+    if (512..1024).contains(&data.len()) && data.iter().all(|&b| b == 0) {
+        probe
+            .warnings
+            .push("single zero block: tar end-of-archive marker is short".into());
     }
     if let Some(t) = &probe.tar {
         if t.dangling_overrides > 0 {
