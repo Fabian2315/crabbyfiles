@@ -371,6 +371,14 @@ pub use imap_shared::{
     MAX_ACL_IDENTIFIER_BYTES, MAX_LISTRIGHTS_GROUPS, MAX_METADATA_ENTRIES, MAX_METADATA_NAME_BYTES,
     MAX_METADATA_VALUE_BYTES, MAX_NAMESPACES_PER_GROUP, MAX_NAMESPACE_EXTENSIONS,
 };
+pub mod imap_notify;
+pub use imap_notify::{
+    parse_notification, NotifyEvent, NotifyEventKind, NotifyFilter, NotifyGroup,
+    NotifyNotification, NotifyRequest, NotifySetOutcome, MAX_NOTIFICATION_LINE_BYTES,
+    MAX_NOTIFY_EVENTS_PER_GROUP, MAX_NOTIFY_FETCH_ATTS, MAX_NOTIFY_FETCH_ATT_BYTES,
+    MAX_NOTIFY_GROUPS, MAX_NOTIFY_INITIAL_NOTIFICATIONS, MAX_NOTIFY_MAILBOXES,
+    MAX_NOTIFY_MAILBOX_BYTES,
+};
 pub mod itip_queue;
 pub use itip_queue::{
     handoff_counts, handoff_file_name, parse_itip_handoff, queue_itip_reply, scan_handoff_inbox,

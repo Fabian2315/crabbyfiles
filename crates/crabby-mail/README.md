@@ -750,3 +750,27 @@ name: an unadvertised extension is refused locally with
 protocol layer only -- sync/GUI still use `BODY.PEEK`
 re-fetch and single APPEND, no URLAUTH (RFC 4467) minting,
 no real-server proof yet.
+
+## IMAP NOTIFY push notifications (2026-12-22)
+`src/imap_notify.rs`: RFC 5465 NOTIFY, previously zero
+code (push was IDLE on the selected folder plus polling
+every other folder). Subscription model over the
+`selected` / `selected-delayed` / `personal` /
+`subscribed` / `subtree` / `mailboxes` filters with all
+eight RFC events plus vendor events preserved by name,
+validated `MessageNew`/`FlagChange` fetch-attribute
+lists (UID required, `BODY[...]` sections bounded),
+`STATUS` initial-status request, duplicate/conflict
+refusals by name and an explicit opt-in `normalized()`
+dedupe. `notify_set` returns the initial untagged
+notifications parsed; `parse_notification` types
+`NOTIFICATIONOVERFLOW`, EXISTS/RECENT/EXPUNGE, VANISHED,
+FETCH (UID/FLAGS/MODSEQ extracted, other items
+preserved), LIST, STATUS, and METADATA lines, unknown
+lines preserved verbatim, hostile lines refused by
+name. Capability-gated on `NOTIFY` (unadvertised =
+refused locally, nothing sent). Honest limits: protocol
+layer only — sync/GUI still IDLE+poll (no NOTIFY-driven
+resync wiring or GUI surface yet), notifications during
+other commands are not routed out of the command loop,
+and real Cyrus/Dovecot/Gmail proof is still owed.
