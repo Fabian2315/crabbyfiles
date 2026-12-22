@@ -127,6 +127,17 @@
 //! order, popup session bounds, options focus-existing,
 //! side-panel options/behavior, toolbar pinning with bounded
 //! persistence); it renders and executes nothing.
+//! [`extension_menus`] is the
+//! context-menu + keyboard-command backing model
+//! (`chrome.contextMenus` / `chrome.commands`): per-extension
+//! menu registry with parent trees, context/URL-pattern
+//! filtering, render-plan grouping and `%s` substitution,
+//! click dispatch with full `OnClickData`, shortcut
+//! parsing/validation, suggested-key assignment with
+//! cross-extension conflict detection and user remaps,
+//! `commands.getAll` shaping, and bounded persistence; it
+//! draws no native menu, installs no key listener, and
+//! executes no extension code.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -173,6 +184,7 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_background;
+pub mod extension_menus;
 pub mod extension_api;
 pub mod extension_action;
 pub mod extension_package;
@@ -315,6 +327,14 @@ pub use extension_action::{
     MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
     MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
     POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
+};
+pub use extension_menus::{
+    parse_shortcut, substitute_title, CommandDispatch, CommandInfo, CommandRegistry,
+    CommandRoute, ExtensionMenus, MenuClickDispatch, MenuClickRoute, MenuContext, MenuCreate,
+    MenuItem, MenuItemType, MenuRegistry, MenuRenderEntry, MenuUpdate, OnClickData, RightClick,
+    Shortcut, ShortcutDiagnostic, ShortcutPlatform, MAX_MENU_DEPTH, MAX_MENU_EXTENSIONS,
+    MAX_MENU_ID_CHARS, MAX_MENU_ITEMS_PER_EXTENSION, MAX_MENU_STATE_BYTES, MAX_MENU_TITLE_CHARS,
+    MAX_MENU_URL_PATTERNS, MAX_SELECTION_TEXT_CHARS, MAX_SUGGESTED_SHORTCUTS,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,

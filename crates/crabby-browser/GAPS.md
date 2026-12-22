@@ -402,8 +402,27 @@ what is real today; this file is the owed list.
   those icons carry unknown size). Still owed on this
   surface: shell rendering of toolbar buttons/popups/
   options/side panels (Light/Dark/Glass), executing those
-  pages, `setIcon` imageData, context-menu/command
-  surfaces, and the `chrome.*` dispatch into the model.
+  pages, `setIcon` imageData, and the `chrome.*` dispatch
+  into the model. The context-menu/command backing model
+  landed 2026-12-22 (`src/extension_menus.rs`):
+  per-extension `contextMenus` registry (create/update/
+  remove/removeAll, normal/checkbox/radio/separator, parent
+  trees with cycle/depth refusal, contexts incl.
+  action/page_action/browser_action/tab, document/target
+  URL match patterns, `%s` selection substitution, radio
+  exclusivity/checkbox toggling, MV2 `onclick` vs MV3
+  `onClicked`), deterministic render plan with Chrome's
+  extension-submenu grouping, click dispatch with full
+  `OnClickData`, manifest `commands` retained in full with
+  shortcut parsing/validation, four-suggested cap,
+  cross-extension conflict detection, user remaps,
+  `commands.getAll` shaping, onCommand/`_execute_*`
+  dispatch planning, dispatch wiring for
+  `contextMenus.create/update/remove/removeAll` and
+  `commands.getAll`, and bounded persistence re-validated
+  whole on load. Still owed there: shell rendering of the
+  menu plan (Light/Dark/Glass), a native key listener, and
+  executing extension handlers.
   The declarativeNetRequest static-ruleset model landed on top
   of the manifest model (2026-12-22,
   `src/declarative_net.rs`): ruleset parse/validate with
@@ -427,7 +446,7 @@ what is real today; this file is the owed list.
   per-tab state with click planning, i18n predefined
   messages, and tabs messaging; namespaces without a
   backing model (cookies, history, bookmarks, downloads,
-  notifications, contextMenus, webNavigation, webRequest,
+  notifications, webNavigation, webRequest,
   management, identity, scripting, tabs/windows inventory,
   and the rest of the catalog) refuse by name after gating.
   Still owed there: a runtime that executes extension code

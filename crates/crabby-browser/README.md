@@ -494,6 +494,22 @@ Real today:
   offer yet, and there is no store client;
   `chrome.runtime.requestUpdateCheck` dispatch returns a
   plan for this model (see GAPS.md).
+- **Extension context-menu + command model**
+  (`src/extension_menus.rs`): the `chrome.contextMenus` /
+  `chrome.commands` backing model -- per-extension menu
+  registry (create/update/remove/removeAll, checkbox/radio/
+  separator semantics, parent trees, context and
+  document/target URL-pattern filtering, `%s` selection
+  substitution, MV2 `onclick` vs MV3 `onClicked`),
+  deterministic render plan with Chrome's extension-submenu
+  grouping, click dispatch with full `OnClickData`, manifest
+  commands retained in full, shortcut parsing/validation
+  (reserved browser shortcuts, media keys, `_execute_*`
+  names), suggested-key assignment with cross-extension
+  conflict detection and user remaps, `commands.getAll`
+  shaping, and bounded persistence re-validated on load.
+  Model only: no native menu is drawn, no key listener is
+  installed, and no extension code executes (see GAPS.md).
 - **Extension API dispatch core**
   (`src/extension_api.rs`): the `chrome.*`/`browser.*`
   surface as a deterministic dispatch model -- a catalog of
