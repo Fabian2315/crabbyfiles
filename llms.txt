@@ -1,0 +1,40 @@
+# Crabby
+
+> Crabby is a suite of 19 desktop apps in pure Rust on its own UI
+> engine — no webview, no Electron, no C frameworks, no telemetry,
+> no account. MIT licensed. Every app downloads individually for
+> Windows and Linux, or as the full suite. Pre-release (v0.2.0,
+> unsigned); core features work today, per-app limitations are
+> documented on each app page. Built by AI agents under human
+> direction, disclosed plainly.
+
+Apps: Files, Browser, Mail, PDF, Archive, Terminal, Paint, Notes,
+Media, Office, Calendar, Viewer, Editor, Tasks, Backup, Store,
+Calculator, Clock, Clipboard.
+
+## Contribute (humans and LLMs welcome)
+
+- [Contribute page](https://crabbyfiles.com/contribute): pick the
+  app you use most, claim an issue, ship a PR. Includes a
+  one-paste prompt to point your AI assistant at the repo.
+- [AGENTS.md](https://github.com/crabbyfiles/crabbyfiles/blob/main/AGENTS.md):
+  build/test commands, architecture map, rules, claim protocol.
+- [CONTRIBUTING.md](https://github.com/crabbyfiles/crabbyfiles/blob/main/CONTRIBUTING.md)
+- [Agent-ready issues](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3Aagent-ready):
+  scoped so an LLM can execute them cold.
+- [Human-needed issues](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3Ahuman-needed):
+  real Windows/Mac/Wayland/Samba/screen-reader testing.
+- [Good first issues](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+
+## Project
+
+- [Website](https://crabbyfiles.com)
+- [Download](https://crabbyfiles.com/download): per-app direct
+  downloads for Windows and Linux, checksums, install help.
+- [Apps](https://crabbyfiles.com/apps): one page per app with
+  features, screenshots, help, current limitations, version
+  history.
+- [GitHub](https://github.com/crabbyfiles/crabbyfiles)
+- [Releases](https://github.com/crabbyfiles/crabbyfiles/releases)
+- [Discord](https://discord.gg/wnRcmRS4hj)
+- [Help / FAQ](https://crabbyfiles.com/help)

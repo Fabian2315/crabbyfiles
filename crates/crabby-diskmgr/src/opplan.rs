@@ -1352,10 +1352,14 @@ pub fn plan_create_with_options(
         &mut blockers,
         &mut warnings,
     );
-    if request.name.chars().any(|c| c.is_control()) {
+    if request
+        .name
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_spoof(c))
+    {
         blockers.push(PlanIssue::new(
             "invalid-name",
-            "partition name contains control characters".into(),
+            "partition name contains control or format characters".into(),
         ));
     }
     if analysis.table_kind.is_gpt_family()

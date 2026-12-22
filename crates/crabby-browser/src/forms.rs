@@ -35,7 +35,15 @@
 //! `name.y` click coordinates (bare `x`/`y` when unnamed, per
 //! HTML), with the shell supplying the click point through
 //! [`FormControl::image_click`]; keyboard activation reports
-//! the centre. Charset is always UTF-8.
+//! the centre. Charset is always UTF-8. Defaults are kept per
+//! control (`default_value`/`default_checked`/`default_selected`)
+//! and [`Form::reset`] restores them; `dirty` tracks shell edits
+//! so length/bad-input constraints fire only on edited values,
+//! as in browsers. Associated `<label>` texts (`for=` and
+//! wrapping, first-id-wins, hidden inputs not labelable) ride on
+//! each control as `labels`. `dirname` direction entries and the
+//! hidden `_charset_` rule are honored (`dir=auto` inherits
+//! rather than resolving content bidi: honest approximation).
 
 use crate::engine::{resolve_url, Document, Element, Node};
 
@@ -82,6 +90,9 @@ pub struct SelectOption {
     pub label: String,
     pub selected: bool,
     pub disabled: bool,
+    /// `selected` content attribute, normalized for single-select
+    /// (last wins / first-enabled default); reset restores it.
+    pub default_selected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +133,24 @@ pub struct FormControl {
     /// its border-box top-left. Set by the shell on activation;
     /// `None` (keyboard/programmatic) submits 0,0 per HTML.
     pub image_click: Option<(i32, i32)>,
+    /// Element `id` (label association), empty when absent.
+    pub id: String,
+    /// Texts of associated `<label>` elements in document order
+    /// (`for=` and wrapping; see [`Document::forms`]).
+    pub labels: Vec<String>,
+    /// Value from markup; [`Form::reset`] restores it.
+    pub default_value: String,
+    /// `checked` from markup (radio groups normalized: last wins).
+    pub default_checked: bool,
+    /// Edited since load/reset. Length and bad-input constraints
+    /// only fire on dirty values, per HTML.
+    pub dirty: bool,
+    /// `dirname` attribute: submission adds a direction entry
+    /// under this name after the control's own entry.
+    pub dirname: Option<String>,
+    /// Effective text direction ("ltr"/"rtl") from the nearest
+    /// `dir` attribute, for the `dirname` entry.
+    pub direction: String,
 }
 
 impl FormControl {
@@ -182,7 +211,7 @@ const TEXT_LIKE: &[&str] = &[
 ];
 
 fn parse_method(v: Option<&str>) -> FormMethod {
-    match v.unwrap_or("get").trim().to_ascii_lowercase().as_str() {
+    match v.unwrap_or("get").to_ascii_lowercase().as_str() {
         "post" => FormMethod::Post,
         "dialog" => FormMethod::Dialog,
         _ => FormMethod::Get,
@@ -190,7 +219,7 @@ fn parse_method(v: Option<&str>) -> FormMethod {
 }
 
 fn parse_enctype(v: Option<&str>) -> Enctype {
-    match v.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+    match v.unwrap_or("").to_ascii_lowercase().as_str() {
         "multipart/form-data" => Enctype::Multipart,
         "text/plain" => Enctype::TextPlain,
         _ => Enctype::UrlEncoded,
@@ -233,12 +262,18 @@ fn constraint_fields(
     )
 }
 
-fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> FormControl {
-    let input_type = el
-        .attr("type")
-        .unwrap_or("text")
-        .trim()
-        .to_ascii_lowercase();
+fn effective_dir(el: &Element, inherited: &str) -> String {
+    match el.attr("dir").map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("rtl") => "rtl".into(),
+        Some("ltr") => "ltr".into(),
+        // dir=auto resolves from content bidi in browsers; we
+        // inherit (honest approximation, noted in module docs).
+        _ => inherited.to_string(),
+    }
+}
+
+fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str, dir: &str) -> FormControl {
+    let input_type = el.attr("type").unwrap_or("text").to_ascii_lowercase();
     let kind = match input_type.as_str() {
         "hidden" => ControlKind::Hidden,
         "checkbox" => ControlKind::Checkbox,
@@ -269,17 +304,27 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> Form
         _ => el.attr("placeholder").unwrap_or("").to_string(),
     };
     let cf = constraint_fields(el, base);
+    let value = if matches!(kind, ControlKind::Checkbox | ControlKind::Radio)
+        && el.attr("value").is_none()
+    {
+        "on".to_string()
+    } else if kind == ControlKind::Hidden
+        && el
+            .attr("name")
+            .is_some_and(|n| n.eq_ignore_ascii_case("_charset_"))
+        && el.attr("value").is_none()
+    {
+        // HTML: hidden _charset_ with no value submits the charset.
+        "UTF-8".to_string()
+    } else {
+        value
+    };
     FormControl {
         kind,
         input_type,
         name: el.attr("name").unwrap_or("").to_string(),
-        value: if matches!(kind, ControlKind::Checkbox | ControlKind::Radio)
-            && el.attr("value").is_none()
-        {
-            "on".to_string()
-        } else {
-            value
-        },
+        default_value: value.clone(),
+        value,
         checked: el.attr("checked").is_some(),
         disabled: fieldset_disabled || el.attr("disabled").is_some(),
         required: el.attr("required").is_some(),
@@ -300,6 +345,15 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> Form
         accept: el.attr("accept").unwrap_or("").to_string(),
         file: None,
         image_click: None,
+        id: el.attr("id").unwrap_or("").to_string(),
+        labels: Vec::new(),
+        default_checked: el.attr("checked").is_some(),
+        dirty: false,
+        dirname: el
+            .attr("dirname")
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        direction: effective_dir(el, dir),
     }
 }
 
@@ -309,6 +363,8 @@ struct OwnedControl {
     owner: Option<usize>,
     control: FormControl,
     note: Option<String>,
+    /// Element identity, for label association.
+    ptr: usize,
 }
 
 struct CollectCtx<'a> {
@@ -340,15 +396,17 @@ fn collect_controls(
     ctx: &CollectCtx,
     fieldset_disabled: bool,
     ancestor_form: Option<usize>,
+    dir: &str,
     out: &mut Vec<OwnedControl>,
 ) {
     for child in &el.children {
         let Node::Element(child) = child else {
             continue;
         };
+        let child_dir = effective_dir(child, dir);
         match child.tag.as_str() {
             "input" => {
-                let control = control_from_input(child, fieldset_disabled, ctx.base);
+                let control = control_from_input(child, fieldset_disabled, ctx.base, dir);
                 let note = (control.kind == ControlKind::Unsupported).then(|| {
                     format!(
                         "{} input '{}' is not submitted yet (no file/image upload in this engine slice)",
@@ -360,6 +418,7 @@ fn collect_controls(
                     owner: ctx.owner_of(child, ancestor_form),
                     control,
                     note,
+                    ptr: child as *const Element as usize,
                 });
             }
             "textarea" => {
@@ -378,6 +437,7 @@ fn collect_controls(
                         kind: ControlKind::Textarea,
                         input_type: "textarea".into(),
                         name: child.attr("name").unwrap_or("").to_string(),
+                        default_value: value.clone(),
                         value,
                         checked: false,
                         disabled: fieldset_disabled || child.attr("disabled").is_some(),
@@ -399,7 +459,17 @@ fn collect_controls(
                         accept: String::new(),
                         file: None,
                         image_click: None,
+                        id: child.attr("id").unwrap_or("").to_string(),
+                        labels: Vec::new(),
+                        default_checked: false,
+                        dirty: false,
+                        dirname: child
+                            .attr("dirname")
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string),
+                        direction: child_dir.clone(),
                     },
+                    ptr: child as *const Element as usize,
                 });
             }
             "select" => {
@@ -421,6 +491,9 @@ fn collect_controls(
                         }
                     }
                 }
+                for o in &mut options {
+                    o.default_selected = o.selected;
+                }
                 let value = options
                     .iter()
                     .find(|o| o.selected)
@@ -434,11 +507,12 @@ fn collect_controls(
                         kind: ControlKind::Select,
                         input_type: "select".into(),
                         name: child.attr("name").unwrap_or("").to_string(),
+                        default_value: value.clone(),
                         value,
                         checked: false,
                         disabled: fieldset_disabled || child.attr("disabled").is_some(),
                         required: child.attr("required").is_some(),
-                        readonly: false,
+                        readonly: child.attr("readonly").is_some(),
                         multiple,
                         options,
                         pattern: cf.0,
@@ -455,15 +529,18 @@ fn collect_controls(
                         accept: String::new(),
                         file: None,
                         image_click: None,
+                        id: child.attr("id").unwrap_or("").to_string(),
+                        labels: Vec::new(),
+                        default_checked: false,
+                        dirty: false,
+                        dirname: None,
+                        direction: child_dir.clone(),
                     },
+                    ptr: child as *const Element as usize,
                 });
             }
             "button" => {
-                let input_type = child
-                    .attr("type")
-                    .unwrap_or("submit")
-                    .trim()
-                    .to_ascii_lowercase();
+                let input_type = child.attr("type").unwrap_or("submit").to_ascii_lowercase();
                 let kind = match input_type.as_str() {
                     "button" => ControlKind::Button,
                     "reset" => ControlKind::Reset,
@@ -478,6 +555,7 @@ fn collect_controls(
                         kind,
                         input_type,
                         name: child.attr("name").unwrap_or("").to_string(),
+                        default_value: child.attr("value").unwrap_or("").to_string(),
                         value: child.attr("value").unwrap_or("").to_string(),
                         checked: false,
                         disabled: fieldset_disabled || child.attr("disabled").is_some(),
@@ -499,7 +577,14 @@ fn collect_controls(
                         accept: String::new(),
                         file: None,
                         image_click: None,
+                        id: child.attr("id").unwrap_or("").to_string(),
+                        labels: Vec::new(),
+                        default_checked: false,
+                        dirty: false,
+                        dirname: None,
+                        direction: child_dir.clone(),
                     },
+                    ptr: child as *const Element as usize,
                 });
             }
             "fieldset" => {
@@ -511,14 +596,28 @@ fn collect_controls(
                         if let Node::Element(grand) = grand {
                             if grand.tag == "legend" && !legend_seen {
                                 legend_seen = true;
-                                collect_controls(grand, ctx, fieldset_disabled, ancestor_form, out);
+                                collect_controls(
+                                    grand,
+                                    ctx,
+                                    fieldset_disabled,
+                                    ancestor_form,
+                                    &child_dir,
+                                    out,
+                                );
                             } else {
-                                collect_controls(grand, ctx, true, ancestor_form, out);
+                                collect_controls(grand, ctx, true, ancestor_form, &child_dir, out);
                             }
                         }
                     }
                 } else {
-                    collect_controls(child, ctx, fieldset_disabled, ancestor_form, out);
+                    collect_controls(
+                        child,
+                        ctx,
+                        fieldset_disabled,
+                        ancestor_form,
+                        &child_dir,
+                        out,
+                    );
                 }
             }
             "form" => {
@@ -528,9 +627,23 @@ fn collect_controls(
                 // nested) becomes the ancestor owner.
                 let ptr = child as *const Element as usize;
                 let idx = ctx.form_ptrs.iter().position(|p| *p == ptr);
-                collect_controls(child, ctx, fieldset_disabled, idx.or(ancestor_form), out);
+                collect_controls(
+                    child,
+                    ctx,
+                    fieldset_disabled,
+                    idx.or(ancestor_form),
+                    &child_dir,
+                    out,
+                );
             }
-            _ => collect_controls(child, ctx, fieldset_disabled, ancestor_form, out),
+            _ => collect_controls(
+                child,
+                ctx,
+                fieldset_disabled,
+                ancestor_form,
+                &child_dir,
+                out,
+            ),
         }
     }
 }
@@ -551,6 +664,7 @@ fn collect_options(el: &Element, group_disabled: bool, out: &mut Vec<SelectOptio
                     label,
                     selected: child.attr("selected").is_some(),
                     disabled: group_disabled || child.attr("disabled").is_some(),
+                    default_selected: child.attr("selected").is_some(),
                 });
             }
             "optgroup" => {
@@ -563,6 +677,109 @@ fn collect_options(el: &Element, group_disabled: bool, out: &mut Vec<SelectOptio
             _ => {}
         }
     }
+}
+
+fn is_labelable(el: &Element) -> bool {
+    match el.tag.as_str() {
+        "textarea" | "select" | "button" => true,
+        "input" => el
+            .attr("type")
+            .map(|t| !t.eq_ignore_ascii_case("hidden"))
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
+/// Label text excluding nested control content (option text,
+/// textarea value, button caption are not label text).
+fn label_text(el: &Element) -> String {
+    fn walk(el: &Element, out: &mut String) {
+        for child in &el.children {
+            match child {
+                Node::Text(t) => {
+                    out.push_str(t);
+                    out.push(' ');
+                }
+                Node::Element(c)
+                    if !matches!(
+                        c.tag.as_str(),
+                        "input" | "select" | "textarea" | "button" | "label"
+                    ) =>
+                {
+                    walk(c, out)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut raw = String::new();
+    walk(el, &mut raw);
+    crate::engine::collapse_ws(&raw)
+}
+
+/// First labelable descendant not inside a nested `<label>`.
+fn wrapped_labelable(el: &Element) -> Option<usize> {
+    for child in &el.children {
+        if let Node::Element(c) = child {
+            if c.tag == "label" {
+                continue;
+            }
+            if is_labelable(c) {
+                return Some(c as *const Element as usize);
+            }
+            if let Some(found) = wrapped_labelable(c) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Map control element identity -> associated label texts, in
+/// document order. `for=` resolves to the first element with
+/// that id and only labels it if labelable; otherwise the first
+/// wrapped labelable descendant is the labeled control.
+fn collect_labels(root: &Element) -> std::collections::HashMap<usize, Vec<String>> {
+    fn walk_ids<'a>(
+        el: &'a Element,
+        ids: &mut std::collections::HashMap<String, &'a Element>,
+        labels: &mut Vec<&'a Element>,
+    ) {
+        for child in &el.children {
+            if let Node::Element(c) = child {
+                if let Some(id) = c.attr("id") {
+                    ids.entry(id.to_string()).or_insert(c);
+                }
+                if c.tag == "label" {
+                    labels.push(c);
+                }
+                walk_ids(c, ids, labels);
+            }
+        }
+    }
+    let mut ids = std::collections::HashMap::new();
+    let mut labels = Vec::new();
+    if let Some(id) = root.attr("id") {
+        ids.insert(id.to_string(), root);
+    }
+    walk_ids(root, &mut ids, &mut labels);
+    let mut out: std::collections::HashMap<usize, Vec<String>> = Default::default();
+    for label in labels {
+        let target = match label.attr("for") {
+            Some(id) => ids
+                .get(id)
+                .filter(|el| is_labelable(el))
+                .map(|el| *el as *const Element as usize),
+            None => wrapped_labelable(label),
+        };
+        if let Some(ptr) = target {
+            let text = label_text(label);
+            if !text.is_empty() {
+                out.entry(ptr).or_default().push(text);
+            }
+        }
+    }
+    out
 }
 
 impl Document {
@@ -609,7 +826,13 @@ impl Document {
         let mut owned: Vec<OwnedControl> = Vec::new();
         // Root itself may be a control in fragment parses; the
         // walk covers descendants, matching previous behavior.
-        collect_controls(&self.root, &ctx, false, None, &mut owned);
+        collect_controls(&self.root, &ctx, false, None, "ltr", &mut owned);
+        let labels = collect_labels(&self.root);
+        for oc in &mut owned {
+            if let Some(texts) = labels.get(&oc.ptr) {
+                oc.control.labels = texts.clone();
+            }
+        }
         form_els
             .iter()
             .enumerate()
@@ -656,6 +879,7 @@ fn form_from_element(
             c.checked = last_checked
                 .iter()
                 .any(|(n, idx)| *n == c.name && *idx == i);
+            c.default_checked = c.checked;
         }
     }
     Form {
@@ -683,6 +907,7 @@ impl Form {
                 )
             {
                 c.value = value.to_string();
+                c.dirty = true;
                 return true;
             }
         }
@@ -701,12 +926,14 @@ impl Form {
                 ControlKind::Checkbox => {
                     if value.map(|v| v == c.value).unwrap_or(true) {
                         c.checked = checked;
+                        c.dirty = true;
                         found = true;
                     }
                 }
                 ControlKind::Radio => {
                     if value.map(|v| v == c.value).unwrap_or(false) {
                         c.checked = checked;
+                        c.dirty = true;
                         found = true;
                     } else if checked {
                         c.checked = false;
@@ -733,11 +960,37 @@ impl Form {
                 }
                 if found {
                     c.value = value.to_string();
+                    c.dirty = true;
                 }
                 return found;
             }
         }
         false
+    }
+
+    /// HTML form reset: every control returns to its markup
+    /// default (value, checkedness, selected options), chosen
+    /// files and image click points clear, dirty flags clear.
+    /// Disabled controls reset too, as in browsers.
+    pub fn reset(&mut self) {
+        for c in &mut self.controls {
+            c.value = c.default_value.clone();
+            c.checked = c.default_checked;
+            for o in &mut c.options {
+                o.selected = o.default_selected;
+            }
+            if c.kind == ControlKind::Select {
+                c.value = c
+                    .options
+                    .iter()
+                    .find(|o| o.selected)
+                    .map(|o| o.value.clone())
+                    .unwrap_or_default();
+            }
+            c.file = None;
+            c.image_click = None;
+            c.dirty = false;
+        }
     }
 
     /// The submission data set: successful controls only.
@@ -760,9 +1013,23 @@ impl Form {
                 ControlKind::Text | ControlKind::Hidden | ControlKind::Textarea => {
                     out.push(FormEntry {
                         name: c.name.clone(),
-                        value: normalize_newlines(&sanitize_value(c)),
+                        value: sanitize_value(c),
                         file: None,
-                    })
+                    });
+                    if let Some(dirname) = &c.dirname {
+                        if c.kind == ControlKind::Textarea
+                            || matches!(
+                                c.input_type.as_str(),
+                                "text" | "search" | "tel" | "url" | "email" | "password"
+                            )
+                        {
+                            out.push(FormEntry {
+                                name: dirname.clone(),
+                                value: c.direction.clone(),
+                                file: None,
+                            });
+                        }
+                    }
                 }
                 ControlKind::Checkbox | ControlKind::Radio => {
                     if c.checked {
@@ -795,7 +1062,11 @@ impl Form {
                 }
                 ControlKind::File => {
                     let (filename, bytes) = match &c.file {
-                        Some((name, bytes)) => (name.clone(), bytes.clone()),
+                        // Only the basename is ever submitted.
+                        Some((name, bytes)) => (
+                            name.rsplit(['/', '\\']).next().unwrap_or(name).to_string(),
+                            bytes.clone(),
+                        ),
                         None => (String::new(), Vec::new()),
                     };
                     let ext = filename.rsplit('.').next().unwrap_or("");
@@ -830,6 +1101,12 @@ impl Form {
                 }
                 ControlKind::Button | ControlKind::Reset | ControlKind::Unsupported => {}
             }
+        }
+        // Entry-list construction normalizes newlines in every
+        // name and value to CRLF (file bytes untouched).
+        for e in &mut out {
+            e.name = normalize_newlines(&e.name);
+            e.value = normalize_newlines(&e.value);
         }
         out
     }
@@ -882,9 +1159,20 @@ impl Form {
                 let empty = match c.kind {
                     ControlKind::Checkbox => !c.checked,
                     ControlKind::Select => {
-                        !c.options.iter().any(|o| o.selected && !o.value.is_empty())
+                        if c.multiple {
+                            !c.options.iter().any(|o| o.selected)
+                        } else {
+                            // ValueMissing when nothing is selected
+                            // or the placeholder label option (first
+                            // option, empty value) is selected.
+                            match c.options.iter().position(|o| o.selected) {
+                                None => true,
+                                Some(0) => c.options[0].value.is_empty(),
+                                Some(_) => false,
+                            }
+                        }
                     }
-                    ControlKind::Text | ControlKind::Textarea => c.value.is_empty(),
+                    ControlKind::Text | ControlKind::Textarea => sanitize_value(c).is_empty(),
                     ControlKind::File => c.file.is_none(),
                     _ => false,
                 };
@@ -893,22 +1181,51 @@ impl Form {
                     continue;
                 }
             }
-            if !matches!(c.kind, ControlKind::Text | ControlKind::Textarea) || c.value.is_empty() {
+            if !matches!(c.kind, ControlKind::Text | ControlKind::Textarea) {
                 continue;
             }
-            let value = &c.value;
-            // Length constraints count Unicode scalar values
-            // (HTML counts code units; close enough and never
-            // stricter for astral text).
-            let len = value.chars().count();
-            if let Some(min) = c.minlength {
-                if len < min {
-                    problems.push(format!("{display_name} must be at least {min} characters"));
+            // Constraints see the sanitized value (email/url
+            // whitespace stripped, invalid number/date empty).
+            let sanitized = sanitize_value(c);
+            let value = &sanitized;
+            if value.is_empty() {
+                // Bad input: user typed something unparseable for
+                // a number/temporal control. Pristine invalid
+                // markup simply sanitizes to empty (no problem
+                // beyond required, handled above).
+                if c.dirty
+                    && !c.value.is_empty()
+                    && matches!(
+                        c.input_type.as_str(),
+                        "number" | "date" | "time" | "datetime-local" | "month" | "week"
+                    )
+                {
+                    problems.push(format!(
+                        "{display_name} must be a valid {} value",
+                        c.input_type
+                    ));
                 }
+                continue;
             }
-            if let Some(max) = c.maxlength {
-                if len > max {
-                    problems.push(format!("{display_name} must be at most {max} characters"));
+            // Length constraints: applicable types only, dirty
+            // values only, counted in UTF-16 code units (HTML).
+            if c.dirty
+                && (c.kind == ControlKind::Textarea
+                    || matches!(
+                        c.input_type.as_str(),
+                        "text" | "search" | "tel" | "url" | "email" | "password"
+                    ))
+            {
+                let len = value.encode_utf16().count();
+                if let Some(min) = c.minlength {
+                    if len < min {
+                        problems.push(format!("{display_name} must be at least {min} characters"));
+                    }
+                }
+                if let Some(max) = c.maxlength {
+                    if len > max {
+                        problems.push(format!("{display_name} must be at most {max} characters"));
+                    }
                 }
             }
             if let Some(pattern) = &c.pattern {
@@ -931,58 +1248,70 @@ impl Form {
                     let parts: Vec<&str> = if c.multiple {
                         value.split(',').map(str::trim).collect()
                     } else {
-                        vec![value.trim()]
+                        vec![value.as_str()]
                     };
                     if parts.iter().any(|v| !valid_email(v)) {
                         problems.push(format!("{display_name} must be an email address"));
                     }
                 }
                 "url" => {
-                    if crate::url::parse_absolute(value.trim()).is_none() {
+                    if crate::url::parse_absolute(value).is_none() {
                         problems.push(format!("{display_name} must be a URL"));
                     }
                 }
-                "color" => {
-                    if !valid_color(value) {
-                        problems.push(format!("{display_name} must be a color (#rrggbb)"));
-                    }
-                }
-                "number" | "range" => {
-                    match value.trim().parse::<f64>() {
-                        Ok(n) if n.is_finite() => {
-                            check_range_step(
-                                &mut problems,
-                                display_name,
-                                n,
-                                c.min.as_deref().and_then(|v| v.parse().ok()),
-                                c.max.as_deref().and_then(|v| v.parse().ok()),
-                                c.step.as_deref(),
-                                // Default step base is min, else 0;
-                                // default step is 1.
-                                c.min.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0.0),
-                                1.0,
-                            );
-                        }
-                        _ => problems.push(format!("{display_name} must be a number")),
+                // Color and range values are sanitized into range
+                // by construction; they never suffer constraints.
+                "color" | "range" => {}
+                "number" => {
+                    // Sanitized non-empty means valid HTML float.
+                    if let Some(n) = parse_html_float(value) {
+                        let min = c.min.as_deref().and_then(parse_html_float);
+                        check_range_step(
+                            &mut problems,
+                            display_name,
+                            n,
+                            min,
+                            c.max.as_deref().and_then(parse_html_float),
+                            c.step.as_deref(),
+                            // Step base: min, else default value,
+                            // else 0. Default step is 1.
+                            min.or_else(|| parse_html_float(&c.default_value))
+                                .unwrap_or(0.0),
+                            1.0,
+                        );
                     }
                 }
                 "date" | "time" | "datetime-local" | "month" | "week" => {
                     let ty = c.input_type.as_str();
-                    match parse_temporal(ty, value.trim()) {
+                    match parse_temporal(ty, value) {
                         Some(n) => {
-                            let (def_step, unit) = match ty {
-                                "date" | "week" => (1.0, "days"),
-                                "month" => (1.0, "months"),
-                                _ => (60.0, "seconds"),
+                            // Default steps: date 1 day, week 1
+                            // week (7 in day scalar), month 1,
+                            // time/datetime 60 seconds.
+                            let def_step = match ty {
+                                "date" | "month" => 1.0,
+                                "week" => 7.0,
+                                _ => 60.0,
                             };
-                            let _ = unit;
+                            // Week step counts weeks; scalar is days.
+                            let step_scaled;
+                            let step_attr = if ty == "week" {
+                                step_scaled = c
+                                    .step
+                                    .as_deref()
+                                    .and_then(parse_html_float)
+                                    .map(|v| (v * 7.0).to_string());
+                                step_scaled.as_deref().or(c.step.as_deref())
+                            } else {
+                                c.step.as_deref()
+                            };
                             check_range_step(
                                 &mut problems,
                                 display_name,
                                 n,
                                 c.min.as_deref().and_then(|v| parse_temporal(ty, v)),
                                 c.max.as_deref().and_then(|v| parse_temporal(ty, v)),
-                                c.step.as_deref(),
+                                step_attr,
                                 c.min
                                     .as_deref()
                                     .and_then(|v| parse_temporal(ty, v))
@@ -990,7 +1319,7 @@ impl Form {
                                 def_step,
                             );
                         }
-                        None => problems.push(format!("{display_name} must be a valid {ty} value")),
+                        None => {}
                     }
                 }
                 _ => {}
@@ -1005,6 +1334,7 @@ impl Form {
         if self.novalidate
             || submitter
                 .and_then(|i| self.controls.get(i))
+                .filter(|c| c.is_submitter_candidate())
                 .map(|c| c.form_novalidate)
                 .unwrap_or(false)
         {
@@ -1020,7 +1350,14 @@ impl Form {
         submitter: Option<usize>,
         boundary: Option<&str>,
     ) -> Result<Submission, String> {
-        // Submitter overrides win over the form's own attributes.
+        // Submitter overrides win over the form's own attributes,
+        // but only from a real, enabled submit button.
+        let submitter = submitter.filter(|i| {
+            self.controls
+                .get(*i)
+                .map(|c| c.is_submitter_candidate())
+                .unwrap_or(false)
+        });
         let sub = submitter.and_then(|i| self.controls.get(i));
         let method = sub.and_then(|c| c.form_method).unwrap_or(self.method);
         let enctype = sub.and_then(|c| c.form_enctype).unwrap_or(self.enctype);
@@ -1049,7 +1386,33 @@ impl Form {
                         encode_text_plain(&entries).into_bytes(),
                     ),
                     Enctype::Multipart => {
+                        // A caller-supplied boundary must be a
+                        // safe token; anything else (CR/LF/quote
+                        // injection) falls back to a generated one.
                         let boundary = boundary
+                            .filter(|b| {
+                                !b.is_empty()
+                                    && b.len() <= 70
+                                    && b.bytes().all(|c| {
+                                        c.is_ascii_alphanumeric()
+                                            || matches!(
+                                                c,
+                                                b'\''
+                                                    | b'('
+                                                    | b')'
+                                                    | b'+'
+                                                    | b'_'
+                                                    | b','
+                                                    | b'-'
+                                                    | b'.'
+                                                    | b'/'
+                                                    | b':'
+                                                    | b'='
+                                                    | b'?'
+                                                    | b' '
+                                            )
+                                    })
+                            })
                             .map(|b| b.to_string())
                             .unwrap_or_else(generate_boundary);
                         (
@@ -1192,25 +1555,99 @@ fn strip_fragment(url: &str) -> String {
 }
 
 fn valid_email(v: &str) -> bool {
-    // WHATWG email grammar, simplified to the same shape
-    // browsers accept: one @, dotted domain, no spaces/controls.
+    // WHATWG email grammar (the spec's willful simplification of
+    // RFC 5322): dotted-atom-ish local part, domain labels of
+    // 1-63 alphanumerics/hyphens not starting/ending with a
+    // hyphen; a dot in the domain is NOT required.
     let Some((local, domain)) = v.split_once('@') else {
         return false;
     };
     !local.is_empty()
+        && local.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'!'
+                        | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'/'
+                        | b'='
+                        | b'?'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'{'
+                        | b'|'
+                        | b'}'
+                        | b'~'
+                        | b'-'
+                )
+        })
         && !domain.is_empty()
-        && !v.contains(|ch: char| ch.is_whitespace() || ch.is_control())
-        && !local.starts_with('.')
-        && !local.ends_with('.')
-        && domain.contains('.')
         && domain.split('.').all(|label| {
             !label.is_empty()
+                && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+/// HTML "valid floating-point number": optional `-`, digits with
+/// optional fraction (or `.digits`), optional exponent. No
+/// leading `+`, no trailing dot, no hex/inf/nan spellings.
+fn parse_html_float(v: &str) -> Option<f64> {
+    let b = v.as_bytes();
+    let mut i = 0;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let int_digits = {
+        let start = i;
+        while b.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        i - start
+    };
+    let mut frac_digits = 0;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        frac_digits = i - start;
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let start = i;
+        while b.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    v.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 fn valid_color(v: &str) -> bool {
@@ -1231,19 +1668,19 @@ fn sanitize_value(c: &FormControl) -> String {
             }
         }
         "range" => {
-            let min: f64 = c.min.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let min: f64 = c.min.as_deref().and_then(parse_html_float).unwrap_or(0.0);
             let max: f64 = c
                 .max
                 .as_deref()
-                .and_then(|v| v.parse::<f64>().ok())
+                .and_then(parse_html_float)
                 .unwrap_or(100.0)
                 .max(min);
             let step: f64 = match c.step.as_deref() {
-                Some("any") => 0.0,
-                Some(v) => v.parse().unwrap_or(1.0),
+                Some(v) if v.eq_ignore_ascii_case("any") => 0.0,
+                Some(v) => parse_html_float(v).filter(|s| *s > 0.0).unwrap_or(1.0),
                 None => 1.0,
             };
-            let mut n: f64 = c.value.trim().parse().unwrap_or((min + max) / 2.0);
+            let mut n: f64 = parse_html_float(c.value.trim()).unwrap_or((min + max) / 2.0);
             n = n.clamp(min, max);
             if step > 0.0 {
                 n = min + ((n - min) / step).round() * step;
@@ -1252,17 +1689,36 @@ fn sanitize_value(c: &FormControl) -> String {
             trim_number(n)
         }
         "number" => {
-            if c.value
-                .trim()
-                .parse::<f64>()
-                .map(|n| n.is_finite())
-                .unwrap_or(false)
-            {
-                c.value.clone()
+            if parse_html_float(c.value.trim()).is_some() {
+                c.value.trim().to_string()
             } else {
                 String::new()
             }
         }
+        "date" | "time" | "datetime-local" | "month" | "week" => {
+            let v = c.value.trim();
+            if parse_temporal(&c.input_type, v).is_some() {
+                v.to_string()
+            } else {
+                String::new()
+            }
+        }
+        "email" if c.multiple => c
+            .value
+            .split(',')
+            .map(|part| {
+                part.replace(['\r', '\n'], "")
+                    .trim_matches(|ch: char| ch.is_ascii_whitespace())
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        "email" | "url" => c
+            .value
+            .replace(['\r', '\n', '\t'], "")
+            .trim_matches(|ch: char| ch.is_ascii_whitespace())
+            .to_string(),
+        "text" | "search" | "tel" | "password" => c.value.replace(['\r', '\n'], ""),
         _ => c.value.clone(),
     }
 }
@@ -1297,8 +1753,13 @@ fn check_range_step(
         }
     }
     let step = match step_attr {
-        Some("any") => return,
-        Some(v) => v.parse::<f64>().ok().filter(|s| *s > 0.0),
+        Some(v) if v.eq_ignore_ascii_case("any") => return,
+        // Invalid, zero, or negative step: default step applies.
+        Some(v) => Some(
+            parse_html_float(v)
+                .filter(|s| *s > 0.0)
+                .unwrap_or(default_step),
+        ),
         None => Some(default_step),
     };
     if let Some(step) = step {
@@ -1342,11 +1803,20 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     Some(era * 146097 + doe - 719468)
 }
 
+/// Fixed-width digit field (HTML temporal grammar is strict:
+/// 4+-digit year, 2-digit month/day/hour/minute/second/week).
+fn digits(v: &str, min: usize, max: usize) -> Option<i64> {
+    if v.len() < min || v.len() > max || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
+}
+
 fn parse_date(v: &str) -> Option<i64> {
     let mut it = v.split('-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
-    let d: u32 = it.next()?.parse().ok()?;
+    let y = digits(it.next()?, 4, 10)?;
+    let m = digits(it.next()?, 2, 2)? as u32;
+    let d = digits(it.next()?, 2, 2)? as u32;
     if it.next().is_some() || y < 1 {
         return None;
     }
@@ -1355,10 +1825,23 @@ fn parse_date(v: &str) -> Option<i64> {
 
 fn parse_time_secs(v: &str) -> Option<f64> {
     let mut it = v.split(':');
-    let h: u32 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
+    let h = digits(it.next()?, 2, 2)?;
+    let m = digits(it.next()?, 2, 2)?;
     let s: f64 = match it.next() {
-        Some(sec) => sec.parse().ok()?,
+        Some(sec) => {
+            let (whole, frac) = match sec.split_once('.') {
+                Some((w, f)) => (w, Some(f)),
+                None => (sec, None),
+            };
+            let whole = digits(whole, 2, 2)? as f64;
+            match frac {
+                Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+                    whole + format!("0.{f}").parse::<f64>().ok()?
+                }
+                Some(_) => return None,
+                None => whole,
+            }
+        }
         None => 0.0,
     };
     if it.next().is_some() || h > 23 || m > 59 || !(0.0..60.0).contains(&s) {
@@ -1380,26 +1863,36 @@ fn parse_temporal(ty: &str, v: &str) -> Option<f64> {
         }
         "month" => {
             let (y, m) = v.split_once('-')?;
-            let y: i64 = y.parse().ok()?;
-            let m: u32 = m.parse().ok()?;
+            let y = digits(y, 4, 10)?;
+            let m = digits(m, 2, 2)?;
             if y < 1 || !(1..=12).contains(&m) {
                 return None;
             }
-            Some((y * 12 + (m as i64 - 1)) as f64)
+            Some((y * 12 + (m - 1)) as f64)
         }
         "week" => {
-            // YYYY-Www -> days of that week's Monday.
+            // YYYY-Www -> days of that week's Monday. Week 53
+            // exists only when Jan 1 is Thursday, or Wednesday
+            // in a leap year.
             let (y, w) = v.split_once("-W")?;
-            let y: i64 = y.parse().ok()?;
-            let w: u32 = w.parse().ok()?;
+            let y = digits(y, 4, 10)?;
+            let w = digits(w, 2, 2)?;
             if y < 1 || !(1..=53).contains(&w) {
                 return None;
             }
+            if w == 53 {
+                let jan1 = days_from_civil(y, 1, 1)?;
+                let dow = (jan1 + 3).rem_euclid(7); // 0 = Monday
+                let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+                if !(dow == 3 || (leap && dow == 2)) {
+                    return None;
+                }
+            }
             // Jan 4 is always in week 1; back up to its Monday.
             let jan4 = days_from_civil(y, 1, 4)?;
-            let dow = (jan4 + 3).rem_euclid(7); // 0 = Monday (1970-01-01 = Thu)
+            let dow = (jan4 + 3).rem_euclid(7);
             let monday_w1 = jan4 - dow;
-            Some((monday_w1 + (w as i64 - 1) * 7) as f64)
+            Some((monday_w1 + (w - 1) * 7) as f64)
         }
         _ => None,
     }
@@ -1666,8 +2159,10 @@ line two</textarea>
         let html = r#"<form action="/x"><input type="email" name="e" value="not-an-email">
           <input type="number" name="n" value="abc"></form>"#;
         let doc = parse_html(html, "https://e.com/");
+        // Pristine invalid number sanitizes to empty (no
+        // badInput); only the email type mismatch reports.
         let problems = doc.forms()[0].validate();
-        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]
@@ -1728,10 +2223,12 @@ line two</textarea>
         </form>"#;
         let doc = parse_html(html, "https://e.com/");
         let problems = doc.forms()[0].validate();
-        // code pattern, short length, n step, d invalid date,
-        // t step, m email = 6. Radio group satisfied by b,
-        // readonly/hidden barred, bad pattern imposes nothing.
-        assert_eq!(problems.len(), 6, "{problems:?}");
+        // code pattern, n step, t step, m email = 4. Pristine
+        // short (minlength is dirty-only) and invalid date
+        // (sanitizes to empty) do not report. Radio group
+        // satisfied by b, readonly/hidden barred, bad pattern
+        // imposes nothing.
+        assert_eq!(problems.len(), 4, "{problems:?}");
         assert!(problems.iter().any(|p| p.contains("code")));
         assert!(problems.iter().any(|p| p.contains("step")));
     }
@@ -1760,6 +2257,262 @@ line two</textarea>
         assert_eq!(form.method, FormMethod::Dialog);
         assert_eq!(form.controls[0].kind, ControlKind::Text);
         assert!(form.build_submission(None, None).is_err());
+    }
+
+    fn one_form(html: &str) -> Form {
+        parse_html(html, "https://e.com/app/").forms().remove(0)
+    }
+    fn pairs(f: &Form) -> Vec<(String, String)> {
+        f.entries(None)
+            .iter()
+            .map(|e| (e.name.clone(), e.value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn spec_email_and_number_grammar() {
+        // WHATWG email: no dot required in domain; dots in local ok.
+        for ok in ["a@b", ".a..b@c-d.example", "a+b@x.y"] {
+            let f = one_form(&format!(
+                "<form><input type=email name=e value='{ok}'></form>"
+            ));
+            assert!(f.validate().is_empty(), "{ok}: {:?}", f.validate());
+        }
+        for bad in ["a@-b", "a@b-", "a b@c", "a@@c", "@c", "a@", "a@b..c"] {
+            let f = one_form(&format!(
+                "<form><input type=email name=e value='{bad}'></form>"
+            ));
+            assert_eq!(f.validate().len(), 1, "{bad}");
+        }
+        // HTML floating point: no leading +, no trailing dot.
+        for (v, ok) in [
+            (".5", true),
+            ("-1e-5", true),
+            ("1.", false),
+            ("+1", false),
+            ("1e", false),
+            ("0x10", false),
+            ("inf", false),
+        ] {
+            let mut f = one_form("<form><input type=number name=n step=any></form>");
+            f.set_value("n", v); // user-typed: badInput reported
+            assert_eq!(f.validate().is_empty(), ok, "{v}: {:?}", f.validate());
+            assert_eq!(pairs(&f)[0].1.is_empty(), !ok, "{v} sanitized");
+        }
+    }
+
+    #[test]
+    fn sanitization_and_required_on_sanitized() {
+        let f = one_form(
+            "<form><input type=email name=e value='  a@b.co\n'>\
+             <input type=text name=t value='a\nb'>\
+             <input type=date name=d value='2026-2-3'>\
+             <input type=number name=n required value='abc'>\
+             <input type=color name=c value='red'>\
+             <input type=range name=r min=0 max=5 value='99'></form>",
+        );
+        // Pristine invalid number/date sanitize to empty: only the
+        // required number reports (valueMissing), color/range never.
+        let p = f.validate();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("n is required"));
+        assert_eq!(
+            pairs(&f),
+            vec![
+                ("e".into(), "a@b.co".into()),
+                ("t".into(), "ab".into()),
+                ("d".into(), "".into()),
+                ("n".into(), "".into()),
+                ("c".into(), "#000000".into()),
+                ("r".into(), "5".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn step_fallback_base_and_any_case() {
+        // Invalid/zero step falls back to default step 1, base=min.
+        let f = one_form(
+            "<form><input type=number name=n min=1 step=0 value=2.5>\
+             <input type=number name=m step=ANY value=2.5>\
+             <input type=number name=k value=3 step=2></form>",
+        );
+        let p = f.validate();
+        // n: (2.5-1) not multiple of 1. k: base is default value 3.
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains('n'));
+    }
+
+    #[test]
+    fn length_constraints_dirty_and_utf16() {
+        let mut f = one_form(
+            "<form><input name=a minlength=3 value=ab>\
+             <input name=b maxlength=1 value='x\u{1F980}'>\
+             <input type=number name=n minlength=9 value=1></form>",
+        );
+        // Pristine markup values: no tooShort/tooLong; minlength
+        // does not apply to number at all.
+        assert!(f.validate().is_empty(), "{:?}", f.validate());
+        f.set_value("a", "ab");
+        f.set_value("b", "x\u{1F980}"); // 3 UTF-16 units > 1
+        let p = f.validate();
+        assert_eq!(p.len(), 2, "{p:?}");
+    }
+
+    #[test]
+    fn reset_restores_defaults() {
+        let mut f = one_form(
+            "<form><input name=t value=orig>\
+             <input type=checkbox name=c checked>\
+             <input type=radio name=r value=a checked>\
+             <input type=radio name=r value=b>\
+             <select name=s><option value=1>One<option value=2 selected>Two</select>\
+             <textarea name=ta>hello</textarea>\
+             <input type=file name=up></form>",
+        );
+        f.set_value("t", "changed");
+        f.set_checked("c", None, false);
+        f.set_checked("r", Some("b"), true);
+        f.set_selected("s", "1");
+        f.set_value("ta", "bye");
+        f.controls.iter_mut().find(|c| c.name == "up").unwrap().file =
+            Some(("x.png".into(), vec![1]));
+        f.reset();
+        assert_eq!(
+            pairs(&f),
+            vec![
+                ("t".into(), "orig".into()),
+                ("c".into(), "on".into()),
+                ("r".into(), "a".into()),
+                ("s".into(), "2".into()),
+                ("ta".into(), "hello".into()),
+                ("up".into(), "".into()),
+            ]
+        );
+        let t = f.controls.iter().find(|c| c.name == "t").unwrap();
+        assert_eq!(t.default_value, "orig");
+        assert!(!t.dirty);
+    }
+
+    #[test]
+    fn label_association_for_wrapping_and_hostile() {
+        let f = one_form(
+            "<form>\
+             <label for=a>Email address</label><input id=a name=e type=email>\
+             <label>Password <input id=b name=p type=password></label>\
+             <label for=a>Second label</label>\
+             <label for=ghost>Ghost</label>\
+             <div id=dup></div><label for=dup>Not labelable</label><input id=dup name=x>\
+             <label for=h>Hidden</label><input id=h name=h type=hidden>\
+             <label>Outer <label>Inner <input name=inner></label>\
+               <input name=outer></label>\
+             <label>Pick <select name=s><option>Alpha</option></select></label>\
+             </form>",
+        );
+        let get = |n: &str| f.controls.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(get("e").id, "a");
+        assert_eq!(get("e").labels, vec!["Email address", "Second label"]);
+        assert_eq!(get("p").labels, vec!["Password"]);
+        assert!(
+            get("x").labels.is_empty(),
+            "first id wins, div not labelable"
+        );
+        assert!(get("h").labels.is_empty(), "hidden not labelable");
+        assert_eq!(get("inner").labels, vec!["Inner"]);
+        assert_eq!(get("outer").labels, vec!["Outer"]);
+        assert_eq!(get("s").labels, vec!["Pick"]);
+    }
+
+    #[test]
+    fn dirname_charset_and_entry_newline_normalization() {
+        let f = one_form(
+            "<form dir=rtl><input name=t value='hi' dirname=t.dir>\
+             <input type=hidden name=_charset_>\
+             <input type=hidden name=_charset_ value=custom>\
+             <input type=checkbox name=c value='a\nb' checked>\
+             <select name=s><option value='x\ry' selected>Z</select></form>",
+        );
+        assert_eq!(
+            pairs(&f),
+            vec![
+                ("t".into(), "hi".into()),
+                ("t.dir".into(), "rtl".into()),
+                ("_charset_".into(), "UTF-8".into()),
+                ("_charset_".into(), "custom".into()),
+                ("c".into(), "a\r\nb".into()),
+                ("s".into(), "x\r\ny".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn readonly_fieldset_and_barred_rules() {
+        let f = one_form(
+            "<form><fieldset readonly><input name=a required></fieldset>\
+             <input name=b required readonly value=x>\
+             <input type=checkbox name=c required readonly>\
+             <select name=s required readonly><option value=''>Pick</select></form>",
+        );
+        // readonly does not propagate from fieldset; readonly text
+        // is barred, readonly checkbox/select are not (attr does
+        // not apply), placeholder select is valueMissing.
+        let p = f.validate();
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(pairs(&f).iter().any(|(n, v)| n == "b" && v == "x"));
+    }
+
+    #[test]
+    fn invalid_submitter_and_enumerated_attrs() {
+        let f = one_form(
+            "<form method=' post ' action=/a><input name=q value=1>\
+             <button type=button name=btn formmethod=post formaction=/evil>B</button>\
+             <input type=' email ' name=e value=not-an-email></form>",
+        );
+        // Enumerated attrs are not trimmed: method falls back to
+        // GET, type falls back to text (no email constraint).
+        assert_eq!(f.method, FormMethod::Get);
+        assert!(f.validate().is_empty(), "{:?}", f.validate());
+        // A type=button "submitter" applies no overrides.
+        let btn = f.controls.iter().position(|c| c.name == "btn").unwrap();
+        let sub = f.build_submission(Some(btn), None).unwrap();
+        assert_eq!(sub.method, FormMethod::Get);
+        assert!(sub.url.starts_with("https://e.com/a?"), "{}", sub.url);
+    }
+
+    #[test]
+    fn temporal_grammar_strict() {
+        for (ty, v, ok) in [
+            ("date", "2024-02-29", true),
+            ("date", "2023-02-29", false),
+            ("date", "2026-2-03", false),
+            ("time", "23:59:60", false),
+            ("time", "9:05", false),
+            ("month", "2026-13", false),
+            ("week", "2025-W53", false), // 2025 has 52 ISO weeks
+            ("week", "2026-W53", true),  // Jan 1 2026 is Thursday
+            ("datetime-local", "2026-01-01 10:00", true),
+        ] {
+            let mut f = one_form(&format!("<form><input type={ty} name=x></form>"));
+            f.set_value("x", v);
+            assert_eq!(f.validate().is_empty(), ok, "{ty} {v}: {:?}", f.validate());
+        }
+    }
+
+    #[test]
+    fn multipart_filename_basename_and_boundary_guard() {
+        let mut f = one_form(
+            "<form method=post enctype='multipart/form-data' action=/up>\
+             <input type=file name=doc></form>",
+        );
+        f.controls[0].file = Some(("../../etc/passwd".into(), vec![7]));
+        let sub = f.build_submission(None, Some("bad\r\nboundary")).unwrap();
+        assert!(
+            !sub.content_type.as_deref().unwrap().contains('\r'),
+            "{:?}",
+            sub.content_type
+        );
+        let body = String::from_utf8_lossy(&sub.body);
+        assert!(body.contains("filename=\"passwd\""), "{body}");
     }
 }
 
@@ -1832,13 +2585,24 @@ fn submit_form_inner(
                     .unwrap_or("application/x-www-form-urlencoded"),
                 submission.body,
             );
-            if let Some(document) = document {
-                request.origin = crate::web_security::origin_of(&document.source_url);
-                request.credentials = crate::engine::CredentialsMode::Include;
-                request.referrer_url = Some(document.source_url.clone());
-                request.referrer_policy = Some(document.referrer_policy);
+            match document {
+                Some(document) => {
+                    request.origin = crate::web_security::origin_of(&document.source_url);
+                    request.credentials = crate::engine::CredentialsMode::Include;
+                    request.referrer_url = Some(document.source_url.clone());
+                    request.referrer_policy = Some(document.referrer_policy);
+                    // The submitting document is the navigation
+                    // initiator: SameSite (Strict withheld,
+                    // Lax grace window) compares against it.
+                    crate::engine::fetch_request_from(
+                        &submission.url,
+                        &request,
+                        &document.source_url,
+                        document.referrer_policy,
+                    )
+                }
+                None => crate::engine::fetch_request(&submission.url, &request),
             }
-            crate::engine::fetch_request(&submission.url, &request)
         }
         FormMethod::Dialog => Err(crate::engine::FetchError::Unsupported(
             "method=dialog forms do not submit".into(),

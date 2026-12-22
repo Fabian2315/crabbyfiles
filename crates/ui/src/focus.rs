@@ -81,7 +81,12 @@ impl FocusManager {
 
     pub fn focus(&mut self, id: WidgetId) {
         self.register(id);
-        self.focused = Some(id);
+        // At the cap register() is a no-op for a new id; focusing
+        // it anyway left is_focused() true for an unregistered
+        // widget (diagnose() unhealthy, cycle() stranded).
+        if self.is_registered(id) {
+            self.focused = Some(id);
+        }
     }
 
     pub fn blur(&mut self) {
@@ -203,5 +208,18 @@ mod tests {
         fm.clear();
         assert!(fm.is_empty() && fm.focused().is_none());
         assert!(fm.diagnose().is_healthy());
+    }
+    #[test]
+    fn proof62_focus_at_cap_does_not_focus_unregistered() {
+        let mut fm = FocusManager::new();
+        for i in 0..100_000u32 {
+            fm.register(WidgetId(i));
+        }
+        fm.focus(WidgetId(999_999));
+        assert!(!fm.is_focused(WidgetId(999_999)));
+        assert!(fm.diagnose().is_healthy());
+        // Focusing a registered id at cap still works.
+        fm.focus(WidgetId(7));
+        assert!(fm.is_focused(WidgetId(7)));
     }
 }

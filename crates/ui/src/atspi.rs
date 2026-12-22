@@ -311,7 +311,7 @@ pub fn get_role_name_reply(node: &A11yNode) -> Value {
 /// `org.freedesktop.DBus.Properties.Get`, which wraps it in a variant;
 /// see [`property_reply`].
 pub fn get_name_reply(node: &A11yNode) -> Value {
-    Value::String(node.name.clone())
+    Value::String(crate::accessibility::clean_display_text(&node.name, false))
 }
 
 /// Wrap a property value the way `Properties.Get` returns it: `v`.
@@ -423,7 +423,7 @@ pub fn served_interfaces_for(node: &A11yNode) -> Vec<&'static str> {
     if node.range.is_some() && matches!(node.role, Role::ProgressBar | Role::ScrollBar) {
         ifaces.push(IFACE_VALUE);
     }
-    if matches!(node.role, Role::List | Role::Tree | Role::TabList) && node.action_id.is_some() {
+    if matches!(node.role, Role::List | Role::Tree | Role::TabList) && node.has_valid_action_id() {
         ifaces.push(IFACE_SELECTION);
     }
     ifaces
@@ -545,7 +545,10 @@ pub fn string_at_offset(text: &str, offset: i32, granularity: u32) -> (String, i
 /// place path, field contents, status detail). Without this the value
 /// built into the tree never reached the wire at all.
 pub fn get_description_reply(node: &A11yNode) -> Value {
-    Value::String(node.value.clone().unwrap_or_default())
+    Value::String(crate::accessibility::clean_display_text(
+        node.value.as_deref().unwrap_or_default(),
+        true,
+    ))
 }
 
 /// `GetInterfaces() -> as` (planned mapping; the server overrides with
@@ -565,11 +568,27 @@ pub fn get_interfaces_reply(node: &A11yNode) -> Value {
 /// coordinate-type argument (screen/window/parent) is the bridge's
 /// concern once window positions are known.
 pub fn get_extents_reply(node: &A11yNode) -> Value {
+    // Non-finite geometry reports 0, never saturated i32
+    // extremes; negative sizes clamp to 0.
+    fn px(v: f32) -> i32 {
+        if v.is_finite() {
+            v.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+        } else {
+            0
+        }
+    }
+    fn size(v: f32) -> i32 {
+        if v.is_finite() {
+            v.round().clamp(0.0, i32::MAX as f32) as i32
+        } else {
+            0
+        }
+    }
     Value::Struct(vec![
-        Value::Int32(node.bounds.x().round() as i32),
-        Value::Int32(node.bounds.y().round() as i32),
-        Value::Int32(node.bounds.width().round() as i32),
-        Value::Int32(node.bounds.height().round() as i32),
+        Value::Int32(px(node.bounds.x())),
+        Value::Int32(px(node.bounds.y())),
+        Value::Int32(size(node.bounds.width())),
+        Value::Int32(size(node.bounds.height())),
     ])
 }
 
@@ -1405,5 +1424,30 @@ mod tests {
         let events = diff_events(Some(&old), Some(&new));
         assert!(events.contains(&TreeEvent::CacheRemove { node_id: 2 }));
         assert!(events.contains(&TreeEvent::CacheAdd { node_id: 9 }));
+    }
+
+    #[test]
+    fn proof43_extents_and_selection_interfaces_are_honest() {
+        // Non-finite / negative geometry never reaches AT as
+        // saturated i32 extremes.
+        let node = A11yNode::new(
+            1,
+            Role::Button,
+            "B",
+            Rect::new(f32::INFINITY, f32::NAN, -5.0, 10.0),
+        );
+        assert_eq!(
+            get_extents_reply(&node),
+            Value::Struct(vec![
+                Value::Int32(0),
+                Value::Int32(0),
+                Value::Int32(0),
+                Value::Int32(10),
+            ])
+        );
+        // Selection is not advertised for an empty/invisible id
+        // that no command can address.
+        let list = A11yNode::new(2, Role::List, "L", Rect::ZERO).action_id("\u{200b}");
+        assert!(!served_interfaces_for(&list).contains(&IFACE_SELECTION));
     }
 }

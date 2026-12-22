@@ -40,7 +40,7 @@
 //! before, `attendees_of` always reported NEEDS-ACTION.
 
 use crate::datetime::DateTime;
-use crate::ics::{escape_text, parse_ics, write_ics};
+use crate::ics::{escape_text, parse_ics, revision_is_stale, write_ics};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus};
 use crate::sharing::{
     attendees_of, build_rsvp_reply, parse_attendee_line, store_attendee_states, Attendee, PartStat,
@@ -121,31 +121,100 @@ impl ItipMethod {
 pub struct ItipMessage {
     pub method: ItipMethod,
     pub events: Vec<Event>,
-    /// (uid, rich attendee lines) in document order; the
-    /// plain ICS parse keeps only addresses, PARTSTAT and
-    /// role live here (and in `Event::attendee_partstats`).
-    pub attendees: Vec<(String, Vec<Attendee>)>,
+    /// (uid, recurrence-id, rich attendee lines) per component
+    /// in document order; the plain ICS parse keeps only
+    /// addresses, PARTSTAT and role live here (and in
+    /// `Event::attendee_partstats`). Keyed by component, not
+    /// just UID: a master and its RECURRENCE-ID override share
+    /// a UID but carry different attendee lines.
+    pub attendees: Vec<(String, Option<DateTime>, Vec<Attendee>)>,
     pub warnings: Vec<String>,
 }
 
 impl ItipMessage {
+    /// Attendee lines of the first component with this UID
+    /// (the master, in any well-formed document order after
+    /// `apply_itip`'s master-first processing).
     pub fn attendees_for(&self, uid: &str) -> &[Attendee] {
         self.attendees
             .iter()
-            .find(|(u, _)| u == uid)
-            .map(|(_, a)| a.as_slice())
+            .find(|(u, _, _)| u == uid)
+            .map(|(_, _, a)| a.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Attendee lines of one exact component.
+    pub fn attendees_for_component(
+        &self,
+        uid: &str,
+        recurrence_id: Option<DateTime>,
+    ) -> &[Attendee] {
+        self.attendees
+            .iter()
+            .find(|(u, rid, _)| u == uid && *rid == recurrence_id)
+            .map(|(_, _, a)| a.as_slice())
             .unwrap_or(&[])
     }
 }
 
+/// Unfold RFC 5545 continuation lines (CRLF/LF + space or tab).
+fn unfold(text: &str) -> String {
+    text.replace("\r\n ", "")
+        .replace("\r\n\t", "")
+        .replace("\n ", "")
+        .replace("\n\t", "")
+}
+
+/// Calendar-level METHOD values, in order. Property names are
+/// case-insensitive and may carry parameters; a METHOD inside
+/// a component is not the scheduling method.
+fn method_values(text: &str) -> Vec<String> {
+    let unfolded = unfold(text);
+    let mut values = Vec::new();
+    let mut depth = 0usize; // component nesting below VCALENDAR
+    for line in unfolded.lines() {
+        let line = line.trim();
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("BEGIN:") && upper != "BEGIN:VCALENDAR" {
+            depth += 1;
+            continue;
+        }
+        if upper.starts_with("END:") && upper != "END:VCALENDAR" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 0 {
+            let name_end = line.find([';', ':']).unwrap_or(line.len());
+            if line[..name_end].eq_ignore_ascii_case("METHOD") {
+                if let Some((_, value)) = line.split_once(':') {
+                    values.push(value.trim().to_string());
+                }
+            }
+        }
+    }
+    values
+}
+
 /// Extract METHOD and parse components. A document without
 /// METHOD is a plain ICS import, not an iTIP message.
+/// Duplicate or unknown METHOD values fail explicitly: which
+/// scheduling action a document requests must never be a guess.
 pub fn parse_itip(text: &str, calendar_id: &str) -> Result<ItipMessage, String> {
     if text.len() > MAX_ITIP_BYTES {
         return Err(format!("iTIP document exceeds {MAX_ITIP_BYTES} bytes"));
     }
-    let method = extract_method(text)
-        .ok_or_else(|| "no METHOD property; not an iTIP scheduling message".to_string())?;
+    let values = method_values(text);
+    let method = match values.len() {
+        0 => return Err("no METHOD property; not an iTIP scheduling message".to_string()),
+        1 => ItipMethod::from_ics(&values[0])
+            .ok_or_else(|| format!("unknown METHOD {:?}; not processed", values[0]))?,
+        n => {
+            return Err(format!(
+            "document carries {n} METHOD properties ({:?}); ambiguous scheduling message refused",
+            values.join(", ")
+        ))
+        }
+    };
     let import =
         parse_ics(text, calendar_id, "Invitations", "#3b82f6").map_err(|e| e.to_string())?;
     if import.events.is_empty() {
@@ -157,26 +226,64 @@ pub fn parse_itip(text: &str, calendar_id: &str) -> Result<ItipMessage, String> 
             import.events.len()
         ));
     }
-    // Rich attendee lines per uid (PARTSTAT/role), bounded.
-    let unfolded = text.replace("\r\n ", "").replace("\n ", "");
-    let mut attendees: Vec<(String, Vec<Attendee>)> = Vec::new();
+    // Rich attendee lines per component (PARTSTAT/role),
+    // bounded. Nested components (VALARM) are skipped: an
+    // ATTENDEE there is an alarm recipient, not a reply.
+    let unfolded = unfold(text);
+    let mut attendees: Vec<(String, Option<DateTime>, Vec<Attendee>)> = Vec::new();
     let mut current_uid = String::new();
+    let mut current_rid: Option<DateTime> = None;
     let mut current: Vec<Attendee> = Vec::new();
     let mut in_event = false;
+    let mut nested = 0usize;
     for line in unfolded.lines() {
         let upper = line.to_ascii_uppercase();
-        if upper == "BEGIN:VEVENT" {
+        if upper.trim() == "BEGIN:VEVENT" && !in_event {
             in_event = true;
+            nested = 0;
             current_uid.clear();
+            current_rid = None;
             current.clear();
-        } else if upper == "END:VEVENT" {
-            if in_event && !current_uid.is_empty() {
-                attendees.push((current_uid.clone(), std::mem::take(&mut current)));
+            continue;
+        }
+        if !in_event {
+            continue;
+        }
+        if upper.starts_with("BEGIN:") {
+            nested += 1;
+            continue;
+        }
+        if upper.starts_with("END:") {
+            if nested > 0 {
+                nested -= 1;
+                continue;
             }
-            in_event = false;
-        } else if in_event && upper.starts_with("UID:") {
-            current_uid = line[4..].trim().to_string();
-        } else if in_event && upper.starts_with("ATTENDEE") && current.len() < 5_000 {
+            if upper.trim() == "END:VEVENT" {
+                if !current_uid.is_empty() {
+                    attendees.push((
+                        current_uid.clone(),
+                        current_rid,
+                        std::mem::take(&mut current),
+                    ));
+                }
+                in_event = false;
+            }
+            continue;
+        }
+        if nested > 0 {
+            continue;
+        }
+        let name_end = line.find([';', ':']).unwrap_or(line.len());
+        let name = &line[..name_end];
+        if name.eq_ignore_ascii_case("UID") {
+            if let Some((_, value)) = line.split_once(':') {
+                current_uid = value.trim().to_string();
+            }
+        } else if name.eq_ignore_ascii_case("RECURRENCE-ID") {
+            if let Some((_, value)) = line.split_once(':') {
+                current_rid = parse_basic_datetime(value.trim());
+            }
+        } else if name.eq_ignore_ascii_case("ATTENDEE") && current.len() < 5_000 {
             if let Some(a) = parse_attendee_line(line) {
                 current.push(a);
             }
@@ -190,23 +297,36 @@ pub fn parse_itip(text: &str, calendar_id: &str) -> Result<ItipMessage, String> 
     })
 }
 
-pub fn extract_method(text: &str) -> Option<ItipMethod> {
-    // Unfold continuation lines, then look at calendar-level
-    // METHOD (before the first BEGIN:VEVENT).
-    let unfolded = text.replace("\r\n ", "").replace("\n ", "");
-    for line in unfolded.lines() {
-        let line = line.trim();
-        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
-            break;
-        }
-        if let Some(value) = line
-            .strip_prefix("METHOD:")
-            .or_else(|| line.strip_prefix("method:"))
-        {
-            return ItipMethod::from_ics(value);
-        }
+/// `YYYYMMDDTHHMMSS[Z]` / `YYYYMMDD` wall time, for matching a
+/// component's RECURRENCE-ID as written.
+fn parse_basic_datetime(value: &str) -> Option<DateTime> {
+    let v = value.strip_suffix('Z').unwrap_or(value);
+    let num = |range: std::ops::Range<usize>| v.get(range)?.parse::<u32>().ok();
+    let date = crate::datetime::Date::new(num(0..4)? as i32, num(4..6)?, num(6..8)?)?;
+    if v.len() == 8 {
+        return Some(DateTime::midnight(date));
     }
-    None
+    if v.len() != 15 || !v[8..].starts_with('T') {
+        return None;
+    }
+    Some(DateTime::new(
+        date,
+        crate::datetime::TimeOfDay {
+            hour: num(9..11)?,
+            minute: num(11..13)?,
+            second: num(13..15)?,
+        },
+    ))
+}
+
+pub fn extract_method(text: &str) -> Option<ItipMethod> {
+    // Exactly one calendar-level METHOD, known value; anything
+    // else is not a scheduling message we will act on.
+    let values = method_values(text);
+    match values.len() {
+        1 => ItipMethod::from_ics(&values[0]),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +380,13 @@ fn same_person(a: &str, b: &str) -> bool {
 /// local user's mail address (identity checks + RSVP reply);
 /// `calendar_id` receives newly created events;
 /// `dtstamp_utc` stamps any reply document.
+///
+/// Components are applied master-first regardless of document
+/// order (a REQUEST carrying a series plus RECURRENCE-ID
+/// exceptions is one message; the exception must land on the
+/// series, never replace it), and every component is ordered
+/// against the stored copy of that exact component by
+/// SEQUENCE, then DTSTAMP.
 pub fn apply_itip(
     store: &mut CalendarStore,
     text: &str,
@@ -268,8 +395,15 @@ pub fn apply_itip(
     dtstamp_utc: DateTime,
 ) -> Result<Vec<ItipOutcome>, String> {
     let message = parse_itip(text, calendar_id)?;
+    let sibling_rids: Vec<(String, DateTime)> = message
+        .events
+        .iter()
+        .filter_map(|e| e.recurrence_id.map(|rid| (e.uid().to_string(), rid)))
+        .collect();
+    let mut ordered: Vec<&Event> = message.events.iter().collect();
+    ordered.sort_by_key(|e| e.recurrence_id.is_some());
     let mut outcomes = Vec::new();
-    for incoming in &message.events {
+    for incoming in ordered {
         outcomes.push(apply_one(
             store,
             message.method,
@@ -278,6 +412,7 @@ pub fn apply_itip(
             my_address,
             dtstamp_utc,
             &message.warnings,
+            &sibling_rids,
         ));
     }
     Ok(outcomes)
@@ -289,6 +424,19 @@ fn stored_master<'a>(store: &'a CalendarStore, uid: &str) -> Option<&'a Event> {
         .iter()
         .find(|e| e.uid() == uid && e.recurrence_id.is_none())
         .or_else(|| store.events.iter().find(|e| e.uid() == uid))
+}
+
+/// The stored copy of one exact component (master or one
+/// RECURRENCE-ID override), never a sibling component.
+fn stored_component<'a>(
+    store: &'a CalendarStore,
+    uid: &str,
+    recurrence_id: Option<DateTime>,
+) -> Option<&'a Event> {
+    store
+        .events
+        .iter()
+        .find(|e| e.uid() == uid && e.recurrence_id == recurrence_id)
 }
 
 fn outcome(
@@ -309,6 +457,177 @@ fn outcome(
     }
 }
 
+fn stale_outcome(
+    method: ItipMethod,
+    incoming: &Event,
+    existing: &Event,
+    warnings: &[String],
+) -> ItipOutcome {
+    outcome(
+        method,
+        ItipAction::StaleIgnored,
+        incoming,
+        format!(
+            "stale {} for {:?} (SEQUENCE {}/{:?} does not supersede stored {}/{:?}) ignored",
+            method.ics_name(),
+            incoming.title,
+            incoming.sequence,
+            incoming.dtstamp,
+            existing.sequence,
+            existing.dtstamp
+        ),
+        warnings,
+    )
+}
+
+/// Organizer authority gate for organizer-originated methods.
+/// A missing ORGANIZER is not a pass: omitting the property
+/// must not let anyone move or cancel someone else's meeting.
+/// Returns the rejection outcome when the gate fails.
+fn organizer_gate(
+    method: ItipMethod,
+    incoming: &Event,
+    existing: Option<&Event>,
+    warnings: &[String],
+) -> Option<ItipOutcome> {
+    if incoming.organizer.trim().is_empty() {
+        return Some(outcome(
+            method,
+            ItipAction::Rejected,
+            incoming,
+            format!(
+                "{} for {:?} rejected: no ORGANIZER (RFC 5546 requires one)",
+                method.ics_name(),
+                incoming.title
+            ),
+            warnings,
+        ));
+    }
+    if let Some(existing) = existing {
+        if !existing.organizer.is_empty() && !same_person(&existing.organizer, &incoming.organizer)
+        {
+            return Some(outcome(
+                method,
+                ItipAction::Rejected,
+                incoming,
+                format!(
+                    "{} for {:?} rejected: organizer changed from {} to {}",
+                    method.ics_name(),
+                    incoming.title,
+                    existing.organizer,
+                    incoming.organizer
+                ),
+                warnings,
+            ));
+        }
+    }
+    None
+}
+
+/// Insert/replace one exact component, preserving local
+/// identity/calendar and any RSVP states already recorded
+/// (the organizer's copy of attendee states is often stale),
+/// then re-link overrides: the master EXDATE-excludes every
+/// overridden occurrence, and a master update that EXDATEs an
+/// occurrence with no override in the same message removes
+/// that stored override (the instance was cancelled).
+fn upsert_component(
+    store: &mut CalendarStore,
+    incoming: &Event,
+    existing: Option<&Event>,
+    calendar_id: &str,
+    sibling_rids: &[(String, DateTime)],
+) -> Event {
+    let uid = incoming.uid().to_string();
+    let mut event = incoming.clone();
+    event.calendar_id = existing
+        .map(|e| e.calendar_id.clone())
+        .unwrap_or_else(|| calendar_id.to_string());
+    if let Some(existing) = existing {
+        event.id = existing.id.clone();
+        for (addr, state) in &existing.attendee_partstats {
+            if !event
+                .attendee_partstats
+                .iter()
+                .any(|(a, _)| a.eq_ignore_ascii_case(addr))
+            {
+                event.attendee_partstats.push((addr.clone(), state.clone()));
+            }
+        }
+        if event.dtstamp.is_none() {
+            event.dtstamp = existing.dtstamp;
+        }
+    }
+    let stored = event.clone();
+    store.add_event(event);
+    if incoming.recurrence_id.is_none() {
+        // Master landed: drop overrides the new master
+        // EXDATEs (unless the same message re-supplies them),
+        // and EXDATE-link the overrides that remain.
+        let exdates = stored.exdates.clone();
+        let doomed: Vec<String> = store
+            .events
+            .iter()
+            .filter(|e| {
+                e.uid() == uid
+                    && e.recurrence_id.is_some_and(|rid| {
+                        let wall = crate::model::absolute_trigger_wall(
+                            rid,
+                            &e.recurrence_id_timezone,
+                            &stored.timezone,
+                        )
+                        .unwrap_or(rid);
+                        exdates.contains(&wall)
+                            && !sibling_rids.iter().any(|(u, r)| u == &uid && *r == rid)
+                    })
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        for id in doomed {
+            store.remove_event(&id);
+        }
+        link_overrides(store, &uid);
+    } else {
+        link_overrides(store, &uid);
+    }
+    stored
+}
+
+/// Ensure the master EXDATE-excludes every override's
+/// occurrence (in the master's frame), so an overridden
+/// instance never shows twice.
+fn link_overrides(store: &mut CalendarStore, uid: &str) {
+    let Some(master) = store
+        .events
+        .iter()
+        .find(|e| e.uid() == uid && e.recurrence_id.is_none())
+        .cloned()
+    else {
+        return;
+    };
+    let mut master = master;
+    let mut changed = false;
+    for over in store
+        .events
+        .iter()
+        .filter(|e| e.uid() == uid && e.recurrence_id.is_some())
+    {
+        let rid = over.recurrence_id.unwrap();
+        if let Some(wall) =
+            crate::model::absolute_trigger_wall(rid, &over.recurrence_id_timezone, &master.timezone)
+        {
+            if !master.exdates.contains(&wall) {
+                master.exdates.push(wall);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        master.exdates.sort();
+        store.add_event(master);
+    }
+}
+
 fn apply_one(
     store: &mut CalendarStore,
     method: ItipMethod,
@@ -317,64 +636,22 @@ fn apply_one(
     my_address: &str,
     dtstamp_utc: DateTime,
     warnings: &[String],
+    sibling_rids: &[(String, DateTime)],
 ) -> ItipOutcome {
     let uid = incoming.uid().to_string();
-    let stored = stored_master(store, &uid).cloned();
+    let exact = stored_component(store, &uid, incoming.recurrence_id).cloned();
+    let master = stored_master(store, &uid).cloned();
+    // Revision ordering is against the exact component when
+    // known, else against the master (an exception older than
+    // the series revision it belongs to is stale too).
+    let ordering_base = exact.as_ref().or(master.as_ref());
     match method {
-        ItipMethod::Publish => {
-            // Import/update without reply semantics. Still
-            // sequence-ordered so an old publish cannot roll
-            // back a newer copy.
-            if let Some(existing) = &stored {
-                if incoming.sequence < existing.sequence {
-                    return outcome(
-                        method,
-                        ItipAction::StaleIgnored,
-                        incoming,
-                        format!(
-                            "stale PUBLISH for {:?} (sequence {} < {}) ignored",
-                            incoming.title, incoming.sequence, existing.sequence
-                        ),
-                        warnings,
-                    );
+        ItipMethod::Publish | ItipMethod::Request => {
+            if method == ItipMethod::Request {
+                if let Some(reject) = organizer_gate(method, incoming, master.as_ref(), warnings) {
+                    return reject;
                 }
-            }
-            let mut event = incoming.clone();
-            event.calendar_id = stored
-                .as_ref()
-                .map(|e| e.calendar_id.clone())
-                .unwrap_or_else(|| calendar_id.to_string());
-            if let Some(existing) = &stored {
-                event.id = existing.id.clone();
-            }
-            let created = stored.is_none();
-            store.add_event(event);
-            outcome(
-                method,
-                if created {
-                    ItipAction::Created
-                } else {
-                    ItipAction::Published
-                },
-                incoming,
-                format!("published event {:?} imported", incoming.title),
-                warnings,
-            )
-        }
-        ItipMethod::Request => {
-            if let Some(existing) = &stored {
-                if incoming.sequence < existing.sequence {
-                    return outcome(
-                        method,
-                        ItipAction::StaleIgnored,
-                        incoming,
-                        format!(
-                            "stale REQUEST for {:?} (sequence {} < {}) ignored",
-                            incoming.title, incoming.sequence, existing.sequence
-                        ),
-                        warnings,
-                    );
-                }
+            } else if let Some(existing) = &master {
                 if !existing.organizer.is_empty()
                     && !incoming.organizer.is_empty()
                     && !same_person(&existing.organizer, &incoming.organizer)
@@ -384,58 +661,61 @@ fn apply_one(
                         ItipAction::Rejected,
                         incoming,
                         format!(
-                            "REQUEST for {:?} rejected: organizer changed from {} to {}",
+                            "PUBLISH for {:?} rejected: organizer changed from {} to {}",
                             incoming.title, existing.organizer, incoming.organizer
                         ),
                         warnings,
                     );
                 }
             }
-            let mut event = incoming.clone();
-            event.calendar_id = stored
-                .as_ref()
-                .map(|e| e.calendar_id.clone())
-                .unwrap_or_else(|| calendar_id.to_string());
-            if let Some(existing) = &stored {
-                event.id = existing.id.clone();
-                // Preserve RSVP states already recorded: the
-                // organizer's copy of attendee states in a
-                // REQUEST is often stale.
-                for (addr, state) in &existing.attendee_partstats {
-                    if !event
-                        .attendee_partstats
-                        .iter()
-                        .any(|(a, _)| a.eq_ignore_ascii_case(addr))
-                    {
-                        event.attendee_partstats.push((addr.clone(), state.clone()));
-                    }
+            if incoming.recurrence_id.is_some() && exact.is_none() && master.is_none() {
+                return outcome(
+                    method,
+                    ItipAction::UnknownEvent,
+                    incoming,
+                    format!(
+                        "{} carries a RECURRENCE-ID exception for unknown series {:?} (uid {uid}); not applied standalone",
+                        method.ics_name(),
+                        incoming.title
+                    ),
+                    warnings,
+                );
+            }
+            if let Some(existing) = ordering_base {
+                if revision_is_stale(incoming, existing) {
+                    return stale_outcome(method, incoming, existing, warnings);
                 }
             }
-            let created = stored.is_none();
-            let stored_event = event.clone();
-            store.add_event(event);
+            let created = exact.is_none();
+            let stored_event =
+                upsert_component(store, incoming, exact.as_ref(), calendar_id, sibling_rids);
             let mut result = outcome(
                 method,
                 if created {
                     ItipAction::Created
+                } else if method == ItipMethod::Publish {
+                    ItipAction::Published
                 } else {
                     ItipAction::Updated
                 },
                 incoming,
                 format!(
-                    "invitation {:?} {}",
+                    "{} {:?} {}",
+                    if method == ItipMethod::Publish {
+                        "published event"
+                    } else {
+                        "invitation"
+                    },
                     incoming.title,
                     if created { "received" } else { "updated" }
                 ),
                 warnings,
             );
-            // If I am an attendee, prepare the RSVP reply
-            // document (NEEDS-ACTION until the user answers;
-            // the GUI re-builds it with the chosen PARTSTAT).
-            if incoming
-                .attendees
-                .iter()
-                .any(|a| same_person(a, my_address))
+            if method == ItipMethod::Request
+                && incoming
+                    .attendees
+                    .iter()
+                    .any(|a| same_person(a, my_address))
             {
                 let mut me = Attendee::new(normalize_addr(my_address));
                 me.partstat = attendees_of(&stored_event)
@@ -449,7 +729,7 @@ fn apply_one(
             result
         }
         ItipMethod::Reply => {
-            let Some(existing) = stored else {
+            let Some(existing) = exact.clone().or_else(|| master.clone()) else {
                 return outcome(
                     method,
                     ItipAction::UnknownEvent,
@@ -461,21 +741,34 @@ fn apply_one(
                     warnings,
                 );
             };
-            if incoming.sequence < existing.sequence {
+            if revision_is_stale(incoming, &existing) {
+                return stale_outcome(method, incoming, &existing, warnings);
+            }
+            // RFC 5546: a REPLY carries the single replying
+            // attendee. A document naming several attendees
+            // with PARTSTATs is one attendee answering for
+            // everyone; refuse it whole rather than recording
+            // answers nobody gave.
+            let mut distinct: Vec<String> = Vec::new();
+            for (addr, _) in &incoming.attendee_partstats {
+                let norm = normalize_addr(addr);
+                if !distinct.contains(&norm) {
+                    distinct.push(norm);
+                }
+            }
+            if distinct.len() > 1 {
                 return outcome(
                     method,
-                    ItipAction::StaleIgnored,
+                    ItipAction::Rejected,
                     incoming,
                     format!(
-                        "stale REPLY for {:?} (sequence {} < {}) ignored",
-                        incoming.title, incoming.sequence, existing.sequence
+                        "REPLY for {:?} names {} attendees with PARTSTATs; a REPLY answers for one attendee only",
+                        incoming.title,
+                        distinct.len()
                     ),
                     warnings,
                 );
             }
-            // Only attendees already on the event may reply,
-            // and only about themselves: apply each incoming
-            // PARTSTAT to the matching stored attendee.
             let mut attendees = attendees_of(&existing);
             let mut recorded: Vec<String> = Vec::new();
             for (addr, state) in &incoming.attendee_partstats {
@@ -500,6 +793,9 @@ fn apply_one(
             }
             let mut updated = existing.clone();
             store_attendee_states(&mut updated, &attendees);
+            if incoming.dtstamp.is_some() {
+                updated.dtstamp = incoming.dtstamp;
+            }
             store.add_event(updated);
             outcome(
                 method,
@@ -514,7 +810,7 @@ fn apply_one(
             )
         }
         ItipMethod::Cancel => {
-            let Some(existing) = stored else {
+            let Some(existing) = master.clone() else {
                 return outcome(
                     method,
                     ItipAction::UnknownEvent,
@@ -526,41 +822,32 @@ fn apply_one(
                     warnings,
                 );
             };
-            if incoming.sequence < existing.sequence {
-                return outcome(
-                    method,
-                    ItipAction::StaleIgnored,
-                    incoming,
-                    format!(
-                        "stale CANCEL for {:?} (sequence {} < {}) ignored",
-                        incoming.title, incoming.sequence, existing.sequence
-                    ),
-                    warnings,
-                );
+            if let Some(reject) = organizer_gate(method, incoming, Some(&existing), warnings) {
+                return reject;
             }
-            if !existing.organizer.is_empty()
-                && !incoming.organizer.is_empty()
-                && !same_person(&existing.organizer, &incoming.organizer)
-            {
-                return outcome(
-                    method,
-                    ItipAction::Rejected,
-                    incoming,
-                    format!(
-                        "CANCEL for {:?} rejected: sender is not the organizer ({})",
-                        incoming.title, existing.organizer
-                    ),
-                    warnings,
-                );
+            if let Some(base) = ordering_base {
+                if revision_is_stale(incoming, base) {
+                    return stale_outcome(method, incoming, base, warnings);
+                }
             }
             if let Some(recurrence_id) = incoming.recurrence_id {
-                // Cancel one instance: record an EXDATE on the
-                // master and drop any override for it.
+                // Cancel one instance: EXDATE on the master
+                // (in the master's frame) and drop the override.
+                let wall = crate::model::absolute_trigger_wall(
+                    recurrence_id,
+                    &incoming.recurrence_id_timezone,
+                    &existing.timezone,
+                )
+                .unwrap_or(recurrence_id);
                 let mut master = existing.clone();
-                if !master.exdates.contains(&recurrence_id) {
-                    master.exdates.push(recurrence_id);
+                if !master.exdates.contains(&wall) {
+                    master.exdates.push(wall);
+                    master.exdates.sort();
                 }
                 master.sequence = master.sequence.max(incoming.sequence);
+                if incoming.dtstamp.is_some() {
+                    master.dtstamp = incoming.dtstamp;
+                }
                 store.add_event(master);
                 let override_ids: Vec<String> = store
                     .events
@@ -579,10 +866,15 @@ fn apply_one(
                     warnings,
                 )
             } else {
-                let mut cancelled = existing.clone();
-                cancelled.status = EventStatus::Cancelled;
-                cancelled.sequence = cancelled.sequence.max(incoming.sequence);
-                store.add_event(cancelled);
+                // Whole series: every component cancels, so no
+                // override occurrence outlives the series.
+                for e in store.events.iter_mut().filter(|e| e.uid() == uid) {
+                    e.status = EventStatus::Cancelled;
+                    e.sequence = e.sequence.max(incoming.sequence);
+                    if incoming.dtstamp.is_some() {
+                        e.dtstamp = incoming.dtstamp;
+                    }
+                }
                 outcome(
                     method,
                     ItipAction::Cancelled,
@@ -593,7 +885,7 @@ fn apply_one(
             }
         }
         ItipMethod::Add => {
-            let Some(existing) = stored else {
+            let Some(existing) = master.clone() else {
                 return outcome(
                     method,
                     ItipAction::UnknownEvent,
@@ -605,36 +897,21 @@ fn apply_one(
                     warnings,
                 );
             };
-            if !existing.organizer.is_empty()
-                && !incoming.organizer.is_empty()
-                && !same_person(&existing.organizer, &incoming.organizer)
-            {
-                return outcome(
-                    method,
-                    ItipAction::Rejected,
-                    incoming,
-                    format!(
-                        "ADD for {:?} rejected: sender is not the organizer",
-                        incoming.title
-                    ),
-                    warnings,
-                );
+            if let Some(reject) = organizer_gate(method, incoming, Some(&existing), warnings) {
+                return reject;
+            }
+            if let Some(base) = ordering_base {
+                if revision_is_stale(incoming, base) {
+                    return stale_outcome(method, incoming, base, warnings);
+                }
             }
             let mut instance = incoming.clone();
-            instance.calendar_id = existing.calendar_id.clone();
             if instance.recurrence_id.is_none() {
                 instance.recurrence_id = Some(instance.start);
                 instance.recurrence_id_timezone = instance.timezone.clone();
             }
-            instance.id = format!(
-                "{}#{}",
-                uid,
-                instance
-                    .recurrence_id
-                    .map(|d| d.epoch_seconds_as_utc())
-                    .unwrap_or(0)
-            );
-            store.add_event(instance);
+            let prior = stored_component(store, &uid, instance.recurrence_id).cloned();
+            upsert_component(store, &instance, prior.as_ref(), calendar_id, sibling_rids);
             outcome(
                 method,
                 ItipAction::InstanceAdded,
@@ -644,7 +921,7 @@ fn apply_one(
             )
         }
         ItipMethod::Refresh => {
-            let Some(existing) = stored else {
+            let Some(existing) = exact.clone().or_else(|| master.clone()) else {
                 return outcome(
                     method,
                     ItipAction::UnknownEvent,
@@ -653,6 +930,25 @@ fn apply_one(
                     warnings,
                 );
             };
+            // Only an attendee of the event may ask for the
+            // current copy; answering an outsider would hand
+            // them the full invitation (attendees included).
+            let requester = incoming.attendees.first().map(|a| normalize_addr(a));
+            match &requester {
+                Some(who) if existing.attendees.iter().any(|a| same_person(a, who)) => {}
+                _ => {
+                    return outcome(
+                        method,
+                        ItipAction::Rejected,
+                        incoming,
+                        format!(
+                            "REFRESH for {:?} rejected: requester is not an attendee of the event",
+                            incoming.title
+                        ),
+                        warnings,
+                    );
+                }
+            }
             let calendar = store
                 .calendar(&existing.calendar_id)
                 .cloned()
@@ -665,20 +961,45 @@ fn apply_one(
                 warnings,
             );
             result.reply_ics = Some(build_request(&calendar, &existing, dtstamp_utc));
-            result.reply_to = incoming.attendees.first().map(|a| normalize_addr(a));
+            result.reply_to = requester;
             result
         }
         ItipMethod::Counter => {
-            // A proposal, never a mutation. The caller shows
-            // it; accept_counter / build_decline_counter act.
-            let known = stored.is_some();
+            let Some(existing) = exact.clone().or_else(|| master.clone()) else {
+                return outcome(
+                    method,
+                    ItipAction::UnknownEvent,
+                    incoming,
+                    format!(
+                        "COUNTER for unknown event {:?} (uid {uid}) not applied",
+                        incoming.title
+                    ),
+                    warnings,
+                );
+            };
+            if revision_is_stale(incoming, &existing) {
+                return stale_outcome(method, incoming, &existing, warnings);
+            }
+            // Only an attendee may counter-propose.
+            let proposer = incoming.attendees.first().map(|a| normalize_addr(a));
+            match &proposer {
+                Some(who) if existing.attendees.iter().any(|a| same_person(a, who)) => {}
+                _ => {
+                    return outcome(
+                        method,
+                        ItipAction::Rejected,
+                        incoming,
+                        format!(
+                            "COUNTER for {:?} rejected: proposer is not an attendee of the event",
+                            incoming.title
+                        ),
+                        warnings,
+                    );
+                }
+            }
             outcome(
                 method,
-                if known {
-                    ItipAction::CounterProposed
-                } else {
-                    ItipAction::UnknownEvent
-                },
+                ItipAction::CounterProposed,
                 incoming,
                 format!(
                     "counter-proposal for {:?}: new start {:?} (not applied)",
@@ -687,16 +1008,36 @@ fn apply_one(
                 warnings,
             )
         }
-        ItipMethod::DeclineCounter => outcome(
-            method,
-            ItipAction::CounterDeclined,
-            incoming,
-            format!(
-                "organizer declined the counter-proposal for {:?}",
-                incoming.title
-            ),
-            warnings,
-        ),
+        ItipMethod::DeclineCounter => {
+            let Some(existing) = exact.clone().or_else(|| master.clone()) else {
+                return outcome(
+                    method,
+                    ItipAction::UnknownEvent,
+                    incoming,
+                    format!(
+                        "DECLINECOUNTER for unknown event {:?} (uid {uid})",
+                        incoming.title
+                    ),
+                    warnings,
+                );
+            };
+            if let Some(reject) = organizer_gate(method, incoming, Some(&existing), warnings) {
+                return reject;
+            }
+            if revision_is_stale(incoming, &existing) {
+                return stale_outcome(method, incoming, &existing, warnings);
+            }
+            outcome(
+                method,
+                ItipAction::CounterDeclined,
+                incoming,
+                format!(
+                    "organizer declined the counter-proposal for {:?}",
+                    incoming.title
+                ),
+                warnings,
+            )
+        }
     }
 }
 
@@ -708,7 +1049,8 @@ pub fn accept_counter(
     proposal: &Event,
     dtstamp_utc: DateTime,
 ) -> Result<String, String> {
-    let existing = stored_master(store, proposal.uid())
+    let existing = stored_component(store, proposal.uid(), proposal.recurrence_id)
+        .or_else(|| stored_master(store, proposal.uid()))
         .cloned()
         .ok_or_else(|| format!("no stored event with uid {}", proposal.uid()))?;
     let mut updated = existing.clone();
@@ -718,6 +1060,7 @@ pub fn accept_counter(
         updated.location = proposal.location.clone();
     }
     updated.sequence = updated.sequence.saturating_add(1);
+    updated.dtstamp = Some(dtstamp_utc);
     let calendar = store
         .calendar(&updated.calendar_id)
         .cloned()
@@ -760,6 +1103,11 @@ pub fn build_request(calendar: &Calendar, event: &Event, dtstamp_utc: DateTime) 
 pub fn build_cancel(calendar: &Calendar, event: &Event, dtstamp_utc: DateTime) -> String {
     let mut cancelled = event.clone();
     cancelled.status = EventStatus::Cancelled;
+    // A cancellation must supersede the invitation it cancels:
+    // same-SEQUENCE CANCEL loses DTSTAMP ordering against a
+    // retransmitted REQUEST stamped later.
+    cancelled.sequence = cancelled.sequence.saturating_add(1);
+    cancelled.dtstamp = Some(dtstamp_utc);
     build_method_doc(calendar, &cancelled, ItipMethod::Cancel, dtstamp_utc)
 }
 
@@ -814,6 +1162,9 @@ pub fn build_publish(calendar: &Calendar, event: &Event, dtstamp_utc: DateTime) 
 /// `multipart/alternative` with a plain-text summary so
 /// non-calendar clients still show something readable.
 /// Returns (content-type, body). Headers are the caller's.
+/// The summary is data, never structure: lines that could be
+/// read as a MIME boundary are neutralised, so a hostile
+/// event title cannot forge a second calendar part.
 pub fn build_imip_body(
     method: ItipMethod,
     ics: &str,
@@ -821,17 +1172,33 @@ pub fn build_imip_body(
     boundary_seed: u64,
 ) -> (String, String) {
     let boundary = format!("crabby-imip-{boundary_seed:016x}");
+    let safe_summary: Vec<String> = summary
+        .replace('\r', "")
+        .lines()
+        .map(|line| {
+            if line.starts_with("--") {
+                format!(" {line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    let mut ics_crlf = ics.replace("\r\n", "\n").replace('\n', "\r\n");
+    if !ics_crlf.ends_with("\r\n") {
+        ics_crlf.push_str("\r\n");
+    }
     let body = format!(
         "--{boundary}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\r\n\
-         {summary}\r\n\
+         {}\r\n\
          --{boundary}\r\n\
          Content-Type: text/calendar; method={}; charset=utf-8\r\n\
          Content-Transfer-Encoding: 8bit\r\n\r\n\
          {}\
          --{boundary}--\r\n",
+        safe_summary.join("\r\n"),
         method.ics_name(),
-        ics.replace("\r\n", "\n").replace('\n', "\r\n")
+        ics_crlf
     );
     (
         format!("multipart/alternative; boundary=\"{boundary}\""),
@@ -839,21 +1206,241 @@ pub fn build_imip_body(
     )
 }
 
-/// Extract a scheduling document from a raw mail message:
-/// finds the `text/calendar` part (or a bare ICS body) and
-/// returns (method, ics text).
-pub fn extract_imip(raw: &str) -> Option<(ItipMethod, String)> {
-    // Bare ICS body.
-    if raw.contains("BEGIN:VCALENDAR") {
-        if let Some(method) = extract_method(raw) {
-            let start = raw.find("BEGIN:VCALENDAR")?;
-            let end = raw.rfind("END:VCALENDAR")? + "END:VCALENDAR".len();
-            if end > start {
-                return Some((method, raw[start..end].to_string()));
+/// Decode a MIME body part: base64 and quoted-printable (the
+/// encodings real organizers' clients use for text/calendar),
+/// 7bit/8bit/binary pass through. Bounded by MAX_ITIP_BYTES;
+/// malformed encodings return None rather than a guess.
+fn decode_transfer(body: &str, encoding: &str) -> Option<String> {
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "" | "7bit" | "8bit" | "binary" => Some(body.to_string()),
+        "base64" => {
+            let mut vals: Vec<u8> = Vec::new();
+            for ch in body.chars() {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let v = match ch {
+                    'A'..='Z' => ch as u8 - b'A',
+                    'a'..='z' => ch as u8 - b'a' + 26,
+                    '0'..='9' => ch as u8 - b'0' + 52,
+                    '+' => 62,
+                    '/' => 63,
+                    '=' => break,
+                    _ => return None,
+                };
+                vals.push(v);
+                if vals.len() > MAX_ITIP_BYTES / 3 * 4 + 4 {
+                    return None;
+                }
             }
+            let mut bytes = Vec::new();
+            for chunk in vals.chunks(4) {
+                if chunk.len() < 2 {
+                    return None;
+                }
+                bytes.push((chunk[0] << 2) | (chunk[1] >> 4));
+                if chunk.len() > 2 {
+                    bytes.push(((chunk[1] & 15) << 4) | (chunk[2] >> 2));
+                }
+                if chunk.len() > 3 {
+                    bytes.push(((chunk[2] & 3) << 6) | chunk[3]);
+                }
+            }
+            String::from_utf8(bytes).ok()
+        }
+        "quoted-printable" => {
+            let bytes = body.as_bytes();
+            let mut out: Vec<u8> = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'=' {
+                    // Soft break, or =XX hex.
+                    let rest = &body[i + 1..];
+                    if rest.starts_with("\r\n") {
+                        i += 3;
+                        continue;
+                    }
+                    if rest.starts_with('\n') {
+                        i += 2;
+                        continue;
+                    }
+                    let hex = rest.get(..2)?;
+                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                if out.len() > MAX_ITIP_BYTES {
+                    return None;
+                }
+            }
+            String::from_utf8(out).ok()
+        }
+        _ => None,
+    }
+}
+
+/// One header block's (content-type, method param, transfer
+/// encoding), header names case-insensitive, folded lines
+/// joined.
+fn part_headers(block: &str) -> (String, Option<String>, String) {
+    let mut content_type = String::new();
+    let mut method = None;
+    let mut encoding = String::new();
+    let unfolded = block.replace("\r\n ", " ").replace("\n ", " ");
+    for line in unfolded.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-type") {
+            // Keep case: boundary values are case-sensitive.
+            content_type = value.to_string();
+            for param in value.split(';').skip(1) {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("method") {
+                        method = Some(v.trim().trim_matches('"').trim().to_string());
+                    }
+                }
+            }
+        } else if name.eq_ignore_ascii_case("content-transfer-encoding") {
+            encoding = value.to_string();
         }
     }
+    (content_type, method, encoding)
+}
+
+/// The first complete VCALENDAR document in `text`, line
+/// anchored, or None. Trailing content (a second document, a
+/// signature) is not part of it.
+fn first_vcalendar(text: &str) -> Option<String> {
+    let mut start = None;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if start.is_none() && trimmed.eq_ignore_ascii_case("BEGIN:VCALENDAR") {
+            start = Some(offset);
+        } else if start.is_some() && trimmed.eq_ignore_ascii_case("END:VCALENDAR") {
+            return Some(text[start.unwrap()..offset + line.len()].to_string());
+        }
+        offset += line.len();
+    }
     None
+}
+
+/// Extract a scheduling document from a raw mail message:
+/// finds the `text/calendar` MIME part (base64 /
+/// quoted-printable / plain), or a bare ICS body, and returns
+/// (method, ics text). The part's `method=` parameter and the
+/// document's METHOD must agree when both are present: a
+/// mismatch is a spoofed or corrupted part, refused whole.
+/// A calendar-looking block inside a text/plain part (a quoted
+/// invitation in a thread) is not extracted.
+pub fn extract_imip(raw: &str) -> Option<(ItipMethod, String)> {
+    if raw.len() > MAX_ITIP_BYTES * 2 {
+        return None;
+    }
+    // Split headers/body of the whole message, then walk
+    // MIME parts when a boundary is declared.
+    let (head, body) = match raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+    {
+        Some((h, b)) if h.contains(':') => (h, b),
+        _ => ("", raw),
+    };
+    let (content_type, method_param, encoding) = part_headers(head);
+    let boundary = content_type.split(';').find_map(|param| {
+        let (k, v) = param.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| v.trim().trim_matches('"').trim().to_string())
+    });
+    let mut candidates: Vec<(Option<String>, String)> = Vec::new();
+    if let Some(boundary) = boundary.filter(|b| !b.is_empty() && b.len() <= 200) {
+        // Delimiters are line-anchored (RFC 2046): a boundary
+        // string quoted mid-line in a text part is content,
+        // not structure.
+        let delimiter = format!("--{boundary}");
+        let mut parts: Vec<&str> = Vec::new();
+        let mut rest = body;
+        if let Some(stripped) = rest.strip_prefix(&delimiter) {
+            rest = stripped;
+            parts.push(rest);
+        }
+        let anchored = format!("\n{delimiter}");
+        while let Some(idx) = rest.find(&anchored) {
+            rest = &rest[idx + anchored.len()..];
+            parts.push(rest);
+        }
+        // Each entry runs to the next delimiter; trim the
+        // tail of the previous entry by re-splitting on the
+        // anchored form is unnecessary: header/body parsing
+        // below only reads up to the part's own blank line,
+        // and first_vcalendar stops at END:VCALENDAR. But a
+        // text part quoting a calendar block must not leak
+        // into the next entry, so cut each entry at the
+        // next anchored delimiter.
+        let parts: Vec<&str> = parts
+            .iter()
+            .map(|part| match part.find(&anchored) {
+                Some(idx) => &part[..idx],
+                None => part,
+            })
+            .collect();
+        for part in parts {
+            let part = part.strip_prefix("--").unwrap_or(part);
+            let part = part
+                .strip_prefix("\r\n")
+                .or_else(|| part.strip_prefix('\n'))
+                .unwrap_or(part);
+            let Some((phead, pbody)) = part
+                .split_once("\r\n\r\n")
+                .or_else(|| part.split_once("\n\n"))
+            else {
+                continue;
+            };
+            let (pct, pmethod, penc) = part_headers(phead);
+            if pct.to_ascii_lowercase().starts_with("text/calendar") {
+                if let Some(decoded) = decode_transfer(pbody, &penc) {
+                    candidates.push((pmethod, decoded));
+                }
+            }
+        }
+    } else if content_type
+        .to_ascii_lowercase()
+        .starts_with("text/calendar")
+    {
+        if let Some(decoded) = decode_transfer(body, &encoding) {
+            candidates.push((method_param, decoded));
+        }
+    } else if content_type.is_empty() {
+        // Bare ICS body (no MIME headers at all).
+        candidates.push((None, body.to_string()));
+    }
+    // Exactly one scheduling document: several calendar parts
+    // with different methods are ambiguous, refuse.
+    let mut found: Option<(ItipMethod, String)> = None;
+    for (param, text) in candidates {
+        let Some(doc) = first_vcalendar(&text) else {
+            continue;
+        };
+        let Some(method) = extract_method(&doc) else {
+            continue;
+        };
+        if let Some(param) = &param {
+            if ItipMethod::from_ics(param) != Some(method) {
+                return None;
+            }
+        }
+        match &found {
+            None => found = Some((method, doc)),
+            Some((existing, _)) if *existing != method => return None,
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Subject line for an iMIP message, by method.
@@ -1015,7 +1602,25 @@ pub fn plan_itip(
         let local = store
             .events
             .iter()
-            .find(|e| e.uid() == uid && e.recurrence_id == incoming.recurrence_id);
+            .find(|e| e.uid() == uid && e.recurrence_id == incoming.recurrence_id)
+            .or_else(|| {
+                // Series-addressed methods (CANCEL/REPLY/
+                // COUNTER/REFRESH/DECLINECOUNTER) still plan
+                // against the master when the exact exception
+                // is not stored; REQUEST/PUBLISH/ADD create
+                // the exact component instead.
+                if matches!(
+                    method,
+                    ItipMethod::Publish | ItipMethod::Request | ItipMethod::Add
+                ) {
+                    None
+                } else {
+                    store
+                        .events
+                        .iter()
+                        .find(|e| e.uid() == uid && e.recurrence_id.is_none())
+                }
+            });
         let base = |kind: ProposalKind, summary: Vec<String>| ItipProposal {
             kind,
             uid: uid.clone(),
@@ -1041,7 +1646,7 @@ pub fn plan_itip(
             ItipMethod::Reply => {
                 // Only the organizer records replies, and only
                 // the replier's own PARTSTAT counts.
-                let attendees = message.attendees_for(&uid);
+                let attendees = message.attendees_for_component(&uid, incoming.recurrence_id);
                 let Some(local_event) = local else {
                     proposals.push(base(
                         ProposalKind::NeedsReview,
@@ -1122,7 +1727,7 @@ pub fn plan_itip(
                     ));
                     continue;
                 };
-                if incoming.sequence < local_event.sequence {
+                if revision_is_stale(incoming, local_event) {
                     proposals.push(base(
                         ProposalKind::Stale,
                         vec![format!(
@@ -1212,7 +1817,7 @@ pub fn plan_itip(
                         proposals.push(base(ProposalKind::Create, summary));
                     }
                     Some(local_event) => {
-                        if incoming.sequence < local_event.sequence {
+                        if revision_is_stale(incoming, local_event) {
                             proposals.push(base(
                                 ProposalKind::Stale,
                                 vec![format!(
@@ -1220,7 +1825,12 @@ pub fn plan_itip(
                                     incoming.sequence, local_event.sequence
                                 )],
                             ));
-                        } else if incoming.sequence == local_event.sequence {
+                        } else if incoming.sequence == local_event.sequence
+                            && !matches!(
+                                (incoming.dtstamp, local_event.dtstamp),
+                                (Some(a), Some(b)) if a > b
+                            )
+                        {
                             let changes = event_changes(local_event, incoming);
                             if changes.is_empty() {
                                 proposals.push(base(
@@ -1260,7 +1870,7 @@ pub fn plan_itip(
                     ));
                     continue;
                 };
-                if incoming.sequence < local_event.sequence {
+                if revision_is_stale(incoming, local_event) {
                     proposals.push(base(
                         ProposalKind::Stale,
                         vec![format!(
@@ -1283,7 +1893,7 @@ pub fn plan_itip(
                 // attendee line (proposer/requester), falling
                 // back to the parsed attendee list.
                 let claimed_actor = message
-                    .attendees_for(&uid)
+                    .attendees_for_component(&uid, incoming.recurrence_id)
                     .first()
                     .map(|a| normalize_addr(&a.address))
                     .or_else(|| incoming.attendees.first().map(|a| normalize_addr(a)));
@@ -2745,5 +3355,271 @@ mod tests {
         ] {
             assert!(method.is_supported(), "{method:?}");
         }
+    }
+    // ---- Chief 1741 lane3 seeded regressions (RFC 5546 ordering,
+    // RECURRENCE-ID components, hostile identity) ----
+
+    fn series_doc(method: &str, sequence: u32, dtstamp: &str, extra_components: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nMETHOD:{method}\r\n\
+             BEGIN:VEVENT\r\nUID:series-1\r\nDTSTAMP:{dtstamp}\r\n\
+             DTSTART:20261221T140000Z\r\nDTEND:20261221T150000Z\r\n\
+             RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:Weekly sync\r\nSEQUENCE:{sequence}\r\n\
+             ORGANIZER:mailto:organizer@example.com\r\n\
+             ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\r\n\
+             END:VEVENT\r\n{extra_components}END:VCALENDAR\r\n"
+        )
+    }
+
+    fn override_component(sequence: u32, dtstamp: &str) -> String {
+        format!(
+            "BEGIN:VEVENT\r\nUID:series-1\r\nDTSTAMP:{dtstamp}\r\n\
+             RECURRENCE-ID:20261228T140000Z\r\n\
+             DTSTART:20261228T160000Z\r\nDTEND:20261228T170000Z\r\n\
+             SUMMARY:Weekly sync (moved)\r\nSEQUENCE:{sequence}\r\n\
+             ORGANIZER:mailto:organizer@example.com\r\n\
+             ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\r\n\
+             END:VEVENT\r\n"
+        )
+    }
+
+    #[test]
+    fn chief1741_request_master_plus_override_keeps_series() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#3b82f6"));
+        // Override listed BEFORE the master: document order must
+        // not matter, and the override must not replace the series.
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nMETHOD:REQUEST\r\n{}",
+            override_component(1, "20261220T120000Z")
+        ) + &series_doc("REQUEST", 1, "20261220T120000Z", "")
+            .split("METHOD:REQUEST\r\n")
+            .nth(1)
+            .unwrap();
+        let outcomes = apply_itip(&mut store, &text, "work", "me@example.com", dt(20, 12)).unwrap();
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        let master = store
+            .events
+            .iter()
+            .find(|e| e.recurrence_id.is_none())
+            .expect("master series survives");
+        assert!(master.recurrence.is_some(), "master keeps RRULE");
+        assert!(
+            store.events.iter().any(|e| e.recurrence_id.is_some()),
+            "override stored as its own component: {:?}",
+            store.events.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+        // Occurrences: Dec 21, Jan 4, Jan 11 from series; Dec 28
+        // only at the moved 16:00, never both.
+        let occs = store.occurrences_between(dt(20, 0), dt(31, 23));
+        let starts: Vec<DateTime> = occs.iter().map(|o| o.start).collect();
+        assert!(starts.contains(&dt(21, 14)), "{starts:?}");
+        assert!(starts.contains(&dt(28, 16)), "{starts:?}");
+        assert!(!starts.contains(&dt(28, 14)), "{starts:?}");
+    }
+
+    #[test]
+    fn chief1741_equal_sequence_older_dtstamp_is_stale() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#3b82f6"));
+        let newer = doc("REQUEST", "ATTENDEE:mailto:me@example.com\r\n", 2)
+            .replace("DTSTAMP:20261220T120000Z", "DTSTAMP:20261220T180000Z")
+            .replace("DTSTART:20261221T140000Z", "DTSTART:20261221T160000Z")
+            .replace("DTEND:20261221T150000Z", "DTEND:20261221T170000Z");
+        apply_itip(&mut store, &newer, "work", "me@example.com", dt(20, 19)).unwrap();
+        assert_eq!(store.events[0].start, dt(21, 16));
+        // Same SEQUENCE, older DTSTAMP, different time: a delayed
+        // duplicate of the pre-update invitation must not roll back.
+        let older = doc("REQUEST", "ATTENDEE:mailto:me@example.com\r\n", 2);
+        let outcomes =
+            apply_itip(&mut store, &older, "work", "me@example.com", dt(20, 20)).unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::StaleIgnored, "{outcomes:?}");
+        assert_eq!(store.events[0].start, dt(21, 16));
+        // Same SEQUENCE, newer DTSTAMP: applies.
+        let freshest = doc("REQUEST", "ATTENDEE:mailto:me@example.com\r\n", 2)
+            .replace("DTSTAMP:20261220T120000Z", "DTSTAMP:20261220T210000Z")
+            .replace("DTSTART:20261221T140000Z", "DTSTART:20261221T180000Z")
+            .replace("DTEND:20261221T150000Z", "DTEND:20261221T190000Z");
+        let outcomes =
+            apply_itip(&mut store, &freshest, "work", "me@example.com", dt(20, 22)).unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Updated);
+        assert_eq!(store.events[0].start, dt(21, 18));
+    }
+
+    #[test]
+    fn chief1741_cancel_without_organizer_is_rejected() {
+        let mut store = store_with_event();
+        let cancel = doc("CANCEL", "ATTENDEE:mailto:me@example.com\r\n", 3)
+            .replace("ORGANIZER:mailto:organizer@example.com\r\n", "");
+        let outcomes =
+            apply_itip(&mut store, &cancel, "work", "me@example.com", dt(20, 12)).unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Rejected, "{outcomes:?}");
+        assert_ne!(store.events[0].status, EventStatus::Cancelled);
+    }
+
+    #[test]
+    fn chief1741_cancel_series_also_cancels_overrides() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#3b82f6"));
+        let text = series_doc(
+            "REQUEST",
+            1,
+            "20261220T120000Z",
+            &override_component(1, "20261220T120000Z"),
+        );
+        apply_itip(&mut store, &text, "work", "me@example.com", dt(20, 12)).unwrap();
+        let cancel = series_doc("CANCEL", 2, "20261220T130000Z", "");
+        let outcomes =
+            apply_itip(&mut store, &cancel, "work", "me@example.com", dt(20, 13)).unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Cancelled);
+        assert!(
+            store
+                .events
+                .iter()
+                .all(|e| e.status == EventStatus::Cancelled),
+            "no component of a cancelled series stays live: {:?}",
+            store
+                .events
+                .iter()
+                .map(|e| (e.id.clone(), e.status))
+                .collect::<Vec<_>>()
+        );
+        assert!(store.occurrences_between(dt(20, 0), dt(31, 23)).is_empty());
+    }
+
+    #[test]
+    fn chief1741_reply_cannot_set_other_attendees_partstat() {
+        let mut store = store_with_event();
+        // One REPLY naming two attendees with opposite answers:
+        // RFC 5546 REPLY carries the single replying attendee.
+        let reply = doc(
+            "REPLY",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@example.com\r\n\
+             ATTENDEE;PARTSTAT=DECLINED:mailto:me@example.com\r\n",
+            2,
+        );
+        let outcomes = apply_itip(
+            &mut store,
+            &reply,
+            "work",
+            "organizer@example.com",
+            dt(20, 12),
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Rejected, "{outcomes:?}");
+        assert!(store.events[0].attendee_partstats.is_empty());
+    }
+
+    #[test]
+    fn chief1741_refresh_to_outsider_is_rejected() {
+        let mut store = store_with_event();
+        let refresh = doc("REFRESH", "ATTENDEE:mailto:mallory@example.com\r\n", 2);
+        let outcomes = apply_itip(
+            &mut store,
+            &refresh,
+            "work",
+            "organizer@example.com",
+            dt(20, 12),
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Rejected, "{outcomes:?}");
+        assert!(outcomes[0].reply_ics.is_none());
+    }
+
+    #[test]
+    fn chief1741_counter_from_non_attendee_is_rejected() {
+        let mut store = store_with_event();
+        let counter = doc("COUNTER", "ATTENDEE:mailto:mallory@example.com\r\n", 2);
+        let outcomes = apply_itip(
+            &mut store,
+            &counter,
+            "work",
+            "organizer@example.com",
+            dt(20, 12),
+        )
+        .unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::Rejected, "{outcomes:?}");
+    }
+
+    #[test]
+    fn chief1741_add_stale_sequence_is_ignored() {
+        let mut store = store_with_event(); // sequence 2
+        let add = doc(
+            "ADD",
+            "RECURRENCE-ID:20261222T140000Z\r\nATTENDEE:mailto:me@example.com\r\n",
+            1,
+        );
+        let outcomes = apply_itip(&mut store, &add, "work", "me@example.com", dt(20, 12)).unwrap();
+        assert_eq!(outcomes[0].action, ItipAction::StaleIgnored, "{outcomes:?}");
+        assert_eq!(store.events.len(), 1);
+    }
+
+    #[test]
+    fn chief1741_duplicate_method_lines_are_ambiguous() {
+        let text = doc("REQUEST", "ATTENDEE:mailto:me@example.com\r\n", 0)
+            .replace("METHOD:REQUEST\r\n", "METHOD:REQUEST\r\nMETHOD:CANCEL\r\n");
+        assert!(
+            parse_itip(&text, "work").is_err(),
+            "duplicate METHOD must fail explicitly"
+        );
+    }
+
+    #[test]
+    fn chief1741_extract_imip_base64_and_qp_parts() {
+        let ics = doc("REQUEST", "ATTENDEE:mailto:me@example.com\r\n", 0);
+        // base64 (Outlook-style) text/calendar part.
+        let b64 = {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes = ics.as_bytes();
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b = [
+                    chunk[0],
+                    *chunk.get(1).unwrap_or(&0),
+                    *chunk.get(2).unwrap_or(&0),
+                ];
+                let idx = [
+                    (b[0] >> 2) as usize,
+                    (((b[0] & 3) << 4) | (b[1] >> 4)) as usize,
+                    (((b[1] & 15) << 2) | (b[2] >> 6)) as usize,
+                    (b[2] & 63) as usize,
+                ];
+                for (i, &j) in idx.iter().enumerate() {
+                    out.push(if i <= chunk.len() { T[j] as char } else { '=' });
+                }
+            }
+            out
+        };
+        let raw = format!(
+            "From: organizer@example.com\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n\
+             --b1\r\nContent-Type: text/plain\r\n\r\ninvite\r\n\
+             --b1\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--b1--\r\n"
+        );
+        let (method, extracted) = extract_imip(&raw).expect("base64 calendar part");
+        assert_eq!(method, ItipMethod::Request);
+        assert!(extracted.contains("UID:evt-1"), "{extracted}");
+        // Quoted-printable part with soft breaks inside lines.
+        let qp = ics.replace("\r\n", "=0D=0A");
+        let raw_qp = format!(
+            "Content-Type: text/calendar; method=\"REQUEST\"\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n{qp}"
+        );
+        let (method, extracted) = extract_imip(&raw_qp).expect("qp calendar part");
+        assert_eq!(method, ItipMethod::Request);
+        assert!(extracted.contains("UID:evt-1"), "{extracted}");
+    }
+
+    #[test]
+    fn chief1741_imip_summary_cannot_forge_boundary() {
+        let (_ct, body) = build_imip_body(
+            ItipMethod::Request,
+            &doc("REQUEST", "ATTENDEE:mailto:me@example.com\r\n", 0),
+            "hi\r\n--crabby-imip-0000000000000000\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\nEND:VCALENDAR",
+            0,
+        );
+        let raw = format!("Content-Type: {}\r\n\r\n{body}", _ct);
+        let (method, _ics) = extract_imip(&raw).expect("own body round-trips");
+        assert_eq!(method, ItipMethod::Request, "summary forged a part: {body}");
     }
 }

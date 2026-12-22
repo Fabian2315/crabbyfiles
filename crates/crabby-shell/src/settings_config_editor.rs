@@ -221,6 +221,9 @@ impl ConfigTree {
         if !valid_path(prefix) {
             return Err(ConfigError::InvalidPath(prefix.into()));
         }
+        if is_protected(prefix) {
+            return Err(ConfigError::Protected(prefix.into()));
+        }
         let dotted = format!("{prefix}.");
         if self
             .entries
@@ -273,8 +276,18 @@ impl ConfigTree {
     }
 
     pub fn export(&self) -> String {
+        // Forged entries must not inject lines or duplicate
+        // keys into the export: valid paths/values only,
+        // first copy of a path wins, capped like set().
+        let mut seen: Vec<&str> = Vec::new();
         self.entries
             .iter()
+            .filter(|(p, v)| {
+                let first = !seen.contains(&p.as_str());
+                seen.push(p.as_str());
+                first && valid_path(p) && validate_value(v).is_ok()
+            })
+            .take(MAX_KEYS)
             .map(|(p, v)| format!("{p}={}", v.to_text()))
             .collect::<Vec<_>>()
             .join("\n")
@@ -295,6 +308,12 @@ impl ConfigTree {
             }
             let ok = (|| {
                 let (path, value) = line.split_once('=')?;
+                // Duplicate keys: first wins, later copies are
+                // counted skipped instead of silently
+                // overriding the earlier value.
+                if tree.get(path).is_some() {
+                    return None;
+                }
                 let value = ConfigValue::from_text(value)?;
                 tree.set(path, value).ok()?;
                 Some(())
@@ -395,6 +414,41 @@ impl ConfigEditorSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_remove_protected_subtree_empty_still_refused() {
+        let mut tree = ConfigTree::default();
+        assert!(matches!(
+            tree.remove_subtree("security"),
+            Err(ConfigError::Protected(_))
+        ));
+        assert!(matches!(
+            tree.remove_subtree("agent.permissions"),
+            Err(ConfigError::Protected(_))
+        ));
+    }
+
+    #[test]
+    fn proof8_export_forged_entries_cannot_inject_or_duplicate() {
+        let tree = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+                ("ui.theme".into(), ConfigValue::Str("light".into())),
+                ("x\nsecurity.evil".into(), ConfigValue::Str("pwned".into())),
+                ("ui.note".into(), ConfigValue::Str("a\nb".into())),
+            ],
+        };
+        let (back, skipped) = ConfigTree::import(&tree.export()).unwrap();
+        assert_eq!(back.get("ui.theme"), Some(&ConfigValue::Str("dark".into())));
+        assert_eq!(back.entries.len(), 1);
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn proof8_import_duplicate_first_wins_and_counts() {
+        let (tree, skipped) = ConfigTree::import("ui.theme=str:dark\nui.theme=str:light").unwrap();
+        assert_eq!(tree.get("ui.theme"), Some(&ConfigValue::Str("dark".into())));
+        assert_eq!(skipped, 1);
+    }
     use super::*;
 
     #[test]
