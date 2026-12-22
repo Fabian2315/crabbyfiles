@@ -321,6 +321,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   runs and nothing is silently scheduled. Honest limits:
   GUI/agent-bus surfaces remain open, offline VM tests
   only, no real Windows/macOS proof.
+### Notes: graphical reminder date picker (2026-12-22)
+- **The Remind panel now has a calendar** (AI-assisted,
+  Roshan-directed; chief lane 5), closing the documented
+  "No graphical date picker" gap: Monday-first month grid
+  with adjacent-month spill, today ring, selected day,
+  prev/next month and year (clamped to the store's
+  Jan 1970 ..= Jan 2100 reminder range, out-of-range days
+  unselectable), Today jump, and hour/minute steppers.
+  Picking writes the same `YYYY-MM-DD HH:MM` UTC value the
+  typed custom-time field and Set button already consume
+  (one source of truth; typed entry unchanged), opening the
+  panel seeds the picker from the note's existing reminder
+  or tomorrow 09:00 UTC, and every control carries an
+  accessible label. Pure model in
+  `crates/crabby-notes/src/date_picker.rs`. Honest limits:
+  UTC only (no timezone database, like all reminders),
+  English month/weekday chrome like the existing custom-time
+  row, no daemon claim (reminders still do not fire while
+  Notes is closed), VM/headless proof only.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
