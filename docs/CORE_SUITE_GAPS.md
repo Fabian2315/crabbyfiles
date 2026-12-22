@@ -62,6 +62,15 @@ nothing here claims real-Windows/Mac proof.
   IconName has no icon-theme lookup (glyph family only);
   no live session-bus proof with a real pixmap-only app
   (e.g. libappindicator) on Linux, none on Windows/macOS.
+## Office/Sheets engineering convert functions (2026-12-22, chief lane 4 NEXT)
+- Closed: the 12 base conversions (`BIN2DEC`..`OCT2HEX`)
+  and `CONVERT` were absent. Now real evaluated functions
+  (`convert_funcs.rs`): Excel fixed-width two's-complement
+  spellings with destination-range refusal and `places`
+  padding, plus the full unit table with SI/binary
+  prefixes and absolute-zero refusal. VM tests only.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry, no
 
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 

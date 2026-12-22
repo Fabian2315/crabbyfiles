@@ -12,6 +12,8 @@ LET/LAMBDA/MAP/REDUCE/SCAN/BYROW/BYCOL/MAKEARRAY family,
 and decks with layouts,
 REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the
 COMPLEX/IM* complex-number family, and decks with layouts,
+REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the engineering
+base-conversion + CONVERT family, and decks with layouts,
 shapes, speaker notes and presenter view.
 
 Formats: imports `.docx` / `.xlsx` / `.pptx` and `.odt` / `.ods` /

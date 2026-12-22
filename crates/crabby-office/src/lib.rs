@@ -45,6 +45,7 @@ pub mod chart;
 pub mod compare;
 pub mod complex_funcs;
 pub mod consolidation;
+pub mod convert_funcs;
 pub mod cross_refs;
 pub mod custom_shows;
 pub mod data_connections;

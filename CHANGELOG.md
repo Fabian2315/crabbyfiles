@@ -605,6 +605,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   `SmtpReceipt`, mock-server tested. Honest limits:
   protocol-layer only (no compose UI/outbox persistence, as
   with DSN), no real-provider proof yet.
+### Office: Sheets engineering base-conversion + CONVERT family (2026-12-22)
+- **Sheets gains `BIN2DEC`/`BIN2HEX`/`BIN2OCT`,
+  `DEC2BIN`/`DEC2HEX`/`DEC2OCT`, `HEX2BIN`/`HEX2DEC`/
+  `HEX2OCT`, `OCT2BIN`/`OCT2DEC`/`OCT2HEX` and `CONVERT`**
+  (AI-assisted, Roshan-directed; chief lane 4 NEXT),
+  previously entirely absent so engineering workbooks
+  imported them as dead names. New
+  `crates/crabby-office/src/convert_funcs.rs`: Excel
+  fixed-width model (10-character spellings, sign bit at
+  10/30/40 bits, two's-complement negatives, result must
+  fit the destination signed range, `places` padding
+  1..=10 ignored for negatives, invalid digits `#NUM!`)
+  and the full Excel `CONVERT` unit table (mass, distance,
+  time, pressure, force, energy, power, magnetism,
+  temperature incl. Rankine/Reaumur and absolute-zero
+  `#NUM!`, volume, area, information, speed) with
+  case-sensitive codes, SI prefixes on metric units
+  (squared/cubed for `m2`/`m3`) and binary prefixes on
+  `bit`/`byte`; unknown or cross-category units `#N/A`.
+  Every name broadcasts elementwise over array arguments.
+  Pre-2007 built-ins: bare spelling in .xlsx and .ods,
+  round-tripped on import/export. Honest limits:
+  Excel/LibreOffice recalculation of edge semantics
+  (places precedence, prefixable-unit set, mmHg factor)
+  unverified, no GUI function-picker entry, VM tests only.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -7186,6 +7186,16 @@ mod tests {
             odf_formula_to_crabby("of:=IMSUM([.A1];\"1+i\")").as_deref(),
             Some("IMSUM(A1,\"1+i\")")
         );
+        // Engineering convert family imports bare from
+        // both formats.
+        assert_eq!(
+            normalize_xlsx_formula("BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")").as_deref(),
+            Some("BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=DEC2HEX([.A1];4)").as_deref(),
+            Some("DEC2HEX(A1,4)")
+        );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(
             normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),

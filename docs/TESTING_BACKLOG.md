@@ -6038,3 +6038,13 @@ app, the testing still owed before the app can be called done.
       background scripts under sandbox on Windows/macOS/Linux,
       and Roshan's real-Windows Browser TLS ROOT-store retest
       (not claimed by this bundle).
+- [ ] Office engineering convert family (chief lane 4
+      NEXT, 2026-12-22): verify against real Excel and
+      LibreOffice recalculation -- base-conversion
+      `places` error precedence (negative value with
+      out-of-range places), number-input spellings with
+      fractions, `CONVERT` prefixable-unit set (incl.
+      `ms`/`kWh` readings), mmHg factor, year length,
+      below-absolute-zero error code, and bare .xlsx/.ods
+      spelling round-trip in both apps. VM unit tests
+      only so far; no GUI function-picker entry.
