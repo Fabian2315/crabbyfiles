@@ -58,12 +58,13 @@ use crabby_notes::{
     cooccurring_tags, demo_store, encode_png_argb, export_all_markdown_with_attachments,
     export_enex, export_note_markdown_to_new_file, export_notebook_markdown_with_attachments,
     hub_notes, import_enex_to_dir, import_markdown_dir_with_attachments, link_summary,
-    load_or_create_store, load_sync_state, note_health, now_unix, orphan_notes, outgoing_links,
-    parse_markdown, related_notes, relative_date, rename_note, restore_revision_rewriting_links,
-    rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder,
-    tag_merge_suggestions, tr_chrome, ChromeKey, EditorBuffer, Id, Locale, NoteTemplate,
-    ReminderFreq, ReminderRepeat, ReminderState, Resolution, SearchIndex, SortOrder, Span, Store,
-    View, MAX_ENEX_BYTES,
+    load_or_create_store, load_prefs, load_sync_state, note_health, now_unix, orphan_notes,
+    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
+    restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
+    save_sync_state, slugify, sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey,
+    EditorBuffer, Id, Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq, ReminderRepeat,
+    ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref, View,
+    MAX_ENEX_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -710,6 +711,44 @@ enum Panel {
     Health,
 }
 
+impl Panel {
+    fn pref(self) -> PanelPref {
+        match self {
+            Panel::History => PanelPref::History,
+            Panel::Links => PanelPref::Links,
+            Panel::Library => PanelPref::Library,
+            Panel::Organize => PanelPref::Organize,
+            Panel::Remind => PanelPref::Remind,
+            Panel::Health => PanelPref::Health,
+        }
+    }
+    fn from_pref(pref: PanelPref) -> Self {
+        match pref {
+            PanelPref::History => Panel::History,
+            PanelPref::Links => Panel::Links,
+            PanelPref::Library => Panel::Library,
+            PanelPref::Organize => Panel::Organize,
+            PanelPref::Remind => Panel::Remind,
+            PanelPref::Health => Panel::Health,
+        }
+    }
+}
+
+fn theme_pref(kind: ThemeKind) -> ThemePref {
+    match kind {
+        ThemeKind::Light => ThemePref::Light,
+        ThemeKind::Dark => ThemePref::Dark,
+        ThemeKind::Glass => ThemePref::Glass,
+    }
+}
+fn theme_kind(pref: ThemePref) -> ThemeKind {
+    match pref {
+        ThemePref::Light => ThemeKind::Light,
+        ThemePref::Dark => ThemeKind::Dark,
+        ThemePref::Glass => ThemeKind::Glass,
+    }
+}
+
 struct Layout {
     title: Rect,
     sidebar: Rect,
@@ -853,6 +892,16 @@ struct App {
     new_notebook_rect: Option<Rect>,
     add_tag_rect: Option<Rect>,
     panel: Option<Panel>,
+    /// Organize panel paging: every notebook/tag is reachable,
+    /// four move targets / three tag rows per page.
+    move_page: usize,
+    tag_page: usize,
+    /// Last persisted UI prefs snapshot; a changed snapshot is
+    /// written to the `<store>.prefs` sidecar on the autosave
+    /// tick. `prefs_writable` is false for demo mode and when an
+    /// existing sidecar was corrupt (never overwritten).
+    prefs: NotesPrefs,
+    prefs_writable: bool,
     /// (rect, action id) for panel buttons and panel tab chips.
     panel_rects: Vec<(Rect, String)>,
     /// Semantic hit registry rebuilt each frame in Tab order:
@@ -913,6 +962,10 @@ impl App {
             new_notebook_rect: None,
             add_tag_rect: None,
             panel: None,
+            move_page: 0,
+            tag_page: 0,
+            prefs: NotesPrefs::default(),
+            prefs_writable: false,
             panel_rects: Vec::new(),
             hits: suite::Hits::default(),
             a11y: SuiteA11y::load(),
@@ -1003,7 +1056,87 @@ impl App {
     }
 
     /// Autosave when the debounce elapsed; called from the loop.
+    /// Current UI state as a prefs snapshot (preserved unknown
+    /// lines from the loaded sidecar ride along).
+    fn prefs_snapshot(&self) -> NotesPrefs {
+        let mut snapshot = NotesPrefs::snapshot(
+            theme_pref(self.theme.kind),
+            self.sort,
+            self.panel.map(|p| p.pref()),
+            self.view.clone(),
+            self.locale,
+            self.selected,
+        );
+        snapshot.carry_preserved(&self.prefs);
+        snapshot
+    }
+
+    /// Apply loaded prefs at startup. Explicit CLI/env theme and
+    /// locale win over the sidecar; view/selection resolve
+    /// against the live store (deleted notebook/tag/note falls
+    /// back). The snapshot is then re-baselined so startup itself
+    /// does not rewrite the file.
+    fn apply_prefs(
+        &mut self,
+        prefs: NotesPrefs,
+        writable: bool,
+        theme_explicit: bool,
+        locale_explicit: bool,
+    ) {
+        if !theme_explicit {
+            if let Some(theme) = prefs.theme {
+                self.theme = theme_from(theme_kind(theme));
+            }
+        }
+        if !locale_explicit {
+            if let Some(locale) = prefs.locale {
+                self.locale = locale;
+                if !self.demo {
+                    self.status = self.tr(ChromeKey::Ready).into();
+                }
+            }
+        }
+        if let Some(sort) = prefs.sort {
+            self.sort = sort;
+        }
+        if let Some(panel) = prefs.panel {
+            self.panel = panel.map(Panel::from_pref);
+        }
+        self.view = prefs.resolve_view(&self.store);
+        self.selected = prefs.resolve_selected(&self.store, &self.view, self.sort);
+        self.list_scroll = 0;
+        self.buf_note = None;
+        self.sync_buffers();
+        self.prefs = prefs;
+        self.prefs_writable = writable;
+        self.prefs = self.prefs_snapshot();
+    }
+
+    /// Persist prefs when the snapshot changed. A save failure
+    /// is reported once and stops further attempts this session
+    /// rather than spamming the status line every tick.
+    fn prefs_tick(&mut self) {
+        if !self.prefs_writable {
+            return;
+        }
+        let snapshot = self.prefs_snapshot();
+        if snapshot == self.prefs {
+            return;
+        }
+        let Some(path) = &self.store_path else {
+            return;
+        };
+        match save_prefs(&snapshot, path) {
+            Ok(()) => self.prefs = snapshot,
+            Err(e) => {
+                self.prefs_writable = false;
+                self.status = format!("Preferences not saved: {e}");
+            }
+        }
+    }
+
     fn autosave_tick(&mut self) {
+        self.prefs_tick();
         // Title focus leaving finishes a rename (link rewrite).
         if self.focus != Focus::Title {
             self.finish_title_rename();
@@ -1751,6 +1884,22 @@ impl App {
                 }
             }
             "panel:close" => self.panel = None,
+            "move-page:prev" => {
+                self.move_page = self.move_page.saturating_sub(1);
+                self.panel = Some(Panel::Organize);
+            }
+            "move-page:next" => {
+                self.move_page = self.move_page.saturating_add(1);
+                self.panel = Some(Panel::Organize);
+            }
+            "tag-page:prev" => {
+                self.tag_page = self.tag_page.saturating_sub(1);
+                self.panel = Some(Panel::Organize);
+            }
+            "tag-page:next" => {
+                self.tag_page = self.tag_page.saturating_add(1);
+                self.panel = Some(Panel::Organize);
+            }
             "rev:snapshot" => {
                 if let Some(note_id) = self.selected {
                     match self.store.snapshot_labeled(note_id, "Manual snapshot", now) {
@@ -2803,6 +2952,7 @@ impl App {
     }
 
     fn save_now(&mut self) {
+        self.prefs_tick();
         // Saving finishes a title rename first, so the saved
         // store already carries the rewritten inbound links.
         self.finish_title_rename();
@@ -5124,14 +5274,24 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             // Move the selected note.
             panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::MoveToNotebook), pal);
             y += 18.0;
+            // Every notebook is reachable: four targets per page
+            // (Unfiled first), paged with prev/next below.
             let mut targets: Vec<(String, String)> = vec![(
                 app.tr(ChromeKey::Unfiled).to_string(),
                 "move:unfiled".into(),
             )];
-            for nb in app.store.notebooks.iter().take(3) {
+            for nb in app.store.notebooks.iter() {
                 targets.push((nb.name.clone(), format!("move:{}", nb.id)));
             }
-            for (i, (label, id)) in targets.iter().enumerate() {
+            let move_pages = targets.len().div_ceil(4).max(1);
+            app.move_page = app.move_page.min(move_pages - 1);
+            let page_targets: Vec<(String, String)> = targets
+                .iter()
+                .skip(app.move_page * 4)
+                .take(4)
+                .cloned()
+                .collect();
+            for (i, (label, id)) in page_targets.iter().enumerate() {
                 panel_button(
                     app,
                     text,
@@ -5148,20 +5308,43 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     false,
                 );
             }
-            y += ((targets.len() + 1) / 2) as f32 * 40.0 + 8.0;
-            if app.store.notebooks.len() > 3 {
+            y += ((page_targets.len() + 1) / 2) as f32 * 40.0 + 8.0;
+            if move_pages > 1 {
+                let bw = (inner_w - 8.0) / 3.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, bw, 30.0),
+                    "Previous",
+                    "move-page:prev".into(),
+                    pal,
+                    false,
+                );
                 text.draw(
                     p,
                     &format!(
-                        "+{} notebooks: move via agent move_note",
-                        app.store.notebooks.len() - 3
+                        "{} / {} ({} notebooks)",
+                        app.move_page + 1,
+                        move_pages,
+                        app.store.notebooks.len()
                     ),
-                    x,
-                    y,
-                    11.0,
-                    pal.faint,
+                    x + bw + 8.0,
+                    y + 20.0,
+                    11.5,
+                    pal.muted,
                 );
-                y += 16.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x + inner_w - bw, y, bw, 30.0),
+                    "Next",
+                    "move-page:next".into(),
+                    pal,
+                    false,
+                );
+                y += 38.0;
             }
             // Tag management: busiest tags first.
             panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::ManageTags), pal);
@@ -5186,7 +5369,9 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 text.draw(p, app.tr(ChromeKey::NoTags), x, y + 14.0, 12.0, pal.muted);
                 y += 24.0;
             }
-            for (tag, count) in tags.iter().take(3) {
+            let tag_pages = tags.len().div_ceil(3).max(1);
+            app.tag_page = app.tag_page.min(tag_pages - 1);
+            for (tag, count) in tags.iter().skip(app.tag_page * 3).take(3) {
                 text.draw_styled(
                     p,
                     &text.fit(&format!("#{tag} ({count})"), 12.5, half - 8.0),
@@ -5222,6 +5407,38 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     app.confirm_delete_tag.as_deref() == Some(tag.as_str()),
                 );
                 y += 40.0;
+            }
+            if tag_pages > 1 {
+                let bw = (inner_w - 8.0) / 3.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, bw, 30.0),
+                    "Previous",
+                    "tag-page:prev".into(),
+                    pal,
+                    false,
+                );
+                text.draw(
+                    p,
+                    &format!("{} / {} ({} tags)", app.tag_page + 1, tag_pages, tags.len()),
+                    x + bw + 8.0,
+                    y + 20.0,
+                    11.5,
+                    pal.muted,
+                );
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x + inner_w - bw, y, bw, 30.0),
+                    "Next",
+                    "tag-page:next".into(),
+                    pal,
+                    false,
+                );
+                y += 38.0;
             }
             // Delete the viewed / selected note's notebook.
             let delete_target = match app.view {
@@ -5793,8 +6010,9 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale
                     [--import-enex FILE] [--export-enex FILE]
                     [--render out.png]
 
-  --theme <name>   Start in Light, Dark or Glass (default: light;
-                   env CRABBY_NOTES_THEME works too)
+  --theme <name>   Start in Light, Dark or Glass (default: the
+                   theme saved in <store>.prefs, else light;
+                   env CRABBY_NOTES_THEME works too and wins)
   --store <path>   Local store file (created empty if missing;
                    env CRABBY_NOTES_STORE works too)
   --demo           Seeded demo notes, never saved (the default
@@ -5843,19 +6061,17 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_NOTES_THEME").ok().and_then(|v| {
-                match v.to_ascii_lowercase().as_str() {
-                    "light" => Some(ThemeKind::Light),
-                    "dark" => Some(ThemeKind::Dark),
-                    "glass" => Some(ThemeKind::Glass),
-                    _ => None,
-                }
-            })
+    let explicit_theme = args.theme.or_else(|| {
+        std::env::var("CRABBY_NOTES_THEME").ok().and_then(|v| {
+            match v.to_ascii_lowercase().as_str() {
+                "light" => Some(ThemeKind::Light),
+                "dark" => Some(ThemeKind::Dark),
+                "glass" => Some(ThemeKind::Glass),
+                _ => None,
+            }
         })
-        .unwrap_or(ThemeKind::Light);
+    });
+    let kind = explicit_theme.unwrap_or(ThemeKind::Light);
 
     let store_path = if args.demo {
         None
@@ -6036,11 +6252,31 @@ fn main() {
         }
         return;
     }
-    let mut app = App::new(theme_from(kind), store, store_path, demo);
+    let mut app = App::new(theme_from(kind), store, store_path.clone(), demo);
     if let Some(locale) = args.locale {
         app.locale = locale;
         if !app.demo {
             app.status = app.tr(ChromeKey::Ready).into();
+        }
+    }
+    // Persisted UI prefs (theme/sort/panel/view/locale/selection)
+    // from the `<store>.prefs` sidecar. Explicit --theme/env and
+    // --locale/env win; a corrupt sidecar is reported and left
+    // untouched (session-only prefs), never overwritten.
+    if let Some(path) = &store_path {
+        let locale_explicit =
+            args.locale.is_some() || std::env::var_os("CRABBY_NOTES_LOCALE").is_some();
+        match load_prefs(path) {
+            Ok(prefs) => app.apply_prefs(prefs, true, explicit_theme.is_some(), locale_explicit),
+            Err(e) => {
+                app.apply_prefs(
+                    NotesPrefs::default(),
+                    false,
+                    explicit_theme.is_some(),
+                    locale_explicit,
+                );
+                app.status = format!("{e}; preferences are session-only this run.");
+            }
         }
     }
     let text = Text::load();
@@ -6319,6 +6555,7 @@ fn main() {
         }
     }
     // Final save on close when backed by a real store.
+    app.prefs_tick();
     if let Some(path) = &app.store_path {
         let _ = save_store(&app.store, path);
     }
@@ -7157,6 +7394,119 @@ mod gui_wiring_tests {
             .unwrap()
             .name
             .contains("active"));
+    }
+
+    #[test]
+    fn organize_move_and_tag_paging_reach_everything() {
+        let mut app = demo_app();
+        // Nine extra notebooks: 13 targets, four move pages.
+        let mut last = 0;
+        for i in 0..9 {
+            last = app.store.create_notebook(&format!("Shelf {i}"), 0);
+        }
+        let note_id = app.selected.unwrap();
+        app.panel = Some(Panel::Organize);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let ids: Vec<&str> = app.panel_rects.iter().map(|(_, id)| id.as_str()).collect();
+        assert!(ids.contains(&"move-page:next"), "{ids:?}");
+        assert!(
+            !ids.contains(&format!("move:{last}").as_str()),
+            "last notebook is on a later page"
+        );
+        for _ in 0..3 {
+            app.panel_action("move-page:next");
+        }
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let ids: Vec<&str> = app.panel_rects.iter().map(|(_, id)| id.as_str()).collect();
+        assert!(ids.contains(&format!("move:{last}").as_str()), "{ids:?}");
+        app.panel_action(&format!("move:{last}"));
+        assert_eq!(app.store.note(note_id).unwrap().notebook_id, Some(last));
+        // Paging past the end clamps in draw, never wraps.
+        app.panel_action("move-page:next");
+        app.panel_action("move-page:next");
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let pages = (app.store.notebooks.len() + 1).div_ceil(4);
+        assert_eq!(app.move_page, pages - 1);
+        app.panel_action("move-page:prev");
+        assert_eq!(app.move_page, pages - 2);
+        // Tag paging likewise (demo tags + seven more).
+        for i in 0..7 {
+            app.store.add_tag(note_id, &format!("tag-{i}"), now_unix());
+        }
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let ids: Vec<&str> = app.panel_rects.iter().map(|(_, id)| id.as_str()).collect();
+        assert!(ids.contains(&"tag-page:next"), "{ids:?}");
+        app.panel_action("tag-page:next");
+        assert_eq!(app.tag_page, 1);
+        assert_eq!(app.panel, Some(Panel::Organize));
+    }
+
+    #[test]
+    fn prefs_apply_tick_and_corrupt_sidecar_session_only() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-gui-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("store.txt");
+
+        let mut app = demo_app();
+        app.demo = false;
+        app.store_path = Some(store_path.clone());
+        let work = app
+            .store
+            .notebooks
+            .iter()
+            .find(|nb| nb.name == "Work")
+            .unwrap()
+            .id;
+        let saved = NotesPrefs::snapshot(
+            ThemePref::Dark,
+            SortOrder::TitleAsc,
+            Some(PanelPref::Organize),
+            View::Notebook(work),
+            Locale::De,
+            app.store.list(&View::Notebook(work)).first().map(|n| n.id),
+        );
+        app.apply_prefs(saved.clone(), true, false, false);
+        assert_eq!(app.theme.kind, ThemeKind::Dark);
+        assert_eq!(app.sort, SortOrder::TitleAsc);
+        assert_eq!(app.panel, Some(Panel::Organize));
+        assert_eq!(app.view, View::Notebook(work));
+        assert_eq!(app.locale, Locale::De);
+        // Startup re-baselines: tick writes nothing until a change.
+        app.prefs_tick();
+        assert!(!crabby_notes::prefs_path_for(&store_path).exists());
+        // Explicit theme/locale beat the sidecar.
+        app.apply_prefs(saved, true, true, true);
+        assert_eq!(app.theme.kind, ThemeKind::Dark, "already dark, kept");
+        app.theme = theme_from(ThemeKind::Light);
+        let mut again = NotesPrefs::default();
+        again.theme = Some(ThemePref::Glass);
+        again.locale = Some(Locale::Fr);
+        app.apply_prefs(again, true, true, true);
+        assert_eq!(app.theme.kind, ThemeKind::Light);
+        assert_ne!(app.locale, Locale::Fr);
+        // A change persists through the tick and reloads.
+        app.panel_action("sort:words");
+        app.view = View::Pinned;
+        app.prefs_tick();
+        let loaded = load_prefs(&store_path).unwrap();
+        assert_eq!(loaded.sort, Some(SortOrder::WordsDesc));
+        assert_eq!(loaded.view, Some(View::Pinned));
+        assert_eq!(loaded.panel, Some(Some(PanelPref::Organize)));
+        // Corrupt sidecar: session-only, bytes untouched by tick.
+        std::fs::write(crabby_notes::prefs_path_for(&store_path), "junk\n").unwrap();
+        assert!(load_prefs(&store_path).is_err());
+        app.apply_prefs(NotesPrefs::default(), false, false, false);
+        app.panel_action("sort:title");
+        app.prefs_tick();
+        assert_eq!(
+            std::fs::read_to_string(crabby_notes::prefs_path_for(&store_path)).unwrap(),
+            "junk\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
