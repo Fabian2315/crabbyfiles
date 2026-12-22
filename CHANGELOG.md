@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup: cross-job catalog search (2026-12-22)
+- **Catalog search now spans jobs** (AI-assisted, Roshan-directed).
+  Leap-47 refresh only counted one job's manifests and its `jobs`
+  scope could only answer 0/1. New `search_across_jobs` searches
+  one pattern (substring or anchored glob, case-insensitive, same
+  semantics as refresh) over every job's snapshot manifests:
+  distinct (job, path, kind) matches naming the newest snapshot
+  holding each, deleted-since marking for matches surviving only
+  in older snapshots, exact totals with a bounded hit list
+  (limit 1..=1000 refused outside, never clamped), and jobs with
+  no snapshots named instead of silently skipped. Duplicate job
+  ids, a manifest naming another job, duplicate snapshot ids, or
+  any malformed manifest refuse the whole search rather than
+  undercounting. Wired as CLI `--catalog-search-all <pattern>
+  [--jobs <path>] [--catalog-limit <n>]` and read-only audited
+  agent facade verb `catalog_search_all`. Honest limits:
+  manifests only (no file bytes read, nothing restored); bus
+  registration and a GUI cross-job surface remain open.
 ### Mail: multi-byte charset decoding (2026-12-22)
 - **Japanese, Chinese, and Korean mail is readable.**
   `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
