@@ -353,6 +353,18 @@ impl Cam16 {
             && hue_quadrature(self.h).is_some_and(|hq| (hq - self.hue_quadrature).abs() <= 1.0e-6)
             && (self.c == 0.0) == (self.m == 0.0)
             && (self.j != 0.0 || (self.c == 0.0 && self.q == 0.0 && self.s == 0.0))
+            // q/m/s are derived, not free (proof round
+            // 12): Q vanishes exactly when J does,
+            // s = 100*sqrt(M/Q), and M = C*FL^(1/4) with
+            // FL <= ~17.1 over the accepted adapting
+            // luminance range, so M/C <= ~2.04. Forged
+            // q/m/s otherwise scored delta-E 0 between
+            // different chromas (UCS reads only j/m/h).
+            && (self.j == 0.0) == (self.q == 0.0)
+            && (self.c == 0.0 || self.m / self.c <= 2.1)
+            && (self.q == 0.0
+                || (self.s - 100.0 * (self.m / self.q).sqrt()).abs()
+                    <= 1.0e-6 * self.s.max(1.0))
     }
 }
 

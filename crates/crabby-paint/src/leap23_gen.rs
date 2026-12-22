@@ -41,6 +41,12 @@ pub const MAX_LSYSTEM_RULES: usize = 64;
 pub const MAX_LSYSTEM_ITERATIONS: u32 = 64;
 /// Longest expanded L-system string, in chars.
 pub const MAX_LSYSTEM_LEN: usize = 1_000_000;
+/// Most symbol visits (summed over iterations) one
+/// stochastic expansion may process. Each visit does an
+/// RNG draw and a weighted pick, so a stable near-cap
+/// string rewritten for the full iteration count is
+/// charged work, not a free loop (proof round 12).
+pub const MAX_STOCHASTIC_VISITS: usize = 8_000_000;
 /// Most segments one turtle interpretation may emit.
 pub const MAX_TURTLE_SEGMENTS: usize = 262_144;
 /// Deepest bracket nesting a turtle may push.
@@ -297,31 +303,46 @@ impl StochasticLSystem {
     /// bounding allocation by [`MAX_LSYSTEM_LEN`] plus one rule.
     pub fn expand_stochastic(&self, iterations: u32, seed: u64) -> Option<String> {
         ensure(self.is_valid() && iterations <= MAX_LSYSTEM_ITERATIONS)?;
-        let rule_map: std::collections::HashMap<char, &Vec<(f64, String)>> =
-            self.rules.iter().map(|(s, a)| (*s, a)).collect();
+        // Cumulative weights once per symbol: recomputing
+        // the total (and rescanning) per symbol per
+        // iteration made a stable string with 64
+        // alternatives do ~64x the charged work (proof
+        // round 12, the deterministic expander's round-6
+        // lesson). Picks binary-search the cumulative.
+        let rule_map: std::collections::HashMap<char, (Vec<f64>, &Vec<(f64, String)>)> = self
+            .rules
+            .iter()
+            .map(|(s, a)| {
+                let mut cumulative = Vec::with_capacity(a.len());
+                let mut acc = 0.0f64;
+                for (w, _) in a {
+                    acc += w;
+                    cumulative.push(acc);
+                }
+                (*s, (cumulative, a))
+            })
+            .collect();
         let mut rng = Rng::new(seed);
         let mut current = self.axiom.clone();
+        let mut visits = 0usize;
         for _ in 0..iterations {
+            visits = visits.checked_add(current.chars().count())?;
+            ensure(visits <= MAX_STOCHASTIC_VISITS)?;
             let mut next = String::new();
             let mut next_chars = 0usize;
             for symbol in current.chars() {
-                let alts = rule_map.get(&symbol).copied();
+                let alts = rule_map.get(&symbol);
                 // Unruled symbols copy through without an
                 // allocation per symbol.
                 let piece: Option<&str> = match alts {
                     None => None,
-                    Some(alts) => {
-                        let total: f64 = alts.iter().map(|(w, _)| w).sum();
-                        let mut pick = rng.next_f64() * total;
-                        let mut chosen = &alts[alts.len() - 1].1;
-                        for (weight, replacement) in alts {
-                            if pick < *weight {
-                                chosen = replacement;
-                                break;
-                            }
-                            pick -= weight;
-                        }
-                        Some(chosen.as_str())
+                    Some((cumulative, alts)) => {
+                        let total = *cumulative.last().unwrap_or(&0.0);
+                        let pick = rng.next_f64() * total;
+                        let idx = cumulative
+                            .partition_point(|&edge| edge <= pick)
+                            .min(alts.len() - 1);
+                        Some(alts[idx].1.as_str())
                     }
                 };
                 next_chars += piece.map_or(1, |p| p.chars().count());

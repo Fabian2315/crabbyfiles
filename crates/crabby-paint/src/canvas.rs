@@ -629,10 +629,15 @@ impl Canvas {
         let Some(seed) = self.get(x, y) else {
             return 0;
         };
-        if seed == color {
-            return 0;
-        }
+        // Alpha-0 stored RGB is not a colour (proof round
+        // 12): canonicalise seed, candidates and the fill
+        // colour, as selection_mask::from_color does, so
+        // one transparent region is one region.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let seed = canon(seed);
+        let color = canon(color);
         let close = |px: u32| -> bool {
+            let px = canon(px);
             [24u32, 16, 8, 0].iter().all(|shift| {
                 let a = ((px >> shift) & 0xff) as i32;
                 let b = ((seed >> shift) & 0xff) as i32;
@@ -669,8 +674,10 @@ impl Canvas {
                     break;
                 }
                 visited[i] = true;
+                if self.pixels[i] != color {
+                    changed += 1;
+                }
                 self.pixels[i] = color;
-                changed += 1;
                 // Queue one seed per contiguous run above/below.
                 if sy > 0 {
                     let above = ((sy - 1) * w + cx) as usize;
@@ -898,7 +905,10 @@ impl Canvas {
         if !degrees.is_finite() || !self.is_consistent() {
             return Canvas::new(1, 1, 0);
         }
-        let rad = degrees.to_radians();
+        // Normalise first (proof round 12): a huge finite
+        // angle overflowed to_radians to inf, sin_cos to
+        // NaN, and dimensions collapsed to 1x1.
+        let rad = degrees.rem_euclid(360.0).to_radians();
         let (sin, cos) = rad.sin_cos();
         let (w, h) = (self.width as f32, self.height as f32);
         // The epsilon keeps exact multiples of 90 degrees
@@ -1080,7 +1090,9 @@ impl Canvas {
                     }
                 }
                 let a = (sums[0] + 4) / 9;
-                self.pixels[(y * w + x) as usize] = if sums[0] == 0 {
+                // Rounded alpha 0 is canonical transparent,
+                // not stored RGB under alpha 0 (proof 12).
+                self.pixels[(y * w + x) as usize] = if a == 0 {
                     0
                 } else {
                     let chan = |v: u32| ((v + sums[0] / 2) / sums[0]).min(255);
@@ -1473,7 +1485,7 @@ impl Canvas {
         // instead of refusing).
         let dest_dims: Option<(u32, u32)> = match transform {
             SelectionTransform::Rotate(degrees) if degrees.is_finite() && degrees != 180.0 => {
-                let rad = degrees.to_radians();
+                let rad = degrees.rem_euclid(360.0).to_radians();
                 let (sin, cos) = rad.sin_cos();
                 let (w, h) = (sel.width as f32, sel.height as f32);
                 Some((
@@ -2244,10 +2256,10 @@ impl Canvas {
                         sums[4] += 1;
                     }
                 }
-                let fill = if sums[0] == 0 {
+                let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
+                let fill = if a == 0 {
                     0
                 } else {
-                    let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
                     let chan = |v: u64| ((v + sums[0] / 2) / sums[0]).min(255);
                     ((a as u32) << 24)
                         | ((chan(sums[1]) as u32) << 16)

@@ -672,17 +672,92 @@ pub fn qr_encode(data: &[u8], level: QrLevel) -> Option<QrCode> {
     best.map(|(_, c)| c)
 }
 
+/// Function modules (timing, finders/separators,
+/// alignment, format information, dark module) a real
+/// symbol of this version/level/mask must carry, as
+/// `Some(dark)` per cell; data cells are `None`. Built
+/// with the same placement order as [`qr_matrix`].
+fn qr_function_modules(version: u32, level: QrLevel, mask: u32) -> Option<Vec<Option<bool>>> {
+    let size = (17 + 4 * version) as usize;
+    let mut cells: Vec<Option<bool>> = vec![None; size * size];
+    let set = |cells: &mut Vec<Option<bool>>, x: i32, y: i32, dark: bool| {
+        if x >= 0 && y >= 0 && (x as usize) < size && (y as usize) < size {
+            cells[y as usize * size + x as usize] = Some(dark);
+        }
+    };
+    for i in 0..size as i32 {
+        let dark = i % 2 == 0;
+        set(&mut cells, i, 6, dark);
+        set(&mut cells, 6, i, dark);
+    }
+    for &(cx, cy) in &[(3i32, 3i32), (size as i32 - 4, 3), (3, size as i32 - 4)] {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let dist = dx.abs().max(dy.abs());
+                set(&mut cells, cx + dx, cy + dy, dist != 2 && dist != 4);
+            }
+        }
+    }
+    if let Some(c) = QR_ALIGN[(version - 1) as usize] {
+        for dy in -2..=2i32 {
+            for dx in -2..=2i32 {
+                set(
+                    &mut cells,
+                    c as i32 + dx,
+                    c as i32 + dy,
+                    dx.abs().max(dy.abs()) != 1,
+                );
+            }
+        }
+    }
+    let fmt = qr_format_bits(level, mask)?;
+    let get_bit = |i: u32| (fmt >> i) & 1 == 1;
+    for i in 0..6i32 {
+        set(&mut cells, 8, i, get_bit(i as u32));
+    }
+    set(&mut cells, 8, 7, get_bit(6));
+    set(&mut cells, 8, 8, get_bit(7));
+    set(&mut cells, 7, 8, get_bit(8));
+    for i in 9..15i32 {
+        set(&mut cells, 14 - i, 8, get_bit(i as u32));
+    }
+    for i in 0..8i32 {
+        set(&mut cells, size as i32 - 1 - i, 8, get_bit(i as u32));
+    }
+    for i in 8..15i32 {
+        set(&mut cells, 8, size as i32 - 15 + i, get_bit(i as u32));
+    }
+    set(&mut cells, 8, size as i32 - 8, true); // dark module
+    Some(cells)
+}
+
+/// A symbol is real only if geometry, mask range, and
+/// every function module match its claimed
+/// version/level/mask (proof round 12: geometry alone
+/// let an all-white "symbol" render and report).
+fn qr_symbol_ok(code: &QrCode) -> bool {
+    if !(1..=MAX_QR_VERSION).contains(&code.version)
+        || code.mask > 7
+        || code.size != 17 + 4 * code.version
+        || code.modules.len() != (code.size as usize) * (code.size as usize)
+    {
+        return false;
+    }
+    match qr_function_modules(code.version, code.level, code.mask) {
+        Some(cells) => cells
+            .iter()
+            .zip(&code.modules)
+            .all(|(want, &got)| want.is_none_or(|dark| dark == got)),
+        None => false,
+    }
+}
+
 /// Render a symbol to a canvas: `scale` pixels per module
 /// (1..=64) inside a `quiet` module-wide light border
 /// (0..=16; scanners want 4). `None` for a forged symbol or
 /// out-of-range geometry.
 pub fn qr_render(code: &QrCode, scale: u32, quiet: u32) -> Option<Canvas> {
-    if !(1..=MAX_QR_VERSION).contains(&code.version)
-        || code.size != 17 + 4 * code.version
-        || code.modules.len() != (code.size as usize) * (code.size as usize)
-        || !(1..=64).contains(&scale)
-        || quiet > 16
-    {
+    if !qr_symbol_ok(code) || !(1..=64).contains(&scale) || quiet > 16 {
         return None;
     }
     let side = (code.size + 2 * quiet).checked_mul(scale)?;
@@ -727,10 +802,7 @@ pub struct QrReport {
 /// forged symbol (bad version/size/module count).
 pub fn qr_report(code: &QrCode) -> Option<QrReport> {
     let capacity = qr_data_capacity(code.version, code.level)?;
-    if code.size != 17 + 4 * code.version
-        || code.modules.len() != (code.size as usize) * (code.size as usize)
-        || code.mask > 7
-    {
+    if !qr_symbol_ok(code) {
         return None;
     }
     Some(QrReport {

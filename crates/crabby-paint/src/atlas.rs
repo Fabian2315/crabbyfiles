@@ -263,6 +263,9 @@ pub fn render_atlas(
         || plan.width > MAX_ATLAS_DIM
         || plan.height > MAX_ATLAS_DIM
         || plan.placements.len() > MAX_SPRITES
+        // The source list is capped too (proof round 12):
+        // the duplicate scan is quadratic in it.
+        || sprites.len() > MAX_SPRITES
     {
         return None;
     }
@@ -278,7 +281,7 @@ pub fn render_atlas(
                 && q.x < p.x.saturating_add(p.width)
                 && p.y < q.y.saturating_add(q.height)
                 && q.y < p.y.saturating_add(p.height);
-            if overlap || p.name == q.name {
+            if overlap || p.name.eq_ignore_ascii_case(&q.name) {
                 return None;
             }
         }
@@ -289,7 +292,9 @@ pub fn render_atlas(
         let mut seen: Vec<String> = Vec::with_capacity(sprites.len());
         for (name, _) in sprites {
             let clean = sanitize_sprite_name(name);
-            if seen.contains(&clean) {
+            // Case-insensitive, matching pack/parse
+            // (proof rounds 11-12).
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(&clean)) {
                 return None;
             }
             seen.push(clean);

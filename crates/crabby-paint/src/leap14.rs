@@ -1681,6 +1681,17 @@ pub fn grabcut(
         .iter()
         .map(|t| *t != TrimapLabel::SureBackground)
         .collect();
+    // Undecided pixels with no sure-background seed have
+    // no background model to decide against (proof round
+    // 12): an all-Unknown trimap returned all-foreground
+    // at energy 0.0, a perfect segmentation of pixels
+    // nobody decided. Refuse; fully decided trimaps and
+    // rectangle init (sure BG + unknown) still run.
+    let has_unknown = trimap.iter().any(|t| *t == TrimapLabel::Unknown);
+    let has_sure_bg = trimap.iter().any(|t| *t == TrimapLabel::SureBackground);
+    if has_unknown && !has_sure_bg {
+        return None;
+    }
     if labels.iter().all(|&l| l) || labels.iter().all(|&l| !l) {
         // Degenerate trimap: nothing to decide.
         let fg = labels.iter().filter(|&&l| l).count();

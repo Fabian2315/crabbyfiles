@@ -217,6 +217,15 @@ pub const MAX_STROKE_STAMPS: usize = 262_144;
 /// refused whole and unmutated (proof round 8).
 pub const MAX_STROKE_WORK: u64 = 536_870_912;
 
+/// Most stamp-grid attempts (including zero-alpha and
+/// off-canvas attempts that lay nothing) one dynamic
+/// stroke will walk. Attempts returned before either
+/// budget above was charged, so a hostile point list
+/// could walk the grid unboundedly while laying nothing
+/// (proof round 12). Over-budget strokes refuse whole
+/// and unmutated, like the other budgets.
+pub const MAX_STROKE_ATTEMPTS: usize = 1_048_576;
+
 /// Draw a dynamic stroke through `points`, interpolating stamps at
 /// the configured spacing. Returns the number of stamps actually
 /// laid (zero-alpha taper stamps are not counted). A single point
@@ -239,7 +248,11 @@ pub fn stroke_dynamic(
     dynamics: BrushDynamics,
 ) -> usize {
     let d = dynamics.clamped();
-    if points.is_empty() || points.len() > 1_048_576 || d.opacity <= 0.0 || !canvas.is_consistent()
+    if points.is_empty()
+        || points.len() > 1_048_576
+        || d.opacity <= 0.0
+        || color >> 24 == 0
+        || !canvas.is_consistent()
     {
         return 0;
     }
@@ -315,6 +328,7 @@ pub fn stroke_dynamic(
         };
     let step = (d.radius * d.spacing).max(0.5) as f64;
     let margin = d.radius + 1.0;
+    let mut attempts = 0usize;
     let mut arc = 0.0f64;
     // Arc distance of the next interpolated stamp; the first
     // stamp sits at arc 0 (or is skipped by taper/clipping).
@@ -349,6 +363,10 @@ pub fn stroke_dynamic(
             }
             let visible_end = arc + t1 * len;
             while next <= visible_end {
+                attempts += 1;
+                if attempts > MAX_STROKE_ATTEMPTS {
+                    return 0;
+                }
                 let t = (next - arc) / len;
                 let x = (a.x as f64 + (b.x as f64 - a.x as f64) * t) as f32;
                 let y = (a.y as f64 + (b.y as f64 - a.y as f64) * t) as f32;
