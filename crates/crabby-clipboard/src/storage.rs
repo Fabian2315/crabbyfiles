@@ -43,7 +43,7 @@
 //! bound.
 
 use crate::bundle::fnv1a64;
-use crate::model::{Entry, History};
+use crate::model::{Entry, History, MAX_ENTRY_BYTES};
 use crate::vault::sha256;
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +60,10 @@ pub const MIN_CHUNK_BYTES: usize = 64;
 pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// Raw blob bytes accepted by [`plan_chunks`].
 pub const MAX_CHUNK_INPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Total entry bytes one history-wide storage plan will
+/// scan/chunk. A forged history past this is truncated
+/// (and says so) instead of planned whole.
+pub const MAX_STORAGE_PLAN_BYTES: u64 = 64 * 1024 * 1024;
 /// Assumed per-entry index overhead in stored-size
 /// estimates (id, timestamps, flags, chunk list header).
 pub const ENTRY_OVERHEAD_BYTES: u64 = 96;
@@ -296,6 +300,14 @@ pub fn plan_chunks(data: &[u8], config: &ChunkConfig) -> Result<ChunkPlan, Strin
 /// refused: chunk hashes of a secret are still a
 /// fingerprint of the secret.
 pub fn plan_entry_chunks(entry: &Entry, config: &ChunkConfig) -> Result<ChunkPlan, String> {
+    // A hand-built entry past the model cap is not a
+    // normal entry; refuse before sensitivity/chunk scans.
+    if entry.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "entry is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+            entry.text.len()
+        ));
+    }
     if entry.is_sensitive() {
         return Err("sensitive entry refused: chunk plan withheld".into());
     }
@@ -434,9 +446,9 @@ pub struct TierTotals {
 pub struct StoragePlan {
     /// Non-sensitive entries considered.
     pub entries: usize,
-    /// True when the history exceeded
-    /// [`MAX_STORAGE_ENTRIES`] and only the newest were
-    /// planned.
+    /// True when the history exceeded the entry/byte
+    /// plan caps (or carried oversized entries) and only
+    /// part of it was planned.
     pub truncated: bool,
     pub logical_bytes: u64,
     pub total_chunks: usize,
@@ -469,14 +481,35 @@ pub fn plan_storage(
 ) -> Result<StoragePlan, String> {
     chunks.validate()?;
     tiers.validate()?;
-    let considered: Vec<&Entry> = history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-        .collect();
-    let mut truncated =
-        history.entries.iter().filter(|e| !e.is_sensitive()).count() > MAX_STORAGE_ENTRIES;
+    // Bound the scan itself: at most MAX_STORAGE_ENTRIES
+    // non-sensitive entries and MAX_STORAGE_PLAN_BYTES of
+    // entry text are examined. Oversized hand-built
+    // entries are skipped unexamined (truncated says so);
+    // stopping early for either cap is truncation, never
+    // a silent partial plan.
+    let mut considered: Vec<&Entry> = Vec::new();
+    let mut truncated = false;
+    let mut considered_bytes: u64 = 0;
+    for entry in &history.entries {
+        if considered.len() >= MAX_STORAGE_ENTRIES || considered_bytes >= MAX_STORAGE_PLAN_BYTES {
+            truncated = true;
+            break;
+        }
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            truncated = true;
+            continue;
+        }
+        if entry.is_sensitive() {
+            continue;
+        }
+        let bytes = entry.text.len() as u64;
+        if considered_bytes.saturating_add(bytes) > MAX_STORAGE_PLAN_BYTES {
+            truncated = true;
+            break;
+        }
+        considered_bytes = considered_bytes.saturating_add(bytes);
+        considered.push(entry);
+    }
     let mut chunked_bytes: u64 = 0;
     let mut seen_chunks: HashMap<u64, u64> = HashMap::new(); // hash -> len
     let mut per_entry = Vec::with_capacity(considered.len());

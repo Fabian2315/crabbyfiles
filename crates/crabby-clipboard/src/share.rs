@@ -357,7 +357,12 @@ fn is_long_hex(token: &str) -> bool {
 /// Collect candidate spans for one whitespace-delimited
 /// token. A token may yield a URL-query span (the query
 /// part only) or a home-path-user span (the user segment
-/// only) rather than masking the whole token.
+/// only) rather than masking the whole token. Embedded
+/// shapes count too: `mailto:alice@example.com`,
+/// `host=10.0.0.1:8080`, `path=/home/alice/notes`, an
+/// email in a URL path, and `addr=[2001:db8::1]:443` must
+/// not leak just because the whole token is not itself
+/// the personal shape.
 fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan>) {
     let (s, e) = trim_token(text, start, end);
     if s >= e {
@@ -365,46 +370,161 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
     }
     let token = &text[s..e];
     let lower = token.to_ascii_lowercase();
+    let push =
+        |category: RedactionCategory, start: usize, end: usize, out: &mut Vec<RedactionSpan>| {
+            if start < end {
+                out.push(RedactionSpan {
+                    category,
+                    start: s + start,
+                    end: s + end,
+                });
+            }
+        };
     if lower.starts_with("http://") || lower.starts_with("https://") {
         if let Some(q) = token.find(['?', '#']) {
             if q + 1 < token.len() {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::UrlQuery,
-                    start: s + q,
-                    end: e,
-                });
+                push(RedactionCategory::UrlQuery, q, token.len(), out);
             }
         }
-        return;
+        // No early return: an email/IP/home-user shape in
+        // the URL path is still personal data.
     }
-    for prefix in ["/home/", "/Users/"] {
-        if let Some(rest) = token.strip_prefix(prefix) {
-            let user_len = rest.find('/').unwrap_or(rest.len());
+    // Home-path user, anywhere in the token.
+    for prefix in ["/home/", "/users/"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(prefix) {
+            let user_start = from + at + prefix.len();
+            let rest = &token[user_start..];
+            let user_len = rest
+                .find(|c: char| matches!(c, '/' | '\\' | '?' | '#' | '"' | '\''))
+                .unwrap_or(rest.len());
             if user_len > 0 {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::HomePathUser,
-                    start: s + prefix.len(),
-                    end: s + prefix.len() + user_len,
-                });
+                push(
+                    RedactionCategory::HomePathUser,
+                    user_start,
+                    user_start + user_len,
+                    out,
+                );
             }
-            return;
+            from = user_start;
         }
     }
-    if token.len() > 9
-        && token.is_char_boundary(1)
-        && token[1..].to_ascii_lowercase().starts_with(":\\users\\")
-    {
-        let rest = &token[9..];
+    if let Some(at) = lower.find(":\\users\\") {
+        let user_start = at + 8;
+        let rest = &token[user_start..];
         let user_len = rest.find('\\').unwrap_or(rest.len());
         if user_len > 0 {
-            out.push(RedactionSpan {
-                category: RedactionCategory::HomePathUser,
-                start: s + 9,
-                end: s + 9 + user_len,
-            });
+            push(
+                RedactionCategory::HomePathUser,
+                user_start,
+                user_start + user_len,
+                out,
+            );
         }
-        return;
     }
+    // Embedded email around each '@'.
+    for (at, _) in token.match_indices('@') {
+        let mut lo = at;
+        while lo > 0 {
+            let c = token[..lo].chars().next_back().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '%') {
+                lo -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut hi = at + 1;
+        while hi < token.len() {
+            let c = token[hi..].chars().next().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                hi += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while hi > at + 1 && matches!(&token[hi - 1..hi], "." | "-") {
+            hi -= 1;
+        }
+        if is_email(&token[lo..hi]) {
+            push(RedactionCategory::Email, lo, hi, out);
+        }
+    }
+    // Embedded IPv4: any four consecutive dotted groups in
+    // a digit/dot run (`999.1.1.1` stays: its only
+    // four-group window is invalid).
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let run = &token[run_start..i];
+            let groups: Vec<(usize, &str)> = {
+                let mut v = Vec::new();
+                let mut off = 0;
+                for g in run.split('.') {
+                    v.push((off, g));
+                    off += g.len() + 1;
+                }
+                v
+            };
+            for w in groups.windows(4) {
+                let cand_start = run_start + w[0].0;
+                let cand_end = run_start + w[3].0 + w[3].1.len();
+                if is_ipv4(&token[cand_start..cand_end]) {
+                    push(RedactionCategory::Ipv4, cand_start, cand_end, out);
+                    break;
+                }
+            }
+        }
+    }
+    // Embedded UUID / IPv6 / long-hex segments, split on
+    // delimiters such as `=`, `[`, `]`, `/`.
+    {
+        let bytes = token.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'.' | b'-')) {
+                i += 1;
+                continue;
+            }
+            let seg_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b':' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            let mut lo = seg_start;
+            let mut hi = i;
+            while lo < hi && matches!(bytes[lo], b':' | b'.' | b'-') {
+                lo += 1;
+            }
+            while hi > lo && matches!(bytes[hi - 1], b':' | b'.' | b'-') {
+                hi -= 1;
+            }
+            let segment = &token[lo..hi];
+            let category = if is_uuid(segment) {
+                Some(RedactionCategory::Uuid)
+            } else if is_ipv6(segment) {
+                Some(RedactionCategory::Ipv6)
+            } else if is_long_hex(segment) {
+                Some(RedactionCategory::LongHex)
+            } else {
+                None
+            };
+            if let Some(category) = category {
+                push(category, lo, hi, out);
+            }
+        }
+    }
+    // Whole-token shape (covers e.g. `+`-tagged emails the
+    // segment scan splits).
     let category = if is_email(token) {
         Some(RedactionCategory::Email)
     } else if is_uuid(token) {
@@ -419,11 +539,7 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
         None
     };
     if let Some(category) = category {
-        out.push(RedactionSpan {
-            category,
-            start: s,
-            end: e,
-        });
+        push(category, 0, token.len(), out);
     }
 }
 
@@ -937,6 +1053,12 @@ fn escape_html(text: &str) -> String {
 /// sensitive entries.
 fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<String>), String> {
     let text = entry.text.trim_end_matches('\n');
+    // `Entry.kind` is a pub field: a forged kind=Url over
+    // `javascript:…` text must not become a clickable
+    // href or a Markdown link. Reclassify from the text
+    // (classify only calls http/https/ftp/file and bare
+    // domains Url, and only real addresses Email).
+    let kind = crate::model::classify(&entry.text);
     match format {
         ShareFormat::Plain => Ok((entry.text.clone(), None)),
         ShareFormat::Rtf => Ok((
@@ -944,7 +1066,7 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
             Some("RTF carries text only; kind-specific structure is flattened".into()),
         )),
         ShareFormat::Html => {
-            let body = match entry.kind {
+            let body = match kind {
                 EntryKind::Url => format!(
                     "<a href=\"{}\">{}</a>",
                     escape_html(text.trim()),
@@ -962,9 +1084,28 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
             Ok((body, None))
         }
         ShareFormat::Markdown => {
-            let body = match entry.kind {
-                EntryKind::Url => format!("[{}]({})", text.trim(), text.trim()),
-                EntryKind::Email => format!("[{}](mailto:{})", text.trim(), text.trim()),
+            // Escape the label and refuse link rendering
+            // for destinations with Markdown structure:
+            // `[x](evil) [y](…)` injection must not ride
+            // out as a link the user never copied.
+            let linkable = |t: &str| {
+                !t.is_empty()
+                    && !t.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>')
+                    })
+            };
+            let escape_label = |t: &str| {
+                t.replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]")
+            };
+            let body = match kind {
+                EntryKind::Url if linkable(text.trim()) => {
+                    format!("[{}]({})", escape_label(text.trim()), text.trim())
+                }
+                EntryKind::Email if linkable(text.trim()) => {
+                    format!("[{}](mailto:{})", escape_label(text.trim()), text.trim())
+                }
                 EntryKind::Code => {
                     // Fence must outrun any backtick run in
                     // the code itself.
@@ -986,7 +1127,7 @@ fn render_format(entry: &Entry, format: ShareFormat) -> Result<(String, Option<S
 /// Preference order for an entry kind under these caps.
 fn preference(entry: &Entry, caps: &TargetCaps) -> Vec<ShareFormat> {
     use ShareFormat::*;
-    let rich_first: &[ShareFormat] = match entry.kind {
+    let rich_first: &[ShareFormat] = match crate::model::classify(&entry.text) {
         EntryKind::Url | EntryKind::Email => &[Markdown, Html, Plain, Rtf],
         EntryKind::Code => &[Markdown, Html, Rtf, Plain],
         _ if entry.text.contains('\n') => &[Html, Markdown, Rtf, Plain],

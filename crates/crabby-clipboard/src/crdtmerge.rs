@@ -27,7 +27,7 @@
 //! tombstones — they never sync, and their absence is
 //! not counted in the report. Reports are counts only.
 
-use crate::model::{classify, Entry, History, Source};
+use crate::model::{classify, looks_sensitive, Entry, History, Source};
 use crate::syncproto::{ClockOrder, VectorClock};
 use std::collections::HashMap;
 
@@ -58,12 +58,30 @@ pub struct Tombstone {
 }
 
 impl Tombstone {
+    /// A tombstone for sensitive-looking text is inert
+    /// (empty key): sensitive entries never sync, so no
+    /// deletion marker is needed, and the content key
+    /// (unsalted hash + exact length) would be a guessing
+    /// oracle for the deleted secret once it leaves the
+    /// history. Inert tombstones are dropped by
+    /// `from_history` and `merge_replicas`, never
+    /// exported. This is the only point where the
+    /// plaintext is known, so it is where the refusal
+    /// belongs.
     pub fn new(text: &str, deleted_unix: i64, clock: VectorClock) -> Tombstone {
         Tombstone {
-            key: content_key(text),
+            key: if looks_sensitive(text) {
+                String::new()
+            } else {
+                content_key(text)
+            },
             deleted_unix,
             clock,
         }
+    }
+
+    fn is_inert(&self) -> bool {
+        self.key.is_empty()
     }
 }
 
@@ -107,7 +125,7 @@ impl ReplicaState {
                     .collect();
                 tombstones
                     .into_iter()
-                    .filter(|t| !sensitive_keys.contains(&t.key))
+                    .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
                     .take(MAX_TOMBSTONES)
                     .collect()
             },
@@ -277,7 +295,7 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
         .iter()
         .take(MAX_TOMBSTONES)
         .chain(right.tombstones.iter().take(MAX_TOMBSTONES))
-        .filter(|t| !sensitive_keys.contains(&t.key))
+        .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
     {
         match tombs.get_mut(&tomb.key) {
             Some(existing) => *existing = join_tombstone(existing, tomb)?,
@@ -400,16 +418,30 @@ pub fn apply_merge(history: &mut History, outcome: MergeOutcome) -> MergeReport 
     // entries merge_replicas would never emit. They are
     // dropped and uncounted, like everywhere else.
     // Duplicates by content key keep the newest copy.
+    // Bound a forged outcome before sorting/hashing:
+    // merge_replicas never emits more than
+    // MAX_MERGE_ENTRIES, so anything past that is
+    // dropped and counted, not processed.
+    let outcome_entries = outcome.entries.len();
     let mut incoming: Vec<Entry> = outcome
         .entries
         .into_iter()
+        .take(MAX_MERGE_ENTRIES)
         .filter(|e| !e.is_sensitive())
         .collect();
+    let over_cap = outcome_entries.saturating_sub(MAX_MERGE_ENTRIES);
     incoming.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
     let mut seen = std::collections::HashSet::new();
     incoming.retain(|e| seen.insert(content_key(&e.text)));
+    let before_slots = incoming.len();
     incoming.truncate(slots);
     let mut report = outcome.report;
+    // Apply-time drops (over-cap outcome, local cap
+    // slots) are truncation too: never silent.
+    report.entries_truncated = report
+        .entries_truncated
+        .saturating_add(over_cap)
+        .saturating_add(before_slots - incoming.len());
     report.entries_out = incoming.len();
     let mut merged = incoming;
     merged.extend(sensitive);
