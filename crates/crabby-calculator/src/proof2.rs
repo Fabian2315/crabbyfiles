@@ -339,10 +339,12 @@ fn proof2_long_literals_and_flat_expressions_stay_linear() {
     // hang in the f64 parser; a long flat sum stays linear.
     let huge = "9".repeat(200_000);
     assert!(evaluate(&huge, AngleMode::Deg).is_err());
+    // Past the engine's input-length bound these refuse
+    // promptly instead of evaluating (proof9 bound).
     let tiny = format!("0.{}1", "0".repeat(200_000));
-    assert_eq!(ev(&tiny), 0.0);
+    assert!(evaluate(&tiny, AngleMode::Deg).is_err());
     let flat = vec!["1"; 50_000].join("+");
-    assert_eq!(ev(&flat), 50_000.0);
+    assert!(evaluate(&flat, AngleMode::Deg).is_err());
     // Deep nesting shapes the depth guard must catch.
     for expr in [
         "(".repeat(500),

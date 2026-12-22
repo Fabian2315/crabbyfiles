@@ -290,23 +290,55 @@ pub fn spherical_harmonic(l: usize, m: i32, theta: f64, phi: f64) -> Option<Comp
     if am > l {
         return None;
     }
-    // log-factorial ratio for the normalisation.
-    let ln_ratio: f64 = ((l - am + 1)..=(l + am)).map(|k| (k as f64).ln()).sum();
-    let norm = ((2 * l + 1) as f64 / (4.0 * std::f64::consts::PI) * (-ln_ratio).exp()).sqrt();
-    let p = associated_legendre(l, am, theta.cos())?;
-    let amp = norm * p;
+    // Normalised recurrence: amp = N(l, am) * P_l^am(cos
+    // theta) with N the spherical-harmonic normalisation.
+    // Forming N and P separately under/overflows at high
+    // degree (Y_90^90 came out 0); the normalised values
+    // stay O(1) throughout.
+    let x = theta.cos();
+    let somx2 = ((1.0 - x) * (1.0 + x)).max(0.0).sqrt();
+    let mut amp = 1.0 / (4.0 * std::f64::consts::PI).sqrt();
+    for mm in 1..=am {
+        amp *= -somx2 * ((2 * mm + 1) as f64 / (2 * mm) as f64).sqrt();
+    }
+    if l > am {
+        let mf = am as f64;
+        let mut prev2 = amp;
+        // l = am + 1 step.
+        let ll = (am + 1) as f64;
+        let mut prev1 = ((4.0 * ll * ll - 1.0) / (ll * ll - mf * mf)).sqrt() * x * prev2;
+        if l == am + 1 {
+            amp = prev1;
+        } else {
+            for ll in (am + 2)..=l {
+                let llf = ll as f64;
+                let a_coef = ((4.0 * llf * llf - 1.0) / (llf * llf - mf * mf)).sqrt();
+                let b_coef = (((2.0 * llf + 1.0) / (2.0 * llf - 3.0))
+                    * ((llf + mf - 1.0) * (llf - mf - 1.0) / ((llf - mf) * (llf + mf))))
+                    .sqrt();
+                let cur = a_coef * x * prev1 - b_coef * prev2;
+                prev2 = prev1;
+                prev1 = cur;
+            }
+            amp = prev1;
+        }
+    }
+    if !fin(amp) {
+        return None;
+    }
+    let phase = am as f64 * phi;
     if m >= 0 {
         let v = Complex {
-            re: amp * (am as f64 * phi).cos(),
-            im: amp * (am as f64 * phi).sin(),
+            re: amp * phase.cos(),
+            im: amp * phase.sin(),
         };
         (fin(v.re) && fin(v.im)).then_some(v)
     } else {
         // Y_l^{-m} = (-1)^m conj(Y_l^m).
         let s = if am % 2 == 0 { 1.0 } else { -1.0 };
         let v = Complex {
-            re: s * amp * (am as f64 * phi).cos(),
-            im: -s * amp * (am as f64 * phi).sin(),
+            re: s * amp * phase.cos(),
+            im: -s * amp * phase.sin(),
         };
         (fin(v.re) && fin(v.im)).then_some(v)
     }
@@ -680,12 +712,17 @@ pub fn arnoldi(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<ArnoldiResult>
             return None;
         }
         done = j + 1;
-        if wn <= 1e-13 * (1.0 + norm(&mat_vec(a, &v[j]))) {
+        if wn <= 1e-13 * norm(&mat_vec(a, &v[j])) && j + 1 < steps {
+            // Invariant subspace before the requested steps
+            // are done. A zero residual on the final step is
+            // completion, not breakdown.
             breakdown = true;
             break;
         }
         h[j + 1][j] = wn;
-        v.push(w.iter().map(|x| x / wn).collect());
+        if wn > 0.0 {
+            v.push(w.iter().map(|x| x / wn).collect());
+        }
     }
     let rows = if breakdown { done } else { done + 1 };
     h.truncate(rows);
@@ -717,7 +754,7 @@ pub fn lanczos(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<LanczosResult>
     let scale = a.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
     for i in 0..n {
         for j in (i + 1)..n {
-            if (a[i][j] - a[j][i]).abs() > 1e-9 * (1.0 + scale) {
+            if (a[i][j] - a[j][i]).abs() > 1e-9 * scale {
                 return None;
             }
         }
@@ -751,8 +788,8 @@ pub fn lanczos(a: &[Vec<f64>], b: &[f64], steps: usize) -> Option<LanczosResult>
         if !fin(wn) || !fin(aj) {
             return None;
         }
-        if wn <= 1e-13 * (1.0 + scale) || j + 1 == steps {
-            breakdown = wn <= 1e-13 * (1.0 + scale);
+        if wn <= 1e-13 * scale || j + 1 == steps {
+            breakdown = wn <= 1e-13 * scale;
             if !breakdown {
                 beta.push(wn);
             }
@@ -1536,43 +1573,76 @@ pub fn apportion(votes: &[u64], seats: usize, method: ApportionmentMethod) -> Op
         }
         return Some(alloc);
     }
-    // Priority of party with `s` seats for its next seat.
-    // Compared in f64; votes are u64 but priorities only need
-    // ordering, and exact ties in the classical examples are
-    // broken by index.
-    let priority = |v: u64, s: usize| -> f64 {
-        if v == 0 {
-            return -1.0;
+    // Exact priority comparison for the next seat. f64
+    // priorities merge distinct vote counts past 2^53 and
+    // make every Adams/Huntington-Hill first seat an
+    // infinite tie broken by index instead of votes.
+    // Returns Greater when party i should take the seat
+    // before party j.
+    fn cmp_priority(
+        method: ApportionmentMethod,
+        vi: u64,
+        si: usize,
+        vj: u64,
+        sj: usize,
+    ) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (vi == 0, vj == 0) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {}
         }
-        let v = v as f64;
+        let infinite = |s: usize| {
+            s == 0
+                && matches!(
+                    method,
+                    ApportionmentMethod::Adams | ApportionmentMethod::HuntingtonHill
+                )
+        };
+        match (infinite(si), infinite(sj)) {
+            (true, true) => return vi.cmp(&vj),
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
         match method {
-            ApportionmentMethod::Jefferson => v / (s + 1) as f64,
-            ApportionmentMethod::Webster => v / (2 * s + 1) as f64,
-            ApportionmentMethod::HuntingtonHill => {
-                if s == 0 {
-                    f64::INFINITY
-                } else {
-                    v / ((s * (s + 1)) as f64).sqrt()
-                }
+            ApportionmentMethod::Jefferson => {
+                (vi as u128 * (sj + 1) as u128).cmp(&(vj as u128 * (si + 1) as u128))
             }
-            ApportionmentMethod::Adams => {
-                if s == 0 {
-                    f64::INFINITY
-                } else {
-                    v / s as f64
+            ApportionmentMethod::Webster => {
+                (vi as u128 * (2 * sj + 1) as u128).cmp(&(vj as u128 * (2 * si + 1) as u128))
+            }
+            ApportionmentMethod::Adams => (vi as u128 * sj as u128).cmp(&(vj as u128 * si as u128)),
+            ApportionmentMethod::HuntingtonHill => {
+                // vi/sqrt(si(si+1)) vs vj/sqrt(sj(sj+1)),
+                // squared and cross-multiplied in 256 bits:
+                // vi^2 * sj(sj+1) vs vj^2 * si(si+1).
+                fn square_times(v: u64, k: u64) -> [u64; 4] {
+                    let sq = v as u128 * v as u128;
+                    let lo = (sq as u64) as u128 * k as u128;
+                    let hi = (sq >> 64) * k as u128 + (lo >> 64);
+                    [lo as u64, hi as u64, (hi >> 64) as u64, 0]
                 }
+                let lhs = square_times(vi, (sj * (sj + 1)) as u64);
+                let rhs = square_times(vj, (si * (si + 1)) as u64);
+                lhs.iter().rev().cmp(rhs.iter().rev())
             }
             ApportionmentMethod::Hamilton => unreachable!(),
         }
-    };
+    }
     let mut alloc = vec![0usize; parties];
     for _ in 0..seats {
         let mut best: Option<usize> = None;
-        let mut best_p = f64::NEG_INFINITY;
         for i in 0..parties {
-            let p = priority(votes[i], alloc[i]);
-            if p > best_p {
-                best_p = p;
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    cmp_priority(method, votes[i], alloc[i], votes[b], alloc[b])
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if better {
                 best = Some(i);
             }
         }
@@ -3423,8 +3493,17 @@ pub fn barker_solve(m: f64) -> Option<f64> {
         return None;
     }
     // s^3 + 3s - 3m = 0; Cardano with real cube roots.
-    let disc = (2.25 * m * m + 1.0).sqrt();
-    let s = (1.5 * m + disc).cbrt() + (1.5 * m - disc).cbrt();
+    // For large |m| the discriminant squares overflow and
+    // 1.5m + disc overflows too: factor m out and use
+    // s = u - 1/u with u = cbrt(1.5m + disc) (odd in m).
+    let s = if m.abs() > 1.0 {
+        let am = m.abs();
+        let u = am.cbrt() * (1.5 + (2.25 + 1.0 / (am * am)).sqrt()).cbrt();
+        (u - 1.0 / u).copysign(m)
+    } else {
+        let disc = (2.25 * m * m + 1.0).sqrt();
+        (1.5 * m + disc).cbrt() + (1.5 * m - disc).cbrt()
+    };
     fin(s).then_some(s)
 }
 
@@ -3475,8 +3554,20 @@ pub fn orbital_period(mu: f64, semi_major_axis: f64) -> Option<f64> {
     if !fin(mu) || !fin(semi_major_axis) || mu <= 0.0 || semi_major_axis <= 0.0 {
         return None;
     }
-    let v = 2.0 * std::f64::consts::PI * (semi_major_axis.powi(3) / mu).sqrt();
+    let v = orbital_half_period(mu, semi_major_axis)? * 2.0;
     fin(v).then_some(v)
+}
+
+/// Half an orbital period, `pi sqrt(a^3/mu)`, scaled so
+/// `a^3` cannot overflow before the square root.
+fn orbital_half_period(mu: f64, semi_major_axis: f64) -> Option<f64> {
+    let a = crate::numeric::ScaledFloat::from_f64(semi_major_axis);
+    a.mul(a)
+        .mul(a)
+        .div(crate::numeric::ScaledFloat::from_f64(mu))
+        .sqrt()
+        .mul_f64(std::f64::consts::PI)
+        .to_f64()
 }
 
 /// Vis-viva speed at radius `r` on an orbit of semi-major
@@ -3492,11 +3583,19 @@ pub fn vis_viva(mu: f64, r: f64, semi_major_axis: f64) -> Option<f64> {
     {
         return None;
     }
-    let v2 = mu * (2.0 / r - 1.0 / semi_major_axis);
-    if v2 < 0.0 || !fin(v2) {
+    // v^2 = mu (2/r - 1/a), scaled so neither 2/r nor the
+    // product over/underflows before the square root.
+    if semi_major_axis > 0.0 && 2.0 * semi_major_axis < r {
         return None;
     }
-    Some(v2.sqrt())
+    if semi_major_axis > 0.0 && 2.0 * semi_major_axis == r {
+        return Some(0.0);
+    }
+    use crate::numeric::ScaledFloat;
+    let term = ScaledFloat::from_f64(2.0)
+        .div_f64(r)
+        .sub(ScaledFloat::from_f64(1.0).div_f64(semi_major_axis));
+    ScaledFloat::from_f64(mu).mul(term).sqrt().to_f64()
 }
 
 /// Circular-orbit speed `sqrt(mu/r)`.
@@ -3504,7 +3603,7 @@ pub fn circular_velocity(mu: f64, r: f64) -> Option<f64> {
     if !fin(mu) || !fin(r) || mu <= 0.0 || r <= 0.0 {
         return None;
     }
-    let v = (mu / r).sqrt();
+    let v = mu.sqrt() / r.sqrt();
     fin(v).then_some(v)
 }
 
@@ -3687,10 +3786,10 @@ pub fn hohmann_transfer(mu: f64, r1: f64, r2: f64) -> Option<HohmannTransfer> {
     if !fin(mu) || !fin(r1) || !fin(r2) || mu <= 0.0 || r1 <= 0.0 || r2 <= 0.0 {
         return None;
     }
-    let a_t = (r1 + r2) / 2.0;
+    let a_t = r1 / 2.0 + r2 / 2.0;
     let dv1 = (vis_viva(mu, r1, a_t)? - circular_velocity(mu, r1)?).abs();
     let dv2 = (circular_velocity(mu, r2)? - vis_viva(mu, r2, a_t)?).abs();
-    let transfer_time = std::f64::consts::PI * (a_t.powi(3) / mu).sqrt();
+    let transfer_time = orbital_half_period(mu, a_t)?;
     let out = HohmannTransfer {
         dv1,
         dv2,
@@ -3711,12 +3810,12 @@ pub fn bielliptic_transfer(mu: f64, r1: f64, rb: f64, r2: f64) -> Option<(f64, f
     if rb < r1.max(r2) {
         return None;
     }
-    let a1 = (r1 + rb) / 2.0;
-    let a2 = (r2 + rb) / 2.0;
+    let a1 = r1 / 2.0 + rb / 2.0;
+    let a2 = r2 / 2.0 + rb / 2.0;
     let dv1 = (vis_viva(mu, r1, a1)? - circular_velocity(mu, r1)?).abs();
     let dv2 = (vis_viva(mu, rb, a2)? - vis_viva(mu, rb, a1)?).abs();
     let dv3 = (circular_velocity(mu, r2)? - vis_viva(mu, r2, a2)?).abs();
-    let time = std::f64::consts::PI * ((a1.powi(3) / mu).sqrt() + (a2.powi(3) / mu).sqrt());
+    let time = orbital_half_period(mu, a1)? + orbital_half_period(mu, a2)?;
     let total = dv1 + dv2 + dv3;
     (fin(total) && fin(time)).then_some((total, time))
 }
@@ -3877,8 +3976,17 @@ pub fn rocket_delta_v(isp_seconds: f64, initial_mass: f64, final_mass: f64) -> O
     if isp_seconds <= 0.0 || initial_mass <= 0.0 || final_mass <= 0.0 || final_mass > initial_mass {
         return None;
     }
-    let v = isp_seconds * 9.80665 * (initial_mass / final_mass).ln();
-    fin(v).then_some(v)
+    // ln ratio without forming the ratio (it overflows
+    // for a subnormal final mass), log1p near ratio 1.
+    let ln_ratio = if initial_mass <= 2.0 * final_mass {
+        ((initial_mass - final_mass) / final_mass).ln_1p()
+    } else {
+        initial_mass.ln() - final_mass.ln()
+    };
+    crate::numeric::ScaledFloat::from_f64(isp_seconds)
+        .mul_f64(9.80665)
+        .mul_f64(ln_ratio)
+        .to_f64()
 }
 
 #[cfg(test)]

@@ -232,10 +232,10 @@ fn bisect(expr: &str, mut a: f64, mut b: f64, fa: f64, fb: f64) -> Option<f64> {
     let mut fa = fa;
     // Acceptance is relative: at a true root the refined value
     // collapses far below the bracket's starting magnitudes,
-    // however steep the crossing; at a pole or jump it does
-    // not. The absolute floor keeps tiny-valued functions
-    // (scale ~1e-15) from being rejected on rounding alone.
-    let accept = |v: f64| v == 0.0 || v.abs() <= (1e-6 * scale).max(1e-12);
+    // however steep (or tiny) the crossing; at a pole or jump
+    // it does not. No absolute floor: scaling a jump by 1e-13
+    // must not turn it into a root.
+    let accept = |v: f64| v == 0.0 || v.abs() <= 1e-6 * scale;
     for _ in 0..100 {
         let mid = lerp(a, b, 0.5);
         if mid <= a || mid >= b {
@@ -868,7 +868,10 @@ pub fn arc_length(expr: &str, lo: f64, hi: f64) -> Option<f64> {
         hi,
         fhi,
         40,
-        1e-9 * coarse.max(1.0) / (hi - lo),
+        // Relative to the coarse length, no absolute floor:
+        // a 1e-12-scale arc needs 1e-12-scale tolerance, not
+        // acceptance of its first chord sum.
+        1e-9 * coarse / (hi - lo),
         &mut budget,
     )
 }
@@ -902,8 +905,11 @@ fn arc_rec(
     }
     // Tolerance is a density: a segment may contribute
     // error in proportion to its width, so the total stays
-    // bounded however the subdivision distributes.
-    if depth == 0 || refined - (b - a).hypot(fb - fa) <= tol * (b - a) {
+    // bounded however the subdivision distributes. The
+    // first levels always split: a midpoint that happens
+    // to land on the chord (sin over a full period) must
+    // not accept the chord sum for the whole arc.
+    if depth == 0 || (depth <= 34 && refined - (b - a).hypot(fb - fa) <= tol * (b - a)) {
         return Some(refined);
     }
     Some(
@@ -1338,9 +1344,15 @@ fn collapsed(a: &str, b: &str, x: f64, initial_scale: f64) -> bool {
 /// though the exterior probe is undefined.
 fn collapsed_in(a: &str, b: &str, x: f64, initial_scale: f64, range: Option<(f64, f64)>) -> bool {
     let h = 1e-6 * (1.0 + x.abs());
-    let limit = (0.25 * initial_scale).max(1e-6);
-    let left = diff(a, b, x - h).map(|v| v.abs() <= limit);
-    let right = diff(a, b, x + h).map(|v| v.abs() <= limit);
+    // The rounding floor scales with the values themselves:
+    // an absolute floor let a 1e-13-scaled jump "collapse".
+    let probe = |x: f64| -> Option<bool> {
+        let (fa, fb) = (f(a, x)?, f(b, x)?);
+        let limit = (0.25 * initial_scale).max(1e-9 * fa.abs().max(fb.abs()));
+        Some((fa - fb).abs() <= limit)
+    };
+    let left = probe(x - h);
+    let right = probe(x + h);
     match (left, right, range) {
         (Some(l), Some(r), _) => l && r,
         (None, Some(r), Some((lo, _))) if x <= lo => r,
@@ -1362,12 +1374,19 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
         }
         // Difference exploding as the bracket shrinks is an
         // asymptote signature; a genuine crossing collapses.
-        if dm.abs() > 100.0 * initial_scale.max(1.0) {
+        if dm.abs() > 100.0 * initial_scale {
             return None;
         }
         if (hi - lo) < 1e-11 * (1.0 + mid.abs()) {
-            let ok =
-                dm.abs() <= (1e-7 * initial_scale).max(1e-7) && collapsed(a, b, mid, initial_scale);
+            let ok = dm.abs()
+                <= (1e-7 * initial_scale).max(
+                    1e-12
+                        * f(a, mid)
+                            .unwrap_or(0.0)
+                            .abs()
+                            .max(f(b, mid).unwrap_or(0.0).abs()),
+                )
+                && collapsed(a, b, mid, initial_scale);
             return ok.then_some(mid);
         }
         if (dlo < 0.0) == (dm < 0.0) {
@@ -1380,7 +1399,14 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
     let mid = lo / 2.0 + hi / 2.0;
     match diff(a, b, mid) {
         Some(dm)
-            if dm.abs() <= (1e-7 * initial_scale).max(1e-7)
+            if dm.abs()
+                <= (1e-7 * initial_scale).max(
+                    1e-12
+                        * f(a, mid)
+                            .unwrap_or(0.0)
+                            .abs()
+                            .max(f(b, mid).unwrap_or(0.0).abs()),
+                )
                 && collapsed(a, b, mid, initial_scale) =>
         {
             Some(mid)
@@ -1519,10 +1545,19 @@ pub fn find_intersections(functions: &[GraphFunction], lo: f64, hi: f64) -> Vec<
                 })
                 .collect();
             // Coincident on the grid: not a list of points.
+            // "Tiny" is relative to the functions' own
+            // magnitude: 1e-13*x vs -1e-13*x crosses at 0 and
+            // must not be skipped as coincident.
+            let magnitude = sampled[p]
+                .iter()
+                .chain(&sampled[q])
+                .filter_map(|v| *v)
+                .map(f64::abs)
+                .fold(0.0, f64::max);
             let finite = ds.iter().filter(|d| d.is_some()).count();
             let tiny = ds
                 .iter()
-                .filter(|d| matches!(d, Some(v) if v.abs() <= 1e-12))
+                .filter(|d| matches!(d, Some(v) if v.abs() <= 1e-12 * magnitude))
                 .count();
             if finite > 0 && tiny * 2 > finite {
                 continue;
