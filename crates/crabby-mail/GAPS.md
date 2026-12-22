@@ -206,3 +206,16 @@ proof (advertisement variants, server refusal codes for
 over-limit holds/deadlines, REQUIRETLS behaviour across a
 real relay chain), and the MT-PRIORITY message header is not
 added for the caller (envelope parameter only).
+
+IMAP access-extension notes (2026-12-22): BINARY (RFC 3516),
+CATENATE (RFC 4469), MULTIAPPEND (RFC 3502), APPENDLIMIT
+(RFC 7889), UNSELECT (RFC 3691), SAVEDATE (RFC 8514),
+PREVIEW (RFC 8970), OBJECTID (RFC 8474) and STATUS=SIZE
+(RFC 8438) are implemented at the protocol layer in
+`src/imap_access.rs` + `src/protocol.rs` (capability-gated,
+bounded parsers, mock-server tests). Still owed/honest:
+sync/GUI wiring (attachment re-fetch still transfer-encoded
+`BODY.PEEK`, filing still single APPEND, no preview/save-date
+in the reading pane), URLAUTH (RFC 4467) authorized-URL
+minting for CATENATE, and real-server proof (Cyrus/Dovecot/
+Gmail advertisement and refusal variants).

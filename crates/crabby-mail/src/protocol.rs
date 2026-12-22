@@ -3021,6 +3021,522 @@ impl<T: Transport> ImapClient<T> {
         self.append_outgoing(folder, &flags, &msg)
     }
 
+    // -------------------------------------------------- IMAP access extensions
+    // BINARY (RFC 3516), CATENATE (RFC 4469), MULTIAPPEND
+    // (RFC 3502), APPENDLIMIT (RFC 7889), UNSELECT (RFC 3691),
+    // SAVEDATE (RFC 8514), PREVIEW (RFC 8970), OBJECTID
+    // (RFC 8474), STATUS=SIZE (RFC 8438). Model/parsers in
+    // `crate::imap_access`. Every method is capability-gated by
+    // name: an extension the server does not advertise is
+    // refused locally with `MailError::Unsupported` and nothing
+    // is sent (stricter than `require_cap`, which tolerates
+    // unknown capabilities for older paths).
+
+    fn require_access_cap(&mut self, cap: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        // APPENDLIMIT may arrive as APPENDLIMIT=n.
+        let offered = self.has_cap(cap)
+            || (cap == "APPENDLIMIT"
+                && crate::imap_access::parse_append_limit(&self.capabilities).advertised);
+        if !offered {
+            return Err(MailError::Unsupported(format!(
+                "server does not advertise IMAP {cap}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn supports_binary(&self) -> bool {
+        self.has_cap("BINARY")
+    }
+    pub fn supports_catenate(&self) -> bool {
+        self.has_cap("CATENATE")
+    }
+    pub fn supports_multiappend(&self) -> bool {
+        self.has_cap("MULTIAPPEND")
+    }
+    pub fn supports_unselect(&self) -> bool {
+        self.has_cap("UNSELECT")
+    }
+    pub fn supports_savedate(&self) -> bool {
+        self.has_cap("SAVEDATE")
+    }
+    pub fn supports_preview(&self) -> bool {
+        self.has_cap("PREVIEW")
+    }
+    pub fn supports_objectid(&self) -> bool {
+        self.has_cap("OBJECTID")
+    }
+    pub fn supports_status_size(&self) -> bool {
+        self.has_cap("STATUS=SIZE")
+    }
+    /// RFC 7889 APPENDLIMIT state from current capabilities.
+    pub fn append_limit(&self) -> crate::imap_access::AppendLimit {
+        crate::imap_access::parse_append_limit(&self.capabilities)
+    }
+
+    /// Fetch one MIME part already transfer-decoded by the
+    /// server (RFC 3516 `UID FETCH (BINARY[section]<offset.len>
+    /// BINARY.SIZE[section])`), chunked like
+    /// `fetch_body_section` but the assembled bytes are the
+    /// decoded part, capped by `max_decoded`. `Ok(None)` means
+    /// the server reported no such part (NIL / no record). A
+    /// chunk for a different UID, a wrong partial offset, or
+    /// more bytes than requested is a protocol error.
+    pub fn fetch_binary_section(
+        &mut self,
+        uid: u64,
+        section: &str,
+        max_decoded: usize,
+    ) -> MailResult<Option<crate::imap_access::BinarySection>> {
+        if !valid_mime_section(section) {
+            return invalid(format!("bad MIME section {section:?}"));
+        }
+        if uid == 0 {
+            return invalid("UID is zero");
+        }
+        self.require_access_cap("BINARY")?;
+        let chunk_len = REFETCH_CHUNK_BYTES;
+        let mut out: Vec<u8> = Vec::new();
+        let mut binary_size: Option<u64> = None;
+        loop {
+            let offset = out.len();
+            let lines = self.command(
+                &format!(
+                    "UID FETCH {uid} (UID BINARY.SIZE[{section}] BINARY[{section}]<{offset}.{chunk_len}>)"
+                ),
+                None,
+            )?;
+            let mut record: Option<crate::imap_access::BinarySection> = None;
+            for line in &lines {
+                if !line.text.to_ascii_uppercase().contains(" FETCH ") {
+                    continue;
+                }
+                let parsed =
+                    crate::imap_access::parse_binary_section(&line.text, &line.literals, section)?;
+                if let Some(got) = parsed.uid {
+                    if got != uid {
+                        return proto(format!(
+                            "server returned UID {got} for a fetch of UID {uid}"
+                        ));
+                    }
+                }
+                if parsed.data.is_some() || parsed.binary_size.is_some() {
+                    record = Some(parsed);
+                }
+            }
+            let Some(record) = record else {
+                return Ok(if out.is_empty() {
+                    None
+                } else {
+                    Some(crate::imap_access::BinarySection {
+                        uid: Some(uid),
+                        data: Some(out),
+                        binary_size,
+                        partial_offset: Some(0),
+                    })
+                });
+            };
+            if record.binary_size.is_some() {
+                binary_size = record.binary_size;
+            }
+            if let Some(applied) = record.partial_offset {
+                if applied != offset as u64 {
+                    return proto(format!(
+                        "server applied BINARY offset {applied}, requested {offset}"
+                    ));
+                }
+            }
+            let Some(bytes) = record.data else {
+                return Ok(if out.is_empty() {
+                    None
+                } else {
+                    Some(crate::imap_access::BinarySection {
+                        uid: Some(uid),
+                        data: Some(out),
+                        binary_size,
+                        partial_offset: Some(0),
+                    })
+                });
+            };
+            if bytes.len() > chunk_len {
+                return proto(format!(
+                    "server returned {} bytes for a {chunk_len}-byte BINARY partial fetch",
+                    bytes.len()
+                ));
+            }
+            if out.len() + bytes.len() > max_decoded {
+                return proto("decoded BINARY part exceeds the caller cap");
+            }
+            let short = bytes.len() < chunk_len;
+            out.extend_from_slice(&bytes);
+            if short {
+                if let Some(size) = binary_size {
+                    if size != out.len() as u64 {
+                        return proto(format!(
+                            "BINARY.SIZE says {size} octets, assembled {}",
+                            out.len()
+                        ));
+                    }
+                }
+                return Ok(Some(crate::imap_access::BinarySection {
+                    uid: Some(uid),
+                    data: Some(out),
+                    binary_size,
+                    partial_offset: Some(0),
+                }));
+            }
+        }
+    }
+
+    /// Run one APPEND-family command built from alternating
+    /// text/literal segments: each `(text, Some(bytes))` sends
+    /// `text` as a line ending in the literal marker the caller
+    /// already placed, waits for the continuation unless the
+    /// marker is non-synchronizing (`+}`), then sends the raw
+    /// bytes; the final `(text, None)` segment is written plus
+    /// CRLF. Returns the tagged OK line text. A tagged refusal
+    /// before a synchronizing literal means the literal is
+    /// never sent.
+    fn append_segments(&mut self, segments: Vec<(String, Option<Vec<u8>>)>) -> MailResult<String> {
+        self.tag = self.tag.wrapping_add(1).max(1);
+        let tag = format!("a{:03}", self.tag);
+        let mut first = true;
+        for (text, literal) in segments {
+            if first {
+                self.conn.write_line(&format!("{tag} {text}"))?;
+                first = false;
+            } else if literal.is_some() || !text.is_empty() {
+                // Continuation of the same command line after a
+                // literal: text (often starting with a space)
+                // then CRLF only when no literal follows.
+                self.conn.write_all(text.as_bytes())?;
+                if literal.is_some() {
+                    self.conn.write_all(b"\r\n")?;
+                }
+            }
+            if let Some(bytes) = literal {
+                if !text.ends_with("+}") {
+                    loop {
+                        let line = self.read_line()?;
+                        if line.text.starts_with('+') {
+                            break;
+                        }
+                        if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                            return Err(MailError::Server(scrub(rest, None)));
+                        }
+                        if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                            self.state = ConnectionState::Disconnected;
+                            self.selected = None;
+                            return Err(MailError::Server(scrub(&line.text, None)));
+                        }
+                        if let Some(event) = parse_untagged_event(&line.text) {
+                            if self.pending_events.len() < 10_000 {
+                                self.pending_events.push(event);
+                            }
+                        }
+                    }
+                }
+                self.conn.write_all(&bytes)?;
+            }
+        }
+        self.conn.write_all(b"\r\n")?;
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                continue;
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    return Ok(line.text.clone());
+                }
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                self.selected = None;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                if self.pending_events.len() < 10_000 {
+                    self.pending_events.push(event);
+                }
+            }
+        }
+    }
+
+    fn append_literal_marker(&self, len: usize, binary: bool) -> String {
+        let non_sync = use_non_synchronizing_literal(&self.capabilities, len);
+        format!(
+            "{}{{{}{}}}",
+            if binary { "~" } else { "" },
+            len,
+            if non_sync { "+" } else { "" }
+        )
+    }
+
+    fn append_head(
+        &self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+    ) -> MailResult<String> {
+        let date_part = match date_unix {
+            Some(unix) => format!(" \"{}\"", format_imap_internal_date(unix)),
+            None => String::new(),
+        };
+        Ok(format!(
+            "APPEND {} {}{}",
+            imap_quote(folder)?,
+            flags_to_imap(flags),
+            date_part
+        ))
+    }
+
+    /// APPEND with the RFC 3516 `BINARY` literal8 form, for a
+    /// message carrying raw 8-bit/binary content a plain literal
+    /// cannot hold. APPENDLIMIT pre-flight applies.
+    pub fn append_binary(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        raw: &[u8],
+    ) -> MailResult<AppendResult> {
+        if raw.is_empty() {
+            return invalid("cannot APPEND an empty message");
+        }
+        if raw.len() > MAX_LITERAL {
+            return invalid("message exceeds the 32 MiB APPEND cap");
+        }
+        self.require_access_cap("BINARY")?;
+        self.append_limit().check(raw.len())?;
+        let mut payload = raw.to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.extend_from_slice(b"\r\n");
+        }
+        let head = format!(
+            "{} BINARY {}",
+            self.append_head(folder, flags, date_unix)?,
+            self.append_literal_marker(payload.len(), true)
+        );
+        let ok = self.append_segments(vec![(head, Some(payload)), (String::new(), None)])?;
+        Ok(parse_appenduid(&ok))
+    }
+
+    /// APPEND assembled server-side from CATENATE parts
+    /// (RFC 4469): client TEXT literals plus `imap://` URL
+    /// references to messages/parts the server already holds,
+    /// so forwarding does not re-upload the original. APPENDLIMIT
+    /// pre-flight covers the TEXT bytes (URL part sizes are the
+    /// server's to judge; a `[TOOBIG]` refusal is surfaced).
+    pub fn append_catenate(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        parts: &[crate::imap_access::CatenatePart],
+    ) -> MailResult<AppendResult> {
+        crate::imap_access::validate_catenate_parts(parts)?;
+        self.require_access_cap("CATENATE")?;
+        let text_bytes: usize = parts
+            .iter()
+            .map(|p| match p {
+                crate::imap_access::CatenatePart::Text(b) => b.len(),
+                crate::imap_access::CatenatePart::Url(_) => 0,
+            })
+            .sum();
+        self.append_limit().check(text_bytes)?;
+        let mut segments: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let mut pending = format!("{} CATENATE (", self.append_head(folder, flags, date_unix)?);
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                pending.push(' ');
+            }
+            match part {
+                crate::imap_access::CatenatePart::Text(bytes) => {
+                    pending.push_str(&format!(
+                        "TEXT {}",
+                        self.append_literal_marker(bytes.len(), false)
+                    ));
+                    segments.push((std::mem::take(&mut pending), Some(bytes.clone())));
+                }
+                crate::imap_access::CatenatePart::Url(url) => {
+                    pending.push_str(&format!("URL {}", imap_quote(url)?));
+                }
+            }
+        }
+        pending.push(')');
+        segments.push((pending, None));
+        let ok = self.append_segments(segments)?;
+        Ok(parse_appenduid(&ok))
+    }
+
+    /// Append several messages in one command (RFC 3502
+    /// MULTIAPPEND), each with its own flags/date. All-or-
+    /// nothing on the server. APPENDLIMIT pre-flight applies to
+    /// every message; the APPENDUID set must not claim more
+    /// messages than were sent.
+    pub fn append_multi(
+        &mut self,
+        folder: &str,
+        messages: &[(Flags, Option<i64>, Vec<u8>)],
+    ) -> MailResult<crate::imap_access::MultiAppendResult> {
+        if messages.is_empty() {
+            return invalid("MULTIAPPEND needs at least one message");
+        }
+        if messages.len() > crate::imap_access::MAX_MULTIAPPEND_MESSAGES {
+            return invalid(format!(
+                "MULTIAPPEND message count {} exceeds cap {}",
+                messages.len(),
+                crate::imap_access::MAX_MULTIAPPEND_MESSAGES
+            ));
+        }
+        self.require_access_cap("MULTIAPPEND")?;
+        let mut segments: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        for (i, (flags, date_unix, raw)) in messages.iter().enumerate() {
+            if raw.is_empty() {
+                return invalid("cannot APPEND an empty message");
+            }
+            if raw.len() > MAX_LITERAL {
+                return invalid("message exceeds the 32 MiB APPEND cap");
+            }
+            if raw.contains(&0) {
+                return invalid("message contains NUL bytes");
+            }
+            self.append_limit().check(raw.len())?;
+            let mut payload = raw.clone();
+            if !payload.ends_with(b"\n") {
+                payload.extend_from_slice(b"\r\n");
+            }
+            let head = if i == 0 {
+                format!(
+                    "{} {}",
+                    self.append_head(folder, flags, *date_unix)?,
+                    self.append_literal_marker(payload.len(), false)
+                )
+            } else {
+                let date_part = match date_unix {
+                    Some(unix) => format!(" \"{}\"", format_imap_internal_date(*unix)),
+                    None => String::new(),
+                };
+                format!(
+                    " {}{} {}",
+                    flags_to_imap(flags),
+                    date_part,
+                    self.append_literal_marker(payload.len(), false)
+                )
+            };
+            segments.push((head, Some(payload)));
+        }
+        segments.push((String::new(), None));
+        let ok = self.append_segments(segments)?;
+        crate::imap_access::parse_multi_appenduid(&ok, messages.len())
+    }
+
+    /// Leave the selected folder without expunging (RFC 3691
+    /// UNSELECT). Local selected state clears only on tagged
+    /// OK; a refusal leaves the selection as it was.
+    pub fn unselect(&mut self) -> MailResult<()> {
+        if self.selected.is_none() {
+            return invalid("UNSELECT requires a selected folder");
+        }
+        self.require_access_cap("UNSELECT")?;
+        self.command("UNSELECT", None)?;
+        self.selected = None;
+        self.condstore_active = false;
+        Ok(())
+    }
+
+    /// SAVEDATE (RFC 8514) / PREVIEW (RFC 8970) / OBJECTID
+    /// (RFC 8474) metadata for a UID set. Each requested item
+    /// is capability-gated by name before anything is sent;
+    /// asking for none is refused locally.
+    pub fn fetch_message_meta(
+        &mut self,
+        uid_set: &str,
+        want_savedate: bool,
+        preview: Option<(Option<u32>, bool)>,
+        want_objectid: bool,
+    ) -> MailResult<Vec<crate::imap_access::MessageMeta>> {
+        validate_uid_set(uid_set)?;
+        if !want_savedate && preview.is_none() && !want_objectid {
+            return invalid("fetch_message_meta asked for no metadata items");
+        }
+        let mut items = vec!["UID".to_string()];
+        if want_savedate {
+            self.require_access_cap("SAVEDATE")?;
+            items.push("SAVEDATE".to_string());
+        }
+        if let Some((length, fuzzy)) = preview {
+            self.require_access_cap("PREVIEW")?;
+            items.push(format!(
+                "PREVIEW{}",
+                crate::imap_access::preview_param(length, fuzzy)?
+            ));
+        }
+        if want_objectid {
+            self.require_access_cap("OBJECTID")?;
+            items.push("EMAILID".to_string());
+            items.push("THREADID".to_string());
+        }
+        let lines = self.command(&format!("UID FETCH {uid_set} ({})", items.join(" ")), None)?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if line.text.to_ascii_uppercase().contains(" FETCH ") {
+                out.push(crate::imap_access::parse_message_meta(
+                    &line.text,
+                    &line.literals,
+                )?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// STATUS with the SIZE (RFC 8438) and MAILBOXID
+    /// (RFC 8474) items the server advertises, alongside the
+    /// base items. Neither extension advertised is refused
+    /// locally -- plain `status()` is the honest path then.
+    pub fn status_extended(
+        &mut self,
+        folder: &str,
+    ) -> MailResult<crate::imap_access::ExtendedFolderStatus> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        let mut items = self.status_items().to_string();
+        let mut extended = false;
+        if self.supports_status_size() {
+            items.push_str(" SIZE");
+            extended = true;
+        }
+        if self.supports_objectid() {
+            items.push_str(" MAILBOXID");
+            extended = true;
+        }
+        if !extended {
+            return Err(MailError::Unsupported(
+                "server advertises neither STATUS=SIZE nor OBJECTID".into(),
+            ));
+        }
+        let cmd = format!("STATUS {} ({})", imap_quote(folder)?, items);
+        let lines = self.command(&cmd, None)?;
+        for line in &lines {
+            if let Some((name, status)) = crate::imap_access::parse_extended_status_line(&line.text)
+            {
+                if name == folder
+                    || (name.eq_ignore_ascii_case("INBOX") && folder.eq_ignore_ascii_case("INBOX"))
+                {
+                    return Ok(status);
+                }
+            }
+        }
+        proto(format!("STATUS {folder:?} returned no status line"))
+    }
+
     /// EXPUNGE the selected folder: permanently remove every
     /// `\Deleted` message. Returns the expunged sequence numbers
     /// in arrival order (each is valid only as reported, since
@@ -10430,6 +10946,240 @@ mod tests {
         assert!(matches!(err, MailError::Io(_)), "{err}");
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn imap_access_extensions_wire() {
+        // BINARY/CATENATE/MULTIAPPEND/APPENDLIMIT/UNSELECT/
+        // SAVEDATE/PREVIEW/OBJECTID/STATUS=SIZE over a mock
+        // server, plus local refusal when unadvertised.
+        let caps = "IMAP4rev1 UIDPLUS BINARY CATENATE MULTIAPPEND APPENDLIMIT=100000 \
+                    UNSELECT SAVEDATE PREVIEW OBJECTID STATUS=SIZE";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] mock ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY {caps}] logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 2 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, "* OK [UIDNEXT 60] next\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("BINARY") {
+                    send(w, "* 2 FETCH (UID 9 BINARY.SIZE[2] 5 BINARY[2]<0> {5}\r\n");
+                    w.write_all(&[0, 1, 2, 255, 10]).unwrap();
+                    send(w, ")\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains("UID FETCH") {
+                    send(
+                        w,
+                        "* 2 FETCH (UID 9 SAVEDATE \"15-Dec-2026 10:00:00 +0000\" \
+                         PREVIEW (FUZZY \"Hello\") EMAILID (M9) THREADID (T9))\r\n",
+                    );
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" STATUS ") {
+                    send(
+                        w,
+                        "* STATUS \"INBOX\" (MESSAGES 2 RECENT 0 UNSEEN 1 UIDNEXT 60 \
+                         UIDVALIDITY 777 SIZE 4096 MAILBOXID (F1-abc))\r\n",
+                    );
+                    send(w, &format!("{tag} OK status done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    // Consume every synchronizing literal in the
+                    // command, recording bodies and remainders.
+                    let mut current = line.clone();
+                    let mut bodies = 0;
+                    loop {
+                        let Some(open) = current.rfind('{') else {
+                            break;
+                        };
+                        if !current.ends_with('}') {
+                            break;
+                        }
+                        let inner = &current[open + 1..current.len() - 1];
+                        let n: usize = inner.trim_end_matches('+').parse().unwrap();
+                        if !inner.ends_with('+') {
+                            send(w, "+ ready for literal\r\n");
+                        }
+                        let mut body = vec![0u8; n];
+                        r.read_exact(&mut body).unwrap();
+                        bodies += 1;
+                        t.lock().unwrap().push(format!(
+                            "ACCESS-BODY:{bodies}:{}",
+                            String::from_utf8_lossy(&body)
+                        ));
+                        current = recv(r, t);
+                    }
+                    if upper.contains("CATENATE") {
+                        send(w, &format!("{tag} OK [APPENDUID 777 52] catenated\r\n"));
+                    } else if bodies > 1 {
+                        send(w, &format!("{tag} OK [APPENDUID 777 50:51] multi\r\n"));
+                    } else {
+                        send(w, &format!("{tag} OK [APPENDUID 777 49] appended\r\n"));
+                    }
+                } else if upper.contains(" UNSELECT") {
+                    send(w, &format!("{tag} OK unselected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(client.supports_binary() && client.supports_catenate());
+        assert_eq!(client.append_limit().limit, Some(100_000));
+        client.select("INBOX").unwrap();
+
+        let section = client.fetch_binary_section(9, "2", 1024).unwrap().unwrap();
+        assert_eq!(section.data, Some(vec![0, 1, 2, 255, 10]));
+        assert_eq!(section.binary_size, Some(5));
+
+        let meta = client
+            .fetch_message_meta("9", true, Some((Some(100), true)), true)
+            .unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].preview.as_deref(), Some("Hello"));
+        assert!(meta[0].preview_fuzzy);
+        assert_eq!(meta[0].email_id.as_deref(), Some("M9"));
+        assert!(meta[0].save_date_unix.is_some());
+
+        let status = client.status_extended("INBOX").unwrap();
+        assert_eq!(status.size_bytes, Some(4096));
+        assert_eq!(status.mailbox_id.as_deref(), Some("F1-abc"));
+
+        let raw: &[u8] = b"Subject: bin\r\n\r\n\x00\xff\r\n";
+        let appended = client
+            .append_binary("INBOX", &Flags::default(), None, raw)
+            .unwrap();
+        assert_eq!(appended.uid, Some(49));
+
+        let catenated = client
+            .append_catenate(
+                "INBOX",
+                &Flags::default(),
+                None,
+                &[
+                    crate::imap_access::CatenatePart::Text(b"Subject: fwd\r\n\r\n".to_vec()),
+                    crate::imap_access::CatenatePart::Url(
+                        "imap://mail.example.org/INBOX;UID=9".into(),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(catenated.uid, Some(52));
+
+        let multi = client
+            .append_multi(
+                "INBOX",
+                &[
+                    (
+                        Flags::default(),
+                        None,
+                        b"Subject: one\r\n\r\na\r\n".to_vec(),
+                    ),
+                    (
+                        Flags::default(),
+                        None,
+                        b"Subject: two\r\n\r\nb\r\n".to_vec(),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(multi.uids, vec![50, 51]);
+        assert_eq!(multi.uid_validity, Some(777));
+
+        // APPENDLIMIT pre-flight: refused locally, nothing sent.
+        let big = vec![b'x'; 100_001];
+        let err = client
+            .append_binary("INBOX", &Flags::default(), None, &big)
+            .unwrap_err();
+        assert!(err.to_string().contains("APPENDLIMIT"), "{err}");
+
+        client.unselect().unwrap();
+        assert!(client.selected_folder().is_none());
+        assert!(matches!(client.unselect(), Err(MailError::InvalidInput(_))));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let appends: Vec<&String> = sent.iter().filter(|l| l.contains(" APPEND ")).collect();
+        assert_eq!(appends.len(), 3, "{sent:?}");
+        assert!(appends[0].contains(" BINARY ~{"), "{}", appends[0]);
+        assert!(appends[1].contains("CATENATE (TEXT {"), "{}", appends[1]);
+        assert!(
+            sent.iter()
+                .any(|l| l.contains("URL \"imap://mail.example.org/INBOX;UID=9\"")),
+            "{sent:?}"
+        );
+        assert!(sent.iter().any(|l| l.contains("UNSELECT")), "{sent:?}");
+        assert!(
+            sent.iter().any(|l| l.contains("PREVIEW (100 FUZZY)")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|l| l.contains("SIZE MAILBOXID")),
+            "{sent:?}"
+        );
+
+        // Unadvertised: refused locally, only LOGIN crosses.
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY IMAP4rev1] logged in\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(matches!(
+            client.fetch_binary_section(9, "2", 1024),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client.status_extended("INBOX"),
+            Err(MailError::Unsupported(_))
+        ));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        // LOGIN + one CAPABILITY refresh + LOGOUT; no FETCH,
+        // STATUS or APPEND for the unadvertised extensions.
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(
+            !sent
+                .iter()
+                .any(|l| l.contains("FETCH") || l.contains("STATUS") || l.contains("APPEND")),
+            "{sent:?}"
+        );
     }
 
     #[test]

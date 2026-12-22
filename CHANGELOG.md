@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: IMAP BINARY/CATENATE/MULTIAPPEND/APPENDLIMIT/UNSELECT/SAVEDATE/PREVIEW/OBJECTID/STATUS=SIZE (2026-12-22)
+- **The IMAP message-access/append extension family landed**
+  (AI-assisted, Roshan-directed; chief lane 3) as
+  `crates/crabby-mail/src/imap_access.rs` plus `ImapClient`
+  methods in `src/protocol.rs`: BINARY (RFC 3516) decoded
+  part fetch with BINARY.SIZE verification and `BINARY`
+  literal8 APPEND, CATENATE (RFC 4469) server-side assembly
+  from TEXT literals + validated `imap://` URL parts,
+  MULTIAPPEND (RFC 3502) several messages per APPEND with
+  APPENDUID-set parsing, APPENDLIMIT (RFC 7889) capability
+  parsing with local pre-flight refusal, UNSELECT (RFC 3691),
+  SAVEDATE (RFC 8514) / PREVIEW (RFC 8970, incl. FUZZY) /
+  OBJECTID (RFC 8474 EMAILID/THREADID) FETCH metadata, and
+  STATUS SIZE (RFC 8438) + MAILBOXID. Every command is
+  capability-gated by name: unadvertised extensions are
+  refused locally, nothing sent. Honest limits: protocol
+  layer only (sync/GUI still use `BODY.PEEK` re-fetch and
+  single APPEND), no URLAUTH minting, no real-server proof
+  yet.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

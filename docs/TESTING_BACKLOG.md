@@ -456,6 +456,17 @@ app, the testing still owed before the app can be called done.
 
 ### Mail (chief)
 
+- [ ] Mail IMAP access extensions owed proof (2026-12-22,
+      chief lane 3): offline mock-server tests cover BINARY
+      (RFC 3516), CATENATE (RFC 4469), MULTIAPPEND (RFC 3502),
+      APPENDLIMIT (RFC 7889), UNSELECT (RFC 3691), SAVEDATE
+      (RFC 8514), PREVIEW (RFC 8970), OBJECTID (RFC 8474) and
+      STATUS=SIZE (RFC 8438) wire shapes plus local refusal
+      when unadvertised. Still owed real-server proof
+      (Cyrus/Dovecot/Gmail advertisement variants, CATENATE
+      URL resolution, APPENDLIMIT [TOOBIG] behaviour) and
+      sync/GUI wiring.
+
 - [ ] Mail SMTP submission extensions owed proof
       (2026-12-22, chief lane 3): offline mock-server tests
       cover REQUIRETLS (RFC 8689, incl. plaintext refusal),

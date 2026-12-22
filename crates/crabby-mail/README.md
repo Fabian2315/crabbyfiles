@@ -650,3 +650,27 @@ EHLO advertisement before `MAIL FROM` and reported on
 UI or outbox persistence for these options, same as DSN), the
 REQUIRETLS delivery guarantee belongs to the relay chain, and
 no real-provider proof yet.
+
+## IMAP access extensions (2026-12-22)
+
+`src/imap_access.rs` plus `ImapClient` methods in
+`src/protocol.rs` cover the standard message-access/append
+extensions that previously had no code: BINARY (RFC 3516,
+decoded part fetch chunked under a caller cap with
+BINARY.SIZE verification, `BINARY` literal8 APPEND),
+CATENATE (RFC 4469, TEXT literals + validated credential-free
+`imap://` URL parts, so forwarding need not re-upload the
+original), MULTIAPPEND (RFC 3502, per-message flags/date,
+APPENDUID set capped at messages sent), APPENDLIMIT
+(RFC 7889, `APPENDLIMIT=n` pre-flight refusal; bare token
+means unpublished limit), UNSELECT (RFC 3691, local selection
+clears only on tagged OK), SAVEDATE (RFC 8514), PREVIEW
+(RFC 8970, length/FUZZY parameters, fuzzy marker preserved),
+OBJECTID (RFC 8474 EMAILID/THREADID, charset/length
+validated) and STATUS SIZE (RFC 8438) + MAILBOXID via
+`status_extended`. Every command is capability-gated by
+name: an unadvertised extension is refused locally with
+`MailError::Unsupported` and nothing is sent. Honest limits:
+protocol layer only -- sync/GUI still use `BODY.PEEK`
+re-fetch and single APPEND, no URLAUTH (RFC 4467) minting,
+no real-server proof yet.
