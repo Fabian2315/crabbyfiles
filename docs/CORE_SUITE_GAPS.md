@@ -20,6 +20,26 @@ nothing here claims real-Windows/Mac proof.
 - Still open: window size/position and list scroll not
   persisted; reminders still do not fire while closed; no
   real-hardware proof.
+## Files/PDF info dictionary (2026-12-22, chief lane 1)
+
+- Closed: PDF metadata was read-only in Properties (documented
+  honest gap in `docs/EXPLORER_PROPERTIES.md`). Core `properties`
+  now reads/edits/strips the document-information dictionary
+  (Title/Author/Subject/Keywords/CreationDate) via an appended
+  incremental update — original bytes untouched, unknown keys
+  preserved, info created when absent, classic-xref and
+  xref-stream trailers, PDFDocEncoding/UTF-16BE strings, XMP
+  catalog reference removed on strip — through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags`/`strip_metadata`
+  dispatch, so the Properties dialog and agent
+  `files.properties` gain it with no catalog change. VM tests
+  only.
+- Still open: encrypted/signed PDFs refused; Album/Track/
+  Composer have no info equivalent; XMP packet contents not
+  edited and earlier revisions retain stripped values until a
+  rewrite; one Ghostscript-produced PDF verified via poppler
+  `pdfinfo`, broader producer corpus still owed.
+
 ## Files/Checksum manifests (2026-12-22, chief lane 1)
 
 - Closed: checksum create/verify was SHA-256-only, so the
