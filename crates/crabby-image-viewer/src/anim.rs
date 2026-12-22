@@ -161,6 +161,18 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
         return Some((MAX_ANIM_FRAMES + 1, w, h));
     }
     let packed = data[10];
+    // Background index must name a GCT entry (audit
+    // errors; the decoder ignored it and played).
+    let gct_entries = if packed & 0x80 != 0 {
+        1usize << ((packed & 0x07) + 1)
+    } else {
+        0
+    };
+    if (gct_entries == 0 && data[11] != 0)
+        || data[11] as usize >= gct_entries.max(1) && gct_entries > 0
+    {
+        return Some((MAX_ANIM_FRAMES + 1, w, h));
+    }
     let mut pos = 13usize;
     if packed & 0x80 != 0 {
         pos += 3 * (1usize << ((packed & 0x07) + 1));
@@ -187,6 +199,7 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     // (decoder resolves last-wins); refuse the animation.
     let mut seen_netscape = false;
     let mut gce_pending = false;
+    let mut pending_trans: Option<usize> = None;
     while pos < data.len() {
         match data[pos] {
             0x3B => {
@@ -203,6 +216,18 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
             }
             0x21 => {
                 let label = *data.get(pos + 1)?;
+                // Extension shapes at parity with audit:
+                // app = 11-byte id, plain text = 12-byte
+                // header, unknown labels undefined.
+                let shape_ok = match label {
+                    0xF9 | 0xFE => true,
+                    0xFF => data.get(pos + 2) == Some(&11),
+                    0x01 => data.get(pos + 2) == Some(&12),
+                    _ => false,
+                };
+                if !shape_ok {
+                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                }
                 if label == 0xFF
                     && data.get(pos + 2) == Some(&11)
                     && data.get(pos + 3..pos + 14) == Some(b"NETSCAPE2.0".as_slice())
@@ -235,6 +260,9 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                     {
                         return Some((MAX_ANIM_FRAMES + 1, w, h));
                     }
+                    if packed_gce & 1 != 0 {
+                        pending_trans = data.get(pos + 6).map(|&b| b as usize);
+                    }
                     gce_pending = true;
                 }
                 pos = sub_blocks(pos + 2)?;
@@ -261,12 +289,35 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
                     return Some((MAX_ANIM_FRAMES + 1, w, h));
                 }
                 let ipacked = *data.get(pos + 9)?;
+                // Descriptor reserved bits, a colour table
+                // to draw from, and a transparent index
+                // inside it: audit errors, decoder played.
+                let table_entries = if ipacked & 0x80 != 0 {
+                    1usize << ((ipacked & 0x07) + 1)
+                } else {
+                    gct_entries
+                };
+                if ipacked & 0x18 != 0
+                    || table_entries == 0
+                    || pending_trans.take().is_some_and(|i| i >= table_entries)
+                {
+                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                }
                 pos += 10;
                 if ipacked & 0x80 != 0 {
                     pos += 3 * (1usize << ((ipacked & 0x07) + 1));
                     if pos > data.len() {
                         return None;
                     }
+                }
+                // LZW minimum code size 2..=8 and non-empty
+                // image data, as audit requires.
+                match data.get(pos) {
+                    Some(&min_code) if (2..=8).contains(&min_code) => {}
+                    _ => return Some((MAX_ANIM_FRAMES + 1, w, h)),
+                }
+                if data.get(pos + 1) == Some(&0) {
+                    return Some((MAX_ANIM_FRAMES + 1, w, h));
                 }
                 pos = sub_blocks(pos + 1)?;
             }

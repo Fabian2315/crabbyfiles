@@ -228,7 +228,20 @@ pub fn write_atomic_private(
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.permissions().mode() & 0o222 == 0 {
+                // A read-only target is a deliberate
+                // state: rename would silently replace it
+                // (directory write permission is all rename
+                // needs) while save reports success.
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{what}: refusing to replace read-only file {}",
+                        display_sanitized(path)
+                    ),
+                ));
+            }
             if meta.nlink() > 1 {
                 // Rename would silently break the hardlink:
                 // the other name keeps stale contents while
@@ -257,6 +270,15 @@ pub fn write_atomic_private(
     // Fixed short temp name: embedding the target name
     // pushed a valid 255-byte sidecar name past the
     // component limit, so it could never be saved.
+    // Preserve an existing file's permission bits: the
+    // temp is created 0600, and renaming it over a 0644
+    // sidecar silently tightened access for other
+    // readers. New files stay private (0600).
+    #[cfg(unix)]
+    let existing_mode = std::fs::symlink_metadata(path).ok().and_then(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file().then(|| meta.permissions().mode() & 0o777)
+    });
     let mut last_err = None;
     for _ in 0..16 {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -272,14 +294,23 @@ pub fn write_atomic_private(
             Ok(mut file) => {
                 let result = (|| -> io::Result<()> {
                     file.write_all(contents)?;
+                    #[cfg(unix)]
+                    if let Some(mode) = existing_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    }
                     file.sync_all()?;
                     drop(file);
                     std::fs::rename(&tmp, path)?;
+                    // Durability: a directory fsync failure
+                    // after rename means the new name may
+                    // not survive a crash; reporting Ok
+                    // was a false durability claim. (The
+                    // rename already happened, so a caller
+                    // retry is idempotent.)
                     #[cfg(unix)]
                     {
-                        if let Ok(dir_file) = std::fs::File::open(&dir) {
-                            let _ = dir_file.sync_all();
-                        }
+                        std::fs::File::open(&dir)?.sync_all()?;
                     }
                     Ok(())
                 })();
