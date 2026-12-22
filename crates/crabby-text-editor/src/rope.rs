@@ -599,7 +599,22 @@ impl Rope {
             *self = other;
             return Ok(());
         }
-        self.chunks.extend(other.chunks);
+        // Merge the boundary chunks when small (proof17:
+        // doc claimed this but concat was a bare extend, so
+        // repeated small concats fragmented without bound
+        // until MAX_CHUNKS).
+        let mut other_chunks = other.chunks.into_iter();
+        if let Some(first) = other_chunks.next() {
+            let last = self.chunks.last_mut().expect("rope has a chunk");
+            if last.bytes() + first.bytes() <= MAX_CHUNK_BYTES {
+                let mut merged = std::mem::take(&mut last.text);
+                merged.push_str(&first.text);
+                *last = Chunk::new(merged);
+            } else {
+                self.chunks.push(first);
+            }
+            self.chunks.extend(other_chunks);
+        }
         self.bytes = new_bytes;
         if self.chunks.len() > MAX_CHUNKS {
             self.rebalance();

@@ -720,6 +720,42 @@ impl SearchIndex {
             query.clauses.len() > MAX_QUERY_CLAUSES,
             format!("query exceeds {MAX_QUERY_CLAUSES} clauses"),
         )?;
+        // Validate a forged SearchQuery like the parser
+        // would (proof17: phrase length / empty terms /
+        // all-excluded escaped parse-time caps).
+        let mut has_positive = false;
+        for clause in &query.clauses {
+            match clause {
+                QueryClause::Term {
+                    term,
+                    required,
+                    excluded,
+                    ..
+                } => {
+                    reject_if(term.is_empty(), "query term must not be empty")?;
+                    reject_if(
+                        *required && *excluded,
+                        "query term cannot be both required and excluded",
+                    )?;
+                    has_positive |= !excluded;
+                }
+                QueryClause::Phrase {
+                    terms, excluded, ..
+                } => {
+                    reject_if(terms.is_empty(), "quoted phrase must contain a term")?;
+                    reject_if(
+                        terms.len() > MAX_PHRASE_TERMS,
+                        format!("phrase exceeds {MAX_PHRASE_TERMS} terms"),
+                    )?;
+                    reject_if(
+                        terms.iter().any(|t| t.is_empty()),
+                        "phrase term must not be empty",
+                    )?;
+                    has_positive |= !excluded;
+                }
+            }
+        }
+        reject_if(!has_positive, "query must contain a positive clause")?;
         // Candidate docs: union of positive-clause postings.
         let mut candidates: BTreeSet<usize> = BTreeSet::new();
         for clause in &query.clauses {
@@ -2635,8 +2671,14 @@ pub fn cluster_documents(texts: &[&str], options: &ClusterOptions) -> Res<Cluste
                         worst = i;
                     }
                 }
-                centroids[c] = vectors[worst].clone();
-                changed = true;
+                // proof17: reseeding to an identical /
+                // worst-distance-0 document changed nothing
+                // yet forced max_iterations of Lloyd rounds
+                // and reported non-convergence.
+                if worst_dist > 0.0 && centroids[c] != vectors[worst] {
+                    centroids[c] = vectors[worst].clone();
+                    changed = true;
+                }
             }
         }
         if !changed {

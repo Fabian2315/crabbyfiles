@@ -83,24 +83,22 @@ fn check_bytes(text: &str) -> Res<()> {
     }
     Ok(())
 }
-fn obj_get_mut<'a>(value: &'a mut JsonValue, key: &str) -> Option<&'a mut JsonValue> {
-    match value {
-        JsonValue::Object(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-
-/// Insert into an object value; error on duplicate key.
-fn obj_insert(value: &mut JsonValue, key: String, item: JsonValue) -> Res<()> {
+/// Push without duplicate scan; caller checked the
+/// member index (proof17: obj_insert scan per key made
+/// wide tables quadratic). Returns member position.
+fn obj_push(value: &mut JsonValue, key: String, item: JsonValue) -> Res<usize> {
     match value {
         JsonValue::Object(members) => {
-            if members.iter().any(|(k, _)| *k == key) {
-                return Err(err(format!("duplicate key {key:?}")));
-            }
             members.push((key, item));
-            Ok(())
+            Ok(members.len() - 1)
         }
         _ => Err(err("expected a table/mapping")),
+    }
+}
+fn obj_at_mut<'v>(value: &'v mut JsonValue, idx: usize) -> Option<&'v mut JsonValue> {
+    match value {
+        JsonValue::Object(members) => members.get_mut(idx).map(|(_, v)| v),
+        _ => None,
     }
 }
 
@@ -142,6 +140,9 @@ struct TomlParser<'a> {
     frozen: HashSet<String>,
     /// Paths that are arrays of tables (`[[header]]`).
     table_arrays: HashSet<String>,
+    /// Member index: table path -> key -> member position
+    /// (proof17 duplicate/navigation scans).
+    member_index: HashMap<String, HashMap<String, usize>>,
 }
 fn path_key(path: &[String]) -> String {
     path.join("\u{1}")
@@ -414,6 +415,7 @@ impl<'a> TomlParser<'a> {
     fn parse_inline_table(&mut self, depth: usize) -> Res<JsonValue> {
         self.pos += 1; // {
         let mut table = JsonValue::Object(Vec::new());
+        let mut index: HashMap<String, HashMap<String, usize>> = HashMap::new();
         self.skip_ws();
         if self.eat('}') {
             return Ok(table);
@@ -425,7 +427,8 @@ impl<'a> TomlParser<'a> {
                 return Err(self.err("expected '=' in inline table"));
             }
             let value = self.parse_value(depth + 1)?;
-            insert_dotted(&mut table, &key, value).map_err(|e| self.err(e.message))?;
+            insert_dotted(&mut table, &key, value, &mut index, &[])
+                .map_err(|e| self.err(e.message))?;
             self.skip_ws();
             if self.eat(',') {
                 self.skip_ws();
@@ -455,16 +458,42 @@ impl<'a> TomlParser<'a> {
 
 /// Insert `value` at a dotted path inside `table`, creating
 /// intermediate tables; duplicates and non-table collisions
-fn insert_dotted(table: &mut JsonValue, key: &[String], value: JsonValue) -> Res<()> {
+fn insert_dotted(
+    table: &mut JsonValue,
+    key: &[String],
+    value: JsonValue,
+    index: &mut HashMap<String, HashMap<String, usize>>,
+    base: &[String],
+) -> Res<()> {
     let mut cur = table;
     for (i, segment) in key.iter().enumerate() {
+        let mut parent: Vec<String> = base.to_vec();
+        parent.extend(key[..i].iter().cloned());
+        let parent_key = path_key(&parent);
+        let existing = index.get(&parent_key).and_then(|m| m.get(segment)).copied();
         if i + 1 == key.len() {
-            return obj_insert(cur, segment.clone(), value);
+            if existing.is_some() {
+                return Err(err(format!("duplicate key {segment:?}")));
+            }
+            let pos = obj_push(cur, segment.clone(), value)?;
+            index
+                .entry(parent_key)
+                .or_default()
+                .insert(segment.clone(), pos);
+            return Ok(());
         }
-        if obj_get_mut(cur, segment).is_none() {
-            obj_insert(cur, segment.clone(), JsonValue::Object(Vec::new()))?;
-        }
-        cur = obj_get_mut(cur, segment).expect("just inserted");
+        let pos = match existing {
+            Some(pos) => pos,
+            None => {
+                let pos = obj_push(cur, segment.clone(), JsonValue::Object(Vec::new()))?;
+                index
+                    .entry(parent_key)
+                    .or_default()
+                    .insert(segment.clone(), pos);
+                pos
+            }
+        };
+        cur = obj_at_mut(cur, pos).expect("indexed member");
         if !matches!(cur, JsonValue::Object(_)) {
             return Err(err(format!("key {segment:?} is not a table")));
         }
@@ -600,6 +629,7 @@ pub fn parse_toml(text: &str) -> Res<JsonValue> {
         explicit: HashSet::new(),
         frozen: HashSet::new(),
         table_arrays: HashSet::new(),
+        member_index: HashMap::new(),
     };
     let mut root = JsonValue::Object(Vec::new());
     let mut current: Vec<String> = Vec::new();
@@ -657,8 +687,15 @@ impl<'a> TomlParser<'a> {
         let mut cur = root;
         for (i, segment) in path.iter().enumerate() {
             let prefix = &path[..=i];
+            let parent_key = path_key(&path[..i]);
+            let existing = self
+                .member_index
+                .get(&parent_key)
+                .and_then(|m| m.get(segment))
+                .copied();
             if self.table_arrays.contains(&path_key(prefix)) {
-                cur = match obj_get_mut(cur, segment) {
+                let pos = existing.ok_or_else(|| self.err("array of tables was replaced"))?;
+                cur = match obj_at_mut(cur, pos) {
                     Some(JsonValue::Array(items)) => items
                         .last_mut()
                         .ok_or_else(|| self.err("array of tables is empty"))?,
@@ -666,12 +703,20 @@ impl<'a> TomlParser<'a> {
                 };
                 continue;
             }
-            if obj_get_mut(cur, segment).is_none() {
-                self.charge()?;
-                obj_insert(cur, segment.clone(), JsonValue::Object(Vec::new()))
-                    .map_err(|e| self.err(e.message))?;
-            }
-            cur = obj_get_mut(cur, segment).expect("present");
+            let pos = match existing {
+                Some(pos) => pos,
+                None => {
+                    self.charge()?;
+                    let pos = obj_push(cur, segment.clone(), JsonValue::Object(Vec::new()))
+                        .map_err(|e| self.err(e.message))?;
+                    self.member_index
+                        .entry(parent_key)
+                        .or_default()
+                        .insert(segment.clone(), pos);
+                    pos
+                }
+            };
+            cur = obj_at_mut(cur, pos).expect("indexed member");
             if !matches!(cur, JsonValue::Object(_)) {
                 return Err(self.err(format!("key {segment:?} is not a table")));
             }
@@ -694,27 +739,41 @@ impl<'a> TomlParser<'a> {
             }
             let (last, parent_path) = header.split_last().expect("non-empty header");
             let parent = self.navigate(root, parent_path)?;
-            match obj_get_mut(parent, last) {
+            let existing = self
+                .member_index
+                .get(&path_key(parent_path))
+                .and_then(|m| m.get(last))
+                .copied();
+            match existing {
                 None => {
                     self.charge()?;
-                    obj_insert(
+                    let pos = obj_push(
                         parent,
                         last.clone(),
                         JsonValue::Array(vec![JsonValue::Object(Vec::new())]),
                     )
                     .map_err(|e| self.err(e.message))?;
+                    self.member_index
+                        .entry(path_key(parent_path))
+                        .or_default()
+                        .insert(last.clone(), pos);
                 }
-                Some(JsonValue::Array(items)) => {
-                    if !self.table_arrays.contains(&key) {
-                        return Err(self.err("static array cannot become an array of tables"));
+                Some(pos) => match obj_at_mut(parent, pos) {
+                    Some(JsonValue::Array(items)) => {
+                        if !self.table_arrays.contains(&key) {
+                            return Err(self.err("static array cannot become an array of tables"));
+                        }
+                        self.charge()?;
+                        items.push(JsonValue::Object(Vec::new()));
                     }
-                    self.charge()?;
-                    items.push(JsonValue::Object(Vec::new()));
-                }
-                Some(_) => return Err(self.err("key already holds a non-array value")),
+                    _ => return Err(self.err("key already holds a non-array value")),
+                },
             }
             let prefix = format!("{key}\u{1}");
             self.frozen.retain(|f| !f.starts_with(&prefix));
+            // New array element: its member index starts fresh.
+            self.member_index
+                .retain(|path, _| path != &key && !path.starts_with(&prefix));
             self.table_arrays.insert(key);
             return Ok(());
         }
@@ -743,7 +802,10 @@ impl<'a> TomlParser<'a> {
             }
         }
         let table = self.navigate(root, current)?;
-        insert_dotted(table, key, value).map_err(|e| self.err(e.message))
+        let mut index = std::mem::take(&mut self.member_index);
+        let result = insert_dotted(table, key, value, &mut index, current);
+        self.member_index = index;
+        result.map_err(|e| self.err(e.message))
     }
 }
 
@@ -2367,16 +2429,47 @@ pub fn xpath_lite<'a>(root: &'a XmlElement, path: &str) -> Res<Vec<XpathHit<'a>>
             break;
         }
     }
+    // A descendant terminal (//@id, //text()) applies to
+    // descendants-or-self of the current set (proof17: the
+    // flag was dropped, so //@id silently returned nothing).
+    let expand = |current: Vec<&'a XmlElement>, descendant: bool| -> Vec<&'a XmlElement> {
+        if !descendant {
+            return current;
+        }
+        let mut seen: HashSet<*const XmlElement> = HashSet::new();
+        let mut out = Vec::new();
+        for elem in current {
+            for d in descendants_or_self(elem) {
+                if seen.insert(d as *const XmlElement) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    };
     Ok(match terminal {
         None => current.into_iter().map(XpathHit::Element).collect(),
-        Some(XpathTerminal::Attribute(name)) => current
+        Some(XpathTerminal::Attribute(name, descendant)) => expand(current, descendant)
             .into_iter()
             .filter_map(|e| {
                 e.attr(&name)
                     .map(|value| XpathHit::Attribute { element: e, value })
             })
             .collect(),
-        Some(XpathTerminal::Text) => current
+        Some(XpathTerminal::Text(true)) => {
+            // //text() is descendant text nodes, not the
+            // aggregated text of every descendant element.
+            let mut hits = Vec::new();
+            for elem in expand(current, true) {
+                for child in &elem.children {
+                    if let XmlNode::Text(t) | XmlNode::CData(t) = child {
+                        hits.push(XpathHit::Text(t.clone()));
+                    }
+                }
+            }
+            hits
+        }
+        Some(XpathTerminal::Text(false)) => current
             .into_iter()
             .map(|e| XpathHit::Text(e.text()))
             .collect(),
@@ -2397,8 +2490,8 @@ fn descendants_or_self<'a>(root: &'a XmlElement) -> Vec<&'a XmlElement> {
 }
 #[derive(Debug)]
 enum XpathTerminal {
-    Attribute(String),
-    Text,
+    Attribute(String, bool),
+    Text(bool),
 }
 #[derive(Debug)]
 struct XpathStep {
@@ -2496,14 +2589,14 @@ fn parse_xpath(path: &str) -> Res<(Vec<XpathStep>, Option<XpathTerminal>)> {
             if !is_last || !valid_xml_name(attr) {
                 return Err(err("bad @attribute step"));
             }
-            terminal = Some(XpathTerminal::Attribute(attr.to_string()));
+            terminal = Some(XpathTerminal::Attribute(attr.to_string(), *descendant));
             continue;
         }
         if raw == "text()" {
             if !is_last {
                 return Err(err("text() must be the final step"));
             }
-            terminal = Some(XpathTerminal::Text);
+            terminal = Some(XpathTerminal::Text(*descendant));
             continue;
         }
         let (name, preds_raw) = match raw.find('[') {

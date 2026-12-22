@@ -995,18 +995,174 @@ pub fn transform_case(s: &str, transform: CaseTransform) -> String {
     }
 }
 
+/// Budgeted streaming case transform (proof17: plan_case
+/// transformed whole selections before finish() rejected
+/// over-cap output, allocating unboundedly first; a
+/// shrinking transform must still succeed, so output is
+/// accounted as it is produced).
+fn transform_case_budgeted(s: &str, transform: CaseTransform, budget: usize) -> Option<String> {
+    let mut out = String::new();
+    let push = |out: &mut String, c: char| -> Option<()> {
+        out.push(c);
+        (out.len() <= budget).then_some(())
+    };
+    match transform {
+        CaseTransform::Upper
+        | CaseTransform::Lower
+        | CaseTransform::Title
+        | CaseTransform::Sentence => {
+            let mut word_start = true;
+            for (i, c) in s.chars().enumerate() {
+                match transform {
+                    CaseTransform::Upper => {
+                        for m in c.to_uppercase() {
+                            push(&mut out, m)?;
+                        }
+                    }
+                    CaseTransform::Lower => {
+                        for m in c.to_lowercase() {
+                            push(&mut out, m)?;
+                        }
+                    }
+                    CaseTransform::Title => {
+                        if c.is_alphanumeric() {
+                            if word_start {
+                                for m in c.to_uppercase() {
+                                    push(&mut out, m)?;
+                                }
+                            } else {
+                                for m in c.to_lowercase() {
+                                    push(&mut out, m)?;
+                                }
+                            }
+                            word_start = false;
+                        } else {
+                            push(&mut out, c)?;
+                            word_start = true;
+                        }
+                    }
+                    _ => {
+                        // Sentence: lower all, upper first char.
+                        if i == 0 {
+                            let mut lowered = c.to_lowercase();
+                            if let Some(first) = lowered.next() {
+                                for m in first.to_uppercase() {
+                                    push(&mut out, m)?;
+                                }
+                                for m in lowered {
+                                    push(&mut out, m)?;
+                                }
+                            }
+                        } else {
+                            for m in c.to_lowercase() {
+                                push(&mut out, m)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CaseTransform::Snake
+        | CaseTransform::Kebab
+        | CaseTransform::Camel
+        | CaseTransform::Pascal => {
+            let sep = if transform == CaseTransform::Snake {
+                '_'
+            } else {
+                '-'
+            };
+            let mut prev_lower = false;
+            let mut in_word = false;
+            let mut word_index = 0usize;
+            let mut char_in_word = 0usize;
+            for c in s.chars() {
+                if c.is_alphanumeric() {
+                    let hump = c.is_uppercase() && prev_lower && in_word;
+                    if hump {
+                        word_index += 1;
+                        char_in_word = 0;
+                        if matches!(transform, CaseTransform::Snake | CaseTransform::Kebab) {
+                            push(&mut out, sep)?;
+                        }
+                    } else if !in_word {
+                        if word_index > 0 || !out.is_empty() {
+                            // starting a subsequent word
+                        }
+                        if matches!(transform, CaseTransform::Snake | CaseTransform::Kebab)
+                            && !out.is_empty()
+                        {
+                            push(&mut out, sep)?;
+                        }
+                        if in_word == false && char_in_word > 0 {
+                            word_index += 1;
+                        }
+                        char_in_word = 0;
+                    }
+                    let title = match transform {
+                        CaseTransform::Pascal => char_in_word == 0,
+                        CaseTransform::Camel => word_index > 0 && char_in_word == 0,
+                        _ => false,
+                    };
+                    if title {
+                        let mut lowered = c.to_lowercase();
+                        if let Some(first) = lowered.next() {
+                            for m in first.to_uppercase() {
+                                push(&mut out, m)?;
+                            }
+                            for m in lowered {
+                                push(&mut out, m)?;
+                            }
+                        }
+                    } else {
+                        for m in c.to_lowercase() {
+                            push(&mut out, m)?;
+                        }
+                    }
+                    prev_lower = c.is_lowercase() || c.is_ascii_digit();
+                    in_word = true;
+                    char_in_word += 1;
+                } else {
+                    if in_word {
+                        word_index += 1;
+                    }
+                    in_word = false;
+                    prev_lower = false;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Plan case-converting every selection.
 pub fn plan_case(text: &str, selections: &[(usize, usize)], transform: CaseTransform) -> EditPlan {
-    let (kept, errors) = prepare(text, selections);
-    let edits = kept
-        .into_iter()
-        .map(|(sel, start, end)| PlanEdit {
-            start,
-            end,
-            replacement: transform_case(&text[start..end], transform),
-            selection: sel,
-        })
-        .collect();
+    let (kept, mut errors) = prepare(text, selections);
+    let mut edits = Vec::new();
+    let mut spent = 0usize;
+    for (sel, start, end) in kept {
+        let budget = MAX_PLAN_BYTES.saturating_sub(spent);
+        match transform_case_budgeted(&text[start..end], transform, budget) {
+            Some(replacement) => {
+                spent += replacement.len();
+                edits.push(PlanEdit {
+                    start,
+                    end,
+                    replacement,
+                    selection: sel,
+                });
+            }
+            None => {
+                errors.push(PlanError {
+                    selection: usize::MAX,
+                    message: format!("plan replacements exceed {MAX_PLAN_BYTES} bytes"),
+                });
+                return EditPlan {
+                    edits: Vec::new(),
+                    errors,
+                };
+            }
+        }
+    }
     finish(edits, errors)
 }
 

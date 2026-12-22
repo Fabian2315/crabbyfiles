@@ -657,36 +657,25 @@ impl UndoTree {
             }
             v
         };
-        // Candidate subtrees: children of current-branch nodes that
-        // are not themselves on the current branch.
+        // Remove oldest side-branch leaves one at a time
+        // (proof17: removing whole candidate subtrees
+        // overshot the budget, destroying a whole branch
+        // to save one node). A leaf is a non-current node
+        // whose children are all already removed.
         let mut removed = vec![false; self.nodes.len()];
         let mut remaining = self.nodes.len();
-        let mut candidates: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .filter(|n| !on_current[n.id] && n.parent.map(|p| on_current[p]).unwrap_or(false))
-            .map(|n| n.id)
-            .collect();
-        candidates.sort_by_key(|&id| self.nodes[id].timestamp);
-        for cand in candidates {
-            if remaining <= budget {
-                break;
-            }
-            // Collect subtree.
-            let mut stack = vec![cand];
-            let mut subtree = Vec::new();
-            while let Some(n) = stack.pop() {
-                subtree.push(n);
-                for &c in &self.nodes[n].children {
-                    stack.push(c);
-                }
-            }
-            for n in subtree {
-                if !removed[n] {
-                    removed[n] = true;
-                    remaining -= 1;
-                }
-            }
+        while remaining > budget {
+            let leaf = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    !on_current[n.id] && !removed[n.id] && n.children.iter().all(|c| removed[*c])
+                })
+                .min_by_key(|n| (n.timestamp, n.id))
+                .map(|n| n.id);
+            let Some(leaf) = leaf else { break };
+            removed[leaf] = true;
+            remaining -= 1;
         }
         if remaining == self.nodes.len() {
             return Ok(0);

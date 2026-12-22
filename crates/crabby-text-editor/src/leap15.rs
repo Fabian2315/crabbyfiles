@@ -2894,16 +2894,22 @@ fn percent_allowed(c: u8, set: PercentSet) -> bool {
 }
 
 /// Percent-encode the UTF-8 bytes of `text` (uppercase hex).
-pub fn percent_encode(text: &str, set: PercentSet) -> String {
+/// Refuses input past [`MAX_CODEC_BYTES`] (proof17: silently
+/// truncating at the cap emitted valid-looking corrupt data,
+/// and could split a UTF-8 scalar).
+pub fn percent_encode(text: &str, set: PercentSet) -> Result<String, String> {
+    if text.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
     let mut out = String::with_capacity(text.len());
-    for &b in text.as_bytes().iter().take(MAX_CODEC_BYTES) {
+    for &b in text.as_bytes() {
         if percent_allowed(b, set) {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
-    out
+    Ok(out)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2965,9 +2971,11 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 /// Base64-encode. `url_safe` selects `-_`; `padding` controls
 /// trailing `=` (URL-safe tokens usually omit it).
-pub fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> String {
+pub fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> Result<String, String> {
+    if data.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
     let alphabet = if url_safe { B64_URL } else { B64_STD };
-    let data = &data[..data.len().min(MAX_CODEC_BYTES)];
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -2987,7 +2995,7 @@ pub fn base64_encode(data: &[u8], url_safe: bool, padding: bool) -> String {
             out.push('=');
         }
     }
-    out
+    Ok(out)
 }
 
 fn b64_val(b: u8, url_safe: bool) -> Option<u32> {
@@ -3072,16 +3080,19 @@ pub fn base64_decode(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
 
 // ---- Hex ------------------------------------------------------------
 
-pub fn hex_encode(data: &[u8], uppercase: bool) -> String {
-    let mut out = String::with_capacity(data.len().min(MAX_CODEC_BYTES) * 2);
-    for &b in data.iter().take(MAX_CODEC_BYTES) {
+pub fn hex_encode(data: &[u8], uppercase: bool) -> Result<String, String> {
+    if data.len() > MAX_CODEC_BYTES {
+        return Err("input too large".to_string());
+    }
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in data {
         out.push_str(&if uppercase {
             format!("{b:02X}")
         } else {
             format!("{b:02x}")
         });
     }
-    out
+    Ok(out)
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
@@ -3963,15 +3974,18 @@ mod tests {
     #[test]
     fn percent_codec() {
         assert_eq!(
-            percent_encode("a b/c?d", PercentSet::Unreserved),
+            percent_encode("a b/c?d", PercentSet::Unreserved).unwrap(),
             "a%20b%2Fc%3Fd"
         );
         assert_eq!(
-            percent_encode("caf\u{00E9}", PercentSet::Unreserved),
+            percent_encode("caf\u{00E9}", PercentSet::Unreserved).unwrap(),
             "caf%C3%A9"
         );
-        assert_eq!(percent_encode("a!b", PercentSet::Component), "a!b");
-        assert_eq!(percent_encode("a!b", PercentSet::Unreserved), "a%21b");
+        assert_eq!(percent_encode("a!b", PercentSet::Component).unwrap(), "a!b");
+        assert_eq!(
+            percent_encode("a!b", PercentSet::Unreserved).unwrap(),
+            "a%21b"
+        );
         assert_eq!(percent_decode("%41%42").unwrap(), b"AB");
         assert_eq!(percent_decode_utf8("caf%C3%A9").unwrap(), "caf\u{00E9}");
         assert_eq!(percent_decode("a+b").unwrap(), b"a+b");
@@ -3993,12 +4007,12 @@ mod tests {
             ("fooba", "Zm9vYmE="),
             ("foobar", "Zm9vYmFy"),
         ] {
-            assert_eq!(base64_encode(raw.as_bytes(), false, true), enc);
+            assert_eq!(base64_encode(raw.as_bytes(), false, true).unwrap(), enc);
             assert_eq!(base64_decode(enc, false).unwrap(), raw.as_bytes());
         }
-        assert_eq!(base64_encode(&[0xFB, 0xFF], false, true), "+/8=");
-        assert_eq!(base64_encode(&[0xFB, 0xFF], true, true), "-_8=");
-        assert_eq!(base64_encode(b"f", true, false), "Zg");
+        assert_eq!(base64_encode(&[0xFB, 0xFF], false, true).unwrap(), "+/8=");
+        assert_eq!(base64_encode(&[0xFB, 0xFF], true, true).unwrap(), "-_8=");
+        assert_eq!(base64_encode(b"f", true, false).unwrap(), "Zg");
         assert_eq!(base64_decode("Zg", false).unwrap(), b"f");
         assert!(base64_decode("Zg=", false).is_err()); // wrong padding
         assert!(base64_decode("Z===", false).is_err());
@@ -4009,14 +4023,17 @@ mod tests {
         assert_eq!(base64_decode("-_8=", true).unwrap(), vec![0xFB, 0xFF]);
         // Binary round-trip.
         let data: Vec<u8> = (0..=255u8).collect();
-        let enc = base64_encode(&data, true, false);
+        let enc = base64_encode(&data, true, false).unwrap();
         assert_eq!(base64_decode(&enc, true).unwrap(), data);
     }
 
     #[test]
     fn hex_codec() {
-        assert_eq!(hex_encode(&[0xDE, 0xAD, 0xBE, 0xEF], false), "deadbeef");
-        assert_eq!(hex_encode(&[0xDE, 0xAD], true), "DEAD");
+        assert_eq!(
+            hex_encode(&[0xDE, 0xAD, 0xBE, 0xEF], false).unwrap(),
+            "deadbeef"
+        );
+        assert_eq!(hex_encode(&[0xDE, 0xAD], true).unwrap(), "DEAD");
         assert_eq!(
             hex_decode("deadBEEF").unwrap(),
             vec![0xDE, 0xAD, 0xBE, 0xEF]

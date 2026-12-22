@@ -247,18 +247,33 @@ impl MarkovChain {
             return 0.0;
         }
         let total: u64 = self.counts.get(ctx).map_or(0, |m| m.values().sum());
+        self.prob_id_total(ctx, next, total)
+    }
+    fn prob_id_total(&self, ctx: &[u32], next: u32, total: u64) -> f64 {
+        if next == 0 {
+            return 0.0;
+        }
         let denom = total as f64 + self.alpha * (self.vocab.len() - 1) as f64;
         (self.count(ctx, next) + self.alpha) / denom
     }
     pub fn top_next(&self, context: &[&str], n: usize) -> Vec<(String, f64)> {
         let ctx = self.context_ids(context);
-        let mut scored = Vec::new();
-        for i in 1..self.vocab.len() {
-            scored.push((self.vocab[i].clone(), self.prob_id(&ctx, i as u32)));
-        }
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Context total once, sort indices (proof17:
+        // prob_id re-summed successors per vocab entry and
+        // every vocab string was cloned before truncation).
+        let total: u64 = self.counts.get(&ctx).map_or(0, |m| m.values().sum());
+        let mut scored: Vec<(usize, f64)> = (1..self.vocab.len())
+            .map(|i| (i, self.prob_id_total(&ctx, i as u32, total)))
+            .collect();
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| self.vocab[a.0].cmp(&self.vocab[b.0]))
+        });
         scored.truncate(n.min(self.vocab.len()));
         scored
+            .into_iter()
+            .map(|(i, p)| (self.vocab[i].clone(), p))
+            .collect()
     }
     pub fn log_probability_tokens(&self, tokens: &[&str]) -> Result<f64> {
         ensure(!tokens.is_empty(), "empty scoring sequence")?;

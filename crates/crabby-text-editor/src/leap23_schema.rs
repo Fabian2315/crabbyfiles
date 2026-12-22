@@ -434,6 +434,9 @@ impl<'a> Ctx<'a> {
         // Precompiled patternProperties (also decides "additional").
         seq!(let (mut pats, mut bad_pats) = (Vec::new(), Vec::new()); let defs = s.get("patternProperties").and_then(as_obj););
         for (pattern, sub) in defs.into_iter().flatten() {
+            // Charge compilation per node visit (proof17:
+            // regexes recompiled uncharged on every visit).
+            self.charge(16 + pattern.len() as u64)?;
             match Regex::new(pattern) {
                 Ok(re) => pats.push((re, sub, pattern.as_str())),
                 Err(m) => bad_pats.push((pattern.as_str(), m)),
@@ -485,6 +488,10 @@ impl<'a> Ctx<'a> {
                 }
                 "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
                 | "maxProperties" => {
+                    // Charge the char-count rescan (proof17).
+                    if let Some(t) = text {
+                        self.charge(1 + (t.len() / 64) as u64)?;
+                    }
                     let len = match k {
                         "minLength" | "maxLength" => text.map(|t| t.chars().count()),
                         "minItems" | "maxItems" => arr.map(|a| a.len()),
@@ -503,6 +510,10 @@ impl<'a> Ctx<'a> {
                 }
                 "pattern" | "format" => {
                     if let Some(text) = text {
+                        // Charge compile + scan per visit
+                        // (proof17: uncharged recompilation).
+                        let pat_len = v.as_str().map_or(0, |p| p.len());
+                        self.charge(32 + pat_len as u64 + (text.len() / 64) as u64)?;
                         match v.as_str() {
                             Some(name) if k == "format" => {
                                 seq!(let pass = fmt_ok(name, text) != Some(false); chk!(k, pass, format!("{text:?} is not a valid {name}")););
@@ -618,6 +629,9 @@ impl<'a> Ctx<'a> {
                 "additionalProperties" => {
                     let decl = s.get("properties").and_then(as_obj);
                     for (name, value) in obj.into_iter().flatten() {
+                        // Charge the declared-key + pattern
+                        // scans per property (proof17).
+                        self.charge((decl.map_or(0, |d| d.len()) + pats.len()) as u64)?;
                         let known = decl.is_some_and(|d| d.iter().any(|(key, _)| key == name))
                             || pats.iter().any(|(re, _, _)| re.is_match(name));
                         when!(known, continue);

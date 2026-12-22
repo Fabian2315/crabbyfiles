@@ -2217,6 +2217,8 @@ impl DerNode {
     /// OBJECT IDENTIFIER from arcs (first arc 0..=2, second
     pub fn oid(arcs: &[u64]) -> Res<DerNode> {
         reject_if(arcs.len() < 2, "der: OID needs at least two arcs")?;
+        // proof17: arc count was unbounded.
+        reject_if(arcs.len() > 256, "der: OID has too many arcs")?;
         if arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39) {
             return Err(err("der: OID first arcs out of range"));
         }
@@ -2575,9 +2577,15 @@ fn validate_der_node(node: &DerNode, at: usize) -> Res<()> {
         return Ok(());
     }
     let bad = |m: &str| Leap20Error::at(at, m.to_string());
+    // Universal tag 0 is EOC, never a value (proof17).
+    if node.tag == 0 {
+        return Err(bad("der: universal tag 0 (EOC) is not a value"));
+    }
     match node.tag {
         16 | 17 if !node.constructed => return Err(bad("der: SEQUENCE/SET must be constructed")),
-        1..=15 | 18..=30 if node.constructed && node.tag != 3 && node.tag != 4 => {
+        // Constructed BIT/OCTET STRING is BER, not DER
+        // (proof17: tags 3/4 were exempted).
+        1..=15 | 18..=30 if node.constructed => {
             return Err(bad("der: constructed encoding of primitive type"));
         }
         _ => {}
@@ -2835,7 +2843,8 @@ pub fn pem_render(block: &PemBlock) -> Res<String> {
     if !block.headers.is_empty() {
         out.push('\n');
     }
-    let b64 = crate::leap15::base64_encode(&block.data, false, true);
+    let b64 = crate::leap15::base64_encode(&block.data, false, true)
+        .map_err(|e| err(format!("pem: {e}")))?;
     for chunk in b64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(chunk).unwrap());
         out.push('\n');
@@ -3802,7 +3811,22 @@ impl BigInt {
             let bit = (self.mag[i / 32] >> (i % 32)) & 1;
             Self::shl1_mag(&mut rem, bit);
             if Self::cmp_mag(&rem, &o.mag) != Ordering::Less {
-                rem = Self::sub_mag(&rem, &o.mag);
+                // Subtract in place (proof17: sub_mag
+                // allocated a fresh Vec per set quotient bit).
+                let mut borrow = 0i64;
+                for j in 0..rem.len() {
+                    let d = rem[j] as i64 - *o.mag.get(j).unwrap_or(&0) as i64 - borrow;
+                    if d < 0 {
+                        rem[j] = (d + (1i64 << 32)) as u32;
+                        borrow = 1;
+                    } else {
+                        rem[j] = d as u32;
+                        borrow = 0;
+                    }
+                }
+                while rem.last() == Some(&0) {
+                    rem.pop();
+                }
                 quo[i / 32] |= 1 << (i % 32);
             }
         }

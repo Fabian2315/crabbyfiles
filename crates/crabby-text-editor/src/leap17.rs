@@ -165,15 +165,23 @@ impl JsonValue {
                 if a.len() != b.len() {
                     return false;
                 }
+                // Index b by key (proof17: the all-pairs scan
+                // was quadratic on wide objects).
+                let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+                for (idx, (k2, _)) in b.iter().enumerate() {
+                    by_key.entry(k2.as_str()).or_default().push(idx);
+                }
                 let mut used = vec![false; b.len()];
                 a.iter().all(|(k, v)| {
-                    b.iter().enumerate().any(|(idx, (k2, v2))| {
-                        if !used[idx] && k2 == k && v.json_eq(v2) {
-                            used[idx] = true;
-                            true
-                        } else {
-                            false
-                        }
+                    by_key.get(k.as_str()).is_some_and(|candidates| {
+                        candidates.iter().any(|&idx| {
+                            if !used[idx] && v.json_eq(&b[idx].1) {
+                                used[idx] = true;
+                                true
+                            } else {
+                                false
+                            }
+                        })
                     })
                 })
             }
@@ -570,6 +578,9 @@ impl<'a> JsonParser<'a> {
             Some('{') => {
                 self.pos += 1;
                 let mut members: Vec<(String, JsonValue)> = Vec::new();
+                // Duplicate-key index (proof17: linear find
+                // per member was quadratic on wide objects).
+                let mut index: HashMap<String, usize> = HashMap::new();
                 self.skip_ws();
                 if self.peek() == Some('}') {
                     self.pos += 1;
@@ -584,9 +595,10 @@ impl<'a> JsonParser<'a> {
                     self.expect(':')?;
                     let member = self.value(depth + 1)?;
                     // Duplicate keys: later wins, first position kept.
-                    if let Some(slot) = members.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = member;
+                    if let Some(&slot) = index.get(&key) {
+                        members[slot].1 = member;
                     } else {
+                        index.insert(key.clone(), members.len());
                         members.push((key, member));
                     }
                     self.skip_ws();
@@ -1386,6 +1398,12 @@ fn compile_template(source: &str) -> Result<Vec<TNode>, TemplateError> {
         } else {
             tag.to_string()
         };
+        // proof17: a 255 KB tag name made one compiled node
+        // cost ~510 KB to clone per partial inclusion while
+        // charging 1 work unit.
+        if name.len() > 4_096 {
+            return Err(terr("template tag name exceeds cap"));
+        }
         match sigil {
             '!' => {}
             '#' | '^' => {
@@ -1490,7 +1508,27 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn lookup<'a>(stack: &[&'a JsonValue], name: &str) -> Option<&'a JsonValue> {
+fn lookup<'a>(stack: &[&'a JsonValue], name: &str, scanned: &mut u64) -> Option<&'a JsonValue> {
+    // Charge members scanned (proof17: context x vars
+    // product escaped the work budget).
+    fn get_charged<'a>(
+        value: &'a JsonValue,
+        key: &str,
+        scanned: &mut u64,
+    ) -> Option<&'a JsonValue> {
+        match value {
+            JsonValue::Object(members) => {
+                for (k, v) in members {
+                    *scanned = scanned.saturating_add(1);
+                    if k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
     if name == "." {
         return stack.last().copied();
     }
@@ -1500,14 +1538,14 @@ fn lookup<'a>(stack: &[&'a JsonValue], name: &str) -> Option<&'a JsonValue> {
     // descend strictly (Mustache dotted-name rule).
     let mut current: Option<&JsonValue> = None;
     for context in stack.iter().rev() {
-        if let Some(found) = context.get(first) {
+        if let Some(found) = get_charged(context, first, scanned) {
             current = Some(found);
             break;
         }
     }
     let mut current = current?;
     for part in parts {
-        current = current.get(part)?;
+        current = get_charged(current, part, scanned)?;
     }
     Some(current)
 }
@@ -1524,7 +1562,7 @@ fn render_scalar(value: &JsonValue) -> String {
 
 struct Renderer<'a> {
     partials: &'a [(String, String)],
-    compiled: HashMap<String, Vec<TNode>>,
+    compiled: HashMap<String, std::rc::Rc<Vec<TNode>>>,
     work: u64,
     out: String,
 }
@@ -1559,7 +1597,10 @@ impl<'a> Renderer<'a> {
             match node {
                 TNode::Text(text) => self.emit(text)?,
                 TNode::Var { name, escaped } => {
-                    if let Some(value) = lookup(stack, name) {
+                    let mut scanned = 0u64;
+                    let found = lookup(stack, name, &mut scanned);
+                    self.charge(scanned)?;
+                    if let Some(value) = found {
                         let rendered = render_scalar(value);
                         if *escaped {
                             let safe = escape_html(&rendered);
@@ -1574,7 +1615,9 @@ impl<'a> Renderer<'a> {
                     inverted,
                     children,
                 } => {
-                    let value = lookup(stack, name);
+                    let mut scanned = 0u64;
+                    let value = lookup(stack, name, &mut scanned);
+                    self.charge(scanned)?;
                     let truthy = value.is_some_and(|v| v.is_truthy());
                     if *inverted {
                         if !truthy {
@@ -1610,19 +1653,25 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 TNode::Partial { name, indent } => {
-                    let source = self
+                    // Borrow the source and share compiled
+                    // nodes via Rc (proof17: source + nodes
+                    // were deep-cloned per inclusion).
+                    let source: &'a str = self
                         .partials
                         .iter()
                         .find(|(n, _)| n == name)
-                        .map(|(_, s)| s.clone())
+                        .map(|(_, s)| s.as_str())
                         .ok_or_else(|| terr(format!("unknown partial {name:?}")))?;
                     if !self.compiled.contains_key(name) {
-                        let nodes = compile_template(&source)?;
-                        self.compiled.insert(name.clone(), nodes);
+                        let nodes = compile_template(source)?;
+                        self.compiled.insert(name.clone(), std::rc::Rc::new(nodes));
                     }
-                    // Clone out of the cache so &mut self is free.
-                    let nodes = self.compiled.get(name).cloned().unwrap_or_default();
-                    self.charge(nodes.len() as u64)?;
+                    let nodes = self
+                        .compiled
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| std::rc::Rc::new(Vec::new()));
+                    self.charge(nodes.len() as u64 + (source.len() as u64) / 64)?;
                     if indent.is_empty() {
                         self.render_nodes(&nodes, stack, depth + 1)?;
                     } else {
@@ -3408,14 +3457,25 @@ pub fn validate_ini(doc: &IniDocument) -> Result<(), IniError> {
     Ok(())
 }
 
-fn ini_set(doc: &mut IniDocument, section_name: &str, key: &str, value: &str, line: usize) {
-    let total_entries: usize = doc.sections.iter().map(|s| s.entries.len()).sum();
-    let section = match doc
-        .sections
-        .iter_mut()
-        .find(|s| s.name.eq_ignore_ascii_case(section_name))
-    {
-        Some(existing) => existing,
+/// Parse-local INI index (proof17: duplicate-find per entry
+/// and a total-entries rescan per call were quadratic).
+#[derive(Default)]
+struct IniParseIndex {
+    sections: HashMap<String, usize>,
+    entries: HashMap<(usize, String), usize>,
+    total_entries: usize,
+}
+
+fn ini_set(
+    doc: &mut IniDocument,
+    index: &mut IniParseIndex,
+    section_name: &str,
+    key: &str,
+    value: &str,
+    line: usize,
+) {
+    let section_idx = match index.sections.get(&section_name.to_ascii_lowercase()) {
+        Some(&i) => i,
         None => {
             if doc.sections.len() >= MAX_INI_SECTIONS {
                 doc.truncated = true;
@@ -3425,29 +3485,30 @@ fn ini_set(doc: &mut IniDocument, section_name: &str, key: &str, value: &str, li
                 name: section_name.to_string(),
                 entries: Vec::new(),
             });
-            match doc.sections.last_mut() {
-                Some(s) => s,
-                None => return,
-            }
+            let i = doc.sections.len() - 1;
+            index.sections.insert(section_name.to_ascii_lowercase(), i);
+            i
         }
     };
-    if let Some(existing) = section
-        .entries
-        .iter_mut()
-        .find(|e| e.key.eq_ignore_ascii_case(key))
-    {
+    let entry_key = (section_idx, key.to_ascii_lowercase());
+    if let Some(&entry_idx) = index.entries.get(&entry_key) {
         doc.diagnostics.push(format!(
             "line {line}: duplicate key {key:?} in section {section_name:?} (later value wins)"
         ));
+        let existing = &mut doc.sections[section_idx].entries[entry_idx];
         existing.value = value.to_string();
         existing.line = line;
         return;
     }
-    if total_entries >= MAX_INI_ENTRIES {
+    if index.total_entries >= MAX_INI_ENTRIES {
         doc.truncated = true;
         return;
     }
-    section.entries.push(IniEntry {
+    index.total_entries += 1;
+    index
+        .entries
+        .insert(entry_key, doc.sections[section_idx].entries.len());
+    doc.sections[section_idx].entries.push(IniEntry {
         key: key.to_string(),
         value: value.to_string(),
         line,
@@ -3482,6 +3543,7 @@ pub fn parse_ini(text: &str) -> IniDocument {
     }
     let mut current_section = String::new();
     let mut seen_sections: HashSet<String> = HashSet::new();
+    let mut ini_index = IniParseIndex::default();
     for (index, raw_line) in text[..end].lines().enumerate() {
         if index >= MAX_LEAP17_LINES {
             doc.truncated = true;
@@ -3543,7 +3605,14 @@ pub fn parse_ini(text: &str) -> IniDocument {
         } else {
             strip_inline_comment(raw_value)
         };
-        ini_set(&mut doc, &current_section, key, value, line_no);
+        ini_set(
+            &mut doc,
+            &mut ini_index,
+            &current_section,
+            key,
+            value,
+            line_no,
+        );
     }
     doc
 }
@@ -3565,12 +3634,27 @@ impl IniDocument {
 /// Cycles, missing keys and expansion bombs are errors.
 pub fn interpolate_ini(doc: &IniDocument, section: &str, key: &str) -> Result<String, IniError> {
     validate_ini(doc)?;
-    let raw = doc
-        .get(section, key)
+    // Lookup index built once (proof17: per-reference linear
+    // scans made refs x entries escape the work budget).
+    // First section/entry wins, matching IniDocument::get.
+    let mut index: HashMap<(String, String), &str> = HashMap::new();
+    for sec in &doc.sections {
+        for entry in &sec.entries {
+            index
+                .entry((
+                    sec.name.to_ascii_lowercase(),
+                    entry.key.to_ascii_lowercase(),
+                ))
+                .or_insert(entry.value.as_str());
+        }
+    }
+    let raw = index
+        .get(&(section.to_ascii_lowercase(), key.to_ascii_lowercase()))
+        .copied()
         .ok_or_else(|| ierr(format!("no such key {section}.{key}")))?;
     let mut work: u64 = 0;
     fn expand(
-        doc: &IniDocument,
+        index: &HashMap<(String, String), &str>,
         section: &str,
         value: &str,
         stack: &mut Vec<String>,
@@ -3603,15 +3687,19 @@ pub fn interpolate_ini(doc: &IniDocument, section: &str, key: &str) -> Result<St
             if stack.contains(&identity) {
                 return Err(ierr(format!("interpolation cycle at {reference:?}")));
             }
-            let target = doc
-                .get(ref_section, ref_key)
+            let target = index
+                .get(&(
+                    ref_section.to_ascii_lowercase(),
+                    ref_key.to_ascii_lowercase(),
+                ))
+                .copied()
                 .ok_or_else(|| ierr(format!("interpolation references missing {reference:?}")))?;
             *work = work.saturating_add(1 + target.len() as u64);
             if *work > MAX_INTERPOLATE_WORK {
                 return Err(ierr("interpolation work budget exceeded"));
             }
             stack.push(identity);
-            let expanded = expand(doc, ref_section, target, stack, work)?;
+            let expanded = expand(index, ref_section, target, stack, work)?;
             stack.pop();
             out.push_str(&expanded);
             if out.len() > MAX_INTERPOLATE_OUTPUT {
@@ -3634,7 +3722,7 @@ pub fn interpolate_ini(doc: &IniDocument, section: &str, key: &str) -> Result<St
         section.to_ascii_lowercase(),
         key.to_ascii_lowercase()
     )];
-    expand(doc, section, raw, &mut stack, &mut work)
+    expand(&index, section, raw, &mut stack, &mut work)
 }
 
 /// One dotenv entry.
@@ -3691,6 +3779,8 @@ pub fn parse_dotenv(text: &str) -> EnvDocument {
         end -= 1;
     }
     let lines: Vec<&str> = text[..end].lines().collect();
+    // Duplicate-key index (proof17: linear find per entry).
+    let mut index: HashMap<String, usize> = HashMap::new();
     let mut i = 0;
     while i < lines.len() {
         if i >= MAX_LEAP17_LINES {
@@ -3746,15 +3836,16 @@ pub fn parse_dotenv(text: &str) -> EnvDocument {
                 // Unquoted: trailing ` #comment` is stripped.
                 strip_inline_comment(&raw_value).trim().to_string()
             };
-        if let Some(existing) = doc.entries.iter_mut().find(|e| e.key == key) {
+        if let Some(&existing_idx) = index.get(key) {
             doc.diagnostics.push(format!(
                 "line {line_no}: duplicate variable {key:?} (later value wins)"
             ));
-            existing.value = value;
-            existing.line = line_no;
+            doc.entries[existing_idx].value = value;
+            doc.entries[existing_idx].line = line_no;
         } else if doc.entries.len() >= MAX_INI_ENTRIES {
             doc.truncated = true;
         } else {
+            index.insert(key.to_string(), doc.entries.len());
             doc.entries.push(EnvEntry {
                 key: key.to_string(),
                 value,
@@ -3778,9 +3869,16 @@ impl EnvDocument {
         if self.entries.len() > MAX_INI_ENTRIES || required.len() > MAX_INI_ENTRIES {
             return Err(ierr("env audit exceeds cap"));
         }
+        // Index once (proof17: required x entries scans).
+        let mut index: HashMap<&str, &str> = HashMap::new();
+        for entry in &self.entries {
+            index
+                .entry(entry.key.as_str())
+                .or_insert(entry.value.as_str());
+        }
         let mut problems = Vec::new();
         for key in required {
-            match self.get(key) {
+            match index.get(key).copied() {
                 None => problems.push(format!("missing required variable {key}")),
                 Some(value) if value.is_empty() => {
                     problems.push(format!("required variable {key} is empty"));
@@ -3798,8 +3896,14 @@ pub fn expand_env_value(doc: &EnvDocument, value: &str) -> Result<String, IniErr
     if doc.entries.len() > MAX_INI_ENTRIES || value.len() > MAX_LEAP17_BYTES {
         return Err(ierr("env expansion input exceeds cap"));
     }
+    let mut index: HashMap<&str, &str> = HashMap::new();
+    for entry in &doc.entries {
+        index
+            .entry(entry.key.as_str())
+            .or_insert(entry.value.as_str());
+    }
     fn expand(
-        doc: &EnvDocument,
+        index: &HashMap<&str, &str>,
         value: &str,
         stack: &mut Vec<String>,
         work: &mut u64,
@@ -3860,13 +3964,13 @@ pub fn expand_env_value(doc: &EnvDocument, value: &str) -> Result<String, IniErr
             if stack.contains(&name) {
                 return Err(ierr(format!("env expansion cycle at {name:?}")));
             }
-            let target = doc.get(&name).unwrap_or("");
+            let target = index.get(name.as_str()).copied().unwrap_or("");
             *work = work.saturating_add(1 + target.len() as u64 + out.len() as u64);
             if *work > MAX_INTERPOLATE_WORK {
                 return Err(ierr("env expansion work budget exceeded"));
             }
             stack.push(name);
-            let expanded = expand(doc, target, stack, work)?;
+            let expanded = expand(index, target, stack, work)?;
             stack.pop();
             out.push_str(&expanded);
             if out.len() > MAX_INTERPOLATE_OUTPUT {
@@ -3876,7 +3980,7 @@ pub fn expand_env_value(doc: &EnvDocument, value: &str) -> Result<String, IniErr
         Ok(out)
     }
     let mut work: u64 = 0;
-    expand(doc, value, &mut Vec::new(), &mut work)
+    expand(&index, value, &mut Vec::new(), &mut work)
 }
 
 // =====================================================================

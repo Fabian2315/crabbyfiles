@@ -549,10 +549,18 @@ pub fn estimate_restore_cost(
         let file_bytes = tab
             .and_then(|t| fact_map.get(&normalize_path(&t.path)).copied())
             .unwrap_or(0);
+        // Recovery bytes held for the tab load with it
+        // (proof17: untitled/conflict tabs undercounted —
+        // only RecoverDirty charged recovery).
+        let held_recovery = tab.and_then(|t| t.recovery_bytes).unwrap_or(0);
         match action {
             RestoreAction::Open { .. } | RestoreAction::OpenUntitled { .. } => {
                 cost.eager_tabs += 1;
-                cost.eager_bytes = cost.eager_bytes.saturating_add(file_bytes);
+                cost.eager_bytes = cost
+                    .eager_bytes
+                    .saturating_add(file_bytes)
+                    .saturating_add(held_recovery as u64);
+                cost.recovery_bytes = cost.recovery_bytes.saturating_add(held_recovery);
             }
             RestoreAction::RecoverDirty { recovery_bytes, .. } => {
                 cost.eager_tabs += 1;
@@ -565,11 +573,19 @@ pub fn estimate_restore_cost(
             RestoreAction::ConflictChangedOnDisk { .. } => {
                 cost.eager_tabs += 1;
                 cost.conflicts += 1;
-                cost.eager_bytes = cost.eager_bytes.saturating_add(file_bytes);
+                cost.eager_bytes = cost
+                    .eager_bytes
+                    .saturating_add(file_bytes)
+                    .saturating_add(held_recovery as u64);
+                cost.recovery_bytes = cost.recovery_bytes.saturating_add(held_recovery);
             }
             RestoreAction::DeferLazy { .. } => {
                 cost.deferred_tabs += 1;
-                cost.deferred_bytes = cost.deferred_bytes.saturating_add(file_bytes);
+                cost.deferred_bytes = cost
+                    .deferred_bytes
+                    .saturating_add(file_bytes)
+                    .saturating_add(held_recovery as u64);
+                cost.recovery_bytes = cost.recovery_bytes.saturating_add(held_recovery);
             }
             _ => {}
         }
