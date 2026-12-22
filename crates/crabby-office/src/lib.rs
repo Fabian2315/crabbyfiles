@@ -55,6 +55,7 @@ pub mod export;
 pub mod external_links;
 pub mod figures_index;
 pub mod footnote_manager;
+pub mod groupby;
 pub mod handouts;
 pub mod history;
 pub mod i18n;

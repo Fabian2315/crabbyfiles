@@ -6820,6 +6820,89 @@ impl Sheet {
         }
     }
 
+    /// Optional integer argument: omitted/`Missing` is
+    /// `None` (the GROUPBY/PIVOTBY automatic defaults depend
+    /// on the distinction), anything else truncates like the
+    /// other scalar options.
+    fn opt_int_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Option<i64>, String> {
+        match args.get(idx) {
+            Some(Expr::Missing) | None => Ok(None),
+            Some(e) => Ok(Some(self.eval(e, visiting)?.as_number()? as i64)),
+        }
+    }
+
+    /// GROUPBY/PIVOTBY `function` argument: an eta-reduced
+    /// aggregator name (`SUM`) or `HSTACK(SUM, AVERAGE)`.
+    /// A `LAMBDA(...)`/`VSTACK(...)` form is an honest
+    /// `#VALUE!`: this engine has no LAMBDA values yet, and a
+    /// silent wrong aggregation would be worse.
+    fn agg_funcs_arg(args: &[Expr], idx: usize) -> Result<Vec<crate::groupby::Agg>, String> {
+        fn one(e: &Expr) -> Result<crate::groupby::Agg, String> {
+            match e {
+                Expr::Name(_, name) => {
+                    crate::groupby::Agg::from_name(name).ok_or_else(|| "#VALUE!".to_string())
+                }
+                _ => Err("#VALUE!".into()),
+            }
+        }
+        match args.get(idx) {
+            Some(Expr::Call(name, inner)) if name == "HSTACK" => {
+                if inner.is_empty() || inner.len() > 32 {
+                    return Err("#VALUE!".into());
+                }
+                inner.iter().map(one).collect()
+            }
+            Some(e) => Ok(vec![one(e)?]),
+            None => Err("#VALUE!".into()),
+        }
+    }
+
+    /// GROUPBY/PIVOTBY sort argument: a scalar signed index
+    /// or a vector (range / array constant) of signed field
+    /// indices. Returns (spec, is_vector).
+    fn sort_spec_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<(Option<Vec<i64>>, bool), String> {
+        match args.get(idx) {
+            Some(Expr::Missing) | None => Ok((None, false)),
+            Some(e) if contains_array(e) => {
+                let grid = self.eval_array(e, visiting)?;
+                if grid.height() > 1 && grid.width() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let mut spec = Vec::new();
+                for v in grid.flatten() {
+                    spec.push(v.as_number()? as i64);
+                }
+                Ok((Some(spec), true))
+            }
+            Some(e) => Ok((
+                Some(vec![self.eval(e, visiting)?.as_number()? as i64]),
+                false,
+            )),
+        }
+    }
+
+    fn filter_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Option<ArrayGrid>, String> {
+        match args.get(idx) {
+            Some(Expr::Missing) | None => Ok(None),
+            Some(e) => Ok(Some(self.eval_array(e, visiting)?)),
+        }
+    }
+
     fn eval_array_call(
         &self,
         name: &str,
@@ -7368,6 +7451,54 @@ impl Sheet {
                 }
                 ArrayGrid::new(out)
             }
+            "GROUPBY" => {
+                // GROUPBY(row_fields, values, function,
+                // [field_headers], [total_depth], [sort_order],
+                // [filter_array], [field_relationship])
+                arity(3, 8)?;
+                let row_fields = self.array_arg(args, 0, visiting)?;
+                let values = self.array_arg(args, 1, visiting)?;
+                let funcs = Self::agg_funcs_arg(args, 2)?;
+                let (sort_order, sort_is_vector) = self.sort_spec_arg(args, 5, visiting)?;
+                let opts = crate::groupby::GroupOptions {
+                    field_headers: self.opt_int_arg(args, 3, visiting)?,
+                    total_depth: self.opt_int_arg(args, 4, visiting)?,
+                    sort_order,
+                    sort_is_vector,
+                    filter: self.filter_arg(args, 6, visiting)?,
+                    field_relationship: self.opt_int_arg(args, 7, visiting)?.unwrap_or(0),
+                };
+                crate::groupby::groupby(&row_fields, &values, &funcs, &opts)
+            }
+            "PIVOTBY" => {
+                // PIVOTBY(row_fields, col_fields, values,
+                // function, [field_headers], [row_total_depth],
+                // [row_sort_order], [col_total_depth],
+                // [col_sort_order], [filter_array],
+                // [relative_to]); col_fields may be omitted.
+                arity(4, 11)?;
+                let row_fields = self.array_arg(args, 0, visiting)?;
+                let col_fields = match args.get(1) {
+                    Some(Expr::Missing) | None => None,
+                    Some(e) => Some(self.eval_array(e, visiting)?),
+                };
+                let values = self.array_arg(args, 2, visiting)?;
+                let funcs = Self::agg_funcs_arg(args, 3)?;
+                let (row_sort_order, row_sort_is_vector) = self.sort_spec_arg(args, 6, visiting)?;
+                let (col_sort_order, col_sort_is_vector) = self.sort_spec_arg(args, 8, visiting)?;
+                let opts = crate::groupby::PivotOptions {
+                    field_headers: self.opt_int_arg(args, 4, visiting)?,
+                    row_total_depth: self.opt_int_arg(args, 5, visiting)?,
+                    row_sort_order,
+                    row_sort_is_vector,
+                    col_total_depth: self.opt_int_arg(args, 7, visiting)?,
+                    col_sort_order,
+                    col_sort_is_vector,
+                    filter: self.filter_arg(args, 9, visiting)?,
+                    relative_to: self.opt_int_arg(args, 10, visiting)?.unwrap_or(0),
+                };
+                crate::groupby::pivotby(&row_fields, col_fields.as_ref(), &values, &funcs, &opts)
+            }
             _ => {
                 // Elementwise scalar functions broadcast over
                 // their array arguments: ABS(A1:A3),
@@ -7523,6 +7654,19 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 return Ok(CellValue::Text(joined));
+            }
+            "PERCENTOF" => {
+                // PERCENTOF(data_subset, data_all):
+                // SUM(subset) / SUM(all), range semantics.
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let subset = self.arg_values(&args[0], visiting)?;
+                let all = self.arg_values(&args[1], visiting)?;
+                return match crate::groupby::percent_of(&subset, &all) {
+                    CellValue::Error(e) => Err(e),
+                    v => Ok(v),
+                };
             }
             "TEXTBEFORE" | "TEXTAFTER" => {
                 // TEXTBEFORE/TEXTAFTER(text, delimiter,
@@ -17372,6 +17516,84 @@ mod tests {
         assert_eq!(s.display(addr("G5")), "O");
         assert_eq!(s.display(addr("G6")), "#N/A");
         assert_eq!(s.display(addr("G7")), "ABC");
+    }
+
+    #[test]
+    fn groupby_pivotby_spill_and_percentof() {
+        let mut s = Sheet::new("Sheet1");
+        fn put(s: &mut Sheet, cell: &str, formula: &str) -> String {
+            s.set(addr(cell), formula);
+            s.display(addr(cell))
+        }
+        // A region, B product, C amount (header row 1).
+        for (cell, v) in [
+            ("A1", "Region"),
+            ("B1", "Product"),
+            ("C1", "Amount"),
+            ("A2", "North"),
+            ("B2", "Pen"),
+            ("C2", "10"),
+            ("A3", "South"),
+            ("B3", "Pen"),
+            ("C3", "5"),
+            ("A4", "North"),
+            ("B4", "Book"),
+            ("C4", "2"),
+            ("A5", "South"),
+            ("B5", "Book"),
+            ("C5", "8"),
+            ("A6", "North"),
+            ("B6", "Pen"),
+            ("C6", "3"),
+        ] {
+            s.set(addr(cell), v);
+        }
+        // GROUPBY with headers shown spills groups + Total.
+        s.set(addr("E1"), "=GROUPBY(A1:A6,C1:C6,SUM,3)");
+        assert_eq!(s.display(addr("E1")), "Region");
+        assert_eq!(s.display(addr("F1")), "Amount");
+        assert_eq!(s.display(addr("E2")), "North");
+        assert_eq!(s.display(addr("F2")), "15");
+        assert_eq!(s.display(addr("E4")), "Total");
+        assert_eq!(s.display(addr("F4")), "28");
+        // Automatic headers, HSTACK of aggregators, sort by
+        // value descending, no totals.
+        s.set(
+            addr("E6"),
+            "=GROUPBY(A1:A6,C1:C6,HSTACK(SUM,AVERAGE),,0,-2)",
+        );
+        assert_eq!(s.display(addr("F6")), "SUM of Amount");
+        assert_eq!(s.display(addr("G6")), "AVERAGE of Amount");
+        assert_eq!(s.display(addr("E7")), "North");
+        assert_eq!(s.display(addr("G7")), "5");
+        // Filter array from a comparison.
+        s.set(addr("E10"), "=GROUPBY(A2:A6,C2:C6,SUM,0,0,,B2:B6=\"Pen\")");
+        assert_eq!(s.display(addr("E10")), "North");
+        assert_eq!(s.display(addr("F10")), "13");
+        assert_eq!(s.display(addr("F11")), "5");
+        // PIVOTBY cross-tab with totals.
+        s.set(addr("H1"), "=PIVOTBY(A2:A6,B2:B6,C2:C6,SUM,0)");
+        assert_eq!(s.display(addr("I1")), "Book");
+        assert_eq!(s.display(addr("J1")), "Pen");
+        assert_eq!(s.display(addr("K1")), "Total");
+        assert_eq!(s.display(addr("H2")), "North");
+        assert_eq!(s.display(addr("J2")), "13");
+        assert_eq!(s.display(addr("K4")), "28");
+        // Omitted col_fields degenerates to GROUPBY layout.
+        s.set(addr("H6"), "=PIVOTBY(A2:A6,,C2:C6,SUM,0,0)");
+        assert_eq!(s.display(addr("H6")), "North");
+        assert_eq!(s.display(addr("I6")), "15");
+        // PERCENTOF standalone and as an aggregator.
+        assert_eq!(put(&mut s, "H9", "=PERCENTOF(C2:C3,C2:C6)"), "0.5357142857");
+        assert_eq!(put(&mut s, "H10", "=PERCENTOF(C2,C2:C6)"), "0.3571428571");
+        // LAMBDA / unknown aggregators refuse honestly.
+        assert_eq!(
+            put(&mut s, "H11", "=GROUPBY(A2:A6,C2:C6,LAMBDA(x,SUM(x)))"),
+            "#VALUE!"
+        );
+        assert_eq!(put(&mut s, "H12", "=GROUPBY(A2:A6,C2:C6,NOPE)"), "#VALUE!");
+        // Mismatched heights refuse.
+        assert_eq!(put(&mut s, "H13", "=GROUPBY(A2:A6,C2:C3,SUM)"), "#VALUE!");
     }
 
     #[test]

@@ -775,6 +775,13 @@ app, the testing still owed before the app can be called done.
       (return_mode 2 non-participating groups, empty-match
       enumeration, occurrence past the match count, replacement
       `$` refs) against real Excel
+- [ ] GROUPBY/PIVOTBY/PERCENTOF (chief lane 4, 2026-12-22):
+      Excel/LibreOffice recalculation of the `_xlfn.` /
+      `COM.MICROSOFT.*` spellings (incl. bare eta aggregator
+      name storage), automatic field_headers/total_depth
+      corner cases, multi-aggregation PIVOTBY header layout,
+      subtotal label placement and PERCENTOF relative_to
+      parent bases against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 

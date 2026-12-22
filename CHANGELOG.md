@@ -77,6 +77,30 @@ version (currently 0.2.0, pre-release; packaging prep on
   drains SMTP (no server Sent/Drafts for POP3; sent mail
   stays local). Honest limits: mock-stream tests offline;
   real-server proof and setup-dialog screenshots owed.
+### Office: GROUPBY / PIVOTBY / PERCENTOF evaluated functions (2026-12-22)
+- **Sheets grouping formulas now evaluate and spill**
+  (AI-assisted, Roshan-directed; chief lane 4). `GROUPBY`
+  and `PIVOTBY` were entirely absent -- no evaluation, no
+  spill registration, no `_xlfn.` XLSX or `COM.MICROSOFT.*`
+  ODS spellings -- so Excel summaries imported as dead
+  names. New `crates/crabby-office/src/groupby.rs` evaluates
+  multi-level row/column fields with eta aggregators
+  (`SUM`/`AVERAGE`/`COUNT`/`COUNTA`/`MAX`/`MIN`/`PRODUCT`/
+  `MEDIAN`/`MODE.SNGL`/`STDEV.S`/`STDEV.P`/`VAR.S`/`VAR.P`/
+  `PERCENTOF`, single or `HSTACK(...)` of several),
+  `field_headers` 0/1/2/3 plus automatic detection,
+  `total_depth` grand/subtotals (negative = totals first),
+  scalar/vector `sort_order`, `filter_array`, GROUPBY
+  `field_relationship`, PIVOTBY omitted `col_fields` and
+  `relative_to` PERCENTOF bases; standalone `PERCENTOF`
+  evaluates too. Totals aggregate underlying records (so
+  AVERAGE totals are record-weighted), empty PIVOTBY
+  intersections are blank, blank keys count as 0. Honest
+  limits: `LAMBDA(...)`/`VSTACK(...)` aggregators refuse
+  `#VALUE!` (no LAMBDA values in the engine yet), and
+  Excel/LibreOffice recalculation of the spellings and
+  multi-aggregation header layout is unverified (testing
+  backlog); no GUI function-picker entry.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

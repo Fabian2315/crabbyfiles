@@ -8,6 +8,22 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
+
+- Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)
+  were absent (no evaluation, no `_xlfn.`/`COM.MICROSOFT.*`
+  spellings). Now real evaluated spill functions
+  (`groupby.rs`): multi-level fields, eta aggregators single
+  or `HSTACK(...)`, field_headers/total_depth/sort_order/
+  filter_array/field_relationship, PIVOTBY relative_to
+  PERCENTOF bases, record-weighted totals, blank empty
+  intersections. VM tests only.
+- Still open: `LAMBDA(...)`/`VSTACK(...)` aggregators refused
+  `#VALUE!` (no LAMBDA values yet), Excel/LibreOffice
+  recalculation and multi-aggregation header layout
+  unverified, no GUI function-picker entry, no
+  real-hardware proof.
+
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 
 - Closed: `REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` were

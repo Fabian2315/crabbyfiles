@@ -3595,6 +3595,9 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "REGEXTEST",
                     "REGEXEXTRACT",
                     "REGEXREPLACE",
+                    "GROUPBY",
+                    "PIVOTBY",
+                    "PERCENTOF",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4793,6 +4796,9 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "REGEXTEST",
                     "REGEXEXTRACT",
                     "REGEXREPLACE",
+                    "GROUPBY",
+                    "PIVOTBY",
+                    "PERCENTOF",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -7051,6 +7057,22 @@ mod tests {
         assert_eq!(
             odf_formula_to_crabby("of:=COM.MICROSOFT.REGEXEXTRACT([.A1];\"\\d+\";1)").as_deref(),
             Some("REGEXEXTRACT(A1,\"\\d+\",1)")
+        );
+        // GROUPBY/PIVOTBY/PERCENTOF strip back to live
+        // functions from both spellings (Leap-50).
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.GROUPBY(A1:A6,C1:C6,SUM,3)+_xlfn.PERCENTOF(C2,C2:C6)"
+            )
+            .as_deref(),
+            Some("GROUPBY(A1:A6,C1:C6,SUM,3)+PERCENTOF(C2,C2:C6)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby(
+                "of:=COM.MICROSOFT.PIVOTBY([.A1:.A6];[.B1:.B6];[.C1:.C6];SUM;0)"
+            )
+            .as_deref(),
+            Some("PIVOTBY(A1:A6,B1:B6,C1:C6,SUM,0)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(

@@ -1074,3 +1074,28 @@ groups, possessive quantifiers as greedy, forward named
 backreferences refused, Excel/LibreOffice recalculation of
 the spellings and edge semantics unverified (testing
 backlog), no GUI function-picker entry.
+
+Leap-50 closed (chief lane 4, 2026-12-22): Sheets
+`GROUPBY`/`PIVOTBY` as real evaluated spill functions
+(previously absent: no evaluation and no
+`_xlfn.`/`COM.MICROSOFT.*` spellings, so Excel grouping
+formulas imported as dead names), plus standalone
+`PERCENTOF`. New `src/groupby.rs`: multi-level row/column
+fields, eta aggregators (`SUM`/`AVERAGE`/`COUNT`/`COUNTA`/
+`MAX`/`MIN`/`PRODUCT`/`MEDIAN`/`MODE.SNGL`/`STDEV.S`/
+`STDEV.P`/`VAR.S`/`VAR.P`/`PERCENTOF`, single or
+`HSTACK(...)` of several), `field_headers` 0/1/2/3 plus
+automatic detection, `total_depth` grand/subtotals with
+negative totals-first placement, scalar and vector
+`sort_order`, `filter_array`, GROUPBY `field_relationship`
+(hierarchy/table), PIVOTBY omitted `col_fields` and
+`relative_to` 0-4 PERCENTOF bases. Totals aggregate the
+underlying records, empty PIVOTBY intersections are blank,
+blank group keys count as `0`, text keys compare
+case-insensitively. Still open: a `LAMBDA(...)` or
+`VSTACK(...)` aggregator is refused `#VALUE!` (no LAMBDA
+values in the engine yet, never a silent wrong result);
+exact Excel header-row layout for multi-aggregation
+PIVOTBY, automatic-mode corner cases and eta-name storage
+in XLSX/ODS are unverified against real Excel/LibreOffice
+(testing backlog); no GUI function-picker entry.
