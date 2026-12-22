@@ -375,7 +375,18 @@ pub struct SchemeReport {
 }
 
 impl SchemeReport {
+    /// Whether the demanded ratio itself is sane. A forged
+    /// report with NaN/infinite/sub-1.0 `min_ratio` demands
+    /// nothing (every `ratio < NaN` is false), so it must
+    /// not pass (proof round 11).
+    fn demand_sane(&self) -> bool {
+        self.min_ratio.is_finite() && self.min_ratio >= 1.0
+    }
+
     pub fn failures(&self) -> Vec<&ColorCheck> {
+        if !self.demand_sane() {
+            return self.checks.iter().collect();
+        }
         self.checks
             .iter()
             .filter(|c| !c.passes || !c.ratio.is_finite() || c.ratio < self.min_ratio)
@@ -412,6 +423,9 @@ impl SchemeReport {
         if failures.is_empty() {
             format!("contrast ok (min {:.1}:1)", self.worst_ratio())
         } else {
+            if !self.demand_sane() {
+                return "contrast: invalid minimum ratio".to_string();
+            }
             let list: Vec<String> = failures
                 .iter()
                 .take(4)

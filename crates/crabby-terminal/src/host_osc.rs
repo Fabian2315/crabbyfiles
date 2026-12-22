@@ -54,7 +54,7 @@ pub const COALESCE_WINDOW_MS: u64 = 10_000;
 /// value must not turn it into unbounded growth.
 pub const MAX_PER_WINDOW: usize = 1024;
 /// Accepted identities remembered for duplicate coalescing.
-pub const MAX_RECENT_IDENTITIES: usize = 16;
+pub const MAX_RECENT_IDENTITIES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NotificationSource {
@@ -90,10 +90,14 @@ impl Notification {
     /// One-line status-bar form: `title — body` (either part
     /// may be empty, never both: parse refuses empty).
     pub fn summary(&self) -> String {
-        match (self.title.is_empty(), self.body.is_empty()) {
-            (false, false) => format!("{} \u{2014} {}", self.title, self.body),
-            (false, true) => self.title.clone(),
-            (true, false) => self.body.clone(),
+        // Pub fields can be forged past parse-time sanitising;
+        // the summary is a display surface and re-sanitises.
+        let title = sanitize_host_text(&self.title, MAX_TITLE_CHARS);
+        let body = sanitize_host_text(&self.body, MAX_BODY_CHARS);
+        match (title.is_empty(), body.is_empty()) {
+            (false, false) => format!("{title} \u{2014} {body}"),
+            (false, true) => title,
+            (true, false) => body,
             (true, true) => String::new(),
         }
     }
@@ -424,6 +428,55 @@ pub enum NotificationRefusal {
     RateLimited,
     /// Identical notification inside the coalesce window.
     Duplicate,
+    /// Forged/unsanitised notification (control or spoof
+    /// text, oversized fields, empty title+body, bad id).
+    Invalid,
+}
+
+/// A notification as `parse_notification` would have made it:
+/// sanitised, capped, non-empty, id well-formed. Forged pub
+/// fields bypass parse, so the gate re-checks before the
+/// text reaches the desktop (or is cloned into `recent`).
+fn notification_is_valid(notification: &Notification) -> bool {
+    if notification.title.is_empty() && notification.body.is_empty() {
+        return false;
+    }
+    if notification.title != sanitize_host_text(&notification.title, MAX_TITLE_CHARS)
+        || notification.body != sanitize_host_text(&notification.body, MAX_BODY_CHARS)
+    {
+        return false;
+    }
+    match &notification.id {
+        None => true,
+        Some(id) => {
+            !id.is_empty()
+                && id.chars().count() <= 64
+                && !id
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_hidden_format(c))
+        }
+    }
+}
+
+fn notification_identity(notification: &Notification) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut a = std::collections::hash_map::DefaultHasher::new();
+    notification.title.hash(&mut a);
+    notification.body.hash(&mut a);
+    notification.source.hash(&mut a);
+    notification.urgency.hash(&mut a);
+    notification.id.hash(&mut a);
+    // Second hash with fields in reverse order and a domain
+    // separator, so a single-hash collision cannot coalesce
+    // two different notifications.
+    let mut b = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut b);
+    notification.id.hash(&mut b);
+    notification.urgency.hash(&mut b);
+    notification.source.hash(&mut b);
+    notification.body.hash(&mut b);
+    notification.title.hash(&mut b);
+    (a.finish(), b.finish())
 }
 
 /// Notification policy + rate limiting + coalescing.
@@ -449,10 +502,12 @@ pub struct NotificationGate {
     /// last, capped. Remembering only the *last* one let an
     /// alternating A/B/A/B critical flood bypass coalescing
     /// entirely (critical bypasses the rate limit by design).
-    recent: VecDeque<(
-        (String, String, NotificationSource, Urgency, Option<String>),
-        u64,
-    )>,
+    /// Identity hashes (two independent 64-bit hashes of
+    /// title/body/source/urgency/id), not cloned strings: a
+    /// distinct-notification flood cannot grow memory by
+    /// string size, and the store is large enough that
+    /// rotation cannot evict an unexpired identity.
+    recent: VecDeque<((u64, u64), u64)>,
     /// Highest clock reading seen; a clock stepping backwards
     /// must not freeze the rate/coalesce windows.
     high_water_ms: u64,
@@ -495,12 +550,22 @@ impl NotificationGate {
     ) -> Result<(), NotificationRefusal> {
         let now_ms = now_ms.max(self.high_water_ms);
         self.high_water_ms = now_ms;
-        let refusal = if !self.enabled {
+        // Identities expire with the coalesce window; the
+        // store is bounded by refusing new identities when
+        // full of unexpired ones, never by evicting — eviction
+        // let a 17-identity rotation defeat coalescing.
+        self.recent
+            .retain(|(_, at)| now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS);
+        let refusal = if !notification_is_valid(notification) {
+            Some(NotificationRefusal::Invalid)
+        } else if !self.enabled {
             Some(NotificationRefusal::Disabled)
         } else if self.unfocused_only && focused {
             Some(NotificationRefusal::Focused)
         } else if self.is_duplicate(notification, now_ms) {
             Some(NotificationRefusal::Duplicate)
+        } else if self.recent.len() >= MAX_RECENT_IDENTITIES {
+            Some(NotificationRefusal::RateLimited)
         } else if notification.urgency != Urgency::Critical
             && self.sent_in_window(now_ms) >= self.max_per_window.min(MAX_PER_WINDOW)
         {
@@ -517,35 +582,18 @@ impl NotificationGate {
                 if notification.urgency != Urgency::Critical {
                     self.sent_ms.push_back(now_ms);
                 }
-                self.recent.push_back((
-                    (
-                        notification.title.clone(),
-                        notification.body.clone(),
-                        notification.source,
-                        notification.urgency,
-                        notification.id.clone(),
-                    ),
-                    now_ms,
-                ));
-                while self.recent.len() > MAX_RECENT_IDENTITIES {
-                    self.recent.pop_front();
-                }
+                self.recent
+                    .push_back((notification_identity(notification), now_ms));
                 Ok(())
             }
         }
     }
 
     fn is_duplicate(&self, notification: &Notification, now_ms: u64) -> bool {
-        self.recent
-            .iter()
-            .any(|((title, body, source, urgency, id), at)| {
-                *title == notification.title
-                    && *body == notification.body
-                    && *source == notification.source
-                    && *urgency == notification.urgency
-                    && *id == notification.id
-                    && now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS
-            })
+        let identity = notification_identity(notification);
+        self.recent.iter().any(|(stored, at)| {
+            *stored == identity && now_ms.saturating_sub(*at) < COALESCE_WINDOW_MS
+        })
     }
 
     fn sent_in_window(&mut self, now_ms: u64) -> usize {
@@ -708,35 +756,60 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
     } else {
         None
     };
+    // All-or-nothing: any malformed pair/spec/index, a
+    // duplicate slot, or an over-cap tail refuses the whole
+    // payload (empty result, nothing applied) instead of
+    // silently applying the well-formed prefix. Callers
+    // cannot distinguish partial application from success
+    // through this API, so partial must not happen.
     let mut out = Vec::new();
     match number {
         4 => {
             let Some(rest) = rest else { return out };
             let fields: Vec<&str> = rest.split(';').collect();
-            // Pairs of index;spec. A program may set the whole
-            // 256-colour palette in one OSC; all of it applies.
-            for pair in fields.chunks(2).take(256) {
-                if pair.len() < 2 {
-                    break;
-                }
+            if fields.len() % 2 != 0 || fields.len() / 2 > 256 {
+                return Vec::new();
+            }
+            let mut seen = [false; 256];
+            for pair in fields.chunks(2) {
                 let Some(index) = parse_palette_index(pair[0]) else {
-                    continue;
+                    return Vec::new();
                 };
+                if seen[index as usize] {
+                    return Vec::new();
+                }
+                seen[index as usize] = true;
                 let slot = ColorSlot::Palette(index);
                 if pair[1] == "?" {
                     out.push(ColorOsc::Query { slot });
                 } else if let Some(color) = parse_x_color(pair[1]) {
                     out.push(ColorOsc::Set { slot, color });
+                } else {
+                    return Vec::new();
                 }
             }
         }
         10 | 11 | 12 | 17 | 19 => {
             // Several specs address successive dynamic colours
             // (OSC 10;fg;bg;cursor;…), xterm-style; specs for
-            // slots we do not model are skipped in place.
+            // slots we do not model are validated, then skipped
+            // in place — a malformed spec still refuses whole,
+            // so `10;garbage;red` cannot set the background.
             let first: u32 = number;
             let Some(rest) = rest else { return out };
-            for (offset, spec) in rest.split(';').take(16).enumerate() {
+            let specs: Vec<&str> = rest.split(';').collect();
+            if specs.len() > 16 {
+                return Vec::new();
+            }
+            for (offset, spec) in specs.iter().enumerate() {
+                let parsed = if *spec == "?" {
+                    None
+                } else {
+                    match parse_x_color(spec) {
+                        Some(color) => Some(color),
+                        None => return Vec::new(),
+                    }
+                };
                 let slot = match first + offset as u32 {
                     10 => ColorSlot::Foreground,
                     11 => ColorSlot::Background,
@@ -745,24 +818,31 @@ pub fn parse_color_osc_all(payload: &str) -> Vec<ColorOsc> {
                     19 => ColorSlot::SelectionForeground,
                     _ => continue,
                 };
-                if spec == "?" {
-                    out.push(ColorOsc::Query { slot });
-                } else if let Some(color) = parse_x_color(spec) {
-                    out.push(ColorOsc::Set { slot, color });
+                match parsed {
+                    None => out.push(ColorOsc::Query { slot }),
+                    Some(color) => out.push(ColorOsc::Set { slot, color }),
                 }
             }
         }
         104 => match rest {
             None | Some("") => out.push(ColorOsc::Reset { slot: None }),
             Some(indices) => {
-                // Every listed index resets; junk entries are
-                // skipped without derailing the rest.
-                for index in indices.split(';').take(256) {
-                    if let Some(index) = parse_palette_index(index) {
-                        out.push(ColorOsc::Reset {
-                            slot: Some(ColorSlot::Palette(index)),
-                        });
+                let fields: Vec<&str> = indices.split(';').collect();
+                if fields.len() > 256 {
+                    return Vec::new();
+                }
+                let mut seen = [false; 256];
+                for raw in fields {
+                    let Some(index) = parse_palette_index(raw) else {
+                        return Vec::new();
+                    };
+                    if seen[index as usize] {
+                        return Vec::new();
                     }
+                    seen[index as usize] = true;
+                    out.push(ColorOsc::Reset {
+                        slot: Some(ColorSlot::Palette(index)),
+                    });
                 }
             }
         },
@@ -796,7 +876,9 @@ fn parse_palette_index(raw: &str) -> Option<u8> {
 /// Anything else (including out-of-range floats and NaN
 /// spellings) is `None`.
 pub fn parse_x_color(spec: &str) -> Option<Rgb> {
-    let spec = spec.trim();
+    if spec != spec.trim() {
+        return None;
+    }
     if spec.len() > 64 || spec.is_empty() {
         return None;
     }
@@ -1437,9 +1519,15 @@ mod tests {
         colors.apply_payload(&payload);
         assert!(colors.effective(ColorSlot::Palette(255)).is_some());
         assert!(colors.effective(ColorSlot::Palette(200)).is_some());
-        // OSC 104 resets every listed index; junk entries are
-        // skipped without derailing the rest.
+        // OSC 104 resets every listed index. A junk entry
+        // refuses the whole payload (proof round 11,
+        // chief-call: junk was previously skipped, applying
+        // the rest with no signal of partial application).
         colors.apply_payload("104;1;2;300;+3;4");
+        assert!(colors.effective(ColorSlot::Palette(1)).is_some());
+        assert!(colors.effective(ColorSlot::Palette(2)).is_some());
+        assert!(colors.effective(ColorSlot::Palette(4)).is_some());
+        colors.apply_payload("104;1;2;4");
         assert_eq!(colors.effective(ColorSlot::Palette(1)), None);
         assert_eq!(colors.effective(ColorSlot::Palette(2)), None);
         assert!(colors.effective(ColorSlot::Palette(3)).is_some());
