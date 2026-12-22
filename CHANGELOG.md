@@ -25,6 +25,111 @@ version (currently 0.2.0, pre-release; packaging prep on
   fresh-shell reopen/duplicate behavior, active-tab find and
   secondary-pane closing. State the Windows punctuation-event
   limitation and the X11 bookmark-key layout verification gap.
+### Files: folder-compare renames + duplicate byte-confirmation (2026-12-21)
+- Folder compare now reports probable rename/move candidates:
+  one-sided files with equal size and SHA-256 pair up
+  deterministically (hashing one-sided files only when an
+  opposite one-sided file shares their size), ambiguous
+  buckets and case-only spellings are flagged, zero-byte and
+  rename-plus-edit pairs are never claimed, and hash mode
+  `Never` reports none. Sync planning is unchanged.
+- A scan failure (unreadable folder, vanished entry) now marks
+  the comparison truncated/partial instead of complete, so an
+  unseen subtree never reads as identical and mirror deletes
+  are refused from such a scan; `max_depth: 0` scans nothing
+  and reports truncation honestly.
+- The duplicate finder byte-compares full-hash groups before
+  reporting them (streaming, stability-checked), so different
+  content can never group even under a hash collision;
+  unreadable/changed members are skipped, not grouped.
+
+### Browser: URLPattern host canonicalization depth (#828)
+- Hostnames canonicalize the way URL parsing does, in both
+  patterns and concrete inputs: complete labels are
+  percent-decoded, Unicode-lowercased and punycode-encoded
+  (`münchen.de` = `xn--mnchen-3ya.de` = `m%C3%BCnchen.de`),
+  ideographic dots map to `.`, WHATWG IPv4 forms
+  canonicalize (`127.1`, `0x7f.1`, `2130706433` ->
+  `127.0.0.1`; a numeric-ending host that is not valid
+  IPv4 is rejected), and IPv6 literals canonicalize
+  (`[0:0::1]` -> `[::1]`, IPv4 tail to hex pieces).
+  Forbidden host code points in a hostname pattern are a
+  constructor error.
+- Per-component percent-encode sets now align between
+  literal patterns and concrete URLs: pathname keeps `|`,
+  search/hash keep `^|`, username/password fixed text
+  encodes the userinfo set (`a@b` -> `a%40b`).
+  Combining-mark (decomposed) group names parse as one
+  identifier.
+- Known gaps: IDNA is lowercase + dot mapping + punycode
+  only (no full UTS #46 mapping/validation); a non-ASCII
+  partial label glued to a group percent-encodes instead
+  of punycoding; pathname-only string pattern without a
+  base and IPv6 literals in constructor strings are still
+  accepted where the spec throws.
+### Mail: sync reconciliation depth (2026-12-21)
+- UIDVALIDITY change now strips stale sync labels from copies
+  filed into other local folders too (pending offline moves),
+  clears their old-epoch modseq, and re-matches them by
+  Message-ID under the new validity, so the move push proceeds
+  against the new UID instead of failing forever while the
+  import guard blocked the server copy. The folder modseq is
+  never carried across a validity epoch, and never regresses
+  within one validity.
+- Flag records are modseq-ordered everywhere (QRESYNC,
+  CHANGEDSINCE, header FETCH, IDLE events, conditional STORE
+  adoption): stale/duplicate/out-of-order records no longer
+  roll flags or the stored modseq backwards.
+- Duplicate local copies of one UID all reconcile on
+  expunge/VANISHED and flag refresh, instead of one copy
+  resurrecting deleted mail. IDLE flag/VANISHED events only
+  act on labels naming that folder under its synced validity,
+  never on a bare UID shared with another mailbox.
+- A previously synced mailbox missing from LIST is reported
+  (`SyncReport::vanished_folders`) with local mail and sync
+  state kept; duplicate LIST entries sync once; UID 0 in
+  SEARCH is ignored; UID reuse inside one validity is
+  detected by Message-ID on header-FETCH cycles and the old
+  copy replaced. Mock-server tests only; real-server interop
+  still owed (see `crates/crabby-mail/GAPS.md`).
+### Office: text/date formula corpus and fixes (2026-12-21)
+- Issue #848 corpus: 120+ pinned cases across
+  LEFT/RIGHT/MID/LEN/UPPER/LOWER/PROPER/TRIM/SUBSTITUTE/
+  REPLACE/REPT/FIND/SEARCH/VALUE/CHAR/CODE/UNICHAR/UNICODE,
+  DATEVALUE/TIMEVALUE/EDATE/EOMONTH/DATEDIF and TEXT format
+  codes, with exact error values and Unicode scalar
+  length/index semantics documented (LEN of an astral
+  character is 1, where Excel's UTF-16 count is 2).
+- Fixes the corpus exposed: REPLACE and UNICHAR/UNICODE
+  were missing; TRIM now collapses internal ASCII spaces
+  only; LEFT/RIGHT/MID/FIND/SEARCH negative or past-the-end
+  positions are #VALUE!; SEARCH wildcards match Unicode
+  case-insensitively with an iterative matcher (hostile
+  patterns cannot backtrack exponentially); SUBSTITUTE
+  refuses over-cap expansions before allocating; VALUE
+  reads currency/date/time text; DATEVALUE validates the
+  calendar (no silent normalisation), uses the 1930-2029
+  two-digit-year window and ignores a trailing time;
+  TIMEVALUE accepts fractional seconds and a leading date;
+  EDATE/EOMONTH before 1900 are #NUM! and Feb 1900 ends at
+  serial 60; TEXT gains weekday/month names, minute-before-
+  seconds, A/P, elapsed [h]/[m]/[s], scientific notation,
+  trailing-comma scaling, conditional sections and General.
+### Notes: Markdown round-trip + hostile link/escaping (2026-12-21)
+- Canonical `blocks_to_markdown` serializer for the notes
+  Markdown subset: parse -> serialize -> parse is stable and
+  serialize is idempotent, pinned by a 40-case corpus plus a
+  seeded fragment corpus and a truncation sweep (issue #849).
+- Dangerous link/image schemes (`javascript:`, `data:`,
+  `vbscript:`, `file:`, entity/control-obfuscated spellings)
+  are neutralised to inert label text in inline, reference,
+  autolink, inline-image and standalone-image forms; raw HTML
+  stays literal. Reference links (`[a][ref]`, `[a][]`, `[a]`)
+  resolve against capped definition lines; code spans and
+  fences are run-length aware; escaped/nested link labels,
+  huge titles, deep nesting and table-escaped pipes are
+  bounded and round-trip. AI disclosure: LLM-only agent work
+  (Chief lane 5).
 
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from

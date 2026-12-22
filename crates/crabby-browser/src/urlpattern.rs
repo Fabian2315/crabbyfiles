@@ -20,8 +20,19 @@
 //! canonical pattern text (`*` when unconstrained, `""` for
 //! a default port / explicitly empty search or hash).
 //!
-//! Honest limits: no IDNA/punycode (hosts compare as typed,
-//! lowercased, matching [`crate::url`]); a component pattern
+//! Host canonicalization: complete hostname labels are
+//! percent-decoded, Unicode-lowercased and punycode-encoded
+//! (`münchen.de` = `xn--mnchen-3ya.de`), ideographic dots
+//! map to `.`, WHATWG IPv4 forms canonicalize (`127.1`,
+//! `0x7f.1` -> `127.0.0.1`; a numeric-ending host that is
+//! not valid IPv4 is rejected), and IPv6 literals
+//! canonicalize (`[0:0::1]` -> `[::1]`).
+//!
+//! Honest limits: IDNA here is lowercase + dot mapping +
+//! punycode only — no full UTS #46 mapping/validation
+//! (bidi, joiner and disallowed-code-point checks), and a
+//! non-ASCII partial label glued to a group (`mün:sub`)
+//! percent-encodes instead of punycoding; a component pattern
 //! is compiled with the own [`crate::regex`] engine, so a
 //! custom group regex outside that subset is a constructor
 //! error, not a silent mismatch; a pathname-only string
@@ -242,6 +253,361 @@ fn encode_concrete(value: &str, extra_forbidden: &str) -> String {
     out
 }
 
+/// Percent-decode a host string to text (UTF-8), or `None`
+/// on a malformed escape / non-UTF-8 result. URL host
+/// parsing percent-decodes before IDNA, so `%65xample.com`
+/// and `example.com` are the same host.
+fn percent_decode_host(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return Some(value.to_string());
+    }
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = value.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// RFC 3492 punycode encoding of one label (without the
+/// `xn--` prefix). Input is already lowercased; the caller
+/// only invokes this for labels containing non-ASCII.
+fn punycode_encode(label: &str) -> String {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    const INITIAL_BIAS: u32 = 72;
+    const INITIAL_N: u32 = 128;
+    fn adapt(mut delta: u32, num_points: u32, first: bool) -> u32 {
+        delta = if first { delta / DAMP } else { delta / 2 };
+        delta += delta / num_points;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (((BASE - TMIN + 1) * delta) / (delta + SKEW))
+    }
+    fn digit(d: u32) -> char {
+        if d < 26 {
+            (b'a' + d as u8) as char
+        } else {
+            (b'0' + (d - 26) as u8) as char
+        }
+    }
+    let chars: Vec<char> = label.chars().collect();
+    let mut out: String = chars.iter().filter(|c| c.is_ascii()).collect();
+    let basic = out.chars().count() as u32;
+    if basic > 0 && (basic as usize) < chars.len() {
+        out.push('-');
+    }
+    let mut n = INITIAL_N;
+    let mut delta: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    let mut handled = basic;
+    while (handled as usize) < chars.len() {
+        let m = chars
+            .iter()
+            .map(|c| *c as u32)
+            .filter(|cp| *cp >= n)
+            .min()
+            .unwrap_or(n);
+        delta = delta.saturating_add((m - n).saturating_mul(handled + 1));
+        n = m;
+        for c in &chars {
+            let cp = *c as u32;
+            if cp < n {
+                delta = delta.saturating_add(1);
+            } else if cp == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias {
+                        TMIN
+                    } else if k >= bias + TMAX {
+                        TMAX
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, handled + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.saturating_add(1);
+        n = n.saturating_add(1);
+    }
+    out
+}
+
+/// Canonicalize one complete host label: percent-decode,
+/// Unicode-lowercase, and punycode-encode when non-ASCII
+/// (`münchen` -> `xn--mnchen-3ya`). ASCII labels pass
+/// through lowercased. `None` on malformed percent escapes.
+fn canonical_host_label(label: &str) -> Option<String> {
+    let decoded = percent_decode_host(label)?;
+    let lowered: String = decoded.chars().flat_map(|c| c.to_lowercase()).collect();
+    if lowered.is_ascii() {
+        Some(lowered)
+    } else {
+        Some(format!("xn--{}", punycode_encode(&lowered)))
+    }
+}
+
+/// WHATWG IPv4 parsing: 1-4 dot-separated parts, each
+/// decimal / octal (`0` prefix) / hex (`0x` prefix), the
+/// last part spanning the remaining bytes. Returns the
+/// canonical dotted-quad, or `None` when the input is not
+/// an IPv4 address (including out-of-range parts, which
+/// the URL parser rejects outright when the host ends in
+/// a number — see `ends_in_number`).
+fn parse_ipv4(host: &str) -> Option<String> {
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.last() == Some(&"") {
+        if parts.len() == 1 {
+            return None;
+        }
+        parts.pop();
+    }
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut numbers: Vec<u64> = Vec::new();
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let (radix, digits) =
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                (16, hex)
+            } else if part.len() > 1 && part.starts_with('0') {
+                (8, &part[1..])
+            } else {
+                (10, *part)
+            };
+        if digits.is_empty() {
+            numbers.push(0);
+            continue;
+        }
+        numbers.push(u64::from_str_radix(digits, radix).ok()?);
+    }
+    let last = *numbers.last()?;
+    if numbers[..numbers.len() - 1].iter().any(|n| *n > 255) {
+        return None;
+    }
+    let last_max: u64 = 256u64.pow((5 - numbers.len()) as u32);
+    if last >= last_max {
+        return None;
+    }
+    let mut ipv4: u64 = last;
+    for (i, n) in numbers[..numbers.len() - 1].iter().enumerate() {
+        ipv4 += n * 256u64.pow((3 - i) as u32);
+    }
+    Some(format!(
+        "{}.{}.{}.{}",
+        (ipv4 >> 24) & 0xff,
+        (ipv4 >> 16) & 0xff,
+        (ipv4 >> 8) & 0xff,
+        ipv4 & 0xff
+    ))
+}
+
+/// Whether a host's last label looks numeric (WHATWG
+/// "ends in a number"): such hosts must parse as IPv4 or
+/// the URL is invalid (`999.1.1.1` is not a domain).
+fn ends_in_number(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = match labels.last() {
+        Some(&"") if labels.len() > 1 => labels[labels.len() - 2],
+        Some(l) => l,
+        None => return false,
+    };
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .unwrap_or(last);
+    !hex.is_empty()
+        && (last.starts_with("0x") || last.starts_with("0X"))
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Canonicalize a concrete hostname (no brackets): map
+/// ideographic dots to `.`, reject forbidden host code
+/// points, canonicalize IPv4 forms, and IDNA-encode each
+/// label. `None` when the host is invalid.
+fn canonicalize_host(host: &str) -> Option<String> {
+    if host.is_empty() {
+        return Some(String::new());
+    }
+    let mapped: String = host
+        .chars()
+        .map(|c| match c {
+            '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+            c => c,
+        })
+        .collect();
+    let decoded = percent_decode_host(&mapped)?;
+    if decoded.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ' ' | '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+            )
+    }) {
+        return None;
+    }
+    if ends_in_number(&decoded) {
+        return parse_ipv4(&decoded);
+    }
+    let mut labels = Vec::new();
+    for label in decoded.split('.') {
+        labels.push(canonical_host_label(label)?);
+    }
+    Some(labels.join("."))
+}
+
+/// Parse an IPv6 literal body (inside `[...]`) into eight
+/// 16-bit pieces, honouring `::` compression and an
+/// IPv4 tail. `None` when invalid.
+fn parse_ipv6(body: &str) -> Option<[u16; 8]> {
+    fn parse_piece(text: &str) -> Option<u16> {
+        if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(text, 16).ok()
+    }
+    let mut head: Vec<u16> = Vec::new();
+    let mut tail: Vec<u16> = Vec::new();
+    let mut compressed = false;
+    let mut rest = body;
+    if let Some(stripped) = rest.strip_prefix("::") {
+        compressed = true;
+        rest = stripped;
+        if rest.is_empty() {
+            return Some([0; 8]);
+        }
+    } else if rest.starts_with(':') {
+        return None;
+    }
+    let segments: Vec<&str> = rest.split(':').collect();
+    // A leading `::` means every piece parsed is tail.
+    let mut current = if compressed { &mut tail } else { &mut head };
+    for (i, segment) in segments.iter().enumerate() {
+        if segment.is_empty() {
+            // `::` in the middle (split yields an empty piece).
+            if compressed || i + 1 == segments.len() {
+                return None;
+            }
+            compressed = true;
+            current = &mut tail;
+            continue;
+        }
+        if segment.contains('.') {
+            if i + 1 != segments.len() {
+                return None;
+            }
+            let v4 = parse_ipv4(segment)?;
+            let octets: Vec<u16> = v4
+                .split('.')
+                .map(|o| o.parse::<u16>().unwrap_or(0))
+                .collect();
+            current.push((octets[0] << 8) | octets[1]);
+            current.push((octets[2] << 8) | octets[3]);
+            continue;
+        }
+        current.push(parse_piece(segment)?);
+    }
+    let total = head.len() + tail.len();
+    if compressed {
+        if total >= 8 {
+            return None;
+        }
+    } else if total != 8 {
+        return None;
+    }
+    let mut pieces = [0u16; 8];
+    pieces[..head.len()].copy_from_slice(&head);
+    pieces[8 - tail.len()..].copy_from_slice(&tail);
+    Some(pieces)
+}
+
+/// Serialize IPv6 pieces the WHATWG way: lowercase hex,
+/// longest run of two or more zero pieces compressed to
+/// `::` (first such run wins ties).
+fn serialize_ipv6(pieces: &[u16; 8]) -> String {
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < 8 {
+        if pieces[i] == 0 {
+            let start = i;
+            while i < 8 && pieces[i] == 0 {
+                i += 1;
+            }
+            if i - start >= 2 && best.map(|(_, len)| i - start > len).unwrap_or(true) {
+                best = Some((start, i - start));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if let Some((start, len)) = best {
+            if i == start {
+                // `::` replaces the run; the following piece
+                // (if any) appends directly after it.
+                out.push_str("::");
+                i += len;
+                if i >= 8 && !out.ends_with("::") {
+                    out.push(':');
+                }
+                continue;
+            }
+        }
+        if !out.is_empty() && !out.ends_with(':') {
+            out.push(':');
+        }
+        out.push_str(&format!("{:x}", pieces[i]));
+        i += 1;
+    }
+    if out.is_empty() {
+        out.push_str("::");
+    }
+    out
+}
+
+/// Canonical bracketed IPv6 host (`[0:0::1]` -> `[::1]`),
+/// or `None` when the literal is invalid.
+fn canonicalize_ipv6_host(host: &str) -> Option<String> {
+    let body = host.strip_prefix('[')?.strip_suffix(']')?;
+    Some(format!("[{}]", serialize_ipv6(&parse_ipv6(body)?)))
+}
+
 fn is_dot_segment(seg: &str) -> bool {
     matches!(seg, "." | "%2e" | "%2E")
 }
@@ -407,7 +773,7 @@ pub fn split_url(input: &str, base: Option<&str>) -> Option<Vec<String>> {
         String::new(),
         String::new(),
         String::new(),
-        encode_concrete(&remove_dot_segments(&pathname), "^|{}"),
+        encode_concrete(&remove_dot_segments(&pathname), "^{}"),
         encode_concrete(search, ""),
         encode_concrete(hash, ""),
     ])
@@ -456,17 +822,16 @@ pub fn split_url_absolute(input: &str) -> Option<Vec<String>> {
                 None => (userinfo, ""),
             };
             let (hostname, port) = split_pattern_host_port(hostport);
-            if hostname
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            {
-                return None;
-            }
+            let hostname = if hostname.starts_with('[') {
+                canonicalize_ipv6_host(hostname)?
+            } else {
+                canonicalize_host(hostname)?
+            };
             let port = canonical_concrete_port(port, &scheme)?;
             (
                 encode_concrete(username, "/:;=@[\\]^|"),
                 encode_concrete(password, "/:;=@[\\]^|"),
-                hostname.to_ascii_lowercase(),
+                hostname,
                 port,
             )
         }
@@ -493,7 +858,7 @@ pub fn split_url_absolute(input: &str) -> Option<Vec<String>> {
         password,
         hostname,
         port,
-        encode_concrete(&pathname, "^|{}"),
+        encode_concrete(&pathname, "^{}"),
         encode_concrete(search, ""),
         encode_concrete(hash, ""),
     ])
@@ -629,9 +994,13 @@ pub fn split_init_input(init: &UrlPatternInit) -> Option<Vec<String>> {
         }
     }
     parts[0] = parts[0].trim_end_matches(':').to_ascii_lowercase();
-    parts[3] = parts[3].to_ascii_lowercase();
+    parts[3] = if parts[3].starts_with('[') {
+        canonicalize_ipv6_host(&parts[3].clone())?
+    } else {
+        canonicalize_host(&parts[3].clone())?
+    };
     parts[4] = canonical_concrete_port(&parts[4].clone(), &parts[0].clone())?;
-    parts[5] = encode_concrete(&remove_dot_segments(&parts[5].clone()), "^|{}");
+    parts[5] = encode_concrete(&remove_dot_segments(&parts[5].clone()), "^{}");
     parts[6] = encode_concrete(
         parts[6]
             .strip_prefix('?')
@@ -682,7 +1051,12 @@ fn is_name_start(c: char) -> bool {
     c.is_alphabetic() || c == '_' || c == '$'
 }
 fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
+    // Identifier_Continue approximation: alphanumeric, `_`,
+    // `$`, ZWNJ/ZWJ, and combining-mark blocks (a decomposed
+    // group name like `cafe\u{301}` is one identifier).
+    c.is_alphanumeric()
+        || matches!(c, '_' | '$' | '\u{200c}' | '\u{200d}')
+        || matches!(c as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
 }
 
 /// Parse one component pattern into tokens, validating group
@@ -1339,19 +1713,48 @@ fn canonicalize_pattern(
             stripped.to_string()
         });
     }
+    if component == "hostname" && text.starts_with('[') {
+        return canonicalize_ipv6_host(&text)
+            .ok_or_else(|| format!("URLPattern: invalid IPv6 hostname pattern '{text}'"));
+    }
     // Validate + rebuild fixed text canonically. Group,
     // wildcard, brace and modifier syntax is preserved.
     let mut state = ParseState::default();
     let tokens = parse_tokens(component, &text, &mut state, 0)?;
     let mut out = String::new();
-    write_canonical_tokens(component, &tokens, &mut out);
+    if component == "hostname" {
+        write_canonical_hostname(&tokens, &mut out)?;
+        // A wholly literal hostname that ends in a number
+        // must be a valid IPv4 address and canonicalizes
+        // (`127.1` -> `127.0.0.1`, `0x7f.1` likewise).
+        if tokens.len() == 1 && matches!(tokens[0], Token::Fixed(_)) && ends_in_number(&out) {
+            return parse_ipv4(&out)
+                .ok_or_else(|| format!("URLPattern: invalid IPv4 hostname pattern '{text}'"));
+        }
+    } else {
+        write_canonical_tokens(component, &tokens, &mut out);
+    }
     if component == "pathname" && !out.contains('(') && !out.contains('{') {
         out = remove_dot_segments_pattern(&out);
     }
     Ok(out)
 }
 
+/// Extra percent-encode set for fixed pattern text, per
+/// component, mirroring the concrete-value encoding so a
+/// literal pattern and a concrete URL canonicalize alike:
+/// pathname encodes `^`/`{}` but keeps `|`; search/hash
+/// keep `^|{}`; username/password encode the userinfo set.
+fn fixed_encode_set(component: &str) -> &'static str {
+    match component {
+        "pathname" => "^{}",
+        "username" | "password" => "/:;=@[\\]^|",
+        _ => "",
+    }
+}
+
 fn write_canonical_tokens(component: &str, tokens: &[Token], out: &mut String) {
+    let encode_set = fixed_encode_set(component);
     for token in tokens {
         match token {
             Token::Fixed(text) => {
@@ -1369,17 +1772,17 @@ fn write_canonical_tokens(component: &str, tokens: &[Token], out: &mut String) {
                                 out.push(next);
                             }
                             Some(next) => {
-                                out.push_str(&encode_concrete(&next.to_string(), "^|{}"));
+                                out.push_str(&encode_concrete(&next.to_string(), encode_set));
                             }
                             None => {}
                         }
-                    } else if matches!(component, "protocol" | "hostname") {
+                    } else if component == "protocol" {
                         out.push_str(&encode_concrete(
                             &c.to_ascii_lowercase().to_string(),
-                            "^|{}",
+                            encode_set,
                         ));
                     } else {
-                        out.push_str(&encode_concrete(&c.to_string(), "^|{}"));
+                        out.push_str(&encode_concrete(&c.to_string(), encode_set));
                     }
                 }
             }
@@ -1414,6 +1817,114 @@ fn write_canonical_tokens(component: &str, tokens: &[Token], out: &mut String) {
             }
         }
     }
+}
+
+/// Canonical hostname pattern text: fixed labels that are
+/// complete (bounded by dots or the pattern edges, not
+/// glued to a group) are percent-decoded, lowercased and
+/// IDNA/punycode-encoded, so `münchen.de`, `%6dünchen.de`
+/// and `xn--mnchen-3ya.de` are the same pattern. A partial
+/// label glued to a group (`mün:sub`) cannot be punycoded
+/// without knowing the captured text; it percent-encodes
+/// (documented limit). Forbidden host code points in fixed
+/// text are a constructor error, never a silent no-match.
+fn write_canonical_hostname(tokens: &[Token], out: &mut String) -> Result<(), String> {
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Fixed(text) => {
+                let segments: Vec<&str> = text
+                    .split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+                    .collect();
+                for (seg_index, segment) in segments.iter().enumerate() {
+                    if seg_index > 0 {
+                        out.push('.');
+                    }
+                    if segment.is_empty() {
+                        continue;
+                    }
+                    if segment.contains('\\') {
+                        // Escaped syntax in a label: keep the
+                        // escape, lowercase/encode the rest.
+                        let mut chars = segment.chars();
+                        while let Some(c) = chars.next() {
+                            if c == '\\' {
+                                match chars.next() {
+                                    Some(next) => {
+                                        out.push('\\');
+                                        out.push(next);
+                                    }
+                                    None => {}
+                                }
+                            } else {
+                                out.push_str(&encode_concrete(
+                                    &c.to_ascii_lowercase().to_string(),
+                                    "",
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    if segment.chars().any(|c| {
+                        c.is_control()
+                            || matches!(
+                                c,
+                                ' ' | '#' | '/' | '<' | '>' | '?' | '@' | '[' | ']' | '^' | '|'
+                            )
+                    }) {
+                        return Err(format!(
+                            "URLPattern: forbidden character in hostname pattern '{segment}'"
+                        ));
+                    }
+                    let complete_left = seg_index > 0 || index == 0;
+                    let complete_right =
+                        seg_index + 1 < segments.len() || index + 1 == tokens.len();
+                    if complete_left && complete_right {
+                        let label = canonical_host_label(segment).ok_or_else(|| {
+                            format!("URLPattern: invalid hostname label '{segment}'")
+                        })?;
+                        out.push_str(&label);
+                    } else {
+                        let decoded = percent_decode_host(segment).ok_or_else(|| {
+                            format!("URLPattern: invalid hostname label '{segment}'")
+                        })?;
+                        let lowered: String =
+                            decoded.chars().flat_map(|c| c.to_lowercase()).collect();
+                        out.push_str(&encode_concrete(&lowered, ""));
+                    }
+                }
+            }
+            Token::Group {
+                name,
+                regex,
+                wildcard,
+                modifier,
+            } => {
+                if *wildcard {
+                    out.push('*');
+                } else if regex.is_some() && name.bytes().all(|b| b.is_ascii_digit()) {
+                    out.push_str(&format!("({})", regex.as_deref().unwrap_or("")));
+                } else {
+                    out.push(':');
+                    out.push_str(name);
+                    if let Some(regex) = regex {
+                        out.push_str(&format!("({regex})"));
+                    }
+                }
+                if let Some(m) = modifier {
+                    out.push(*m);
+                }
+            }
+            Token::Brace { inner, modifier } => {
+                out.push('{');
+                write_canonical_hostname(inner, out)?;
+                out.push('}');
+                if let Some(m) = modifier {
+                    out.push(*m);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The literal protocol value when the protocol pattern is
@@ -2518,6 +3029,104 @@ mod tests {
         .unwrap();
         let input = format!("https://x/{}b", "a".repeat(60));
         assert!(!p.test_url(&input, None));
+    }
+
+    #[test]
+    fn host_canonicalization_idn_ipv4_ipv6() {
+        // IDN: unicode, punycode and percent-encoded forms
+        // of the same host are one pattern / one input.
+        let p = UrlPattern::from_string("https://münchen.de/:id", None).unwrap();
+        assert_eq!(p.component_pattern("hostname"), "xn--mnchen-3ya.de");
+        assert!(p.test_url("https://xn--mnchen-3ya.de/1", None));
+        assert!(p.test_url("https://münchen.de/1", None));
+        assert!(p.test_url("https://MÜNCHEN.DE/1", None));
+        assert!(p.test_url("https://m%C3%BCnchen.de/1", None));
+        assert!(!p.test_url("https://munchen.de/1", None));
+        let p = UrlPattern::from_string("https://xn--mnchen-3ya.de/", None).unwrap();
+        assert!(p.test_url("https://münchen.de/", None));
+        // Wildcard + IDN label, ideographic dot separator.
+        let p = UrlPattern::from_string("https://*.münchen.de/", None).unwrap();
+        assert!(p.test_url("https://api.xn--mnchen-3ya.de/", None));
+        let p = UrlPattern::from_string("https://example\u{3002}com/", None).unwrap();
+        assert_eq!(p.component_pattern("hostname"), "example.com");
+        assert!(p.test_url("https://example.com/", None));
+        // Percent-encoded ASCII host decodes.
+        let p = UrlPattern::from_string("https://%65xample.com/", None).unwrap();
+        assert_eq!(p.component_pattern("hostname"), "example.com");
+        assert!(p.test_url("https://example.com/", None));
+        let p = UrlPattern::from_string("https://example.com/", None).unwrap();
+        assert!(p.test_url("https://%65xample.com/", None));
+        // Forbidden host characters are constructor errors /
+        // invalid inputs, never silent no-matches.
+        assert!(UrlPattern::from_init(&UrlPatternInit {
+            hostname: Some("exa mple.com".into()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(!p.test_url("https://exa mple.com/", None));
+        // IPv4 canonical forms (WHATWG): short, hex, octal.
+        for (pattern, getter) in [
+            ("https://127.1/", "127.0.0.1"),
+            ("https://0x7f.1/", "127.0.0.1"),
+            ("https://0177.0.0.1/", "127.0.0.1"),
+            ("https://2130706433/", "127.0.0.1"),
+        ] {
+            let p = UrlPattern::from_string(pattern, None).unwrap();
+            assert_eq!(p.component_pattern("hostname"), getter, "{pattern}");
+            assert!(p.test_url("https://127.0.0.1/", None), "{pattern}");
+        }
+        let p = UrlPattern::from_string("https://127.0.0.1/", None).unwrap();
+        assert!(p.test_url("https://127.1/", None));
+        assert!(UrlPattern::from_string("https://999.1.1.1/", None).is_err());
+        assert!(!p.test_url("https://999.1.1.1/", None));
+        // IPv6 canonical forms, including an IPv4 tail.
+        let p = UrlPattern::from_string("https://[0:0:0:0:0:0:0:1]/", None).unwrap();
+        assert_eq!(p.component_pattern("hostname"), "[::1]");
+        assert!(p.test_url("https://[::1]/", None));
+        let p = UrlPattern::from_string("https://[::ffff:127.0.0.1]/", None).unwrap();
+        assert_eq!(p.component_pattern("hostname"), "[::ffff:7f00:1]");
+        assert!(p.test_url("https://[0:0:0:0:0:ffff:7f00:1]/", None));
+        assert!(UrlPattern::from_string("https://[::g]/", None).is_err());
+        assert!(!p.test_url("https://[::g]/", None));
+        assert!(!p.test_url("https://[1:2:3]/", None));
+    }
+
+    #[test]
+    fn component_percent_encode_sets_align() {
+        // Pathname keeps `|`; search/hash keep `^|`; a
+        // literal pattern and a concrete URL canonicalize
+        // the same way in each component.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/a|b".into()),
+            search: Some("q=a^b|c".into()),
+            hash: Some("x|y^z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(p.component_pattern("pathname"), "/a|b");
+        assert_eq!(p.component_pattern("search"), "q=a^b|c");
+        assert_eq!(p.component_pattern("hash"), "x|y^z");
+        assert!(p.test_url("https://x/a|b?q=a^b|c#x|y^z", None));
+        // Username/password fixed text encodes the userinfo
+        // set, matching concrete userinfo encoding.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            username: Some("a@b".into()),
+            password: Some("p;w=d".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(p.component_pattern("username"), "a%40b");
+        assert_eq!(p.component_pattern("password"), "p%3Bw%3Dd");
+        assert!(p.test_url("https://a%40b:p%3Bw%3Dd@x/", None));
+        // Decomposed (combining-mark) group names are one
+        // identifier.
+        let p = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/:cafe\u{301}".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let m = p.exec_url("https://x/v", None).unwrap();
+        assert_eq!(group(&m, "pathname", "cafe\u{301}").as_deref(), Some("v"));
     }
 
     #[test]

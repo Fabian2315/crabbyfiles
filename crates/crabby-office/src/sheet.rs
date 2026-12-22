@@ -6124,12 +6124,15 @@ fn is_elementwise_function(name: &str) -> bool {
             | "RIGHT"
             | "MID"
             | "SUBSTITUTE"
+            | "REPLACE"
             | "REPT"
             | "EXACT"
             | "FIND"
             | "SEARCH"
             | "CHAR"
             | "CODE"
+            | "UNICHAR"
+            | "UNICODE"
             | "CLEAN"
     )
 }
@@ -8505,6 +8508,17 @@ impl Sheet {
                 other => Ok(other.display()),
             }
         };
+        // Date-serial coercion for EDATE/EOMONTH/DATEDIF:
+        // Excel accepts date text there, not just serials.
+        let serial_of = |v: &CellValue| -> Result<f64, String> {
+            match v {
+                CellValue::Text(t) => parse_datevalue(t)
+                    .map(|s| s as f64)
+                    .or_else(|| t.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+                    .ok_or_else(|| "#VALUE!".to_string()),
+                other => other.as_number(),
+            }
+        };
         match name {
             "SUM" => Ok(CellValue::Number(nums(&values)?.iter().sum())),
             "AVERAGE" | "AVG" => {
@@ -8599,11 +8613,19 @@ impl Sheet {
             "LOWER" => Ok(CellValue::Text(
                 text_of(values.first().ok_or("#VALUE!".to_string())?)?.to_lowercase(),
             )),
-            "TRIM" => Ok(CellValue::Text(
-                text_of(values.first().ok_or("#VALUE!".to_string())?)?
-                    .trim()
-                    .to_string(),
-            )),
+            "TRIM" => {
+                // Excel TRIM removes only the ASCII space
+                // character (32): leading/trailing runs go and
+                // internal runs collapse to one space. Tabs and
+                // non-breaking spaces survive.
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                Ok(CellValue::Text(
+                    s.split(' ')
+                        .filter(|w| !w.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ))
+            }
             "CONCAT" => {
                 let mut s = String::new();
                 for v in &values {
@@ -8612,13 +8634,19 @@ impl Sheet {
                 Ok(CellValue::Text(s))
             }
             "LEFT" | "RIGHT" => {
+                // Counts truncate; a negative count is #VALUE!
+                // in Excel, not a clamp to empty.
                 let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
                 let n = values
                     .get(1)
                     .map(|v| v.as_number())
                     .transpose()?
                     .unwrap_or(1.0)
-                    .max(0.0) as usize;
+                    .trunc();
+                if n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                let n = n as usize;
                 let chars: Vec<char> = s.chars().collect();
                 let picked: String = if name == "LEFT" {
                     chars.iter().take(n).collect()
@@ -8628,18 +8656,28 @@ impl Sheet {
                 Ok(CellValue::Text(picked))
             }
             "MID" => {
+                // Start and count truncate; start below 1 or a
+                // negative count is #VALUE! in Excel.
                 let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
                 let start = values
                     .get(1)
                     .ok_or("#VALUE!".to_string())?
                     .as_number()?
-                    .max(1.0) as usize;
+                    .trunc();
                 let n = values
                     .get(2)
                     .ok_or("#VALUE!".to_string())?
                     .as_number()?
-                    .max(0.0) as usize;
-                Ok(CellValue::Text(s.chars().skip(start - 1).take(n).collect()))
+                    .trunc();
+                if start < 1.0 || n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Text(
+                    s.chars()
+                        .skip(start as usize - 1)
+                        .take(n as usize)
+                        .collect(),
+                ))
             }
             "MEDIAN" => {
                 let mut ns = nums(&values)?;
@@ -9687,6 +9725,25 @@ impl Sheet {
                 if old.is_empty() {
                     return Ok(CellValue::Text(s));
                 }
+                // Cap before building: a hostile substitution
+                // (20k matches x a 32k replacement) must refuse
+                // by name, not allocate the expansion first.
+                let occurrences = s.matches(&old).count() as i64;
+                let delta = new.chars().count() as i64 - old.chars().count() as i64;
+                let replaced = match values.get(3) {
+                    None => occurrences,
+                    Some(v) => {
+                        let inst = v.as_number()? as i64;
+                        if inst >= 1 && inst <= occurrences {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if s.chars().count() as i64 + replaced * delta > 32_767 {
+                    return Err("#VALUE!".into());
+                }
                 let out = match values.get(3) {
                     None => s.replace(&old, &new),
                     Some(v) => {
@@ -9713,6 +9770,33 @@ impl Sheet {
                 if out.chars().count() > 32_767 {
                     return Err("#VALUE!".into());
                 }
+                Ok(CellValue::Text(out))
+            }
+            "REPLACE" => {
+                // REPLACE(old, start, num_chars, new): 1-based
+                // scalar indexing like MID; start/count
+                // truncate, start below 1 or a negative count
+                // is #VALUE!, a start past the end appends.
+                if values.len() < 4 {
+                    return Err("#VALUE!".into());
+                }
+                let s = text_of(&values[0])?;
+                let start = values[1].as_number()?.trunc();
+                let n = values[2].as_number()?.trunc();
+                let new = text_of(&values[3])?;
+                if start < 1.0 || n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                let chars: Vec<char> = s.chars().collect();
+                let from = (start as usize - 1).min(chars.len());
+                let to = from.saturating_add(n as usize).min(chars.len());
+                let out_len = chars.len() - (to - from) + new.chars().count();
+                if out_len > 32_767 {
+                    return Err("#VALUE!".into());
+                }
+                let mut out: String = chars[..from].iter().collect();
+                out.push_str(&new);
+                out.extend(&chars[to..]);
                 Ok(CellValue::Text(out))
             }
             "REPT" => {
@@ -9743,9 +9827,13 @@ impl Sheet {
                     .get(2)
                     .map(|v| v.as_number())
                     .transpose()?
-                    .unwrap_or(1.0);
+                    .unwrap_or(1.0)
+                    .trunc();
                 let hay_chars: Vec<char> = hay.chars().collect();
-                if start < 1.0 || start as usize > hay_chars.len() + 1 {
+                // Excel: start below 1, or past the end of the
+                // text, is #VALUE! (an empty text still allows
+                // start 1, so SEARCH("*","") is 1).
+                if start < 1.0 || start as usize > hay_chars.len().max(1) {
                     return Err("#VALUE!".into());
                 }
                 let from = start as usize - 1;
@@ -9786,11 +9874,49 @@ impl Sheet {
                     None => Err("#VALUE!".into()),
                 }
             }
-            "VALUE" => {
-                // VALUE(text): number, percent, or accounting
-                // parentheses; anything else is #VALUE!.
+            "UNICHAR" => {
+                // UNICHAR(number): Unicode scalar value;
+                // surrogates and out-of-range are #VALUE!.
+                let n = one_num(&values)?.trunc();
+                if !(1.0..=1_114_111.0).contains(&n) {
+                    return Err("#VALUE!".into());
+                }
+                match char::from_u32(n as u32) {
+                    Some(c) => Ok(CellValue::Text(c.to_string())),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "UNICODE" => {
                 let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
-                let t = s.trim().replace(',', "");
+                match s.chars().next() {
+                    Some(c) => Ok(CellValue::Number(c as u32 as f64)),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "VALUE" => {
+                // VALUE(text): Excel recognises number,
+                // currency ($), percent, accounting
+                // parentheses, date and time text; anything
+                // else is #VALUE!. A boolean argument is
+                // #VALUE! too, not 1.
+                let first = values.first().ok_or("#VALUE!".to_string())?;
+                if matches!(first, CellValue::Bool(_)) {
+                    return Err("#VALUE!".into());
+                }
+                let s = text_of(first)?;
+                let raw = s.trim();
+                if let Some(serial) = parse_datevalue(raw) {
+                    // A date with a time part keeps both.
+                    let frac = raw
+                        .match_indices(' ')
+                        .find_map(|(i, _)| parse_timevalue(&raw[i + 1..]))
+                        .unwrap_or(0.0);
+                    return Ok(CellValue::Number(serial as f64 + frac));
+                }
+                if let Some(frac) = parse_timevalue(raw) {
+                    return Ok(CellValue::Number(frac));
+                }
+                let t = raw.replace(',', "");
                 let (t, neg) = if t.starts_with('(') && t.ends_with(')') && t.len() > 2 {
                     (t[1..t.len() - 1].trim().to_string(), true)
                 } else {
@@ -9800,9 +9926,23 @@ impl Sheet {
                     Some(u) => (u.trim().to_string(), true),
                     None => (t, false),
                 };
+                // Currency: -$1,234 / $-1,234 / $1,234.
+                let (t, neg) = {
+                    let t = t.trim();
+                    let (t, sign_neg) = match t.strip_prefix('-') {
+                        Some(u) => (u.trim(), true),
+                        None => (t.strip_prefix('+').unwrap_or(t).trim(), false),
+                    };
+                    let t = t.strip_prefix('$').unwrap_or(t).trim();
+                    let (t, inner_neg) = match t.strip_prefix('-') {
+                        Some(u) => (u.trim(), true),
+                        None => (t, false),
+                    };
+                    (t.to_string(), neg || sign_neg || inner_neg)
+                };
                 match t.parse::<f64>() {
                     Ok(n) if n.is_finite() => Ok(CellValue::Number(
-                        (if neg { -n } else { n }) / if pct { 100.0 } else { 1.0 },
+                        (if neg { -n.abs() } else { n }) / if pct { 100.0 } else { 1.0 },
                     )),
                     _ => Err("#VALUE!".into()),
                 }
@@ -9898,7 +10038,7 @@ impl Sheet {
                 if values.len() < 2 {
                     return Err("#VALUE!".into());
                 }
-                let start = values[0].as_number()?;
+                let start = serial_of(&values[0])?;
                 let months = values[1].as_number()?.trunc() as i64;
                 match add_months_serial(start, months, name == "EOMONTH") {
                     Some(serial) => Ok(CellValue::Number(serial)),
@@ -9983,8 +10123,8 @@ impl Sheet {
                 if values.len() < 3 {
                     return Err("#VALUE!".into());
                 }
-                let start = values[0].as_number()?;
-                let end = values[1].as_number()?;
+                let start = serial_of(&values[0])?;
+                let end = serial_of(&values[1])?;
                 let unit = text_of(&values[2])?.to_ascii_uppercase();
                 match datedif(start, end, &unit) {
                     Some(n) => Ok(CellValue::Number(n as f64)),
@@ -11607,6 +11747,9 @@ fn text_format_value(n: f64, fmt: &str) -> Option<String> {
     if !n.is_finite() || fmt.len() > 256 {
         return None;
     }
+    if fmt.trim().eq_ignore_ascii_case("general") {
+        return Some(format_number(n));
+    }
     // Split sections on ';' outside quotes.
     let mut sections: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -11630,6 +11773,82 @@ fn text_format_value(n: f64, fmt: &str) -> Option<String> {
     if sections.len() > 3 {
         return None;
     }
+    // Leading bracket groups per section: conditionals
+    // ([>100], [<=0], [=5], [<>5]) select the section, colour
+    // names ([Red], [Color 10]) and locale codes ([$-409])
+    // are accepted and ignored as TEXT has no colour to
+    // apply, and elapsed-time codes ([h]) stay in place.
+    // Anything else bracketed is refused honestly.
+    let mut conditions: Vec<Option<(String, f64)>> = Vec::new();
+    let mut stripped: Vec<String> = Vec::new();
+    for section in &sections {
+        let mut rest = section.trim_start();
+        let mut condition = None;
+        while let Some(after) = rest.strip_prefix('[') {
+            let Some(close) = after.find(']') else {
+                return None;
+            };
+            let inner = after[..close].trim();
+            let lower = inner.to_ascii_lowercase();
+            if ["h", "hh", "m", "mm", "s", "ss"].contains(&lower.as_str()) {
+                break;
+            }
+            if let Some(op) = ["<=", ">=", "<>", "<", ">", "="]
+                .iter()
+                .find(|op| inner.starts_with(**op))
+            {
+                if condition.is_some() {
+                    return None;
+                }
+                let bound: f64 = inner[op.len()..].trim().parse().ok()?;
+                condition = Some((op.to_string(), bound));
+            } else if [
+                "black", "blue", "cyan", "green", "magenta", "red", "white", "yellow",
+            ]
+            .contains(&lower.as_str())
+                || lower.starts_with("color")
+                || lower.starts_with('$')
+                || lower.starts_with("dbnum")
+            {
+                // Ignored: no colour/locale rendering in TEXT.
+            } else {
+                return None;
+            }
+            rest = after[close + 1..].trim_start();
+        }
+        conditions.push(condition);
+        stripped.push(rest.to_string());
+    }
+    if conditions.iter().any(|c| c.is_some()) {
+        // Conditional form: up to two conditioned sections
+        // plus an unconditional else. The value formats
+        // as-is (no sign stripping), per Excel.
+        if conditions[..conditions.len().saturating_sub(1)]
+            .iter()
+            .any(|c| c.is_none())
+            || conditions.iter().filter(|c| c.is_some()).count() > 2
+        {
+            return None;
+        }
+        for (condition, section) in conditions.iter().zip(&stripped) {
+            let hit = match condition {
+                None => true,
+                Some((op, bound)) => match op.as_str() {
+                    "<" => n < *bound,
+                    "<=" => n <= *bound,
+                    ">" => n > *bound,
+                    ">=" => n >= *bound,
+                    "=" => n == *bound,
+                    _ => n != *bound,
+                },
+            };
+            if hit {
+                return text_format_section(n, section);
+            }
+        }
+        return None;
+    }
+    let sections = stripped;
     let (section, neg_prefix) = if n < 0.0 {
         match sections.get(1) {
             Some(s) => (s.clone(), false),
@@ -11654,6 +11873,67 @@ fn text_format_value(n: f64, fmt: &str) -> Option<String> {
 }
 
 fn text_format_section(n: f64, section: &str) -> Option<String> {
+    // Scientific notation (0.00E+00 / 0.0E-00): handled before
+    // tokenising, since E is not a date code. The mantissa
+    // pattern (with any literal prefix) renders through the
+    // numeric path; exponent sign follows the pattern.
+    {
+        let chars: Vec<char> = section.chars().collect();
+        let mut in_q = false;
+        let mut sci: Option<usize> = None;
+        for i in 0..chars.len() {
+            match chars[i] {
+                '"' => in_q = !in_q,
+                '?' | '_' if !in_q => return None, // digit-pad/spacing codes unsupported
+                'e' | 'E' if !in_q => {
+                    let prev_ok = i > 0 && "0#.".contains(chars[i - 1]);
+                    let next_ok = i + 2 < chars.len()
+                        && (chars[i + 1] == '+' || chars[i + 1] == '-')
+                        && chars[i + 2..].iter().all(|c| *c == '0');
+                    if prev_ok && next_ok {
+                        sci = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(i) = sci {
+            let mantissa_pat: String = chars[..i].iter().collect();
+            let exp_digits = chars.len() - i - 2;
+            let always_sign = chars[i + 1] == '+';
+            let decimals = mantissa_pat
+                .rsplit_once('.')
+                .map(|(_, frac)| frac.chars().filter(|c| "0#".contains(*c)).count())
+                .unwrap_or(0);
+            let (mut mantissa, mut exponent) = if n == 0.0 {
+                (0.0, 0i32)
+            } else {
+                let e = n.abs().log10().floor() as i32;
+                (n / 10f64.powi(e), e)
+            };
+            // Rounding the mantissa can carry into the next
+            // power of ten (9.99 -> 10.0 at one decimal).
+            let scale = 10f64.powi(decimals as i32);
+            if (mantissa * scale).round() / scale >= 10.0 {
+                mantissa /= 10.0;
+                exponent += 1;
+            }
+            let body = text_format_section(mantissa, &mantissa_pat)?;
+            let sign = if exponent < 0 {
+                "-"
+            } else if always_sign {
+                "+"
+            } else {
+                ""
+            };
+            return Some(format!(
+                "{body}E{sign}{:0width$}",
+                exponent.abs(),
+                width = exp_digits
+            ));
+        }
+    }
     // Tokenise: quoted literals stay literal; runs of format
     // letters are codes; everything else is literal text.
     #[derive(Debug)]
@@ -11691,12 +11971,32 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
                         .to_ascii_lowercase(),
                 ));
             }
+            '[' => {
+                // Elapsed-time code [h] [mm] [s]; any other
+                // bracket group was stripped or refused by
+                // text_format_value, so refuse here too.
+                let rest: String = chars[i..].iter().collect();
+                let lower = rest.to_ascii_lowercase();
+                let mut matched = None;
+                for code in ["[hh]", "[mm]", "[ss]", "[h]", "[m]", "[s]"] {
+                    if lower.starts_with(code) {
+                        matched = Some(code);
+                        break;
+                    }
+                }
+                let code = matched?;
+                toks.push(Tok::Code(code.into()));
+                i += code.len();
+            }
             c if c.is_ascii_alphabetic() => {
-                // AM/PM marker, else an unknown letter code.
+                // AM/PM or A/P marker, else an unknown code.
                 let rest: String = chars[i..].iter().collect();
                 if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("am/pm") {
                     toks.push(Tok::Code("am/pm".into()));
                     i += 5;
+                } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("a/p") {
+                    toks.push(Tok::Code("a/p".into()));
+                    i += 3;
                 } else {
                     return None;
                 }
@@ -11706,7 +12006,11 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
                 // handled by the numeric path below; collect
                 // the raw run as a literal for now.
                 let start = i;
-                while i < chars.len() && !chars[i].is_ascii_alphabetic() && chars[i] != '"' {
+                while i < chars.len()
+                    && !chars[i].is_ascii_alphabetic()
+                    && chars[i] != '"'
+                    && chars[i] != '['
+                {
                     i += 1;
                 }
                 let _ = c;
@@ -11726,7 +12030,7 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         let (mut hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
         let ampm = toks
             .iter()
-            .any(|t| matches!(t, Tok::Code(c) if c == "am/pm"));
+            .any(|t| matches!(t, Tok::Code(c) if c == "am/pm" || c == "a/p"));
         let pm = hour >= 12;
         if ampm {
             hour %= 12;
@@ -11737,9 +12041,35 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
+        const MONTHS_FULL: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        const DAYS_FULL: [&str; 7] = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ];
+        let weekday = serial_weekday_mon0(serial.max(1));
+        let total_secs = (n * 86_400.0).round() as i64;
         let mut out = String::new();
         let mut prev_was_hour = false;
-        for tok in &toks {
+        for (idx, tok) in toks.iter().enumerate() {
             match tok {
                 Tok::Lit(l) => {
                     if l.chars().any(|c| "0#".contains(c)) {
@@ -11748,31 +12078,77 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
                     out.push_str(l);
                 }
                 Tok::Code(code) => {
+                    // m is minutes after h/[h] or before s,
+                    // month otherwise (Excel's rule).
+                    let next_is_second = toks[idx + 1..]
+                        .iter()
+                        .find_map(|t| match t {
+                            Tok::Code(c) => Some(c.as_str()),
+                            Tok::Lit(_) => None,
+                        })
+                        .is_some_and(|c| c.starts_with('s') || c == "[s]" || c == "[ss]");
                     let c = code.chars().next().unwrap();
                     let len = code.len();
-                    match c {
-                        'y' if len >= 4 => out.push_str(&format!("{year:04}")),
-                        'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
-                        'd' if len >= 2 => out.push_str(&format!("{day:02}")),
-                        'd' => out.push_str(&day.to_string()),
-                        'h' if len >= 2 => out.push_str(&format!("{hour:02}")),
-                        'h' => out.push_str(&hour.to_string()),
-                        's' if len >= 2 => out.push_str(&format!("{second:02}")),
-                        's' => out.push_str(&second.to_string()),
-                        'm' if prev_was_hour => {
-                            if len >= 2 {
-                                out.push_str(&format!("{minute:02}"));
+                    match code.as_str() {
+                        "[h]" | "[hh]" => {
+                            let v = total_secs / 3600;
+                            if len == 4 {
+                                out.push_str(&format!("{v:02}"));
                             } else {
-                                out.push_str(&minute.to_string());
+                                out.push_str(&v.to_string());
                             }
                         }
-                        'm' if len >= 3 => out.push_str(MONTHS[(month.clamp(1, 12) - 1) as usize]),
-                        'm' if len == 2 => out.push_str(&format!("{month:02}")),
-                        'm' => out.push_str(&month.to_string()),
-                        'a' => out.push_str(if pm { "PM" } else { "AM" }),
-                        _ => return None,
+                        "[m]" | "[mm]" => {
+                            let v = total_secs / 60;
+                            if len == 4 {
+                                out.push_str(&format!("{v:02}"));
+                            } else {
+                                out.push_str(&v.to_string());
+                            }
+                        }
+                        "[s]" | "[ss]" => {
+                            let v = total_secs;
+                            if len == 4 {
+                                out.push_str(&format!("{v:02}"));
+                            } else {
+                                out.push_str(&v.to_string());
+                            }
+                        }
+                        "am/pm" => out.push_str(if pm { "PM" } else { "AM" }),
+                        "a/p" => out.push_str(if pm { "P" } else { "A" }),
+                        _ => match c {
+                            'y' if len >= 3 => out.push_str(&format!("{year:04}")),
+                            'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                            'd' if len >= 4 => out.push_str(DAYS_FULL[weekday]),
+                            'd' if len == 3 => out.push_str(DAYS[weekday]),
+                            'd' if len == 2 => out.push_str(&format!("{day:02}")),
+                            'd' => out.push_str(&day.to_string()),
+                            'h' if len >= 2 => out.push_str(&format!("{hour:02}")),
+                            'h' => out.push_str(&hour.to_string()),
+                            's' if len >= 2 => out.push_str(&format!("{second:02}")),
+                            's' => out.push_str(&second.to_string()),
+                            'm' if len < 3 && (prev_was_hour || next_is_second) => {
+                                if len == 2 {
+                                    out.push_str(&format!("{minute:02}"));
+                                } else {
+                                    out.push_str(&minute.to_string());
+                                }
+                            }
+                            'm' if len >= 5 => {
+                                out.push_str(&MONTHS[(month.clamp(1, 12) - 1) as usize][..1])
+                            }
+                            'm' if len == 4 => {
+                                out.push_str(MONTHS_FULL[(month.clamp(1, 12) - 1) as usize])
+                            }
+                            'm' if len == 3 => {
+                                out.push_str(MONTHS[(month.clamp(1, 12) - 1) as usize])
+                            }
+                            'm' if len == 2 => out.push_str(&format!("{month:02}")),
+                            'm' => out.push_str(&month.to_string()),
+                            _ => return None,
+                        },
                     }
-                    prev_was_hour = c == 'h';
+                    prev_was_hour = c == 'h' || code == "[h]" || code == "[hh]";
                 }
             }
         }
@@ -11812,7 +12188,11 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         }
         return Some(out);
     };
-    let core_end = sec_chars.iter().rposition(|c| "0#%".contains(*c))? + 1;
+    let mut core_end = sec_chars.iter().rposition(|c| "0#%".contains(*c))? + 1;
+    // Trailing scaling commas belong to the core.
+    while core_end < sec_chars.len() && sec_chars[core_end] == ',' {
+        core_end += 1;
+    }
     let unquote = |s: &[char]| -> String {
         let mut out = String::new();
         let mut j = 0usize;
@@ -11845,13 +12225,19 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         Some((a, b)) => (a, b),
         None => (core, ""),
     };
+    // Trailing commas scale by thousands each (#,##0, shows
+    // 1,234,567 as 1,235); they may sit after the fraction.
+    let scale_commas = int_pat.chars().rev().take_while(|c| *c == ',').count()
+        + frac_pat.chars().rev().take_while(|c| *c == ',').count();
+    let int_pat = int_pat.trim_end_matches(',');
+    let frac_pat = frac_pat.trim_end_matches(',');
     if frac_pat.contains(',') {
         return None;
     }
     let grouping = int_pat.contains(',');
     let int_zeros = int_pat.chars().filter(|c| *c == '0').count();
     let frac_digits = frac_pat.len();
-    let scaled = if percent { n * 100.0 } else { n };
+    let scaled = (if percent { n * 100.0 } else { n }) / 1000f64.powi(scale_commas as i32);
     let mut body = fixed_text(scaled, frac_digits as i32, grouping);
     // Honour mandatory integer zeros (e.g. 000.00) and trim
     // optional fraction zeros for '#' fraction digits.
@@ -12042,25 +12428,70 @@ fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
 }
 
 /// Does `pattern` (Excel wildcards: `*` any run, `?` one char,
-/// `~` escapes the next char) match a prefix of `text`?
-/// Case-insensitive, for SEARCH.
+/// `~` escapes `*`, `?` and `~`) match a prefix of `text`?
+/// Unicode case-insensitive, for SEARCH. Iterative greedy
+/// scan with star backtracking (like `wildcard_match`), so a
+/// hostile pattern such as `*a*a*a*...b` against a long run
+/// of `a`s cannot force exponential work or deep recursion.
+/// The text need not be consumed: exhausting the pattern is
+/// a match wherever the scan has reached.
 fn wildcard_prefix_match(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return true;
-        }
-        match p[0] {
-            '*' => (0..=t.len()).any(|skip| go(&p[1..], &t[skip..])),
-            '?' => !t.is_empty() && go(&p[1..], &t[1..]),
-            '~' if p.len() > 1 => {
-                !t.is_empty() && t[0].eq_ignore_ascii_case(&p[1]) && go(&p[2..], &t[1..])
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        AnyOne,
+        AnySeq,
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => toks.push(Tok::AnySeq),
+            '?' => toks.push(Tok::AnyOne),
+            '~' if matches!(chars.peek(), Some('*' | '?' | '~')) => {
+                toks.push(Tok::Lit(chars.next().unwrap()));
             }
-            c => !t.is_empty() && t[0].eq_ignore_ascii_case(&c) && go(&p[1..], &t[1..]),
+            c => toks.push(Tok::Lit(c)),
         }
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    go(&p, &t)
+    let pat: Vec<Tok> = toks
+        .into_iter()
+        .flat_map(|t| match t {
+            Tok::Lit(c) => c.to_lowercase().map(Tok::Lit).collect::<Vec<_>>(),
+            other => vec![other],
+        })
+        .collect();
+    let text: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut star_text) = (usize::MAX, 0usize);
+    loop {
+        if p == pat.len() {
+            return true;
+        }
+        match pat[p] {
+            Tok::AnySeq => {
+                star = p;
+                star_text = t;
+                p += 1;
+            }
+            Tok::AnyOne if t < text.len() => {
+                p += 1;
+                t += 1;
+            }
+            Tok::Lit(c) if t < text.len() && text[t] == c => {
+                p += 1;
+                t += 1;
+            }
+            _ => {
+                if star == usize::MAX || star_text >= text.len() {
+                    return false;
+                }
+                star_text += 1;
+                t = star_text;
+                p = star + 1;
+            }
+        }
+    }
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date
@@ -12150,7 +12581,18 @@ fn add_months_serial(serial: f64, months: i64, end_of_month: bool) -> Option<f64
         .checked_add(months)?;
     let ny = total.div_euclid(12);
     let nm = (total.rem_euclid(12) + 1) as u32;
-    let last = days_in_month(ny, nm);
+    // Before 1900 is #NUM!; without this guard the year
+    // would fall into DATE()'s 0..=1899-adds-1900 rule and
+    // silently land in the 37xx-38xx range. February 1900
+    // has Excel's fictitious 29th day (serial 60).
+    if ny < 1900 {
+        return None;
+    }
+    let last = if (ny, nm) == (1900, 2) {
+        29
+    } else {
+        days_in_month(ny, nm)
+    };
     let nd = if end_of_month { last } else { d.min(last) };
     let base = excel_date_serial(ny, nm as i64, nd as i64)?;
     Some(base as f64 + frac)
@@ -12333,7 +12775,7 @@ fn weeknum(serial: f64, ty: i64) -> Option<i64> {
 /// serials. Units Y, M, D, YM (months past whole years), YD
 /// (days past whole years), MD (days past whole months).
 fn datedif(start: f64, end: f64, unit: &str) -> Option<i64> {
-    if !start.is_finite() || !end.is_finite() || start < 1.0 || end < start {
+    if !start.is_finite() || !end.is_finite() || start < 1.0 || end.floor() < start.floor() {
         return None;
     }
     let (sy, sm, sd) = excel_serial_ymd(start.floor() as i64);
@@ -12366,42 +12808,90 @@ fn datedif(start: f64, end: f64, unit: &str) -> Option<i64> {
 }
 
 fn month_from_name(name: &str) -> Option<u32> {
-    let n = name.trim().to_ascii_lowercase();
-    [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ]
-    .iter()
-    .position(|&m| n.starts_with(m))
-    .map(|i| i as u32 + 1)
+    // Exact English month names or abbreviations only: a
+    // prefix rule would read "Marx" as March.
+    let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let month = match n.as_str() {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+    Some(month)
 }
 
-/// DATEVALUE core. Accepted, locale-independent forms:
-/// `YYYY-MM-DD`, `MM/DD/YYYY`, `DD-Mon-YYYY`, `Mon DD, YYYY`
-/// and `DD Mon YYYY` (month names English, any case). Anything
-/// else is #VALUE! rather than a locale guess.
-fn parse_datevalue(text: &str) -> Option<i64> {
+/// Serial for a validated calendar date: no overflow
+/// normalisation (DATEVALUE("2/30/2024") is #VALUE!, unlike
+/// DATE(2024,2,30)), years before 1900 refused, and Excel's
+/// fictitious 1900-02-29 kept as serial 60.
+fn strict_date_serial(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let last = if (year, month) == (1900, 2) {
+        29
+    } else {
+        days_in_month(year, month as u32) as i64
+    };
+    if !(1..=last).contains(&day) {
+        return None;
+    }
+    excel_date_serial(year, month, day)
+}
+
+/// Two-digit years use Excel's 1930-2029 window
+/// (00-29 -> 2000s, 30-99 -> 1900s).
+fn expand_year(year: i64) -> i64 {
+    if (0..=29).contains(&year) {
+        year + 2000
+    } else if (30..=99).contains(&year) {
+        year + 1900
+    } else {
+        year
+    }
+}
+
+/// DATEVALUE core, strict forms only (no time part):
+/// `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `DD-Mon-YYYY`,
+/// `Mon DD, YYYY` and `DD Mon YYYY` (month names English,
+/// any case). Locale is pinned: slash dates are month-first
+/// and anything else is #VALUE! rather than a locale guess.
+fn parse_datevalue_strict(text: &str) -> Option<i64> {
     let t = text.trim();
     let num = |s: &str| s.trim().parse::<i64>().ok();
-    // YYYY-MM-DD
+    // YYYY-MM-DD and DD-Mon-YYYY
     let parts: Vec<&str> = t.split('-').collect();
     if parts.len() == 3 {
-        if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
-            if parts[0].trim().len() == 4 {
-                return excel_date_serial(y, m, d);
+        if parts[0].trim().len() == 4 {
+            if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
+                return strict_date_serial(y, m, d);
             }
         }
-        // DD-Mon-YYYY
         if let (Some(d), Some(m), Some(y)) =
             (num(parts[0]), month_from_name(parts[1]), num(parts[2]))
         {
-            return excel_date_serial(y, m as i64, d);
+            return strict_date_serial(expand_year(y), m as i64, d);
         }
     }
-    // MM/DD/YYYY
+    // MM/DD/YYYY and YYYY/MM/DD
     let parts: Vec<&str> = t.split('/').collect();
     if parts.len() == 3 {
+        if parts[0].trim().len() == 4 {
+            if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
+                return strict_date_serial(y, m, d);
+            }
+        }
         if let (Some(m), Some(d), Some(y)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
-            return excel_date_serial(y, m, d);
+            return strict_date_serial(expand_year(y), m, d);
         }
     }
     // Mon DD, YYYY / DD Mon YYYY
@@ -12411,20 +12901,38 @@ fn parse_datevalue(text: &str) -> Option<i64> {
         if let (Some(m), Some(d), Some(y)) =
             (month_from_name(words[0]), num(words[1]), num(words[2]))
         {
-            return excel_date_serial(y, m as i64, d);
+            return strict_date_serial(expand_year(y), m as i64, d);
         }
         if let (Some(d), Some(m), Some(y)) =
             (num(words[0]), month_from_name(words[1]), num(words[2]))
         {
-            return excel_date_serial(y, m as i64, d);
+            return strict_date_serial(expand_year(y), m as i64, d);
         }
     }
     None
 }
 
-/// TIMEVALUE core: `HH:MM[:SS]` with optional AM/PM. A leading
-/// date part is not accepted (DATEVALUE+TIMEVALUE composes).
-fn parse_timevalue(text: &str) -> Option<f64> {
+/// DATEVALUE: strict date text, with a trailing time part
+/// ignored as in Excel (DATEVALUE("8/22/2008 6:35") is the
+/// date serial).
+fn parse_datevalue(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if let Some(serial) = parse_datevalue_strict(t) {
+        return Some(serial);
+    }
+    for (i, _) in t.match_indices(' ') {
+        if parse_timevalue_strict(&t[i + 1..]).is_some() {
+            if let Some(serial) = parse_datevalue_strict(&t[..i]) {
+                return Some(serial);
+            }
+        }
+    }
+    None
+}
+
+/// TIMEVALUE core, strict form only (no date part):
+/// `HH:MM[:SS[.fraction]]` with optional AM/PM.
+fn parse_timevalue_strict(text: &str) -> Option<f64> {
     let mut t = text.trim().to_ascii_uppercase();
     let mut pm: Option<bool> = None;
     for suffix in ["AM", "PM"] {
@@ -12440,12 +12948,12 @@ fn parse_timevalue(text: &str) -> Option<f64> {
     }
     let mut h: i64 = parts[0].trim().parse().ok()?;
     let m: i64 = parts[1].trim().parse().ok()?;
-    let sec: i64 = if parts.len() == 3 {
+    let sec: f64 = if parts.len() == 3 {
         parts[2].trim().parse().ok()?
     } else {
-        0
+        0.0
     };
-    if !(0..60).contains(&m) || !(0..60).contains(&sec) {
+    if !(0..60).contains(&m) || !(0.0..60.0).contains(&sec) {
         return None;
     }
     match pm {
@@ -12466,7 +12974,24 @@ fn parse_timevalue(text: &str) -> Option<f64> {
             }
         }
     }
-    Some((h * 3600 + m * 60 + sec) as f64 / 86_400.0)
+    Some((h as f64 * 3600.0 + m as f64 * 60.0 + sec) / 86_400.0)
+}
+
+/// TIMEVALUE: strict time text, with a leading date part
+/// ignored as in Excel (TIMEVALUE("22-Aug-2008 6:35 AM")).
+fn parse_timevalue(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(frac) = parse_timevalue_strict(t) {
+        return Some(frac);
+    }
+    for (i, _) in t.match_indices(' ') {
+        if parse_datevalue_strict(&t[..i]).is_some() {
+            if let Some(frac) = parse_timevalue_strict(&t[i + 1..]) {
+                return Some(frac);
+            }
+        }
+    }
+    None
 }
 
 fn civil_from_days_sheet(z: i64) -> (i64, u32, u32) {
@@ -16663,5 +17188,311 @@ mod tests {
             assert!(CellValue::Text(bad.into()).as_number().is_err(), "{bad}");
         }
         assert_eq!(CellValue::Text("1.5".into()).as_number().unwrap(), 1.5);
+    }
+
+    // ---- Issue #848: text/date formula corpus ----
+    // Reference behaviour is Microsoft Excel's documented
+    // function semantics (support.microsoft.com function
+    // reference) unless a case is marked as a pinned
+    // divergence. Locale is pinned to en-US / ISO forms:
+    // DATEVALUE("13/01/2024") is #VALUE! here, not a
+    // day-first guess. String indexing counts Unicode scalar
+    // values, not UTF-16 code units (Excel) and not grapheme
+    // clusters: LEN of an astral character is 1 here where
+    // Excel says 2, and a combining mark counts separately
+    // in both. That divergence is deliberate (a scalar can
+    // never split a surrogate pair) and listed in GAPS.md.
+    fn corpus(cases: &[(&str, CellValue)]) {
+        for (formula, expected) in cases {
+            let mut s = Sheet::new("t");
+            s.set(CellAddr::new(0, 0), *formula);
+            assert_eq!(&val(&s, "A1"), expected, "{formula}");
+        }
+    }
+    fn txt(s: &str) -> CellValue {
+        CellValue::Text(s.into())
+    }
+    fn err(s: &str) -> CellValue {
+        CellValue::Error(s.into())
+    }
+
+    #[test]
+    fn issue848_text_function_corpus() {
+        corpus(&[
+            // LEFT/RIGHT/MID/LEN (Excel LEFT/RIGHT/MID/LEN docs:
+            // counts truncate, negative counts and MID start
+            // below 1 are #VALUE!, overlong counts clamp).
+            ("=LEFT(\"harbor\")", txt("h")),
+            ("=LEFT(\"harbor\",0)", txt("")),
+            ("=LEFT(\"harbor\",99)", txt("harbor")),
+            ("=LEFT(\"abc\",-1)", err("#VALUE!")),
+            ("=LEFT(\"abc\",1.9)", txt("a")),
+            ("=RIGHT(\"harbor\",2)", txt("or")),
+            ("=RIGHT(\"abc\",-1)", err("#VALUE!")),
+            ("=RIGHT(\"abc\",0)", txt("")),
+            ("=MID(\"harbor\",2,3)", txt("arb")),
+            ("=MID(\"abc\",5,2)", txt("")),
+            ("=MID(\"abc\",0,2)", err("#VALUE!")),
+            ("=MID(\"abc\",2,-1)", err("#VALUE!")),
+            ("=MID(\"abc\",2.9,1.9)", txt("b")),
+            // Unicode scalar semantics (pinned divergence, see
+            // header): combining mark counts, astral is one.
+            ("=LEN(\"e\u{301}\")", CellValue::Number(2.0)),
+            ("=LEFT(\"e\u{301}\",1)", txt("e")),
+            ("=LEN(\"\u{1f600}x\")", CellValue::Number(2.0)),
+            ("=MID(\"a\u{1f600}b\",2,1)", txt("\u{1f600}")),
+            ("=LEN(\"\")", CellValue::Number(0.0)),
+            ("=LEN(12345)", CellValue::Number(5.0)),
+            ("=LEN(TRUE)", CellValue::Number(4.0)),
+            // UPPER/LOWER/PROPER/TRIM (Excel docs; TRIM removes
+            // only the ASCII space character, collapsing runs).
+            ("=UPPER(\"stra\u{df}e\")", txt("STRASSE")),
+            ("=LOWER(\"ABC\")", txt("abc")),
+            ("=PROPER(\"they're bill\")", txt("They'Re Bill")),
+            ("=PROPER(\"2-way street\")", txt("2-Way Street")),
+            ("=PROPER(\"e.e. cummings\")", txt("E.E. Cummings")),
+            ("=TRIM(\"  a   b  c \")", txt("a b c")),
+            ("=TRIM(\"\u{a0}a\u{a0}\")", txt("\u{a0}a\u{a0}")),
+            ("=UPPER(1/0)", err("#DIV/0!")),
+            // SUBSTITUTE/REPLACE/REPT (Excel docs examples and
+            // the 32,767-character cell limit).
+            ("=SUBSTITUTE(\"aaa\",\"aa\",\"b\")", txt("ba")),
+            ("=SUBSTITUTE(\"a-a-a\",\"a\",\"x\",0)", err("#VALUE!")),
+            ("=SUBSTITUTE(\"abc\",\"\",\"x\")", txt("abc")),
+            ("=SUBSTITUTE(\"abc\",\"z\",\"x\",5)", txt("abc")),
+            (
+                "=SUBSTITUTE(REPT(\"a\",20000),\"a\",REPT(\"b\",100))",
+                err("#VALUE!"),
+            ),
+            ("=REPLACE(\"abcdefghijk\",6,5,\"*\")", txt("abcde*k")),
+            ("=REPLACE(\"2009\",3,2,\"10\")", txt("2010")),
+            ("=REPLACE(\"abc\",5,2,\"x\")", txt("abcx")),
+            ("=REPLACE(\"abc\",2,0,\"x\")", txt("axbc")),
+            ("=REPLACE(\"abc\",0,1,\"x\")", err("#VALUE!")),
+            ("=REPLACE(\"abc\",2,-1,\"x\")", err("#VALUE!")),
+            ("=REPLACE(\"a\u{1f600}c\",2,1,\"b\")", txt("abc")),
+            ("=REPT(\"ab\",0)", txt("")),
+            ("=REPT(\"ab\",2.9)", txt("abab")),
+            ("=REPT(\"ab\",-1)", err("#VALUE!")),
+            ("=LEN(REPT(\"x\",32767))", CellValue::Number(32767.0)),
+            ("=REPT(\"x\",32768)", err("#VALUE!")),
+            ("=REPT(\"\",1000000000)", txt("")),
+            // FIND/SEARCH (Excel docs: FIND case-sensitive and
+            // literal, SEARCH case-insensitive with * ? ~;
+            // start truncates, start past the end is #VALUE!).
+            ("=FIND(\"b\",\"abcabc\",3)", CellValue::Number(5.0)),
+            ("=FIND(\"B\",\"abc\")", err("#VALUE!")),
+            ("=FIND(\"\",\"abc\")", CellValue::Number(1.0)),
+            ("=FIND(\"\",\"abc\",2)", CellValue::Number(2.0)),
+            ("=FIND(\"a\",\"abc\",4)", err("#VALUE!")),
+            ("=FIND(\"a\",\"abc\",0)", err("#VALUE!")),
+            ("=FIND(\"b\",\"abc\",1.9)", CellValue::Number(2.0)),
+            ("=SEARCH(\"B\",\"abc\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"b?d\",\"abcd\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"a*c\",\"abcabc\")", CellValue::Number(1.0)),
+            ("=SEARCH(\"~*\",\"a*b\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"~?\",\"a?b\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"~~\",\"a~b\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"\u{c4}\",\"x\u{e4}y\")", CellValue::Number(2.0)),
+            ("=SEARCH(\"*\",\"\")", CellValue::Number(1.0)),
+            ("=SEARCH(\"?\",\"\")", err("#VALUE!")),
+            ("=SEARCH(\"z\",\"abc\")", err("#VALUE!")),
+            ("=SEARCH(\"*a*a*a*a*a*b\",REPT(\"a\",45))", err("#VALUE!")),
+            // VALUE (Excel docs: recognises number, currency,
+            // percent, date and time text).
+            ("=VALUE(\"$1,000\")", CellValue::Number(1000.0)),
+            ("=VALUE(\" -$2,500.50 \")", CellValue::Number(-2500.5)),
+            ("=VALUE(\"1e3\")", CellValue::Number(1000.0)),
+            ("=VALUE(\".5\")", CellValue::Number(0.5)),
+            ("=VALUE(\"50%\")", CellValue::Number(0.5)),
+            ("=VALUE(\"(1,234)\")", CellValue::Number(-1234.0)),
+            ("=VALUE(\"\")", err("#VALUE!")),
+            ("=VALUE(\"abc\")", err("#VALUE!")),
+            ("=VALUE(\"16:48:00\")", CellValue::Number(0.7)),
+            ("=VALUE(\"1/1/2024\")", CellValue::Number(45292.0)),
+            ("=VALUE(\"12:00 PM\")", CellValue::Number(0.5)),
+            ("=VALUE(TRUE)", err("#VALUE!")),
+            ("=VALUE(5)", CellValue::Number(5.0)),
+            // CHAR/CODE/UNICHAR/UNICODE (Excel docs; CODE is
+            // the ANSI/Latin-1 subset, UNICODE is scalar).
+            ("=CODE(\"A\")", CellValue::Number(65.0)),
+            ("=LEN(CHAR(10))", CellValue::Number(1.0)),
+            ("=UNICHAR(128512)", txt("\u{1f600}")),
+            ("=UNICODE(\"\u{1f600}x\")", CellValue::Number(128512.0)),
+            ("=UNICHAR(0)", err("#VALUE!")),
+            ("=UNICHAR(1114112)", err("#VALUE!")),
+            ("=UNICODE(\"\")", err("#VALUE!")),
+            ("=LEFT(1/0,2)", err("#DIV/0!")),
+        ]);
+    }
+
+    #[test]
+    fn issue848_date_function_corpus() {
+        corpus(&[
+            // DATEVALUE (Excel docs; invalid calendar dates are
+            // #VALUE!, two-digit years use the 1930-2029
+            // window, a trailing time part is ignored, and
+            // Excel's fictitious 1900-02-29 is serial 60).
+            ("=DATEVALUE(\"2024-02-29\")", CellValue::Number(45351.0)),
+            ("=DATEVALUE(\"2023-02-29\")", err("#VALUE!")),
+            ("=DATEVALUE(\"2/30/2024\")", err("#VALUE!")),
+            ("=DATEVALUE(\"13/01/2024\")", err("#VALUE!")),
+            (
+                "=DATEVALUE(\"1/1/29\")-DATE(2029,1,1)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"1/1/30\")-DATE(1930,1,1)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"22-Aug-2008\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"August 22, 2008\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"22 August 2008\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEVALUE(\"8/22/2008 6:35\")-DATE(2008,8,22)",
+                CellValue::Number(0.0),
+            ),
+            ("=DATEVALUE(\"2/29/1900\")", CellValue::Number(60.0)),
+            ("=DATEVALUE(\"12/31/1899\")", err("#VALUE!")),
+            ("=DATEVALUE(\"\")", err("#VALUE!")),
+            ("=DATEVALUE(\"Marx 1, 2024\")", err("#VALUE!")),
+            ("=DATEVALUE(1/0)", err("#DIV/0!")),
+            // TIMEVALUE (Excel docs; a leading date part is
+            // ignored, fractional seconds count).
+            (
+                "=ROUND(TIMEVALUE(\"6:35 PM\")-TIME(18,35,0),9)",
+                CellValue::Number(0.0),
+            ),
+            ("=TIMEVALUE(\"12:00 AM\")", CellValue::Number(0.0)),
+            ("=TIMEVALUE(\"12:00 PM\")", CellValue::Number(0.5)),
+            ("=TIMEVALUE(\"23:59:60\")", err("#VALUE!")),
+            ("=TIMEVALUE(\"25:00\")", err("#VALUE!")),
+            ("=TIMEVALUE(\"6:75\")", err("#VALUE!")),
+            (
+                "=ROUND(TIMEVALUE(\"0:00:00.5\")*86400,6)",
+                CellValue::Number(0.5),
+            ),
+            (
+                "=ROUND(TIMEVALUE(\"22-Aug-2008 6:35 AM\")-TIME(6,35,0),9)",
+                CellValue::Number(0.0),
+            ),
+            ("=TIMEVALUE(\"\")", err("#VALUE!")),
+            // EDATE/EOMONTH (Excel docs: month-end clamping,
+            // time fraction preserved, before 1900 is #NUM!;
+            // Feb 1900 ends at the fictitious serial 60).
+            (
+                "=EDATE(DATE(2024,1,31),1)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EDATE(DATE(2024,3,31),-1)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EOMONTH(DATE(2024,2,3),0)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            ("=EOMONTH(DATE(1900,2,1),0)", CellValue::Number(60.0)),
+            ("=EDATE(DATE(1900,1,31),1)", CellValue::Number(60.0)),
+            ("=EDATE(DATE(1900,1,15),-1)", err("#NUM!")),
+            (
+                "=EDATE(\"2024-01-31\",1)-DATE(2024,2,29)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EDATE(DATE(2024,1,15),1.9)-DATE(2024,2,15)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=EOMONTH(DATE(2024,1,31),-1)-DATE(2023,12,31)",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=ROUND(EDATE(DATE(2024,1,31)+0.5,1)-DATE(2024,2,29),9)",
+                CellValue::Number(0.5),
+            ),
+            // DATEDIF (Excel docs: complete units; invalid
+            // unit or end before start is #NUM!). Month-end
+            // clamping matches EDATE: Jan 31 -> Feb 29 is one
+            // complete month, Feb 29 -> Feb 28 one year.
+            (
+                "=DATEDIF(DATE(2020,2,29),DATE(2021,2,28),\"Y\")",
+                CellValue::Number(1.0),
+            ),
+            (
+                "=DATEDIF(DATE(2024,1,31),DATE(2024,3,30),\"MD\")",
+                CellValue::Number(30.0),
+            ),
+            (
+                "=DATEDIF(DATE(2024,1,1),DATE(2024,1,1),\"D\")",
+                CellValue::Number(0.0),
+            ),
+            (
+                "=DATEDIF(\"2020-01-15\",\"2024-03-20\",\"y\")",
+                CellValue::Number(4.0),
+            ),
+            (
+                "=DATEDIF(DATE(2020,1,1),DATE(2024,1,1),\"W\")",
+                err("#NUM!"),
+            ),
+            (
+                "=DATEDIF(DATE(2024,1,1),DATE(2020,1,1),\"Y\")",
+                err("#NUM!"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn issue848_text_format_corpus() {
+        corpus(&[
+            // TEXT date/time codes (Excel number-format docs:
+            // ddd/dddd weekday, mmm/mmmm/mmmmm month, m after
+            // h or before s is minutes, A/P, elapsed [h]/[m]/[s]).
+            (
+                "=TEXT(DATE(2026,12,18),\"dddd, mmmm d, yyyy\")",
+                txt("Friday, December 18, 2026"),
+            ),
+            ("=TEXT(DATE(2026,12,18),\"ddd mmm\")", txt("Fri Dec")),
+            ("=TEXT(DATE(2026,12,18),\"mmmmm\")", txt("D")),
+            ("=TEXT(TIME(0,5,30),\"mm:ss\")", txt("05:30")),
+            ("=TEXT(TIME(13,5,0),\"h:mm A/P\")", txt("1:05 P")),
+            ("=TEXT(1.5,\"[h]:mm\")", txt("36:00")),
+            ("=TEXT(1.5,\"[m]\")", txt("2160")),
+            ("=TEXT(0.5,\"[s]\")", txt("43200")),
+            ("=TEXT(DATE(1900,2,29),\"yyyy-mm-dd\")", txt("1900-02-29")),
+            // TEXT numeric codes: scientific, trailing-comma
+            // scaling, conditionals, colour codes (ignored),
+            // sections, General.
+            ("=TEXT(12345,\"0.00E+00\")", txt("1.23E+04")),
+            ("=TEXT(0.000123,\"0.0E+00\")", txt("1.2E-04")),
+            ("=TEXT(1234567,\"#,##0,\")", txt("1,235")),
+            ("=TEXT(1234567890,\"#,##0,,\")", txt("1,235")),
+            (
+                "=TEXT(150,\"[>100]\"\"big\"\" 0;[<=100]\"\"small\"\" 0\")",
+                txt("big 150"),
+            ),
+            (
+                "=TEXT(50,\"[>100]\"\"big\"\" 0;[<=100]\"\"small\"\" 0\")",
+                txt("small 50"),
+            ),
+            ("=TEXT(-5,\"[Red]0\")", txt("-5")),
+            ("=TEXT(5,\"[Blue]0.0\")", txt("5.0")),
+            ("=TEXT(0.5,\"0%\")", txt("50%")),
+            ("=TEXT(-0.5,\"0%;(0%)\")", txt("(50%)")),
+            ("=TEXT(5,\"General\")", txt("5")),
+            ("=TEXT(5,\"\"\"x\"\"\")", txt("x")),
+            ("=TEXT(\"abc\",\"0.00\")", txt("abc")),
+            ("=TEXT(TRUE,\"0\")", txt("TRUE")),
+            ("=TEXT(1/0,\"0\")", err("#DIV/0!")),
+        ]);
     }
 }
