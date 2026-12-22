@@ -56,6 +56,13 @@ pub fn now_unix() -> i64 {
 
 pub mod charset_mb;
 mod charset_mb_tables;
+pub mod imap_access;
+pub use imap_access::{
+    parse_append_limit, parse_binary_section, parse_extended_status_line, parse_imap_date_time,
+    parse_message_meta, parse_multi_appenduid, preview_param, valid_object_id,
+    validate_catenate_parts, validate_catenate_url, AppendLimit, BinarySection, CatenatePart,
+    ExtendedFolderStatus, MessageMeta, MultiAppendResult,
+};
 pub mod pop3;
 pub use pop3::{
     plan_pop3_download, Pop3AuthMethod, Pop3Capabilities, Pop3Client, Pop3Downloaded,
