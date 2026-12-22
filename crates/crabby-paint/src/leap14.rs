@@ -2017,6 +2017,15 @@ pub fn telea_inpaint(canvas: &Canvas, hole: &[bool], radius: u32) -> Option<Canv
         return Some(canvas.clone());
     }
     let radius = radius.clamp(1, MAX_TELEA_RADIUS) as i32;
+    // Charge hole pixels x window area (proof round 8):
+    // only the canvas pixel cap applied, so a 2048x2048
+    // all-hole canvas at radius 32 scanned ~1.8e10
+    // neighbours (with a gradient evaluation each).
+    let hole_count = hole.iter().filter(|&&v| v).count() as u64;
+    let side = (2 * radius + 1) as u64;
+    if hole_count.saturating_mul(side).saturating_mul(side) > 536_870_912 {
+        return None;
+    }
     let time = fast_marching_times(canvas.width, canvas.height, hole)?;
     // Fill order: increasing arrival time.
     let mut order: Vec<usize> = (0..n).filter(|&i| hole[i]).collect();

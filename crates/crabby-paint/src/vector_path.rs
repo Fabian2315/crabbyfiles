@@ -611,6 +611,14 @@ pub fn clip_polygon_convex(subject: &[(f32, f32)], clip: &[(f32, f32)]) -> Vec<(
     if subject.len() < 3 || clip.len() < 3 {
         return Vec::new();
     }
+    // Charge clip x subject (proof round 8): neither
+    // length was capped, and a subject wholly inside the
+    // clip never grows the output, so the output cap
+    // never fired while ~4.3B side tests ran.
+    const MAX_CLIP_WORK: u64 = 16_777_216;
+    if (subject.len() as u64).saturating_mul(clip.len() as u64) > MAX_CLIP_WORK {
+        return Vec::new();
+    }
     if !subject.iter().chain(clip).all(|p| finite_pt(*p)) {
         return Vec::new();
     }

@@ -283,10 +283,17 @@ fn step_boids_inner(flock: &mut BoidFlock, spec: &BoidSpec) {
                     sep.0 -= dx / d2; // inverse-square repulsion
                     sep.1 -= dy / d2;
                 } else {
-                    // Coincident boids: deterministic pseudo-direction.
+                    // Coincident boids: deterministic
+                    // pseudo-direction. Denominator floored
+                    // (proof round 8): a MIN_POSITIVE
+                    // separation radius times a large
+                    // weight overflowed accel to inf, and
+                    // the speed clamp turned inf into NaN
+                    // velocities returned as Some.
                     let angle = 2.399_963 * (i * n + j) as f64;
-                    sep.0 += angle.cos() / spec.separation_radius;
-                    sep.1 += angle.sin() / spec.separation_radius;
+                    let push = 1.0 / spec.separation_radius.max(1e-6);
+                    sep.0 += angle.cos() * push;
+                    sep.1 += angle.sin() * push;
                 }
             }
         }
@@ -318,12 +325,22 @@ fn step_boids_inner(flock: &mut BoidFlock, spec: &BoidSpec) {
             a.0 += steer(xi, w);
             a.1 += steer(yi, h);
         }
-        accel[i] = a;
+        // Never let a non-finite acceleration reach the
+        // integrator (inverse-square separation at tiny
+        // distances can still overflow with max weight).
+        accel[i] = (
+            if a.0.is_finite() { a.0 } else { 0.0 },
+            if a.1.is_finite() { a.1 } else { 0.0 },
+        );
     }
     for i in 0..n {
         let (mut vx, mut vy) = flock.velocities[i];
         vx += accel[i].0 * spec.dt;
         vy += accel[i].1 * spec.dt;
+        if !vx.is_finite() || !vy.is_finite() {
+            vx = 0.0;
+            vy = 0.0;
+        }
         let speed = vx.hypot(vy);
         if speed > spec.max_speed {
             vx *= spec.max_speed / speed;
@@ -379,7 +396,7 @@ pub fn simulate_boids(spec: &BoidSpec, seed: u64) -> Option<BoidFlock> {
     for _ in 0..spec.steps {
         step_boids_inner(&mut flock, spec);
     }
-    Some(flock)
+    flock.validate().then_some(flock)
 }
 
 /// Advance a caller flock by one step. Both inputs are
@@ -395,7 +412,7 @@ pub fn step_boids(flock: &BoidFlock, spec: &BoidSpec) -> Option<BoidFlock> {
     }
     let mut next = flock.clone();
     step_boids_inner(&mut next, spec);
-    Some(next)
+    next.validate().then_some(next)
 }
 
 /// Flock summary: `polarisation` is |mean unit velocity| in

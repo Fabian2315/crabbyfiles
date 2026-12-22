@@ -314,7 +314,6 @@ fn wrap_greedy_limit(
     limit: usize,
 ) -> Vec<LineBox> {
     let opts = opts.sanitised();
-    let space = space_width(&opts, advance);
     let mut lines = Vec::new();
     for (words, _is_last, base) in prepare_words(text, &opts, advance) {
         if words.is_empty() {
@@ -327,55 +326,72 @@ fn wrap_greedy_limit(
             });
             continue;
         }
-        let mut current: Vec<&Word> = Vec::new();
-        let mut current_width = 0f32;
-        let flush = |lines: &mut Vec<LineBox>, current: &mut Vec<&Word>, paragraph_end: bool| {
-            if current.is_empty() {
-                return;
-            }
-            let owned: Vec<Word> = current
-                .iter()
-                .map(|w| Word {
-                    text: w.text.clone(),
-                    width: w.width,
-                    start_char: w.start_char,
-                    split: w.split,
-                })
-                .collect();
-            let (text, width) = join_line(&owned, &opts, advance);
-            lines.push(LineBox {
-                text,
-                width,
-                start_char: owned[0].start_char,
-                paragraph_end,
-                split_fragment: owned.iter().any(|w| w.split),
-            });
-            current.clear();
-        };
-        for word in &words {
-            let added = if current.is_empty() {
-                word.width
-            } else {
-                space + word.width
-            };
-            if !current.is_empty() && current_width + added > opts.max_width {
-                flush(&mut lines, &mut current, false);
-                current_width = word.width;
-            } else {
-                current_width += added;
-            }
-            current.push(word);
-            if lines.len() >= limit {
-                return lines;
-            }
-        }
-        flush(&mut lines, &mut current, true);
+        greedy_words(&words, &opts, advance, limit, &mut lines);
         if lines.len() >= limit {
             break;
         }
     }
     lines.truncate(limit);
     lines
+}
+
+/// Greedy-wrap one paragraph's prepared words, preserving
+/// each word's source `start_char` and split flag. Shared
+/// by [`wrap_greedy`] and the over-cap fallback in
+/// [`wrap_optimal`]: re-joining the words into a fresh
+/// string for the fallback restarted offsets at 0 and
+/// invented spaces between split-word fragments.
+fn greedy_words(
+    words: &[Word],
+    opts: &WrapOptions,
+    advance: &dyn Fn(char) -> f32,
+    limit: usize,
+    lines: &mut Vec<LineBox>,
+) {
+    let space = space_width(opts, advance);
+    let mut current: Vec<&Word> = Vec::new();
+    let mut current_width = 0f32;
+    let flush = |lines: &mut Vec<LineBox>, current: &mut Vec<&Word>, paragraph_end: bool| {
+        if current.is_empty() {
+            return;
+        }
+        let owned: Vec<Word> = current
+            .iter()
+            .map(|w| Word {
+                text: w.text.clone(),
+                width: w.width,
+                start_char: w.start_char,
+                split: w.split,
+            })
+            .collect();
+        let (text, width) = join_line(&owned, opts, advance);
+        lines.push(LineBox {
+            text,
+            width,
+            start_char: owned[0].start_char,
+            paragraph_end,
+            split_fragment: owned.iter().any(|w| w.split),
+        });
+        current.clear();
+    };
+    for word in words {
+        let added = if current.is_empty() {
+            word.width
+        } else {
+            space + word.width
+        };
+        if !current.is_empty() && current_width + added > opts.max_width {
+            flush(lines, &mut current, false);
+            current_width = word.width;
+        } else {
+            current_width += added;
+        }
+        current.push(word);
+        if lines.len() >= limit {
+            return;
+        }
+    }
+    flush(lines, &mut current, true);
 }
 
 /// Optimal word wrap: dynamic programming minimising the
@@ -411,13 +427,13 @@ fn wrap_optimal_limit(
             continue;
         }
         if words.len() > MAX_LAYOUT_WORDS {
-            // Greedy fallback for the whole paragraph.
-            let joined = words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            lines.extend(wrap_greedy_limit(&joined, opts, advance, limit));
+            // Greedy fallback for the whole paragraph, over
+            // the prepared words so source offsets and
+            // split fragments survive.
+            greedy_words(&words, &opts, advance, limit, &mut lines);
+            if lines.len() >= limit {
+                break;
+            }
             continue;
         }
         let n = words.len();

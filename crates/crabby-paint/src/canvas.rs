@@ -327,9 +327,9 @@ impl Histogram {
     /// Lowest/highest luma bin with any counted pixel, or
     /// `None` when nothing was counted.
     pub fn luma_range(&self) -> Option<(u8, u8)> {
-        if self.counted == 0 {
-            return None;
-        }
+        // Derive from the bins, not the pub `counted` field:
+        // a forged histogram (counted disagreeing with the
+        // bins) must not hide or invent a range.
         let lo = self.luma.iter().position(|&c| c > 0)? as u8;
         let hi = 255 - self.luma.iter().rev().position(|&c| c > 0)? as u8;
         Some((lo, hi))
@@ -337,7 +337,11 @@ impl Histogram {
 
     /// Mean luma of counted pixels (0.0 when none).
     pub fn mean_luma(&self) -> f32 {
-        if self.counted == 0 {
+        // Denominator is the bin total, not the pub
+        // `counted` field: counted=1 beside a full 255 bin
+        // reported a mean luma near 1e9.
+        let total: u64 = self.luma.iter().map(|&c| c as u64).sum();
+        if total == 0 {
             return 0.0;
         }
         let sum: u64 = self
@@ -346,7 +350,7 @@ impl Histogram {
             .enumerate()
             .map(|(i, &c)| i as u64 * c as u64)
             .sum();
-        sum as f32 / self.counted as f32
+        sum as f32 / total as f32
     }
 }
 
@@ -732,17 +736,21 @@ impl Canvas {
         let width = width.clamp(1, MAX_CANVAS_DIM);
         let height = height.clamp(1, MAX_CANVAS_DIM);
         let mut next = Canvas::new(width, height, background);
-        for y in 0..self.height as i32 {
-            let dy = y + offset_y;
-            if dy < 0 || dy >= height as i32 {
+        // Iterate the destination and map back, in i64:
+        // iterating forged source dims (pub fields, e.g.
+        // 2e9 x 8192 over an empty buffer) hung for
+        // ~1e13 iterations despite the clamped destination.
+        for dy in 0..height as i64 {
+            let y = dy - offset_y as i64;
+            if y < 0 || y >= self.height as i64 {
                 continue;
             }
-            for x in 0..self.width as i32 {
-                let dx = x + offset_x;
-                if dx < 0 || dx >= width as i32 {
+            for dx in 0..width as i64 {
+                let x = dx - offset_x as i64;
+                if x < 0 || x >= self.width as i64 {
                     continue;
                 }
-                if let Some(src) = self.get(x, y) {
+                if let Some(src) = self.get(x as i32, y as i32) {
                     next.pixels[(dy as u32 * width + dx as u32) as usize] = src;
                 }
             }

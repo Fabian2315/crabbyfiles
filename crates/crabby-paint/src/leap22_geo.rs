@@ -932,42 +932,55 @@ pub struct Circle22 {
 }
 
 fn circle_from2(a: (f32, f32), b: (f32, f32)) -> Circle22 {
+    // f64 midpoint/radius: at a 1e6 offset f32 spacing is
+    // 0.0625 and squared terms cancel catastrophically
+    // (proof round 8).
+    let (ax, ay) = (a.0 as f64, a.1 as f64);
+    let (bx, by) = (b.0 as f64, b.1 as f64);
     Circle22 {
-        center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
-        radius: (((a.0 - b.0) / 2.0).powi(2) + ((a.1 - b.1) / 2.0).powi(2)).sqrt(),
+        center: (((ax + bx) / 2.0) as f32, ((ay + by) / 2.0) as f32),
+        radius: (((ax - bx) / 2.0).powi(2) + ((ay - by) / 2.0).powi(2)).sqrt() as f32,
     }
 }
 
 fn circle_from3(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Circle22 {
-    // Circumcircle; for obtuse triangles the MEC of the three
-    // is the diameter circle of the longest side, which the
-    // incremental algorithm's boundary checks still accept
-    // because all three points are inside it. Returning the
-    // circumcircle unconditionally is the standard Welzl
-    // boundary case when the points are known to be on the
-    // boundary; to stay safe for obtuse sets we take the
-    // smaller of the circumcircle and the longest-side
-    // diameter circle that contains all three.
-    let d = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+    // Circumcircle in f64 relative to `a` as local origin
+    // (proof round 8): the f32 a^2+b^2 form cancelled to
+    // garbage at large offsets -- a unit triangle at
+    // (1e6, 1e6) returned radius 0 / a circle 1e5x too
+    // large. For obtuse triangles the MEC of the three
+    // is the diameter circle of the longest side, so
+    // take the smaller containing candidate.
+    let (ax, ay) = (a.0 as f64, a.1 as f64);
+    let (bx, by) = (b.0 as f64 - ax, b.1 as f64 - ay);
+    let (cx, cy) = (c.0 as f64 - ax, c.1 as f64 - ay);
+    let d = 2.0 * (bx * cy - by * cx);
     let mut best: Option<Circle22> = None;
-    let mut consider = |circ: Circle22| {
-        let contains = [a, b, c].iter().all(|p| {
-            ((p.0 - circ.center.0).powi(2) + (p.1 - circ.center.1).powi(2)).sqrt()
-                <= circ.radius + 1e-4
-        });
-        if contains && best.is_none_or(|cur| circ.radius < cur.radius) {
+    let mut consider = |mut circ: Circle22| {
+        // The f32 centre rounds by up to half a spacing
+        // (0.03 at 1e6), so a radius computed from the
+        // exact centre may not contain the points from
+        // the stored centre; enlarge to cover them.
+        let needed = [a, b, c]
+            .iter()
+            .map(|p| {
+                let dx = p.0 as f64 - circ.center.0 as f64;
+                let dy = p.1 as f64 - circ.center.1 as f64;
+                (dx * dx + dy * dy).sqrt()
+            })
+            .fold(0.0f64, f64::max);
+        circ.radius = circ.radius.max(needed as f32);
+        if best.is_none_or(|cur| circ.radius < cur.radius) {
             best = Some(circ);
         }
     };
     if d.abs() > 1e-12 {
-        let a2 = a.0 * a.0 + a.1 * a.1;
-        let b2 = b.0 * b.0 + b.1 * b.1;
-        let c2 = c.0 * c.0 + c.1 * c.1;
-        let center = (
-            (a2 * (b.1 - c.1) + b2 * (c.1 - a.1) + c2 * (a.1 - b.1)) / d,
-            (a2 * (c.0 - b.0) + b2 * (a.0 - c.0) + c2 * (b.0 - a.0)) / d,
-        );
-        let radius = ((a.0 - center.0).powi(2) + (a.1 - center.1).powi(2)).sqrt();
+        let b2 = bx * bx + by * by;
+        let c2 = cx * cx + cy * cy;
+        let ux = (cy * b2 - by * c2) / d;
+        let uy = (bx * c2 - cx * b2) / d;
+        let center = ((ax + ux) as f32, (ay + uy) as f32);
+        let radius = (ux * ux + uy * uy).sqrt() as f32;
         consider(Circle22 { center, radius });
     }
     consider(circle_from2(a, b));
@@ -980,7 +993,9 @@ fn circle_from3(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> Circle22 {
 }
 
 fn inside(circ: &Circle22, p: (f32, f32)) -> bool {
-    ((p.0 - circ.center.0).powi(2) + (p.1 - circ.center.1).powi(2)).sqrt() <= circ.radius + 1e-5
+    let dx = p.0 as f64 - circ.center.0 as f64;
+    let dy = p.1 as f64 - circ.center.1 as f64;
+    (dx * dx + dy * dy).sqrt() <= circ.radius as f64 + 1e-5
 }
 
 /// Minimum enclosing circle of a point set (Welzl's

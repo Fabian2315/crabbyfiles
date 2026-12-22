@@ -1262,6 +1262,26 @@ pub fn gabor_bank_report(
     {
         return None;
     }
+    // Charge the bank total (proof round 8): each
+    // convolution was capped at 2e9 taps, but 8 scales x
+    // 16 orientations x 2 convolutions ran ~5e11 taps
+    // with no total. Kernel side depends only on
+    // wavelength, so price the bank before running it.
+    let mut total_taps = 0u64;
+    for &wl in wavelengths {
+        let kernel = gabor_kernel(wl, 0.0, 1.0, 0.5)?;
+        let side = kernel.side as u64;
+        total_taps = total_taps.saturating_add(
+            (n as u64)
+                .saturating_mul(side)
+                .saturating_mul(side)
+                .saturating_mul(2)
+                .saturating_mul(orientations as u64),
+        );
+        if total_taps > 2_000_000_000 {
+            return None;
+        }
+    }
     let mut energies = Vec::new();
     for &wl in wavelengths {
         for o in 0..orientations {

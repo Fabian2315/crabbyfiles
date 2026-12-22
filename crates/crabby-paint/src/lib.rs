@@ -318,6 +318,7 @@ pub mod proof4;
 pub mod proof5;
 pub mod proof6;
 pub mod proof7;
+pub mod proof8;
 pub mod pyramid;
 pub mod quantize;
 pub mod raster;
@@ -360,7 +361,7 @@ pub use imaging::{
 };
 pub use paint_ops::{
     gradient_color, gradient_fill, gradient_fill_ex, stroke_dynamic, BrushDynamics, GradientKind,
-    GradientRepeat, Stabilizer, StrokePoint, MAX_STROKE_STAMPS,
+    GradientRepeat, Stabilizer, StrokePoint, MAX_STROKE_STAMPS, MAX_STROKE_WORK,
 };
 pub use palette::{
     color_distance, extract_palette, format_hex_color, format_hex_color_argb, hsl_to_argb,

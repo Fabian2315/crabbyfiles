@@ -763,13 +763,21 @@ pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> u
     let (cw, ch) = (canvas.width as f32, canvas.height as f32);
     let mut touched: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
     // Rasterize at most the entry cap of characters, however
-    // much text a hand-built entry carries.
+    // much text a hand-built entry carries. Cap before
+    // splitting so a huge hand-built line is never scanned
+    // whole, and charge each newline only between lines:
+    // charging a phantom leading newline dropped the 512th
+    // character of an exactly-at-cap entry from the raster
+    // while the model retained it.
+    let capped: String = entry.text.chars().take(TEXT_MAX_CHARS).collect();
     let mut budget = TEXT_MAX_CHARS;
-    for (row, line) in entry.text.split('\n').enumerate() {
+    for (row, line) in capped.split('\n').enumerate() {
         if budget == 0 {
             break;
         }
-        budget = budget.saturating_sub(1); // the newline itself
+        if row > 0 {
+            budget = budget.saturating_sub(1); // the newline itself
+        }
         let baseline = entry.y + ascent + row as f32 * entry.line_height();
         if !baseline.is_finite() || baseline < -margin || baseline > ch + margin {
             continue;

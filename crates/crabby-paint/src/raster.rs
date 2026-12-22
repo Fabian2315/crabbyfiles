@@ -854,6 +854,25 @@ pub fn fill_spans(canvas: &mut Canvas, spans: &[Span], color: u32) -> usize {
     if !is_consistent_canvas(canvas) {
         return 0;
     }
+    // Charge total clipped span width (proof round 8):
+    // span count was capped, widths were not, so 262k
+    // full-width spans blended ~2.1B pixels. Refuse
+    // whole and unmutated over budget.
+    const MAX_FILL_SPAN_WORK: u64 = 536_870_912;
+    let mut work = 0u64;
+    for span in spans.iter().take(MAX_RASTER_POINTS) {
+        if span.y < 0 || span.y >= canvas.height as i32 {
+            continue;
+        }
+        let x0 = span.x0.max(0);
+        let x1 = span.x1.min(canvas.width as i32 - 1);
+        if x1 >= x0 {
+            work = work.saturating_add((x1 as i64 - x0 as i64 + 1) as u64);
+            if work > MAX_FILL_SPAN_WORK {
+                return 0;
+            }
+        }
+    }
     let mut changed = 0usize;
     for span in spans.iter().take(MAX_RASTER_POINTS) {
         if span.y < 0 || span.y >= canvas.height as i32 {
