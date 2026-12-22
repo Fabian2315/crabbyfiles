@@ -340,7 +340,7 @@ pub fn declared_totals(entries: &[EntryView]) -> DeclaredTotals {
     for e in entries {
         if e.is_dir {
             t.directories += 1;
-            if e.size > 0 {
+            if e.dir_carries_payload() {
                 t.dirs_with_data += 1;
             }
             continue;
@@ -598,12 +598,12 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
                 ),
             );
         }
-        if e.is_dir && e.size > 0 {
+        if e.is_dir && e.dir_carries_payload() {
             f.refusal(
                 "dest.dir-with-data",
                 format!(
-                    "directory entry {:?} carries {} data byte(s) extraction/conversion would drop",
-                    e.name, e.size
+                    "directory entry {:?} carries data byte(s) extraction/conversion would drop (declared {}, packed {:?})",
+                    e.name, e.size, e.packed_size
                 ),
             );
         }
@@ -957,7 +957,7 @@ fn judge_extra_singletons(
                 // tags are singletons: two FILETIME blocks
                 // are a first-wins/last-wins reader split.
                 let mut malformed =
-                    body.len() < 4 || body.get(..4).is_some_and(|r| r.iter().any(|b| *b != 0));
+                    body.len() <= 4 || body.get(..4).is_some_and(|r| r.iter().any(|b| *b != 0));
                 let mut seen_sub: HashSet<u16> = HashSet::new();
                 while !malformed && sub < body.len() {
                     let (Some(sub_tag), Some(sub_len)) = (u16le(body, sub), u16le(body, sub + 2))
@@ -966,8 +966,13 @@ fn judge_extra_singletons(
                         break;
                     };
                     let sub_len = sub_len as usize;
+                    // Tag 1 (the FILETIMEs) is the only
+                    // defined NTFS subfield; an unknown tag
+                    // or a body with no timestamp block is
+                    // metadata readers split on.
                     if sub + 4 + sub_len > body.len()
-                        || (sub_tag == 1 && sub_len != 24)
+                        || sub_tag != 1
+                        || sub_len != 24
                         || !seen_sub.insert(sub_tag)
                     {
                         malformed = true;
@@ -1071,6 +1076,21 @@ fn judge_extra_singletons(
                         "zip.unicode-comment-malformed",
                         format!("entry {name:?} {where_} Unicode-comment extra is not valid UTF-8"),
                     );
+                } else if comment_bytes
+                    .and_then(|c| std::str::from_utf8(c).ok())
+                    .is_some_and(|comment| {
+                        std::str::from_utf8(&body[5..]).is_ok_and(|twin| twin != comment)
+                    })
+                {
+                    // Header comment already decodes as
+                    // UTF-8: a twin naming different text
+                    // is a comment split, CRC or not.
+                    f.refusal(
+                        "zip.unicode-comment-mismatch",
+                        format!(
+                            "entry {name:?} {where_} Unicode-comment extra text differs from the header comment"
+                        ),
+                    );
                 } else if std::str::from_utf8(&body[5..]).is_ok_and(|twin| {
                     twin.chars()
                         .any(|c| c.is_control() || crate::is_invisible_format(c))
@@ -1102,8 +1122,12 @@ fn judge_extra_singletons(
             0x000d => {
                 // Info-ZIP Unix: atime + mtime (8 bytes),
                 // optionally uid + gid (12). Any other
-                // length is a body readers split on.
-                if !matches!(body.len(), 8 | 12) {
+                // length is a body readers split on, and
+                // 0xffff uid/gid is the -1 sentinel.
+                if !matches!(body.len(), 8 | 12)
+                    || (body.len() == 12
+                        && (u16le(body, 8) == Some(0xffff) || u16le(body, 10) == Some(0xffff)))
+                {
                     f.refusal(
                         "zip.extra-malformed",
                         format!(
@@ -1118,11 +1142,12 @@ fn judge_extra_singletons(
                 // exactly atime+mtime (8), local 8 or 12
                 // (+uid/gid). Any other length is a body
                 // readers split on.
-                let shape_ok = if where_ == "central" {
+                let shape_ok = (if where_ == "central" {
                     body.len() == 8
                 } else {
                     matches!(body.len(), 8 | 12)
-                };
+                }) && !(body.len() == 12
+                    && (u16le(body, 8) == Some(0xffff) || u16le(body, 10) == Some(0xffff)));
                 if !shape_ok {
                     f.refusal(
                         "zip.extra-malformed",
@@ -1161,6 +1186,24 @@ fn judge_extra_singletons(
                         );
                     }
                     let mode = u16::from_be_bytes([body[4], body[5]]) as u32;
+                    if u16::from_be_bytes([body[10], body[11]]) == 0xffff
+                        || u16::from_be_bytes([body[12], body[13]]) == 0xffff
+                    {
+                        f.refusal(
+                            "zip.asi-sentinel-id",
+                            format!(
+                                "entry {name:?} {where_} ASi Unix extra carries uid/gid -1 sentinel"
+                            ),
+                        );
+                    }
+                    if std::str::from_utf8(&body[14..]).is_err() {
+                        f.refusal(
+                            "zip.asi-target-encoding",
+                            format!(
+                                "entry {name:?} {where_} ASi Unix extra link target is not valid UTF-8; readers decode it differently"
+                            ),
+                        );
+                    }
                     let target = String::from_utf8_lossy(&body[14..]).into_owned();
                     match mode & 0o170000 {
                         0o120000 => {
@@ -2032,6 +2075,14 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 );
             }
         }
+        if u16le(data, pos + 14) == Some(0) && u16le(data, pos + 12).is_some_and(|t| t != 0) {
+            f.warning(
+                "zip.bad-dos-date",
+                format!(
+                    "entry {name:?} stores a DOS time with a zero (unset) DOS date; readers split on the timestamp"
+                ),
+            );
+        }
         if let Some(dos_time) = u16le(data, pos + 12) {
             let (hour, minute, second) = (
                 dos_time >> 11,
@@ -2267,11 +2318,27 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                                 // the local copy may append
                                 // uid/gid past those 8 bytes.
                                 let agree = if tag == 0x5455 {
-                                    let cm = (c.first().is_some_and(|b| b & 1 != 0))
-                                        .then(|| c.get(1..5));
-                                    let lm = (l.first().is_some_and(|b| b & 1 != 0))
-                                        .then(|| l.get(1..5));
-                                    cm == lm
+                                    // Every time both copies
+                                    // actually carry must
+                                    // agree, not only mtime
+                                    // (central may carry
+                                    // mtime only).
+                                    fn times<'a>(body: &'a [u8]) -> [Option<&'a [u8]>; 3] {
+                                        let flags = body.first().copied().unwrap_or(0);
+                                        let mut out = [None; 3];
+                                        let mut at = 1usize;
+                                        for (i, slot) in out.iter_mut().enumerate() {
+                                            if flags & (1 << i) != 0 {
+                                                *slot = body.get(at..at + 4);
+                                                at += 4;
+                                            }
+                                        }
+                                        out
+                                    }
+                                    let (ct, lt) = (times(c), times(l));
+                                    (0..3).all(|i| {
+                                        ct[i].is_none() || lt[i].is_none() || ct[i] == lt[i]
+                                    })
                                 } else if tag == 0x5855 {
                                     c.get(..8) == l.get(..8)
                                 } else {
@@ -2699,7 +2766,11 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
 /// emits and other tar readers reject (the round-6 octal
 /// `+` shape in pax clothing).
 pub(crate) fn pax_u64(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+    // Canonical decimal: no leading zeros.
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
         return None;
     }
     text.parse().ok()
@@ -2722,6 +2793,8 @@ fn pax_time_ok(text: &str) -> bool {
         None => (text, None),
     };
     if whole.is_empty()
+        || (whole.len() > 1 && whole.starts_with('0'))
+        || (negative && whole == "0" && frac.is_none_or(|f| f.bytes().all(|b| b == b'0')))
         || !whole.bytes().all(|b| b.is_ascii_digit())
         || frac
             .is_some_and(|f| f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()))
@@ -2765,8 +2838,12 @@ pub(crate) fn parse_pax_pairs(data: &[u8]) -> Result<Vec<(String, String)>, Stri
         }
         let len_text = std::str::from_utf8(&rest[..space])
             .map_err(|_| format!("pax record at {pos} length is not ASCII"))?;
-        if !len_text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("pax record at {pos} length is not decimal"));
+        if !len_text.bytes().all(|b| b.is_ascii_digit())
+            || (len_text.len() > 1 && len_text.starts_with('0'))
+        {
+            return Err(format!(
+                "pax record at {pos} length is not canonical decimal"
+            ));
         }
         let len: usize = len_text
             .parse()
@@ -3463,6 +3540,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             || key.starts_with("SCHILY.acl.")
                             || key == "SCHILY.fflags"
                             || key.starts_with("LIBARCHIVE.xattr.")
+                            || key == "LIBARCHIVE.creationtime"
                         {
                             f.warning(
                                 "tar.pax-privilege-metadata",
@@ -3495,7 +3573,8 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             Some(nums) if nums.len() % 2 == 0 => {
                                 let mut prev_end = 0u64;
                                 for chunk in nums.chunks(2) {
-                                    if chunk[0] < prev_end
+                                    if chunk[1] == 0
+                                        || chunk[0] < prev_end
                                         || chunk[0]
                                             .checked_add(chunk[1])
                                             .is_none_or(|end| sparse.is_some_and(|real| end > real))
@@ -3569,7 +3648,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                                 || sparse.is_none()
                                 || offsets.len() != numbytes.len()
                                 || offsets.iter().any(|v| v.is_none())
-                                || numbytes.iter().any(|v| v.is_none());
+                                || numbytes.iter().any(|v| v.is_none() || *v == Some(0));
                             let mut prev_end = 0u64;
                             if !bad {
                                 for (off, num) in offsets.iter().zip(&numbytes) {
@@ -4086,6 +4165,14 @@ fn judge_gzip_subfield(
     where_: &str,
     f: &mut Findings,
 ) -> Option<(u16, u16, u64)> {
+    if !sub_id.iter().all(|b| b.is_ascii_graphic()) {
+        f.warning(
+            "gzip.reserved-subfield",
+            format!(
+                "{where_} extra subfield id is not printable ASCII; readers split on the subfield identity"
+            ),
+        );
+    }
     if sub_id[1] == 0 {
         f.warning(
             "gzip.reserved-subfield",
@@ -4161,6 +4248,14 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
     if (19..=254).contains(&data[9]) {
         f.warning("gzip.header-os", format!("unassigned OS id {}", data[9]));
     }
+    // MTIME past the signed-32-bit boundary wraps to
+    // pre-1970 in readers that store it in time_t/i32.
+    if u32le(data, 4).is_some_and(|mtime| mtime > i32::MAX as u32) {
+        f.warning(
+            "gzip.header-mtime-range",
+            "gzip MTIME is past the signed 32-bit boundary; readers wrap or clamp it".into(),
+        );
+    }
     let mut pos = 10usize;
     // BGZF `BC` subfield BSIZE claims, judged once the
     // member extent is known (first and later members).
@@ -4228,6 +4323,18 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                         "gzip.extra-truncated",
                         "extra field runs past end of file".into(),
                     ),
+                }
+                if xlen == 0 {
+                    f.warning(
+                        "gzip.empty-extra",
+                        "FEXTRA flag set but the extra field is empty".into(),
+                    );
+                }
+                if first_bgzf.is_some() && first_ra.is_some() {
+                    f.warning(
+                        "gzip.random-access-conflict",
+                        "member claims both BGZF (BC) and dictzip (RA) random access; the tables describe different chunking".into(),
+                    );
                 }
                 pos += 2 + xlen;
             }
@@ -4482,6 +4589,12 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                     format!("later member unassigned OS id {}", data[next + 9]),
                 );
             }
+            if u32le(data, next + 4).is_some_and(|mtime| mtime > i32::MAX as u32) {
+                f.warning(
+                    "gzip.header-mtime-range",
+                    "later member gzip MTIME is past the signed 32-bit boundary; readers wrap or clamp it".into(),
+                );
+            }
             if mflags & 0xe0 != 0 {
                 f.refusal(
                     "gzip.reserved-flags",
@@ -4554,6 +4667,19 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
                                 "gzip.extra-truncated",
                                 "later member extra field runs past end of file".into(),
                             ),
+                        }
+                        if xlen == 0 {
+                            f.warning(
+                                "gzip.empty-extra",
+                                "later member FEXTRA flag set but the extra field is empty".into(),
+                            );
+                        }
+                        if pending_bgzf.is_some() && pending_ra.is_some() {
+                            f.warning(
+                                "gzip.random-access-conflict",
+                                "later member claims both BGZF (BC) and dictzip (RA) random access"
+                                    .into(),
+                            );
                         }
                         at += 2 + xlen;
                     }

@@ -163,6 +163,12 @@ impl EditPlan {
             || self.renamed > self.kept
             || self.replaced > self.kept
             || self.encrypted > self.kept
+            // Kept + deleted are originals from one
+            // listing, bounded by the listing cap.
+            || self
+                .kept
+                .checked_add(self.deleted)
+                .is_none_or(|n| n > crate::MAX_LISTED_ENTRIES)
             || self.resulting.len() > crate::MAX_CREATE_ITEMS
             || self.total_unpacked > crate::MAX_CREATE_BYTES
         {
@@ -289,6 +295,13 @@ impl EditReport {
         // (A delete-everything edit legitimately verifies
         // zero entries in a non-empty archive.)
         let plausible = self.bytes_out > 0
+            && self.bytes_out <= crate::MAX_ARCHIVE_BYTES
+            && self.bytes_in <= crate::MAX_CREATE_BYTES
+            && expected.is_some_and(|n| n <= crate::MAX_CREATE_ITEMS)
+            && self
+                .kept
+                .checked_add(self.deleted)
+                .is_some_and(|n| n <= crate::MAX_LISTED_ENTRIES)
             && self.encrypted_decrypted <= self.kept
             && (expected != Some(0) || self.bytes_in == 0);
         let verified = if plausible && expected == Some(self.verified_entries) {

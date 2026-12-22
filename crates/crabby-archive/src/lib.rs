@@ -1016,8 +1016,13 @@ impl EntryView {
         self.packed_size.is_some_and(|packed| packed > overhead)
     }
     pub fn ratio_percent(&self) -> Option<f64> {
+        // Directories/links/specials have no payload ratio
+        // to quote, and a zero packed size beside declared
+        // data is unknown/forged, not 0%.
         match self.packed_size {
-            Some(p) if self.size > 0 => Some(p as f64 * 100.0 / self.size as f64),
+            Some(p) if self.size > 0 && p > 0 && !self.is_dir && !self.is_refused_kind() => {
+                Some(p as f64 * 100.0 / self.size as f64)
+            }
             _ => None,
         }
     }
@@ -1961,7 +1966,11 @@ impl PreparedQuery {
                     // further dots are part of the (never
                     // matching) extension, not trimmed away.
                     let ext = ext.strip_prefix('.').unwrap_or(ext);
-                    if ext.is_empty() || ext.starts_with('.') || ext.ends_with('.') {
+                    if ext.is_empty()
+                        || ext.starts_with('.')
+                        || ext.ends_with('.')
+                        || ext.contains(['*', '?', '/', '\\', ':'])
+                    {
                         // `ext:` names no extension; treat it
                         // as literal text like other malformed
                         // key tokens, not a match-all filter.
@@ -5907,6 +5916,27 @@ impl ArchivePrefs {
 /// and later clobbering the file. Unknown `key=value` lines are
 /// a newer build's settings: preserved verbatim in
 /// `unknown_lines`, bounded, and re-emitted on save.
+/// Canonical prefs key: starts with a letter, ends
+/// alphanumeric, interior `[A-Za-z0-9_.-]`, and not a
+/// case-variant of a known key (a future build's key
+/// must not shadow `format`/`recent`/… under another
+/// case for case-insensitive readers).
+fn valid_prefs_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && key
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !(matches!(
+            key.to_ascii_lowercase().as_str(),
+            "format" | "level" | "sort" | "overwrite" | "recent"
+        ) && !matches!(key, "format" | "level" | "sort" | "overwrite" | "recent"))
+}
+
 pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
     let failed = || ArchivePrefs {
         load_failed: true,
@@ -5945,11 +5975,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
         if key.trim() != key || value.trim() != value {
             return failed();
         }
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        {
+        if !valid_prefs_key(key) {
             return failed();
         }
         let static_key: &'static str = match key {
@@ -6130,13 +6156,9 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
                 "format" | "level" | "sort" | "overwrite" | "recent"
             )
         });
-        let key_ok = line.split_once('=').is_some_and(|(k, v)| {
-            !k.is_empty()
-                && k.trim() == k
-                && v.trim() == v
-                && k.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        });
+        let key_ok = line
+            .split_once('=')
+            .is_some_and(|(k, v)| k.trim() == k && v.trim() == v && valid_prefs_key(k));
         let unknown_key = line
             .split_once('=')
             .map(|(k, _)| k.to_string())

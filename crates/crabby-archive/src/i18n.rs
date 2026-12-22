@@ -58,18 +58,55 @@ impl Locale {
         }) {
             return None;
         }
-        let mut parts = lang_terr.split(['_', '-']);
-        let head = parts.next().unwrap_or("").to_ascii_lowercase();
-        let territory = parts.next();
-        if parts.next().is_some()
-            || territory.is_some_and(|t| {
-                // Territory is two ASCII letters or three
-                // digits (ISO 3166 / UN M.49): `fr_1`,
-                // `fr_1234`, and `fr_FRANCE` are not locales.
-                !((t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
-                    || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit())))
-            })
-        {
+        // Territory is two ASCII letters or three digits
+        // (ISO 3166 / UN M.49): `fr_1`, `fr_1234`, and
+        // `fr_FRANCE` are not locales. Real script/variant
+        // spellings are: POSIX `en_US_POSIX`, BCP 47
+        // `fr-Latn-FR` (script) and `de-CH-1901`
+        // (variant). Mixed separators are neither grammar.
+        let territory_ok = |t: &str| {
+            (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let (head, segments_ok) = if lang_terr.contains('_') && lang_terr.contains('-') {
+            (String::new(), false)
+        } else if lang_terr.contains('_') {
+            let parts: Vec<&str> = lang_terr.split('_').collect();
+            let ok = match parts.len() {
+                1 => true,
+                2 => territory_ok(parts[1]),
+                3 => territory_ok(parts[1]) && parts[2] == "POSIX",
+                _ => false,
+            };
+            (parts[0].to_ascii_lowercase(), ok)
+        } else {
+            let parts: Vec<&str> = lang_terr.split('-').collect();
+            let mut ok = true;
+            let mut seen_script = false;
+            let mut seen_region = false;
+            for part in &parts[1..] {
+                if part.len() == 4
+                    && part.bytes().all(|b| b.is_ascii_alphabetic())
+                    && !seen_script
+                    && !seen_region
+                {
+                    seen_script = true;
+                } else if territory_ok(part) && !seen_region {
+                    seen_region = true;
+                } else if ((5..=8).contains(&part.len())
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    || (part.len() == 4
+                        && part.as_bytes()[0].is_ascii_digit()
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+                {
+                    // Variant subtag.
+                } else {
+                    ok = false;
+                }
+            }
+            (parts[0].to_ascii_lowercase(), ok)
+        };
+        if !segments_ok {
             return None;
         }
         match head.as_str() {

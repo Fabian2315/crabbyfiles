@@ -163,6 +163,32 @@ impl ListingHealth {
                 })
             }
             && self.empty_files <= self.files
+            // Empty-file accounting must describe the
+            // largest list: positive largest entries are
+            // non-empty files, zero largest entries are
+            // empty files, and a top-5 ending in zero
+            // means every unlisted file is empty too.
+            && {
+                let positive = self.largest.iter().filter(|(_, s)| *s > 0).count();
+                let zero = self.largest.len() - positive;
+                positive <= self.files - self.empty_files.min(self.files)
+                    && zero <= self.empty_files
+                    && (self.largest.len() != self.files || zero == self.empty_files)
+                    && (self.largest.last().is_none_or(|(_, s)| *s > 0)
+                        || self.largest.len() >= self.files
+                        || self.empty_files >= zero + (self.files - self.largest.len()))
+            }
+            // Savings presence/lower bound: all-known
+            // packed sizes with data always produce a
+            // ratio, and a ratio over a known subset of
+            // at least one byte cannot go below
+            // 1 - total_packed_known.
+            && (self.packed_unknown > 0
+                || self.total_unpacked == 0
+                || self.savings_ratio.is_some())
+            && self
+                .savings_ratio
+                .is_none_or(|r| r >= 1.0 - self.total_packed_known as f64 - 1e-9)
             && self.packed_unknown <= self.files
             && entries.is_some_and(|n| {
                 self.encrypted <= n
@@ -239,7 +265,30 @@ impl ListingHealth {
 
     /// One-line health verdict for the sidebar/status bar.
     pub fn summary(&self) -> String {
-        if self.files.checked_add(self.directories) == Some(0) {
+        if self.files.checked_add(self.directories) == Some(0)
+            && self.total_unpacked == 0
+            && self.total_packed_known == 0
+            && self.packed_unknown == 0
+            && self.savings_ratio.is_none()
+            && self.empty_files == 0
+            && self.encrypted == 0
+            && self.links == 0
+            && self.escaping_links.is_empty()
+            && self.special == 0
+            && self.split == 0
+            && self.duplicate_names.is_empty()
+            && self.case_collisions.is_empty()
+            && self.unsafe_names.is_empty()
+            && self.largest.is_empty()
+            && self.nested_archives.is_empty()
+            && self.extreme_ratio.is_empty()
+            && self.windows_hostile.is_empty()
+            && self.file_is_parent.is_empty()
+            && self.unknown_encryption == 0
+            && self.dirs_with_data.is_empty()
+            && !self.aggregate_over_budget
+            && !self.aggregate_ratio_unknown
+        {
             return "Empty listing".into();
         }
         if self.is_clean() {
@@ -1641,7 +1690,7 @@ impl std::fmt::Display for CreateProblem {
                 crate::format_size(crate::MAX_CREATE_BYTES)
             ),
             Self::Truncated(n) => {
-                write!(f, "... and {n} more problem(s) (truncated)")
+                write!(f, "... and {} more problem(s) (truncated)", (*n).max(1))
             }
         }
     }
@@ -1683,8 +1732,10 @@ impl CreatePreflight {
             // state the reason instead of a bare colon.
             let reason = if self.total_bytes > crate::MAX_CREATE_BYTES {
                 "items exceed the in-memory create limit"
-            } else if self.files.checked_add(self.directories).is_none()
-                || self.files + self.directories > crate::MAX_CREATE_ITEMS
+            } else if self
+                .files
+                .checked_add(self.directories)
+                .is_none_or(|n| n > crate::MAX_CREATE_ITEMS)
             {
                 "more items than one archive may hold"
             } else {
@@ -1703,14 +1754,18 @@ impl CreatePreflight {
                 .collect();
             // A Truncated(n) marker stands for n suppressed
             // problems, not one: count it as n in the tail.
+            // Saturating: forged Truncated counts must
+            // not overflow, and Truncated(0) still stands
+            // for a (forged) suppressed-problem claim,
+            // never "0 more".
             let total: usize = self
                 .problems
                 .iter()
                 .map(|p| match p {
-                    CreateProblem::Truncated(n) => *n,
+                    CreateProblem::Truncated(n) => (*n).max(1),
                     _ => 1,
                 })
-                .sum();
+                .fold(0usize, |acc, n| acc.saturating_add(n));
             if total > SHOWN {
                 parts.push(format!("... and {} more problem(s)", total - SHOWN));
             }

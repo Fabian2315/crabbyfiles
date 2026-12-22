@@ -382,14 +382,17 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 // bit-0 and strong-only entries, and calling
                 // AES+bit6 "strong" warned unsupported for a
                 // decryptable entry.
+                // Per-entry boolean: flag/AES/strong-extra
+                // claims about one entry count once.
+                let mut entry_encrypted = false;
                 if method == 99 {
-                    enc += 1;
+                    entry_encrypted = true;
                     aes_n += 1;
                 } else if flags & 0x0040 != 0 {
-                    enc += 1;
+                    entry_encrypted = true;
                     strong = true;
                 } else if flags & 0x0001 != 0 {
-                    enc += 1;
+                    entry_encrypted = true;
                 }
                 // Strong-encryption header extra (0x0017)
                 // is an encryption claim even with bit 6
@@ -402,12 +405,15 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                         let (Some(tag), Some(len)) = (u16le(data, at), u16le(data, at + 2)) else {
                             break;
                         };
-                        if tag == 0x0017 && method != 99 && flags & 0x0040 == 0 {
-                            enc += 1;
+                        if tag == 0x0017 && method != 99 {
+                            entry_encrypted = true;
                             strong = true;
                         }
                         at += 4 + len as usize;
                     }
+                }
+                if entry_encrypted {
+                    enc += 1;
                 }
                 match pos.checked_add(46 + nl as usize + el as usize + cl as usize) {
                     Some(next) => pos = next,
@@ -882,7 +888,12 @@ impl ArchiveProbe {
     /// True when this file alone cannot be extracted because other
     /// volumes are required.
     pub fn needs_other_volumes(&self) -> bool {
-        self.zip.as_ref().map(|z| z.multi_disk).unwrap_or(false) || self.split.is_some()
+        // A forged probe denying multi-disk beside a
+        // non-zero disk number still needs other volumes.
+        self.zip
+            .as_ref()
+            .is_some_and(|z| z.multi_disk || z.disk_number != 0)
+            || self.split.is_some()
     }
 
     /// Short suffix for the status bar, empty when nothing notable.
@@ -901,10 +912,15 @@ impl ArchiveProbe {
             if z.directory_disagreement {
                 parts.push("ZIP directory disagreement".to_string());
             }
-            if z.encrypted_entries.is_none() {
+            let encrypted_consistent = z.encrypted_entries.is_some_and(|n| {
+                !z.strong_encryption_unknown
+                    && n as u64 <= z.entries_total
+                    && z.aes_entries.is_none_or(|aes| aes <= n)
+            });
+            if z.encrypted_entries.is_none() || !encrypted_consistent {
                 parts.push("encryption unknown".to_string());
             }
-            if let Some(n) = z.encrypted_entries {
+            if let Some(n) = z.encrypted_entries.filter(|_| encrypted_consistent) {
                 if n > 0 {
                     parts.push(format!(
                         "{n} encrypted/password-protected entr{}",

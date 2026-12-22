@@ -605,16 +605,25 @@ impl AgentApi {
         } else {
             "permission denied: agent may not read".to_string()
         };
+        // A root that is not an existing directory can
+        // hold no destinations; cataloguing control as
+        // allowed there is false-ready.
+        let root_is_directory = self
+            .allowed_root
+            .as_ref()
+            .is_some_and(|root| std::fs::metadata(root).is_ok_and(|m| m.is_dir()));
         let control_reason = if !self.permissions.can_control {
             "permission denied: agent has read-only access".to_string()
         } else if self.allowed_root.is_none() {
             "permission denied: no allowed_root granted by host".to_string()
+        } else if !root_is_directory {
+            "permission denied: allowed_root is not an existing directory".to_string()
         } else if self.permissions.require_confirmation {
             "allowed with explicit confirmation, inside allowed_root".to_string()
         } else {
             "allowed inside allowed_root".to_string()
         };
-        let control_allowed = self.permissions.can_control && self.allowed_root.is_some();
+        let control_allowed = self.permissions.can_control && root_is_directory;
         // Extract/convert/edit disclose contents: they also
         // need can_read, in catalog and verb alike.
         let read_control_allowed = control_allowed && self.permissions.can_read;
@@ -642,8 +651,18 @@ impl AgentApi {
         // them allowed either (edit may delete them, so it
         // is not blocked on this alone).
         let refused_kind = self.doc.entries.iter().any(|e| e.is_refused_kind());
-        let convert_blocked = encrypted_blocked || sensitive || refused_kind;
-        let edit_blocked = encrypted_blocked || sensitive;
+        let split_probe = self.doc.probe.needs_other_volumes();
+        let convert_blocked = encrypted_blocked
+            || sensitive
+            || refused_kind
+            || split_probe
+            || self.doc.entries.is_empty()
+            || self
+                .doc
+                .entries
+                .iter()
+                .any(|e| !self.doc.entry_method_readable(e) || e.dir_carries_payload());
+        let edit_blocked = encrypted_blocked || sensitive || split_probe;
         // Agent extract holds no password: encrypted/
         // unknown-encryption entries block it exactly as
         // they block convert/edit.
@@ -656,6 +675,7 @@ impl AgentApi {
             || refused_kind
             || encrypted_blocked
             || split_fragment
+            || split_probe
             || self.doc.entries.is_empty();
         // Read/preview catalog honesty: allowed only when
         // some entry can actually be read/previewed under
@@ -664,17 +684,20 @@ impl AgentApi {
         let entry_readable = |e: &crate::EntryView| {
             !e.is_dir
                 && !e.is_refused_kind()
+                && self.doc.entry_method_readable(e)
                 && e.size <= MAX_AGENT_ENTRY_BYTES
                 && e.encryption == crate::Encryption::No
                 && !(e.split && self.doc.volume_count <= 1)
                 && sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_none()
         };
         let any_readable = self.doc.entries.iter().any(entry_readable);
-        let any_previewable = self
-            .doc
-            .entries
-            .iter()
-            .any(|e| entry_readable(e) || (e.is_dir && !e.is_refused_kind()));
+        let any_previewable = self.doc.entries.iter().any(|e| {
+            entry_readable(e)
+                || (e.is_dir
+                    && !e.is_refused_kind()
+                    && !e.dir_carries_payload()
+                    && sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_none())
+        });
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
