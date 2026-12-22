@@ -48,6 +48,16 @@
 //!   and `FolderHashMode::Never` reports no renames at all:
 //!   size+mtime is not proof of identity. Sync planning is
 //!   unchanged (copy+delete stays correct, just not minimal).
+//! - Non-UTF-8 names (legacy-encoded volumes) are compared
+//!   byte-exactly, not skipped: relative paths percent-escape
+//!   each invalid byte as `%NN` (and a literal `%` as `%25`, so
+//!   the encoding is injective and a real file named like an
+//!   escape stays distinct). Hashing and sync-apply decode the
+//!   escapes back to the exact OS name; crafted escapes that
+//!   decode to a separator, NUL, or `..` are refused, so a plan
+//!   still cannot escape its root. On non-Unix hosts a name
+//!   with unpaired surrogates has no byte form to escape and
+//!   keeps the old partial-scan treatment.
 //! - Any scan failure (unreadable folder, vanished entry) marks
 //!   the report `truncated`: an unseen subtree must never read
 //!   as identical, and mirror deletes are refused from a scan
@@ -306,6 +316,12 @@ pub struct FolderCompareReport {
     pub name_collisions: Vec<FolderNameCollision>,
     /// Probable renames/moves between one-sided files.
     pub renames: Vec<FolderRenameCandidate>,
+    /// Entries whose relative path carries a percent-escaped
+    /// non-UTF-8 name component (chief1511). Such entries are
+    /// compared and synced byte-exactly; the count lets UIs and
+    /// agents name the encoding instead of showing `%NN` text
+    /// unexplained.
+    pub non_utf8_entries: usize,
 }
 
 impl FolderCompareReport {
@@ -353,6 +369,143 @@ fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> io::Result<String>
         hasher.update(&buf[..n]);
     }
     Ok(crate::sha256::to_hex(&hasher.finalize()))
+}
+
+/// Percent-escape one entry name for a relative compare path
+/// (chief1511). Valid UTF-8 is preserved with a literal `%`
+/// escaped as `%25`; each byte that is not part of a valid
+/// UTF-8 sequence becomes `%NN` (uppercase hex). The encoding
+/// is injective over byte names: `bad-\xff.txt` and
+/// `bad-\xfe.txt` stay distinct, and a real file literally
+/// named `bad-%FF.txt` encodes as `bad-%25FF.txt`, distinct
+/// from both. Returns `None` only where the OS name has no
+/// byte form to escape (non-Unix unpaired surrogates).
+pub fn encode_compare_name(name: &std::ffi::OsStr) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(encode_name_bytes(name.as_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_str().map(|text| text.replace('%', "%25"))
+    }
+}
+
+#[cfg(unix)]
+fn encode_name_bytes(bytes: &[u8]) -> String {
+    fn push_valid(out: &mut String, text: &str) {
+        for ch in text.chars() {
+            if ch == '%' {
+                out.push_str("%25");
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                push_valid(&mut out, text);
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                // `valid` is a char boundary by construction.
+                push_valid(&mut out, std::str::from_utf8(&rest[..valid]).unwrap_or(""));
+                let invalid_len = e.error_len().unwrap_or(rest.len() - valid);
+                for byte in &rest[valid..valid + invalid_len] {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+                rest = &rest[valid + invalid_len..];
+            }
+        }
+    }
+}
+
+/// True when a relative compare path carries a percent-escaped
+/// non-UTF-8 component (an escape of a byte >= 0x80; invalid
+/// UTF-8 bytes are never ASCII, and a literal `%` is `%25`).
+pub fn compare_rel_has_non_utf8(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        let bytes = part.as_bytes();
+        bytes.windows(3).any(|w| {
+            w[0] == b'%'
+                && matches!(w[1], b'8' | b'9' | b'A'..=b'F' | b'a'..=b'f')
+                && w[2].is_ascii_hexdigit()
+        })
+    })
+}
+
+/// Decode a relative compare path back to the exact relative
+/// OS path (chief1511), or `None` when it is unsafe: empty,
+/// absolute, `.`/`..` (literal or escape-decoded), a decoded
+/// separator or NUL, a literal backslash/colon (Windows
+/// separator/drive syntax), or — on non-Unix hosts — a decoded
+/// name that is not valid UTF-8 or carries a separator. A bare
+/// `%` not followed by two hex digits stays literal, so
+/// pre-encoding plans naming a literal `%` file still resolve.
+pub fn decode_compare_rel(rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        out.push(decode_compare_component(part)?);
+    }
+    Some(out)
+}
+
+fn decode_compare_component(part: &str) -> Option<std::ffi::OsString> {
+    if part.is_empty() || part == "." || part == ".." {
+        return None;
+    }
+    // Literal Windows separators / drive syntax stay refused
+    // exactly as before encoding existed; an escaped `%5C` /
+    // `%3A` is judged on its decoded byte below.
+    if part.contains('\\') || part.contains(':') {
+        return None;
+    }
+    let bytes = part.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded.is_empty()
+        || decoded == b"."
+        || decoded == b".."
+        || decoded.contains(&b'/')
+        || decoded.contains(&0)
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(decoded))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(decoded).ok()?;
+        if text.contains('\\') || text.contains(':') {
+            return None;
+        }
+        Some(std::ffi::OsString::from(text))
+    }
 }
 
 struct ScanSide {
@@ -460,19 +613,21 @@ fn scan_side(
                     continue;
                 }
             };
-            // A name that is not valid UTF-8 cannot be represented
-            // in the String rel path without lossy merging two
-            // distinct names into one entry (chief1641). Record
-            // it, mark the scan partial (so mirror deletes are
-            // refused), and skip the entry rather than guessing.
-            let Some(name) = child.file_name().to_str().map(str::to_string) else {
+            // A non-UTF-8 name is percent-escaped byte-exactly
+            // (chief1511), never lossy-merged with a distinct
+            // name and never skipped: it compares, hashes, and
+            // syncs like any other entry. Only a name with no
+            // byte form to escape (non-Unix unpaired
+            // surrogates) keeps the partial-scan treatment, so
+            // mirror deletes stay refused for what was unseen.
+            let Some(name) = encode_compare_name(&child.file_name()) else {
                 out.truncated = true;
                 record_failure(
                     &mut out.failures,
                     &mut out.total_failures,
                     side,
                     &prefix,
-                    "name is not valid UTF-8; entry skipped and scan marked partial".into(),
+                    "name cannot be represented byte-exactly on this platform; entry skipped and scan marked partial".into(),
                 );
                 continue;
             };
@@ -760,7 +915,16 @@ pub fn compare_folders(
                 if !is_file {
                     continue;
                 }
-                match hash_file_cancellable(&root.join(&rel), cancel) {
+                let hash_path = join_rel(root, &rel);
+                match hash_path
+                    .as_deref()
+                    .map(|path| hash_file_cancellable(path, cancel))
+                    .unwrap_or_else(|| {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unsafe relative path; refused",
+                        ))
+                    }) {
                     Ok(hex) => {
                         if let Some(info) = map.get_mut(&rel) {
                             info.sha256_hex = Some(hex);
@@ -970,6 +1134,10 @@ pub fn compare_folders(
             .then_with(|| a.right_rel.cmp(&b.right_rel))
     });
 
+    let non_utf8_entries = entries
+        .iter()
+        .filter(|e| compare_rel_has_non_utf8(&e.rel))
+        .count();
     Ok(FolderCompareReport {
         left_root: left.to_path_buf(),
         right_root: right.to_path_buf(),
@@ -983,6 +1151,7 @@ pub fn compare_folders(
         normalization_collisions,
         name_collisions,
         renames,
+        non_utf8_entries,
     })
 }
 
@@ -1455,20 +1624,10 @@ impl FolderSyncApplyReport {
 /// Rejects absolute paths, `..`, empty components, and the root
 /// itself — a plan is data and must never escape its root.
 fn join_rel(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() {
-        return None;
-    }
-    let mut out = root.to_path_buf();
-    for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return None;
-        }
-        // Windows separators / drive syntax inside a component.
-        if part.contains('\\') || part.contains(':') {
-            return None;
-        }
-        out.push(part);
-    }
+    // Percent-escapes decode to the exact OS name (chief1511);
+    // `decode_compare_rel` refuses every unsafe shape, literal
+    // or escape-decoded, before anything is joined.
+    let out = root.join(decode_compare_rel(rel)?);
     // Belt and braces: the joined path must be strictly under root.
     if out == root {
         return None;
@@ -1877,6 +2036,17 @@ pub fn format_folder_compare_report(report: &FolderCompareReport, max_lines: usi
             escape_display_text(&e.reason)
         ));
         lines += 1;
+    }
+    if report.non_utf8_entries > 0 {
+        out.push_str(&format!(
+            "{} entr{} with non-UTF-8 names (percent-escaped, compared byte-exactly)\n",
+            report.non_utf8_entries,
+            if report.non_utf8_entries == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        ));
     }
     for rename in &report.renames {
         out.push_str(&format!(
@@ -2519,6 +2689,7 @@ mod chief1725_tests {
                 paths: vec!["a\u{202e}txt".into(), "b\u{10ffff}".into()],
             }],
             renames: vec![],
+            non_utf8_entries: 0,
         };
         let text = format_folder_compare_report(&report, 10);
         for c in ['\u{13430}', '\u{fdd0}', '\u{202e}', '\u{10ffff}'] {
@@ -3097,11 +3268,13 @@ mod chief1641_model_tests {
 
     #[cfg(unix)]
     #[test]
-    fn chief1641_non_utf8_names_are_partial_not_lossy_merged() {
+    fn chief1511_non_utf8_names_compared_not_partial() {
+        // Supersedes chief1641's partial-scan contract: distinct
+        // byte names that lossy-decode alike now compare as
+        // distinct percent-escaped entries, scan complete.
         use std::os::unix::ffi::OsStrExt;
         let l = TempDir::new("nl");
         let r = TempDir::new("nr");
-        // Two distinct names that lossy-decode to the same text.
         for raw in [&b"bad-\xff.txt"[..], &b"bad-\xfe.txt"[..]] {
             fs::write(l.path().join(std::ffi::OsStr::from_bytes(raw)), b"x").unwrap();
         }
@@ -3113,20 +3286,14 @@ mod chief1641_model_tests {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert!(
-            report.truncated,
-            "unrepresentable names make the scan partial (mirror deletes refused)"
-        );
-        assert!(report.total_failures >= 2, "{:?}", report.failures);
-        assert_eq!(
-            report.entries.len(),
-            1,
-            "only the representable entry is listed: {:?}",
-            report.entries
-        );
-        assert_eq!(report.entries[0].rel, "good.txt");
+        assert!(!report.truncated, "escaped names are fully seen");
+        assert_eq!(report.total_failures, 0, "{:?}", report.failures);
+        let rels: Vec<&str> = report.entries.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(rels, ["bad-%FE.txt", "bad-%FF.txt", "good.txt"]);
+        assert_eq!(report.non_utf8_entries, 2);
         let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
-        assert!(plan.from_partial_scan);
+        assert!(!plan.from_partial_scan);
+        assert_eq!(plan.summary.copies, 3);
     }
 }
 
@@ -3766,6 +3933,7 @@ mod chief0941_tests {
             normalization_collisions: vec![],
             name_collisions: vec![],
             renames: vec![],
+            non_utf8_entries: 0,
         };
         for mode in all_modes() {
             let plan = plan_folder_sync(&report, mode);
@@ -3913,5 +4081,238 @@ mod chief0941_tests {
                 }
             }
         }
+    }
+}
+
+/// Chief 1511 lane 1: non-UTF-8 names compared/synced
+/// byte-exactly via percent-escaped relative paths.
+#[cfg(all(test, unix))]
+mod chief1511_tests {
+    use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "crabby-compare1511-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn write_raw(&self, raw_rel: &[u8], bytes: &[u8]) -> PathBuf {
+            let p = self.0.join(std::ffi::OsString::from_vec(raw_rel.to_vec()));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn compare(l: &Path, r: &Path) -> FolderCompareReport {
+        compare_folders(
+            l,
+            r,
+            &FolderCompareOptions {
+                hash: FolderHashMode::Always,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn chief1511_encode_decode_round_trip_injective() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"plain.txt", "plain.txt"),
+            (b"100%.txt", "100%25.txt"),
+            (b"bad-\xff.txt", "bad-%FF.txt"),
+            (b"bad-%FF.txt", "bad-%25FF.txt"),
+            (b"caf\xc3\xa9.txt", "caf\u{e9}.txt"),
+            // Truncated multi-byte tail: each byte escaped.
+            (b"tail-\xe2\x82", "tail-%E2%82"),
+            // Invalid sequence then valid text resumes.
+            (b"a\xffb", "a%FFb"),
+            (b".\xffhidden", ".%FFhidden"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (raw, encoded) in cases {
+            let got = encode_compare_name(std::ffi::OsStr::from_bytes(raw)).unwrap();
+            assert_eq!(&got, encoded, "{raw:?}");
+            assert!(seen.insert(got.clone()), "encoding not injective: {got}");
+            let decoded = decode_compare_rel(&got).unwrap();
+            assert_eq!(decoded.as_os_str().as_bytes(), *raw, "round trip {got}");
+        }
+        assert!(compare_rel_has_non_utf8("bad-%FF.txt"));
+        assert!(compare_rel_has_non_utf8("dir-%FE/x.txt"));
+        assert!(!compare_rel_has_non_utf8("bad-%25FF.txt"));
+        assert!(!compare_rel_has_non_utf8("100%25.txt"));
+        // Bare % from a pre-encoding plan stays literal.
+        assert_eq!(
+            decode_compare_rel("100%.txt")
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"100%.txt"
+        );
+    }
+
+    #[test]
+    fn chief1511_crafted_escapes_cannot_escape_root() {
+        for rel in [
+            "%2E%2E/evil",
+            "%2e%2e",
+            "a/%2Fetc",
+            "a%2Fb",
+            "a%00b",
+            "../evil",
+            "a/../b",
+            "/abs",
+            "a//b",
+            "a\\b",
+            "C:evil",
+            "",
+            ".",
+            "..",
+        ] {
+            assert!(decode_compare_rel(rel).is_none(), "{rel:?} must refuse");
+            assert!(join_rel(Path::new("/root"), rel).is_none(), "{rel:?}");
+        }
+        // Escaped backslash/colon are ordinary Unix name bytes.
+        assert_eq!(
+            decode_compare_rel("a%5Cb%3Ac")
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"a\\b:c"
+        );
+    }
+
+    #[test]
+    fn chief1511_identical_and_different_byte_names() {
+        let l = TempDir::new("il");
+        let r = TempDir::new("ir");
+        l.write_raw(b"same-\xff.bin", b"data");
+        r.write_raw(b"same-\xff.bin", b"data");
+        l.write_raw(b"diff-\xfe.bin", b"left!");
+        r.write_raw(b"diff-\xfe.bin", b"right");
+        // A literal escape-lookalike is a different file.
+        l.write_raw(b"same-%FF.bin", b"lookalike");
+        let report = compare(l.path(), r.path());
+        assert!(!report.truncated);
+        assert_eq!(report.non_utf8_entries, 2);
+        let by_rel: BTreeMap<&str, FolderCompareStatus> = report
+            .entries
+            .iter()
+            .map(|e| (e.rel.as_str(), e.status))
+            .collect();
+        assert_eq!(by_rel["same-%FF.bin"], FolderCompareStatus::Identical);
+        assert_eq!(by_rel["diff-%FE.bin"], FolderCompareStatus::Different);
+        assert_eq!(by_rel["same-%25FF.bin"], FolderCompareStatus::OnlyLeft);
+        // Hashing reached the byte-exact paths on both sides.
+        let same = report
+            .entries
+            .iter()
+            .find(|e| e.rel == "same-%FF.bin")
+            .unwrap();
+        assert!(same.left.as_ref().unwrap().sha256_hex.is_some());
+        assert!(same.right.as_ref().unwrap().sha256_hex.is_some());
+    }
+
+    #[test]
+    fn chief1511_non_utf8_directory_walk_and_mirror_sync() {
+        let l = TempDir::new("sl");
+        let r = TempDir::new("sr");
+        l.write_raw(b"dir-\xff/inner-\xfe.txt", b"inner");
+        l.write_raw(b"top-\x80.txt", b"top");
+        r.write_raw(b"extra-\x81.txt", b"extra");
+        let report = compare(l.path(), r.path());
+        assert!(!report.truncated, "{:?}", report.failures);
+        assert_eq!(report.non_utf8_entries, 4);
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert!(!plan.from_partial_scan);
+        let applied = apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions {
+                verify_copies: true,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(applied.is_complete(), "{applied:?}");
+        // Destination names are byte-exact, extra mirror-deleted.
+        assert_eq!(
+            fs::read(
+                r.path()
+                    .join(std::ffi::OsStr::from_bytes(b"dir-\xff/inner-\xfe.txt"))
+            )
+            .unwrap(),
+            b"inner"
+        );
+        assert_eq!(
+            fs::read(r.path().join(std::ffi::OsStr::from_bytes(b"top-\x80.txt"))).unwrap(),
+            b"top"
+        );
+        assert!(!r
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"extra-\x81.txt"))
+            .exists());
+        let after = compare(l.path(), r.path());
+        assert!(after.summary.is_identical(), "{}", after.summary_line());
+    }
+
+    #[test]
+    fn chief1511_hidden_non_utf8_and_rename_candidate() {
+        let l = TempDir::new("hl");
+        let r = TempDir::new("hr");
+        l.write_raw(b".\xffsecret", b"hidden");
+        l.write_raw(b"old-\xff.bin", b"renamed-content");
+        r.write_raw(b"new-\xfe.bin", b"renamed-content");
+        let opts = FolderCompareOptions {
+            hash: FolderHashMode::Always,
+            include_hidden: false,
+            ..Default::default()
+        };
+        let report = compare_folders(l.path(), r.path(), &opts, &AtomicBool::new(false)).unwrap();
+        assert!(
+            report.entries.iter().all(|e| !e.rel.starts_with('.')),
+            "hidden non-UTF-8 excluded: {:?}",
+            report.entries
+        );
+        assert_eq!(report.renames.len(), 1, "{:?}", report.renames);
+        assert_eq!(report.renames[0].left_rel, "old-%FF.bin");
+        assert_eq!(report.renames[0].right_rel, "new-%FE.bin");
+    }
+
+    #[test]
+    fn chief1511_case_collision_over_escaped_names_conflicts() {
+        let l = TempDir::new("cl");
+        let r = TempDir::new("cr");
+        l.write_raw(b"CAF\xff.txt", b"one");
+        r.write_raw(b"caf\xff.txt", b"two");
+        let report = compare(l.path(), r.path());
+        assert_eq!(
+            report.case_collisions.len(),
+            1,
+            "{:?}",
+            report.name_collisions
+        );
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert_eq!(plan.summary.copies, 0);
+        assert_eq!(plan.summary.deletes, 0);
+        assert_eq!(plan.summary.conflicts, 2);
     }
 }

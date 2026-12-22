@@ -30,6 +30,25 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Files folder-compare non-UTF-8 names (2026-12-22, chief lane 1 1511)
+- [x] Offline targeted tests: `cargo test -p crabby-core --lib
+      chief1511` 7/7 (encode/decode injectivity incl.
+      escape-lookalike and truncated tails, crafted-escape
+      root-escape refusal, identical/different byte names with
+      hashing, non-UTF-8 directory walk + mirror sync
+      byte-exact copy/delete, hidden exclusion + rename
+      candidate, case collision over escaped names);
+      `folder_compare` 50/50; agent compare/sensitive test
+      1/1; `cargo check -p crabby-agent` clean. VM/Linux only.
+- [ ] Real legacy-encoded volume (e.g. Shift-JIS/Latin-1 names
+      on removable media) compare + mirror sync on real
+      hardware; Explorer dialog escaped-spelling display and
+      execute-sync path with such names (Light/Dark/Glass).
+- [ ] Windows unpaired-surrogate names: still partial-scan by
+      design (no byte form); verify on real Windows that the
+      scan reports partial and mirror deletes stay refused,
+      and macOS/APFS behaviour for byte names it normalizes.
+
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
       and macOS with a broken operator (`file:exts:pdf`), a

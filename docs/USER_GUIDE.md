@@ -244,6 +244,9 @@ system font (DejaVu/Noto).
   extras (mirror)*, review the plan counts, then *Execute sync*.
   Deletes are permanent (not Trash) and need a second confirm click;
   both-ways conflicts are listed and skipped, never auto-resolved.
+  Names that are not valid UTF-8 (legacy-encoded volumes) are compared
+  and synced byte-exactly; they display percent-escaped (for example
+  `bad-%FF.txt`) so distinct byte names never merge.
 - **Auto-organize** — right-click a folder → *Auto-Organize Folder…*:
   toggle rule presets (Images → `Pictures/{year}`, Documents, Audio,
   Video, Archives, Installers, Code, Screenshots, old files, or

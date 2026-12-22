@@ -283,8 +283,9 @@ pub use entry::{
     Kind, Listing, Place, SortKey, UsageReport,
 };
 pub use folder_compare::{
-    apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
-    sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
+    apply_folder_sync_plan, compare_folders, compare_rel_has_non_utf8, decode_compare_rel,
+    encode_compare_name, format_folder_compare_report, plan_folder_sync, sync_folders,
+    FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
     FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
     FolderHashMode, FolderNameCollision, FolderNameCollisionKind, FolderRenameCandidate,
     FolderSideInfo, FolderSyncAction, FolderSyncActionKind,

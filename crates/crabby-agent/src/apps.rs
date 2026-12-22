@@ -1993,6 +1993,7 @@ fn response_json(r: &AgentResponse) -> Json {
             truncated,
             case_collisions,
             normalization_collisions,
+            non_utf8_entries,
         } => Json::obj(vec![
             ("left", Json::s(left.to_string_lossy())),
             ("right", Json::s(right.to_string_lossy())),
@@ -2013,6 +2014,7 @@ fn response_json(r: &AgentResponse) -> Json {
                 "normalization_collisions",
                 Json::Num(*normalization_collisions as f64),
             ),
+            ("non_utf8_entries", Json::Num(*non_utf8_entries as f64)),
             (
                 "entries",
                 Json::Arr(

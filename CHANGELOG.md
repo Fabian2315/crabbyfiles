@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: folder compare/sync non-UTF-8 names (2026-12-22)
+- **Compare/sync now handles non-UTF-8 names byte-exactly**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented "skipped as partial scans, not compared" gap:
+  one legacy-encoded name no longer makes the whole scan
+  partial and refuses mirror deletes. Relative paths
+  percent-escape each invalid byte as `%NN` (a literal `%`
+  becomes `%25`, so distinct byte names and escape-lookalike
+  names never merge); scanning, hashing, collision/rename
+  detection, and sync copy/delete decode back to the exact
+  OS name, with crafted escapes decoding to a separator,
+  NUL, or `..` refused. The report and agent
+  `files.compare_folders` count `non_utf8_entries` (no
+  catalog change). Honest limits: VM tests only; non-Unix
+  unpaired-surrogate names keep the partial-scan treatment;
+  the Explorer dialog shows the escaped spelling without a
+  dedicated badge yet.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
