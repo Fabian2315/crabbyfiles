@@ -658,10 +658,14 @@ impl IdleTracker {
         if should_lock(policy, LockTrigger::IdleTimeout, idle, since_wake) {
             return IdleDecision::LockNow;
         }
-        let remaining = limit - idle;
-        if remaining <= WARN_BEFORE_LOCK_SECS && since_wake > policy.grace_secs.clamp(0, 300) {
+        // Effective lock time is max(idle limit, grace end):
+        // warn 30s before that, so a long grace cannot skip
+        // the warning entirely.
+        let grace = policy.grace_secs.clamp(0, 300);
+        let lock_in = (limit - idle).max(grace - since_wake);
+        if lock_in <= WARN_BEFORE_LOCK_SECS {
             IdleDecision::Warn {
-                in_secs: remaining.max(0),
+                in_secs: lock_in.max(0),
             }
         } else {
             IdleDecision::KeepUnlocked
@@ -671,6 +675,45 @@ impl IdleTracker {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_prefs_first_valid_wins_and_junk_prefix() {
+        // Union with main's exact writer grammar (chief-call:
+        // refuse-never-repair wins over proof8 first-valid):
+        // a malformed-first / junk-prefixed file is not the
+        // writer grammar, so safe defaults load whole and
+        // neither the malformed nor the later value applies
+        // piecemeal.
+        let prefs = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tgarbage\nidle\t1\nprivacy\tgarbage\nprivacy\thide-all\n",
+        );
+        assert_eq!(prefs, LockPrefs::default());
+        let mut text = String::from("crabby-lock\t1\n");
+        for i in 0..200 {
+            text.push_str(&format!("junk{i}\tx\n"));
+        }
+        text.push_str("idle\t2\n");
+        assert_eq!(LockPrefs::deserialize(&text), LockPrefs::default());
+    }
+
+    #[test]
+    fn proof8_grace_window_still_warns_before_lock() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 300,
+            ..AutoLockPolicy::default()
+        };
+        let mut tracker = IdleTracker::new(0);
+        assert_eq!(
+            tracker.decide(&policy, 270),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+        assert_eq!(
+            tracker.decide(&policy, 271),
+            IdleDecision::Warn { in_secs: 29 }
+        );
+        assert_eq!(tracker.decide(&policy, 301), IdleDecision::LockNow);
+    }
     use super::*;
 
     #[test]

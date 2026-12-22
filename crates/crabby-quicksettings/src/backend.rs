@@ -1145,6 +1145,24 @@ pub fn execute_and_apply(
     sysfs_root: &Path,
     dry_run: bool,
 ) -> (BackendOutcome, Option<Change>) {
+    // Confirmation spoof: the displayed title/command must
+    // describe the change that will execute. Regenerate the
+    // canonical plan for the change and refuse on mismatch
+    // before anything runs.
+    if let Some(expected) = state.plan_forced(plan.change.clone()) {
+        if plan.title != expected.title
+            || plan.command != expected.command
+            || plan.steps.first() != expected.steps.first()
+        {
+            return (
+                BackendOutcome::Failed {
+                    argv: Vec::new(),
+                    reason: "plan text does not match the change it would execute; refusing".into(),
+                },
+                None,
+            );
+        }
+    }
     let outcome = execute_plan(plan, runner, sysfs_root, dry_run);
     let fold = match &outcome {
         BackendOutcome::Applied {
@@ -1179,6 +1197,87 @@ pub fn execute_and_apply(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_forged_plan_text_cannot_spoof_confirmation() {
+        let mut state = QuickState::default();
+        state.wifi = false;
+        let forged = MutationPlan {
+            title: "Turn off Wi-Fi".into(),
+            summary: "Wi-Fi is currently on.".into(),
+            steps: vec!["Ask NetworkManager to disable the Wi-Fi radio".into()],
+            command: "nmcli radio wifi off".into(),
+            reversible: "Undo restores Wi-Fi off.".into(),
+            change: Change::Toggle(Toggle::Wifi, true),
+        };
+        let mut runner = FakeRunner::default();
+        let (outcome, inverse) = execute_and_apply(
+            &mut state,
+            &forged,
+            &mut runner,
+            Path::new("/nonexistent"),
+            false,
+        );
+        assert!(
+            runner.calls.is_empty(),
+            "spoofed plan executed: {:?}",
+            runner.calls
+        );
+        assert!(!state.wifi);
+        assert!(inverse.is_none());
+        assert!(!outcome.hardware_changed());
+    }
+
+    #[test]
+    fn proof8_readback_ambiguous_evidence_never_verifies() {
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Powered: yes\nPowered: no"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::PowerProfile(PowerProfile::Balanced),
+                "powerprofilesctl",
+                "balanced\ngarbage"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                "garbage / 50%"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(&Change::Muted(true), "wpctl", "Volume: 0.50 [MUTED] extra"),
+            None
+        );
+        // Clean evidence still verifies. Union with main's
+        // exact bluetoothctl shape: a bare `Powered: yes`
+        // without the Controller header is not evidence.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Powered: yes"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, true),
+                "bluetoothctl",
+                "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n"
+            ),
+            Some(true)
+        );
+    }
     use super::*;
     use crate::model::{PowerProfile, QuickState};
 

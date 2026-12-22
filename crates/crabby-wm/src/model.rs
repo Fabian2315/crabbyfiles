@@ -1204,6 +1204,18 @@ impl Wm {
         // staying on an invisible one. Sticky windows stay
         // visible and keep focus.
         self.repair_focus_if_invisible();
+        // Focus must not stay on a window the move just hid.
+        if self.focused == Some(id) && !self.window(id).is_some_and(|w| self.is_visible(w)) {
+            self.focused = None;
+            if let Some(next) = self
+                .mru
+                .iter()
+                .copied()
+                .find(|x| self.window(*x).is_some_and(|w| self.is_visible(w)))
+            {
+                self.focus(next);
+            }
+        }
         Ok(())
     }
 
@@ -1371,6 +1383,7 @@ impl Wm {
     /// restore returns to `prev_state`; maximizing a maximized
     /// window restores it (toggle).
     pub fn set_state(&mut self, id: u64, target: WindowState) -> Result<(), String> {
+        let gap = self.layout_cfg.gap;
         let (ws, area, full) = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
             let mon = self.monitor(w.monitor).ok_or("window has no monitor")?;
@@ -1394,7 +1407,15 @@ impl Wm {
                         w.prev_state
                     };
                     if w.state == WindowState::Normal {
-                        w.rect = w.restore_rect;
+                        // A snapped window returns to its snap
+                        // geometry, not the pre-snap rect it
+                        // keeps for unsnap.
+                        w.rect = match w.placement {
+                            Placement::Snapped(zone) if zone != SnapZone::Maximize => {
+                                snap_rect(zone, area, gap)
+                            }
+                            _ => w.restore_rect,
+                        };
                     }
                 }
                 (_, WindowState::Normal) => {
@@ -1763,6 +1784,32 @@ pub fn demo_wm() -> Wm {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_snap_geometry_survives_minimize_restore() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.snap(id, SnapZone::LeftHalf).unwrap();
+        let snapped = wm.window(id).unwrap().rect;
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        wm.set_state(id, WindowState::Normal).unwrap();
+        let w = wm.window(id).unwrap();
+        assert_eq!(w.placement, Placement::Snapped(SnapZone::LeftHalf));
+        assert_eq!(w.rect, snapped);
+    }
+
+    #[test]
+    fn proof8_move_to_hidden_workspace_repairs_focus() {
+        let mut wm = demo_wm();
+        let editor = wm.windows[0].id;
+        wm.focus(editor);
+        let ws2 = wm.workspaces[1].id;
+        wm.move_window_to_workspace(editor, ws2).unwrap();
+        assert!(
+            wm.focused != Some(editor) || wm.window(editor).is_some_and(|w| wm.is_visible(w)),
+            "focus left on invisible window"
+        );
+    }
     use super::*;
 
     fn area() -> Geo {

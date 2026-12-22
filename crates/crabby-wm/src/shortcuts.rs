@@ -122,6 +122,32 @@ impl Chord {
     }
 }
 
+fn is_modifier_name(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd" | "command"
+    )
+}
+
+impl Chord {
+    /// Canonical form for registry comparisons: a forged
+    /// struct literal (`key: "tab"`) is the same physical
+    /// chord as `Chord::alt("Tab")` and must conflict.
+    fn canonical(&self) -> Chord {
+        Chord {
+            key: canonical_key(&self.key),
+            ..*self
+        }
+    }
+    fn is_valid(&self) -> bool {
+        // Canonicalised first (register/rebind/lookup all
+        // canonicalise), so a forged `tab` is valid and
+        // conflicts, while a fabricated name (`Banana`,
+        // `F25`, a modifier alone) never registers.
+        !self.key.trim().is_empty() && !is_modifier_name(&self.key) && valid_key_name(&self.key)
+    }
+}
+
 /// The key grammar both constructors and parse accept: one
 /// plain character, a named key, or F1..=F24 spelled
 /// canonically. Unknown multi-letter names ("Banana",
@@ -260,7 +286,11 @@ impl ShortcutRegistry {
     /// Register, refusing a chord that is already bound (the
     /// existing binding is named in the error).
     pub fn register(&mut self, chord: Chord, action: WmAction) -> Result<(), String> {
-        if let Some((_, existing)) = self.entries.iter().find(|(c, _)| *c == chord) {
+        let chord = chord.canonical();
+        if !chord.is_valid() {
+            return Err(format!("invalid chord {:?}", chord.format()));
+        }
+        if let Some((_, existing)) = self.entries.iter().find(|(c, _)| c.canonical() == chord) {
             return Err(format!(
                 "{} is already bound to {:?}",
                 chord.format(),
@@ -273,20 +303,23 @@ impl ShortcutRegistry {
 
     /// Rebind: replace any existing binding for the chord.
     pub fn rebind(&mut self, chord: Chord, action: WmAction) {
-        self.entries.retain(|(c, _)| *c != chord);
+        let chord = chord.canonical();
+        self.entries.retain(|(c, _)| c.canonical() != chord);
         self.entries.push((chord, action));
     }
 
     pub fn unregister(&mut self, chord: &Chord) -> bool {
+        let chord = chord.canonical();
         let before = self.entries.len();
-        self.entries.retain(|(c, _)| c != chord);
+        self.entries.retain(|(c, _)| c.canonical() != chord);
         self.entries.len() != before
     }
 
     pub fn lookup(&self, chord: &Chord) -> Option<&WmAction> {
+        let chord = chord.canonical();
         self.entries
             .iter()
-            .find(|(c, _)| c == chord)
+            .find(|(c, _)| c.canonical() == chord)
             .map(|(_, a)| a)
     }
 
@@ -370,6 +403,27 @@ impl ShortcutRegistry {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_noncanonical_chord_conflict_and_modifier_key_refused() {
+        let mut r = ShortcutRegistry::new();
+        let forged = Chord {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            sup: false,
+            key: "tab".into(),
+        };
+        r.register(forged, WmAction::AltTabNext).unwrap();
+        assert!(r.register(Chord::alt("Tab"), WmAction::AltTabPrev).is_err());
+        assert_eq!(
+            r.lookup(&Chord::alt("TAB")).map(|a| format!("{a:?}")),
+            Some("AltTabNext".into())
+        );
+        assert!(Chord::parse("Super++").is_err());
+        assert!(Chord::parse("Alt+").is_err());
+        assert!(Chord::parse("Super").is_err());
+    }
     use super::*;
 
     #[test]

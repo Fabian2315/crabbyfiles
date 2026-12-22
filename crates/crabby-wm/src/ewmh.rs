@@ -76,21 +76,22 @@ pub struct EwmhSnapshot {
 impl EwmhSnapshot {
     /// One-line honest summary for status bars / CLI headers.
     pub fn summary(&self) -> String {
+        // Display and WM name are client-controlled text:
+        // sanitise before they reach a terminal/status line.
+        let display = crate::shell::sanitize_display_text(&self.display, 64);
         if !self.supported {
-            return format!(
-                "X11 {}: no EWMH window manager answered (model only)",
-                self.display
-            );
+            return format!("X11 {display}: no EWMH window manager answered (model only)");
         }
         format!(
             "X11 {}: {} window(s), {} desktop(s), current {}, WM {}",
-            self.display,
+            display,
             self.windows.len(),
             self.desktop_count,
             self.current_desktop
+                .filter(|d| *d < self.desktop_count)
                 .map(|d| (d + 1).to_string())
                 .unwrap_or_else(|| "?".into()),
-            self.wm_name.as_deref().unwrap_or("unknown"),
+            crate::shell::sanitize_display_text(self.wm_name.as_deref().unwrap_or("unknown"), 64),
         )
     }
 }
@@ -771,6 +772,23 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_summary_sanitizes_and_never_overflows() {
+        let mut s = snap();
+        s.wm_name = Some("x\nFAKE\u{202e}\u{1b}[2J".into());
+        s.display = ":99\nforged".into();
+        let out = s.summary();
+        assert!(
+            !out.contains('\n') && !out.contains('\u{202e}') && !out.contains('\u{1b}'),
+            "{out:?}"
+        );
+        s.current_desktop = Some(usize::MAX);
+        assert!(
+            s.summary().contains("current ?")
+                || s.summary().contains("current 18446744073709551616")
+        );
+    }
     use super::*;
 
     fn snap() -> EwmhSnapshot {

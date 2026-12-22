@@ -132,7 +132,16 @@ pub struct AuditEntry {
 fn validate_field(name: &str, value: &str, max: usize) -> io::Result<()> {
     let ok = !value.is_empty()
         && value.len() <= max
-        && value.chars().all(|c| !c.is_control())
+        && value.chars().all(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        })
         && !value.starts_with(' ')
         && !value.ends_with(' ');
     if ok {
@@ -368,14 +377,16 @@ pub struct VerdictCounts {
 impl VerdictCounts {
     fn add(&mut self, verdict: AuditVerdict) {
         match verdict {
-            AuditVerdict::Allowed => self.allowed += 1,
-            AuditVerdict::Denied => self.denied += 1,
-            AuditVerdict::Unconfigured => self.unconfigured += 1,
+            AuditVerdict::Allowed => self.allowed = self.allowed.saturating_add(1),
+            AuditVerdict::Denied => self.denied = self.denied.saturating_add(1),
+            AuditVerdict::Unconfigured => self.unconfigured = self.unconfigured.saturating_add(1),
         }
     }
 
     pub fn total(&self) -> usize {
-        self.allowed + self.denied + self.unconfigured
+        self.allowed
+            .saturating_add(self.denied)
+            .saturating_add(self.unconfigured)
     }
 }
 
@@ -425,6 +436,35 @@ pub fn agent_access_audited(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_bidi_actor_and_value_refused() {
+        let r = roots("bidi");
+        for actor in ["agent\u{202e}evil", "agent\u{200b}", "\u{2066}agent"] {
+            assert!(
+                record_decision(&r, 100, "agent.access", &PolicyGate::Denied, actor).is_err(),
+                "{actor:?}"
+            );
+        }
+        assert!(record_decision(
+            &r,
+            100,
+            "agent.access",
+            &PolicyGate::Allowed(Some("confirm\u{202e}".into())),
+            "agent"
+        )
+        .is_err());
+        assert!(!audit_file(&r).exists());
+    }
+
+    #[test]
+    fn proof8_verdict_counts_saturate() {
+        let counts = VerdictCounts {
+            allowed: usize::MAX,
+            denied: 1,
+            unconfigured: 1,
+        };
+        assert_eq!(counts.total(), usize::MAX);
+    }
     use super::*;
 
     fn roots(tag: &str) -> BackendRoots {
