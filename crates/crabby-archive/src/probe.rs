@@ -53,13 +53,22 @@ fn volume_index(digits: &str) -> Option<Option<u32>> {
     }
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() {
-        return None; // volume 0 does not exist
+        // Volume 0 does not exist as an index, but the
+        // shape is still a split volume (a forged/renamed
+        // set member), never an ordinary archive name.
+        return Some(None);
     }
     Some(trimmed.parse::<u32>().ok())
 }
 
 pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
-    let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    // Windows strips trailing dots/spaces per component:
+    // `a.zip.001 ` is volume 1 there.
+    let name = file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file_name)
+        .trim_end_matches([' ', '.']);
     let lower = name.to_ascii_lowercase();
 
     // name.partN.rar
@@ -462,6 +471,9 @@ pub struct TarProbe {
     pub missing_end_marker: bool,
     /// A single zero block where two are required.
     pub short_end_marker: bool,
+    /// Pax/GNU override headers with no following entry:
+    /// the override names nothing (dangling).
+    pub dangling_overrides: usize,
 }
 
 const MAX_PROBE_TAR_HEADERS: usize = 8192;
@@ -477,21 +489,29 @@ fn tar_octal(field: &[u8]) -> Option<u64> {
         }
         return Some(v);
     }
-    let text: String = field
-        .iter()
-        .take_while(|&&b| b != 0)
-        .map(|&b| b as char)
-        .collect();
-    let text = text.trim();
-    if text.is_empty() {
-        return Some(0);
+    // Exact grammar, no trim/repair: optional leading
+    // spaces, at least one octal digit, then only spaces
+    // and/or NUL terminators. Blank fields, tabs, and
+    // bytes smuggled after the NUL are not values other
+    // readers agree on. (Checksum "%06o\\0 " and size
+    // "%011o\\0" both fit.)
+    let mut i = 0usize;
+    while i < field.len() && field[i] == b' ' {
+        i += 1;
     }
-    // from_str_radix accepts a leading '+', which no tar
-    // writer emits and other readers reject.
-    if !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+    let start = i;
+    while i < field.len() && (b'0'..=b'7').contains(&field[i]) {
+        i += 1;
+    }
+    if i == start {
         return None;
     }
-    u64::from_str_radix(text, 8).ok()
+    if field[i..].iter().any(|&b| b != b' ' && b != 0) {
+        return None;
+    }
+    // A digit after terminator padding is a second value.
+    let digits = std::str::from_utf8(&field[start..i]).ok()?;
+    u64::from_str_radix(digits, 8).ok()
 }
 
 fn tar_checksum_ok(block: &[u8]) -> bool {
@@ -552,7 +572,9 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
         malformed_pax_headers: 0,
         missing_end_marker: false,
         short_end_marker: false,
+        dangling_overrides: 0,
     };
+    let mut pending_override = false;
     let mut pos = 0usize;
     let mut pending_pax_size: Option<u64> = None;
     // Global pax (`g`) size applies to every following
@@ -589,6 +611,11 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             break;
         }
         probe.headers_scanned += 1;
+        match block[156] {
+            b'x' | b'L' | b'K' | b'N' => pending_override = true,
+            b'g' | b'V' => {}
+            _ => pending_override = false,
+        }
         match block[156] {
             b'x' | b'g' => {
                 probe.pax_headers += 1;
@@ -666,6 +693,9 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             break;
         }
         pos = next as usize;
+    }
+    if pending_override {
+        probe.dangling_overrides = 1;
     }
     probe.variant = variant;
     Some(probe)
@@ -818,6 +848,14 @@ impl ArchiveProbe {
             if z.encrypted_entries.is_none() {
                 parts.push("encryption unknown".to_string());
             }
+            if let Some(n) = z.encrypted_entries {
+                if n > 0 {
+                    parts.push(format!(
+                        "{n} encrypted/password-protected entr{}",
+                        if n == 1 { "y" } else { "ies" }
+                    ));
+                }
+            }
         }
         if let Some(s) = &self.split {
             parts.push(match s.index {
@@ -851,9 +889,156 @@ impl ArchiveProbe {
             if t.missing_end_marker || t.short_end_marker {
                 parts.push("missing/short end-of-archive marker".to_string());
             }
+            if t.sparse_entries > 0 {
+                parts.push(format!(
+                    "{} sparse entr{}",
+                    t.sparse_entries,
+                    if t.sparse_entries == 1 { "y" } else { "ies" }
+                ));
+            }
+            if t.dangling_overrides > 0 {
+                parts.push("dangling pax/GNU override".to_string());
+            }
+        }
+        if let Some(g) = &self.gzip {
+            if let Some(name) = &g.original_name {
+                if crate::unsafe_entry_name(name) {
+                    parts.push("gzip unsafe original name".to_string());
+                }
+            }
         }
         parts.join(", ")
     }
+}
+
+/// A parseable ZIP local-header entry at `at` whose whole
+/// extent stays within `limit`: version/method/flags a
+/// writer could emit, a printable name, and data that fits.
+/// Used to name complete entries smuggled into regions no
+/// central-directory entry references (prefix/gaps), while
+/// a non-ZIP SFX stub stays unjudged.
+pub(crate) fn parseable_local_entry(data: &[u8], at: usize, limit: usize) -> Option<String> {
+    if data.get(at..at + 4) != Some(b"PK\x03\x04".as_slice()) {
+        return None;
+    }
+    let version = u16le(data, at + 4)?;
+    let flags = u16le(data, at + 6)?;
+    let method = u16le(data, at + 8)?;
+    let comp = u32le(data, at + 18)?;
+    let nl = u16le(data, at + 26)? as usize;
+    let el = u16le(data, at + 28)? as usize;
+    if version > 63
+        || flags & !(0x003f | 0x0040 | 0x0800 | 0x2000) != 0
+        || !matches!(method, 0 | 8 | 9 | 12 | 14 | 93 | 95 | 99)
+        || nl == 0
+        || nl > 4096
+    {
+        return None;
+    }
+    let name_at = at.checked_add(30)?;
+    let name = data.get(name_at..name_at.checked_add(nl)?)?;
+    if name.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let data_at = name_at.checked_add(nl)?.checked_add(el)?;
+    if data_at > limit {
+        return None;
+    }
+    // With a data descriptor or saturated sizes the extent
+    // is not in the header; the header itself fitting the
+    // unreferenced region is already the smuggled shape.
+    if flags & 0x0008 == 0 && comp != 0xffff_ffff {
+        if data_at
+            .checked_add(comp as usize)
+            .is_none_or(|end| end > limit)
+        {
+            return None;
+        }
+    }
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+/// First parseable local entry inside any of `regions`
+/// (byte ranges no directory entry references).
+pub(crate) fn smuggled_local_in(
+    data: &[u8],
+    regions: &[(usize, usize)],
+    limit: usize,
+) -> Option<(usize, String)> {
+    for &(start, end) in regions {
+        let end = end.min(data.len()).min(limit);
+        if start >= end {
+            continue;
+        }
+        let mut at = start;
+        while at + 4 <= end {
+            if &data[at..at + 4] == b"PK\x03\x04" {
+                if let Some(name) = parseable_local_entry(data, at, limit) {
+                    // Header must lie inside the region.
+                    if at + 30 <= end {
+                        return Some((at, name));
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+    None
+}
+
+/// Walk the directory's local extents and scan the
+/// unreferenced regions before the central directory for
+/// a complete local entry. `None` when extents cannot be
+/// established exactly (multi-disk, ZIP64 sizes, missing
+/// local headers) — unknown is not claimed either way.
+fn smuggled_zip_local(data: &[u8], z: &ZipProbe) -> Option<(usize, String)> {
+    if z.multi_disk || z.directory_disagreement || z.entries_total > MAX_PROBE_CD_ENTRIES {
+        return None;
+    }
+    let cd_start = usize::try_from(z.central_dir_offset).ok()?;
+    if cd_start > data.len() {
+        return None;
+    }
+    let mut pos = cd_start;
+    let mut extents: Vec<(usize, usize)> = Vec::new();
+    for _ in 0..z.entries_total {
+        if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+            return None;
+        }
+        let flags = u16le(data, pos + 8)?;
+        let comp = u32le(data, pos + 20)?;
+        let nl = u16le(data, pos + 28)? as usize;
+        let el = u16le(data, pos + 30)? as usize;
+        let cl = u16le(data, pos + 32)? as usize;
+        let local = u32le(data, pos + 42)? as usize;
+        if comp == 0xffff_ffff || local == 0xffff_ffff {
+            return None;
+        }
+        let lnl = u16le(data, local + 26)? as usize;
+        let lel = u16le(data, local + 28)? as usize;
+        let mut end = local.checked_add(30 + lnl + lel + comp as usize)?;
+        if flags & 0x0008 != 0 {
+            end = end.checked_add(16)?;
+        }
+        if end > cd_start {
+            return None;
+        }
+        extents.push((local, end));
+        pos = pos.checked_add(46 + nl + el + cl)?;
+    }
+    extents.sort_unstable();
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for (start, end) in extents {
+        if start > cursor {
+            regions.push((cursor, start));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < cd_start {
+        regions.push((cursor, cd_start));
+    }
+    smuggled_local_in(data, &regions, cd_start)
 }
 
 /// Probe `data` under display name `file_name` (the name is only
@@ -1103,6 +1288,57 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             }
         }
     }
+    // Recognized-but-truncated/invalid shapes are named,
+    // not silent: a bare magic with no readable structure
+    // is not a clean empty archive.
+    if (data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+        || data.starts_with(b"PK\x06\x06"))
+        && probe.zip.is_none()
+    {
+        probe.warnings.push(
+            "ZIP signature present but no readable end-of-central-directory: truncated or invalid ZIP"
+                .into(),
+        );
+    }
+    if data.starts_with(&[0x1f, 0x8b]) && probe.gzip.is_none() {
+        probe
+            .warnings
+            .push("gzip signature present but the member header is truncated or invalid".into());
+    }
+    if (data.starts_with(b"070701") || data.starts_with(b"070702")) && data.len() < 110 {
+        probe
+            .warnings
+            .push("cpio (newc) signature present but the header is truncated".into());
+    }
+    if data.starts_with(b"070707") && data.len() < 76 {
+        probe
+            .warnings
+            .push("cpio (odc) signature present but the header is truncated".into());
+    }
+    if data == b"!<arch>\n" || data == b"!<thin>\n" {
+        probe
+            .warnings
+            .push("ar signature with no members: empty or truncated archive".into());
+    }
+    if let Some(t) = &probe.tar {
+        if t.dangling_overrides > 0 {
+            probe
+                .warnings
+                .push("dangling pax/GNU override header with no following entry".into());
+        }
+    }
+    // Complete local entries in regions the directory does
+    // not reference (SFX prefix, gaps): a smuggled second
+    // payload streaming readers would extract.
+    if let Some(z) = &probe.zip {
+        if let Some((at, name)) = smuggled_zip_local(data, z) {
+            probe.warnings.push(format!(
+                "unreferenced local ZIP entry {name:?} at offset {at} (smuggled entry no directory record names)"
+            ));
+        }
+    }
     // Warnings embed archive-controlled names (maintainer
     // scripts, signatures): one warning is one bounded line
     // for every caller, not only the open path that used to
@@ -1322,8 +1558,9 @@ mod chunk4_tests {
                 .index,
             Some(2)
         );
-        assert!(detect_split_volume("x.part0.rar").is_none());
-        assert!(detect_split_volume("x.zip.000").is_none());
+        // Volume 0: split shape, unknown index.
+        assert_eq!(detect_split_volume("x.part0.rar").unwrap().index, None);
+        assert_eq!(detect_split_volume("x.zip.000").unwrap().index, None);
     }
 
     #[test]
