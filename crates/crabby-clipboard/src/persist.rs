@@ -93,6 +93,12 @@ fn is_format_spoof(c: char) -> bool {
 }
 
 fn escape(text: &str) -> String {
+    // Fast path: plain ASCII with nothing to escape is
+    // a copy, not a per-char rebuild (store-sized
+    // entries serialise through here).
+    if text.is_ascii() && !text.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -204,6 +210,15 @@ pub fn serialize_history(history: &History) -> (String, usize) {
             || ids.contains(&e.id)
             || texts.contains(e.text.as_str())
         {
+            withheld += 1;
+            continue;
+        }
+        // Length refusal before the sensitivity scan
+        // and escape: the escaped line is never shorter
+        // than the text, so an entry that cannot fit
+        // under the store cap is withheld from its
+        // length alone.
+        if (out.len() + e.text.len()) as u64 > MAX_STORE_BYTES {
             withheld += 1;
             continue;
         }
@@ -501,6 +516,9 @@ fn validate_writable(history: &History) -> Result<(), String> {
             return refuse("duplicate entry ids or texts would merge on reload");
         }
         written += 1;
+        if written > MAX_STORE_ENTRIES {
+            return refuse("more entries than a load will consider");
+        }
         if e.pinned {
             pinned_bytes = pinned_bytes.saturating_add(e.text.len());
             // Pinned entries bypass the history caps, so
@@ -514,17 +532,14 @@ fn validate_writable(history: &History) -> Result<(), String> {
             }
         } else {
             unpinned += 1;
+            if unpinned > DEFAULT_CAP {
+                return refuse("more unpinned entries than the history cap keeps on reload");
+            }
             unpinned_bytes = unpinned_bytes.saturating_add(e.text.len());
+            if unpinned_bytes > DEFAULT_BYTE_BUDGET {
+                return refuse("more unpinned text bytes than the byte budget keeps on reload");
+            }
         }
-    }
-    if written > MAX_STORE_ENTRIES {
-        return refuse("more entries than a load will consider");
-    }
-    if unpinned > DEFAULT_CAP {
-        return refuse("more unpinned entries than the history cap keeps on reload");
-    }
-    if unpinned_bytes > DEFAULT_BYTE_BUDGET {
-        return refuse("more unpinned text bytes than the byte budget keeps on reload");
     }
     Ok(())
 }
