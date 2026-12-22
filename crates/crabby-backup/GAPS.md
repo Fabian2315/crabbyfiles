@@ -534,3 +534,22 @@ hash-verified restore preflight (corrupt/missing refuses
 before any write). GUI/CLI/agent surfaces for the partial
 and catalog reports are not wired yet; real Windows/macOS
 proof remains owed.
+
+Interrupted-backup resume (chief lane 4, 2026-12-22):
+checkpoint journal (`checkpoint.txt`, 0600, batched fsync) in
+the `.partial-` directory records every fully-ingested file;
+the next run of the same job shape adopts the newest matching
+partial and completes it under the interrupted snapshot id,
+reusing checkpointed files only when the fresh scan SHA-256
+matches and all recorded chunks are present. Torn-tail
+tolerant, strict otherwise (canonical numbers, lowercase
+hashes, chunk lengths sum to size, duplicates refuse);
+foreign/corrupt/symlinked checkpoints are left untouched for
+list/discard. RunReport/CLI/history/partial-listing surfaces
+name the resume. Honest limits: cancel/ordinary errors still
+remove the partial (resume is for hard interruption); the scan
+still hashes every source, so resume saves the ingest re-read,
+not the scan; chunk presence is checked, chunk bytes are not
+re-hashed on reuse (verify hash-checks); GUI resume status and
+agent-bus resume fields are not wired yet; real
+Windows/macOS/power-loss proof owed.

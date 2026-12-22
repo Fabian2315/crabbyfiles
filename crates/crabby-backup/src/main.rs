@@ -453,6 +453,16 @@ struct BackupTask {
 
 /// Status suffix naming the auto-sign key (Leap-25), empty
 /// when the job does not auto-sign.
+fn resumed_suffix(report: &RunReport) -> String {
+    match &report.resumed_from_snapshot_id {
+        Some(id) => format!(
+            "; resumed interrupted backup {id}: {} file(s) ({} bytes) reused from checkpoint",
+            report.resumed_files, report.resumed_bytes
+        ),
+        None => String::new(),
+    }
+}
+
 fn signed_suffix(report: &RunReport) -> String {
     match &report.signed_key_id {
         Some(id) => format!("; manifest signed (key {id})"),
@@ -10544,12 +10554,13 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}{}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
                 report.diff.summary(),
+                resumed_suffix(&report),
                 signed_suffix(&report),
                 compression_suffix_en(&report)
             ),

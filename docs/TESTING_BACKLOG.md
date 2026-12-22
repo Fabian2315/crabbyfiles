@@ -603,8 +603,15 @@ app, the testing still owed before the app can be called done.
       clean tree and diff (2026-12-21, #771: Linux tree-diff
       test covers all five plus anchored/dir-only/negated
       excludes; Windows/Mac semantics remain the item below)
+- [x] Interrupted-backup resume (2026-12-22, chief lane 4):
+      checkpoint journal in the partial, next run adopts and
+      completes it reusing scan-hash-verified checkpointed
+      files; changed-source/missing-chunk/foreign/corrupt/
+      torn-tail/symlink cases unit-covered in `resume::tests`.
+      Owed: real power-loss/Windows/macOS proof, GUI + agent-bus
+      resume surfaces
 - [ ] Signed manifests / daemon / cloud destination if
-      implemented; interrupted-backup resume
+      implemented
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
       points, extended attributes); real screen reader pass
       for editor text fields; RTL layout mirroring
