@@ -222,9 +222,23 @@ nothing here claims real-Windows/Mac proof.
   budgets bound hostile listings. VM tests only.
 - Still open: whole archive still read into memory to
   browse; conflict row's file entry not separately openable
-  (extraction selection reaches it); no search UI over the
-  core `search` yet; equivalence is canonical fold, not
-  NTFS upcase tables. No real-Windows proof yet.
+  (extraction selection reaches it); equivalence is
+  canonical fold, not NTFS upcase tables. No real-Windows
+  proof yet.
+- Closed (2026-12-22, chief lane 1, same day): archive
+  search UI. Core `search_report` ranks hits (exact name >
+  name prefix > name substring > parent-only), ANDs
+  whitespace terms, and always reports the true total past
+  the shown cap; unsafe/skipped entries are never hits.
+  Explorer gains Ctrl+F whole-archive search over the
+  session tree: live results with full in-archive paths,
+  shown/total status (cap named, skipped still counted),
+  Enter lands on the first result, open/navigate/extract
+  (full paths preserved) and go-to-containing-folder from
+  results, Esc/Backspace return to the folder underneath
+  unmoved, 8 new i18n keys x 7 locales, `archive-search`
+  headless scene. VM tests only; no Light/Dark/Glass or
+  real-hardware proof yet (TESTING_BACKLOG).
 
 ## Files/Trash (2026-12-22, chief lane 1)
 

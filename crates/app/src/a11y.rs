@@ -1744,21 +1744,39 @@ impl App {
                         self.content_right(w) - self.content_left(w),
                         self.row_h(),
                     );
-                    b.node(Role::ListItem, row.name.clone(), r)
-                        .action_id(format!("archive-row:{}", row.full))
-                        .value(value)
-                        .state(A11yState {
-                            selected: session.selected.contains(&row.full),
-                            ..Default::default()
-                        })
+                    b.node(
+                        Role::ListItem,
+                        if session.search.is_some() {
+                            row.full.clone()
+                        } else {
+                            row.name.clone()
+                        },
+                        r,
+                    )
+                    .action_id(format!("archive-row:{}", row.full))
+                    .value(value)
+                    .state(A11yState {
+                        selected: session.selected.contains(&row.full),
+                        ..Default::default()
+                    })
                 })
                 .collect();
             (
                 children,
-                i18n::tf(
-                    "a11y.files_in_archive",
-                    &[("name", &session.display), ("dir", &session.dir)],
-                ),
+                match &session.search {
+                    Some(search) => i18n::tf(
+                        "archive.search_header",
+                        &[
+                            ("name", &session.display),
+                            ("query", &search.query),
+                            ("count", &i18n::fmt_int(search.total as i64)),
+                        ],
+                    ),
+                    None => i18n::tf(
+                        "a11y.files_in_archive",
+                        &[("name", &session.display), ("dir", &session.dir)],
+                    ),
+                },
             )
         } else {
             (

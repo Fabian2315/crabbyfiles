@@ -2802,6 +2802,21 @@ app, the testing still owed before the app can be called done.
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
 
+## Explorer archive search (2026-12-22, chief lane 1)
+- [x] Offline tests: core ranked/multi-term/truncation-honest
+      `search_report` (unsafe entries never hits), app search
+      flow (Ctrl+F, live results, query editing, Enter to
+      first result, go-to-containing-folder, Esc back to the
+      unmoved folder), nested search-path extraction
+      preserving full paths without sweeping prefix siblings
+- [ ] Light/Dark/Glass renders of the `archive-search` scene
+      visually verified; real-Windows/macOS proof of Ctrl+F
+      routing, IME text entry into the query, and high-DPI
+      header geometry
+- [ ] Very-large-archive search latency on real hardware
+      (ranking is O(nodes) per keystroke over the in-memory
+      listing, by design)
+
 ## Explorer archive worker + details columns (2026-12-18, chief lane 1)
 - [x] Offline unit/e2e tests: core extract-progress cancel
       (ZIP/TAR/7z/single-file), detail-columns model, app

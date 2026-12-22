@@ -508,6 +508,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   script executes until an extension runtime hosts it, and
   identical file injections from two entries of one
   extension dedup per document (labelled subset choice).
+### Files: archive-as-folder search (2026-12-22)
+- **Ctrl+F searches the whole archive** while browsing it as a
+  virtual folder (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented "no search UI over the core `search`"
+  gap. Core `archive_browse::search_report` ranks hits (exact
+  name, name prefix, name substring, parent-only), ANDs
+  whitespace-separated terms, and always reports the true
+  total past the 500-row shown cap; unsafe/skipped entries
+  are never hits and stay counted in the status line. Results
+  show full in-archive paths and open, navigate,
+  go-to-containing-folder, and extract (full paths preserved,
+  prefix-sharing siblings never swept in) like listing rows;
+  Esc returns to the folder underneath, which never moved.
+  8 new i18n keys x 7 locales and an `archive-search`
+  headless scene. Honest limits: name/path search only (no
+  content search inside entries), VM tests only, no
+  Light/Dark/Glass or real-hardware proof yet.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -2107,6 +2107,9 @@ impl App {
         if self.archive_prompt_text(text) {
             return;
         }
+        if self.archive_search_text(text) {
+            return;
+        }
         if self.network_paste(text) {
             return;
         }
@@ -4341,6 +4344,17 @@ impl App {
             "arc-extract-folder" => self.archive_extract(false, true),
             "arc-extract-all" => self.archive_extract(true, false),
             "arc-extract-all-folder" => self.archive_extract(true, true),
+            "arc-search" => self.archive_search_start(),
+            "arc-search-clear" => self.archive_search_clear(),
+            "arc-go-parent" => {
+                let idx = self.archive.session.as_ref().and_then(|s| {
+                    s.anchor
+                        .or_else(|| s.rows.iter().position(|r| s.selected.contains(&r.full)))
+                });
+                if let Some(idx) = idx {
+                    self.archive_go_parent(idx);
+                }
+            }
             "arc-up" => {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }
