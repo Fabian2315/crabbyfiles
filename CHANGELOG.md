@@ -333,6 +333,41 @@ version (currently 0.2.0, pre-release; packaging prep on
   bounds when capped, chip cache refreshes on query/filter/
   count change, and real-host keyboard/mouse proof is owed
   (TESTING_BACKLOG).
+### Browser: extension update-check model (2026-12-22)
+- **Extensions with an `update_url` now have an update-check
+  model** (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_update.rs` sits beside
+  the manifest/package/registry models: check planning
+  (single and batched Chrome `x=id%3D...%26v%3D...%26uc`
+  request URLs grouped by update URL, https-only with a
+  local-http development exception, credential/fragment/
+  backslash/whitespace/pre-existing-`x=` refusal), a strict
+  bounded `gupdate` XML update-manifest parser (protocol
+  2.0; DOCTYPE, CDATA, processing instructions, unknown
+  entities, duplicate attributes/appids/updatechecks
+  refused; depth/element/attribute/text caps; invalid
+  appids skipped and counted), the offer decision engine
+  (version comparison with equal/downgrade refusal,
+  `codebase` re-validated under the same URL rules,
+  `hash_sha256`/`size` validated with size capped by the
+  package cap, `prodversionmin` deferral, and
+  downloaded-package verification against the offer), and
+  check scheduling (periodic interval with deterministic
+  per-extension jitter, exponential failure backoff,
+  manual-check throttling, declined-version suppression,
+  bounded length-prefixed persistence re-validated whole on
+  load).
+- Honest limits: the model decides, it does not fetch,
+  download, or install -- wiring the planned request through
+  the engine fetch path and an accepted offer through
+  package inspection + registry consent is still owed, as
+  are a store/Omaha-protocol-3 client for extensions
+  without an `update_url`, the
+  `chrome.runtime.requestUpdateCheck` JS surface, and
+  rollback/differential updates. Interval/backoff/throttle
+  constants are labeled subset choices, not Chrome-exact.
+  Real-Windows Browser proof (including the TLS ROOT-store
+  retest) remains owed and is not claimed.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

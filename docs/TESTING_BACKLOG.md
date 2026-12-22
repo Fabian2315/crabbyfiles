@@ -5897,3 +5897,25 @@ app, the testing still owed before the app can be called done.
       in-place migrate rename, recovery-key print-once flow on
       Roshan's machines; interactive password prompt (no-echo
       TTY) not implemented -- env/file only by design.
+## Browser extension update-check model (2026-12-22, chief/1111-lane2b)
+      --offline -j2 --lib extension_update` -- 12 passed,
+      0 failed (version comparison padding/numeric order,
+      single + batched `x=id...` check planning with
+      grouping/splitting, unsafe update-URL refusals,
+      `gupdate` ok/noupdate/error/missing-status parsing,
+      hostile-manifest refusals incl. DOCTYPE/CDATA/unknown
+      entities/duplicate attributes/appids/updatechecks,
+      truncation + mutation no-panic sweep, available-offer
+      evaluation + downloaded-package verification,
+      no-update/deferred/server-error decisions, unsafe-offer
+      refusals incl. downgrade, scheduler spread/success/
+      backoff, manual-check throttling, declined-version
+      suppression, prune, persistence round-trip + tamper
+      refusal).
+      827 passed, 0 failed (815 base + 12 new);
+      touched files.
+- [ ] Real-host proof still owed: planned request fetched
+      through the live engine path, offer downloaded and
+      installed through package inspection + registry
+      consent, store/Omaha client, and Roshan's real-Windows
+      Browser TLS ROOT-store retest (not claimed here).

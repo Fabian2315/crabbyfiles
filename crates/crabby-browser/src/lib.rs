@@ -95,6 +95,18 @@
 //! persistence re-validated on load). Inspecting/unpacking
 //! grants and executes nothing; there is still no extension
 //! runtime or `chrome.*` API (see GAPS.md).
+//! contained unpack writer. Inspecting/unpacking grants and
+//! executes nothing; there is still no extension runtime or
+//! `chrome.*` API (see GAPS.md). [`extension_registry`] is
+//! the installed-extension registry above those layers
+//! (consent-gated install/update/uninstall, permission/host
+//! grants, declarativeNetRequest evaluation), and
+//! [`extension_update`] the update-check model beside it
+//! (manifest `update_url` check planning, strict bounded
+//! `gupdate` XML parsing, the offer decision engine, and
+//! periodic/manual check scheduling with backoff and
+//! declined-version suppression); neither fetches, downloads,
+//! or executes extension code.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -142,6 +154,7 @@ pub mod engine;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
+pub mod extension_update;
 pub mod extensions;
 pub mod favicon;
 pub mod forms;
@@ -268,6 +281,14 @@ pub use extension_storage::{
     MAX_STORAGE_VALUE_NODES, SESSION_QUOTA_BYTES, SYNC_MAX_ITEMS,
     SYNC_MAX_WRITES_PER_HOUR, SYNC_MAX_WRITES_PER_MINUTE, SYNC_QUOTA_BYTES,
     SYNC_QUOTA_BYTES_PER_ITEM, UNLIMITED_LOCAL_QUOTA_BYTES,
+pub use extension_update::{
+    compare_extension_versions, evaluate_update, parse_update_manifest, plan_update_check,
+    plan_update_checks, AppUpdate, AvailableUpdate, ExtensionUpdateState, InstalledForUpdate,
+    ManualCheck, UpdateCheckRequest, UpdateDecision, UpdateManifest, UpdateScheduler,
+    UpdateStatus, MAX_UPDATE_APPS, MAX_UPDATE_BATCH_EXTENSIONS, MAX_UPDATE_IDS_PER_REQUEST,
+    MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_SCHEDULE_ENTRIES, MAX_UPDATE_STATE_BYTES,
+    MAX_UPDATE_URL_BYTES, UPDATE_BACKOFF_BASE_MS, UPDATE_BACKOFF_MAX_MS,
+    UPDATE_CHECK_INTERVAL_MS, UPDATE_INITIAL_SPREAD_MS, UPDATE_MANUAL_MIN_INTERVAL_MS,
 };
 pub use extensions::{
     glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,

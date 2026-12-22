@@ -447,6 +447,23 @@ Real today:
   `storage`/`unlimitedStorage` gating, bounded persistence
   re-validated on load. Model only: no `chrome.*` dispatch
   yet and sync data stays local (see GAPS.md).
+- **Extension update-check model**
+  (`src/extension_update.rs`): manifest `update_url` check
+  planning (single + batched Chrome `x=id...` request URLs;
+  https-only, local-http development exception, credential/
+  fragment/backslash refusal), a strict bounded `gupdate`
+  XML update-manifest parser (DOCTYPE/CDATA/unknown-entity/
+  duplicate refusal, invalid appids skipped and counted),
+  the offer decision engine (equal/downgrade refusal,
+  `codebase`/`hash_sha256`/`size` validation,
+  `prodversionmin` deferral, downloaded-package verification
+  against the offer), and check scheduling (periodic
+  interval with deterministic jitter, exponential failure
+  backoff, manual-check throttling, declined-version
+  suppression, bounded persistence re-validated on load).
+  Decides only: nothing fetches, downloads, or installs an
+  offer yet, and there is no store client or
+  `chrome.runtime.requestUpdateCheck` surface (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -631,6 +648,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_storage.rs` -- per-extension
   `chrome.storage` model: local/sync/session/managed
   isolation, quotas, write-rate limits, persistence.
+- `src/extension_update.rs` -- extension update-check
+  model: `update_url` planning, `gupdate` XML parsing,
+  offer decisions, check scheduling/backoff, persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate, compiled rule index, request
   evaluation model.

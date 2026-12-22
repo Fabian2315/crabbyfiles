@@ -298,6 +298,37 @@ what is real today; this file is the owed list.
   path (evaluation returns a decision; nothing is blocked
   or rewritten yet), and `_metadata/` verified-contents proof
   checking (inventoried with a warning today). Inspecting,
+  load. The update-check model landed beside the registry
+  (2026-12-22, `src/extension_update.rs`): manifest
+  `update_url` check planning (single + batched `x=id...`
+  request URLs, https-only with a local-http development
+  exception, credential/fragment/backslash/pre-existing-`x=`
+  refusal), a strict bounded `gupdate` XML manifest parser
+  (DOCTYPE/CDATA/processing-instruction/unknown-entity/
+  duplicate-attribute/duplicate-appid refusal, invalid
+  appids skipped and counted), the offer decision engine
+  (equal/downgrade refusal, `codebase` re-validated,
+  `hash_sha256`/`size` validated and size capped by the
+  package cap, `prodversionmin` deferral, downloaded-package
+  verification against the offer), and check scheduling
+  (periodic interval with deterministic jitter, exponential
+  failure backoff, manual-check throttling, declined-version
+  suppression, bounded persistence re-validated on load).
+  Still owed: everything that makes an extension run
+  hosting, the `chrome.*`/`browser.*` API surface,
+  options/popup/action UI, per-extension
+  storage isolation, an install/consent UI driving the
+  or rewritten yet), a compiled rule index (evaluation is a
+  linear scan), and `_metadata/` verified-contents proof
+  checking (inventoried with a warning today). The
+  update-check model likewise decides only: nothing fetches
+  the planned request, downloads a `codebase`, or installs
+  an offer yet (that wiring, a store/Omaha-protocol-3
+  client for extensions without an `update_url`, the
+  `chrome.runtime.requestUpdateCheck` JS surface, and
+  rollback/differential updates are still owed; interval,
+  backoff and manual-throttle constants are labeled subset
+  choices, not Chrome-exact). Inspecting,
   unpacking, or registering a package executes nothing. The
   declarativeNetRequest static-ruleset model landed on top
   of the manifest model (2026-12-22,
