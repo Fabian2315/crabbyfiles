@@ -19,10 +19,11 @@
 //! - health: orphaned payloads, orphaned `.trashinfo` files and
 //!   malformed info files, plus a symlink-safe orphan purge;
 //! - the freedesktop `directorysizes` cache (read/write);
-//! - per-volume trash location rules (`.Trash/<uid>` then
-//!   `.Trash-<uid>`, home trash when the file is on the home
-//!   volume) as pure candidate resolution plus a Unix
-//!   device-id check;
+//! - per-volume trash location (`.Trash/<uid>` under a sticky
+//!   shared `.Trash`, else `.Trash-<uid>`, home trash when the
+//!   file is on the home volume): mount-point resolution from
+//!   the Linux mount table or a Unix device-boundary walk,
+//!   with planted symlink/file/other-user candidates refused;
 //! - Windows `$Recycle.Bin` `$I` metadata parsing (v1 fixed-path
 //!   and v2 length-prefixed records: original size, FILETIME
 //!   deletion time, UTF-16 original path) and a plain macOS
@@ -501,16 +502,100 @@ pub fn volume_trash_candidates(mount: &Path, uid: u32) -> Vec<PathBuf> {
     ]
 }
 
-/// Pick where a file's trash lives: the home trash when the
-/// file is on the home volume (or volumes are unknown), else
-/// the first per-volume candidate that already exists, else
-/// `.Trash-<uid>` (the one an unprivileged user may create).
-pub fn choose_trash_root(
+/// Mount point governing `path` from a mount table: the longest
+/// component-wise prefix match wins, and a later row wins a tie
+/// (an overmount shadows the earlier mount at the same point).
+/// Component-wise matters: `/home2/x` is not under `/home`.
+/// Relative paths and relative mount points never match — a
+/// guessed mount would put the trash in an arbitrary place.
+pub fn mount_point_for_path(
+    entries: &[crate::volumes::MountEntry],
+    path: &Path,
+) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut best: Option<&Path> = None;
+    for entry in entries {
+        let mount = entry.mount_point.as_path();
+        if !mount.is_absolute() || !path.starts_with(mount) {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(current) => mount.components().count() >= current.components().count(),
+        };
+        if better {
+            best = Some(mount);
+        }
+    }
+    best.map(Path::to_path_buf)
+}
+
+/// Real uid from `/proc/self/status` content (`Uid:\treal\teffective…`).
+/// Pure so the hostile/malformed shapes are unit-testable; the
+/// effective uid is deliberately not used — the trash directory
+/// name must belong to the user, not a setuid elevation.
+pub fn parse_proc_status_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// This process's real uid on Linux, `None` elsewhere (callers
+/// then keep the home trash rather than guessing a uid).
+pub fn current_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut file = fs::File::open("/proc/self/status").ok()?;
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take(64 * 1024)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        parse_proc_status_uid(&String::from_utf8_lossy(&bytes))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// What is actually sitting at a volume's trash candidates.
+/// `unsafe` means something exists that must never be written
+/// through: a symlink, a plain file, or another user's
+/// directory planted where this user's trash would go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeTrashProbe {
+    /// `<mount>/.Trash` is a real sticky directory owned by
+    /// root or this uid (the spec's admin-created shared trash).
+    pub shared_trash_usable: bool,
+    /// `<mount>/.Trash/<uid>` exists as this uid's real directory.
+    pub uid_dir_usable: bool,
+    /// `<mount>/.Trash/<uid>` exists but is unsafe to use.
+    pub uid_dir_unsafe: bool,
+    /// `<mount>/.Trash-<uid>` exists as this uid's real directory.
+    pub fallback_usable: bool,
+    /// `<mount>/.Trash-<uid>` exists but is unsafe to use.
+    pub fallback_unsafe: bool,
+}
+
+/// Decide a file's trash root from a probed volume, per the
+/// freedesktop spec: home trash on the home volume (or when
+/// the volume is unknown); else `<mount>/.Trash/<uid>` when the
+/// shared `.Trash` is usable (creating the uid dir if absent),
+/// else `<mount>/.Trash-<uid>`. An unsafe candidate is never
+/// used; when both are unsafe the home trash (a cross-volume
+/// move) beats writing through a planted symlink.
+pub fn decide_volume_trash_root(
     home_root: &Path,
     mount: Option<&Path>,
     uid: u32,
     same_volume_as_home: bool,
-    existing: &dyn Fn(&Path) -> bool,
+    probe: &VolumeTrashProbe,
 ) -> PathBuf {
     if same_volume_as_home {
         return home_root.to_path_buf();
@@ -519,15 +604,81 @@ pub fn choose_trash_root(
         return home_root.to_path_buf();
     };
     let candidates = volume_trash_candidates(mount, uid);
-    for candidate in &candidates {
-        if existing(candidate) {
-            return candidate.clone();
-        }
+    if probe.shared_trash_usable && !probe.uid_dir_unsafe {
+        return candidates[0].clone();
     }
-    candidates
-        .into_iter()
-        .nth(1)
-        .unwrap_or_else(|| home_root.to_path_buf())
+    if !probe.fallback_unsafe {
+        return candidates[1].clone();
+    }
+    home_root.to_path_buf()
+}
+
+/// Probe a mount's trash candidates on disk (Unix ownership /
+/// sticky / symlink checks; other platforms report all-absent
+/// and their callers keep the home/OS trash).
+pub fn probe_volume_trash(mount: &Path, uid: u32) -> VolumeTrashProbe {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut probe = VolumeTrashProbe::default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let candidates = volume_trash_candidates(mount, uid);
+        if let Ok(meta) = fs::symlink_metadata(mount.join(".Trash")) {
+            probe.shared_trash_usable = meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.mode() & 0o1000 != 0
+                && (meta.uid() == 0 || meta.uid() == uid);
+        }
+        let classify = |path: &Path| -> (bool, bool) {
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    let usable =
+                        meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid;
+                    (usable, !usable)
+                }
+                Err(_) => (false, false),
+            }
+        };
+        (probe.uid_dir_usable, probe.uid_dir_unsafe) = classify(&candidates[0]);
+        (probe.fallback_usable, probe.fallback_unsafe) = classify(&candidates[1]);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (mount, uid);
+    }
+    probe
+}
+
+/// Pick where a file's trash lives: the home trash when the
+/// file is on the home volume (or volumes are unknown), else
+/// the first per-volume candidate that already exists, else
+/// `.Trash-<uid>` (the one an unprivileged user may create).
+/// Kept for callers with only an existence check; new code
+/// should probe with [`probe_volume_trash`] and decide with
+/// [`decide_volume_trash_root`], which also refuses planted
+/// symlinks and honours a sticky shared `.Trash` whose uid
+/// directory does not exist yet.
+pub fn choose_trash_root(
+    home_root: &Path,
+    mount: Option<&Path>,
+    uid: u32,
+    same_volume_as_home: bool,
+    existing: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    let probe = match mount {
+        Some(mount) => {
+            let candidates = volume_trash_candidates(mount, uid);
+            VolumeTrashProbe {
+                shared_trash_usable: existing(&candidates[0]) || existing(&mount.join(".Trash")),
+                uid_dir_usable: existing(&candidates[0]),
+                uid_dir_unsafe: false,
+                fallback_usable: existing(&candidates[1]),
+                fallback_unsafe: false,
+            }
+        }
+        None => VolumeTrashProbe::default(),
+    };
+    decide_volume_trash_root(home_root, mount, uid, same_volume_as_home, &probe)
 }
 
 // ---------------------------------------------------------------- $Recycle.Bin
@@ -1154,36 +1305,127 @@ impl Trash {
         Ok(entries)
     }
 
-    /// Trash rooted for a file being deleted: home trash on the
-    /// home volume, per-volume trash elsewhere (Unix device-id
-    /// comparison; other platforms use the home root and the
-    /// app routes deletions through the OS bin anyway).
+    /// Trash rooted for a file being deleted: home trash on
+    /// the home volume, per-volume trash elsewhere.
+    ///
+    /// Unix: the file's parent is canonicalized (symlinks in
+    /// the path cannot disguise which volume it is on), its
+    /// device is compared with the home volume's, and on a
+    /// different volume the mount point is found from
+    /// `/proc/self/mountinfo` (Linux; longest-prefix, so bind
+    /// and nested mounts resolve correctly) or by walking
+    /// ancestors to the device boundary (other Unix). The
+    /// candidate is then probed — a sticky shared `.Trash`
+    /// wins, a planted symlink/file/other-user directory at
+    /// either candidate is refused, and any unknown (missing
+    /// file, unreadable mount table, no mount) falls back to
+    /// the home trash, never a guessed `.Trash-<uid>` in an
+    /// arbitrary parent. Non-Unix keeps the home root; the app
+    /// routes deletions through the OS bin there anyway.
     pub fn for_path(path: &Path, uid: u32) -> Trash {
         let home = Trash::home();
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let dev_of = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
             let parent = path.parent().unwrap_or(path);
-            let same_volume = match (
-                dev_of(parent),
-                dev_of(home.root()).or_else(|| crate::entry::home_dir().and_then(|h| dev_of(&h))),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
+            let Ok(canonical) = fs::canonicalize(parent) else {
+                return home;
             };
-            if !same_volume {
-                // Mount point discovery needs the mount table;
-                // without it the honest fallback is the home
-                // trash (a cross-volume move), never a guessed
-                // `.Trash-<uid>` in an arbitrary parent.
-                let _ = uid;
+            let dev_of = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+            let home_dev =
+                dev_of(home.root()).or_else(|| crate::entry::home_dir().and_then(|h| dev_of(&h)));
+            let (Some(file_dev), Some(home_dev)) = (dev_of(&canonical), home_dev) else {
+                return home;
+            };
+            if file_dev == home_dev {
+                return home;
             }
+            let mount = linux_mount_point(&canonical)
+                .or_else(|| device_boundary_mount(&canonical, file_dev));
+            let Some(mount) = mount else {
+                return home;
+            };
+            let probe = probe_volume_trash(&mount, uid);
+            let root = decide_volume_trash_root(home.root(), Some(&mount), uid, false, &probe);
+            return Trash::at(root);
         }
         #[cfg(not(unix))]
-        let _ = (path, uid);
-        home
+        {
+            let _ = (path, uid);
+            home
+        }
     }
+
+    /// [`Self::for_path`] with this process's real uid; home
+    /// trash when the uid cannot be known on this platform.
+    pub fn for_path_current(path: &Path) -> Trash {
+        match current_uid() {
+            Some(uid) => Self::for_path(path, uid),
+            None => Trash::home(),
+        }
+    }
+}
+
+/// Linux mount point for a canonical path from
+/// `/proc/self/mountinfo` (bounded read; `/proc/self/mounts`
+/// fallback). `None` when neither table can be read or no row
+/// governs the path.
+#[cfg(unix)]
+fn linux_mount_point(canonical: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        for (table, is_mountinfo) in [("/proc/self/mountinfo", true), ("/proc/self/mounts", false)]
+        {
+            let Ok(mut file) = fs::File::open(table) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if Read::by_ref(&mut file)
+                .take(4 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > 4 * 1024 * 1024
+            {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let entries = if is_mountinfo {
+                crate::volumes::parse_mountinfo(&text)
+            } else {
+                crate::volumes::parse_proc_mounts(&text)
+            };
+            if let Some(mount) = mount_point_for_path(&entries, canonical) {
+                return Some(mount);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = canonical;
+        None
+    }
+}
+
+/// Mount point by device boundary: the highest ancestor still
+/// on `dev` (its parent is another device, or it is the root).
+/// Misses bind mounts of the same device — Linux prefers the
+/// mount table above — but never invents a mount.
+#[cfg(unix)]
+fn device_boundary_mount(canonical: &Path, dev: u64) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut current = canonical.to_path_buf();
+    for _ in 0..256 {
+        let Some(parent) = current.parent().map(Path::to_path_buf) else {
+            return Some(current);
+        };
+        match fs::metadata(&parent) {
+            Ok(meta) if meta.dev() == dev => current = parent,
+            Ok(_) => return Some(current),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn sort_entries(entries: &mut [TrashEntry], sort: TrashSort) {
@@ -1572,6 +1814,177 @@ mod tests {
             PathBuf::from("/media/usb/.Trash-1000")
         );
         assert_eq!(choose_trash_root(home, None, 1000, false, &|_| false), home);
+    }
+
+    #[test]
+    fn mount_point_longest_prefix_overmount_and_prefix_trap() {
+        let text = "\
+36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+37 36 8:2 / /home rw,relatime - ext4 /dev/sdb1 rw
+38 36 0:40 / /media/usb\\040stick rw - vfat /dev/sdc1 rw
+39 37 0:41 /sub /home/bind rw - ext4 /dev/sdb1 rw
+40 36 8:3 / /media rw - ext4 /dev/sdd1 rw
+41 36 8:4 / /media rw - ext4 /dev/sde1 rw
+";
+        let entries = crate::volumes::parse_mountinfo(text);
+        let at = |p: &str| mount_point_for_path(&entries, Path::new(p));
+        assert_eq!(at("/home/u/file.txt"), Some(PathBuf::from("/home")));
+        assert_eq!(at("/home/bind/x"), Some(PathBuf::from("/home/bind")));
+        // Prefix trap: /home2 is governed by /, not /home.
+        assert_eq!(at("/home2/file.txt"), Some(PathBuf::from("/")));
+        // Octal-escaped space in the mount point decodes.
+        assert_eq!(
+            at("/media/usb stick/photo.jpg"),
+            Some(PathBuf::from("/media/usb stick"))
+        );
+        // Overmount: the later /media row shadows the earlier.
+        assert_eq!(at("/media/other/x"), Some(PathBuf::from("/media")));
+        assert_eq!(at("/etc/hosts"), Some(PathBuf::from("/")));
+        // Relative paths never resolve to a guessed mount.
+        assert_eq!(at("relative/file.txt"), None);
+        assert_eq!(mount_point_for_path(&[], Path::new("/x")), None);
+    }
+
+    #[test]
+    fn volume_trash_decision_matrix() {
+        let home = Path::new("/home/u/.local/share/Trash");
+        let mount = Path::new("/media/usb");
+        let decide = |probe: VolumeTrashProbe| {
+            decide_volume_trash_root(home, Some(mount), 1000, false, &probe)
+        };
+        // Nothing there: unprivileged fallback.
+        assert_eq!(
+            decide(VolumeTrashProbe::default()),
+            PathBuf::from("/media/usb/.Trash-1000")
+        );
+        // Sticky shared .Trash, uid dir not yet created: spec
+        // still prefers .Trash/<uid> (it will be created).
+        assert_eq!(
+            decide(VolumeTrashProbe {
+                shared_trash_usable: true,
+                ..Default::default()
+            }),
+            PathBuf::from("/media/usb/.Trash/1000")
+        );
+        // Planted unsafe uid dir: fall through to the fallback.
+        assert_eq!(
+            decide(VolumeTrashProbe {
+                shared_trash_usable: true,
+                uid_dir_unsafe: true,
+                ..Default::default()
+            }),
+            PathBuf::from("/media/usb/.Trash-1000")
+        );
+        // Both candidates unsafe: home beats writing through a
+        // planted symlink, even cross-volume.
+        assert_eq!(
+            decide(VolumeTrashProbe {
+                shared_trash_usable: true,
+                uid_dir_unsafe: true,
+                fallback_unsafe: true,
+                ..Default::default()
+            }),
+            home
+        );
+        assert_eq!(
+            decide(VolumeTrashProbe {
+                fallback_unsafe: true,
+                ..Default::default()
+            }),
+            home
+        );
+        // Same volume / unknown mount always home.
+        assert_eq!(
+            decide_volume_trash_root(
+                home,
+                Some(mount),
+                1000,
+                true,
+                &VolumeTrashProbe {
+                    shared_trash_usable: true,
+                    ..Default::default()
+                }
+            ),
+            home
+        );
+        assert_eq!(
+            decide_volume_trash_root(home, None, 1000, false, &VolumeTrashProbe::default()),
+            home
+        );
+    }
+
+    #[test]
+    fn proc_status_uid_is_real_uid_only() {
+        assert_eq!(
+            parse_proc_status_uid("Name:\tcrabby\nUid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        // Setuid elevation: real uid wins, not effective.
+        assert_eq!(parse_proc_status_uid("Uid:\t1000\t0\t0\t0\n"), Some(1000));
+        assert_eq!(parse_proc_status_uid("Uid:\n"), None);
+        assert_eq!(parse_proc_status_uid("Uid:\troot\n"), None);
+        assert_eq!(parse_proc_status_uid("Gid:\t1000\n"), None);
+        assert_eq!(parse_proc_status_uid(""), None);
+        #[cfg(target_os = "linux")]
+        assert!(current_uid().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_refuses_planted_symlink_and_nonsticky_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("probe");
+        let mount = base.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let uid = current_uid().unwrap_or(0);
+        // Absent candidates: nothing usable, nothing unsafe.
+        assert_eq!(probe_volume_trash(&mount, uid), VolumeTrashProbe::default());
+        // Non-sticky shared .Trash is not the spec's shared trash.
+        fs::create_dir_all(mount.join(".Trash")).unwrap();
+        fs::set_permissions(mount.join(".Trash"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!probe_volume_trash(&mount, uid).shared_trash_usable);
+        fs::set_permissions(mount.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(probe_volume_trash(&mount, uid).shared_trash_usable);
+        // Planted symlink at the fallback: unsafe, never used.
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, mount.join(format!(".Trash-{uid}"))).unwrap();
+        let probe = probe_volume_trash(&mount, uid);
+        assert!(probe.fallback_unsafe);
+        assert!(!probe.fallback_usable);
+        // A real uid-owned fallback dir is usable.
+        fs::remove_file(mount.join(format!(".Trash-{uid}"))).unwrap();
+        fs::create_dir_all(mount.join(format!(".Trash-{uid}"))).unwrap();
+        assert!(probe_volume_trash(&mount, uid).fallback_usable);
+        // End to end on this volume: trashing into the probed
+        // root round-trips and restores.
+        let root = decide_volume_trash_root(
+            Path::new("/home/u/.local/share/Trash"),
+            Some(&mount),
+            uid,
+            false,
+            &probe_volume_trash(&mount, uid),
+        );
+        assert_eq!(root, mount.join(".Trash").join(uid.to_string()));
+        let trash = Trash::at(&root);
+        let victim = base.join("victim.txt");
+        fs::write(&victim, b"v").unwrap();
+        let item = trash.trash(&victim).unwrap();
+        assert_eq!(trash.restore(&item.name).unwrap(), victim);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn for_path_missing_and_home_volume_stay_home() {
+        // Missing file: no volume can be proven, home fallback.
+        assert_eq!(
+            Trash::for_path(Path::new("/definitely/not/here-0241.txt"), 1000).root(),
+            Trash::home().root()
+        );
+        assert_eq!(
+            Trash::for_path_current(Path::new("/definitely/not/here-0241.txt")).root(),
+            Trash::home().root()
+        );
     }
 
     #[test]
