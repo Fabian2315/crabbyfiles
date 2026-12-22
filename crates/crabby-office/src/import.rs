@@ -3545,6 +3545,9 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "NETWORKDAYS.INTL",
                     "WORKDAY.INTL",
                     "MODE.SNGL",
+                    "MODE.MULT",
+                    "UNICHAR",
+                    "UNICODE",
                     "PERCENTILE.INC",
                     "PERCENTILE.EXC",
                     "QUARTILE.INC",
@@ -4742,6 +4745,9 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "MINIFS",
                     "XMATCH",
                     "MODE.SNGL",
+                    "MODE.MULT",
+                    "UNICHAR",
+                    "UNICODE",
                     "PERCENTILE.INC",
                     "PERCENTILE.EXC",
                     "QUARTILE.INC",
@@ -6982,6 +6988,23 @@ mod tests {
             odf_formula_to_crabby("of:=COM.MICROSOFT.FORECAST.LINEAR(6;[.B1:.B5];[.A1:.A5])")
                 .as_deref(),
             Some("FORECAST.LINEAR(6,B1:B5,A1:A5)")
+        );
+        // MODE.MULT / UNICHAR / UNICODE are implemented, so
+        // Excel's _xlfn. spelling strips to a live formula
+        // instead of refusing to the cached value; the ODS
+        // COM.MICROSOFT. spelling maps back the same way.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.MODE.MULT(A1:A4)+_xlfn.UNICHAR(65)+_xlfn.UNICODE(\"A\")")
+                .as_deref(),
+            Some("MODE.MULT(A1:A4)+UNICHAR(65)+UNICODE(\"A\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.MODE.MULT([.A1:.A4])").as_deref(),
+            Some("MODE.MULT(A1:A4)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.UNICHAR(65)").as_deref(),
+            Some("UNICHAR(65)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(
