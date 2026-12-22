@@ -3626,22 +3626,25 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             // the render harness): two items, one whose
             // original spot is occupied again.
             let entry = |name: &str, original: &str, bytes: u64, date: &str, occupied: bool| {
-                crabby_core::TrashEntry {
-                    item: crabby_core::TrashItem {
-                        name: name.to_string(),
-                        trashed_path: root.join("Trash/files").join(name),
-                        original_path: PathBuf::from(original),
-                        deletion_date: date.to_string(),
-                        is_dir: false,
+                crabby_core::RootedTrashEntry {
+                    root: crabby_core::TrashRootRef::home(root.join("Trash")),
+                    entry: crabby_core::TrashEntry {
+                        item: crabby_core::TrashItem {
+                            name: name.to_string(),
+                            trashed_path: root.join("Trash/files").join(name),
+                            original_path: PathBuf::from(original),
+                            deletion_date: date.to_string(),
+                            is_dir: false,
+                        },
+                        size: crabby_core::TrashSize {
+                            bytes,
+                            files: 1,
+                            dirs: 0,
+                            truncated: false,
+                        },
+                        deleted_unix: crabby_core::parse_deletion_date(date),
+                        original_occupied: occupied,
                     },
-                    size: crabby_core::TrashSize {
-                        bytes,
-                        files: 1,
-                        dirs: 0,
-                        truncated: false,
-                    },
-                    deleted_unix: crabby_core::parse_deletion_date(date),
-                    original_occupied: occupied,
                 }
             };
             app.trash_dlg = Some(crate::trash_ui::TrashDlg::new(vec![
@@ -3661,7 +3664,10 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 ),
             ]));
             if let Some(dlg) = &mut app.trash_dlg {
-                dlg.checked.insert("report.pdf".to_string());
+                dlg.checked.insert(crabby_core::TrashEntryKey {
+                    root: root.join("Trash"),
+                    name: "report.pdf".to_string(),
+                });
             }
         }
         "properties-metadata" => {

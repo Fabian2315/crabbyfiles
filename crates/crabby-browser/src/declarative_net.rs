@@ -8,11 +8,18 @@
 //! extension registry (`crate::extension_registry`) loads
 //! static rulesets from packages, owns dynamic/session pools,
 //! and evaluates across extensions, but nothing is wired into
-//! the live network stack yet and there is no compiled rule
-//! index --
-//! evaluation is a linear scan, so a 30,000-rule ruleset costs
-//! 30,000 condition checks per request until an index lands.
-//! Evaluating a ruleset blocks, redirects, and rewrites nothing
+//! the live network stack yet. Evaluation runs through a
+//! compiled rule index ([`CompiledRuleIndex`]): rules are
+//! bucketed by positive `requestDomains`, by a required literal
+//! substring of their `urlFilter`/`regexFilter` (Aho-Corasick),
+//! or into an always-checked bucket when neither discriminates,
+//! so a 30,000-rule ruleset no longer costs 30,000 condition
+//! checks per request. The index only ever *narrows* to a
+//! candidate superset; every candidate still passes the full
+//! [`RuleCondition::matches`] check, and the linear scan stays
+//! as the reference semantics the index is differentially
+//! tested against. Evaluating a ruleset blocks, redirects, and
+//! rewrites nothing
 //! by itself; it returns a [`Decision`] for a caller that does
 //! not exist yet.
 //!
@@ -26,6 +33,8 @@
 //! ruleset containing an invalid rule rather than silently
 //! running the rest. Caps are labeled subset limits, not spec
 //! behaviour, where they differ from Chrome.
+
+use std::collections::HashMap;
 
 use crate::extensions::{parse_json_capped, Diagnostic, Json, Severity};
 use crate::public_suffix::same_site;
@@ -52,6 +61,26 @@ pub const MAX_DIAGNOSTICS: usize = 256;
 /// URLs are matched on this prefix only (labeled subset limit;
 /// Chrome matches the whole URL).
 pub const MAX_MATCH_URL_CHARS: usize = 8_192;
+/// Shortest required-literal substring worth indexing. Shorter
+/// literals occur in nearly every URL, so those rules stay in
+/// the always-checked bucket instead of polluting the automaton
+/// with a pattern that hits on every request.
+pub const MIN_INDEX_LITERAL_CHARS: usize = 3;
+/// Longest required-literal substring fed to the automaton. A
+/// window of a longer literal run is still a required
+/// substring, so capping the pattern loses no soundness and
+/// bounds automaton size per rule.
+pub const MAX_INDEX_LITERAL_CHARS: usize = 64;
+/// Automaton node cap per compiled index (labeled subset
+/// limit). Rules whose literal would grow the automaton past
+/// this fall back to the always-checked bucket; correctness is
+/// preserved, only narrowing is lost.
+pub const MAX_INDEX_AUTOMATON_NODES: usize = 262_144;
+/// Total `requestDomains` bucket entries per compiled index
+/// (labeled subset limit). A rule whose domains would exceed
+/// it falls back to the always-checked bucket whole -- never
+/// partially bucketed, which would drop candidates.
+pub const MAX_INDEX_DOMAIN_ENTRIES: usize = 262_144;
 
 // ---------------------------------------------------------------- resource types
 
@@ -697,14 +726,51 @@ impl Ruleset {
     /// takes effect on frame requests -- on a subresource it is
     /// inert and does not suppress other rules.
     pub fn evaluate(&self, request: &RequestContext) -> Decision {
+        self.evaluate_among(request, self.rules.iter())
+    }
+
+    /// Compile a [`CompiledRuleIndex`] over this ruleset's
+    /// rules. The index is a candidate filter only; keep it
+    /// beside the ruleset and pass it to
+    /// [`Self::evaluate_with_index`], which rebuilds it
+    /// automatically if the rules changed since compilation.
+    pub fn compile_index(&self) -> CompiledRuleIndex {
+        CompiledRuleIndex::compile(&self.rules)
+    }
+
+    /// [`Self::evaluate`] through a compiled index: only
+    /// candidate rules get a full condition check. The result
+    /// is identical to the linear scan (the index returns a
+    /// superset of the matching rules, in ruleset order); if
+    /// the rules changed since `index` was compiled, the index
+    /// is rebuilt first, so a stale index can never narrow
+    /// away a rule that would have matched.
+    pub fn evaluate_with_index(
+        &self,
+        request: &RequestContext,
+        index: &mut CompiledRuleIndex,
+    ) -> Decision {
+        index.refresh(&self.rules);
+        let candidates = index.candidate_indices(request);
+        self.evaluate_among(
+            request,
+            candidates
+                .iter()
+                .filter_map(|&i| self.rules.get(i as usize)),
+        )
+    }
+
+    fn evaluate_among<'a>(
+        &self,
+        request: &RequestContext,
+        rules: impl Iterator<Item = &'a Rule>,
+    ) -> Decision {
         if request.allow_all_requests_active && !request.resource_type.is_frame() {
             // Rule id 0: the allowing rule matched an earlier
             // frame request, not this one.
             return Decision::Allow { rule_id: 0 };
         }
-        let mut matching: Vec<&Rule> = self
-            .rules
-            .iter()
+        let mut matching: Vec<&Rule> = rules
             .filter(|rule| {
                 !(matches!(rule.action, RuleAction::AllowAllRequests)
                     && !request.resource_type.is_frame())
@@ -777,7 +843,653 @@ impl Ruleset {
     }
 }
 
-pub(crate) fn resolve_redirect(redirect: &Redirect, rule: &Rule, request: &RequestContext) -> RedirectTarget {
+// ---------------------------------------------------------------- compiled index
+
+/// Shape of a [`CompiledRuleIndex`], for health/summary UI and
+/// for tests that pin the narrowing behaviour. Counts are of
+/// rules, except `domain_buckets`/`domain_entries` (distinct
+/// bucket keys / total bucket memberships) and
+/// `automaton_nodes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleIndexStats {
+    pub rules: usize,
+    /// Rules checked on every request (no discriminating
+    /// positive constraint, or an index cap was reached).
+    pub always_checked: usize,
+    /// Rules bucketed by positive `requestDomains`.
+    pub domain_indexed: usize,
+    /// Rules indexed by a required literal substring.
+    pub literal_indexed: usize,
+    pub domain_buckets: usize,
+    pub domain_entries: usize,
+    pub automaton_nodes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AutomatonNode {
+    next: HashMap<char, u32>,
+    fail: u32,
+    /// Nearest fail-ancestor (or self) carrying outputs is
+    /// reached by walking `out_link`; outputs are not merged
+    /// into every node, so suffix-pattern families
+    /// (`a`, `aa`, `aaa`, ...) stay linear in total size.
+    out_link: Option<u32>,
+    outputs: Vec<u32>,
+}
+
+/// A compiled candidate index over one rule pool.
+///
+/// Classification, first applicable wins:
+///
+/// 1. Positive `requestDomains`: bucketed under each domain.
+///    A request looks up its host and every dot-boundary suffix
+///    of it, which is exactly the set of domains
+///    [`domain_matches`] can accept for that host.
+/// 2. A required literal substring of the `urlFilter` (its
+///    longest literal token run) or of the `regexFilter` (a
+///    conservatively extracted literal run; see
+///    [`regex_required_literal`]), indexed in an Aho-Corasick
+///    automaton scanned once over the lowercased request URL.
+///    Any match of the filter contains that substring (case
+///    folding only widens the candidate set), so absence from
+///    the scan proves the filter cannot match.
+/// 3. Everything else -- no filter, a literal shorter than
+///    [`MIN_INDEX_LITERAL_CHARS`], a regex with no provably
+///    required literal, or a rule that would exceed an index
+///    cap -- is always checked.
+///
+/// Soundness contract: [`Self::candidate_indices`] returns a
+/// superset of the rules whose condition matches, in original
+/// pool order. Callers must still run the full condition check
+/// on every candidate; the index decides nothing by itself.
+///
+/// Staleness: the index fingerprints the candidate-relevant
+/// fields of every rule at compile time (domain lists, filter
+/// sources, case sensitivity). [`Self::refresh`] recompiles
+/// when the fingerprint no longer matches, so mutating a
+/// public rule pool behind the index's back costs a rebuild,
+/// never a wrong candidate set.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledRuleIndex {
+    fingerprint: (u64, u64),
+    rule_count: usize,
+    always: Vec<u32>,
+    domain_buckets: HashMap<String, Vec<u32>>,
+    domain_indexed: usize,
+    literal_indexed: usize,
+    automaton: Vec<AutomatonNode>,
+    /// Per-rule generation stamps for candidate dedup, sized
+    /// to the pool at compile time.
+    seen: Vec<u32>,
+    generation: u32,
+}
+
+impl CompiledRuleIndex {
+    /// Compile an index over `rules` (pool order is the order
+    /// candidate indices are returned in).
+    pub fn compile(rules: &[Rule]) -> Self {
+        let mut index = Self {
+            fingerprint: rules_fingerprint(rules),
+            rule_count: rules.len(),
+            always: Vec::new(),
+            domain_buckets: HashMap::new(),
+            domain_indexed: 0,
+            literal_indexed: 0,
+            automaton: vec![AutomatonNode::default()],
+            seen: vec![0; rules.len()],
+            generation: 0,
+        };
+        let mut domain_entries = 0usize;
+        for (i, rule) in rules.iter().enumerate() {
+            let i = i as u32;
+            let condition = &rule.condition;
+            if !condition.request_domains.is_empty()
+                && condition.request_domains.iter().all(|d| !d.is_empty())
+                && domain_entries + condition.request_domains.len() <= MAX_INDEX_DOMAIN_ENTRIES
+            {
+                domain_entries += condition.request_domains.len();
+                for domain in &condition.request_domains {
+                    // Stored domains are already lowercased by
+                    // the parser; lowercasing again keeps a
+                    // hand-built pool a superset (the full
+                    // check still rejects what it must).
+                    index
+                        .domain_buckets
+                        .entry(domain.to_ascii_lowercase())
+                        .or_default()
+                        .push(i);
+                }
+                index.domain_indexed += 1;
+                continue;
+            }
+            if let Some(literal) = required_literal(condition) {
+                if index.insert_literal(&literal, i) {
+                    index.literal_indexed += 1;
+                    continue;
+                }
+            }
+            index.always.push(i);
+        }
+        index.build_failure_links();
+        index
+    }
+
+    /// True when this index was compiled over exactly the
+    /// candidate-relevant state of `rules`.
+    pub fn is_current(&self, rules: &[Rule]) -> bool {
+        self.rule_count == rules.len() && self.fingerprint == rules_fingerprint(rules)
+    }
+
+    /// Recompile in place when `rules` changed since this
+    /// index was built. Returns whether a rebuild happened.
+    pub fn refresh(&mut self, rules: &[Rule]) -> bool {
+        if self.is_current(rules) {
+            return false;
+        }
+        *self = Self::compile(rules);
+        true
+    }
+
+    pub fn stats(&self) -> RuleIndexStats {
+        RuleIndexStats {
+            rules: self.rule_count,
+            always_checked: self.always.len(),
+            domain_indexed: self.domain_indexed,
+            literal_indexed: self.literal_indexed,
+            domain_buckets: self.domain_buckets.len(),
+            domain_entries: self.domain_buckets.values().map(Vec::len).sum(),
+            automaton_nodes: self.automaton.len(),
+        }
+    }
+
+    /// Candidate rule indices for `request`: a superset of the
+    /// matching rules, ascending (original pool order), each
+    /// index once. Full condition checks remain the caller's
+    /// job.
+    pub fn candidate_indices(&mut self, request: &RequestContext) -> Vec<u32> {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            // Stamp wraparound after 2^32 evaluations on one
+            // index: reset rather than alias an old stamp.
+            self.seen.iter_mut().for_each(|s| *s = 0);
+            self.generation = 1;
+        }
+        let generation = self.generation;
+        // Collect raw hits first (a rule can hit through
+        // several buckets / automaton outputs), dedup by
+        // generation stamp afterwards.
+        let mut hits: Vec<u32> = self.always.clone();
+        // Domain buckets: the host and each dot-boundary
+        // suffix. A trailing dot is also tried trimmed,
+        // because `domain_matches("example.com.", "example.com")`
+        // accepts (the "." prefix ends with a dot).
+        let host = request.url.host.to_ascii_lowercase();
+        let mut keys: Vec<&str> = vec![host.as_str()];
+        if let Some(trimmed) = host.strip_suffix('.') {
+            if !trimmed.is_empty() {
+                keys.push(trimmed);
+            }
+        }
+        for (pos, _) in host.match_indices('.') {
+            let suffix = &host[pos + 1..];
+            if !suffix.is_empty() {
+                keys.push(suffix);
+                if let Some(trimmed) = suffix.strip_suffix('.') {
+                    if !trimmed.is_empty() {
+                        keys.push(trimmed);
+                    }
+                }
+            }
+        }
+        for key in keys {
+            if let Some(bucket) = self.domain_buckets.get(key) {
+                hits.extend(bucket.iter().copied());
+            }
+        }
+        // Literal automaton over the same truncated URL text
+        // the filter matchers see, lowercased (patterns are
+        // stored lowercased; case-sensitive rules simply get a
+        // wider candidate set, verified exactly afterwards).
+        if self.automaton.len() > 1 {
+            // Full lowercase, not ASCII-only: the regex
+            // engine's case-insensitive matching folds e.g.
+            // the Kelvin sign to `k`, so an ASCII pattern must
+            // be findable in the folded text. (urlFilter
+            // matching folds ASCII only; folding wider here
+            // only widens candidates.)
+            let text: Vec<char> = request
+                .url
+                .display()
+                .chars()
+                .take(MAX_MATCH_URL_CHARS)
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            let mut state = 0u32;
+            for c in text {
+                loop {
+                    if let Some(&next) = self.automaton[state as usize].next.get(&c) {
+                        state = next;
+                        break;
+                    }
+                    if state == 0 {
+                        break;
+                    }
+                    state = self.automaton[state as usize].fail;
+                }
+                let mut node = Some(state);
+                while let Some(n) = node {
+                    hits.extend(self.automaton[n as usize].outputs.iter().copied());
+                    node = self.automaton[n as usize].out_link;
+                }
+            }
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(hits.len());
+        for i in hits {
+            if let Some(stamp) = self.seen.get_mut(i as usize) {
+                if *stamp != generation {
+                    *stamp = generation;
+                    out.push(i);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Insert one required literal; false (leaving the
+    /// automaton usable but the rule unindexed) when the node
+    /// cap would be exceeded. A partially inserted pattern is
+    /// harmless: its terminal node carries no output for this
+    /// rule, so it can only waste nodes, never invent or drop
+    /// a candidate.
+    fn insert_literal(&mut self, literal: &[char], rule_index: u32) -> bool {
+        let mut state = 0u32;
+        for &c in literal {
+            if let Some(&next) = self.automaton[state as usize].next.get(&c) {
+                state = next;
+                continue;
+            }
+            if self.automaton.len() >= MAX_INDEX_AUTOMATON_NODES {
+                return false;
+            }
+            let next = self.automaton.len() as u32;
+            self.automaton.push(AutomatonNode::default());
+            self.automaton[state as usize].next.insert(c, next);
+            state = next;
+        }
+        self.automaton[state as usize].outputs.push(rule_index);
+        true
+    }
+
+    fn build_failure_links(&mut self) {
+        // Breadth-first: a node's fail link and output link are
+        // final before its children are processed.
+        let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        let root_children: Vec<u32> = self.automaton[0].next.values().copied().collect();
+        for child in root_children {
+            self.automaton[child as usize].fail = 0;
+            self.automaton[child as usize].out_link = None;
+            queue.push_back(child);
+        }
+        while let Some(state) = queue.pop_front() {
+            let transitions: Vec<(char, u32)> = self.automaton[state as usize]
+                .next
+                .iter()
+                .map(|(&c, &n)| (c, n))
+                .collect();
+            for (c, child) in transitions {
+                let mut fail = self.automaton[state as usize].fail;
+                loop {
+                    if let Some(&next) = self.automaton[fail as usize].next.get(&c) {
+                        if next != child {
+                            fail = next;
+                            break;
+                        }
+                    }
+                    if fail == 0 {
+                        break;
+                    }
+                    fail = self.automaton[fail as usize].fail;
+                }
+                self.automaton[child as usize].fail = fail;
+                self.automaton[child as usize].out_link =
+                    if !self.automaton[fail as usize].outputs.is_empty() {
+                        Some(fail)
+                    } else {
+                        self.automaton[fail as usize].out_link
+                    };
+                queue.push_back(child);
+            }
+        }
+    }
+}
+
+/// Two independent 64-bit hashes over the candidate-relevant
+/// rule state, in pool order. Anything that can change which
+/// bucket a rule lands in -- or whether a bucket hit is a true
+/// candidate -- is covered; action/priority/other condition
+/// fields are read live during verification and sorting, so
+/// they need no fingerprint.
+fn rules_fingerprint(rules: &[Rule]) -> (u64, u64) {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        // FNV-1a.
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *hash ^= 0xff;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    fn mix2(hash: &mut u64, bytes: &[u8]) {
+        // Rotate-multiply (FxHash-style), independent of FNV.
+        for &b in bytes {
+            *hash = (hash.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        *hash = (hash.rotate_left(5) ^ 0xff).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    mix(&mut h1, &rules.len().to_le_bytes());
+    mix2(&mut h2, &rules.len().to_le_bytes());
+    for rule in rules {
+        let condition = &rule.condition;
+        for domain in &condition.request_domains {
+            mix(&mut h1, domain.as_bytes());
+            mix2(&mut h2, domain.as_bytes());
+        }
+        mix(&mut h1, b"|");
+        mix2(&mut h2, b"|");
+        if let Some(filter) = &condition.url_filter {
+            mix(&mut h1, filter.raw.as_bytes());
+            mix2(&mut h2, filter.raw.as_bytes());
+        }
+        mix(&mut h1, b"|");
+        mix2(&mut h2, b"|");
+        if let Some((source, regex)) = &condition.regex_filter {
+            mix(&mut h1, source.as_bytes());
+            mix2(&mut h2, source.as_bytes());
+            // The compiled pattern itself, in case the tuple's
+            // Regex was swapped behind the index.
+            mix(&mut h1, regex.source.as_bytes());
+            mix2(&mut h2, regex.source.as_bytes());
+            let ignore_case = [regex.flags.ignore_case as u8];
+            mix(&mut h1, &ignore_case);
+            mix2(&mut h2, &ignore_case);
+        }
+        let case = [condition.case_sensitive as u8];
+        mix(&mut h1, &case);
+        mix2(&mut h2, &case);
+    }
+    (h1, h2)
+}
+
+/// The required literal substring for a condition, lowercased
+/// and windowed to [`MAX_INDEX_LITERAL_CHARS`], or `None` when
+/// no run reaches [`MIN_INDEX_LITERAL_CHARS`].
+fn required_literal(condition: &RuleCondition) -> Option<Vec<char>> {
+    let run: Vec<char> = if let Some(filter) = &condition.url_filter {
+        // Longest run of literal tokens; `*`/`^` break runs.
+        // Every literal token must appear consecutively in a
+        // matching URL, anchors or not.
+        let mut best: Vec<char> = Vec::new();
+        let mut current: Vec<char> = Vec::new();
+        for token in &filter.tokens {
+            match token {
+                FilterToken::Literal(c) => current.push(c.to_ascii_lowercase()),
+                _ => {
+                    if current.len() > best.len() {
+                        best = std::mem::take(&mut current);
+                    } else {
+                        current.clear();
+                    }
+                }
+            }
+        }
+        if current.len() > best.len() {
+            best = current;
+        }
+        best
+    } else if let Some((source, _)) = &condition.regex_filter {
+        regex_required_literal(source)?
+    } else {
+        return None;
+    };
+    // ASCII only: a non-ASCII literal can fold-match ASCII
+    // text under the regex i-flag (and vice versa) in ways a
+    // bytewise automaton scan would miss. Take the longest
+    // ASCII sub-run; urlFilter literals are ASCII by grammar,
+    // so this only ever trims regex literals.
+    let run: Vec<char> = {
+        let mut best: Vec<char> = Vec::new();
+        let mut current: Vec<char> = Vec::new();
+        for c in run {
+            if c.is_ascii() {
+                current.push(c);
+            } else if current.len() > best.len() {
+                best = std::mem::take(&mut current);
+            } else {
+                current.clear();
+            }
+        }
+        if current.len() > best.len() {
+            best = current;
+        }
+        best
+    };
+    if run.len() < MIN_INDEX_LITERAL_CHARS {
+        return None;
+    }
+    // Any window of a required run is itself required; the
+    // middle window avoids scheme/host prefixes shared by
+    // every URL when the run is long.
+    let start = (run.len() - MAX_INDEX_LITERAL_CHARS.min(run.len())) / 2;
+    Some(run[start..start + MAX_INDEX_LITERAL_CHARS.min(run.len())].to_vec())
+}
+
+/// Conservatively extract a literal run that every match of
+/// `pattern` must contain, or `None`.
+///
+/// Only depth-0 literal characters count: anything inside a
+/// group or character class, after an escape class (`\d`,
+/// `\w`, ...), or on either side of a top-level alternation
+/// is not provably required. A literal made optional by a
+/// following `?`, `*`, or `{0,...}` quantifier ends the run
+/// before it; `+` and `{n,...}` with `n >= 1` keep one
+/// occurrence required. Anchors, `.`, and group/class
+/// boundaries break runs. When in doubt this returns a
+/// shorter run or `None` -- never a literal a match could
+/// lack, because that would drop candidates.
+fn regex_required_literal(pattern: &str) -> Option<Vec<char>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    // A top-level alternation means no single branch's literal
+    // is required. (Alternation inside a group is handled by
+    // the depth rule: group contents never count.)
+    let mut depth = 0i32;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth -= 1,
+            '|' if !in_class && depth == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut best: Vec<char> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let flush = |current: &mut Vec<char>, best: &mut Vec<char>| {
+        if current.len() > best.len() {
+            *best = std::mem::take(current);
+        } else {
+            current.clear();
+        }
+    };
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if depth > 0 {
+            // Skip group contents wholesale, honouring escapes
+            // and classes so a `)` inside either is not read
+            // as the group end.
+            match c {
+                '\\' => i += 1,
+                '[' => {
+                    i += 1;
+                    if i < chars.len() && chars[i] == '^' {
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == ']' {
+                        i += 1;
+                    }
+                    while i < chars.len() && chars[i] != ']' {
+                        if chars[i] == '\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        // The literal character this atom contributes, if any,
+        // and how many pattern chars it spans.
+        let (literal, span): (Option<char>, usize) = match c {
+            '\\' => match chars.get(i + 1) {
+                // Escaped punctuation is that literal character.
+                Some(&next) if !next.is_ascii_alphanumeric() => (Some(next), 2),
+                // \d \w \s \b \1 ... : not a fixed literal.
+                _ => (None, 2),
+            },
+            '(' => {
+                depth += 1;
+                (None, 1)
+            }
+            '[' => {
+                // Skip the whole class.
+                let mut j = i + 1;
+                if j < chars.len() && chars[j] == '^' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ']' {
+                    j += 1;
+                }
+                while j < chars.len() && chars[j] != ']' {
+                    if chars[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                (None, (j + 1).saturating_sub(i).max(1))
+            }
+            '.' | '^' | '$' | ')' | '|' => (None, 1),
+            // A quantifier with no preceding atom we counted
+            // (invalid pattern, refused at parse): break the run.
+            '*' | '+' | '?' => (None, 1),
+            '{' => (None, 1),
+            other => (Some(other), 1),
+        };
+        let after = i + span;
+        match literal {
+            Some(ch) => {
+                // Optional quantifier on this literal: the
+                // character itself is not required, and the
+                // run cannot continue across it.
+                let optional = match chars.get(after) {
+                    Some('?') | Some('*') => true,
+                    Some('{') => {
+                        // {0,...} optional; {n,...} n>=1 keeps
+                        // one occurrence. An unparseable brace
+                        // is a literal in some engines -- treat
+                        // as optional (conservative).
+                        let mut j = after + 1;
+                        let mut min: Option<u32> = None;
+                        while j < chars.len() && chars[j].is_ascii_digit() {
+                            min = Some(
+                                min.unwrap_or(0)
+                                    .saturating_mul(10)
+                                    .saturating_add(chars[j] as u32 - '0' as u32),
+                            );
+                            j += 1;
+                        }
+                        min.is_none() || min == Some(0)
+                    }
+                    _ => false,
+                };
+                if optional {
+                    flush(&mut current, &mut best);
+                } else {
+                    current.push(ch.to_ascii_lowercase());
+                    // A repeat quantifier (`+`, `{n,...}` past
+                    // one occurrence) breaks adjacency with
+                    // what follows: `ab+c` matches "abbc",
+                    // which does not contain "abc". End the
+                    // run at the quantified character; the
+                    // next literal starts a fresh run.
+                    let repeats = match chars.get(after) {
+                        Some('+') => true,
+                        Some('{') => {
+                            let mut j = after + 1;
+                            while j < chars.len() && chars[j] != '}' {
+                                j += 1;
+                            }
+                            let body: String =
+                                chars[after + 1..j.min(chars.len())].iter().collect();
+                            // Exact-one forms keep adjacency.
+                            !matches!(body.as_str(), "1" | "1,1")
+                        }
+                        _ => false,
+                    };
+                    if repeats {
+                        flush(&mut current, &mut best);
+                    }
+                }
+            }
+            None => flush(&mut current, &mut best),
+        }
+        i = after;
+        // Consume a quantifier (and its lazy marker) so its
+        // characters are never read as literals.
+        if i < chars.len() && matches!(chars[i], '?' | '*' | '+') {
+            i += 1;
+            if i < chars.len() && chars[i] == '?' {
+                i += 1;
+            }
+        } else if i < chars.len() && chars[i] == '{' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != '}' {
+                j += 1;
+            }
+            if j < chars.len() {
+                i = j + 1;
+                if i < chars.len() && chars[i] == '?' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut best);
+    if best.len() < MIN_INDEX_LITERAL_CHARS {
+        None
+    } else {
+        Some(best)
+    }
+}
+
+pub(crate) fn resolve_redirect(
+    redirect: &Redirect,
+    rule: &Rule,
+    request: &RequestContext,
+) -> RedirectTarget {
     match redirect {
         Redirect::Url(url) => RedirectTarget::Url(url.clone()),
         Redirect::ExtensionPath(path) => RedirectTarget::ExtensionPath(path.clone()),
@@ -2217,5 +2929,439 @@ mod tests {
         );
         assert_eq!(set.action_counts(), vec![("allow", 1), ("block", 2)]);
         assert!(!set.needs_host_access());
+    }
+
+    // ------------------------------------------------ compiled index
+
+    fn indexed_decision(set: &Ruleset, req: &RequestContext) -> Decision {
+        let mut index = set.compile_index();
+        set.evaluate_with_index(req, &mut index)
+    }
+
+    #[test]
+    fn index_matches_linear_on_hand_cases() {
+        let set = ruleset(
+            r#"[
+              {"id":1,"action":{"type":"block"},"condition":{"urlFilter":"||ads.example.com^"}},
+              {"id":2,"priority":2,"action":{"type":"allow"},"condition":{"urlFilter":"||ads.example.com/ok"}},
+              {"id":3,"action":{"type":"block"},"condition":{"requestDomains":["tracker.example.net"]}},
+              {"id":4,"action":{"type":"block"},"condition":{"regexFilter":"banner[0-9]+\\.js"}},
+              {"id":5,"action":{"type":"upgradeScheme"},"condition":{"urlFilter":"*promo*"}},
+              {"id":6,"action":{"type":"block"},"condition":{"resourceTypes":["image"]}},
+              {"id":7,"action":{"type":"modifyHeaders","requestHeaders":[{"header":"x-a","operation":"set","value":"1"}]},"condition":{"urlFilter":"||cdn.example.com^"}},
+              {"id":8,"priority":3,"action":{"type":"modifyHeaders","responseHeaders":[{"header":"x-b","operation":"set","value":"2"}]},"condition":{"requestDomains":["cdn.example.com"]}}
+            ]"#,
+        );
+        for (url, kind) in [
+            ("https://ads.example.com/banner.js", ResourceType::Script),
+            ("https://ads.example.com/ok", ResourceType::Script),
+            ("https://sub.tracker.example.net/pixel", ResourceType::Image),
+            (
+                "https://tracker.example.net.evil.com/pixel",
+                ResourceType::Image,
+            ),
+            ("https://example.com/banner42.js", ResourceType::Script),
+            ("https://example.com/PROMO/x", ResourceType::Script),
+            ("https://example.com/photo.png", ResourceType::Image),
+            ("https://cdn.example.com/lib.js", ResourceType::Script),
+            ("https://unrelated.example.org/", ResourceType::Script),
+            ("https://ads.example.com/", ResourceType::MainFrame),
+        ] {
+            let req = request(url, kind);
+            assert_eq!(
+                indexed_decision(&set, &req),
+                set.evaluate(&req),
+                "index diverged for {url}"
+            );
+        }
+        // modifyHeaders merge order through the index: highest
+        // priority first (rule 8 before rule 7).
+        let req = request("https://cdn.example.com/lib.js", ResourceType::Script);
+        match indexed_decision(&set, &req) {
+            Decision::ModifyHeaders { rule_ids, .. } => assert_eq!(rule_ids, vec![8, 7]),
+            other => panic!("expected modifyHeaders, got {other:?}"),
+        }
+        let stats = set.compile_index().stats();
+        assert_eq!(stats.rules, 8);
+        assert_eq!(stats.domain_indexed, 2);
+        assert_eq!(stats.always_checked, 1, "only the resourceTypes rule");
+        assert_eq!(stats.literal_indexed, 5);
+    }
+
+    #[test]
+    fn index_domain_buckets_cover_suffix_and_trailing_dot() {
+        let set = ruleset(
+            r#"[
+              {"id":1,"action":{"type":"block"},"condition":{"requestDomains":["example.com"]}},
+              {"id":2,"action":{"type":"block"},"condition":{"requestDomains":["0.0.1"]}},
+              {"id":3,"action":{"type":"block"},"condition":{"requestDomains":["EXAMPLE.org"]}}
+            ]"#,
+        );
+        let mut index = set.compile_index();
+        // Candidate superset: suffix, trailing dot, IPv4 suffix
+        // (domain_matches accepts all three shapes).
+        for url in [
+            "https://example.com/a.js",
+            "https://deep.sub.example.com/a.js",
+            "https://example.com./a.js",
+            "http://127.0.0.1/a.js",
+        ] {
+            let req = request(url, ResourceType::Script);
+            let candidates = index.candidate_indices(&req);
+            assert_eq!(
+                set.evaluate_with_index(&req, &mut index),
+                set.evaluate(&req),
+                "{url}"
+            );
+            assert!(!candidates.is_empty(), "{url} narrowed to nothing");
+        }
+        // A lookalike host is not even a candidate.
+        let req = request("https://notexample.com/a.js", ResourceType::Script);
+        assert!(index.candidate_indices(&req).is_empty());
+        assert_eq!(set.evaluate_with_index(&req, &mut index), Decision::NoMatch);
+    }
+
+    #[test]
+    fn index_literal_automaton_suffix_and_overlap() {
+        // Patterns that are suffixes of each other must all
+        // report through output links, exactly once each.
+        let set = ruleset(
+            r#"[
+              {"id":1,"action":{"type":"block"},"condition":{"urlFilter":"*ample.com/ads*"}},
+              {"id":2,"action":{"type":"block"},"condition":{"urlFilter":"*example.com/ads*"}},
+              {"id":3,"action":{"type":"block"},"condition":{"urlFilter":"*xample.com/ads*"}},
+              {"id":4,"action":{"type":"block"},"condition":{"urlFilter":"*com/ads/banner*"}},
+              {"id":5,"action":{"type":"block"},"condition":{"urlFilter":"*ads*ads*ads*"}}
+            ]"#,
+        );
+        let mut index = set.compile_index();
+        let req = request(
+            "https://example.com/ads/banner.js?ads=ads",
+            ResourceType::Script,
+        );
+        let candidates = index.candidate_indices(&req);
+        assert_eq!(candidates, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            set.evaluate_with_index(&req, &mut index),
+            set.evaluate(&req)
+        );
+        // Repeated occurrences do not duplicate candidates.
+        let req = request("https://example.com/ads/ads/ads", ResourceType::Script);
+        let candidates = index.candidate_indices(&req);
+        let mut deduped = candidates.clone();
+        deduped.dedup();
+        assert_eq!(candidates, deduped);
+    }
+
+    #[test]
+    fn index_case_sensitive_rules_still_candidates() {
+        let set = ruleset(
+            r#"[{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"||Example.com/Ads","isUrlFilterCaseSensitive":true}}]"#,
+        );
+        let mut index = set.compile_index();
+        // Lowercased automaton hit is a candidate; exact check
+        // then rejects the wrong case and accepts the right one.
+        let wrong = request("https://example.com/ads", ResourceType::Script);
+        assert_eq!(index.candidate_indices(&wrong), vec![0]);
+        assert_eq!(
+            set.evaluate_with_index(&wrong, &mut index),
+            Decision::NoMatch
+        );
+        let right = request("https://Example.com/Ads", ResourceType::Script);
+        assert_eq!(
+            set.evaluate_with_index(&right, &mut index),
+            set.evaluate(&right)
+        );
+    }
+
+    #[test]
+    fn regex_required_literal_is_conservative() {
+        let lit = |p: &str| regex_required_literal(p).map(|v| v.into_iter().collect::<String>());
+        assert_eq!(lit(r"banner[0-9]+\.js").as_deref(), Some("banner"));
+        assert_eq!(
+            lit(r"^https://ads\.example\.com/").as_deref(),
+            Some("https://ads.example.com/")
+        );
+        // Alternation at top level: nothing is required.
+        assert_eq!(lit(r"ads|tracker"), None);
+        // Group contents never count; the tail does.
+        assert_eq!(
+            lit(r"(ads|tracker)/pixel\.gif").as_deref(),
+            Some("/pixel.gif")
+        );
+        // Optional literal breaks adjacency and is not required.
+        assert_eq!(lit(r"ab?cdef").as_deref(), Some("cdef"));
+        assert_eq!(lit(r"ab*cdef").as_deref(), Some("cdef"));
+        assert_eq!(lit(r"ab{0,3}cdef").as_deref(), Some("cdef"));
+        // Repeat quantifiers end the run: ab+c must not claim
+        // "abc" (it matches "abbc").
+        assert_eq!(lit(r"xab+ycdef").as_deref(), Some("ycdef"));
+        assert_eq!(lit(r"xab{2}ycdef").as_deref(), Some("ycdef"));
+        assert_eq!(lit(r"xab{1}ycdef").as_deref(), Some("xabycdef"));
+        // Classes and escape classes break runs.
+        assert_eq!(lit(r"\d{3}tracker").as_deref(), Some("tracker"));
+        assert_eq!(lit(r"[a-z]+tracker").as_deref(), Some("tracker"));
+        assert_eq!(lit(r"a.c"), None);
+        assert_eq!(lit(r".*"), None);
+        // A `)` inside a class does not end a group early.
+        assert_eq!(lit(r"([)]|x)tracker").as_deref(), Some("tracker"));
+    }
+
+    #[test]
+    fn index_refreshes_after_pool_mutation() {
+        let mut set = ruleset(
+            r#"[{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"||ads.example.com^"}}]"#,
+        );
+        let mut index = set.compile_index();
+        let req = request("https://tracker.example.net/x.js", ResourceType::Script);
+        assert_eq!(set.evaluate_with_index(&req, &mut index), Decision::NoMatch);
+        // Mutate the public pool behind the index: a new rule,
+        // then a changed filter on the existing rule. Both must
+        // be seen (fingerprint rebuild), never narrowed away.
+        set.rules.push(Rule {
+            id: 2,
+            priority: 1,
+            action: RuleAction::Block,
+            condition: RuleCondition {
+                url_filter: Some(parse_url_filter("||tracker.example.net^").unwrap()),
+                ..RuleCondition::default()
+            },
+        });
+        assert_eq!(
+            set.evaluate_with_index(&req, &mut index),
+            Decision::Block { rule_id: 2 }
+        );
+        set.rules[1].condition.url_filter = Some(parse_url_filter("||other.example.net^").unwrap());
+        assert_eq!(set.evaluate_with_index(&req, &mut index), Decision::NoMatch);
+        set.rules[1].condition.request_domains = vec!["tracker.example.net".into()];
+        set.rules[1].condition.url_filter = None;
+        assert_eq!(
+            set.evaluate_with_index(&req, &mut index),
+            Decision::Block { rule_id: 2 }
+        );
+        assert!(index.is_current(&set.rules));
+    }
+
+    #[test]
+    fn index_narrows_a_large_ruleset() {
+        // 30,000 rules (Chrome's static cap) in each indexed
+        // shape, built programmatically (the JSON parser has
+        // its own tests): one request must narrow to a handful
+        // of candidates instead of 30,000 condition checks.
+        let set = Ruleset {
+            rules: (0..30_000u32)
+                .map(|i| Rule {
+                    id: i + 1,
+                    priority: 1,
+                    action: RuleAction::Block,
+                    condition: RuleCondition {
+                        request_domains: vec![format!("ads{i}.example.com")],
+                        ..RuleCondition::default()
+                    },
+                })
+                .collect(),
+        };
+        let mut index = set.compile_index();
+        let stats = index.stats();
+        assert_eq!(stats.rules, 30_000);
+        assert_eq!(stats.always_checked, 0);
+        assert_eq!(stats.domain_indexed, 30_000);
+        let req = request(
+            "https://ads12345.example.com/banner.js",
+            ResourceType::Script,
+        );
+        assert_eq!(index.candidate_indices(&req), vec![12345]);
+        assert_eq!(
+            set.evaluate_with_index(&req, &mut index),
+            Decision::Block { rule_id: 12346 }
+        );
+        let miss = request("https://clean.example.org/banner.js", ResourceType::Script);
+        assert!(index.candidate_indices(&miss).is_empty());
+        assert_eq!(
+            set.evaluate_with_index(&miss, &mut index),
+            Decision::NoMatch
+        );
+
+        // Literal-automaton shape, shared-prefix patterns.
+        let set = Ruleset {
+            rules: (0..30_000u32)
+                .map(|i| Rule {
+                    id: i + 1,
+                    priority: 1,
+                    action: RuleAction::Block,
+                    condition: RuleCondition {
+                        url_filter: Some(
+                            parse_url_filter(&format!("||example.com/ads{i}^")).unwrap(),
+                        ),
+                        ..RuleCondition::default()
+                    },
+                })
+                .collect(),
+        };
+        let mut index = set.compile_index();
+        let stats = index.stats();
+        assert_eq!(stats.always_checked, 0);
+        assert_eq!(stats.literal_indexed, 30_000);
+        let req = request(
+            "https://example.com/ads12345/banner.js",
+            ResourceType::Script,
+        );
+        let candidates = index.candidate_indices(&req);
+        // Prefix patterns (ads1, ads12, ...) are substrings too.
+        assert!(
+            candidates.len() <= 8,
+            "expected narrow candidates, got {}",
+            candidates.len()
+        );
+        // Only the exact pattern matches (`^` refuses the
+        // digit after a prefix pattern).
+        assert_eq!(
+            set.evaluate_with_index(&req, &mut index),
+            Decision::Block { rule_id: 12346 }
+        );
+    }
+
+    #[test]
+    fn index_caps_fall_back_to_always_checked() {
+        // Domain-entry cap: one rule with more domains than the
+        // cap allows in total is always-checked whole, and
+        // still matches.
+        let domains: Vec<String> = (0..=MAX_INDEX_DOMAIN_ENTRIES)
+            .map(|i| format!("d{i}.example.com"))
+            .collect();
+        let set = Ruleset {
+            rules: vec![Rule {
+                id: 1,
+                priority: 1,
+                action: RuleAction::Block,
+                condition: RuleCondition {
+                    request_domains: domains,
+                    ..RuleCondition::default()
+                },
+            }],
+        };
+        let mut index = set.compile_index();
+        assert_eq!(index.stats().always_checked, 1);
+        assert_eq!(index.stats().domain_indexed, 0);
+        let req = request("https://d7.example.com/x.js", ResourceType::Script);
+        assert_eq!(
+            set.evaluate_with_index(&req, &mut index),
+            Decision::Block { rule_id: 1 }
+        );
+    }
+
+    /// Deterministic LCG for the differential sweep (no
+    /// external RNG; seeds fixed so failures reproduce).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[(self.next() as usize) % items.len()]
+        }
+    }
+
+    #[test]
+    fn index_differential_seeded_sweep() {
+        let hosts = [
+            "ads.example.com",
+            "tracker.example.net",
+            "cdn.example.com",
+            "example.com",
+            "sub.ads.example.com",
+            "clean.example.org",
+            "EXAMPLE.com",
+        ];
+        let paths = ["/banner.js", "/ok", "/pixel.gif", "/ads/x", "/lib.js", "/"];
+        let filters = [
+            "||ads.example.com^",
+            "||example.com/ads",
+            "*banner*",
+            "*pixel.gif|",
+            "|https://cdn.example.com/",
+            "tracker^",
+            "*a*",
+            "||EXAMPLE.com/OK",
+        ];
+        let regexes = [
+            r"banner[0-9]*\.js",
+            r"(ads|tracker)/",
+            r"pixel\.gif$",
+            r".*",
+            r"lib\.js",
+        ];
+        let mut rng = Lcg(0x5eed_2026_1222);
+        for round in 0..40 {
+            let mut json = String::from("[");
+            let rule_count = 1 + (rng.next() as usize % 24);
+            for i in 0..rule_count {
+                if i > 0 {
+                    json.push(',');
+                }
+                let action = rng.pick(&["block", "allow", "upgradeScheme"]);
+                let priority = 1 + (rng.next() % 3);
+                let condition = match rng.next() % 5 {
+                    0 => format!(r#"{{"urlFilter":"{}"}}"#, rng.pick(&filters)),
+                    1 => format!(
+                        r#"{{"requestDomains":["{}"]}}"#,
+                        rng.pick(&hosts).to_ascii_lowercase()
+                    ),
+                    2 => format!(
+                        r#"{{"regexFilter":"{}"}}"#,
+                        rng.pick(&regexes).replace('\\', "\\\\")
+                    ),
+                    3 => format!(
+                        r#"{{"urlFilter":"{}","resourceTypes":["script","image"],"requestMethods":["GET"]}}"#,
+                        rng.pick(&filters)
+                    ),
+                    _ => "{}".to_string(),
+                };
+                json.push_str(&format!(
+                    r#"{{"id":{},"priority":{priority},"action":{{"type":"{action}"}},"condition":{condition}}}"#,
+                    i + 1
+                ));
+            }
+            json.push(']');
+            let set = ruleset(&json);
+            let mut index = set.compile_index();
+            for _ in 0..60 {
+                let url = format!("https://{}{}", rng.pick(&hosts), rng.pick(&paths));
+                let kind = *rng.pick(&[
+                    ResourceType::Script,
+                    ResourceType::Image,
+                    ResourceType::MainFrame,
+                    ResourceType::XmlHttpRequest,
+                ]);
+                let mut req = request(&url, kind);
+                if rng.next() % 4 == 0 {
+                    req.initiator_host = Some(rng.pick(&hosts).to_string());
+                }
+                if rng.next() % 5 == 0 {
+                    req.method = "POST".into();
+                }
+                let linear = set.evaluate(&req);
+                let indexed = set.evaluate_with_index(&req, &mut index);
+                assert_eq!(
+                    indexed, linear,
+                    "round {round} diverged for {url} {kind:?}\nrules: {json}"
+                );
+                // Candidate superset: every linearly matching
+                // rule index must be present.
+                let candidates = index.candidate_indices(&req);
+                for (i, rule) in set.rules.iter().enumerate() {
+                    if rule.condition.matches(&req) {
+                        assert!(
+                            candidates.contains(&(i as u32)),
+                            "round {round}: matching rule {i} missing from candidates for {url}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

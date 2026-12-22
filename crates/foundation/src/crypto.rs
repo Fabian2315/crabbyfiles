@@ -185,6 +185,38 @@ pub fn sha384(data: &[u8]) -> [u8; 48] {
     sha2::Sha384::digest(data).into()
 }
 
+/// Streaming SHA-512/256 hasher (FIPS 180-4 truncated variant
+/// with its own IV — *not* the first 32 bytes of SHA-512;
+/// RustCrypto `sha2`). Registered for HTTP Digest as
+/// `SHA-512-256` (RFC 7616 section 3.3).
+#[derive(Clone)]
+pub struct Sha512_256(sha2::Sha512_256);
+
+impl Default for Sha512_256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha512_256 {
+    pub fn new() -> Self {
+        Self(sha2::Sha512_256::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+/// One-shot SHA-512/256.
+pub fn sha512_256(data: &[u8]) -> [u8; 32] {
+    sha2::Sha512_256::digest(data).into()
+}
+
 // ------------------------------------------------------------- HMAC / HKDF
 
 /// HMAC-SHA256 (RFC 2104).
@@ -745,6 +777,44 @@ mod tests {
             hex(&sha512(b"abc")),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
+    }
+
+    #[test]
+    fn sha512_256_vectors() {
+        // FIPS 180-4 SHA-512/256 examples (empty, "abc", and
+        // the 56-byte message), cross-checked against an
+        // independent implementation (Python hashlib).
+        assert_eq!(
+            hex(&sha512_256(b"")),
+            "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a"
+        );
+        assert_eq!(
+            hex(&sha512_256(b"abc")),
+            "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+        );
+        assert_eq!(
+            hex(&sha512_256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "bde8e1f9f19bb9fd3406c90ec6bc47bd36d8ada9f11880dbc8a22a7078b6a461"
+        );
+        // Own IV: never the truncated SHA-512 digest.
+        assert_ne!(sha512_256(b"abc")[..], sha512(b"abc")[..32]);
+        // Streaming in odd chunks equals one-shot, including
+        // across the 128-byte block boundary.
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut h = Sha512_256::new();
+        for chunk in data.chunks(7) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), sha512_256(&data));
+        // Clone snapshots mid-stream state.
+        let mut h = Sha512_256::new();
+        h.update(b"ab");
+        let snapshot = h.clone();
+        h.update(b"c");
+        assert_eq!(h.finalize(), sha512_256(b"abc"));
+        assert_eq!(snapshot.finalize(), sha512_256(b"ab"));
     }
 
     #[test]

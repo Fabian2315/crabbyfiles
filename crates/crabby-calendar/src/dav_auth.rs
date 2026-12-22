@@ -1,5 +1,6 @@
 //! HTTP authentication negotiation for CalDAV (Leap-19):
-//! Basic, Digest (RFC 7616, MD5 and SHA-256, `-sess`,
+//! Basic, Digest (RFC 7616, MD5, SHA-256 and SHA-512-256,
+//! `-sess`,
 //! `qop=auth`/`auth-int`, `stale`, `charset=UTF-8`
 //! `username*`), and Bearer (RFC 6750, for OAuth2 providers
 //! such as Google Calendar's CalDAV endpoint, which accepts
@@ -28,9 +29,9 @@
 //!
 //! MD5 note: MD5 is broken as a general-purpose hash and is
 //! used here *only* because RFC 7616 Digest still mandates
-//! it on many servers; SHA-256 challenges are preferred when
-//! offered. The implementation is own code (pure Rust, no
-//! dependency), verified against the RFC 1321 test suite in
+//! it on many servers; the strongest offered algorithm wins
+//! (SHA-512-256 over SHA-256 over MD5). The implementation
+//! is own code (pure Rust, no dependency), verified against the RFC 1321 test suite in
 //! the mail crate's identical copy and the worked Digest
 //! example below. Credentials only ever travel to the
 //! configured HTTPS origin (loopback HTTP test servers
@@ -275,6 +276,8 @@ pub enum DigestAlgorithm {
     Md5Sess,
     Sha256,
     Sha256Sess,
+    Sha512256,
+    Sha512256Sess,
 }
 
 impl DigestAlgorithm {
@@ -284,6 +287,8 @@ impl DigestAlgorithm {
             "MD5-SESS" => Some(DigestAlgorithm::Md5Sess),
             "SHA-256" => Some(DigestAlgorithm::Sha256),
             "SHA-256-SESS" => Some(DigestAlgorithm::Sha256Sess),
+            "SHA-512-256" => Some(DigestAlgorithm::Sha512256),
+            "SHA-512-256-SESS" => Some(DigestAlgorithm::Sha512256Sess),
             _ => None,
         }
     }
@@ -293,16 +298,34 @@ impl DigestAlgorithm {
             DigestAlgorithm::Md5Sess => "MD5-sess",
             DigestAlgorithm::Sha256 => "SHA-256",
             DigestAlgorithm::Sha256Sess => "SHA-256-sess",
+            DigestAlgorithm::Sha512256 => "SHA-512-256",
+            DigestAlgorithm::Sha512256Sess => "SHA-512-256-sess",
         }
     }
     fn is_sess(self) -> bool {
-        matches!(self, DigestAlgorithm::Md5Sess | DigestAlgorithm::Sha256Sess)
+        matches!(
+            self,
+            DigestAlgorithm::Md5Sess | DigestAlgorithm::Sha256Sess | DigestAlgorithm::Sha512256Sess
+        )
+    }
+    /// Selection strength when several Digest challenges are
+    /// offered: SHA-512-256 over SHA-256 over MD5; `-sess`
+    /// ties with its base algorithm (first offer wins).
+    fn strength(self) -> u8 {
+        match self {
+            DigestAlgorithm::Md5 | DigestAlgorithm::Md5Sess => 0,
+            DigestAlgorithm::Sha256 | DigestAlgorithm::Sha256Sess => 1,
+            DigestAlgorithm::Sha512256 | DigestAlgorithm::Sha512256Sess => 2,
+        }
     }
     fn hash_hex(self, data: &str) -> String {
         match self {
             DigestAlgorithm::Md5 | DigestAlgorithm::Md5Sess => hex(&md5(data.as_bytes())),
             DigestAlgorithm::Sha256 | DigestAlgorithm::Sha256Sess => {
                 hex(&foundation::crypto::sha256(data.as_bytes()))
+            }
+            DigestAlgorithm::Sha512256 | DigestAlgorithm::Sha512256Sess => {
+                hex(&foundation::crypto::sha512_256(data.as_bytes()))
             }
         }
     }
@@ -577,8 +600,8 @@ pub fn preemptive_header(credential: &DavCredential) -> Result<Option<String>, S
     }
 }
 
-/// Pick the best Digest challenge offered (SHA-256 over
-/// MD5), if any parses.
+/// Pick the best Digest challenge offered (SHA-512-256
+/// over SHA-256 over MD5), if any parses.
 pub fn best_digest_challenge(challenges: &[Challenge]) -> Option<Result<DigestChallenge, String>> {
     let mut best: Option<DigestChallenge> = None;
     let mut first_error: Option<String> = None;
@@ -587,15 +610,7 @@ pub fn best_digest_challenge(challenges: &[Challenge]) -> Option<Result<DigestCh
             Ok(parsed) => {
                 let better = match &best {
                     None => true,
-                    Some(current) => {
-                        matches!(
-                            parsed.algorithm,
-                            DigestAlgorithm::Sha256 | DigestAlgorithm::Sha256Sess
-                        ) && matches!(
-                            current.algorithm,
-                            DigestAlgorithm::Md5 | DigestAlgorithm::Md5Sess
-                        )
-                    }
+                    Some(current) => parsed.algorithm.strength() > current.algorithm.strength(),
                 };
                 if better {
                     best = Some(parsed);
@@ -800,10 +815,14 @@ mod tests {
 
     #[test]
     fn digest_rejects_unsupported_algorithm_and_qop_honestly() {
-        let challenges =
-            parse_challenges(&["Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256".into()]);
-        let err = best_digest_challenge(&challenges).unwrap().unwrap_err();
-        assert!(err.contains("SHA-512-256"), "{err}");
+        // Unsupported and near-miss algorithm names are
+        // refused by name, never read as a supported one.
+        for alg in ["SHA-1", "SHA-512", "SHA512-256"] {
+            let challenges =
+                parse_challenges(&[format!("Digest realm=\"r\", nonce=\"n\", algorithm={alg}")]);
+            let err = best_digest_challenge(&challenges).unwrap().unwrap_err();
+            assert!(err.contains(alg), "{alg}: {err}");
+        }
 
         let mut r = responder("Digest realm=\"r\", nonce=\"n\", qop=\"auth-conf\"", "cn");
         let err = r.authorization("GET", "/x", "").unwrap_err();
@@ -814,6 +833,90 @@ mod tests {
             .unwrap()
             .unwrap_err()
             .contains("nonce"));
+    }
+
+    #[test]
+    fn digest_sha512_256_preferred_and_correct() {
+        // Strongest offer wins in either order.
+        for headers in [
+            vec![
+                "Digest realm=\"r\", nonce=\"md5n\", algorithm=MD5, qop=\"auth\"".to_string(),
+                "Digest realm=\"r\", nonce=\"sha256n\", algorithm=SHA-256, qop=\"auth\""
+                    .to_string(),
+                "Digest realm=\"r\", nonce=\"sha512n\", algorithm=SHA-512-256, qop=\"auth\""
+                    .to_string(),
+            ],
+            vec![
+                "Digest realm=\"r\", nonce=\"sha512n\", algorithm=SHA-512-256-sess, qop=\"auth\""
+                    .to_string(),
+                "Digest realm=\"r\", nonce=\"sha256n\", algorithm=SHA-256, qop=\"auth\""
+                    .to_string(),
+                "Digest realm=\"r\", nonce=\"md5n\", algorithm=MD5, qop=\"auth\"".to_string(),
+            ],
+        ] {
+            let challenges = parse_challenges(&headers);
+            let digest = best_digest_challenge(&challenges).unwrap().unwrap();
+            assert_eq!(digest.nonce, "sha512n");
+            assert_eq!(digest.algorithm.strength(), 2);
+        }
+        // RFC 7616 section 3.9.1 inputs under SHA-512-256;
+        // expected response computed independently (Python
+        // hashlib sha512_256). Same vector as the mail crate.
+        let mut r = responder(
+            "Digest realm=\"testrealm@host.com\", qop=\"auth\", \
+             nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", algorithm=SHA-512-256",
+            "0a4f113b",
+        );
+        let header = r.authorization("GET", "/dir/index.html", "").unwrap();
+        assert!(
+            header.contains(
+                "response=\"f23c08ec7334a881f8286e68450ddbd9f0cd91c41481f0e1433604da8113c6dc\""
+            ),
+            "{header}"
+        );
+        assert!(header.contains("algorithm=SHA-512-256"), "{header}");
+        assert!(!header.contains("Circle Of Life"), "password never on wire");
+        // -sess variant, independently computed.
+        let mut r = responder(
+            "Digest realm=\"testrealm@host.com\", qop=\"auth\", \
+             nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", \
+             algorithm=SHA-512-256-sess",
+            "0a4f113b",
+        );
+        let header = r.authorization("GET", "/dir/index.html", "").unwrap();
+        assert!(
+            header.contains(
+                "response=\"0d21f0db3ec5cda5b850c0afa3bc29b4a3c5a6191959ff1baf511d4b38eb6b1e\""
+            ),
+            "{header}"
+        );
+        assert!(header.contains("algorithm=SHA-512-256-sess"), "{header}");
+        // userhash under SHA-512-256 hides the clear username.
+        let mut r = responder(
+            "Digest realm=\"testrealm@host.com\", nonce=\"n1\", qop=\"auth\", \
+             algorithm=SHA-512-256, userhash=true",
+            "0a4f113b",
+        );
+        let header = r.authorization("GET", "/dav/", "").unwrap();
+        assert!(
+            header.contains(
+                "username=\"d0395562f4d77db730fe78ef53ad2b2a30504aba1ea48cb0f2139200243b20bf\", \
+                 userhash=true"
+            ),
+            "{header}"
+        );
+        assert!(!header.contains("Mufasa"), "{header}");
+        // Parse/as_str round-trip for every registered name.
+        for alg in [
+            DigestAlgorithm::Md5,
+            DigestAlgorithm::Md5Sess,
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha256Sess,
+            DigestAlgorithm::Sha512256,
+            DigestAlgorithm::Sha512256Sess,
+        ] {
+            assert_eq!(DigestAlgorithm::parse(alg.as_str()), Some(alg));
+        }
     }
 
     #[test]

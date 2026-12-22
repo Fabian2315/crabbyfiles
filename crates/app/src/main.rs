@@ -3698,6 +3698,20 @@ fn hidden_rect(right: f32, list_x: f32) -> Rect {
 
 /// Icon for a menu/command id, shared by the entry, background,
 /// and archive context menus.
+/// Background-menu label for a per-algorithm checksum-create
+/// item: names the manifest file and labels weak algorithms.
+pub(crate) fn checksum_menu_label(alg: crabby_core::ChecksumAlg) -> String {
+    let mut text = i18n::tf(
+        "menu.checksum_create_alg",
+        &[("name", alg.manifest_name()), ("algorithm", alg.label())],
+    );
+    if alg.is_weak() {
+        text.push(' ');
+        text.push_str(&i18n::t("checksum.weak_note"));
+    }
+    text
+}
+
 pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
     Some(match id {
         "open" | "arc-open" | "open-with" => MenuIcon::Open,
@@ -3992,6 +4006,46 @@ impl App {
                 item("treemap", i18n::t("menu.treemap"), ""),
                 item("name-audit", i18n::t("menu.name_audit"), ""),
                 item("checksum-create", i18n::t("menu.checksum_create"), ""),
+                item(
+                    "checksum-create-sha512",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha512),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha384",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha384),
+                    "",
+                ),
+                item(
+                    "checksum-create-blake2b512",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Blake2b512),
+                    "",
+                ),
+                item(
+                    "checksum-create-blake2s256",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Blake2s256),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha224",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha224),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha1",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha1),
+                    "",
+                ),
+                item(
+                    "checksum-create-md5",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Md5),
+                    "",
+                ),
+                item(
+                    "checksum-create-crc32",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Crc32),
+                    "",
+                ),
                 item("checksum-verify", i18n::t("menu.checksum_verify"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize_this"), ""),
@@ -4206,8 +4260,23 @@ impl App {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }
             "arc-close" => self.archive_close(),
-            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" | "name-audit"
-            | "checksum-create" | "checksum-verify" | "speed-test" => self.run_command(id, window),
+            "quick-look"
+            | "batch-rename"
+            | "nearby"
+            | "duplicates"
+            | "treemap"
+            | "name-audit"
+            | "checksum-create"
+            | "checksum-create-sha512"
+            | "checksum-create-sha384"
+            | "checksum-create-blake2b512"
+            | "checksum-create-blake2s256"
+            | "checksum-create-sha224"
+            | "checksum-create-sha1"
+            | "checksum-create-md5"
+            | "checksum-create-crc32"
+            | "checksum-verify"
+            | "speed-test" => self.run_command(id, window),
             _ => {}
         }
     }

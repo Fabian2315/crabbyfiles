@@ -122,7 +122,8 @@ the banner toast are opaque in every theme). Tabs:
   expired, cleared, action, suppressed), clearable behind a
   confirmation.
 - **Apps** — per-app toggles: allowed, banners, banners in
-  Focus, keep history.
+  Focus, keep history, digest (opt an app out of the
+  silenced-notification summary).
 - **Platform** — honest bridge status (see below).
 
 Keyboard: Tab cycles tabs, Up/Down move selection, Enter
@@ -161,7 +162,25 @@ Mouse wheel scrolls lists.
   winning and policy conflicts resolving restrictively.
   This is the center-side queue for its own store; the shell
   crate's scheduled-digest planner is a separate surface and
-  the two are not unified yet.
+  the two are not unified yet. Delivery is wired:
+  `Center::deliver_due_digest` runs on the GUI tick (a due
+  summary banners as one `crabby-digest` notification once
+  no focus mode is in effect — automatic delivery defers
+  under focus/DND rather than banner-ing into it), from the
+  Inbox digest card's "Show digest now", from the CLI
+  (`--digest status|flush|on|off`, `--digest-interval`,
+  `--digest-threshold`, `--digest-max-age`), and from the
+  agent facade (`digest_status` counts-only,
+  `set_digest_policy`, `flush_digest`). The summary obeys
+  its own Apps row (banners-off delivers silently, blocked
+  drains nothing) and never re-queues itself. Per-app
+  opt-out is the Apps "Digest" toggle
+  (`AppPermission::digest`, `--digest-opt-out <app-id>`,
+  agent `set_app_permission` field `digest`): opted-out
+  apps never queue and opting out drops their queued
+  entries; it persists as `digestoptout` store lines (older
+  binaries skip them and keep the permission row) and a
+  merge conflict resolves to opted-out.
 
 ## Semantic agent API
 
@@ -207,10 +226,14 @@ library facade, not a network endpoint.
   casual impersonation and privilege inheritance, it does
   not prove provenance.
 - No sound engine yet, so there are no per-app sound settings.
-- The digest model is not yet driven by the GUI: nothing
-  calls `take_due_digest` on a timer or banners the summary,
-  there is no per-app digest opt-out (global policy only),
-  and no agent verb exposes it yet.
+- The digest delivers only while a Crabby process runs the
+  GUI tick or a flush is invoked (`--digest flush`, agent
+  `flush_digest`); there is no background daemon, so a
+  summary due while everything is closed waits (ageing out
+  at the policy max age) until the next run. The suite
+  agent bus does not yet expose the facade digest verbs,
+  and the shell scheduled-digest planner is not unified
+  with this queue.
 - Quiet-hours/schedule clock is DST-aware (`src/tz.rs`):
   pure-Rust TZif v1-v4 reader + POSIX footer rules over the
   host zoneinfo, resolved `--tz NAME` > `--offset-min` >

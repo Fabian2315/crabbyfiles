@@ -7,6 +7,460 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: folder compare/sync normalization collisions (2026-12-22)
+- **Compare/sync now flags NFC-vs-NFD name collisions**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented gap left by the name-audit normalization bundle:
+  folder-compare's equivalence key was Windows-only, so a
+  normalization twin across the trees planned copy-then-delete
+  in mirror mode, which destroys the surviving file on
+  APFS/HFS+. Core `folder_compare` checks Windows case
+  equivalence and canonical/normalization equivalence
+  separately (they are not transitive together, so the keys are
+  never merged): typed `name_collisions` groups with
+  `normalization_collisions` alongside the existing
+  `case_collisions` view, sync planning conflicts colliding
+  paths in all five modes with rule-naming reasons, rename
+  candidates flag `normalization_only`, and the Explorer
+  compare dialog (7-locale status suffix) plus agent
+  `files.compare_folders` count surface it. Honest limits: VM
+  tests only, no real APFS/NTFS proof; neither key is the real
+  NTFS upcase / APFS fold table.
+### Browser: multi-variant Vary cache + Age synthesis (2026-12-22)
+- **The HTTP cache now stores several variants per URI**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  documented multi-variant `Vary` / `Age`-synthesis gap in
+  `crates/crabby-browser` (`src/netstate.rs`, engine wiring
+  in `src/engine.rs`). Stored responses are selected by the
+  selecting request-header values they were stored for
+  (RFC 9111 4.1; the engine passes the effective headers as
+  sent -- Accept by kind, Accept-Language, Origin/Referer,
+  custom fields -- while Cookie/Authorization never enter
+  the cache layer), most recent suitable variant wins, and
+  freshness, revalidation (304 re-keys on a changed `Vary`),
+  HEAD updates, `no-store` removal, authorized-reuse
+  exceptions and LRU eviction all act per variant;
+  unsafe-method invalidation drops every variant. Labeled
+  caps: 8 variants/URI, 16 selecting fields, 1 KiB
+  selecting values. `Vary: *`, credential-field `Vary`
+  (`Cookie`/`Authorization`/`Proxy-Authorization`),
+  non-token fields and oversized selecting values are never
+  stored and purge the URI's existing variants fail-closed,
+  so credentials are never persisted as a cache key. Disk
+  format v3 tail records the secondary key (v1/v2 entries
+  still load, non-varying entries keep their legacy file
+  name; a recorded key mismatching the stored `Vary`
+  header, a credential key, or trailing junk refuses the
+  entry). Served entries carry a synthesized `Age`
+  (corrected initial age + resident time, single line)
+  instead of replaying the stored value as-is.
+- Honest limits: selecting-value comparison is exact after
+  OWS/list normalization (no case folding of opaque
+  values), background async stale-while-revalidate is
+  still synchronous, and real-Windows proof of the network
+  path (incl. the TLS root-store fix) remains owed -- not
+  claimed.
+### Mail: POP3 account kind, setup GUI, seen-uidl persistence (2026-12-22)
+- **POP3/SMTP is now a selectable account type** (AI-assisted,
+  Roshan-directed; chief lane 3), completing the POP3 client
+  bundle: `Account.pop3` in the store (server,
+  delete-after-download opt-in defaulting to leave-on-server,
+  persisted seen-UIDL set validated/sorted/capped at 100,000,
+  kept across same-server edits and reset on host/username
+  change), third protocol in the account-setup dialog
+  (POP3 host/port/TLS/username + delete toggle, plaintext
+  refused), autodiscovery POP3 servers selectable and
+  applied when no usable IMAP is offered, and a sync cycle
+  that downloads new-by-UIDL mail into the local Inbox
+  (`pop3:<uidl>` label, local rules run, seen recorded only
+  for imported mail so an aborted pass re-fetches) then
+  drains SMTP (no server Sent/Drafts for POP3; sent mail
+  stays local). Honest limits: mock-stream tests offline;
+  real-server proof and setup-dialog screenshots owed.
+### Office: GROUPBY / PIVOTBY / PERCENTOF evaluated functions (2026-12-22)
+- **Sheets grouping formulas now evaluate and spill**
+  (AI-assisted, Roshan-directed; chief lane 4). `GROUPBY`
+  and `PIVOTBY` were entirely absent -- no evaluation, no
+  spill registration, no `_xlfn.` XLSX or `COM.MICROSOFT.*`
+  ODS spellings -- so Excel summaries imported as dead
+  names. New `crates/crabby-office/src/groupby.rs` evaluates
+  multi-level row/column fields with eta aggregators
+  (`SUM`/`AVERAGE`/`COUNT`/`COUNTA`/`MAX`/`MIN`/`PRODUCT`/
+  `MEDIAN`/`MODE.SNGL`/`STDEV.S`/`STDEV.P`/`VAR.S`/`VAR.P`/
+  `PERCENTOF`, single or `HSTACK(...)` of several),
+  `field_headers` 0/1/2/3 plus automatic detection,
+  `total_depth` grand/subtotals (negative = totals first),
+  scalar/vector `sort_order`, `filter_array`, GROUPBY
+  `field_relationship`, PIVOTBY omitted `col_fields` and
+  `relative_to` PERCENTOF bases; standalone `PERCENTOF`
+  evaluates too. Totals aggregate underlying records (so
+  AVERAGE totals are record-weighted), empty PIVOTBY
+  intersections are blank, blank keys count as 0. Honest
+  limits: `LAMBDA(...)`/`VSTACK(...)` aggregators refuse
+  `#VALUE!` (no LAMBDA values in the engine yet), and
+  Excel/LibreOffice recalculation of the spellings and
+  multi-aggregation header layout is unverified (testing
+  backlog); no GUI function-picker entry.
+### Notifications: digest delivery, per-app opt-out, agent/CLI verbs (2026-12-22)
+- **The silenced-notification digest now reaches the user**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented model-only gap: nothing called
+  `take_due_digest` on a timer, there was no per-app
+  opt-out, and no agent verb exposed it.
+  `Center::deliver_due_digest` is the single delivery path:
+  the GUI tick delivers a due summary as one `crabby-digest`
+  notification (banner toast + inbox, titles only) once no
+  focus mode is in effect — automatic delivery defers under
+  focus/DND rather than banner-ing into it — the Inbox
+  digest card shows queued/policy state with "Show digest
+  now", and the summary obeys its own Apps row
+  (banners-off delivers silently, blocked drains nothing)
+  and never re-queues itself. Per-app opt-out
+  (`AppPermission::digest`, fifth Apps toggle,
+  `--digest-opt-out/--digest-opt-in`, agent
+  `set_app_permission` field `digest`) never queues that
+  app and drops its queued entries; it persists as
+  `digestoptout` store lines (older binaries skip them,
+  keeping the permission row) and merge conflicts resolve
+  to opted-out. CLI `--digest status|flush|on|off` with
+  `--digest-interval/--digest-threshold/--digest-max-age`
+  retuning (range-validated, status read-only, flush/policy
+  under the store lock); agent facade gains counts-only
+  `digest_status`, confirmation-gated `set_digest_policy`
+  (out-of-range refused) and `flush_digest` (counts-only
+  report, titles never audited). Honest limits: no
+  background daemon (delivery waits for a running GUI or an
+  explicit flush), suite agent-bus wiring of the new facade
+  verbs still owed, shell scheduled-digest planner not
+  unified, VM/unit proof only.
+### Files: per-volume Trash browser (2026-12-22)
+- **Trash browser now lists every volume's trash, not just
+  home** (AI-assisted, Roshan-directed; chief lane 1),
+  closing the documented Files/Trash gap. Core
+  `trash_service::MultiTrash` discovers the home trash plus
+  per-volume `.Trash/<uid>` / `.Trash-<uid>` roots from the
+  Linux mount table under the existing probe rules (planted
+  symlink/file/other-user candidates never listed, duplicate
+  mounts collapse, 64-root cap), merges listing/search/stats
+  with each entry tagged by its owning root, and routes
+  restore, restore-here, delete, empty, retention prune
+  (age/size/count caps global across volumes, root bound
+  into the reviewed-plan fingerprint), health check and
+  orphan purge by root+name -- the same trash name on two
+  volumes is two items and never crosses. One unreadable
+  root is reported in the summary instead of hiding the
+  others. Explorer rows name their volume mount; the checked
+  set is root+name keyed (7 locales). Honest limits: app
+  delete paths still target home/fallback trash, Windows/
+  macOS keep the OS bin, no real removable-volume proof yet
+  (VM seeded/hostile tests only).
+### Browser: compiled declarativeNetRequest rule index (2026-12-22)
+- **DNR evaluation no longer scans every rule**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  GAPS-owed compiled rule index. `CompiledRuleIndex`
+  (`crates/crabby-browser/src/declarative_net.rs`) buckets
+  each pool by positive `requestDomains` (host + dot-boundary
+  suffix lookup), by a required literal substring of its
+  `urlFilter`/`regexFilter` in an Aho-Corasick automaton
+  (conservative regex literal extraction: alternation, group
+  and class contents, and optional/repeat quantifiers never
+  contribute a literal a match could lack), or always-checked
+  when neither discriminates. The registry compiles an index
+  per enabled static/dynamic/session pool and evaluates
+  through it: candidates are a superset in original pool
+  order and every candidate still passes the full condition
+  check, so decisions, suppressed-rule reporting, and
+  truncation match the linear scan exactly (seeded
+  differential sweep + hostile cases; 30,000-rule pools
+  narrow to a handful of candidates). A pool mutated behind
+  its index is fingerprint-detected and re-indexed on next
+  evaluation; index caps (automaton nodes, domain entries)
+  fall back to always-checked whole, never partially
+  bucketed. `rule_index_stats()` exposes the aggregate
+  index shape for health/summary UI.
+- Honest limits: still no extension runtime and registry
+  decisions are not wired into the live fetch path; rules
+  with no discriminating positive constraint remain
+  always-checked by design; VM tests only, real-Windows
+  Browser proof still owed (not claimed).
+### Mail+Calendar: SHA-512-256 Digest authentication (2026-12-22)
+- **RFC 7616 `SHA-512-256` and `SHA-512-256-sess` Digest**
+  (AI-assisted, Roshan-directed; chief lane 3), closing the
+  documented "no SHA-512-256" gap in both DAV responders:
+  Mail CardDAV (`crates/crabby-mail/src/dav_digest.rs`) and
+  Calendar CalDAV (`crates/crabby-calendar/src/dav_auth.rs`)
+  now answer every algorithm RFC 7616 registers. When a
+  server offers several Digest challenges the strongest
+  wins (SHA-512-256 over SHA-256 over MD5, either offer
+  order; `-sess` ties with its base), so ordering cannot
+  downgrade the hash. `qop=auth`/`auth-int`, RFC 2069
+  no-qop, `userhash`, `charset=UTF-8` `username*`, `stale`
+  and nonce-count handling all run through the same code
+  path under the new algorithm; unknown and near-miss
+  algorithm names (`SHA-512`, `SHA512-256`) are still
+  refused by name. Foundation gains streaming
+  `Sha512_256` + one-shot `sha512_256` from the existing
+  audited RustCrypto `sha2` (no new dependency; own IV,
+  not truncated SHA-512). Honest limits: no `auth-conf`,
+  no real-server Digest proof yet (RFC 7616 section 3.9
+  shapes + independently computed vectors + mock-stream
+  tests only).
+### Office: Sheets LET/LAMBDA family (2026-12-22)
+- **Sheets gains `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/
+  `BYROW`/`BYCOL`/`MAKEARRAY`/`ISOMITTED` as real evaluated
+  functions** (AI-assisted, Roshan-directed; chief lane 4,
+  Leap-50), closing a whole absent surface: no evaluation,
+  no spill registration, and no `_xlfn.` XLSX /
+  `COM.MICROSOFT.*` ODS spellings, so modern Excel
+  LET/LAMBDA formulas imported as dead names. LET binds
+  sequentially (scalar/array/LAMBDA values, shadowing,
+  error values bound so `IFERROR` can catch them, 126-pair
+  cap); LAMBDA defines/invokes with closures (captured
+  bindings substituted in), optional `[x]` parameters with
+  `ISOMITTED`, currying and branch-selected lambdas, and
+  recursive LET-bound lambdas under nested-depth (96) and
+  total-call (2,000,000 per top-level cell) caps that
+  refuse `#NUM!` instead of hanging on hostile
+  self-application or exponential recursion. MAP (several
+  same-shape arrays), BYROW/BYCOL (row/column slices),
+  MAKEARRAY (1-based row/column), REDUCE (row-major fold,
+  array/LAMBDA accumulator, omitted initial seeds from the
+  first element) and SCAN (running accumulator, same shape)
+  run over the existing spill engine, with element errors
+  as error cells inside landed spills. An uncalled LAMBDA
+  is `#CALC!`; wrong arity, shape mismatch and non-LAMBDA
+  callables refuse `#VALUE!`. All nine names carry
+  `_xlfn.` in `.xlsx` and `COM.MICROSOFT.*` in `.ods` and
+  strip back to live functions on import. Honest limits:
+  defined-name (Name Manager) LAMBDAs still cannot be
+  stored (defined names are ranges here), bare eta
+  function names are not callables, and Excel/LibreOffice
+  recalculation of the spellings and edge semantics is
+  unverified (testing backlog); no GUI function-picker
+  entry, no real-hardware proof.
+### Notes: window size + list scroll persistence (2026-12-22)
+- **Notes reopens at the size and list position it closed
+  with** (AI-assisted, Roshan-directed; chief lane 5), closing
+  the documented "window size/position and list scroll are not
+  persisted" gap. The `<store>.prefs` sidecar gains strict
+  canonical `window=WxH` (720x480 to 8192x8192; hostile or
+  out-of-bounds values are corruption, never silently clamped)
+  and `list-scroll=N` (bounded by the store cap) keys, with the
+  existing unknown-line preservation and corrupt-sidecar
+  never-overwrite rules. The saved size seeds the real window
+  config at startup; the saved scroll resolves against the
+  live list so a shrunk list cannot strand the view and the
+  selected note stays visible. Resize/scroll-only changes save
+  after a 700ms debounce, flushed on close/Ctrl+S, so a drag
+  does not rewrite the sidecar every tick; substantive changes
+  still save immediately. Explicit `--window WxH` /
+  `CRABBY_NOTES_WINDOW` wins over the sidecar like
+  `--theme`/`--locale`, and headless `--render` honours the
+  explicit/restored size. Honest limit: window *position* is
+  still not persisted -- the platform `WindowConfig` has no
+  position API (backlogged); demo mode still saves nothing.
+### Browser: per-extension storage isolation (2026-12-22)
+- **Extensions get isolated `chrome.storage` areas**
+  (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_storage.rs` sits
+  above the manifest/package/registry models: local, sync,
+  session and managed areas keyed by validated extension
+  ID, so one extension can never read, overwrite, exhaust
+  or enumerate another's data. Chrome quotas (local/session
+  10 MiB, sync 100 KiB total / 8 KiB per item / 512 items)
+  and sync write-rate limits (120/minute, 1800/hour),
+  all-or-nothing `set` batches validated against the
+  post-image, `get` with key list or defaults object,
+  `getKeys`, `getBytesInUse`, and `onChanged`-shaped change
+  records for keys whose value actually changed. The
+  managed area is policy-owned (extension writes refuse;
+  only the host installs policy), the session area is
+  memory-only and trusted-contexts-only until
+  `setAccessLevel` widens it per extension, every operation
+  is gated on the granted `storage` permission
+  (`unlimitedStorage` lifts the local quota to a labeled
+  cap), uninstall deprovisioning wipes one extension's
+  areas only, and bounded length-prefixed persistence
+  re-validates IDs, quotas and duplicates whole on load
+  (session data and the sync write-rate log excluded by
+  design).
+- Honest limits: model layer only -- no extension runtime
+  or `chrome.*`/`browser.*` JS surface dispatches into it
+  yet, sync data is stored locally (no account-sync
+  transport), item size counts UTF-8 bytes where Chrome
+  counts UTF-16 code units (conservative for non-ASCII),
+  and the sync write-rate budget resets on restart.
+### Backup: encrypted-export (.crabenc) CLI + agent inspect (2026-12-22)
+- **The v2 envelope format is reachable by users**
+  (AI-assisted, Roshan-directed; chief lane 4, Leap-49). It was
+  library-only — neither v1 nor v2 seal/open had any CLI/agent
+  caller. New `crates/crabby-backup/src/envelope_cli.rs` wires
+  the whole surface: `--envelope-seal` / `-seal-snapshot` /
+  `-open` (v2 by password or recovery key, v1 by password) /
+  `-open-snapshot` (bundle trust flags, authenticated metadata
+  cross-checked before import) / `-inspect` (v1+v2 header) /
+  `-verify` / `-rotate-password` / `-recovery-add` /
+  `-recovery-remove` / `-reseal` (keep or regenerate recovery
+  key) / `-migrate` (v1 to v2, in place or new file; wrong
+  password leaves v1 untouched). Credentials only from
+  `--password-env`/`--password-file` (and `--new-password-*` /
+  `--recovery-key-*`), never argv, never logged; generated
+  recovery keys print exactly once with fingerprint; outputs
+  refuse to overwrite. Agent facade gains credential-free
+  `envelope_inspect`. Honest limits: GUI envelope dialog and
+  bus registration owed, metadata readable without a
+  credential (authenticated on open), PBKDF2 not memory-hard,
+  no real Windows/macOS proof yet.
+### Search: overlay query-understanding chips (2026-12-22)
+- **The explain/query-recovery layers now render in the
+  overlay** (AI-assisted, Roshan-directed; chief lane 5),
+  closing the documented "overlay chips rendering is still
+  owed" gap: category chips carry facet counts (unfiltered
+  top-60, zero-count categories disabled-looking but
+  clickable, capped counts `60+`), a query-understanding row
+  shows scope/terms/phrases/exclusions/operators/conversion,
+  broken or contradictory operators get diagnostic chips
+  with a clickable fix, and an empty result list explains
+  itself with widening-rewrite, typo-suggestion
+  (non-clipboard/non-sensitive titles only, via new
+  `Engine::suggestion_titles`) and clear-filter chips.
+  Click or Alt+1..8 applies a chip; chips only rewrite the
+  query or clear the filter, never execute. Pure bounded
+  model in `crates/crabby-search/src/overlay_chips.rs`
+  (scope stripped before diagnosis and re-attached to
+  rewrites, sanitised/bounded labels); agent facade
+  unchanged. Honest limits: facet counts are top-60 lower
+  bounds when capped, chip cache refreshes on query/filter/
+  count change, and real-host keyboard/mouse proof is owed
+  (TESTING_BACKLOG).
+### Browser: extension update-check model (2026-12-22)
+- **Extensions with an `update_url` now have an update-check
+  model** (AI-assisted, Roshan-directed; chief lane 2). New
+  `crates/crabby-browser/src/extension_update.rs` sits beside
+  the manifest/package/registry models: check planning
+  (single and batched Chrome `x=id%3D...%26v%3D...%26uc`
+  request URLs grouped by update URL, https-only with a
+  local-http development exception, credential/fragment/
+  backslash/whitespace/pre-existing-`x=` refusal), a strict
+  bounded `gupdate` XML update-manifest parser (protocol
+  2.0; DOCTYPE, CDATA, processing instructions, unknown
+  entities, duplicate attributes/appids/updatechecks
+  refused; depth/element/attribute/text caps; invalid
+  appids skipped and counted), the offer decision engine
+  (version comparison with equal/downgrade refusal,
+  `codebase` re-validated under the same URL rules,
+  `hash_sha256`/`size` validated with size capped by the
+  package cap, `prodversionmin` deferral, and
+  downloaded-package verification against the offer), and
+  check scheduling (periodic interval with deterministic
+  per-extension jitter, exponential failure backoff,
+  manual-check throttling, declined-version suppression,
+  bounded length-prefixed persistence re-validated whole on
+  load).
+- Honest limits: the model decides, it does not fetch,
+  download, or install -- wiring the planned request through
+  the engine fetch path and an accepted offer through
+  package inspection + registry consent is still owed, as
+  are a store/Omaha-protocol-3 client for extensions
+  without an `update_url`, the
+  `chrome.runtime.requestUpdateCheck` JS surface, and
+  rollback/differential updates. Interval/backoff/throttle
+  constants are labeled subset choices, not Chrome-exact.
+  Real-Windows Browser proof (including the TLS ROOT-store
+  retest) remains owed and is not claimed.
+### Disk Management: GUI chrome localisation en/fr/de/es (2026-12-22)
+- **The persisted `--locale` now drives the GUI** (AI-assisted,
+  Roshan-directed; chief lane 5), closing the documented
+  "i18n label model only (GUI wiring owed)" gap. The 5-key
+  label model in `crates/crabby-diskmgr/src/table.rs` grows to
+  a 109-key catalog (`LABEL_KEYS`/`LOCALES`/`normalize_locale`/
+  `next_locale`/`label_filled`, completeness-tested: every key
+  non-empty in every locale with matching `{slot}` sets, data
+  values inserted verbatim and never re-expanded). Header
+  title/subtitle/Refresh, cards, disk list, detail badges,
+  partition/volume headers, footer actions, the confirmation
+  dialog (title, explanation, risk/permission, typed-confirmation
+  prompt, Cancel/disabled confirm) and status messages render
+  in the chosen locale; a header EN/FR/DE/ES button cycles it
+  live and persists it. Device names, filesystem labels and
+  mount points are data and are never translated; typed
+  confirmation still requires the exact target id in every
+  locale and destructive actions stay disabled. CLI
+  `--once`/`--json`, agent verbs and most library denial
+  reasons stay English (documented in the crate README).
+### Files: checksum create algorithm choice (2026-12-22)
+- **Creating a checksum manifest now offers every algorithm,
+  not just SHA-256** (AI-assisted, Roshan-directed; chief
+  lane 1), closing the create-UI gap left by the
+  multi-algorithm manifest bundles. Core
+  `checksum::create_manifest` builds and writes any
+  `ChecksumAlg` under its conventional name (`SHA256SUMS`
+  default, `SHA512SUMS`, `SHA384SUMS`, `B2SUMS`, `B2SSUMS`,
+  `SHA224SUMS`, `SHA1SUMS`, `MD5SUMS`, `checksums.sfv`),
+  refusing overwrite, truncated, and empty builds with typed
+  errors; `B2SSUMS`/`checksums.b2s` joined the
+  strongest-first manifest probe list. Explorer's background
+  menu and command palette list each algorithm (weak
+  SHA-1/MD5/CRC-32 labelled weak in menu, palette, and the
+  created status; status lines name the manifest written, 12
+  locales), and agent `files.checksum_create` accepts an
+  optional `algorithm` argument (unknown tags refused, weak
+  labelled in plan/response, undo/redo keep the algorithm; no
+  new catalog verb). Honest limits: VM tests only, no
+  real-download/`b2sum`-producer corpus or live-UI proof yet,
+  and sibling manifests are hashed like any other file.
+### Mail: local Sieve vacation GUI + host trigger (2026-12-22)
+- **Non-JMAP accounts get a real vacation reply** (AI-assisted,
+  Roshan-directed; chief lane 3), closing the GUI surface
+  Leap-7 left owed. The vacation dialog now edits the stored
+  local `VacationConfig` on this device (subject/message,
+  whole-UTC-day from/until window, RFC 5230 repeat window in
+  days, `:addresses` list; en/es/fr/de chrome) instead of
+  refusing non-JMAP accounts; JMAP accounts keep the server
+  VacationResponse flow unchanged. New tested `VacationForm`
+  model (`src/sieve.rs`) converts config <-> form strictly:
+  impossible calendar dates, out-of-range days and unusable
+  addresses are refused by name, never clamped; a disabled
+  draft may save without a message, an enabled reply must be
+  fireable. After a sync cycle lands new mail, the GUI host
+  runs `MailStore::run_local_vacation_trigger` for that
+  account: replies materialize as persistent Outbox queue
+  entries plus Outbox messages (`Auto-Submitted:
+  auto-replied`), never sent directly, with the suppression
+  ledger making re-runs and restarts idempotent and queue
+  failures named. Honest limits: no background daemon (the
+  trigger runs when the app syncs), dialog screenshots
+  Light/Dark/Glass and real-server vacation proof still owed.
+### Store: live per-app storage measurement + safe clear-cache/logs executor (2026-12-22)
+- **Leap-34 storage is now measured live and clearable**
+  (AI-assisted, Roshan-directed; chief lane 4), closing
+  the documented "sizes recorded, not measured; no
+  executor" gap. Canonical roots under the store home
+  (`install/<app-id>` for the app category,
+  `app-storage/<app-id>/<category>` for cache/logs/
+  data/documents/downloads) are walked with entry
+  (100,000) and depth (32) bounds, symlinks never
+  followed (counted skipped in measurement). The safe
+  executor clears ONLY cache/logs contents (roots kept
+  empty): every target is preflighted before anything
+  is deleted, and symlinked/escaping roots, symlinks or
+  special files inside, invalid app ids, and
+  out-of-bounds trees refuse with nothing deleted; app
+  data, documents, downloads and app binaries are never
+  touched, and paths are re-checked immediately before
+  removal. Surfaces: CLI `--storage-measure <app-id>`
+  and `--storage-clear [--app-id <id>] [--confirm]`
+  (dry-run live plan without `--confirm`; planning via
+  `--storage-clear-plan` unchanged, deletes nothing),
+  agent verbs `storage_measure`/`storage_clear_cache`
+  and bus `store.storage_measure`/
+  `store.storage_clear_cache` (confirmation-gated,
+  audited, snapshot re-measured after clearing), GUI
+  Detail > Storage Measure/Clear two-step (en/es/fr/de).
+  Honest limits: only the canonical store-home roots
+  are measured/cleared (apps writing elsewhere are not
+  seen), and no real Windows/macOS proof yet.
+
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and
   BLAKE2s-256** (AI-assisted, Roshan-directed; chief lane 1),
@@ -220,6 +674,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   U+FFFD, state stays in sync); undesignated shifts and unknown
   escapes U+FFFD with one-byte resync; no real-provider CJK
   mailbox proof; Mail real-Windows launch retest still owed.
+
+### Mail: ISO-IR-165 mapping for ISO-2022-CN-EXT (2026-12-22)
+- **ISO-IR-165 pairs no longer decode as U+FFFD**
+  (AI-assisted, Roshan-directed; chief lane 3).
+  `ESC $ ) E` in `decode_iso2022_cn`
+  (`crates/crabby-mail/src/charset_mb.rs`) now designates
+  ISO-IR-165 into G1 (locking shift only; G2/G3 forms not
+  honoured, RFC 1922), backed by an 8,388-entry packed
+  table appended to `charset_mb_tables.rs`, enumerated
+  against the system iconv ISO-2022-CN-EXT reference codec
+  (factual mapping data). 945 codes differ from the
+  GB2312/GBK lookup (e.g. 0x21-0x2B U+007E, 0x21-0x67
+  U+0024); 29 GBK-extension over-mapped codes stay
+  unmapped (e.g. 0x22-0x23 U+FFFD). Tests cover a
+  supplementary-row code, changed codes, A->E->A
+  redesignation mid-shift, unmapped pairs, G2/G3 refusal,
+  and the `iso-2022-cn-ext` label.
+- Honest limits: decode-only; no real ISO-2022-CN-EXT
+  mailbox corpus proof; Mail real-Windows launch retest
+  still owed.
 
 ### Office: TEXTBEFORE/TEXTAFTER + VALUETOTEXT/ARRAYTOTEXT (2026-12-22)
 - **Sheets gains the four modern text functions as real

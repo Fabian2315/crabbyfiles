@@ -195,6 +195,8 @@ pub use envelope::{
     verify_envelope_credential, Credential, EnvelopeInfo, EnvelopeMetadata, PayloadKind,
     SealReport, SnapshotOpenReport, SnapshotSealReport, ENVELOPE_MAGIC,
 };
+pub mod envelope_cli;
+pub use envelope_cli::{envelope_command_requested, envelope_inspect_lines, run_envelope_cli};
 pub mod compare;
 pub mod coverage;
 pub use coverage::{
@@ -6732,6 +6734,42 @@ pub struct Args {
     /// reviewed rotation, then point the job's
     /// signing-key-file line at the new seed.
     pub rotate_signing_key: Option<String>,
+    /// Encrypted-export commands (Leap-49; exactly one per
+    /// run). Credentials come only from `--password-env` /
+    /// `--password-file` / `--new-password-env` /
+    /// `--new-password-file` / `--recovery-key-env` /
+    /// `--recovery-key-file` — never from argv. Outputs
+    /// refuse to overwrite. See `src/envelope_cli.rs`.
+    pub envelope_seal: Option<String>,
+    pub envelope_seal_snapshot: Option<String>,
+    pub envelope_open: Option<String>,
+    pub envelope_open_snapshot: Option<String>,
+    pub envelope_inspect: Option<String>,
+    pub envelope_verify: Option<String>,
+    pub envelope_rotate_password: Option<String>,
+    pub envelope_recovery_add: Option<String>,
+    pub envelope_recovery_remove: Option<String>,
+    pub envelope_reseal: Option<String>,
+    pub envelope_migrate: Option<String>,
+    /// `--envelope-out <path>`: sealed/opened output (required
+    /// for seal/open, optional for migrate = in place).
+    pub envelope_out: Option<String>,
+    /// `--envelope-label <text>`: authenticated (readable)
+    /// metadata label for seal/migrate.
+    pub envelope_label: Option<String>,
+    /// `--envelope-recovery`: generate a recovery slot; the
+    /// key is printed exactly once.
+    pub envelope_recovery: bool,
+    /// `--envelope-keep-recovery` (reseal only): re-wrap the
+    /// fresh data key under the supplied existing recovery
+    /// key so the printed key keeps working.
+    pub envelope_keep_recovery: bool,
+    pub password_env: Option<String>,
+    pub password_file: Option<String>,
+    pub new_password_env: Option<String>,
+    pub new_password_file: Option<String>,
+    pub recovery_key_env: Option<String>,
+    pub recovery_key_file: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -7168,6 +7206,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--window-battery" => a.window_battery = true,
             "--window-record" => a.window_record = true,
             "--catalog-refresh" => a.catalog_refresh = true,
+            "--envelope-recovery" => a.envelope_recovery = true,
+            "--envelope-keep-recovery" => a.envelope_keep_recovery = true,
             "--service-plan"
             | "--service-exe"
             | "--service-jobs"
@@ -7232,7 +7272,26 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--catalog-search"
             | "--catalog-add"
             | "--catalog-search-all"
-            | "--catalog-limit" => {
+            | "--catalog-limit"
+            | "--envelope-seal"
+            | "--envelope-seal-snapshot"
+            | "--envelope-open"
+            | "--envelope-open-snapshot"
+            | "--envelope-inspect"
+            | "--envelope-verify"
+            | "--envelope-rotate-password"
+            | "--envelope-recovery-add"
+            | "--envelope-recovery-remove"
+            | "--envelope-reseal"
+            | "--envelope-migrate"
+            | "--envelope-out"
+            | "--envelope-label"
+            | "--password-env"
+            | "--password-file"
+            | "--new-password-env"
+            | "--new-password-file"
+            | "--recovery-key-env"
+            | "--recovery-key-file" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -7300,6 +7359,25 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--catalog-search" => a.catalog_search = Some(v),
                     "--catalog-add" => a.catalog_add = Some(v),
                     "--catalog-search-all" => a.catalog_search_all = Some(v),
+                    "--envelope-seal" => a.envelope_seal = Some(v),
+                    "--envelope-seal-snapshot" => a.envelope_seal_snapshot = Some(v),
+                    "--envelope-open" => a.envelope_open = Some(v),
+                    "--envelope-open-snapshot" => a.envelope_open_snapshot = Some(v),
+                    "--envelope-inspect" => a.envelope_inspect = Some(v),
+                    "--envelope-verify" => a.envelope_verify = Some(v),
+                    "--envelope-rotate-password" => a.envelope_rotate_password = Some(v),
+                    "--envelope-recovery-add" => a.envelope_recovery_add = Some(v),
+                    "--envelope-recovery-remove" => a.envelope_recovery_remove = Some(v),
+                    "--envelope-reseal" => a.envelope_reseal = Some(v),
+                    "--envelope-migrate" => a.envelope_migrate = Some(v),
+                    "--envelope-out" => a.envelope_out = Some(v),
+                    "--envelope-label" => a.envelope_label = Some(v),
+                    "--password-env" => a.password_env = Some(v),
+                    "--password-file" => a.password_file = Some(v),
+                    "--new-password-env" => a.new_password_env = Some(v),
+                    "--new-password-file" => a.new_password_file = Some(v),
+                    "--recovery-key-env" => a.recovery_key_env = Some(v),
+                    "--recovery-key-file" => a.recovery_key_file = Some(v),
                     "--catalog-limit" => {
                         a.catalog_limit = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
@@ -7725,6 +7803,197 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.shared_retire && a.shared_store_execute.is_none() {
         return invalid("--shared-retire needs --shared-store-execute");
     }
+
+    // Encrypted-export commands (Leap-49): one command, its
+    // companion flags only, credentials by env-var name or
+    // file (never argv values).
+    let envelope_cmds = [
+        a.envelope_seal.is_some(),
+        a.envelope_seal_snapshot.is_some(),
+        a.envelope_open.is_some(),
+        a.envelope_open_snapshot.is_some(),
+        a.envelope_inspect.is_some(),
+        a.envelope_verify.is_some(),
+        a.envelope_rotate_password.is_some(),
+        a.envelope_recovery_add.is_some(),
+        a.envelope_recovery_remove.is_some(),
+        a.envelope_reseal.is_some(),
+        a.envelope_migrate.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    let any_credential_source = a.password_env.is_some()
+        || a.password_file.is_some()
+        || a.new_password_env.is_some()
+        || a.new_password_file.is_some()
+        || a.recovery_key_env.is_some()
+        || a.recovery_key_file.is_some();
+    if envelope_cmds == 0
+        && (a.envelope_out.is_some()
+            || a.envelope_label.is_some()
+            || a.envelope_recovery
+            || a.envelope_keep_recovery
+            || any_credential_source)
+    {
+        return invalid(
+            "--envelope-out/--envelope-label/--envelope-recovery/--envelope-keep-recovery and credential source flags need an --envelope-* command",
+        );
+    }
+    if envelope_cmds > 1 {
+        return invalid(
+            "envelope commands cannot be combined; run one --envelope-* command at a time",
+        );
+    }
+    if envelope_cmds == 1 {
+        for (env_flag, file_flag, what) in [
+            (&a.password_env, &a.password_file, "password"),
+            (&a.new_password_env, &a.new_password_file, "new password"),
+            (&a.recovery_key_env, &a.recovery_key_file, "recovery key"),
+        ] {
+            if env_flag.is_some() && file_flag.is_some() {
+                return invalid(format!(
+                    "give the {what} by environment variable or by file, not both"
+                ));
+            }
+            if let Some(name) = env_flag {
+                let valid = !name.is_empty()
+                    && name.len() <= 128
+                    && name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !valid {
+                    return invalid(format!(
+                        "{what} environment variable name {name:?} is not a plain variable name"
+                    ));
+                }
+            }
+        }
+        let has_password = a.password_env.is_some() || a.password_file.is_some();
+        let has_new_password = a.new_password_env.is_some() || a.new_password_file.is_some();
+        let has_recovery_key = a.recovery_key_env.is_some() || a.recovery_key_file.is_some();
+        let needs_out = a.envelope_seal.is_some()
+            || a.envelope_seal_snapshot.is_some()
+            || a.envelope_open.is_some();
+        if needs_out && a.envelope_out.is_none() {
+            return invalid(
+                "--envelope-seal/--envelope-seal-snapshot/--envelope-open need --envelope-out <path>",
+            );
+        }
+        if a.envelope_out.is_some() && !needs_out && a.envelope_migrate.is_none() {
+            return invalid(
+                "--envelope-out is only for --envelope-seal/--envelope-seal-snapshot/--envelope-open/--envelope-migrate",
+            );
+        }
+        if a.envelope_label.is_some()
+            && a.envelope_seal.is_none()
+            && a.envelope_seal_snapshot.is_none()
+            && a.envelope_migrate.is_none()
+        {
+            return invalid(
+                "--envelope-label is only for --envelope-seal/--envelope-seal-snapshot/--envelope-migrate",
+            );
+        }
+        if a.envelope_recovery
+            && a.envelope_seal.is_none()
+            && a.envelope_seal_snapshot.is_none()
+            && a.envelope_reseal.is_none()
+            && a.envelope_migrate.is_none()
+        {
+            return invalid(
+                "--envelope-recovery is only for --envelope-seal/--envelope-seal-snapshot/--envelope-reseal/--envelope-migrate",
+            );
+        }
+        if a.envelope_keep_recovery && a.envelope_reseal.is_none() {
+            return invalid("--envelope-keep-recovery needs --envelope-reseal <path>");
+        }
+        if a.envelope_keep_recovery && a.envelope_recovery {
+            return invalid(
+                "--envelope-keep-recovery and --envelope-recovery cannot be combined; keep the printed key or generate a new one",
+            );
+        }
+        if has_new_password
+            && a.envelope_rotate_password.is_none()
+            && a.envelope_reseal.is_none()
+            && a.envelope_migrate.is_none()
+        {
+            return invalid(
+                "--new-password-env/--new-password-file need --envelope-rotate-password, --envelope-reseal or --envelope-migrate",
+            );
+        }
+        if has_recovery_key
+            && a.envelope_open.is_none()
+            && a.envelope_open_snapshot.is_none()
+            && a.envelope_verify.is_none()
+            && a.envelope_reseal.is_none()
+        {
+            return invalid(
+                "--recovery-key-env/--recovery-key-file need --envelope-open, --envelope-open-snapshot, --envelope-verify or --envelope-reseal",
+            );
+        }
+        if a.envelope_inspect.is_some() && any_credential_source {
+            return invalid(
+                "--envelope-inspect reads the header only and takes no credential; use --envelope-verify to check one",
+            );
+        }
+        if (a.envelope_seal.is_some()
+            || a.envelope_seal_snapshot.is_some()
+            || a.envelope_recovery_add.is_some()
+            || a.envelope_recovery_remove.is_some()
+            || a.envelope_rotate_password.is_some()
+            || a.envelope_migrate.is_some())
+            && !has_password
+        {
+            return invalid(
+                "this envelope command needs --password-env <VAR> or --password-file <path> (credentials are never taken from the command line)",
+            );
+        }
+        if (a.envelope_open.is_some()
+            || a.envelope_open_snapshot.is_some()
+            || a.envelope_verify.is_some())
+            && !has_password
+            && !has_recovery_key
+        {
+            return invalid(
+                "this envelope command needs a password or recovery key source (--password-env/--password-file or --recovery-key-env/--recovery-key-file)",
+            );
+        }
+        if a.envelope_reseal.is_some() && !has_password && !has_recovery_key {
+            return invalid(
+                "--envelope-reseal needs the old credential source (--password-env/--password-file or --recovery-key-env/--recovery-key-file)",
+            );
+        }
+        if a.envelope_keep_recovery && !has_password {
+            return invalid(
+                "--envelope-keep-recovery reseals under the password and keeps the recovery key; give --password-env/--password-file plus the recovery key source",
+            );
+        }
+        if (a.envelope_rotate_password.is_some() || a.envelope_reseal.is_some())
+            && !has_new_password
+        {
+            return invalid(
+                "--envelope-rotate-password/--envelope-reseal need --new-password-env <VAR> or --new-password-file <path>",
+            );
+        }
+        if a.envelope_open_snapshot.is_some() && a.destination.is_none() {
+            return invalid("--envelope-open-snapshot needs --destination <dir>");
+        }
+        if (!a.trusted_keys.is_empty()
+            || !a.trusted_key_files.is_empty()
+            || a.require_signed
+            || a.require_trusted)
+            && a.envelope_open_snapshot.is_none()
+            && a.inspect_bundle.is_none()
+            && a.import_bundle.is_none()
+            && a.verify_signatures.is_none()
+        {
+            return invalid(
+                "--trusted-key/--trusted-key-file/--require-signed/--require-trusted need a bundle or signature command",
+            );
+        }
+    }
     Ok(a)
 }
 
@@ -7983,6 +8252,59 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    totals with bounded hits
                    (default limit 100). Read-only;
                    nothing is restored
+  --envelope-seal <file> --envelope-out <file.crabenc>
+                   [--envelope-label <text>]
+                   [--envelope-recovery]
+                   Seal a file as a v2 encrypted export
+                   (Leap-49). --envelope-recovery adds a
+                   recovery-key slot; the key prints once
+                   and is never stored. Output must not
+                   already exist
+  --envelope-seal-snapshot <snapshot-dir>
+                   --envelope-out <file.crabenc> [...]
+                   Seal one snapshot (bundle + authenticated
+                   snapshot/job/manifest metadata)
+  --envelope-open <file.crabenc> --envelope-out <file>
+                   Open a v2 envelope (password or recovery
+                   key) or a v1 export (password only).
+                   Output must not already exist
+  --envelope-open-snapshot <file.crabenc>
+                   --destination <dir>
+                   [--trusted-key <hex>...] [--require-signed]
+                   [--require-trusted]
+                   Decrypt, cross-check the authenticated
+                   metadata against the bundle manifest,
+                   then import the snapshot
+  --envelope-inspect <file.crabenc>
+                   Header report only (v1 or v2); no
+                   credential, nothing decrypted
+  --envelope-verify <file.crabenc>
+                   Check a password or recovery key
+                   without keeping plaintext
+  --envelope-rotate-password <file.crabenc>
+                   Re-wrap the data key under a new
+                   password (payload untouched)
+  --envelope-recovery-add <file.crabenc>
+                   Add/replace the recovery slot; the new
+                   key prints once
+  --envelope-recovery-remove <file.crabenc>
+                   Remove the recovery slot
+  --envelope-reseal <file.crabenc>
+                   [--envelope-recovery |
+                    --envelope-keep-recovery]
+                   Fresh data key after suspected
+                   compromise; old credentials stop working
+  --envelope-migrate <file.crabenc>
+                   [--envelope-out <file.crabenc>]
+                   [--envelope-recovery]
+                   Convert a v1 export to a v2 envelope
+                   (in place without --envelope-out; new
+                   password optional, defaults to the old)
+  Credential sources for the envelope commands (never
+  argv, so secrets stay out of process lists and shell
+  history): --password-env <VAR> | --password-file <path>,
+  --new-password-env <VAR> | --new-password-file <path>,
+  --recovery-key-env <VAR> | --recovery-key-file <path>
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
@@ -9830,6 +10152,88 @@ mod tests {
                 .map(String::from)
         )
         .is_err());
+        // Leap-49 envelope commands: one at a time, companion
+        // flags scoped, credentials by source name only.
+        let a = parse_args(
+            [
+                "--envelope-seal",
+                "a.txt",
+                "--envelope-out",
+                "a.crabenc",
+                "--envelope-recovery",
+                "--password-env",
+                "CRABBY_PW",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.envelope_seal.as_deref(), Some("a.txt"));
+        assert!(a.envelope_recovery);
+        assert!(HELP.contains("--envelope-migrate"));
+        for bad in [
+            vec!["--envelope-seal", "a.txt", "--password-env", "PW"],
+            vec!["--envelope-seal", "a.txt", "--envelope-out", "a.crabenc"],
+            vec!["--envelope-inspect", "a.crabenc", "--password-env", "PW"],
+            vec![
+                "--envelope-open",
+                "a.crabenc",
+                "--envelope-out",
+                "a.txt",
+                "--password-env",
+                "PW",
+                "--password-file",
+                "pw.txt",
+            ],
+            vec![
+                "--envelope-open",
+                "a.crabenc",
+                "--envelope-out",
+                "a.txt",
+                "--password-env",
+                "9BAD-NAME",
+            ],
+            vec![
+                "--envelope-reseal",
+                "a.crabenc",
+                "--password-env",
+                "PW",
+                "--new-password-env",
+                "NEW",
+                "--envelope-keep-recovery",
+                "--envelope-recovery",
+                "--recovery-key-env",
+                "RK",
+            ],
+            vec![
+                "--envelope-inspect",
+                "a.crabenc",
+                "--envelope-verify",
+                "b.crabenc",
+            ],
+            vec!["--password-env", "PW"],
+            vec![
+                "--envelope-open-snapshot",
+                "a.crabenc",
+                "--password-env",
+                "PW",
+            ],
+            vec![
+                "--envelope-seal",
+                "a.txt",
+                "--envelope-out",
+                "a.crabenc",
+                "--password-env",
+                "PW",
+                "--trusted-key",
+                "00",
+            ],
+        ] {
+            assert!(
+                parse_args(bad.iter().map(|v| v.to_string())).is_err(),
+                "{bad:?}"
+            );
+        }
         let a = parse_args(
             [
                 "--add-job",

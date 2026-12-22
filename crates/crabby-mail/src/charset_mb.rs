@@ -24,8 +24,8 @@
 
 use crate::charset_mb_tables::{
     BIG5, CNS11643_P1, CNS11643_P2, CNS11643_P3, CNS11643_P4, CNS11643_P5, CNS11643_P6,
-    CNS11643_P7, CP932_EXTRA, CP949, GB18030_RANGES, GBK, JIS_X0208, JIS_X0212, JIS_X0213_P1,
-    JIS_X0213_P2,
+    CNS11643_P7, CP932_EXTRA, CP949, GB18030_RANGES, GBK, ISO_IR165, JIS_X0208, JIS_X0212,
+    JIS_X0213_P1, JIS_X0213_P2,
 };
 
 const REPLACEMENT: char = '\u{fffd}';
@@ -644,10 +644,14 @@ pub fn decode_iso2022_kr(bytes: &[u8]) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CnSet {
     Gb2312,
+    /// ISO-IR-165 (`ESC $ ) E`, ISO-2022-CN-EXT): GB2312-80
+    /// plus supplementary rows/codes, with its own scalars
+    /// where they differ from the GB2312/GBK lookup.
+    IsoIr165,
     CnsPlane(u8),
-    /// Designation recognised (e.g. ISO-IR-165 `ESC $ ) E`)
-    /// but no mapping table: pairs decode as U+FFFD so the
-    /// state machine stays in sync instead of mangling bytes.
+    /// Designation recognised but no mapping table: pairs
+    /// decode as U+FFFD so the state machine stays in sync
+    /// instead of mangling bytes.
     Unsupported,
 }
 
@@ -664,6 +668,7 @@ fn cn_lookup(set: CnSet, ku: u8, ten: u8) -> Option<char> {
                 _ => lookup(GBK, (u16::from(ku + 0x80) << 8) | u16::from(ten + 0x80)),
             }
         }
+        CnSet::IsoIr165 => lookup(ISO_IR165, (u16::from(ku) << 8) | u16::from(ten)),
         CnSet::CnsPlane(plane) => {
             let table: &[u64] = match plane {
                 1 => CNS11643_P1,
@@ -691,9 +696,11 @@ fn cn_lookup(set: CnSet, ku: u8, ten: u8) -> Option<char> {
 /// designates CNS plane 2 into G2 (single-shift SS2,
 /// `ESC N`); `ESC $ + I`..`ESC $ + M` designate CNS planes
 /// 3-7 into G3 (single-shift SS3, `ESC O`). `ESC ( B` /
-/// `ESC ( J` return G0 to ASCII. ISO-IR-165 (`ESC $ ) E`)
-/// and other recognised-but-unmapped designations keep the
-/// state machine in sync and decode pairs as U+FFFD.
+/// `ESC ( J` return G0 to ASCII. ISO-IR-165 (`ESC $ ) E`,
+/// ISO-2022-CN-EXT) designates into G1 only (RFC 1922);
+/// G2/G3 forms (`ESC $ * E` / `ESC $ + E`) are not honoured
+/// and stay recognised-but-unmapped, like other unmapped
+/// designations: pairs decode as U+FFFD, state in sync.
 /// Undesignated SO/SS2/SS3 and unknown escapes yield U+FFFD
 /// and resync one byte later, as in the other decoders.
 pub fn decode_iso2022_cn(bytes: &[u8]) -> String {
@@ -732,6 +739,9 @@ pub fn decode_iso2022_cn(bytes: &[u8]) -> String {
                 } else if rest.starts_with(b"$)A") {
                     g1 = Some(CnSet::Gb2312);
                     i += 4;
+                } else if rest.starts_with(b"$)E") {
+                    g1 = Some(CnSet::IsoIr165);
+                    i += 4;
                 } else if rest.starts_with(b"$)G") {
                     g1 = Some(CnSet::CnsPlane(1));
                     i += 4;
@@ -751,8 +761,8 @@ pub fn decode_iso2022_cn(bytes: &[u8]) -> String {
                     && (0x40..=0x7E).contains(&rest[2])
                 {
                     // Recognised designation form, unmapped set
-                    // (ISO-IR-165, CNS planes beyond 7, ...):
-                    // record it so shifts stay in sync.
+                    // (ISO-IR-165 in G2/G3, CNS planes beyond
+                    // 7, ...): record it so shifts stay in sync.
                     match rest[1] {
                         b')' => g1 = Some(CnSet::Unsupported),
                         b'*' => g2 = Some(CnSet::Unsupported),
@@ -1157,12 +1167,46 @@ mod tests {
     }
 
     #[test]
+    fn iso2022_cn_iso_ir165() {
+        // Supplementary row code absent from GB2312: 0x2C-0x21.
+        assert_eq!(decode_iso2022_cn(b"\x1b$)E\x0e,!\x0f"), "\u{53be}");
+        // Codes whose ISO-IR-165 scalar differs from the
+        // GB2312/GBK lookup: 0x21-0x2B is ASCII tilde (not
+        // U+FF5E) and 0x21-0x67 is ASCII dollar (not U+FF04).
+        assert_eq!(decode_iso2022_cn(b"\x1b$)E\x0e!+!g\x0f"), "~$");
+        assert_eq!(
+            decode_iso2022_cn(b"\x1b$)A\x0e!+!g\x0f"),
+            "\u{ff5e}\u{ff04}"
+        );
+        // Redesignation mid-shift A -> E -> A takes effect
+        // without resetting the SO state.
+        assert_eq!(
+            decode_iso2022_cn(b"\x1b$)A\x0e!+\x1b$)E!+\x1b$)A!+\x0f"),
+            "\u{ff5e}~\u{ff5e}"
+        );
+        // GBK-extension over-mapped codes stay unmapped in
+        // ISO-IR-165: 0x22-0x23 is U+FFFD, following ASCII
+        // intact after SI.
+        assert_eq!(decode_iso2022_cn(b"\x1b$)E\x0e\"#\x0fok"), "\u{fffd}ok");
+        // G1 locking-shift only: G2/G3 designations of E are
+        // not honoured (RFC 1922), pairs stay U+FFFD in sync.
+        assert_eq!(decode_iso2022_cn(b"\x1b$*E\x1bN,!"), "\u{fffd}");
+        assert_eq!(decode_iso2022_cn(b"\x1b$+E\x1bO,!"), "\u{fffd}");
+        // Label wired through decode_charset.
+        assert_eq!(
+            crate::decode_charset(b"\x1b$)E\x0e,!\x0f", "iso-2022-cn-ext"),
+            "\u{53be}"
+        );
+    }
+
+    #[test]
     fn iso2022_cn_hostile_and_unsupported() {
         // Undesignated SO / SS2 are not shifts.
         assert_eq!(decode_iso2022_cn(b"\x0eVP"), "\u{fffd}VP");
         assert_eq!(decode_iso2022_cn(b"\x1bN\"#"), "\u{fffd}\"#");
-        // ISO-IR-165 designation recognised, pairs unmapped but
-        // consumed in sync; following ASCII intact.
+        // Unmapped ISO-IR-165 pair consumed in sync;
+        // following ASCII intact (mapped pairs are covered
+        // by iso2022_cn_iso_ir165).
         assert_eq!(decode_iso2022_cn(b"\x1b$)E\x0e\"#\x0fok"), "\u{fffd}ok");
         // Unknown escape resyncs one byte; truncated pair and
         // invalid trail yield one replacement each.
@@ -1323,7 +1367,7 @@ mod tests {
 
     #[test]
     fn tables_are_sorted_and_in_range() {
-        for table in [JIS_X0208, JIS_X0212, CP932_EXTRA, GBK, CP949] {
+        for table in [JIS_X0208, JIS_X0212, CP932_EXTRA, GBK, CP949, ISO_IR165] {
             assert!(table.windows(2).all(|w| w[0] >> 16 < w[1] >> 16));
             assert!(table.iter().all(|e| char::from_u32(e & 0xFFFF).is_some()));
         }
@@ -1337,6 +1381,7 @@ mod tests {
                 .iter()
                 .all(|e| char::from_u32((e & 0xFFFF_FFFF) as u32).is_some()));
         }
+        assert_eq!(ISO_IR165.len(), 8388);
         assert_eq!(JIS_X0213_P1.len(), 8772);
         assert_eq!(JIS_X0213_P2.len(), 2436);
         for table in [

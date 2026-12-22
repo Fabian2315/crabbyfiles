@@ -422,7 +422,9 @@ fn every_facade_action_registered_exactly_once() {
     // clear_reading_snapshot): 542 + 4 = 546.
     // +1 backup.catalog_search_all wired at chief 0611
     // integration (facade landed 0511 lane4 unwired): 547.
-    assert_eq!(actual.len(), 547);
+    // +2 store.storage_measure/storage_clear_cache
+    // (chief lane 4 live storage, 2026-12-22): 549.
+    assert_eq!(actual.len(), 549);
 }
 
 #[test]

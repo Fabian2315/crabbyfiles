@@ -38,9 +38,9 @@
 //!   reports zero results.
 //!
 //! Honest limits: the agent facade wires this behind
-//! `AgentApi::explain_query`; overlay rendering of
-//! diagnostics/relaxation chips is still integrator wiring,
-//! like `explain`. Validation mirrors the index grammar as of this
+//! `AgentApi::explain_query`, and the overlay renders
+//! diagnostics/relaxation chips (`overlay_chips`).
+//! Validation mirrors the index grammar as of this
 //! writing — if the index gains an operator, add it to
 //! [`KNOWN_OPERATORS`] and the value validator together, or
 //! this layer will (safely, but noisily) call it unknown.

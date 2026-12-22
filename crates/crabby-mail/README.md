@@ -355,11 +355,30 @@ before the window and future-dated mail, with a report
 naming every queued/suppressed/skipped decision. Agent verb
 `run_vacation_trigger` added in-crate (can_send + always
 confirmation; bus catalog wiring owed outside this crate).
-Honest limits: the host must call the trigger on arrival
-(no background daemon in this crate; GUI surface and
-Light/Dark/Glass screenshots owed), replies still send via
-the normal Outbox/SMTP path, no real ManageSieve server
-proof, Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
+Honest limits then: the host had to call the trigger on
+arrival and the GUI surface was owed (both landed
+2026-12-22, see below); replies still send via the normal
+Outbox/SMTP path, no real ManageSieve server proof,
+Shift_JIS/GB18030/EUC charset tables remained owed then (landed 2026-12-22, see Multi-byte charsets below).
+
+## Local vacation GUI + host trigger (2026-12-22)
+
+`VacationForm` (`src/sieve.rs`): strict config <-> form
+conversion for the vacation dialog on non-JMAP accounts
+(subject/message, whole-UTC-day from/until, repeat window
+1..=365 days, `:addresses` deduped/capped; impossible dates
+and unusable addresses refused by name; disabled drafts may
+save empty, enabled replies must validate). The dialog
+(en/es/fr/de) saves to the stored local config; JMAP
+accounts keep the server VacationResponse flow.
+`MailStore::run_local_vacation_trigger` is the host half:
+after a sync cycle the GUI runs it for that account, replies
+materialize as persistent Outbox queue entries + Outbox
+messages, the ledger makes re-runs/restarts idempotent, and
+queue failures are named with the draft kept. Honest limits:
+no background daemon (trigger runs on sync while the app is
+open), dialog Light/Dark/Glass screenshots and real-server
+vacation proof owed.
 
 ## Leap-8: sender authentication trust surface (2026-12-18)
 
@@ -490,8 +509,9 @@ ManageSieve server proof, no vacation sending from the parser.
 `src/carddav_transport.rs`: RFC 7235 `WWW-Authenticate`
 challenge parsing (bounded; duplicate known params refused,
 never first-wins) and an RFC 7616 Digest responder — MD5 /
-MD5-sess / SHA-256 / SHA-256-sess (SHA-256 preferred when
-both are offered), `qop=auth` preferred with `auth-int`
+MD5-sess / SHA-256 / SHA-256-sess / SHA-512-256 /
+SHA-512-256-sess (strongest offered algorithm wins,
+SHA-512-256 over SHA-256 over MD5, in either offer order), `qop=auth` preferred with `auth-int`
 (entity-body hash) accepted and other qop values refused by
 name, RFC 2069 no-qop form, `stale=true` re-challenges
 retried a bounded number of times while a non-stale
@@ -506,8 +526,9 @@ with no UI change; a Bearer token is never downgraded into
 a Digest password hash. The session reports the scheme the
 server accepted (`auth_scheme()`). Calendar's CalDAV
 responder gained the same `userhash` handling and a
-password-redacted `Debug`. Honest limits: no SHA-512-256
-(named refusal), no `auth-conf`, challenge `domain` ignored
+password-redacted `Debug`; Calendar's CalDAV responder
+answers SHA-512-256/-sess the same way. Honest limits: no
+`auth-conf`, challenge `domain` ignored
 (credentials stay pinned to the configured origin), MD5
 only where the server mandates it, and no real-server proof
 yet — RFC 7616 worked example plus mock-stream tests only.
@@ -523,7 +544,8 @@ Big5-HKSCS incl. its four two-scalar sequences), and Korean
 (Windows-949 with the `euc-kr` label decoding as 949,
 ISO-2022-KR), ISO-2022-CN(-EXT) (GB2312-80 and CNS 11643
 planes 1-7, SO/SI locking shifts and SS2/SS3 single-shifts;
-ISO-IR-165 recognised but unmapped), and JIS X 0213 in all
+ISO-IR-165 `ESC $ ) E` mapped into G1, 8,388 entries), and
+JIS X 0213 in all
 three forms (ISO-2022-JP-3/2004 ESC $ ( O/P/Q states,
 EUC-JISX0213/EUC-JIS-2004, Shift_JISX0213/Shift_JIS-2004,
 with the 2000/2004 revision split), mail now decodes in
@@ -532,7 +554,8 @@ encoded-words, and RFC 2231 parameters instead of falling
 back to lossy UTF-8. Tables are packed sorted
 `(code << 16) | scalar` entries, binary-searched; invalid
 or truncated sequences yield U+FFFD and resync one byte
-later. Honest limits: decode-only, no ISO-IR-165 mapping,
+later. Honest limits: decode-only, ISO-IR-165 G1-only
+(G2/G3 forms unmapped, per RFC 1922),
 JIS X 0213 0x8F codes outside the assigned plane-2 rows
 refused rather than reinterpreted as JIS X 0212, CP932
 user-defined gaiji decode to private-use scalars as in
@@ -563,9 +586,23 @@ without it rather than re-download or lose mail), marks a
 message seen only after its bytes arrive complete, records
 per-message failures without aborting the pass, and deletes
 after download only on explicit opt-in (leave-on-server is
-the default). Autodiscovery wording now says POP3 account
-setup is not wired yet instead of claiming no client
-exists. Honest limits: protocol + sync-executor layer,
-mock-stream tested offline; POP3 account kind in the store,
-account-setup GUI wiring, seen-uidl persistence, and
-real-server proof are still owed.
+the default).
+
+Account wiring (2026-12-22, chief lane 3): POP3/SMTP is a
+third account kind beside IMAP/SMTP and JMAP. The store
+persists the POP3 server, the delete-after-download opt-in
+(default off), and the seen-UIDL set (validated, sorted,
+capped at 100,000 on load/record; kept across edits that do
+not change host/username, reset when they do). The setup
+dialog offers POP3 host/port/TLS/username plus the
+delete-after-download toggle; autodiscovery POP3 servers
+are selectable and fill a POP3/SMTP form when no usable
+IMAP server is offered (IMAP stays preferred). A sync cycle
+downloads only new-by-UIDL mail into the local Inbox
+(labelled `pop3:<uidl>`, local rules run), records seen
+UIDLs only for messages actually imported (an aborted pass
+re-fetches rather than losing mail), then drains the SMTP
+outbox; POP3 has no server folders, so sent mail stays in
+local Sent and nothing is APPENDed. Honest limits:
+mock-stream tested offline; real-server proof and
+setup-dialog screenshots (Light/Dark/Glass) still owed.

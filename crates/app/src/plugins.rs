@@ -19,7 +19,23 @@ impl App {
             .iter()
             .map(|(id, label, shortcut)| PaletteItem {
                 id: id.to_string(),
-                label: i18n::t(label),
+                // Per-algorithm checksum-create commands share
+                // one label template naming the manifest file
+                // (and labelling weak algorithms weak).
+                label: match features::checksum_create_alg(id) {
+                    Some(alg) => {
+                        let mut text = i18n::tf(
+                            label,
+                            &[("name", alg.manifest_name()), ("algorithm", alg.label())],
+                        );
+                        if alg.is_weak() {
+                            text.push(' ');
+                            text.push_str(&i18n::t("checksum.weak_note"));
+                        }
+                        text
+                    }
+                    None => i18n::t(label),
+                },
                 shortcut: shortcut.to_string(),
             })
             .collect();

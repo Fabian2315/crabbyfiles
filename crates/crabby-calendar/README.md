@@ -181,9 +181,11 @@ sets the first day of week (also a sidebar toggle, persisted).
 
 ## Not yet (honest stubs)
 
-- CalDAV sync is one configured calendar, Basic auth
-  only (app passwords; no OAuth), and conflicts resolve in
-  the CalDAV dialog rather than a dedicated merge UI. No
+- CalDAV sync is one configured calendar; authentication
+  is Basic (app passwords), RFC 7616 Digest (MD5 / SHA-256 /
+  SHA-512-256, each with `-sess`; strongest offered wins),
+  or Bearer token (no OAuth flow to obtain one), and
+  conflicts resolve in the CalDAV dialog rather than a dedicated merge UI. No
   Google/iCloud-specific flows, no invitation sending (the
   ICS invitation document can be built, nothing sends it),
   no OS notifications for reminders, no full IANA database

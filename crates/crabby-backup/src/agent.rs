@@ -2878,6 +2878,7 @@ impl AgentApi {
             ),
             mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; counts refresh from real manifests via catalog_search_record refresh; nothing restored", self.permissions.can_read, false, read_reason.clone()),
             mk("catalog_search_all", "Search one pattern across every job's snapshot manifests: distinct (job, path, kind) matches with newest snapshot, deleted-since marking, exact totals and bounded hits; malformed or spliced manifests refuse, nothing restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("envelope_inspect", "Header report for a .crabenc encrypted export (v2 envelope or v1: format, payload kind, plaintext size/digest, recovery-slot presence, authenticated metadata); no credential is accepted and nothing is decrypted", self.permissions.can_read, false, read_reason.clone()),
             mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step, or refresh to recompute all counts from the job snapshot manifests, in the job directory; duplicates refuse, nothing restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
             mk(
                 "orchestration_plan",
@@ -4195,6 +4196,27 @@ impl AgentApi {
             ),
             true,
             "manifests only; nothing restored",
+        );
+        Ok(lines)
+    }
+    /// Credential-free `.crabenc` header report (Leap-49).
+    /// No password or recovery key ever passes through this
+    /// facade; sealing/opening stays a CLI act with the
+    /// credential sourced from the operator's environment
+    /// or file.
+    pub fn envelope_inspect(&mut self, path: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("envelope_inspect", now)?;
+        let lines = crate::envelope_inspect_lines(Path::new(path)).map_err(|e| e.to_string())?;
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        self.log(
+            now,
+            "envelope_inspect",
+            format!("inspected encrypted export {name}"),
+            true,
+            "header only; nothing decrypted",
         );
         Ok(lines)
     }

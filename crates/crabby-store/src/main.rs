@@ -241,8 +241,8 @@ struct App {
     queue_blocked: Option<String>,
     queue_demo: bool,
     /// Storage usage / clear-cache dialog (Leap-34):
-    /// recorded sizes by category; plan only, deletes
-    /// nothing.
+    /// live-measured sizes by category; confirmed clear
+    /// removes cache/logs contents only.
     storage_dialog: bool,
     usage: StorageUsage,
     usage_blocked: Option<String>,
@@ -4797,7 +4797,7 @@ impl App {
         }
         lines.extend(self.usage.lines(None, 6));
         if self.storage_plan_armed {
-            match self.usage.clear_cache_plan(None, true) {
+            match self.usage.clear_cache_plan(Some(&self.selected), true) {
                 Ok(plan) => lines.extend(plan.lines()),
                 Err(e) => lines.push(e),
             }
@@ -4816,31 +4816,20 @@ impl App {
             self.status = format!("Storage-usage file refused ({blocked}); not overwriting it.");
             return;
         }
-        // Record the catalog download size as the app
-        // category; other categories stay unrecorded until
-        // measured (CLI --storage-record). Never invented.
-        let bytes = self
-            .catalog
-            .get(&self.selected)
-            .and_then(|e| e.size_bytes)
-            .unwrap_or(0);
+        // Live measurement of the canonical per-app roots
+        // under the store home; missing roots are reported
+        // absent, never invented from the catalog.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let app_id = self.selected.clone();
         let before = self.usage.clone();
-        match self
-            .usage
-            .record(&app_id, vec![(UsageCategory::AppBinary, bytes)], now)
-        {
-            Ok(recorded) => match save_usage(&self.home.clone(), &self.usage) {
+        match measure_and_record(&mut self.usage, &self.home.clone(), &app_id, now) {
+            Ok((recorded, _)) => match save_usage(&self.home.clone(), &self.usage) {
                 Ok(_) => {
                     self.storage_plan_armed = false;
-                    self.status = format!(
-                        "Recorded {} (catalog size; cache/data unmeasured)",
-                        recorded.label()
-                    );
+                    self.status = format!("Measured live: {}", recorded.label());
                 }
                 Err(e) => {
                     self.usage = before;
@@ -4858,19 +4847,36 @@ impl App {
                     .into();
             return;
         }
-        // Two-step: first click arms and shows exact
-        // targets; second confirms the plan. Either way
-        // nothing is deleted (no executor yet).
-        match self.usage.clear_cache_plan(None, self.storage_plan_armed) {
-            Ok(plan) => {
-                if self.storage_plan_armed {
-                    self.status = format!("{}; nothing deleted", plan.summary());
-                    self.storage_plan_armed = false;
-                } else {
+        // Two-step: first click arms and shows the exact
+        // cache/log targets for the selected app; second
+        // click executes the safe executor (cache/logs
+        // contents only, preflighted, symlinks refuse).
+        if !self.storage_plan_armed {
+            match self.usage.clear_cache_plan(Some(&self.selected), false) {
+                Ok(plan) => {
                     self.storage_plan_armed = true;
-                    self.status =
-                        format!("{}; review the exact targets, then confirm", plan.summary());
+                    self.status = format!(
+                        "{}; review the exact targets, then confirm to clear cache/logs only",
+                        plan.summary()
+                    );
                 }
+                Err(e) => self.status = e,
+            }
+            return;
+        }
+        self.storage_plan_armed = false;
+        match execute_clear_cache(&self.home.clone(), Some(&self.selected), true) {
+            Ok(report) => {
+                // Refresh the snapshot so sizes stay truthful.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let app_id = self.selected.clone();
+                if measure_and_record(&mut self.usage, &self.home.clone(), &app_id, now).is_ok() {
+                    let _ = save_usage(&self.home.clone(), &self.usage);
+                }
+                self.status = report.summary();
             }
             Err(e) => self.status = e,
         }
@@ -12256,7 +12262,19 @@ Usage:
                [--confirm] [--home <dir>]
                (two-step clear-cache plan naming exact
                cache/log targets and bytes; plan only,
-               deletes nothing, no executor yet)
+               deletes nothing)
+  crabby-store --storage-measure <app-id> [--home <dir>]
+               (live-measure canonical per-app storage
+               roots, bounded, symlinks never followed;
+               records present categories)
+  crabby-store --storage-clear [--app-id <id>]
+               [--confirm] [--home <dir>]
+               (safe executor: without --confirm prints
+               the live-measured dry-run plan and deletes
+               nothing; with --confirm clears cache/logs
+               contents only, preflighted, symlinks and
+               escapes refuse; data/documents/downloads
+               and app binaries are never touched)
   crabby-store --gift-validate <code>
                (Leap-34 gift code format + checksum
                check only; code never stored or logged,
@@ -13992,7 +14010,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
-        if has("--storage") || has("--storage-record") || has("--storage-clear-plan") {
+        if has("--storage")
+            || has("--storage-record")
+            || has("--storage-clear-plan")
+            || has("--storage-measure")
+            || has("--storage-clear")
+        {
             let home = arg_value(args, "--home")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(store_home);
@@ -14017,6 +14040,74 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 let plan = usage.clear_cache_plan(arg_value(args, "--app-id"), has("--confirm"))?;
                 for line in plan.lines() {
                     println!("{line}");
+                }
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--storage-measure") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let (recorded, measured) = measure_and_record(&mut usage, &home, app_id, now)?;
+                save_usage(&home, &usage)?;
+                println!("measured live: {}", recorded.label());
+                for m in &measured {
+                    println!("{}", m.line(app_id));
+                }
+                return Ok(());
+            }
+            if has("--storage-clear") {
+                let app_id = arg_value(args, "--app-id");
+                if !has("--confirm") {
+                    // Dry-run: live-measure, plan, delete nothing.
+                    match app_id {
+                        Some(id) => {
+                            let measured = measure_app_storage(&home, id)?;
+                            println!("dry-run (no --confirm): nothing deleted");
+                            for m in &measured {
+                                println!("{}", m.line(id));
+                            }
+                        }
+                        None => {
+                            println!("dry-run (no --confirm): nothing deleted; recorded plan:");
+                            match usage.clear_cache_plan(None, false) {
+                                Ok(plan) => {
+                                    for line in plan.lines() {
+                                        println!("{line}");
+                                    }
+                                }
+                                Err(e) => println!("{e}"),
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                let report = execute_clear_cache(&home, app_id, true)?;
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                // Refresh recorded sizes for cleared apps.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut apps: Vec<String> =
+                    report.cleared.iter().map(|c| c.app_id.clone()).collect();
+                apps.sort();
+                apps.dedup();
+                let mut changed = false;
+                for app in apps {
+                    if usage.entries.iter().any(|e| e.app_id == app)
+                        && measure_and_record(&mut usage, &home, &app, now).is_ok()
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    save_usage(&home, &usage)?;
                 }
                 return Ok(());
             }
@@ -15437,6 +15528,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--storage",
         "--storage-record",
         "--storage-clear-plan",
+        "--storage-measure",
+        "--storage-clear",
         "--gift-validate",
         "--gift-plan",
         "--gift-plans",
@@ -17911,23 +18004,30 @@ mod gui_wiring_tests {
         assert!(!usage_path(&dir).exists());
         app.activate("storage-close");
         assert!(!app.storage_dialog);
-        // Real record + two-step plan persist/plan only.
+        // Real live measure + two-step confirmed clear:
+        // cache contents go, user data stays.
         app.storage_demo = false;
         app.usage = StorageUsage::default();
+        app.selected = "com.crabbyfiles.notes".into();
+        let cache = dir.join("app-storage/com.crabbyfiles.notes/cache");
+        let data = dir.join("app-storage/com.crabbyfiles.notes/data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(cache.join("a.bin"), vec![b'x'; 50]).unwrap();
+        std::fs::write(data.join("state.txt"), b"keep").unwrap();
         app.storage_record_gui();
-        assert!(app.status.contains("Recorded"), "{}", app.status);
+        assert!(app.status.contains("Measured live"), "{}", app.status);
         let loaded = load_usage(&dir).unwrap().unwrap();
         assert_eq!(loaded.entries.len(), 1);
-        let _ = app.usage.record(
-            "com.crabbyfiles.notes",
-            parse_sizes("app=100,cache=50,logs=10,data=999").unwrap(),
-            1,
-        );
+        assert_eq!(loaded.entries[0].clearable(), 50);
         app.storage_plan_gui();
         assert!(app.storage_plan_armed);
+        assert!(cache.join("a.bin").exists(), "arming deletes nothing");
         app.storage_plan_gui();
         assert!(!app.storage_plan_armed);
-        assert!(app.status.contains("nothing deleted"), "{}", app.status);
+        assert!(app.status.contains("cleared cache/logs"), "{}", app.status);
+        assert!(!cache.join("a.bin").exists());
+        assert_eq!(std::fs::read(data.join("state.txt")).unwrap(), b"keep");
 
         app.seed_gift_demo();
         assert!(app.gift_dialog);

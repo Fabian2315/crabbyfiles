@@ -303,6 +303,18 @@ pub fn serialize(center: &Center) -> String {
             u8::from(p.keep_history)
         ));
     }
+    // Per-app digest opt-outs as their own line kind, so the
+    // `app` row shape older binaries parse is unchanged (they
+    // skip these lines and keep the permission row; the
+    // opt-out itself is the only thing a downgrade loses).
+    for p in center.permissions.iter().take(MAX_PERMISSIONS) {
+        if !p.digest {
+            out.push_str(&format!(
+                "digestoptout\t{}\n",
+                esc(&sanitize_text(&p.app_id, 128, false))
+            ));
+        }
+    }
     // The store format itself is capped (deserialize enforces
     // the same counts): serializing a hand-grown center must
     // not produce a file `load` would then refuse.
@@ -390,6 +402,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut digest_policy = DigestPolicy::default();
     let mut seen_digestcfg = false;
     let mut digest_entries: Vec<DigestEntry> = Vec::new();
+    let mut digest_optouts: Vec<String> = Vec::new();
     for line in lines {
         if line.len() > MAX_STORE_LINE_BYTES {
             continue; // hostile/corrupt line: skip, never split it
@@ -515,6 +528,19 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     digest_entries.push(entry);
                 }
             }
+            Some("digestoptout") if f.len() == 2 && digest_optouts.len() < MAX_PERMISSIONS => {
+                // Applied to existing permission rows only,
+                // after the whole file is read (line order is
+                // not trusted): a crafted opt-out for an app
+                // with no row creates nothing, and duplicates
+                // collapse. Opting out is restrictive, so a
+                // forged row can only suppress a summary.
+                if let Some(app_id) = clean_exact(f[1], 512, 128) {
+                    if !app_id.is_empty() && !digest_optouts.contains(&app_id) {
+                        digest_optouts.push(app_id);
+                    }
+                }
+            }
             Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
                 let (Some(app_id), Some(app_name)) =
                     (clean_exact(f[1], 512, 128), clean_exact(f[2], 256, 60))
@@ -547,6 +573,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     banners,
                     allow_in_focus,
                     keep_history,
+                    digest: true,
                 })
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
@@ -700,6 +727,11 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 }
             }
             _ => {} // skip malformed/unknown lines
+        }
+    }
+    for perm in permissions.iter_mut() {
+        if digest_optouts.contains(&perm.app_id) {
+            perm.digest = false;
         }
     }
     let mut center = Center::default();
@@ -1336,12 +1368,16 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
             banners: l.banners && d.banners,
             allow_in_focus: l.allow_in_focus && d.allow_in_focus,
             keep_history: l.keep_history && d.keep_history,
+            // An opt-out on either side wins a true conflict:
+            // a merge must never re-include an app's titles
+            // in a summary the user opted it out of.
+            digest: l.digest && d.digest,
         },
     );
     if permissions.len() > MAX_PERMISSIONS {
         // Keep the most restrictive rows: dropping a blocked
         // row would silently unblock that app.
-        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus));
+        permissions.sort_by_key(|p| (p.allowed, p.banners, p.allow_in_focus, p.digest));
         permissions.truncate(MAX_PERMISSIONS);
     }
     permissions.sort_by(|a, b| {
@@ -2205,6 +2241,54 @@ mod proof141_tests {
         let back = deserialize(&old).unwrap();
         assert!(back.digest.is_empty());
         assert!(back.digest.policy.enabled);
+    }
+
+    #[test]
+    #[test]
+    fn digest_optout_roundtrip_hostile_rows_and_merge() {
+        let mut c = Center::default();
+        c.focus = crate::model::FocusMode::DoNotDisturb;
+        c.post(
+            crate::model::NewNotification::new("mail", "Mail", "One", ""),
+            NOW,
+        )
+        .unwrap();
+        c.post(
+            crate::model::NewNotification::new("chat", "Chat", "Two", ""),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(c.set_app_digest("mail", "Mail", false).unwrap(), 1);
+        let text = serialize(&c);
+        assert!(text.contains("digestoptout\tmail\n"), "{text}");
+        assert!(!text.contains("digestoptout\tchat"));
+        let back = deserialize(&text).unwrap();
+        assert!(!back.permission("mail").unwrap().digest);
+        assert!(back.permission("chat").unwrap().digest);
+        assert_eq!(back.digest.len(), 1, "opted-out entry stays out");
+        // Crafted rows: opt-out for an app with no permission
+        // row creates nothing; duplicates collapse; a queued
+        // entry for an opted-out app is pruned on load.
+        let crafted =
+            format!("{text}digestoptout\tghost\ndigestoptout\tmail\ndigestoptout\tmail\n");
+        let back = deserialize(&crafted).unwrap();
+        assert!(back.permission("ghost").is_none());
+        assert!(!back.permission("mail").unwrap().digest);
+        // Merge conflict: opt-out on one side, other field
+        // changed on the other, opt-out wins.
+        let base = deserialize(&serialize(&{
+            let mut b = Center::default();
+            b.permission_mut("mail", "Mail");
+            b
+        }))
+        .unwrap();
+        let mut local = base.clone();
+        local.set_app_digest("mail", "Mail", false).unwrap();
+        let mut disk = base.clone();
+        disk.permission_mut("mail", "Mail").banners = false;
+        let merged = merge_centers(&base, &local, &disk);
+        assert!(!merged.permission("mail").unwrap().digest);
+        assert!(!merged.permission("mail").unwrap().banners);
     }
 
     #[test]

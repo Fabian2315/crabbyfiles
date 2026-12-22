@@ -266,6 +266,29 @@ enum Expr {
     Missing,
     Bin(Box<Expr>, BinOp, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// Immediately-invoked callable `LAMBDA(x,x+1)(5)` /
+    /// `LET(f,LAMBDA(x,x+1),f)(5)` (Leap-50): the callee
+    /// expression followed by an argument list. A LET/LAMBDA
+    /// variable call `f(5)` parses as `Call("F", ..)` and is
+    /// rewritten to this form by substitution when `f` is a
+    /// bound variable.
+    Invoke(Box<Expr>, Vec<Expr>),
+    /// A materialised LAMBDA value (Leap-50): parameters
+    /// (name, optional), body with captured LET/LAMBDA
+    /// bindings already substituted in (closure by
+    /// substitution), and self-reference markers for
+    /// recursive LET-bound lambdas (see `eval_let_bound`).
+    /// Never produced by the parser (that yields
+    /// `Call("LAMBDA", ..)`); only by evaluation.
+    Lambda {
+        params: Vec<(String, bool)>,
+        body: Box<Expr>,
+        self_markers: Vec<String>,
+    },
+    /// Optional LAMBDA parameter `[x]` (Leap-50); only
+    /// valid in LAMBDA parameter position, `#VALUE!`
+    /// anywhere else.
+    OptParam(String),
     /// Error literal written into a formula (`#REF!` after a
     /// row/column delete, or imported as-is).
     Err(String),
@@ -308,6 +331,8 @@ enum Tok {
     At,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -340,6 +365,14 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             }
             '}' => {
                 toks.push(Tok::RBrace);
+                i += 1;
+            }
+            '[' => {
+                toks.push(Tok::LBracket);
+                i += 1;
+            }
+            ']' => {
+                toks.push(Tok::RBracket);
                 i += 1;
             }
             ':' => {
@@ -596,15 +629,63 @@ impl Parser {
     }
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_atom()?;
-        while self.peek() == Some(&Tok::Percent) {
-            self.next();
-            e = Expr::Percent(Box::new(e));
+        loop {
+            match self.peek() {
+                Some(Tok::Percent) => {
+                    self.next();
+                    e = Expr::Percent(Box::new(e));
+                }
+                // Immediately-invoked callable (Leap-50):
+                // `LAMBDA(x,x+1)(5)`, `(LET(..))(5)`. The
+                // argument list follows the same omitted-
+                // argument rules as a function call.
+                Some(Tok::LParen) => {
+                    self.next();
+                    let args = self.parse_call_args()?;
+                    e = Expr::Invoke(Box::new(e), args);
+                }
+                _ => break,
+            }
         }
         Ok(e)
+    }
+
+    /// Argument list after an opening `(` already consumed,
+    /// through the closing `)`: omitted arguments (`,,`,
+    /// `(,`, trailing `,)`) are `Expr::Missing`.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if self.peek() != Some(&Tok::RParen) {
+            loop {
+                if matches!(self.peek(), Some(Tok::Comma) | Some(Tok::RParen)) {
+                    args.push(Expr::Missing);
+                } else {
+                    args.push(self.parse_expr()?);
+                }
+                if matches!(self.peek(), Some(Tok::Comma | Tok::Semi)) {
+                    self.next();
+                    if self.peek() == Some(&Tok::RParen) {
+                        args.push(Expr::Missing);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&Tok::RParen)?;
+        Ok(args)
     }
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.next() {
             Some(Tok::Err(e)) => Ok(Expr::Err(e)),
+            // Optional LAMBDA parameter `[x]` (Leap-50).
+            Some(Tok::LBracket) => match self.next() {
+                Some(Tok::Ident(name)) if self.next() == Some(Tok::RBracket) => {
+                    Ok(Expr::OptParam(name))
+                }
+                _ => Err("#VALUE!".into()),
+            },
             Some(Tok::LBrace) => self.parse_array_constant(),
             Some(Tok::Num(n)) => Ok(Expr::Num(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
@@ -623,28 +704,7 @@ impl Parser {
             Some(Tok::Ident(name)) => {
                 if self.peek() == Some(&Tok::LParen) {
                     self.next();
-                    let mut args = Vec::new();
-                    if self.peek() != Some(&Tok::RParen) {
-                        loop {
-                            // Omitted argument: `,,`, `(,` and
-                            // a trailing `,)` are all Missing.
-                            if matches!(self.peek(), Some(Tok::Comma) | Some(Tok::RParen)) {
-                                args.push(Expr::Missing);
-                            } else {
-                                args.push(self.parse_expr()?);
-                            }
-                            if matches!(self.peek(), Some(Tok::Comma | Tok::Semi)) {
-                                self.next();
-                                if self.peek() == Some(&Tok::RParen) {
-                                    args.push(Expr::Missing);
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&Tok::RParen)?;
+                    let args = self.parse_call_args()?;
                     return Ok(Expr::Call(name.to_ascii_uppercase(), args));
                 }
                 // Sheet-qualified: Sheet2!A1 (sheet name may
@@ -851,8 +911,31 @@ fn parse_formula(src: &str) -> Result<Expr, String> {
     Ok(e)
 }
 
+/// Parameter name of a LAMBDA parameter position (Leap-50):
+/// `x` required, `[x]` optional. Anything else is not a
+/// parameter (the caller refuses it `#VALUE!`).
+fn lambda_param_name(e: &Expr) -> Option<(String, bool)> {
+    match e {
+        Expr::Name(None, name) => Some((name.clone(), false)),
+        Expr::OptParam(name) => Some((name.clone(), true)),
+        _ => None,
+    }
+}
+
 /// Cell refs a formula depends on (ranges expanded, capped).
+/// LET/LAMBDA-bound names (Leap-50) are variables, not
+/// defined-name references, and create no dependency even
+/// when a defined name shares the spelling.
 fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<CellAddr>) {
+    dependencies_scoped(e, names, &HashSet::new(), out)
+}
+
+fn dependencies_scoped(
+    e: &Expr,
+    names: &BTreeMap<String, NamedRange>,
+    bound: &HashSet<String>,
+    out: &mut Vec<CellAddr>,
+) {
     match e {
         Expr::Ref(None, a) | Expr::SpillRef(None, a) => out.push(*a),
         Expr::Range(None, a, b) => {
@@ -866,18 +949,56 @@ fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<Ce
             }
         }
         Expr::Name(None, name) => {
+            if bound.contains(&name.to_ascii_uppercase()) {
+                return;
+            }
             if let Some(named) = names.get(&name.to_ascii_uppercase()) {
-                dependencies(&Expr::Range(None, named.lo, named.hi), names, out);
+                dependencies_scoped(&Expr::Range(None, named.lo, named.hi), names, bound, out);
             }
         }
-        Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => dependencies(x, names, out),
-        Expr::Bin(a, _, b) => {
-            dependencies(a, names, out);
-            dependencies(b, names, out);
+        Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => {
+            dependencies_scoped(x, names, bound, out)
         }
+        Expr::Bin(a, _, b) => {
+            dependencies_scoped(a, names, bound, out);
+            dependencies_scoped(b, names, bound, out);
+        }
+        Expr::Invoke(callee, args) => {
+            dependencies_scoped(callee, names, bound, out);
+            for a in args {
+                dependencies_scoped(a, names, bound, out);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner = bound.clone();
+            inner.extend(params.iter().map(|(n, _)| n.to_ascii_uppercase()));
+            dependencies_scoped(body, names, &inner, out);
+        }
+        Expr::Call(name, args) if name == "LET" && args.len() >= 3 && args.len() % 2 == 1 => {
+            let mut inner = bound.clone();
+            for pair in args[..args.len() - 1].chunks(2) {
+                dependencies_scoped(&pair[1], names, &inner, out);
+                if let Expr::Name(None, var) = &pair[0] {
+                    inner.insert(var.to_ascii_uppercase());
+                }
+            }
+            dependencies_scoped(&args[args.len() - 1], names, &inner, out);
+        }
+        Expr::Call(name, args) if name == "LAMBDA" && !args.is_empty() => {
+            let mut inner = bound.clone();
+            for param in &args[..args.len() - 1] {
+                if let Some((var, _)) = lambda_param_name(param) {
+                    inner.insert(var.to_ascii_uppercase());
+                }
+            }
+            dependencies_scoped(&args[args.len() - 1], names, &inner, out);
+        }
+        // ISOMITTED's argument is a parameter reference, not
+        // a value, so it depends on nothing.
+        Expr::Call(name, _) if name == "ISOMITTED" => {}
         Expr::Call(_, args) => {
             for a in args {
-                dependencies(a, names, out);
+                dependencies_scoped(a, names, bound, out);
             }
         }
         _ => {}
@@ -5540,7 +5661,7 @@ impl Sheet {
                     // their real error (#CALC!, #N/A, ...) is
                     // named here; other anchor forms already
                     // got a scalar verdict.
-                    if matches!(&expr, Expr::Call(name, _) if spill::is_spill_function(name)) {
+                    if is_dynamic_call(&expr) {
                         anchor_values.insert(*anchor, CellValue::Error(e));
                     }
                     eval_cell_pop();
@@ -5553,7 +5674,7 @@ impl Sheet {
                 // A 1x1 dynamic-array result still owns its
                 // spill rectangle, so `A1#` resolves (Excel);
                 // a 1x1 range/name formula is not a spill.
-                if matches!(&expr, Expr::Call(name, _) if spill::is_spill_function(name)) {
+                if is_dynamic_call(&expr) {
                     spills.insert(
                         *anchor,
                         SpillInfo {
@@ -5663,6 +5784,16 @@ impl WorkbookRecalc {
 /// for local names and the workbook for qualified names.
 /// `own` is the sheet the formula lives on.
 fn workbook_dependencies(e: &Expr, own: usize, sheets: &[Sheet], out: &mut Vec<(usize, CellAddr)>) {
+    workbook_dependencies_scoped(e, own, sheets, &HashSet::new(), out)
+}
+
+fn workbook_dependencies_scoped(
+    e: &Expr,
+    own: usize,
+    sheets: &[Sheet],
+    bound: &HashSet<String>,
+    out: &mut Vec<(usize, CellAddr)>,
+) {
     let sheet_index = |name: &str| {
         sheets
             .iter()
@@ -5698,6 +5829,9 @@ fn workbook_dependencies(e: &Expr, own: usize, sheets: &[Sheet], out: &mut Vec<(
             }
         }
         Expr::Name(sheet, name) => {
+            if sheet.is_none() && bound.contains(&name.to_ascii_uppercase()) {
+                return;
+            }
             let idx = match sheet {
                 None => Some(own),
                 Some(name) => sheet_index(name),
@@ -5710,15 +5844,46 @@ fn workbook_dependencies(e: &Expr, own: usize, sheets: &[Sheet], out: &mut Vec<(
             }
         }
         Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => {
-            workbook_dependencies(x, own, sheets, out)
+            workbook_dependencies_scoped(x, own, sheets, bound, out)
         }
         Expr::Bin(a, _, b) => {
-            workbook_dependencies(a, own, sheets, out);
-            workbook_dependencies(b, own, sheets, out);
+            workbook_dependencies_scoped(a, own, sheets, bound, out);
+            workbook_dependencies_scoped(b, own, sheets, bound, out);
         }
+        Expr::Invoke(callee, args) => {
+            workbook_dependencies_scoped(callee, own, sheets, bound, out);
+            for a in args {
+                workbook_dependencies_scoped(a, own, sheets, bound, out);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner = bound.clone();
+            inner.extend(params.iter().map(|(n, _)| n.to_ascii_uppercase()));
+            workbook_dependencies_scoped(body, own, sheets, &inner, out);
+        }
+        Expr::Call(name, args) if name == "LET" && args.len() >= 3 && args.len() % 2 == 1 => {
+            let mut inner = bound.clone();
+            for pair in args[..args.len() - 1].chunks(2) {
+                workbook_dependencies_scoped(&pair[1], own, sheets, &inner, out);
+                if let Expr::Name(None, var) = &pair[0] {
+                    inner.insert(var.to_ascii_uppercase());
+                }
+            }
+            workbook_dependencies_scoped(&args[args.len() - 1], own, sheets, &inner, out);
+        }
+        Expr::Call(name, args) if name == "LAMBDA" && !args.is_empty() => {
+            let mut inner = bound.clone();
+            for param in &args[..args.len() - 1] {
+                if let Some((var, _)) = lambda_param_name(param) {
+                    inner.insert(var.to_ascii_uppercase());
+                }
+            }
+            workbook_dependencies_scoped(&args[args.len() - 1], own, sheets, &inner, out);
+        }
+        Expr::Call(name, _) if name == "ISOMITTED" => {}
         Expr::Call(_, args) => {
             for a in args {
-                workbook_dependencies(a, own, sheets, out);
+                workbook_dependencies_scoped(a, own, sheets, bound, out);
             }
         }
         _ => {}
@@ -5753,6 +5918,13 @@ fn qualified_sheet_names(e: &Expr, out: &mut Vec<String>) {
             qualified_sheet_names(a, out);
             qualified_sheet_names(b, out);
         }
+        Expr::Invoke(callee, args) => {
+            qualified_sheet_names(callee, out);
+            for a in args {
+                qualified_sheet_names(a, out);
+            }
+        }
+        Expr::Lambda { body, .. } => qualified_sheet_names(body, out),
         Expr::Call(_, args) => {
             for a in args {
                 qualified_sheet_names(a, out);
@@ -6019,8 +6191,35 @@ thread_local! {
 }
 
 fn eval_cell_push(addr: CellAddr) {
-    EVAL_CELLS.with(|c| c.borrow_mut().push((addr, 0)));
+    EVAL_CELLS.with(|c| {
+        let mut stack = c.borrow_mut();
+        if stack.is_empty() {
+            // Fresh LAMBDA invocation budget per top-level
+            // cell evaluation tree (Leap-50).
+            LAMBDA_CALLS.with(|n| n.set(0));
+        }
+        stack.push((addr, 0));
+    });
 }
+
+thread_local! {
+    /// Nested LAMBDA invocation depth and total invocations
+    /// in the current top-level evaluation (Leap-50):
+    /// recursive/hostile lambdas (`LAMBDA(x,x(x))` applied
+    /// to itself, exponential fib) refuse `#NUM!` instead
+    /// of overflowing the stack or hanging the recalc.
+    static LAMBDA_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAMBDA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Fresh self-reference marker counter for recursive
+    /// LET-bound lambdas (Leap-50).
+    static LAMBDA_MARKER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Most nested LAMBDA invocations (recursion depth).
+const MAX_LAMBDA_DEPTH: usize = 96;
+/// Most LAMBDA invocations in one top-level cell
+/// evaluation (a 100,000-cell MAP is well inside this).
+const MAX_LAMBDA_CALLS: u64 = 2_000_000;
 fn eval_cell_pop() {
     EVAL_CELLS.with(|c| {
         c.borrow_mut().pop();
@@ -6240,6 +6439,204 @@ fn broadcast_get(grid: &ArrayGrid, row: usize, col: usize) -> CellValue {
     grid.rows[r][c].clone()
 }
 
+// ---------------- LET / LAMBDA family (Leap-50) ----------------
+//
+// `LET`, `LAMBDA`, `MAP`, `REDUCE`, `SCAN`, `BYROW`,
+// `BYCOL`, `MAKEARRAY` and `ISOMITTED` were entirely
+// absent. The engine is closure-by-substitution: a bound
+// variable's materialised value (scalar literal, array
+// constant grid, or `Expr::Lambda` with its own captures
+// already substituted in) replaces the variable in the
+// body, respecting inner LET/LAMBDA shadowing. A
+// LET-bound lambda may call itself by its binding name
+// (recursive LAMBDA): the self-reference becomes a
+// unique marker name that each invocation substitutes
+// with the lambda itself, so no cyclic value is needed.
+// Nested invocation depth and total invocations per
+// top-level cell are capped (`#NUM!`), so hostile
+// self-application or exponential recursion refuses
+// instead of hanging or overflowing the stack.
+
+/// Substitute bound variables (uppercase name ->
+/// materialised value) and ISOMITTED verdicts into `e`,
+/// respecting inner LET/LAMBDA shadowing: a LET value
+/// sees earlier bindings, later values and the body see
+/// the new binding shadow the outer one; a LAMBDA body
+/// sees its parameters shadow outer bindings (including
+/// ISOMITTED verdicts for the same spelling). A call
+/// whose name is a bound variable `f(5)` becomes an
+/// invocation of the bound value.
+fn substitute_expr(
+    e: &Expr,
+    bindings: &BTreeMap<String, Expr>,
+    omitted: &BTreeMap<String, bool>,
+) -> Expr {
+    match e {
+        Expr::Name(None, name) => bindings
+            .get(&name.to_ascii_uppercase())
+            .cloned()
+            .unwrap_or_else(|| e.clone()),
+        Expr::Neg(x) => Expr::Neg(Box::new(substitute_expr(x, bindings, omitted))),
+        Expr::Percent(x) => Expr::Percent(Box::new(substitute_expr(x, bindings, omitted))),
+        Expr::Implicit(x) => Expr::Implicit(Box::new(substitute_expr(x, bindings, omitted))),
+        Expr::Bin(a, op, b) => Expr::Bin(
+            Box::new(substitute_expr(a, bindings, omitted)),
+            *op,
+            Box::new(substitute_expr(b, bindings, omitted)),
+        ),
+        Expr::Invoke(callee, args) => Expr::Invoke(
+            Box::new(substitute_expr(callee, bindings, omitted)),
+            args.iter()
+                .map(|a| substitute_expr(a, bindings, omitted))
+                .collect(),
+        ),
+        Expr::Lambda {
+            params,
+            body,
+            self_markers,
+        } => {
+            let mut inner_bindings = bindings.clone();
+            let mut inner_omitted = omitted.clone();
+            for (name, _) in params {
+                inner_bindings.remove(&name.to_ascii_uppercase());
+                inner_omitted.remove(&name.to_ascii_uppercase());
+            }
+            Expr::Lambda {
+                params: params.clone(),
+                body: Box::new(substitute_expr(body, &inner_bindings, &inner_omitted)),
+                self_markers: self_markers.clone(),
+            }
+        }
+        Expr::Call(name, args) => {
+            // ISOMITTED(param): a parameter reference, not
+            // a value. Replace only when this invocation
+            // knows the verdict; otherwise leave it for the
+            // evaluator to refuse `#VALUE!` (outside a
+            // LAMBDA, or for a non-parameter name).
+            if name == "ISOMITTED" {
+                if let [Expr::Name(None, param)] = args.as_slice() {
+                    if let Some(verdict) = omitted.get(&param.to_ascii_uppercase()) {
+                        return Expr::Bool(*verdict);
+                    }
+                }
+                return e.clone();
+            }
+            if name == "LET" && args.len() >= 3 && args.len() % 2 == 1 {
+                let mut inner_bindings = bindings.clone();
+                let mut inner_omitted = omitted.clone();
+                let mut out = Vec::with_capacity(args.len());
+                for pair in args[..args.len() - 1].chunks(2) {
+                    out.push(pair[0].clone());
+                    out.push(substitute_expr(&pair[1], &inner_bindings, &inner_omitted));
+                    if let Expr::Name(None, var) = &pair[0] {
+                        inner_bindings.remove(&var.to_ascii_uppercase());
+                        inner_omitted.remove(&var.to_ascii_uppercase());
+                    }
+                }
+                out.push(substitute_expr(
+                    &args[args.len() - 1],
+                    &inner_bindings,
+                    &inner_omitted,
+                ));
+                return Expr::Call(name.clone(), out);
+            }
+            if name == "LAMBDA" && !args.is_empty() {
+                let mut inner_bindings = bindings.clone();
+                let mut inner_omitted = omitted.clone();
+                for param in &args[..args.len() - 1] {
+                    if let Some((var, _)) = lambda_param_name(param) {
+                        inner_bindings.remove(&var.to_ascii_uppercase());
+                        inner_omitted.remove(&var.to_ascii_uppercase());
+                    }
+                }
+                let mut out: Vec<Expr> = args[..args.len() - 1].to_vec();
+                out.push(substitute_expr(
+                    &args[args.len() - 1],
+                    &inner_bindings,
+                    &inner_omitted,
+                ));
+                return Expr::Call(name.clone(), out);
+            }
+            let substituted: Vec<Expr> = args
+                .iter()
+                .map(|a| substitute_expr(a, bindings, omitted))
+                .collect();
+            match bindings.get(name) {
+                // `f(5)` where `f` is a bound variable:
+                // invoke the bound value (a non-lambda
+                // bound value refuses `#VALUE!` there).
+                Some(bound) => Expr::Invoke(Box::new(bound.clone()), substituted),
+                None => Expr::Call(name.clone(), substituted),
+            }
+        }
+        _ => e.clone(),
+    }
+}
+
+/// Validate a parsed `LAMBDA(params.., body)` call into a
+/// materialised `Expr::Lambda`. Parameter names follow
+/// defined-name rules (never a cell reference, never
+/// TRUE/FALSE), duplicates refuse, and an optional `[x]`
+/// parameter may not precede a required one.
+fn parse_lambda_call(args: &[Expr]) -> Result<Expr, String> {
+    if args.is_empty() || args.len() > 254 {
+        return Err("#VALUE!".into());
+    }
+    let mut params: Vec<(String, bool)> = Vec::new();
+    let mut seen_optional = false;
+    for param in &args[..args.len() - 1] {
+        let (name, optional) = lambda_param_name(param).ok_or_else(|| "#VALUE!".to_string())?;
+        if !valid_defined_name(&name)
+            || params.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name))
+            || (seen_optional && !optional)
+        {
+            return Err("#VALUE!".into());
+        }
+        seen_optional |= optional;
+        params.push((name, optional));
+    }
+    Ok(Expr::Lambda {
+        params,
+        body: Box::new(args[args.len() - 1].clone()),
+        self_markers: Vec::new(),
+    })
+}
+
+/// A materialised bound value as a grid: array values
+/// spill, scalars are 1x1, an error value is the array
+/// error, an uncalled LAMBDA is `#CALC!` (as in Excel),
+/// and an omitted value reads as 0.
+fn bound_to_grid(bound: &Expr) -> Result<ArrayGrid, String> {
+    match bound {
+        Expr::Array(rows) => ArrayGrid::new(rows.clone()),
+        Expr::Err(e) => Err(e.clone()),
+        Expr::Lambda { .. } => Err("#CALC!".into()),
+        Expr::Missing => Ok(ArrayGrid::scalar(CellValue::Number(0.0))),
+        Expr::Num(n) => Ok(ArrayGrid::scalar(CellValue::Number(*n))),
+        Expr::Str(t) => Ok(ArrayGrid::scalar(CellValue::Text(t.clone()))),
+        Expr::Bool(b) => Ok(ArrayGrid::scalar(CellValue::Bool(*b))),
+        _ => Err("#VALUE!".into()),
+    }
+}
+
+/// A materialised bound value as one MAP/BYROW/BYCOL/
+/// MAKEARRAY/SCAN result cell: an error value is an
+/// error cell (the rest of the spill still lands), a
+/// multi-cell array or uncalled LAMBDA result is a
+/// `#CALC!` cell, as in Excel.
+fn bound_to_cell(bound: &Expr) -> CellValue {
+    match bound {
+        Expr::Array(rows) if rows.len() == 1 && rows[0].len() == 1 => rows[0][0].clone(),
+        Expr::Array(_) | Expr::Lambda { .. } => CellValue::Error("#CALC!".into()),
+        Expr::Err(e) => CellValue::Error(e.clone()),
+        Expr::Missing => CellValue::Number(0.0),
+        Expr::Num(n) => CellValue::Number(*n),
+        Expr::Str(t) => CellValue::Text(t.clone()),
+        Expr::Bool(b) => CellValue::Bool(*b),
+        _ => CellValue::Error("#VALUE!".into()),
+    }
+}
+
 /// Does this expression produce an array (range, spill ref,
 /// spill/elementwise call, broadcast arithmetic)?
 fn contains_array(e: &Expr) -> bool {
@@ -6250,8 +6647,14 @@ fn contains_array(e: &Expr) -> bool {
         // `@` reduces to a scalar; Missing is empty.
         Expr::Implicit(_) | Expr::Missing => false,
         Expr::Bin(a, _, b) => contains_array(a) || contains_array(b),
+        // A LAMBDA invocation / LET / REDUCE may return an
+        // array (Leap-50); treating it as array-capable lets
+        // aggregates flatten it and scalar contexts implicit-
+        // intersect it, exactly like a spill function.
+        Expr::Invoke(..) => true,
         Expr::Call(name, args) => {
             spill::is_spill_function(name)
+                || matches!(name.as_str(), "LET" | "REDUCE")
                 || matches!(name.as_str(), "INDEX" | "XLOOKUP")
                 // TEXTBEFORE/AFTER broadcast over an array
                 // text (and array if_not_found); an array
@@ -6321,12 +6724,24 @@ fn is_elementwise_function(name: &str) -> bool {
     )
 }
 
+/// A dynamic-array call whose 1x1 result still owns its
+/// spill rectangle (`A1#` resolves) and whose array error
+/// is the anchor value: spill functions plus the Leap-50
+/// LET/REDUCE/LAMBDA-invocation forms.
+fn is_dynamic_call(e: &Expr) -> bool {
+    matches!(e, Expr::Invoke(..))
+        || matches!(e, Expr::Call(name, _)
+            if spill::is_spill_function(name) || matches!(name.as_str(), "LET" | "REDUCE"))
+}
+
 /// Can this top-level formula anchor a spill (or need array
 /// evaluation for its anchor value)?
 fn is_anchor_expr(e: &Expr) -> bool {
     match e {
+        Expr::Invoke(..) => true,
         Expr::Call(name, args) => {
             spill::is_spill_function(name)
+                || matches!(name.as_str(), "LET" | "REDUCE")
                 || matches!(name.as_str(), "INDEX" | "XLOOKUP")
                 || (matches!(name.as_str(), "TEXTBEFORE" | "TEXTAFTER")
                     && (args.first().is_some_and(contains_array)
@@ -6493,6 +6908,15 @@ impl Sheet {
                     self.eval_call(name, args, visiting)
                 }
             }
+            // LAMBDA invocation in scalar context implicit-
+            // intersects its result (Leap-50), like a spill
+            // function; at the top level it spills instead.
+            Expr::Invoke(..) => self.implicit_intersect(e, visiting),
+            // An uncalled LAMBDA value in a cell is `#CALC!`
+            // in Excel; an optional-parameter marker outside
+            // LAMBDA parameter position is `#VALUE!`.
+            Expr::Lambda { .. } => Err("#CALC!".into()),
+            Expr::OptParam(_) => Err("#VALUE!".into()),
             Expr::Err(e) => Ok(CellValue::Error(e.clone())),
         }
     }
@@ -6770,6 +7194,12 @@ impl Sheet {
             }
             Expr::Array(rows) => ArrayGrid::new(rows.clone()),
             Expr::Call(name, args) => self.eval_array_call(name, args, visiting),
+            Expr::Invoke(callee, args) => {
+                let bound = self.invoke_bound(callee, args, visiting)?;
+                bound_to_grid(&bound)
+            }
+            Expr::Lambda { .. } => Err("#CALC!".into()),
+            Expr::OptParam(_) => Err("#VALUE!".into()),
             Expr::Implicit(x) => Ok(ArrayGrid::scalar(self.implicit_intersect(x, visiting)?)),
             Expr::Missing => Ok(ArrayGrid::scalar(CellValue::Empty)),
             _ => Ok(ArrayGrid::scalar(self.eval(e, visiting)?)),
@@ -6820,6 +7250,561 @@ impl Sheet {
         }
     }
 
+    /// Optional integer argument: omitted/`Missing` is
+    /// `None` (the GROUPBY/PIVOTBY automatic defaults depend
+    /// on the distinction), anything else truncates like the
+    /// other scalar options.
+    fn opt_int_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Option<i64>, String> {
+        match args.get(idx) {
+            Some(Expr::Missing) | None => Ok(None),
+            Some(e) => Ok(Some(self.eval(e, visiting)?.as_number()? as i64)),
+        }
+    }
+
+    /// GROUPBY/PIVOTBY `function` argument: an eta-reduced
+    /// aggregator name (`SUM`) or `HSTACK(SUM, AVERAGE)`.
+    /// A `LAMBDA(...)`/`VSTACK(...)` form is an honest
+    /// `#VALUE!`: LAMBDA aggregators are not wired into
+    /// GROUPBY/PIVOTBY yet, and a silent wrong aggregation
+    /// would be worse.
+    fn agg_funcs_arg(args: &[Expr], idx: usize) -> Result<Vec<crate::groupby::Agg>, String> {
+        fn one(e: &Expr) -> Result<crate::groupby::Agg, String> {
+            match e {
+                Expr::Name(_, name) => {
+                    crate::groupby::Agg::from_name(name).ok_or_else(|| "#VALUE!".to_string())
+                }
+                _ => Err("#VALUE!".into()),
+            }
+        }
+        match args.get(idx) {
+            Some(Expr::Call(name, inner)) if name == "HSTACK" => {
+                if inner.is_empty() || inner.len() > 32 {
+                    return Err("#VALUE!".into());
+                }
+                inner.iter().map(one).collect()
+            }
+            Some(e) => Ok(vec![one(e)?]),
+            None => Err("#VALUE!".into()),
+        }
+    }
+
+    /// GROUPBY/PIVOTBY sort argument: a scalar signed index
+    /// or a vector (range / array constant) of signed field
+    /// indices. Returns (spec, is_vector).
+    fn sort_spec_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<(Option<Vec<i64>>, bool), String> {
+        match args.get(idx) {
+            Some(Expr::Missing) | None => Ok((None, false)),
+            Some(e) if contains_array(e) => {
+                let grid = self.eval_array(e, visiting)?;
+                if grid.height() > 1 && grid.width() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let mut spec = Vec::new();
+                for v in grid.flatten() {
+                    spec.push(v.as_number()? as i64);
+                }
+                Ok((Some(spec), true))
+            }
+            Some(e) => Ok((
+                Some(vec![self.eval(e, visiting)?.as_number()? as i64]),
+                false,
+            )),
+        }
+    }
+
+    fn filter_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Option<ArrayGrid>, String> {
+        match args.get(idx) {
+            Some(Expr::Missing) | None => Ok(None),
+            Some(e) => Ok(Some(self.eval_array(e, visiting)?)),
+        }
+    }
+
+    /// Materialise an expression as a bound value
+    /// (Leap-50): a scalar literal, an array-constant
+    /// grid, an `Expr::Lambda`, `Missing`, or an error
+    /// literal. A value error is bound, not propagated,
+    /// so `LET(x,1/0,IFERROR(x,9))` is 9 and an unused
+    /// error binding does not poison the result, as in
+    /// Excel; structural errors (bad LET/LAMBDA syntax,
+    /// wrong invocation arity, recursion caps) propagate.
+    /// Lazy branch forms (IF/IFS/CHOOSE/SWITCH/IFERROR/
+    /// IFNA) select a branch first, so a branch returning
+    /// a LAMBDA or array keeps that value.
+    fn eval_bound(&self, e: &Expr, visiting: &mut HashSet<CellAddr>) -> Result<Expr, String> {
+        match e {
+            Expr::Lambda { .. } | Expr::Missing => Ok(e.clone()),
+            Expr::Invoke(callee, args) => self.invoke_bound(callee, args, visiting),
+            Expr::Call(name, args) => match name.as_str() {
+                "LAMBDA" => parse_lambda_call(args),
+                "LET" => self.eval_let_bound(args, visiting),
+                "REDUCE" => self.eval_reduce_bound(args, visiting),
+                "IF" => {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err("#VALUE!".into());
+                    }
+                    if self.eval(&args[0], visiting)?.truthy()? {
+                        self.eval_bound(&args[1], visiting)
+                    } else {
+                        match args.get(2) {
+                            Some(branch) => self.eval_bound(branch, visiting),
+                            None => Ok(Expr::Bool(false)),
+                        }
+                    }
+                }
+                "IFERROR" | "IFNA" => {
+                    if args.len() != 2 {
+                        return Err("#VALUE!".into());
+                    }
+                    match self.eval_bound(&args[0], visiting)? {
+                        Expr::Err(err) if name == "IFERROR" || err == "#N/A" => {
+                            self.eval_bound(&args[1], visiting)
+                        }
+                        bound => Ok(bound),
+                    }
+                }
+                "IFS" => {
+                    if args.len() < 2 || args.len() % 2 != 0 || args.len() > 254 {
+                        return Err("#VALUE!".into());
+                    }
+                    for pair in args.chunks(2) {
+                        if self.eval(&pair[0], visiting)?.truthy()? {
+                            return self.eval_bound(&pair[1], visiting);
+                        }
+                    }
+                    Ok(Expr::Err("#N/A".into()))
+                }
+                "CHOOSE" => {
+                    if args.len() < 2 || args.len() > 255 {
+                        return Err("#VALUE!".into());
+                    }
+                    let idx = self.eval(&args[0], visiting)?.as_number()? as i64;
+                    if idx < 1 || idx as usize >= args.len() {
+                        return Err("#VALUE!".into());
+                    }
+                    self.eval_bound(&args[idx as usize], visiting)
+                }
+                "SWITCH" => {
+                    if args.len() < 3 || args.len() > 255 {
+                        return Err("#VALUE!".into());
+                    }
+                    let subject = self.eval(&args[0], visiting)?;
+                    if let CellValue::Error(err) = &subject {
+                        return Ok(Expr::Err(err.clone()));
+                    }
+                    let mut i = 1usize;
+                    while i + 1 < args.len() {
+                        let candidate = self.eval(&args[i], visiting)?;
+                        if lookup_eq(&candidate, &subject) {
+                            return self.eval_bound(&args[i + 1], visiting);
+                        }
+                        i += 2;
+                    }
+                    if i < args.len() {
+                        return self.eval_bound(&args[i], visiting);
+                    }
+                    Ok(Expr::Err("#N/A".into()))
+                }
+                _ if contains_array(e) || is_anchor_expr(e) => match self.eval_array(e, visiting) {
+                    Ok(grid) => Ok(Expr::Array(grid.rows)),
+                    Err(err) => Ok(Expr::Err(err)),
+                },
+                _ => match self.eval(e, visiting) {
+                    Ok(value) => Ok(literal_expr(&value)),
+                    Err(err) => Ok(Expr::Err(err)),
+                },
+            },
+            _ if contains_array(e) || is_anchor_expr(e) => match self.eval_array(e, visiting) {
+                Ok(grid) => Ok(Expr::Array(grid.rows)),
+                Err(err) => Ok(Expr::Err(err)),
+            },
+            _ => match self.eval(e, visiting) {
+                Ok(value) => Ok(literal_expr(&value)),
+                Err(err) => Ok(Expr::Err(err)),
+            },
+        }
+    }
+
+    /// `LET(name1,value1,..,calculation)` (Leap-50):
+    /// sequential bindings (later values and the
+    /// calculation see earlier ones; rebinding shadows),
+    /// at most 126 pairs as in Excel. A bound LAMBDA may
+    /// call itself by its binding name: the self-reference
+    /// is rewritten to a fresh marker that invocation
+    /// substitutes with the lambda itself.
+    fn eval_let_bound(
+        &self,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Expr, String> {
+        if args.len() < 3 || args.len() % 2 == 0 || args.len() > 253 {
+            return Err("#VALUE!".into());
+        }
+        let mut bindings: BTreeMap<String, Expr> = BTreeMap::new();
+        let empty_omitted: BTreeMap<String, bool> = BTreeMap::new();
+        for pair in args[..args.len() - 1].chunks(2) {
+            let Expr::Name(None, var) = &pair[0] else {
+                return Err("#VALUE!".into());
+            };
+            if !valid_defined_name(var) {
+                return Err("#VALUE!".into());
+            }
+            let value = substitute_expr(&pair[1], &bindings, &empty_omitted);
+            let mut bound = self.eval_bound(&value, visiting)?;
+            if let Expr::Lambda {
+                body, self_markers, ..
+            } = &mut bound
+            {
+                let marker = LAMBDA_MARKER.with(|n| {
+                    let next = n.get() + 1;
+                    n.set(next);
+                    format!("\u{1}SELF{next}")
+                });
+                let self_binding: BTreeMap<String, Expr> =
+                    [(var.to_ascii_uppercase(), Expr::Name(None, marker.clone()))]
+                        .into_iter()
+                        .collect();
+                **body = substitute_expr(body, &self_binding, &empty_omitted);
+                self_markers.push(marker);
+            }
+            bindings.insert(var.to_ascii_uppercase(), bound);
+        }
+        let body = substitute_expr(&args[args.len() - 1], &bindings, &empty_omitted);
+        self.eval_bound(&body, visiting)
+    }
+
+    /// Resolve an expression that must be a LAMBDA value
+    /// (invocation callee, MAP/BYROW/... lambda argument),
+    /// optionally with an exact parameter count. Anything
+    /// else — a number, an array, an error, a bare
+    /// function/defined name — is `#VALUE!`, never a
+    /// guessed callable.
+    fn resolve_lambda(
+        &self,
+        e: &Expr,
+        visiting: &mut HashSet<CellAddr>,
+        expected_params: Option<usize>,
+    ) -> Result<Expr, String> {
+        let bound = self.eval_bound(e, visiting)?;
+        match &bound {
+            Expr::Lambda { params, .. } if expected_params.is_none_or(|n| params.len() == n) => {
+                Ok(bound)
+            }
+            _ => Err("#VALUE!".into()),
+        }
+    }
+
+    /// Invoke a materialised LAMBDA with pre-materialised
+    /// argument values and their omitted verdicts
+    /// (Leap-50), under the depth/total-call caps.
+    fn call_lambda_bound(
+        &self,
+        lambda: &Expr,
+        arg_bounds: Vec<Expr>,
+        omitted_flags: Vec<bool>,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Expr, String> {
+        let Expr::Lambda {
+            params,
+            body,
+            self_markers,
+        } = lambda
+        else {
+            return Err("#VALUE!".into());
+        };
+        if arg_bounds.len() != params.len() || omitted_flags.len() != params.len() {
+            return Err("#VALUE!".into());
+        }
+        let bindings: BTreeMap<String, Expr> = params
+            .iter()
+            .map(|(name, _)| name.to_ascii_uppercase())
+            .zip(arg_bounds)
+            .collect();
+        let omitted: BTreeMap<String, bool> = params
+            .iter()
+            .map(|(name, _)| name.to_ascii_uppercase())
+            .zip(omitted_flags)
+            .collect();
+        let mut substituted = substitute_expr(body, &bindings, &omitted);
+        for marker in self_markers {
+            let self_binding: BTreeMap<String, Expr> =
+                [(marker.clone(), lambda.clone())].into_iter().collect();
+            substituted = substitute_expr(&substituted, &self_binding, &BTreeMap::new());
+        }
+        let depth = LAMBDA_DEPTH.with(|d| d.get());
+        let calls = LAMBDA_CALLS.with(|n| n.get());
+        if depth >= MAX_LAMBDA_DEPTH || calls >= MAX_LAMBDA_CALLS {
+            return Err("#NUM!".into());
+        }
+        LAMBDA_DEPTH.with(|d| d.set(depth + 1));
+        LAMBDA_CALLS.with(|n| n.set(calls + 1));
+        let result = self.eval_bound(&substituted, visiting);
+        LAMBDA_DEPTH.with(|d| d.set(depth));
+        result
+    }
+
+    /// `callee(args..)` where the callee must evaluate to
+    /// a LAMBDA (Leap-50): fewer arguments than required
+    /// parameters, or more than all parameters, is
+    /// `#VALUE!`; an omitted/absent optional argument
+    /// binds `Missing` with ISOMITTED true.
+    fn invoke_bound(
+        &self,
+        callee: &Expr,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Expr, String> {
+        let lambda = self.resolve_lambda(callee, visiting, None)?;
+        let Expr::Lambda { params, .. } = &lambda else {
+            return Err("#VALUE!".into());
+        };
+        let required = params.iter().filter(|(_, optional)| !optional).count();
+        if args.len() < required || args.len() > params.len() {
+            return Err("#VALUE!".into());
+        }
+        let mut arg_bounds = Vec::with_capacity(params.len());
+        let mut omitted_flags = Vec::with_capacity(params.len());
+        for i in 0..params.len() {
+            match args.get(i) {
+                Some(arg) if !matches!(arg, Expr::Missing) => {
+                    arg_bounds.push(self.eval_bound(arg, visiting)?);
+                    omitted_flags.push(false);
+                }
+                _ => {
+                    arg_bounds.push(Expr::Missing);
+                    omitted_flags.push(true);
+                }
+            }
+        }
+        self.call_lambda_bound(&lambda, arg_bounds, omitted_flags, visiting)
+    }
+
+    /// `MAP(array1,[array2,..],lambda)` (Leap-50): every
+    /// array must share one shape and the lambda takes
+    /// one parameter per array; each result is one cell
+    /// (an error result is an error cell, not a whole-
+    /// formula failure).
+    fn eval_map(
+        &self,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
+        if args.len() < 2 {
+            return Err("#VALUE!".into());
+        }
+        let (array_args, lambda_arg) = args.split_at(args.len() - 1);
+        let lambda = self.resolve_lambda(&lambda_arg[0], visiting, Some(array_args.len()))?;
+        let mut grids = Vec::with_capacity(array_args.len());
+        for arg in array_args {
+            grids.push(self.eval_array(arg, visiting)?);
+        }
+        let (rows, cols) = (grids[0].height(), grids[0].width());
+        if grids
+            .iter()
+            .any(|g| g.height() != rows || g.width() != cols)
+        {
+            return Err("#VALUE!".into());
+        }
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut line = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let arg_bounds: Vec<Expr> =
+                    grids.iter().map(|g| literal_expr(&g.rows[r][c])).collect();
+                let omitted = vec![false; arg_bounds.len()];
+                let bound = self.call_lambda_bound(&lambda, arg_bounds, omitted, visiting)?;
+                line.push(bound_to_cell(&bound));
+            }
+            out.push(line);
+        }
+        ArrayGrid::new(out)
+    }
+
+    /// `BYROW(array,lambda)` / `BYCOL(array,lambda)`
+    /// (Leap-50): the lambda receives each row as a 1xN
+    /// array (each column as Nx1) and returns one cell;
+    /// BYROW spills a column, BYCOL a row.
+    fn eval_by_row_col(
+        &self,
+        by_row: bool,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
+        if args.len() != 2 {
+            return Err("#VALUE!".into());
+        }
+        let lambda = self.resolve_lambda(&args[1], visiting, Some(1))?;
+        let grid = self.eval_array(&args[0], visiting)?;
+        let slices: Vec<Vec<Vec<CellValue>>> = if by_row {
+            grid.rows.iter().map(|row| vec![row.clone()]).collect()
+        } else {
+            (0..grid.width())
+                .map(|c| grid.rows.iter().map(|row| vec![row[c].clone()]).collect())
+                .collect()
+        };
+        let mut cells = Vec::with_capacity(slices.len());
+        for slice in slices {
+            let bound =
+                self.call_lambda_bound(&lambda, vec![Expr::Array(slice)], vec![false], visiting)?;
+            cells.push(bound_to_cell(&bound));
+        }
+        if by_row {
+            ArrayGrid::new(cells.into_iter().map(|v| vec![v]).collect())
+        } else {
+            ArrayGrid::new(vec![cells])
+        }
+    }
+
+    /// `MAKEARRAY(rows,cols,lambda)` (Leap-50): the
+    /// lambda receives 1-based (row,column); dimensions
+    /// truncate toward zero, below 1 or past the spill
+    /// cap is `#VALUE!`.
+    fn eval_makearray(
+        &self,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
+        if args.len() != 3 {
+            return Err("#VALUE!".into());
+        }
+        let lambda = self.resolve_lambda(&args[2], visiting, Some(2))?;
+        let rows = self.eval(&args[0], visiting)?.as_number()?.trunc();
+        let cols = self.eval(&args[1], visiting)?.as_number()?.trunc();
+        if rows < 1.0
+            || cols < 1.0
+            || rows > spill::MAX_SPILL_CELLS as f64
+            || cols > spill::MAX_SPILL_CELLS as f64
+            || rows * cols > spill::MAX_SPILL_CELLS as f64
+        {
+            return Err("#VALUE!".into());
+        }
+        let (rows, cols) = (rows as usize, cols as usize);
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut line = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let bound = self.call_lambda_bound(
+                    &lambda,
+                    vec![Expr::Num(r as f64 + 1.0), Expr::Num(c as f64 + 1.0)],
+                    vec![false, false],
+                    visiting,
+                )?;
+                line.push(bound_to_cell(&bound));
+            }
+            out.push(line);
+        }
+        ArrayGrid::new(out)
+    }
+
+    /// Shared REDUCE/SCAN argument shape (Leap-50):
+    /// `([initial],array,lambda)` with a 2-parameter
+    /// lambda; an omitted initial value means the first
+    /// array element seeds the accumulator and iteration
+    /// starts at the second element.
+    fn scan_reduce_parts(
+        &self,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<(Option<Expr>, ArrayGrid, Expr), String> {
+        let (initial, array_arg, lambda_arg) = match args {
+            [array, lambda] => (None, array, lambda),
+            [initial, array, lambda] if matches!(initial, Expr::Missing) => (None, array, lambda),
+            [initial, array, lambda] => (Some(self.eval_bound(initial, visiting)?), array, lambda),
+            _ => return Err("#VALUE!".into()),
+        };
+        let lambda = self.resolve_lambda(lambda_arg, visiting, Some(2))?;
+        let grid = self.eval_array(array_arg, visiting)?;
+        Ok((initial, grid, lambda))
+    }
+
+    /// `REDUCE([initial],array,lambda)` (Leap-50):
+    /// row-major fold; the accumulator may be a scalar,
+    /// an array, or a LAMBDA, and an error accumulator
+    /// is passed through the lambda (IFERROR can
+    /// recover) rather than aborting the fold.
+    fn eval_reduce_bound(
+        &self,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Expr, String> {
+        let (initial, grid, lambda) = self.scan_reduce_parts(args, visiting)?;
+        let values = grid.flatten();
+        let (mut accumulator, start) = match initial {
+            Some(bound) => (bound, 0),
+            None => (literal_expr(&values[0]), 1),
+        };
+        for value in &values[start..] {
+            accumulator = self.call_lambda_bound(
+                &lambda,
+                vec![accumulator, literal_expr(value)],
+                vec![false, false],
+                visiting,
+            )?;
+        }
+        Ok(accumulator)
+    }
+
+    /// `SCAN([initial],array,lambda)` (Leap-50): the
+    /// running accumulator at every array position, same
+    /// shape as the array. An array/LAMBDA accumulator
+    /// has no cell to land in and refuses `#VALUE!`
+    /// whole; an error accumulator is an error cell and
+    /// the scan continues through the lambda.
+    fn eval_scan(
+        &self,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
+        let (initial, grid, lambda) = self.scan_reduce_parts(args, visiting)?;
+        let (rows, cols) = (grid.height(), grid.width());
+        let values = grid.flatten();
+        let mut out: Vec<CellValue> = Vec::with_capacity(values.len());
+        let (mut accumulator, start) = match initial {
+            Some(bound) => (bound, 0),
+            None => {
+                let seed = literal_expr(&values[0]);
+                out.push(bound_to_cell(&seed));
+                (seed, 1)
+            }
+        };
+        for value in &values[start..] {
+            accumulator = self.call_lambda_bound(
+                &lambda,
+                vec![accumulator, literal_expr(value)],
+                vec![false, false],
+                visiting,
+            )?;
+            if matches!(&accumulator, Expr::Lambda { .. })
+                || matches!(&accumulator, Expr::Array(rows) if rows.len() > 1 || rows[0].len() > 1)
+            {
+                return Err("#VALUE!".into());
+            }
+            out.push(bound_to_cell(&accumulator));
+        }
+        ArrayGrid::new(
+            out.chunks(cols)
+                .map(|chunk| chunk.to_vec())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .take(rows)
+                .collect(),
+        )
+    }
+
     fn eval_array_call(
         &self,
         name: &str,
@@ -6834,6 +7819,19 @@ impl Sheet {
             }
         };
         match name {
+            // LET / LAMBDA family (Leap-50).
+            "LET" => bound_to_grid(&self.eval_let_bound(args, visiting)?),
+            "REDUCE" => bound_to_grid(&self.eval_reduce_bound(args, visiting)?),
+            "MAP" => self.eval_map(args, visiting),
+            "BYROW" => self.eval_by_row_col(true, args, visiting),
+            "BYCOL" => self.eval_by_row_col(false, args, visiting),
+            "MAKEARRAY" => self.eval_makearray(args, visiting),
+            "SCAN" => self.eval_scan(args, visiting),
+            "LAMBDA" => {
+                parse_lambda_call(args)?;
+                Err("#CALC!".into())
+            }
+            "ISOMITTED" => Err("#VALUE!".into()),
             "SORT" => {
                 arity(1, 4)?;
                 let array = self.array_arg(args, 0, visiting)?;
@@ -7368,6 +8366,54 @@ impl Sheet {
                 }
                 ArrayGrid::new(out)
             }
+            "GROUPBY" => {
+                // GROUPBY(row_fields, values, function,
+                // [field_headers], [total_depth], [sort_order],
+                // [filter_array], [field_relationship])
+                arity(3, 8)?;
+                let row_fields = self.array_arg(args, 0, visiting)?;
+                let values = self.array_arg(args, 1, visiting)?;
+                let funcs = Self::agg_funcs_arg(args, 2)?;
+                let (sort_order, sort_is_vector) = self.sort_spec_arg(args, 5, visiting)?;
+                let opts = crate::groupby::GroupOptions {
+                    field_headers: self.opt_int_arg(args, 3, visiting)?,
+                    total_depth: self.opt_int_arg(args, 4, visiting)?,
+                    sort_order,
+                    sort_is_vector,
+                    filter: self.filter_arg(args, 6, visiting)?,
+                    field_relationship: self.opt_int_arg(args, 7, visiting)?.unwrap_or(0),
+                };
+                crate::groupby::groupby(&row_fields, &values, &funcs, &opts)
+            }
+            "PIVOTBY" => {
+                // PIVOTBY(row_fields, col_fields, values,
+                // function, [field_headers], [row_total_depth],
+                // [row_sort_order], [col_total_depth],
+                // [col_sort_order], [filter_array],
+                // [relative_to]); col_fields may be omitted.
+                arity(4, 11)?;
+                let row_fields = self.array_arg(args, 0, visiting)?;
+                let col_fields = match args.get(1) {
+                    Some(Expr::Missing) | None => None,
+                    Some(e) => Some(self.eval_array(e, visiting)?),
+                };
+                let values = self.array_arg(args, 2, visiting)?;
+                let funcs = Self::agg_funcs_arg(args, 3)?;
+                let (row_sort_order, row_sort_is_vector) = self.sort_spec_arg(args, 6, visiting)?;
+                let (col_sort_order, col_sort_is_vector) = self.sort_spec_arg(args, 8, visiting)?;
+                let opts = crate::groupby::PivotOptions {
+                    field_headers: self.opt_int_arg(args, 4, visiting)?,
+                    row_total_depth: self.opt_int_arg(args, 5, visiting)?,
+                    row_sort_order,
+                    row_sort_is_vector,
+                    col_total_depth: self.opt_int_arg(args, 7, visiting)?,
+                    col_sort_order,
+                    col_sort_is_vector,
+                    filter: self.filter_arg(args, 9, visiting)?,
+                    relative_to: self.opt_int_arg(args, 10, visiting)?.unwrap_or(0),
+                };
+                crate::groupby::pivotby(&row_fields, col_fields.as_ref(), &values, &funcs, &opts)
+            }
             _ => {
                 // Elementwise scalar functions broadcast over
                 // their array arguments: ABS(A1:A3),
@@ -7423,6 +8469,27 @@ impl Sheet {
         }
         // Lazy / special forms first.
         match name {
+            // LET / LAMBDA family (Leap-50): scalar context
+            // proper implicit-intersects in `eval` before
+            // dispatching here; a direct call gets the 1x1
+            // value or an honest refusal.
+            "LET" | "REDUCE" => {
+                let bound = if name == "LET" {
+                    self.eval_let_bound(args, visiting)?
+                } else {
+                    self.eval_reduce_bound(args, visiting)?
+                };
+                let grid = bound_to_grid(&bound)?;
+                if grid.height() == 1 && grid.width() == 1 {
+                    return Ok(grid.rows[0][0].clone());
+                }
+                return Err("#VALUE!".into());
+            }
+            "LAMBDA" => {
+                parse_lambda_call(args)?;
+                return Err("#CALC!".into());
+            }
+            "ISOMITTED" => return Err("#VALUE!".into()),
             "RAND" => {
                 if !(args.is_empty()
                     || matches!(args.first(), Some(Expr::Missing)) && args.len() == 1)
@@ -7523,6 +8590,19 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 return Ok(CellValue::Text(joined));
+            }
+            "PERCENTOF" => {
+                // PERCENTOF(data_subset, data_all):
+                // SUM(subset) / SUM(all), range semantics.
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let subset = self.arg_values(&args[0], visiting)?;
+                let all = self.arg_values(&args[1], visiting)?;
+                return match crate::groupby::percent_of(&subset, &all) {
+                    CellValue::Error(e) => Err(e),
+                    v => Ok(v),
+                };
             }
             "TEXTBEFORE" | "TEXTAFTER" => {
                 // TEXTBEFORE/TEXTAFTER(text, delimiter,
@@ -7734,6 +8814,14 @@ impl Sheet {
                     ("COLUMNS", _, Some((_, lo, hi))) => (hi.col - lo.col + 1) as f64,
                     ("ROWS", Expr::Array(rows), _) => rows.len() as f64,
                     ("COLUMNS", Expr::Array(rows), _) => rows[0].len() as f64,
+                    // Array-returning expression (spill call,
+                    // LET/LAMBDA result): its grid geometry.
+                    ("ROWS", _, None) if contains_array(arg) => {
+                        self.eval_array(arg, visiting)?.height() as f64
+                    }
+                    ("COLUMNS", _, None) if contains_array(arg) => {
+                        self.eval_array(arg, visiting)?.width() as f64
+                    }
                     ("ROWS" | "COLUMNS", _, None) => 1.0,
                     _ => return Err("#VALUE!".into()),
                 };
@@ -17375,6 +18463,84 @@ mod tests {
     }
 
     #[test]
+    fn groupby_pivotby_spill_and_percentof() {
+        let mut s = Sheet::new("Sheet1");
+        fn put(s: &mut Sheet, cell: &str, formula: &str) -> String {
+            s.set(addr(cell), formula);
+            s.display(addr(cell))
+        }
+        // A region, B product, C amount (header row 1).
+        for (cell, v) in [
+            ("A1", "Region"),
+            ("B1", "Product"),
+            ("C1", "Amount"),
+            ("A2", "North"),
+            ("B2", "Pen"),
+            ("C2", "10"),
+            ("A3", "South"),
+            ("B3", "Pen"),
+            ("C3", "5"),
+            ("A4", "North"),
+            ("B4", "Book"),
+            ("C4", "2"),
+            ("A5", "South"),
+            ("B5", "Book"),
+            ("C5", "8"),
+            ("A6", "North"),
+            ("B6", "Pen"),
+            ("C6", "3"),
+        ] {
+            s.set(addr(cell), v);
+        }
+        // GROUPBY with headers shown spills groups + Total.
+        s.set(addr("E1"), "=GROUPBY(A1:A6,C1:C6,SUM,3)");
+        assert_eq!(s.display(addr("E1")), "Region");
+        assert_eq!(s.display(addr("F1")), "Amount");
+        assert_eq!(s.display(addr("E2")), "North");
+        assert_eq!(s.display(addr("F2")), "15");
+        assert_eq!(s.display(addr("E4")), "Total");
+        assert_eq!(s.display(addr("F4")), "28");
+        // Automatic headers, HSTACK of aggregators, sort by
+        // value descending, no totals.
+        s.set(
+            addr("E6"),
+            "=GROUPBY(A1:A6,C1:C6,HSTACK(SUM,AVERAGE),,0,-2)",
+        );
+        assert_eq!(s.display(addr("F6")), "SUM of Amount");
+        assert_eq!(s.display(addr("G6")), "AVERAGE of Amount");
+        assert_eq!(s.display(addr("E7")), "North");
+        assert_eq!(s.display(addr("G7")), "5");
+        // Filter array from a comparison.
+        s.set(addr("E10"), "=GROUPBY(A2:A6,C2:C6,SUM,0,0,,B2:B6=\"Pen\")");
+        assert_eq!(s.display(addr("E10")), "North");
+        assert_eq!(s.display(addr("F10")), "13");
+        assert_eq!(s.display(addr("F11")), "5");
+        // PIVOTBY cross-tab with totals.
+        s.set(addr("H1"), "=PIVOTBY(A2:A6,B2:B6,C2:C6,SUM,0)");
+        assert_eq!(s.display(addr("I1")), "Book");
+        assert_eq!(s.display(addr("J1")), "Pen");
+        assert_eq!(s.display(addr("K1")), "Total");
+        assert_eq!(s.display(addr("H2")), "North");
+        assert_eq!(s.display(addr("J2")), "13");
+        assert_eq!(s.display(addr("K4")), "28");
+        // Omitted col_fields degenerates to GROUPBY layout.
+        s.set(addr("H6"), "=PIVOTBY(A2:A6,,C2:C6,SUM,0,0)");
+        assert_eq!(s.display(addr("H6")), "North");
+        assert_eq!(s.display(addr("I6")), "15");
+        // PERCENTOF standalone and as an aggregator.
+        assert_eq!(put(&mut s, "H9", "=PERCENTOF(C2:C3,C2:C6)"), "0.5357142857");
+        assert_eq!(put(&mut s, "H10", "=PERCENTOF(C2,C2:C6)"), "0.3571428571");
+        // LAMBDA / unknown aggregators refuse honestly.
+        assert_eq!(
+            put(&mut s, "H11", "=GROUPBY(A2:A6,C2:C6,LAMBDA(x,SUM(x)))"),
+            "#VALUE!"
+        );
+        assert_eq!(put(&mut s, "H12", "=GROUPBY(A2:A6,C2:C6,NOPE)"), "#VALUE!");
+        // Mismatched heights refuse.
+        assert_eq!(put(&mut s, "H13", "=GROUPBY(A2:A6,C2:C3,SUM)"), "#VALUE!");
+    }
+
+    #[test]
     fn textbefore_broadcasts_over_text_array() {
         let mut s = Sheet::new("Sheet1");
         s.set(CellAddr::parse("A1").unwrap(), "red-blue");
@@ -18232,5 +19398,297 @@ mod tests {
             ("=TEXT(TRUE,\"0\")", txt("TRUE")),
             ("=TEXT(1/0,\"0\")", err("#DIV/0!")),
         ]);
+    }
+    #[test]
+    fn let_lambda_basics_closures_and_recursion() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        for (a, v) in [("A1", "1"), ("A2", "2"), ("A3", "3")] {
+            s.set(addr(a), v);
+        }
+        // LET: sequential bindings, shadowing, array and
+        // error values bound (not propagated when unused or
+        // caught), invalid names/arity refused.
+        assert_eq!(put(&mut s, "H1", "=LET(x,5,x*2)"), "10");
+        assert_eq!(put(&mut s, "H2", "=LET(x,5,y,x+1,y*2)"), "12");
+        assert_eq!(put(&mut s, "H3", "=LET(x,1,x,x+1,x)"), "2");
+        assert_eq!(put(&mut s, "H4", "=LET(x,A1:A3,SUM(x))"), "6");
+        assert_eq!(put(&mut s, "H5", "=LET(x,1/0,IFERROR(x,9))"), "9");
+        assert_eq!(put(&mut s, "H6", "=LET(x,1/0,5)"), "5");
+        assert_eq!(put(&mut s, "H7", "=LET(A1,1,A1)"), "#VALUE!");
+        assert_eq!(put(&mut s, "H8", "=LET(x,1)"), "#VALUE!");
+        assert_eq!(put(&mut s, "H9", "=LET(1,2,3)"), "#VALUE!");
+        assert_eq!(put(&mut s, "H10", "=LET(x,{1,2;3,4},INDEX(x,2,2))"), "4");
+        assert_eq!(put(&mut s, "H11", "=ROWS(LET(x,A1:B3,x))"), "3");
+        // A LET-bound name shadows a defined name of the
+        // same spelling inside the LET only.
+        s.define_name("Rate", addr("A1"), addr("A1")).unwrap();
+        assert_eq!(put(&mut s, "H12", "=LET(Rate,7,Rate)"), "7");
+        assert_eq!(put(&mut s, "H13", "=Rate"), "1");
+        // LAMBDA invocation, closures, currying, branch
+        // selection returning a lambda, uncalled #CALC!.
+        assert_eq!(put(&mut s, "I1", "=LAMBDA(x,x+1)(5)"), "6");
+        assert_eq!(put(&mut s, "I2", "=LAMBDA(x,y,x+y)(2,3)"), "5");
+        assert_eq!(put(&mut s, "I3", "=LAMBDA(42)()"), "42");
+        assert_eq!(put(&mut s, "I4", "=LAMBDA(x,x+1)"), "#CALC!");
+        assert_eq!(put(&mut s, "I5", "=LAMBDA(x,x+1)()"), "#VALUE!");
+        assert_eq!(put(&mut s, "I6", "=LAMBDA(x,x+1)(1,2)"), "#VALUE!");
+        assert_eq!(put(&mut s, "I7", "=(5)(1)"), "#VALUE!");
+        assert_eq!(put(&mut s, "I8", "=LET(f,LAMBDA(x,x*3),f(4))"), "12");
+        assert_eq!(put(&mut s, "I9", "=LET(y,10,f,LAMBDA(x,x+y),f(5))"), "15");
+        assert_eq!(put(&mut s, "I10", "=LAMBDA(x,LAMBDA(y,x+y))(3)(4)"), "7");
+        assert_eq!(
+            put(&mut s, "I11", "=IF(TRUE,LAMBDA(x,x+1),LAMBDA(x,x-1))(5)"),
+            "6"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "I12",
+                "=LET(f,IF(FALSE,LAMBDA(x,0),LAMBDA(x,x*2)),f(21))"
+            ),
+            "42"
+        );
+        // Inner parameters shadow outer bindings, and an
+        // inner LET value still sees the outer binding.
+        assert_eq!(
+            put(&mut s, "I13", "=LET(x,100,f,LAMBDA(x,x+1),f(1)+x)"),
+            "102"
+        );
+        assert_eq!(put(&mut s, "I14", "=LET(x,3,LET(x,x+1,x*10))"), "40");
+        // Optional parameters and ISOMITTED.
+        assert_eq!(
+            put(&mut s, "J1", "=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5)"),
+            "5"
+        );
+        assert_eq!(
+            put(&mut s, "J2", "=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5,7)"),
+            "12"
+        );
+        assert_eq!(put(&mut s, "J3", "=LAMBDA([x],ISOMITTED(x))()"), "TRUE");
+        assert_eq!(put(&mut s, "J4", "=LAMBDA([x],ISOMITTED(x))(3)"), "FALSE");
+        assert_eq!(put(&mut s, "J5", "=ISOMITTED(x)"), "#VALUE!");
+        assert_eq!(put(&mut s, "J6", "=LAMBDA([x],y,x+y)(1,2)"), "#VALUE!");
+        assert_eq!(put(&mut s, "J7", "=LAMBDA(x,x,x)(1,2)"), "#VALUE!");
+        assert_eq!(put(&mut s, "J8", "=LAMBDA(a1,a1+1)(1)"), "#VALUE!");
+        assert_eq!(put(&mut s, "J9", "=[x]"), "#VALUE!");
+        // Recursive LET-bound lambdas, and hostile recursion
+        // refused by the depth/total-call caps, never a hang.
+        assert_eq!(
+            put(
+                &mut s,
+                "K1",
+                "=LET(fact,LAMBDA(n,IF(n<=1,1,n*fact(n-1))),fact(6))"
+            ),
+            "720"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "K2",
+                "=LET(f,LAMBDA(n,IF(n<2,n,f(n-1)+f(n-2))),f(10))"
+            ),
+            "55"
+        );
+        assert_eq!(
+            put(&mut s, "K3", "=LAMBDA(x,x(x))(LAMBDA(x,x(x)))"),
+            "#NUM!"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "K4",
+                "=LET(f,LAMBDA(n,IF(n<=0,0,f(n-1)+1)),f(1000))"
+            ),
+            "#NUM!"
+        );
+        // LET returning an array spills; aggregates flatten it.
+        s.set(addr("D1"), "=LET(x,A1:A3,x*10)");
+        assert_eq!(s.display(addr("D1")), "10");
+        assert_eq!(s.display(addr("D3")), "30");
+        assert!(s.is_spill_ghost(addr("D2")));
+        assert_eq!(put(&mut s, "K5", "=SUM(LET(x,A1:A3,x*10))"), "60");
+        assert_eq!(put(&mut s, "K6", "=SUM(D1#)"), "60");
+    }
+
+    #[test]
+    fn map_reduce_scan_byrow_bycol_makearray_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        for (a, v) in [
+            ("A1", "1"),
+            ("A2", "2"),
+            ("A3", "3"),
+            ("B1", "10"),
+            ("B2", "20"),
+            ("B3", "30"),
+            ("A5", "1"),
+            ("B5", "2"),
+            ("A6", "3"),
+            ("B6", "4"),
+        ] {
+            s.set(addr(a), v);
+        }
+        // MAP one and several arrays; shape/parameter/lambda
+        // mismatches refuse whole; an element error is an
+        // error cell inside a landed spill.
+        s.set(addr("D1"), "=MAP(A1:A3,LAMBDA(x,x*x))");
+        assert_eq!(s.display(addr("D1")), "1");
+        assert_eq!(s.display(addr("D2")), "4");
+        assert_eq!(s.display(addr("D3")), "9");
+        s.set(addr("E1"), "=MAP(A1:A3,B1:B3,LAMBDA(a,b,a+b))");
+        assert_eq!(s.display(addr("E1")), "11");
+        assert_eq!(s.display(addr("E3")), "33");
+        assert_eq!(
+            put(&mut s, "H1", "=MAP(A1:A3,B1:B2,LAMBDA(a,b,a+b))"),
+            "#VALUE!"
+        );
+        assert_eq!(put(&mut s, "H2", "=MAP(A1:A3,LAMBDA(a,b,a+b))"), "#VALUE!");
+        assert_eq!(put(&mut s, "H3", "=MAP(A1:A3,5)"), "#VALUE!");
+        s.set(addr("F8"), "=MAP({1,0,2},LAMBDA(x,10/x))");
+        assert_eq!(s.display(addr("F8")), "10");
+        assert_eq!(s.display(addr("G8")), "#DIV/0!");
+        assert_eq!(s.display(addr("H8")), "5");
+        // LET-bound lambda as the MAP callable; blanks read
+        // as 0 through the lambda, as in Excel.
+        assert_eq!(
+            put(&mut s, "H4", "=SUM(LET(f,LAMBDA(x,x+100),MAP(A1:A3,f)))"),
+            "306"
+        );
+        assert_eq!(put(&mut s, "H5", "=SUM(MAP(A1:A4,LAMBDA(x,x+1)))"), "10");
+        assert_eq!(put(&mut s, "H6", "=SUM(MAP(A1:A3,LAMBDA(x,x*x)))"), "14");
+        // BYROW spills a column of row results, BYCOL a row
+        // of column results; an array result is a #CALC! cell.
+        s.set(addr("D5"), "=BYROW(A5:B6,LAMBDA(rw,SUM(rw)))");
+        assert_eq!(s.display(addr("D5")), "3");
+        assert_eq!(s.display(addr("D6")), "7");
+        s.set(addr("E5"), "=BYCOL(A5:B6,LAMBDA(cl,SUM(cl)))");
+        assert_eq!(s.display(addr("E5")), "4");
+        assert_eq!(s.display(addr("F5")), "6");
+        s.set(addr("D8"), "=BYROW(A5:B6,LAMBDA(rw,rw))");
+        assert_eq!(s.display(addr("D8")), "#CALC!");
+        assert_eq!(put(&mut s, "H7", "=BYROW(A5:B6,LAMBDA(a,b,a))"), "#VALUE!");
+        // MAKEARRAY 1-based (row,column), truncation, caps.
+        s.set(addr("D10"), "=MAKEARRAY(2,3,LAMBDA(rw,cl,rw*10+cl))");
+        assert_eq!(s.display(addr("D10")), "11");
+        assert_eq!(s.display(addr("F11")), "23");
+        assert_eq!(
+            put(&mut s, "H11", "=MAKEARRAY(0,3,LAMBDA(rw,cl,rw))"),
+            "#VALUE!"
+        );
+        assert_eq!(
+            put(&mut s, "H9", "=SUM(MAKEARRAY(2.9,1,LAMBDA(rw,cl,rw)))"),
+            "3"
+        );
+        assert_eq!(
+            put(&mut s, "H10", "=MAKEARRAY(100000,100000,LAMBDA(rw,cl,rw))"),
+            "#VALUE!"
+        );
+        // REDUCE with and without an initial value, array
+        // accumulator, error recovery through the lambda.
+        assert_eq!(put(&mut s, "I1", "=REDUCE(0,A1:A3,LAMBDA(a,v,a+v))"), "6");
+        assert_eq!(put(&mut s, "I2", "=REDUCE(A1:A3,LAMBDA(a,v,a+v))"), "6");
+        assert_eq!(put(&mut s, "I3", "=REDUCE(,A1:A3,LAMBDA(a,v,a+v))"), "6");
+        assert_eq!(put(&mut s, "I4", "=REDUCE(1,A1:A3,LAMBDA(a,v,a*v))"), "6");
+        assert_eq!(
+            put(
+                &mut s,
+                "I5",
+                "=SUM(REDUCE({0},A1:A3,LAMBDA(a,v,VSTACK(a,v*2))))"
+            ),
+            "12"
+        );
+        assert_eq!(
+            put(
+                &mut s,
+                "I6",
+                "=REDUCE(0,{1,0,2},LAMBDA(a,v,IFERROR(a+10/v,a)))"
+            ),
+            "15"
+        );
+        assert_eq!(put(&mut s, "I7", "=REDUCE(0,A1:A3,LAMBDA(a,a))"), "#VALUE!");
+        // SCAN running totals, omitted initial, 2-D shape.
+        s.set(addr("J1"), "=SCAN(0,A1:A3,LAMBDA(a,v,a+v))");
+        assert_eq!(s.display(addr("J1")), "1");
+        assert_eq!(s.display(addr("J2")), "3");
+        assert_eq!(s.display(addr("J3")), "6");
+        s.set(addr("K1"), "=SCAN(A1:A3,LAMBDA(a,v,a+v))");
+        assert_eq!(s.display(addr("K1")), "1");
+        assert_eq!(s.display(addr("K3")), "6");
+        s.set(addr("J5"), "=SCAN(0,A5:B6,LAMBDA(a,v,a+v))");
+        assert_eq!(s.display(addr("J5")), "1");
+        assert_eq!(s.display(addr("K5")), "3");
+        assert_eq!(s.display(addr("J6")), "6");
+        assert_eq!(s.display(addr("K6")), "10");
+        // Composition across the family.
+        assert_eq!(
+            put(
+                &mut s,
+                "I8",
+                "=LET(data,A1:A3,REDUCE(0,MAP(data,LAMBDA(x,x*2)),LAMBDA(a,v,a+v)))"
+            ),
+            "12"
+        );
+        // An obstructed MAP spill is #SPILL!, like any spill.
+        let mut blocked = Sheet::new("b");
+        blocked.set(addr("A1"), "1");
+        blocked.set(addr("A2"), "2");
+        blocked.set(addr("C2"), "stored");
+        blocked.set(addr("C1"), "=MAP(A1:A2,LAMBDA(x,x+1))");
+        assert_eq!(blocked.display(addr("C1")), "#SPILL!");
+    }
+
+    #[test]
+    fn lambda_family_seeded_and_hostile() {
+        // Seeded values: MAP/REDUCE/SCAN agree with the
+        // plain arithmetic over the same numbers.
+        let mut state = 0x1234_5678u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % 50) as i64 - 25
+        };
+        let values: Vec<i64> = (0..40).map(|_| next()).collect();
+        let mut s = Sheet::new("t");
+        for (i, v) in values.iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), v.to_string());
+        }
+        let sum: i64 = values.iter().sum();
+        let squares: i64 = values.iter().map(|v| v * v).sum();
+        s.set(addr("C1"), "=SUM(MAP(A1:A40,LAMBDA(x,x*x)))");
+        assert_eq!(s.display(addr("C1")), squares.to_string());
+        s.set(addr("C2"), "=REDUCE(0,A1:A40,LAMBDA(a,v,a+v))");
+        assert_eq!(s.display(addr("C2")), sum.to_string());
+        s.set(addr("C3"), "=INDEX(SCAN(0,A1:A40,LAMBDA(a,v,a+v)),40)");
+        assert_eq!(s.display(addr("C3")), sum.to_string());
+        s.set(addr("C4"), "=SUM(MAP(SEQUENCE(400),LAMBDA(x,x)))");
+        assert_eq!(s.display(addr("C4")), "80200");
+        // LET pair cap: 126 pairs evaluate, 127 refuse.
+        let let_formula = |pairs: usize| {
+            let mut f = String::from("=LET(var_1,1");
+            for i in 2..=pairs {
+                f.push_str(&format!(",var_{i},var_{}+1", i - 1));
+            }
+            f.push_str(&format!(",var_{pairs})"));
+            f
+        };
+        s.set(addr("C5"), let_formula(126));
+        assert_eq!(s.display(addr("C5")), "126");
+        s.set(addr("C6"), let_formula(127));
+        assert_eq!(s.display(addr("C6")), "#VALUE!");
+        // Exponential recursion hits the total-call cap
+        // (#NUM!) instead of hanging the recalc.
+        s.set(
+            addr("C7"),
+            "=LET(f,LAMBDA(n,IF(n<2,n,f(n-1)+f(n-2))),f(30))",
+        );
+        assert_eq!(s.display(addr("C7")), "#NUM!");
     }
 }

@@ -88,11 +88,28 @@ what is real today; this file is the owed list.
   reload; HEAD responses update/remove the stored GET entry
   without creating one; cache-entry disk format v2 tail
   (v1 entries still load, fields re-derived from headers).
-  Still owed: multi-variant `Vary` secondary keys (non-
-  Accept-Encoding Vary is not stored), background (async)
-  stale-while-revalidate revalidation, `Age` header
-  synthesis on cache hits (stored `Age` is replayed as-is),
-  and real-Windows proof of the whole network path (TLS
+  Multi-variant `Vary` + `Age` synthesis (2026-12-22):
+  several stored responses per URI selected by the stored
+  selecting request-header values (RFC 9111 4.1; engine
+  passes the effective headers as sent -- Accept by kind,
+  Accept-Language, Origin/Referer, custom fields -- while
+  Cookie/Authorization never enter the cache layer), most
+  recent suitable variant wins, per-variant
+  freshness/revalidation/HEAD/no-store/authorized-reuse,
+  unsafe-method invalidation drops every variant, caps of
+  8 variants/URI, 16 selecting fields, 1 KiB selecting
+  values (labeled), `Vary: *` and credential-field `Vary`
+  (`Cookie`/`Authorization`) never stored and purge the
+  URI's variants fail-closed, disk format v3 tail records
+  the secondary key (v1/v2 entries load; a recorded key
+  that does not match the stored `Vary` header, a
+  credential key, or trailing junk refuses the entry;
+  non-varying entries keep their legacy file name), and
+  served entries carry a synthesized `Age` (corrected
+  initial age + resident time) instead of replaying the
+  stored value. Still owed: background (async)
+  stale-while-revalidate revalidation, and real-Windows
+  proof of the whole network path (TLS
   root-store fix landed earlier is still not
   real-Windows-proven).
 - WebSocket protocol model landed (2026-12-22,
@@ -239,16 +256,79 @@ what is real today; this file is the owed list.
   allowAllRequests grants), permission-gated matched-rule
   feedback, content-script/web-accessible/`chrome-extension://`
   queries, and bounded persistence that re-validates on
-  load. Still owed: everything that makes an extension run
+  load. The compiled rule index landed on top of the
+  registry (2026-12-22, `CompiledRuleIndex` in
+  `src/declarative_net.rs`): every pool (enabled static,
+  dynamic, session) is bucketed by positive
+  `requestDomains`, by a required literal substring of its
+  `urlFilter`/`regexFilter` in an Aho-Corasick automaton, or
+  always-checked when neither discriminates (no filter,
+  sub-3-char literal, regex with no provably required
+  literal, index-cap overflow); evaluation narrows to a
+  candidate superset in original pool order and still runs
+  the full condition check on each candidate, so decisions,
+  suppressed reporting, and truncation are identical to the
+  linear scan (differentially tested, seeded + hostile;
+  30,000-rule pools narrow to a handful of candidates). A
+  pool mutated behind its index is fingerprint-detected and
+  re-indexed on next evaluation. Still owed: everything
+  that makes an extension run
+  load. Per-extension storage isolation landed on top of
+  the registry (2026-12-22, `src/extension_storage.rs`):
+  the `chrome.storage` model -- local/sync/session/managed
+  areas keyed by validated extension ID (one extension can
+  never read, overwrite, exhaust, or enumerate another's
+  data), Chrome quotas (local/session 10 MiB, sync 100 KiB
+  / 8 KiB per item / 512 items) and sync write-rate limits
+  (120/minute, 1800/hour), all-or-nothing batches with
+  `onChanged`-shaped change records, `get` defaults /
+  `getKeys` / `getBytesInUse`, managed read-only policy
+  area, session memory-only with trusted-context access
+  levels, `storage`/`unlimitedStorage` permission gating,
+  and bounded persistence re-validated on load (session
+  data and the sync write-rate log excluded; sync is
+  stored locally, no account-sync transport). Still owed:
+  everything that makes an extension run
   -- content-script injection, background service-worker
-  hosting, the `chrome.*`/`browser.*` API surface,
-  options/popup/action UI, update checks, per-extension
-  storage isolation, an install/consent UI driving the
+  hosting, the `chrome.*`/`browser.*` API surface
+  (including dispatching it into the storage model),
+  options/popup/action UI, update checks, an
+  install/consent UI driving the
   registry, wiring registry decisions into the live fetch
   path (evaluation returns a decision; nothing is blocked
+  or rewritten yet), and `_metadata/` verified-contents proof
+  checking (inventoried with a warning today). Inspecting,
+  load. The update-check model landed beside the registry
+  (2026-12-22, `src/extension_update.rs`): manifest
+  `update_url` check planning (single + batched `x=id...`
+  request URLs, https-only with a local-http development
+  exception, credential/fragment/backslash/pre-existing-`x=`
+  refusal), a strict bounded `gupdate` XML manifest parser
+  (DOCTYPE/CDATA/processing-instruction/unknown-entity/
+  duplicate-attribute/duplicate-appid refusal, invalid
+  appids skipped and counted), the offer decision engine
+  (equal/downgrade refusal, `codebase` re-validated,
+  `hash_sha256`/`size` validated and size capped by the
+  package cap, `prodversionmin` deferral, downloaded-package
+  verification against the offer), and check scheduling
+  (periodic interval with deterministic jitter, exponential
+  failure backoff, manual-check throttling, declined-version
+  suppression, bounded persistence re-validated on load).
+  Still owed: everything that makes an extension run
+  hosting, the `chrome.*`/`browser.*` API surface,
+  options/popup/action UI, per-extension
+  storage isolation, an install/consent UI driving the
   or rewritten yet), a compiled rule index (evaluation is a
   linear scan), and `_metadata/` verified-contents proof
-  checking (inventoried with a warning today). Inspecting,
+  checking (inventoried with a warning today). The
+  update-check model likewise decides only: nothing fetches
+  the planned request, downloads a `codebase`, or installs
+  an offer yet (that wiring, a store/Omaha-protocol-3
+  client for extensions without an `update_url`, the
+  `chrome.runtime.requestUpdateCheck` JS surface, and
+  rollback/differential updates are still owed; interval,
+  backoff and manual-throttle constants are labeled subset
+  choices, not Chrome-exact). Inspecting,
   unpacking, or registering a package executes nothing. The
   declarativeNetRequest static-ruleset model landed on top
   of the manifest model (2026-12-22,

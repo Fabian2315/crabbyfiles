@@ -48,8 +48,9 @@ pub use opplan::{
     GPT_MAX_NAME_UTF16_UNITS, MBR_MAX_ADDRESSABLE_SECTORS, MBR_MAX_PRIMARY_PARTITIONS,
 };
 pub use table::{
-    guid_string, parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs,
-    FstabEntry, PartitionTable, TablePartition,
+    guid_string, label, label_filled, next_locale, normalize_locale, parse_fstab,
+    parse_partition_table, probe_partition_table, read_fstab, DiskPrefs, FstabEntry,
+    PartitionTable, TablePartition, LABEL_KEYS, LOCALES,
 };
 
 pub use analytics::{
@@ -3014,7 +3015,8 @@ Usage: crabby-diskmgr [--theme light|dark|glass] [--render out.png]
   --json           Print the semantic snapshot as JSON and exit
   --actions <id>   Print actions + permissions for a disk, partition
                    or mount point as JSON and exit
-  --locale <code>  en/fr/de/es label locale (persisted; GUI chrome wiring owed)
+  --locale <code>  en/fr/de/es GUI chrome locale (persisted; the header
+                   language button cycles it live)
   --table <path>   Read-only GPT/MBR partition-table probe, exit
   --fstab          Print parsed /etc/fstab entries, exit
   --help           This text

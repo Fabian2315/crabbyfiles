@@ -17646,12 +17646,79 @@ fn fetch_http_via_ctx(
         && request.body.is_empty()
         && !request.has_range()
         && !has_conditional;
+    // Effective request headers as they will go on the wire
+    // (defaults + sanitized custom), computed before the cache
+    // decision so multi-variant `Vary` selection and storage
+    // key on the real selecting values (Accept by kind,
+    // Accept-Language, Origin/Referer, custom fields).
+    // Credentials never enter the cache layer: Cookie is not
+    // computed here and Authorization is filtered out, matching
+    // netstate's refusal to key variants by either.
+    let host_header = match parsed.port {
+        Some(p) => format!("{}:{p}", parsed.host),
+        None => parsed.host.clone(),
+    };
+    let accept = match kind {
+        FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+        FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
+        FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
+        FetchKind::FetchApi => "*/*",
+    };
+    let custom = sanitized_custom_headers(&request.headers);
+    let origin_value = request
+        .origin
+        .as_ref()
+        .filter(|origin| !origin.contains(['\r', '\n', '\0', ' ']));
+    let referrer_value = {
+        let referrer_source = match &request.referrer_url {
+            Some(explicit) if explicit.is_empty() => None,
+            Some(explicit) => Some(explicit.as_str()),
+            None => ctx.referrer_url.as_deref().or(ctx.client_url.as_deref()),
+        };
+        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
+        referrer_source.and_then(|source| referrer_header(policy, source, url))
+    };
+    let effective_headers: Vec<(String, String)> = {
+        let mut out: Vec<(String, String)> = vec![
+            ("Host".into(), host_header.clone()),
+            (
+                "User-Agent".into(),
+                "CrabbyBrowser/0.1 (pure Rust engine; JS subset)".into(),
+            ),
+        ];
+        if !custom.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            out.push(("Accept".into(), accept.into()));
+        }
+        out.push(("Accept-Encoding".into(), "gzip, deflate".into()));
+        out.push(("Accept-Language".into(), "en".into()));
+        if let Some(origin) = origin_value {
+            out.push(("Origin".into(), origin.clone()));
+        }
+        if let Some(referrer) = &referrer_value {
+            out.push(("Referer".into(), referrer.clone()));
+        }
+        for (name, value) in &custom {
+            if name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("cookie")
+            {
+                continue;
+            }
+            out.push((name.clone(), value.clone()));
+        }
+        out
+    };
     let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
     if cache_eligible {
         use crate::netstate::CacheDecision;
-        let decision = lock_net()
-            .cache
-            .decide(url, now, request.cache, &directives, authorized);
+        let decision = lock_net().cache.decide_for_request(
+            url,
+            now,
+            request.cache,
+            &directives,
+            authorized,
+            &effective_headers,
+        );
         match decision {
             CacheDecision::Serve {
                 entry,
@@ -17727,10 +17794,6 @@ fn fetch_http_via_ctx(
         path.push('?');
         path.push_str(q);
     }
-    let host_header = match parsed.port {
-        Some(p) => format!("{}:{p}", parsed.host),
-        None => parsed.host.clone(),
-    };
     let target = if !secure && proxy.is_some() {
         url.to_string() // absolute-form for HTTP proxies
     } else {
@@ -17743,12 +17806,6 @@ fn fetch_http_via_ctx(
             .map(|a| format!("Proxy-Authorization: {a}\r\n"))
             .unwrap_or_default(),
         _ => String::new(),
-    };
-    let accept = match kind {
-        FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
-        FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
-        FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
-        FetchKind::FetchApi => "*/*",
     };
     // Credentials mode: `omit` never sends cookies;
     // `same-origin` withholds them cross-origin (compared
@@ -17774,7 +17831,6 @@ fn fetch_http_via_ctx(
         );
         state.cookies.cookie_header(url, &cookie_ctx, now)
     };
-    let custom = sanitized_custom_headers(&request.headers);
     let mut head = format!(
         "{} {target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth}\
          User-Agent: CrabbyBrowser/0.1 (pure Rust engine; JS subset)\r\n",
@@ -17784,12 +17840,11 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("Accept: {accept}\r\n"));
     }
     head.push_str("Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n");
-    if let Some(origin) = &request.origin {
+    if let Some(origin) = origin_value {
         // Origin values are engine-serialized; still refuse
-        // anything that could split the request head.
-        if !origin.contains(['\r', '\n', '\0', ' ']) {
-            head.push_str(&format!("Origin: {origin}\r\n"));
-        }
+        // anything that could split the request head (checked
+        // when origin_value was computed above).
+        head.push_str(&format!("Origin: {origin}\r\n"));
     }
     // Referer: explicit request referrer (fetch() init /
     // form document) wins, else the context's client or
@@ -17798,17 +17853,10 @@ fn fetch_http_via_ctx(
     // this hop's URL, so a redirect that downgrades or
     // crosses origins trims/strips exactly as a fresh
     // request would. `Referer` stays a forbidden custom
-    // header, so page script cannot forge it.
-    let referrer_source = match &request.referrer_url {
-        Some(explicit) if explicit.is_empty() => None,
-        Some(explicit) => Some(explicit.as_str()),
-        None => ctx.referrer_url.as_deref().or(ctx.client_url.as_deref()),
-    };
-    if let Some(source) = referrer_source {
-        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
-        if let Some(value) = referrer_header(policy, source, url) {
-            head.push_str(&format!("Referer: {value}\r\n"));
-        }
+    // header, so page script cannot forge it. (Computed
+    // above as referrer_value, shared with Vary selection.)
+    if let Some(value) = &referrer_value {
+        head.push_str(&format!("Referer: {value}\r\n"));
     }
     for (name, value) in &custom {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -17925,7 +17973,12 @@ fn fetch_http_via_ctx(
     }
 
     if response.status == 304 && stale_entry.is_some() {
-        if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
+        if let Some(entry) = lock_net().cache.revalidated_for_request(
+            url,
+            &response.headers,
+            now,
+            &effective_headers,
+        ) {
             let entry = if request.is_get() {
                 entry
             } else {
@@ -17970,13 +18023,14 @@ fn fetch_http_via_ctx(
                 {
                     if let Ok(decoded) = decode_response_body(&response) {
                         if decoded.len() <= MAX_BODY_BYTES {
-                            lock_net().cache.store(
+                            lock_net().cache.store_for_request(
                                 url,
                                 response.status,
                                 &response.headers,
                                 &decoded,
                                 now,
                                 authorized,
+                                &effective_headers,
                             );
                         }
                     }
@@ -18012,9 +18066,13 @@ fn fetch_http_via_ctx(
     if request.method.eq_ignore_ascii_case("HEAD") && may_store && !authorized {
         // HEAD updates/removes the stored GET entry; it never
         // creates one (no body to serve later).
-        lock_net()
-            .cache
-            .head_update(url, response.status, &response.headers, now);
+        lock_net().cache.head_update_for_request(
+            url,
+            response.status,
+            &response.headers,
+            now,
+            &effective_headers,
+        );
     }
     if request.is_get()
         && may_store
@@ -18025,13 +18083,14 @@ fn fetch_http_via_ctx(
     {
         // Store the decoded body; netstate strips Set-Cookie and
         // Content-Encoding so a cache hit never replays either.
-        lock_net().cache.store(
+        lock_net().cache.store_for_request(
             url,
             response.status,
             &response.headers,
             &response_body,
             now,
             authorized,
+            &effective_headers,
         );
     } else if !request.is_get_or_head() && (200..400).contains(&response.status) {
         // Non-error unsafe method invalidates the target URI

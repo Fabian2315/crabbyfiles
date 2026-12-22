@@ -342,7 +342,11 @@ Real today:
   forms, Expires, Age/Date corrected-age, Last-Modified heuristic
   freshness capped at 24h, ETag/Last-Modified revalidation with
   304 reuse, cacheable statuses beyond 200 incl. permanent
-  redirects followed from cache, Vary handling, RFC 5861
+  redirects followed from cache, multi-variant `Vary`
+  secondary keys (per-language/encoding variants selected by
+  the effective request headers as sent; `Vary: *` and
+  credential-field `Vary` refused fail-closed) with
+  synthesized `Age` on hits, RFC 5861
   stale-while-revalidate/stale-if-error, request Cache-Control
   and fetch() cache modes, authorized GETs served/stored only
   under the RFC 9111 section 3.5 exceptions, HEAD cache
@@ -432,6 +436,34 @@ Real today:
   bounded persistence re-validated on load. Decides only:
   no runtime executes extension code and decisions are not
   yet wired into the live fetch path (see GAPS.md).
+- **Per-extension storage isolation**
+  (`src/extension_storage.rs`): the `chrome.storage` model
+  -- local/sync/session/managed areas isolated by
+  validated extension ID, Chrome quotas and sync
+  write-rate limits, all-or-nothing batches with
+  `onChanged`-shaped change records, `get` defaults /
+  `getKeys` / `getBytesInUse`, managed read-only policy,
+  session memory-only with trusted-context access levels,
+  `storage`/`unlimitedStorage` gating, bounded persistence
+  re-validated on load. Model only: no `chrome.*` dispatch
+  yet and sync data stays local (see GAPS.md).
+- **Extension update-check model**
+  (`src/extension_update.rs`): manifest `update_url` check
+  planning (single + batched Chrome `x=id...` request URLs;
+  https-only, local-http development exception, credential/
+  fragment/backslash refusal), a strict bounded `gupdate`
+  XML update-manifest parser (DOCTYPE/CDATA/unknown-entity/
+  duplicate refusal, invalid appids skipped and counted),
+  the offer decision engine (equal/downgrade refusal,
+  `codebase`/`hash_sha256`/`size` validation,
+  `prodversionmin` deferral, downloaded-package verification
+  against the offer), and check scheduling (periodic
+  interval with deterministic jitter, exponential failure
+  backoff, manual-check throttling, declined-version
+  suppression, bounded persistence re-validated on load).
+  Decides only: nothing fetches, downloads, or installs an
+  offer yet, and there is no store client or
+  `chrome.runtime.requestUpdateCheck` surface (see GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -440,10 +472,15 @@ Real today:
   allowAllRequests/upgradeScheme/redirect/modifyHeaders
   actions, domain/initiator/method/tab/resource-type
   conditions, priority + action-precedence evaluation with
-  redirect resolution. The registry above owns dynamic/
-  session pools and cross-extension evaluation; still not
-  wired into the live network stack and no compiled index
-  yet (see GAPS.md).
+  redirect resolution, through a compiled rule index
+  (`CompiledRuleIndex`: `requestDomains` buckets, an
+  Aho-Corasick automaton over required `urlFilter`/
+  `regexFilter` literals, always-checked fallback; candidate
+  narrowing only, full condition check per candidate,
+  fingerprint refresh if a pool mutates behind its index).
+  The registry above owns dynamic/session pools and
+  cross-extension evaluation; still not wired into the live
+  network stack (see GAPS.md).
 - **Cross-origin isolation + embedding policies**
   (`src/transport_security.rs`, with HSTS/Referrer-Policy/
   nosniff): COOP/COEP parsed from the document response,
@@ -608,8 +645,15 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   registry: consent-gated install/update, grants, DNR
   dynamic/session rules, cross-extension evaluation,
   persistence.
+- `src/extension_storage.rs` -- per-extension
+  `chrome.storage` model: local/sync/session/managed
+  isolation, quotas, write-rate limits, persistence.
+- `src/extension_update.rs` -- extension update-check
+  model: `update_url` planning, `gupdate` XML parsing,
+  offer decisions, check scheduling/backoff, persistence.
 - `src/declarative_net.rs` -- declarativeNetRequest static
-  ruleset parse/validate + request evaluation model.
+  ruleset parse/validate, compiled rule index, request
+  evaluation model.
 - `src/transport_security.rs` -- HSTS, Referrer-Policy,
   nosniff, COOP/COEP/CORP, Permissions-Policy,
   X-Frame-Options.

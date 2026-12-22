@@ -1074,3 +1074,61 @@ groups, possessive quantifiers as greedy, forward named
 backreferences refused, Excel/LibreOffice recalculation of
 the spellings and edge semantics unverified (testing
 backlog), no GUI function-picker entry.
+
+Leap-50 closed (chief lane 4, 2026-12-22): Sheets
+`GROUPBY`/`PIVOTBY` as real evaluated spill functions
+(previously absent: no evaluation and no
+`_xlfn.`/`COM.MICROSOFT.*` spellings, so Excel grouping
+formulas imported as dead names), plus standalone
+`PERCENTOF`. New `src/groupby.rs`: multi-level row/column
+fields, eta aggregators (`SUM`/`AVERAGE`/`COUNT`/`COUNTA`/
+`MAX`/`MIN`/`PRODUCT`/`MEDIAN`/`MODE.SNGL`/`STDEV.S`/
+`STDEV.P`/`VAR.S`/`VAR.P`/`PERCENTOF`, single or
+`HSTACK(...)` of several), `field_headers` 0/1/2/3 plus
+automatic detection, `total_depth` grand/subtotals with
+negative totals-first placement, scalar and vector
+`sort_order`, `filter_array`, GROUPBY `field_relationship`
+(hierarchy/table), PIVOTBY omitted `col_fields` and
+`relative_to` 0-4 PERCENTOF bases. Totals aggregate the
+underlying records, empty PIVOTBY intersections are blank,
+blank group keys count as `0`, text keys compare
+case-insensitively. Still open: a `LAMBDA(...)` or
+`VSTACK(...)` aggregator is refused `#VALUE!` (LAMBDA
+aggregators not wired into GROUPBY/PIVOTBY yet, never a
+silent wrong result);
+exact Excel header-row layout for multi-aggregation
+PIVOTBY, automatic-mode corner cases and eta-name storage
+in XLSX/ODS are unverified against real Excel/LibreOffice
+(testing backlog); no GUI function-picker entry.
+`LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/`BYROW`/`BYCOL`/
+`MAKEARRAY`/`ISOMITTED` as real evaluated functions
+(previously absent: no evaluation, no spill registration,
+no `_xlfn.`/`COM.MICROSOFT.*` spellings, so modern Excel
+LET/LAMBDA formulas imported as dead names). Closure by
+substitution: LET binds sequentially (scalar/array/LAMBDA
+values, shadowing of outer bindings and defined names,
+error values bound so `IFERROR` catches them and an
+unused error binding does not poison the result, 126-pair
+cap); LAMBDA invocation is postfix (`LAMBDA(x,x+1)(5)`,
+bound-variable `f(5)`), with captured bindings, optional
+`[x]` parameters + `ISOMITTED`, currying, branch-selected
+lambdas, and recursive LET-bound lambdas (self-reference
+marker substituted per invocation) under nested-depth
+96 / total-call 2,000,000 caps refusing `#NUM!`. MAP
+takes several same-shape arrays, BYROW/BYCOL pass
+row/column slices, MAKEARRAY passes 1-based row/column,
+REDUCE folds row-major with scalar/array/LAMBDA
+accumulators (omitted initial seeds from the first
+element), SCAN spills the running accumulator in the
+array's shape; element errors are error cells in landed
+spills. Uncalled LAMBDA is `#CALC!`; wrong arity, shape
+mismatch, duplicate/cell-reference parameters and
+non-LAMBDA callables are `#VALUE!`. All nine carry
+`_xlfn.` in `.xlsx` and `COM.MICROSOFT.*` in `.ods` and
+strip back on import. Still open: defined-name (Name
+Manager) LAMBDAs cannot be stored (defined names are
+ranges here), bare eta function names (`MAP(a,SUM)`) are
+not callables, optional-parameter ODS spelling and
+Excel/LibreOffice recalculation of all spellings/edge
+semantics unverified (testing backlog), no GUI
+function-picker entry.

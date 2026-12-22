@@ -2602,6 +2602,175 @@ impl VacationConfig {
     }
 }
 
+/// Editable form model for the local vacation reply (the GUI
+/// surface Leap-7 left owed). Dates are whole UTC days typed
+/// as `YYYY-MM-DD` (empty = unbounded); saving rewrites the
+/// window to UTC midnights, which the dialog notice states.
+/// `days` is the RFC 5230 `:days` suppression window as text;
+/// `addresses` is the `:addresses` list as comma/semicolon/
+/// newline-separated text. Conversion is strict: impossible
+/// calendar dates (2026-02-29), out-of-range days, and
+/// unusable addresses are refused by name, never clamped.
+/// A disabled form may save with an empty message (a draft
+/// for later); an enabled one must pass
+/// [`VacationConfig::validate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VacationForm {
+    pub enabled: bool,
+    pub subject: String,
+    pub message: String,
+    pub from_date: String,
+    pub until_date: String,
+    pub days: String,
+    pub addresses: String,
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), the
+/// inverse of [`civil_from_days`]. Pure arithmetic, no deps.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// `YYYY-MM-DD` (UTC) for a unix time, `""` for 0 (unbounded).
+fn vacation_date_text(unix: i64) -> String {
+    if unix == 0 {
+        return String::new();
+    }
+    let (year, month, day) = civil_from_days(unix.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Strict `YYYY-MM-DD` to unix midnight UTC; empty is 0.
+/// Real-calendar check via round-trip, so 2026-02-29 and
+/// 2026-04-31 are refused rather than rolled over.
+fn vacation_date_unix(value: &str, label: &str) -> Result<i64, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    let shape_ok = parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    if !shape_ok {
+        return Err(format!(
+            "vacation {label} date {value:?} must be YYYY-MM-DD"
+        ));
+    }
+    let year: i64 = parts[0].parse().unwrap_or(0);
+    let month: u32 = parts[1].parse().unwrap_or(0);
+    let day: u32 = parts[2].parse().unwrap_or(0);
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!(
+            "vacation {label} date {value:?} is not a real calendar date"
+        ));
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return Err(format!(
+            "vacation {label} date {value:?} is not a real calendar date"
+        ));
+    }
+    Ok(days * 86_400)
+}
+
+impl VacationForm {
+    pub fn from_config(config: &VacationConfig) -> VacationForm {
+        VacationForm {
+            enabled: config.enabled,
+            subject: config.subject.clone().unwrap_or_default(),
+            message: config.message.clone(),
+            from_date: vacation_date_text(config.from_unix),
+            until_date: vacation_date_text(config.until_unix),
+            days: config.days.clamp(1, 365).to_string(),
+            addresses: config.addresses.join(", "),
+        }
+    }
+
+    pub fn to_config(&self) -> Result<VacationConfig, String> {
+        let days_text = self.days.trim();
+        let days: u32 = days_text.parse().map_err(|_| {
+            format!("vacation repeat window {days_text:?} must be a whole number of days")
+        })?;
+        if !(1..=365).contains(&days) {
+            return Err(format!(
+                "vacation repeat window {days} days is outside 1..=365"
+            ));
+        }
+        let mut addresses: Vec<String> = Vec::new();
+        for raw in self.addresses.split([',', ';', '\n']) {
+            let address = raw.trim().to_string();
+            if address.is_empty() {
+                continue;
+            }
+            if !addresses
+                .iter()
+                .any(|a: &String| a.eq_ignore_ascii_case(&address))
+            {
+                addresses.push(address);
+            }
+        }
+        let subject = self.subject.trim().to_string();
+        let config = VacationConfig {
+            enabled: self.enabled,
+            days,
+            subject: (!subject.is_empty()).then_some(subject),
+            message: self.message.clone(),
+            from_unix: vacation_date_unix(&self.from_date, "from")?,
+            until_unix: vacation_date_unix(&self.until_date, "until")?,
+            addresses,
+        };
+        // An enabled reply must be fireable as-is; a disabled
+        // draft may still be missing its message, but every
+        // other shape problem is refused now, not at fire time.
+        let problems: Vec<String> = config
+            .validate()
+            .into_iter()
+            .filter(|p| self.enabled || p != "vacation message is empty")
+            .collect();
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// One-line status for the dialog/status bar at `now_unix`.
+    pub fn summary(&self, now_unix: i64) -> String {
+        match self.to_config() {
+            Err(problem) => format!("Local vacation reply cannot be saved: {problem}"),
+            Ok(config) => match config.inactive_reason(now_unix) {
+                Some(reason) => format!("Local vacation reply saved; {reason}"),
+                None => format!(
+                    "Local vacation reply on: replies queue to the Outbox, at most once per sender every {} day(s)",
+                    config.days
+                ),
+            },
+        }
+    }
+}
+
 /// Outcome of one automatic-trigger pass. `queued` drafts are
 /// returned separately by [`run_vacation_trigger`]; this
 /// report names every decision so a host/GUI can show it.
@@ -4301,6 +4470,77 @@ mod tests {
             VacationConfig::deserialize("enabled\tyes\ndays\t99999\naddress\tnope\n\x00\t\x01");
         assert!(!junk.enabled && junk.days == 365 && junk.addresses.is_empty());
         assert!(!VacationConfig::default().validate().is_empty());
+    }
+
+    #[test]
+    fn vacation_form_round_trip_and_strict_refusals() {
+        // Whole-day UTC window round-trips through the form.
+        let cfg = VacationConfig {
+            enabled: true,
+            days: 14,
+            subject: Some("Away".into()),
+            message: "Back on Monday.".into(),
+            from_unix: vacation_date_unix("2026-12-24", "from").unwrap(),
+            until_unix: vacation_date_unix("2027-01-03", "until").unwrap(),
+            addresses: vec!["me@example.com".into(), "work@example.com".into()],
+        };
+        let form = VacationForm::from_config(&cfg);
+        assert_eq!(form.from_date, "2026-12-24");
+        assert_eq!(form.until_date, "2027-01-03");
+        assert_eq!(form.days, "14");
+        assert_eq!(form.to_config().unwrap(), cfg);
+        // Unbounded stays empty; leap day is real in 2028 only.
+        let mut open = VacationForm::from_config(&VacationConfig::default());
+        assert_eq!(open.from_date, "");
+        assert_eq!(open.until_date, "");
+        open.from_date = "2028-02-29".into();
+        assert!(open.to_config().is_ok(), "disabled draft saves");
+        open.from_date = "2026-02-29".into();
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("not a real calendar date"));
+        open.from_date = "2026-04-31".into();
+        assert!(open.to_config().is_err());
+        open.from_date = "24-12-2026".into();
+        assert!(open.to_config().unwrap_err().contains("YYYY-MM-DD"));
+        // Days refused by name, never clamped.
+        open.from_date.clear();
+        for bad in ["", "0", "366", "seven", "-3", "7.5"] {
+            open.days = bad.into();
+            assert!(open.to_config().is_err(), "days {bad:?} refused");
+        }
+        open.days = " 30 ".into();
+        assert_eq!(open.to_config().unwrap().days, 30);
+        // Addresses split, trim, dedupe case-insensitively.
+        open.addresses = "Me@Example.com, work@example.com; me@example.com\n".into();
+        assert_eq!(
+            open.to_config().unwrap().addresses,
+            vec!["Me@Example.com".to_string(), "work@example.com".into()]
+        );
+        open.addresses = "not-an-address".into();
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("not a usable address"));
+        // Enabled with an empty message is refused; the same
+        // form disabled saves as a draft, and summary says so.
+        open.addresses.clear();
+        open.enabled = true;
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("vacation message is empty"));
+        open.enabled = false;
+        assert!(open.to_config().is_ok());
+        assert!(open.summary(1_700_000_000).contains("disabled"));
+        // Window ending before it starts is refused enabled or not.
+        open.from_date = "2027-01-03".into();
+        open.until_date = "2026-12-24".into();
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("window ends before it starts"));
     }
 
     // ---- chief-1541 seeded depth: exact RFC 5228 grammar ----

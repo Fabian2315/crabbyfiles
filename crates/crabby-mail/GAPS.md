@@ -28,8 +28,14 @@ Known gaps / not proven:
   Leap-6), queue as real Outbox drafts, and record a
   persistent per-sender ledger; Leap-7 adds the automatic
   trigger (`VacationConfig` + `run_vacation_trigger`, bounded
-  idempotent passes queueing Outbox drafts; host calls it on
-  arrival, GUI surface owed) — but there is still no real-server
+  idempotent passes queueing Outbox drafts). Since 2026-12-22
+  the GUI surface is in: non-JMAP accounts edit the local
+  config in the vacation dialog (`VacationForm`, repeat
+  window + `:addresses`, whole-UTC-day window) and the GUI
+  host runs the trigger after a sync cycle lands new mail
+  (`MailStore::run_local_vacation_trigger`, persistent Outbox
+  queue entries, ledger-idempotent; no background daemon,
+  dialog screenshots owed) — but there is still no real-server
   (4190/STARTTLS socket) proof. PGP still absent.
 - Sender authentication (Leap-8): SPF/DKIM/DMARC verdicts are
   read from the receiving server's `Authentication-Results`
@@ -44,10 +50,17 @@ Known gaps / not proven:
   executor in `src/pop3.rs` (CAPA/STLS/APOP/SASL
   PLAIN/XOAUTH2/OAUTHBEARER, LIST/UIDL/TOP/RETR/DELE,
   delete-after-download opt-in only, credentials refused
-  on plaintext, mock-stream tests). Still owed: POP3
-  account kind in the store, account-setup GUI wiring
-  (autodiscovery records POP3 servers but cannot select
-  them yet), seen-uidl persistence, real-server proof.
+  on plaintext, mock-stream tests). Account kind landed
+  2026-12-22 (chief lane 3): POP3/SMTP accounts in the
+  store (`Account.pop3` + persisted seen-uidl set, capped
+  and validated on load), account-setup GUI third protocol
+  with delete-after-download toggle (default leave on
+  server), autodiscovery POP3 servers selectable (applied
+  when no usable IMAP is offered), sync cycle downloads
+  new-by-UIDL into the local Inbox and drains SMTP (no
+  server Sent/Drafts exist for POP3). Still owed:
+  real-server proof, setup-dialog screenshots
+  (Light/Dark/Glass).
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see
@@ -67,14 +80,14 @@ Known gaps / not proven:
   one-byte resync on invalid sequences) fall back to lossy
   UTF-8. ISO-2022-CN(-EXT) landed 2026-12-22 (GB2312-80 +
   CNS 11643 planes 1-7, SO/SI + SS2/SS3 single-shifts;
-  ISO-IR-165 recognised but unmapped, pairs decode as
-  U+FFFD in sync). JIS X 0213 landed 2026-12-22
+  ISO-IR-165 (`ESC $ ) E`, G1 only) mapped 2026-12-22,
+  8,388 entries). JIS X 0213 landed 2026-12-22
   (ISO-2022-JP-3/2004 states ESC $ ( O/P/Q,
   EUC-JISX0213/EUC-JIS-2004, Shift_JISX0213/Shift_JIS-2004;
   2000 vs 2004 revision split honoured, decode-only, 0x8F
   codes outside assigned plane-2 rows refused rather than
-  read as JIS X 0212). Still owed: ISO-IR-165 mapping and
-  real-provider CJK mailbox proof. Date labels
+  read as JIS X 0212). Still owed: real-provider CJK
+  mailbox proof. Date labels
   are UTC.
 - Attachments over 10 MiB are metadata-only locally with
   on-click part re-fetch (64 MiB cap); no file-picker dialog
@@ -105,17 +118,24 @@ Known gaps / not proven:
   2026-12-22 (`src/dav_digest.rs`: RFC 7616 MD5/SHA-256,
   -sess, qop auth/auth-int, stale, charset username*,
   userhash; Basic sessions upgrade on a Digest 401, Bearer
-  never downgrades; no SHA-512-256). Still owed: OAuth
+  never downgrades). SHA-512-256/-sess landed 2026-12-22
+  in both Mail CardDAV and Calendar CalDAV responders
+  (strongest offered algorithm wins; foundation
+  `sha512_256` from the audited `sha2` crate). Still owed: OAuth
   flow and real-server proof.
-- DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
-  disposition parsing and a safe follow-up planner in
-  `src/dsn.rs` (delayed is never final, permanent failures are
-  never auto-resent, unmatched recipients flagged); no GUI
-  bounce/receipt surface or real-server DSN corpus proof yet.
-- ARC (2026-12-18): RFC 8617 chain structural validation and
-  advisory trust/sealing planners in `src/arc.rs`; no
-  cryptographic signature verification, DNS key lookup, GUI
-  banner, or real-server corpus proof yet, so ARC never
+- DSN/MDN (2026-12-18, GUI Leap-26): RFC 3464 delivery-status
+  + RFC 3798 disposition parsing and a safe follow-up planner
+  in `src/dsn.rs` (delayed is never final, permanent failures
+  are never auto-resent, unmatched recipients flagged), with
+  the delivery-center dialog and reading-pane report banner
+  (`src/delivery.rs`); real-server DSN corpus proof still owed.
+- ARC (2026-12-18, GUI Leap-26, crypto Leap-27): RFC 8617
+  chain structural validation and advisory trust/sealing
+  planners in `src/arc.rs`, reading-pane banner stays
+  structural (stored mail has no raw bytes), and
+  `src/arc_verify.rs` verifies rsa-sha256/ed25519-sha256
+  signatures over a caller-supplied raw message + DKIM TXT
+  records; real-server corpus proof still owed, so ARC never
   overrides DMARC here.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.

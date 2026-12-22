@@ -20,10 +20,15 @@
 //! DND; one silenced by a banners-off permission still lands
 //! here and is flagged in the summary.
 //!
-//! Honest limit: this is the model. The GUI does not yet call
-//! `take_due_digest` on a timer or banner the summary, and
-//! there is no per-app digest opt-out yet (the policy is
-//! global); see the crate README.
+//! Wiring: `Center::deliver_due_digest` is the delivery path
+//! (GUI tick, `--digest` CLI, agent `flush_digest`);
+//! automatic delivery defers while a focus mode is in
+//! effect, per-app opt-out lives on the permission row
+//! (`AppPermission::digest`), and the summary posts under
+//! its own app identity, never re-queueing itself. See the
+//! crate README for the remaining honest limits (no OS
+//! banner/sound, summary only while a Crabby process runs
+//! the tick or a flush is invoked).
 
 use crate::model::{clamp_timestamp, sanitize_text, Urgency, MAX_NOTIFICATION_ID, MAX_TITLE_CHARS};
 
@@ -206,6 +211,50 @@ impl DigestSummary {
     }
 }
 
+/// Counts-only digest state for status surfaces (GUI card,
+/// CLI `--digest status`, agent `digest_status`): no titles,
+/// so reading it leaks no notification content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DigestStatus {
+    pub enabled: bool,
+    pub queued: usize,
+    pub critical: usize,
+    pub apps: usize,
+    pub oldest_unix: Option<i64>,
+    pub newest_unix: Option<i64>,
+    pub interval_secs: i64,
+    pub flush_threshold: usize,
+    pub max_age_secs: i64,
+    pub next_due_unix: Option<i64>,
+    /// Policy-due now (interval elapsed or threshold hit).
+    pub due: bool,
+    /// Due, but a focus mode defers automatic delivery.
+    pub deferred_by_focus: bool,
+}
+
+impl DigestStatus {
+    /// One-line machine-readable form (counts/policy only).
+    pub fn line(&self) -> String {
+        format!(
+            "digest_enabled={} digest_queued={} digest_critical={} digest_apps={} \
+             digest_interval_secs={} digest_threshold={} digest_max_age_secs={} \
+             digest_next_due={} digest_due={} digest_deferred_focus={}",
+            u8::from(self.enabled),
+            self.queued,
+            self.critical,
+            self.apps,
+            self.interval_secs,
+            self.flush_threshold,
+            self.max_age_secs,
+            self.next_due_unix
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "none".into()),
+            u8::from(self.due),
+            u8::from(self.deferred_by_focus),
+        )
+    }
+}
+
 /// Bounded queue of silenced notifications awaiting summary.
 /// Entries are kept oldest-first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -377,6 +426,47 @@ impl DigestQueue {
         Some(clamp_timestamp(
             oldest.saturating_add(self.policy.effective_interval_secs()),
         ))
+    }
+
+    /// Counts-only status at `now_unix`; entries past the
+    /// policy max age are excluded (they will prune, never
+    /// summarize) without mutating the queue.
+    pub fn status(&self, now_unix: i64, focus_active: bool) -> DigestStatus {
+        let now_unix = clamp_timestamp(now_unix);
+        let cutoff = now_unix.saturating_sub(self.policy.effective_max_age_secs());
+        let live: Vec<&DigestEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.queued_unix >= cutoff)
+            .collect();
+        let mut apps: Vec<&str> = Vec::new();
+        for e in &live {
+            if !apps.contains(&e.app_id.as_str()) {
+                apps.push(&e.app_id);
+            }
+        }
+        let due = !live.is_empty() && self.is_due(now_unix);
+        DigestStatus {
+            enabled: self.policy.enabled,
+            queued: live.len(),
+            critical: live
+                .iter()
+                .filter(|e| e.urgency == Urgency::Critical)
+                .count(),
+            apps: apps.len(),
+            oldest_unix: live.iter().map(|e| e.queued_unix).min(),
+            newest_unix: live.iter().map(|e| e.queued_unix).max(),
+            interval_secs: self.policy.effective_interval_secs(),
+            flush_threshold: self.policy.effective_threshold(),
+            max_age_secs: self.policy.effective_max_age_secs(),
+            next_due_unix: if live.is_empty() {
+                None
+            } else {
+                self.next_due_unix()
+            },
+            due,
+            deferred_by_focus: due && focus_active,
+        }
     }
 
     pub fn is_due(&self, now_unix: i64) -> bool {
@@ -761,5 +851,156 @@ mod tests {
         assert_eq!(c.digest.len(), 1);
         assert!(c.dismiss(b.id.unwrap(), 2_100));
         assert!(c.digest.is_empty());
+    }
+
+    #[test]
+    fn delivery_defers_under_focus_then_banners_summary_once() {
+        use crate::model::{Center, DigestOutcome, FocusMode, NewNotification, DIGEST_APP_ID};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(
+            NewNotification::new("mail", "Mail", "Invoice", "secret body"),
+            1_000,
+        )
+        .unwrap();
+        c.post(NewNotification::new("chat", "Chat", "Hello", ""), 1_100)
+            .unwrap();
+        // Due by interval, but DND still on: automatic
+        // delivery defers and keeps the queue.
+        let out = c.deliver_due_digest(1_000 + 3600, false);
+        assert!(matches!(
+            out,
+            DigestOutcome::DeferredFocus { queued: 2, .. }
+        ));
+        assert_eq!(c.digest.len(), 2);
+        let status = c.digest_status(1_000 + 3600);
+        assert!(status.due && status.deferred_by_focus && status.queued == 2);
+        // Focus ends: one summary banners, queue drains, the
+        // summary itself never queues, bodies never leak.
+        c.focus = FocusMode::Off;
+        let out = c.deliver_due_digest(1_000 + 3600, false);
+        let (summary, outcome) = out.delivered().expect("delivered");
+        assert_eq!(summary.total, 2);
+        assert!(outcome.delivery.is_banner());
+        assert!(c.digest.is_empty());
+        let item = c.get(outcome.id.unwrap()).expect("summary item");
+        assert_eq!(item.app_id, DIGEST_APP_ID);
+        assert!(item.body.contains("Invoice") && !item.body.contains("secret body"));
+        // Second tick: nothing to deliver, no duplicate.
+        assert!(matches!(
+            c.deliver_due_digest(1_000 + 7200, false),
+            DigestOutcome::Empty
+        ));
+        assert_eq!(
+            c.items()
+                .iter()
+                .filter(|n| n.app_id == DIGEST_APP_ID)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn manual_flush_under_dnd_is_silent_and_never_requeues() {
+        use crate::model::{Center, FocusMode, NewNotification};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(NewNotification::new("mail", "Mail", "Invoice", ""), 1_000)
+            .unwrap();
+        let out = c.deliver_due_digest(1_100, true);
+        let (_, outcome) = out.delivered().expect("manual flush delivers");
+        assert!(!outcome.delivery.is_banner(), "DND silences the summary");
+        assert!(c.digest.is_empty(), "summary must not re-queue itself");
+        assert_eq!(c.items().len(), 2, "original + summary in inbox");
+    }
+
+    #[test]
+    fn per_app_opt_out_never_queues_and_drops_queued() {
+        use crate::model::{Center, FocusMode, NewNotification};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(NewNotification::new("mail", "Mail", "One", ""), 1_000)
+            .unwrap();
+        c.post(NewNotification::new("chat", "Chat", "Two", ""), 1_000)
+            .unwrap();
+        assert_eq!(c.digest.len(), 2);
+        // Opting out drops already-queued entries for that app.
+        assert_eq!(c.set_app_digest("mail", "Mail", false).unwrap(), 1);
+        assert_eq!(c.digest.len(), 1);
+        assert_eq!(c.digest.entries()[0].app_id, "chat");
+        // New silenced mail never queues; replacement neither.
+        let again = c
+            .post(NewNotification::new("mail", "Mail", "Three", ""), 1_100)
+            .unwrap();
+        assert_eq!(c.digest.count_for_app("mail"), 0);
+        let mut repl = NewNotification::new("mail", "Mail", "Three v2", "");
+        repl.replaces_id = again.id;
+        c.post(repl, 1_200).unwrap();
+        assert_eq!(c.digest.count_for_app("mail"), 0);
+        // Opting back in does not retro-queue.
+        assert_eq!(c.set_app_digest("mail", "Mail", true).unwrap(), 0);
+        assert_eq!(c.digest.count_for_app("mail"), 0);
+        c.post(NewNotification::new("mail", "Mail", "Four", ""), 1_300)
+            .unwrap();
+        assert_eq!(c.digest.count_for_app("mail"), 1);
+        assert!(c.set_app_digest("", "X", false).is_err());
+    }
+
+    #[test]
+    fn blocked_digest_app_drains_nothing_banners_off_is_silent() {
+        use crate::model::{Center, DigestOutcome, FocusMode, NewNotification, DIGEST_APP_ID};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(NewNotification::new("mail", "Mail", "One", ""), 1_000)
+            .unwrap();
+        c.permission_mut(DIGEST_APP_ID, "Crabby Digest").allowed = false;
+        c.focus = FocusMode::Off;
+        assert!(matches!(
+            c.deliver_due_digest(1_000 + 3600, true),
+            DigestOutcome::Blocked { queued: 1 }
+        ));
+        assert_eq!(
+            c.digest.len(),
+            1,
+            "blocked: queue kept, not summarized away"
+        );
+        // Banners-off instead: delivers silently to the inbox.
+        let perm = c.permission_mut(DIGEST_APP_ID, "Crabby Digest");
+        perm.allowed = true;
+        perm.banners = false;
+        let out = c.deliver_due_digest(1_000 + 3600, true);
+        let (_, outcome) = out.delivered().expect("delivered");
+        assert!(!outcome.delivery.is_banner());
+        assert!(c.digest.is_empty());
+    }
+
+    #[test]
+    fn not_due_and_disabled_policy_hold_queue() {
+        use crate::model::{Center, DigestOutcome, FocusMode, NewNotification};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(NewNotification::new("mail", "Mail", "One", ""), 1_000)
+            .unwrap();
+        assert!(matches!(
+            c.deliver_due_digest(2_000, false),
+            DigestOutcome::NotDue { queued: 1, .. }
+        ));
+        // Disabling stops collecting; queued entry survives
+        // for a manual flush but never auto-delivers.
+        let mut policy = c.digest.policy;
+        policy.enabled = false;
+        c.set_digest_policy(policy);
+        c.post(NewNotification::new("mail", "Mail", "Two", ""), 1_100)
+            .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        c.focus = FocusMode::Off;
+        assert!(matches!(
+            c.deliver_due_digest(1_000 + 7200, false),
+            DigestOutcome::NotDue { .. }
+        ));
+        assert!(c
+            .deliver_due_digest(1_000 + 7200, true)
+            .delivered()
+            .is_some());
     }
 }

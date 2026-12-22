@@ -102,11 +102,11 @@ pub use wiring::{
     jmap_auth_for, message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
     perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth,
     perform_live_cycle_auth_with_progress, perform_live_cycle_with_progress,
-    perform_live_vacation_refresh, run_idle_session, upload_drafts_with_client,
-    validate_jmap_session_url, AccountProtocol, AccountSetupForm, CredentialSourceKind,
-    CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault,
-    SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS,
-    SYNC_LIMIT_PER_FOLDER,
+    perform_live_vacation_refresh, perform_pop3_download_with_client, run_idle_session,
+    upload_drafts_with_client, validate_jmap_session_url, AccountProtocol, AccountSetupForm,
+    CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch,
+    QueueStatus, SessionVault, SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV,
+    POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -148,8 +148,9 @@ pub use sieve::{
     ManageSieveCaps, ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo,
     ManageSieveSession, ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext,
     SieveDiagnostic, SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest,
-    VacationConfig, VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
-    MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
+    VacationConfig, VacationForm, VacationLedger, VacationReplyDraft, VacationSuppression,
+    VacationTriggerReport, MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES,
+    MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod thread_view;
 pub use thread_view::{
@@ -1049,6 +1050,62 @@ impl AuthMethod {
     }
 }
 
+/// POP3 account configuration: the download server, the
+/// delete-after-download opt-in (default off: leave mail on
+/// the server), and the persisted seen-UIDL set that makes
+/// the next download pass fetch only new mail. UIDLs are
+/// server-assigned unique-ids (RFC 1939), not credentials;
+/// they are bounded and validated on load so a hostile or
+/// corrupt store cannot grow them without limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pop3AccountConfig {
+    pub server: ServerConfig,
+    pub delete_after_download: bool,
+    /// UIDLs already downloaded into the local Inbox,
+    /// sorted and de-duplicated.
+    pub seen_uidls: Vec<String>,
+}
+
+/// Cap on persisted seen UIDLs per POP3 account. Past the
+/// cap the oldest entries are dropped on record: a dropped
+/// UIDL whose message is still on the server would be
+/// re-downloaded once and re-recorded, never lost.
+pub const MAX_POP3_SEEN_UIDLS: usize = 100_000;
+
+impl Pop3AccountConfig {
+    pub fn new(server: ServerConfig, delete_after_download: bool) -> Self {
+        Pop3AccountConfig {
+            server,
+            delete_after_download,
+            seen_uidls: Vec::new(),
+        }
+    }
+    /// A UIDL is 1-70 printable ASCII octets, no spaces
+    /// (RFC 1939 section 7). Anything else is refused, so a
+    /// seen entry can never smuggle control characters into
+    /// a label or the store.
+    pub fn is_valid_uidl(uidl: &str) -> bool {
+        !uidl.is_empty() && uidl.len() <= 70 && uidl.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    }
+    pub fn seen_set(&self) -> std::collections::HashSet<String> {
+        self.seen_uidls.iter().cloned().collect()
+    }
+    /// Record newly downloaded UIDLs (valid ones only),
+    /// keeping the set sorted, de-duplicated, and capped.
+    pub fn record_seen<'a>(&mut self, uidls: impl IntoIterator<Item = &'a str>) {
+        let mut set: std::collections::BTreeSet<String> = self.seen_uidls.iter().cloned().collect();
+        for uidl in uidls {
+            if Self::is_valid_uidl(uidl) {
+                set.insert(uidl.to_string());
+            }
+        }
+        while set.len() > MAX_POP3_SEEN_UIDLS {
+            set.pop_first();
+        }
+        self.seen_uidls = set.into_iter().collect();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
@@ -1056,6 +1113,12 @@ pub struct Account {
     pub email: String,
     pub imap: Option<ServerConfig>,
     pub smtp: Option<ServerConfig>,
+    /// POP3 download configuration when this is a POP3/SMTP
+    /// account. Mutually exclusive with IMAP and JMAP in the
+    /// account dialog: applying one account type clears the
+    /// others, so sync never guesses which transport owns
+    /// the account. SMTP stays the outgoing leg.
+    pub pop3: Option<Pop3AccountConfig>,
     /// JMAP configuration when this is a JMAP account
     /// (Leap-23). Mutually exclusive with IMAP/SMTP in the
     /// account dialog: applying one account type clears the
@@ -2232,6 +2295,7 @@ impl MailStore {
             email: email.to_string(),
             imap: None,
             smtp: None,
+            pop3: None,
             jmap: None,
             sync_state: SyncState::NotConfigured,
             auth_method: AuthMethod::Password,
@@ -2610,6 +2674,110 @@ impl MailStore {
             .iter()
             .position(|p| p.account_id == account_id)?;
         Some(self.pending_vacation.remove(index))
+    }
+
+    /// Host half of the local vacation reply (the GUI surface
+    /// Leap-7 left owed): run the stored [`VacationConfig`]
+    /// over one account's Inbox after a sync cycle lands new
+    /// mail. Queued replies materialize exactly like a GUI
+    /// send — a persistent [`QueuedMessage`] in
+    /// `outbox_queue` plus its Outbox message — and are never
+    /// sent here; the next sync cycle drains them. The
+    /// suppression ledger is updated by the trigger itself,
+    /// so re-running over the same Inbox queues nothing twice.
+    /// A queueing failure is named in the report's suppressed
+    /// list (the ledger entry stands, conservatively: no
+    /// duplicate auto-reply) and the draft is kept in Drafts
+    /// so the user can send it by hand. Inactive configs
+    /// (disabled/window/invalid) change nothing.
+    pub fn run_local_vacation_trigger(
+        &mut self,
+        account_id: &str,
+        now_unix: i64,
+    ) -> crate::sieve::VacationTriggerReport {
+        let inbox_ids: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|f| f.account_id == account_id && f.kind == FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .collect();
+        // Newest first, so the bounded batch spends itself on
+        // fresh arrivals rather than old Inbox backlog.
+        let mut messages: Vec<Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.account_id == account_id && inbox_ids.contains(&m.folder_id))
+            .cloned()
+            .collect();
+        messages.sort_by(|a, b| b.date_unix.cmp(&a.date_unix));
+        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
+        let own_refs: Vec<&str> = own.iter().map(|e| e.as_str()).collect();
+        let config = self.vacation.clone();
+        let mut ledger = std::mem::take(&mut self.vacation_replies);
+        let mut next = 0usize;
+        let existing: Vec<String> = self
+            .drafts
+            .iter()
+            .map(|d| d.id.clone())
+            .chain(self.outbox_queue.iter().map(|q| q.draft_id.clone()))
+            .collect();
+        let (drafts, mut report) = crate::sieve::run_vacation_trigger(
+            &config,
+            &messages,
+            &own_refs,
+            &mut ledger,
+            account_id,
+            now_unix,
+            || loop {
+                next += 1;
+                let id = format!("vacation-{now_unix}-{next}");
+                if !existing.contains(&id) {
+                    break id;
+                }
+            },
+        );
+        self.vacation_replies = ledger;
+        if report.inactive.is_some() {
+            return report;
+        }
+        let from = match self.account(account_id) {
+            Some(a) => Address::new(Some(&a.display_name), &a.email),
+            None => Address::new(Some("Demo User"), "demo@crabby.local"),
+        };
+        let outbox_id = self
+            .system_folder(account_id, FolderKind::Outbox)
+            .map(|f| f.id.clone());
+        for draft in drafts {
+            let recipient = draft.to.first().cloned().unwrap_or_default();
+            let outgoing = OutgoingMessage::from_draft(&draft, from.clone(), now_unix);
+            match QueuedMessage::new(
+                &format!("queue-{}", draft.id),
+                account_id,
+                &draft.id,
+                &outgoing,
+                now_unix,
+            ) {
+                Ok(queued) => {
+                    self.outbox_queue.retain(|q| q.id != queued.id);
+                    self.outbox_queue.push(queued);
+                    if let Some(outbox) = &outbox_id {
+                        let mut msg = draft.to_message(outbox, from.clone(), now_unix);
+                        msg.id = format!("outbox-{}", draft.id);
+                        msg.flags.draft = false;
+                        self.messages.retain(|m| m.id != msg.id);
+                        self.messages.push(msg);
+                    }
+                }
+                Err(e) => {
+                    report.queued.retain(|(_, to)| to != &recipient);
+                    report
+                        .suppressed
+                        .push((draft.id.clone(), format!("queue failed: {e}")));
+                    self.drafts.push(draft);
+                }
+            }
+        }
+        report
     }
 
     pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
@@ -6375,6 +6543,56 @@ fn vacation_from_json(j: Option<&Json>) -> Option<JmapVacation> {
     })
 }
 
+fn pop3_json(p: &Option<Pop3AccountConfig>) -> Json {
+    match p {
+        None => Json::Null,
+        Some(p) => Json::Obj(vec![
+            ("server".into(), server_json(&Some(p.server.clone()))),
+            (
+                "delete_after_download".into(),
+                Json::Bool(p.delete_after_download),
+            ),
+            ("seen_uidls".into(), strings_json(&p.seen_uidls)),
+        ]),
+    }
+}
+
+fn pop3_from_json(j: Option<&Json>) -> Option<Pop3AccountConfig> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    let server = server_from_json(j.get("server"))?;
+    if server.host.is_empty() || server.port == 0 {
+        return None;
+    }
+    // Seen UIDLs are validated, de-duplicated, sorted, and
+    // capped on load: a hostile store cannot inject control
+    // characters or unbounded state through them.
+    let mut seen: Vec<String> = j
+        .get("seen_uidls")
+        .and_then(Json::as_arr)
+        .map(|a| {
+            a.iter()
+                .take(MAX_POP3_SEEN_UIDLS)
+                .filter_map(Json::as_str)
+                .filter(|u| Pop3AccountConfig::is_valid_uidl(u))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    seen.sort();
+    seen.dedup();
+    Some(Pop3AccountConfig {
+        server,
+        delete_after_download: j
+            .get("delete_after_download")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+        seen_uidls: seen,
+    })
+}
+
 fn jmap_json(j: &Option<JmapAccountConfig>) -> Json {
     match j {
         None => Json::Null,
@@ -6565,6 +6783,7 @@ impl MailStore {
                                 ("email".into(), Json::Str(a.email.clone())),
                                 ("imap".into(), server_json(&a.imap)),
                                 ("smtp".into(), server_json(&a.smtp)),
+                                ("pop3".into(), pop3_json(&a.pop3)),
                                 ("jmap".into(), jmap_json(&a.jmap)),
                                 ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
                                 ("auth_method".into(), Json::Str(a.auth_method.as_str())),
@@ -7122,6 +7341,8 @@ impl MailStore {
                 email: a.str_or("email", ""),
                 imap: server_from_json(a.get("imap")),
                 smtp: server_from_json(a.get("smtp")),
+                // Absent in older stores: not a POP3 account.
+                pop3: pop3_from_json(a.get("pop3")),
                 // Absent in older stores: not a JMAP account.
                 jmap: jmap_from_json(a.get("jmap")),
                 sync_state: a
@@ -9613,6 +9834,83 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].email, "maya@example.com");
     }
+    #[test]
+    fn local_vacation_trigger_host_queues_outbox_once() {
+        let now = 1_700_100_000;
+        let mut store = MailStore::new();
+        let acc = store.add_account("Me", "me@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let outbox = store
+            .system_folder(&acc, FolderKind::Outbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut human = parse_mime_message(
+            "From: Person <person@example.com>\r\nTo: me@example.com\r\nSubject: Question\r\n\r\nHi\r\n",
+        )
+        .into_message(&acc, &inbox, now - 60);
+        human.id = "m-human".into();
+        human.date_unix = now - 60;
+        store.messages.push(human);
+        // Disabled by default: inactive, nothing queued.
+        let report = store.run_local_vacation_trigger(&acc, now);
+        assert!(report.inactive.is_some());
+        assert!(store.outbox_queue.is_empty());
+        // Enabled via the form model, as the GUI saves it.
+        store.vacation = VacationForm {
+            enabled: true,
+            subject: "Away".into(),
+            message: "Back on Monday.".into(),
+            from_date: String::new(),
+            until_date: String::new(),
+            days: "7".into(),
+            addresses: String::new(),
+        }
+        .to_config()
+        .unwrap();
+        let report = store.run_local_vacation_trigger(&acc, now);
+        assert_eq!(report.queued.len(), 1, "{report:?}");
+        assert_eq!(store.outbox_queue.len(), 1);
+        let queued = &store.outbox_queue[0];
+        assert_eq!(queued.recipients, vec!["person@example.com".to_string()]);
+        assert!(
+            queued.raw_message.contains("Auto-Submitted: auto-replied"),
+            "raw: {}",
+            queued.raw_message
+        );
+        assert!(
+            store
+                .messages
+                .iter()
+                .any(|m| m.folder_id == outbox && m.id.starts_with("outbox-vacation-")),
+            "Outbox message materialized"
+        );
+        assert!(store.drafts.is_empty(), "queued, not left as a draft");
+        // Ledger idempotence: a second arrival pass (next sync)
+        // queues nothing and names the suppression.
+        let report = store.run_local_vacation_trigger(&acc, now + 3600);
+        assert!(report.queued.is_empty());
+        assert_eq!(store.outbox_queue.len(), 1);
+        assert!(
+            report
+                .suppressed
+                .iter()
+                .any(|(_, r)| r.contains("already replied")),
+            "{report:?}"
+        );
+        // Config + ledger survive a store round-trip, so a
+        // restart does not double-reply either.
+        let mut back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert!(back.vacation.enabled);
+        let report = back.run_local_vacation_trigger(&acc, now + 7200);
+        assert!(report.queued.is_empty());
+        assert_eq!(back.outbox_queue.len(), 1);
+    }
+
     #[test]
     fn leap8_sender_authentication_parse_mime_and_store_round_trip() {
         let raw = "From: Example Bank <alerts@bank.example.com>\r\n\

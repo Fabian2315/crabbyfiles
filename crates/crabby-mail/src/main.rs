@@ -790,18 +790,28 @@ type OAuthResult = Result<
 /// the fetched bytes or the honest failure.
 type RefetchResult = (MailStore, SessionVault, Result<AttachmentRefetch, String>);
 
-/// Leap-24 vacation reply dialog state (JMAP
-/// VacationResponse). Dates are typed as YYYY-MM-DD and
-/// converted to UTCDate on save; saving queues the update
-/// for the next sync cycle and never claims the server
-/// applied it.
+/// Vacation reply dialog state. JMAP accounts edit the
+/// server VacationResponse (Leap-24: dates typed as
+/// YYYY-MM-DD, saving queues the update for the next sync
+/// cycle and never claims the server applied it); other
+/// accounts edit the local Sieve vacation config
+/// (`local == true`, the GUI surface Leap-7 left owed:
+/// saved on this device, replies queue to the Outbox when
+/// sync lands new Inbox mail, plus the RFC 5230 repeat
+/// window and :addresses fields JMAP does not have).
 struct VacationState {
+    local: bool,
     enabled: bool,
     subject: String,
     body: String,
     from_date: String,
     to_date: String,
-    /// Focused field: 0 subject, 1 body, 2 from, 3 until.
+    /// Local only: repeat window in days, as typed.
+    days: String,
+    /// Local only: :addresses list, comma-separated.
+    addresses: String,
+    /// Focused field: 0 subject, 1 body, 2 from, 3 until,
+    /// 4 days (local), 5 addresses (local).
     field: usize,
     notice: String,
     /// User edited since opening: a background refresh
@@ -818,14 +828,42 @@ impl VacationState {
                 .unwrap_or_default()
         };
         VacationState {
+            local: false,
             enabled: vacation.enabled,
             subject: vacation.subject.clone().unwrap_or_default(),
             body: vacation.text_body.clone().unwrap_or_default(),
             from_date: date(&vacation.from_date),
             to_date: date(&vacation.to_date),
+            days: "7".into(),
+            addresses: String::new(),
             field: 0,
             notice,
             dirty: false,
+        }
+    }
+
+    fn from_local(config: &VacationConfig, notice: String) -> VacationState {
+        let form = VacationForm::from_config(config);
+        VacationState {
+            local: true,
+            enabled: form.enabled,
+            subject: form.subject,
+            body: form.message,
+            from_date: form.from_date,
+            to_date: form.until_date,
+            days: form.days,
+            addresses: form.addresses,
+            field: 0,
+            notice,
+            dirty: false,
+        }
+    }
+
+    fn field_count(&self) -> usize {
+        if self.local {
+            6
+        } else {
+            4
         }
     }
 
@@ -834,7 +872,9 @@ impl VacationState {
             0 => &mut self.subject,
             1 => &mut self.body,
             2 => &mut self.from_date,
-            _ => &mut self.to_date,
+            3 => &mut self.to_date,
+            4 => &mut self.days,
+            _ => &mut self.addresses,
         }
     }
 }
@@ -1847,15 +1887,20 @@ impl App {
         }
     }
 
-    /// Leap-24: open the vacation reply dialog. Seeds
+    /// Open the vacation reply dialog. JMAP accounts seed
     /// from the queued update when one exists, else the
     /// cached server value, else blank/unknown; then
-    /// refreshes from the server in the background when a
-    /// credential is in hand. Non-JMAP accounts get the
-    /// dialog with a named refusal instead of a fake form.
+    /// refresh from the server in the background when a
+    /// credential is in hand. Non-JMAP accounts edit the
+    /// local Sieve vacation config stored on this device.
     fn open_vacation(&mut self) {
         self.accounts_open = false;
         let account_id = self.account_id.clone();
+        if self.account().is_none_or(|a| a.jmap.is_none()) {
+            let notice = VacationForm::from_config(&self.store.vacation).summary(now_unix());
+            self.vacation = Some(VacationState::from_local(&self.store.vacation, notice));
+            return;
+        }
         let pending = self
             .store
             .pending_vacation
@@ -1883,7 +1928,7 @@ impl App {
             },
             (None, None) => (
                 JmapVacation::default(),
-                "VacationResponse needs a JMAP account; this account cannot use it.".into(),
+                "Server value not fetched yet; refreshing...".into(),
             ),
         };
         self.vacation = Some(VacationState::from_vacation(&vacation, notice));
@@ -1971,9 +2016,28 @@ impl App {
         let Some(state) = &self.vacation else {
             return;
         };
-        if self.account().is_none_or(|a| a.jmap.is_none()) {
-            if let Some(state) = &mut self.vacation {
-                state.notice = "VacationResponse needs a JMAP account; nothing was queued.".into();
+        if state.local {
+            let form = VacationForm {
+                enabled: state.enabled,
+                subject: state.subject.clone(),
+                message: state.body.clone(),
+                from_date: state.from_date.clone(),
+                until_date: state.to_date.clone(),
+                days: state.days.clone(),
+                addresses: state.addresses.clone(),
+            };
+            match form.to_config() {
+                Ok(config) => {
+                    self.store.vacation = config;
+                    self.save();
+                    self.vacation = None;
+                    self.status = form.summary(now_unix());
+                }
+                Err(problem) => {
+                    if let Some(state) = &mut self.vacation {
+                        state.notice = problem;
+                    }
+                }
             }
             return;
         }
@@ -2339,6 +2403,27 @@ impl App {
                 self.session
                     .finish(&self.store, &account_id, &outcome, now_unix());
                 self.status = self.session.status_line(now_unix());
+                // Local vacation reply: sync just landed new
+                // mail, so run the stored trigger for this
+                // account. Replies queue to the Outbox (the
+                // next cycle sends them); the ledger keeps
+                // re-runs from double-replying. JMAP accounts
+                // use the server VacationResponse instead.
+                if outcome.error.is_none()
+                    && self.account().is_none_or(|a| a.jmap.is_none())
+                    && self.store.vacation.enabled
+                {
+                    let report = self
+                        .store
+                        .run_local_vacation_trigger(&account_id, now_unix());
+                    if !report.queued.is_empty() {
+                        self.status = format!(
+                            "{}; vacation reply queued to Outbox for {} sender(s)",
+                            self.status,
+                            report.queued.len()
+                        );
+                    }
+                }
                 if imported > 0 {
                     self.status = format!(
                         "{}; harvested {imported} Autocrypt peer key(s) (unverified)",
@@ -4898,13 +4983,14 @@ fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 4] {
 
 /// Leap-24 vacation dialog geometry: card, enable toggle,
 /// (subject, body, from, until) fields, (save, close).
-fn vacation_card(w: f32, h: f32) -> Rect {
+fn vacation_card(w: f32, h: f32, local: bool) -> Rect {
     let cw = 640.0f32.min(w - 64.0);
-    let ch = 560.0f32.min(h - 80.0);
+    // Local form carries the repeat-window/addresses row.
+    let ch = (if local { 640.0 } else { 560.0 }).min(h - 80.0);
     Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
 }
 
-fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
+fn vacation_rects(card: Rect, local: bool) -> (Rect, [Rect; 6], [Rect; 2]) {
     let x = card.x() + 28.0;
     let width = card.width() - 56.0;
     let toggle = Rect::new(x, card.y() + 92.0, 220.0, 38.0);
@@ -4913,6 +4999,14 @@ fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
     let half = (width - 12.0) / 2.0;
     let from = Rect::new(x, card.y() + 392.0, half, 38.0);
     let until = Rect::new(x + half + 12.0, card.y() + 392.0, half, 38.0);
+    let (days, addresses) = if local {
+        (
+            Rect::new(x, card.y() + 462.0, 180.0, 38.0),
+            Rect::new(x + 192.0, card.y() + 462.0, width - 192.0, 38.0),
+        )
+    } else {
+        (Rect::new(0.0, 0.0, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0))
+    };
     let save = Rect::new(
         card.right() - 28.0 - 196.0,
         card.bottom() - 58.0,
@@ -4920,7 +5014,11 @@ fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
         38.0,
     );
     let close = Rect::new(save.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
-    (toggle, [subject, body, from, until], [save, close])
+    (
+        toggle,
+        [subject, body, from, until, days, addresses],
+        [save, close],
+    )
 }
 
 /// Smart-panel import/export geometry (left column, below the
@@ -7475,7 +7573,7 @@ fn setup_rects(
     [Rect; 2],
     [Rect; 3],
     [Rect; 3],
-    [Rect; 2],
+    [Rect; 3],
     Rect,
     Rect,
 ) {
@@ -7496,6 +7594,19 @@ fn setup_rects(
             Rect::new(x + host_w + 12.0, row(310.0), 92.0, 38.0), // SMTP port
             Rect::new(x, row(372.0), w, 38.0),    // SMTP username
             Rect::new(x, row(434.0), w, 38.0),    // password
+        ],
+        AccountProtocol::Pop3Smtp => [
+            Rect::new(x, row(104.0), half, 38.0), // display name
+            Rect::new(x + half + 16.0, row(104.0), half, 38.0), // email
+            Rect::new(x, row(176.0), host_w, 38.0), // POP3 host
+            Rect::new(x + host_w + 12.0, row(176.0), 92.0, 38.0), // POP3 port
+            // POP3 username shrunk: delete-after-download
+            // toggle sits beside it (options rect below).
+            Rect::new(x, row(238.0), w - 292.0, 38.0),
+            Rect::new(x, row(310.0), host_w, 38.0), // SMTP host
+            Rect::new(x + host_w + 12.0, row(310.0), 92.0, 38.0), // SMTP port
+            Rect::new(x, row(372.0), w, 38.0),      // SMTP username
+            Rect::new(x, row(434.0), w, 38.0),      // password
         ],
         AccountProtocol::Jmap => [
             Rect::new(x, row(104.0), half, 38.0), // display name
@@ -7541,6 +7652,12 @@ fn setup_rects(
     let proto_w = 118.0;
     let protocol_btns = [
         Rect::new(
+            card.right() - 28.0 - 3.0 * proto_w - 16.0,
+            row(52.0),
+            proto_w,
+            30.0,
+        ),
+        Rect::new(
             card.right() - 28.0 - 2.0 * proto_w - 8.0,
             row(52.0),
             proto_w,
@@ -7548,9 +7665,14 @@ fn setup_rects(
         ),
         Rect::new(card.right() - 28.0 - proto_w, row(52.0), proto_w, 30.0),
     ];
-    // JMAP auth-mode cycle button (row between username and
-    // the endpoint note).
-    let jmap_auth_btn = Rect::new(x, row(310.0), 280.0, 38.0);
+    // Options cycle button: JMAP auth mode (row between
+    // username and the endpoint note), or for POP3 the
+    // delete-after-download toggle in the footer middle.
+    let jmap_auth_btn = if protocol == AccountProtocol::Pop3Smtp {
+        Rect::new(x + w - 280.0, row(238.0), 280.0, 38.0)
+    } else {
+        Rect::new(x, row(310.0), 280.0, 38.0)
+    };
     // Leap-25 autodiscovery: footer middle, between Cancel
     // and Save. Fills IMAP/SMTP from the provider document;
     // hidden in JMAP mode (well-known derivation covers it).
@@ -7568,7 +7690,7 @@ fn setup_rects(
 
 fn setup_field_count(protocol: AccountProtocol) -> usize {
     match protocol {
-        AccountProtocol::ImapSmtp => 9,
+        AccountProtocol::ImapSmtp | AccountProtocol::Pop3Smtp => 9,
         AccountProtocol::Jmap => 5,
     }
 }
@@ -7598,6 +7720,17 @@ fn setup_field_value<'a>(form: &'a AccountSetupForm, field: usize) -> &'a str {
             3 => &form.jmap_username,
             _ => &form.password,
         },
+        AccountProtocol::Pop3Smtp => match field {
+            0 => &form.display_name,
+            1 => &form.email,
+            2 => &form.pop3_host,
+            3 => &form.pop3_port,
+            4 => &form.pop3_username,
+            5 => &form.smtp_host,
+            6 => &form.smtp_port,
+            7 => &form.smtp_username,
+            _ => &form.password,
+        },
         AccountProtocol::ImapSmtp => match field {
             0 => &form.display_name,
             1 => &form.email,
@@ -7619,6 +7752,17 @@ fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut 
             1 => &mut form.email,
             2 => &mut form.jmap_session_url,
             3 => &mut form.jmap_username,
+            _ => &mut form.password,
+        },
+        AccountProtocol::Pop3Smtp => match field {
+            0 => &mut form.display_name,
+            1 => &mut form.email,
+            2 => &mut form.pop3_host,
+            3 => &mut form.pop3_port,
+            4 => &mut form.pop3_username,
+            5 => &mut form.smtp_host,
+            6 => &mut form.smtp_port,
+            7 => &mut form.smtp_username,
             _ => &mut form.password,
         },
         AccountProtocol::ImapSmtp => match field {
@@ -10700,6 +10844,8 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             app.t("current").to_string()
         } else if let Some(jmap) = &acc.jmap {
             format!("JMAP - {}", jmap.auth_mode.label())
+        } else if acc.pop3.is_some() {
+            format!("POP3 / SMTP - {}", acc.auth_method.label())
         } else if account_is_configured(Some(acc)) {
             acc.auth_method.label()
         } else {
@@ -10842,7 +10988,7 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
     let t = &app.theme;
     let Some(state) = &app.vacation else { return };
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
-    let card = vacation_card(w, h);
+    let card = vacation_card(w, h, state.local);
     p.shadow(
         card,
         16.0,
@@ -10872,14 +11018,22 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
     );
     text.draw(
         p,
-        &text.fit(app.t("vacation_note"), 12.5, card.width() - 56.0),
+        &text.fit(
+            app.t(if state.local {
+                "vacation_local_note"
+            } else {
+                "vacation_note"
+            }),
+            12.5,
+            card.width() - 56.0,
+        ),
         card.x() + 28.0,
         card.y() + 66.0,
         12.5,
         t.text_muted,
     );
 
-    let (toggle, fields, buttons) = vacation_rects(card);
+    let (toggle, fields, buttons) = vacation_rects(card, state.local);
     // Enable toggle.
     p.rounded_rect(
         toggle,
@@ -10914,20 +11068,26 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         app.t("vacation_message"),
         app.t("vacation_from"),
         app.t("vacation_until"),
+        app.t("vacation_days"),
+        app.t("vacation_addresses"),
     ];
     let values = [
         state.subject.clone(),
         state.body.clone(),
         state.from_date.clone(),
         state.to_date.clone(),
+        state.days.clone(),
+        state.addresses.clone(),
     ];
     let placeholders = [
         app.t("vacation_subject"),
         app.t("vacation_message"),
         "YYYY-MM-DD",
         "YYYY-MM-DD",
+        "7",
+        "me@example.com",
     ];
-    for i in 0..4 {
+    for i in 0..state.field_count() {
         let r = fields[i];
         text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
         let focused = state.field == i;
@@ -11008,7 +11168,15 @@ fn draw_vacation_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         text,
         p,
         buttons[0],
-        &text.fit(app.t("vacation_save"), 13.5, buttons[0].width() - 12.0),
+        &text.fit(
+            app.t(if state.local {
+                "vacation_local_save"
+            } else {
+                "vacation_save"
+            }),
+            13.5,
+            buttons[0].width() - 12.0,
+        ),
         suite::Btn::Accent,
         app.hover,
         app.theme.kind,
@@ -11029,6 +11197,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let Some(state) = &app.setup else { return };
     let form = &state.form;
     let jmap = form.protocol == AccountProtocol::Jmap;
+    let pop3 = form.protocol == AccountProtocol::Pop3Smtp;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let card = setup_card(w, h);
     p.shadow(
@@ -11065,12 +11234,17 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     // is filled; switching clears the other type's config on
     // save, which the limits note states.
     for (i, r) in protocol_btns.iter().enumerate() {
-        let active = (i == 1) == jmap;
+        let active = form.protocol
+            == [
+                AccountProtocol::ImapSmtp,
+                AccountProtocol::Pop3Smtp,
+                AccountProtocol::Jmap,
+            ][i];
         p.rounded_rect(*r, 9.0, if active { BRAND } else { t.control });
         p.border(*r, 9.0, 1.0, if active { BRAND } else { t.border });
         text.draw_center(
             p,
-            if i == 0 { "IMAP / SMTP" } else { "JMAP" },
+            ["IMAP / SMTP", "POP3 / SMTP", "JMAP"][i],
             r.center().x,
             r.center().y + 4.5,
             12.5,
@@ -11086,7 +11260,19 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         "Password / app password (never written to the mailbox file)"
     };
-    let labels: Vec<&str> = if jmap {
+    let labels: Vec<&str> = if pop3 {
+        vec![
+            "Display name",
+            "Email address",
+            "POP3 server",
+            "Port",
+            "POP3 username (blank = email)",
+            "SMTP server",
+            "Port",
+            "SMTP username (blank = email)",
+            password_label,
+        ]
+    } else if jmap {
         vec![
             "Display name",
             "Email address",
@@ -11107,7 +11293,23 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             password_label,
         ]
     };
-    let placeholders: Vec<&str> = if jmap {
+    let placeholders: Vec<&str> = if pop3 {
+        vec![
+            "Your name",
+            "you@example.com",
+            "pop.example.com",
+            "995",
+            "you@example.com",
+            "smtp.example.com",
+            "587",
+            "you@example.com",
+            if app.vault.has_credential() {
+                "Leave blank to keep the current credential"
+            } else {
+                "Held in memory; OS keychain only if remembered below"
+            },
+        ]
+    } else if jmap {
         vec![
             "Your name",
             "you@example.com",
@@ -11230,12 +11432,43 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
     } else {
         for (i, r) in tls_btns.iter().enumerate() {
-            let tls = if i == 0 { form.imap_tls } else { form.smtp_tls };
+            let tls = if i == 0 {
+                if pop3 {
+                    form.pop3_tls
+                } else {
+                    form.imap_tls
+                }
+            } else {
+                form.smtp_tls
+            };
             button(
                 text,
                 p,
                 *r,
                 tls_label(tls),
+                suite::Btn::Normal,
+                app.hover,
+                app.theme.kind,
+            );
+        }
+        if pop3 {
+            text.draw(
+                p,
+                "On the server after download",
+                jmap_auth_btn.x() + 2.0,
+                jmap_auth_btn.y() - 8.0,
+                12.0,
+                t.text_muted,
+            );
+            button(
+                text,
+                p,
+                jmap_auth_btn,
+                if form.pop3_delete_after_download {
+                    "Delete after download: On"
+                } else {
+                    "Leave on server (default)"
+                },
                 suite::Btn::Normal,
                 app.hover,
                 app.theme.kind,
@@ -11336,7 +11569,9 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             note_y += 19.0;
         }
     }
-    let limits = if jmap {
+    let limits = if pop3 {
+        "POP3 downloads new mail into the local Inbox (seen mail is not re-downloaded); there are no server folders, so sent mail stays in local Sent. Saving as POP3 clears any IMAP/JMAP config. Credentials are never written to the mailbox file."
+    } else if jmap {
         "Saving as JMAP clears any IMAP/SMTP servers on this account. Sync reads Mailbox/Email and sends via EmailSubmission when the server offers it; otherwise mail stays queued. Credentials are never written to the mailbox file."
     } else {
         "Password or OAuth auth over TLS. Mail + calendar grants one shared sign-in; Calendar mints from the OS keychain (Google CalDAV, Microsoft Graph; Yahoo unsupported). Credentials are never written to the mailbox file."
@@ -11500,7 +11735,20 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         let jmap = protocol == AccountProtocol::Jmap;
         let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn, discover_btn) =
             setup_rects(card, protocol);
-        let labels: Vec<&str> = if jmap {
+        let pop3 = protocol == AccountProtocol::Pop3Smtp;
+        let labels: Vec<&str> = if pop3 {
+            vec![
+                "Display name",
+                "Email address",
+                "POP3 server",
+                "POP3 port",
+                "POP3 username",
+                "SMTP server",
+                "SMTP port",
+                "SMTP username",
+                "Password",
+            ]
+        } else if jmap {
             vec![
                 "Display name",
                 "Email address",
@@ -11537,6 +11785,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         btn(
             &mut hits,
             protocol_btns[1],
+            "setup-protocol-pop3".into(),
+            "Account type POP3 SMTP".into(),
+        );
+        btn(
+            &mut hits,
+            protocol_btns[2],
             "setup-protocol-jmap".into(),
             "Account type JMAP".into(),
         );
@@ -11551,9 +11805,25 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             btn(
                 &mut hits,
                 tls_btns[0],
-                "setup-imap-tls".into(),
-                "IMAP TLS mode".into(),
+                if pop3 {
+                    "setup-pop3-tls".into()
+                } else {
+                    "setup-imap-tls".into()
+                },
+                if pop3 {
+                    "POP3 TLS mode".into()
+                } else {
+                    "IMAP TLS mode".into()
+                },
             );
+            if pop3 {
+                btn(
+                    &mut hits,
+                    jmap_auth_btn,
+                    "setup-pop3-delete".into(),
+                    "Delete POP3 mail on server after download".into(),
+                );
+            }
             btn(
                 &mut hits,
                 tls_btns[1],
@@ -11658,8 +11928,8 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         return hits;
     }
     if let Some(state) = &app.vacation {
-        let card = vacation_card(w, h);
-        let (toggle, fields, buttons) = vacation_rects(card);
+        let card = vacation_card(w, h, state.local);
+        let (toggle, fields, buttons) = vacation_rects(card, state.local);
         btn(
             &mut hits,
             toggle,
@@ -11675,9 +11945,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             app.t("vacation_message"),
             app.t("vacation_from"),
             app.t("vacation_until"),
+            app.t("vacation_days"),
+            app.t("vacation_addresses"),
         ]
         .iter()
         .enumerate()
+        .take(state.field_count())
         {
             hits.push_semantic(
                 fields[i],
@@ -11689,7 +11962,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             &mut hits,
             buttons[0],
             "vacation-save".into(),
-            app.t("vacation_save").into(),
+            app.t(if state.local {
+                "vacation_local_save"
+            } else {
+                "vacation_save"
+            })
+            .into(),
         );
         btn(
             &mut hits,
@@ -12790,16 +13068,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let card = setup_card(w, h);
         let protocol = app.setup.as_ref().unwrap().form.protocol;
         let jmap = protocol == AccountProtocol::Jmap;
+        let pop3 = protocol == AccountProtocol::Pop3Smtp;
         let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn, discover_btn) =
             setup_rects(card, protocol);
         for (i, r) in protocol_btns.iter().enumerate() {
             if r.contains(pt) {
                 if let Some(state) = &mut app.setup {
-                    state.form.protocol = if i == 1 {
-                        AccountProtocol::Jmap
-                    } else {
-                        AccountProtocol::ImapSmtp
-                    };
+                    state.form.protocol = [
+                        AccountProtocol::ImapSmtp,
+                        AccountProtocol::Pop3Smtp,
+                        AccountProtocol::Jmap,
+                    ][i];
                     // Keep focus on a field that exists in
                     // the new mode.
                     state.field = state.field.min(setup_field_count(state.form.protocol) - 1);
@@ -12816,6 +13095,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if pop3 && jmap_auth_btn.contains(pt) {
+            if let Some(state) = &mut app.setup {
+                state.form.pop3_delete_after_download = !state.form.pop3_delete_after_download;
+            }
+            return;
+        }
         if jmap && jmap_auth_btn.contains(pt) {
             if let Some(state) = &mut app.setup {
                 state.form.jmap_auth = match state.form.jmap_auth {
@@ -12831,7 +13116,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
             if r.contains(pt) {
                 if let Some(state) = &mut app.setup {
-                    if i == 0 {
+                    if i == 0 && pop3 {
+                        state.form.pop3_tls = cycle_tls(state.form.pop3_tls);
+                        if state.form.pop3_port == "995" && state.form.pop3_tls == TlsMode::StartTls
+                        {
+                            state.form.pop3_port = "110".into();
+                        } else if state.form.pop3_port == "110"
+                            && state.form.pop3_tls == TlsMode::ImplicitTls
+                        {
+                            state.form.pop3_port = "995".into();
+                        }
+                    } else if i == 0 {
                         state.form.imap_tls = cycle_tls(state.form.imap_tls);
                         // Keep the conventional port in step when
                         // it still holds the other mode's default.
@@ -13151,8 +13446,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 
     if app.vacation.is_some() {
-        let card = vacation_card(w, h);
-        let (toggle, fields, buttons) = vacation_rects(card);
+        let local = app.vacation.as_ref().is_some_and(|v| v.local);
+        let card = vacation_card(w, h, local);
+        let (toggle, fields, buttons) = vacation_rects(card, local);
         if toggle.contains(pt) {
             if let Some(state) = &mut app.vacation {
                 state.enabled = !state.enabled;
@@ -13163,7 +13459,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         } else if buttons[1].contains(pt) || !card.contains(pt) {
             app.vacation = None;
         } else {
-            for (i, r) in fields.iter().enumerate() {
+            let count = app.vacation.as_ref().map_or(4, |v| v.field_count());
+            for (i, r) in fields.iter().enumerate().take(count) {
                 if r.contains(pt) {
                     if let Some(state) = &mut app.vacation {
                         state.field = i;
@@ -13749,8 +14046,10 @@ fn handle_text(app: &mut App, s: &str) {
             .filter(|c| {
                 if field == 1 {
                     !c.is_control() || *c == '\n'
-                } else if field >= 2 {
+                } else if field == 2 || field == 3 {
                     c.is_ascii_digit() || *c == '-'
+                } else if field == 4 {
+                    c.is_ascii_digit()
                 } else {
                     !c.is_control()
                 }
@@ -14587,7 +14886,7 @@ fn main() {
                     } else if let Some(state) = &mut app.rules {
                         state.field = (state.field + 1) % 3;
                     } else if let Some(state) = &mut app.vacation {
-                        state.field = (state.field + 1) % 4;
+                        state.field = (state.field + 1) % state.field_count();
                     } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.next_field();
                     } else if let Some(state) = &mut app.setup {

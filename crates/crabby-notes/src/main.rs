@@ -63,7 +63,7 @@ use crabby_notes::{
     restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
     save_sync_state, slugify, sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey,
     EditorBuffer, Id, Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq, ReminderRepeat,
-    ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref, View,
+    ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref, View, WindowSize,
     MAX_ENEX_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
@@ -902,6 +902,14 @@ struct App {
     /// existing sidecar was corrupt (never overwritten).
     prefs: NotesPrefs,
     prefs_writable: bool,
+    /// Last known valid window size (restored, explicit, or from
+    /// a resize event); `None` until one exists, so a default
+    /// launch writes no window key it never chose.
+    window_size: Option<WindowSize>,
+    /// Geometry/scroll-only prefs change awaiting its debounce:
+    /// a resize drag or wheel scroll must not rewrite the
+    /// sidecar on every 80ms tick.
+    prefs_pending: Option<(NotesPrefs, Instant)>,
     /// (rect, action id) for panel buttons and panel tab chips.
     panel_rects: Vec<(Rect, String)>,
     /// Semantic hit registry rebuilt each frame in Tab order:
@@ -966,6 +974,8 @@ impl App {
             tag_page: 0,
             prefs: NotesPrefs::default(),
             prefs_writable: false,
+            window_size: None,
+            prefs_pending: None,
             panel_rects: Vec::new(),
             hits: suite::Hits::default(),
             a11y: SuiteA11y::load(),
@@ -1066,6 +1076,8 @@ impl App {
             self.view.clone(),
             self.locale,
             self.selected,
+            self.window_size,
+            self.list_scroll,
         );
         snapshot.carry_preserved(&self.prefs);
         snapshot
@@ -1082,6 +1094,7 @@ impl App {
         writable: bool,
         theme_explicit: bool,
         locale_explicit: bool,
+        window_explicit: Option<WindowSize>,
     ) {
         if !theme_explicit {
             if let Some(theme) = prefs.theme {
@@ -1104,7 +1117,12 @@ impl App {
         }
         self.view = prefs.resolve_view(&self.store);
         self.selected = prefs.resolve_selected(&self.store, &self.view, self.sort);
-        self.list_scroll = 0;
+        self.list_scroll =
+            prefs.resolve_list_scroll(&self.store, &self.view, self.sort, self.selected);
+        // Explicit --window/env wins over the sidecar, like
+        // theme/locale; the re-baseline below keeps startup
+        // itself from rewriting the file either way.
+        self.window_size = window_explicit.or(prefs.window);
         self.buf_note = None;
         self.sync_buffers();
         self.prefs = prefs;
@@ -1116,13 +1134,46 @@ impl App {
     /// is reported once and stops further attempts this session
     /// rather than spamming the status line every tick.
     fn prefs_tick(&mut self) {
+        self.prefs_save(false);
+    }
+
+    /// Save now regardless of the geometry/scroll debounce
+    /// (close, Ctrl+S): the last resize/scroll is not lost.
+    fn prefs_flush(&mut self) {
+        self.prefs_save(true);
+    }
+
+    fn prefs_save(&mut self, force: bool) {
         if !self.prefs_writable {
             return;
         }
         let snapshot = self.prefs_snapshot();
         if snapshot == self.prefs {
+            self.prefs_pending = None;
             return;
         }
+        if !force {
+            // A change confined to window size / list scroll
+            // waits until it has been stable for 700ms; any
+            // substantive change (theme, view, selection, ...)
+            // still saves immediately, carrying geometry along.
+            let mut geometry_only = snapshot.clone();
+            geometry_only.window = self.prefs.window;
+            geometry_only.list_scroll = self.prefs.list_scroll;
+            if geometry_only == self.prefs {
+                match &self.prefs_pending {
+                    Some((pending, since))
+                        if *pending == snapshot
+                            && since.elapsed() >= Duration::from_millis(700) => {}
+                    Some((pending, _)) if *pending == snapshot => return,
+                    _ => {
+                        self.prefs_pending = Some((snapshot, Instant::now()));
+                        return;
+                    }
+                }
+            }
+        }
+        self.prefs_pending = None;
         let Some(path) = &self.store_path else {
             return;
         };
@@ -2952,7 +3003,7 @@ impl App {
     }
 
     fn save_now(&mut self) {
-        self.prefs_tick();
+        self.prefs_flush();
         // Saving finishes a title rename first, so the saved
         // store already carries the rewritten inbound links.
         self.finish_title_rename();
@@ -5938,6 +5989,7 @@ struct Args {
     sync_folder: Option<PathBuf>,
     import_enex: Option<PathBuf>,
     export_enex: Option<PathBuf>,
+    window: Option<WindowSize>,
 }
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
@@ -5951,6 +6003,7 @@ fn parse_args() -> Result<Args, String> {
         sync_folder: None,
         import_enex: None,
         export_enex: None,
+        window: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -5986,6 +6039,18 @@ fn parse_args() -> Result<Args, String> {
                         .ok_or_else(|| format!("unknown locale {v:?} (en|fr|de|es)"))?,
                 );
             }
+            "--window" => {
+                let v = value(&mut it, "--window")?;
+                a.window = Some(WindowSize::parse(&v).ok_or_else(|| {
+                    format!(
+                        "invalid --window {v:?} (WxH, {}x{} to {}x{})",
+                        crabby_notes::MIN_WINDOW_WIDTH,
+                        crabby_notes::MIN_WINDOW_HEIGHT,
+                        crabby_notes::MAX_WINDOW_DIMENSION,
+                        crabby_notes::MAX_WINDOW_DIMENSION
+                    )
+                })?);
+            }
             "--import-dir" => a.import_dir = Some(PathBuf::from(value(&mut it, "--import-dir")?)),
             "--sync-folder" => {
                 a.sync_folder = Some(PathBuf::from(value(&mut it, "--sync-folder")?))
@@ -6006,6 +6071,7 @@ const HELP: &str = "\
 Crabby Notes — notebooks, tags and markdown notes on the Crabby engine
 
 Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale en|fr|de|es]
+                    [--window WxH]
                     [--import-dir DIR] [--sync-folder DIR]
                     [--import-enex FILE] [--export-enex FILE]
                     [--render out.png]
@@ -6018,6 +6084,10 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale
   --demo           Seeded demo notes, never saved (the default
                    when no --store is given)
   --locale <code>  Chrome language en|fr|de|es (env CRABBY_NOTES_LOCALE)
+  --window <WxH>   Start at this window size (default: the size
+                   saved in <store>.prefs, else 1280x820; env
+                   CRABBY_NOTES_WINDOW works too and wins over
+                   the sidecar; position is not persisted)
   --import-dir <d> Import .md notes (+attachments) from DIR into --store, exit
   --sync-folder <d> Folder-sync --store with DIR (manifest+blobs), exit
   --import-enex <f> Import an Evernote .enex export into --store, exit
@@ -6259,25 +6329,42 @@ fn main() {
             app.status = app.tr(ChromeKey::Ready).into();
         }
     }
-    // Persisted UI prefs (theme/sort/panel/view/locale/selection)
-    // from the `<store>.prefs` sidecar. Explicit --theme/env and
-    // --locale/env win; a corrupt sidecar is reported and left
-    // untouched (session-only prefs), never overwritten.
+    // Persisted UI prefs (theme/sort/panel/view/locale/selection/
+    // window/list scroll) from the `<store>.prefs` sidecar.
+    // Explicit --theme/env, --locale/env and --window/env win; a
+    // corrupt sidecar is reported and left untouched
+    // (session-only prefs), never overwritten.
+    let explicit_window = args.window.or_else(|| {
+        std::env::var("CRABBY_NOTES_WINDOW")
+            .ok()
+            .and_then(|v| WindowSize::parse(&v))
+    });
     if let Some(path) = &store_path {
         let locale_explicit =
             args.locale.is_some() || std::env::var_os("CRABBY_NOTES_LOCALE").is_some();
         match load_prefs(path) {
-            Ok(prefs) => app.apply_prefs(prefs, true, explicit_theme.is_some(), locale_explicit),
+            Ok(prefs) => app.apply_prefs(
+                prefs,
+                true,
+                explicit_theme.is_some(),
+                locale_explicit,
+                explicit_window,
+            ),
             Err(e) => {
                 app.apply_prefs(
                     NotesPrefs::default(),
                     false,
                     explicit_theme.is_some(),
                     locale_explicit,
+                    explicit_window,
                 );
                 app.status = format!("{e}; preferences are session-only this run.");
             }
         }
+    }
+    if store_path.is_none() {
+        // Demo saves nothing, but an explicit size still applies.
+        app.window_size = explicit_window;
     }
     let text = Text::load();
 
@@ -6287,7 +6374,10 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_NOTES_RENDER").ok())
     {
         app.apply_render_state(std::env::var("CRABBY_NOTES_RENDER_STATE").ok().as_deref());
-        let (w, h) = (1440u32, 900u32);
+        let (w, h) = app
+            .window_size
+            .map(|s| (s.width, s.height))
+            .unwrap_or((1440, 900));
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             // Warm draw registers the controls; Tab through to
@@ -6314,8 +6404,8 @@ fn main() {
 
     let config = WindowConfig {
         title: "Crabby Notes".into(),
-        width: 1280,
-        height: 820,
+        width: app.window_size.map(|s| s.width).unwrap_or(1280),
+        height: app.window_size.map(|s| s.height).unwrap_or(820),
     };
     let mut window = match create_window(&config) {
         Ok(w) => w,
@@ -6349,6 +6439,12 @@ fn main() {
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                // Below the layout minimum the last valid size
+                // stays the persisted one; the live window is
+                // never forced back.
+                if let Some(size) = WindowSize::new(width, height) {
+                    app.window_size = Some(size);
+                }
                 dirty = true;
             }
             Some(Event::MouseMove { x, y, .. }) => {
@@ -6555,7 +6651,7 @@ fn main() {
         }
     }
     // Final save on close when backed by a real store.
-    app.prefs_tick();
+    app.prefs_flush();
     if let Some(path) = &app.store_path {
         let _ = save_store(&app.store, path);
     }
@@ -7468,8 +7564,10 @@ mod gui_wiring_tests {
             View::Notebook(work),
             Locale::De,
             app.store.list(&View::Notebook(work)).first().map(|n| n.id),
+            WindowSize::new(1600, 1000),
+            0,
         );
-        app.apply_prefs(saved.clone(), true, false, false);
+        app.apply_prefs(saved.clone(), true, false, false, None);
         assert_eq!(app.theme.kind, ThemeKind::Dark);
         assert_eq!(app.sort, SortOrder::TitleAsc);
         assert_eq!(app.panel, Some(Panel::Organize));
@@ -7479,13 +7577,13 @@ mod gui_wiring_tests {
         app.prefs_tick();
         assert!(!crabby_notes::prefs_path_for(&store_path).exists());
         // Explicit theme/locale beat the sidecar.
-        app.apply_prefs(saved, true, true, true);
+        app.apply_prefs(saved, true, true, true, None);
         assert_eq!(app.theme.kind, ThemeKind::Dark, "already dark, kept");
         app.theme = theme_from(ThemeKind::Light);
         let mut again = NotesPrefs::default();
         again.theme = Some(ThemePref::Glass);
         again.locale = Some(Locale::Fr);
-        app.apply_prefs(again, true, true, true);
+        app.apply_prefs(again, true, true, true, None);
         assert_eq!(app.theme.kind, ThemeKind::Light);
         assert_ne!(app.locale, Locale::Fr);
         // A change persists through the tick and reloads.
@@ -7499,13 +7597,78 @@ mod gui_wiring_tests {
         // Corrupt sidecar: session-only, bytes untouched by tick.
         std::fs::write(crabby_notes::prefs_path_for(&store_path), "junk\n").unwrap();
         assert!(load_prefs(&store_path).is_err());
-        app.apply_prefs(NotesPrefs::default(), false, false, false);
+        app.apply_prefs(NotesPrefs::default(), false, false, false, None);
         app.panel_action("sort:title");
         app.prefs_tick();
         assert_eq!(
             std::fs::read_to_string(crabby_notes::prefs_path_for(&store_path)).unwrap(),
             "junk\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_window_scroll_restore_debounce_and_flush() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-gui-geom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("store.txt");
+
+        let mut app = demo_app();
+        app.demo = false;
+        app.store_path = Some(store_path.clone());
+        // Seed enough notes that scroll 4 with the selection in
+        // its page is a real restore, not a clamp.
+        for i in 0..12 {
+            app.store
+                .create_note(&format!("Geom {i:02}"), "b", None, 5_000 + i);
+        }
+        let ids = app.visible_ids();
+        let mut saved = NotesPrefs::default();
+        saved.window = WindowSize::new(1600, 1000);
+        saved.list_scroll = Some(4);
+        saved.selected = Some(Some(ids[6]));
+        app.apply_prefs(saved.clone(), true, false, false, None);
+        assert_eq!(app.window_size, WindowSize::new(1600, 1000));
+        assert_eq!(app.list_scroll, 4);
+        assert_eq!(app.selected, Some(ids[6]));
+        // Explicit --window wins over the sidecar.
+        app.apply_prefs(saved, true, false, false, WindowSize::new(1024, 768));
+        assert_eq!(app.window_size, WindowSize::new(1024, 768));
+        // Startup re-baselines: no file until a real change.
+        app.prefs_tick();
+        assert!(!crabby_notes::prefs_path_for(&store_path).exists());
+        // A resize/scroll-only change is debounced: the tick
+        // right after it writes nothing...
+        app.window_size = WindowSize::new(1440, 900);
+        app.list_scroll = 2;
+        app.prefs_tick();
+        assert!(!crabby_notes::prefs_path_for(&store_path).exists());
+        // ...but once stable past the debounce it saves.
+        if let Some((_, since)) = &mut app.prefs_pending {
+            *since = Instant::now() - Duration::from_millis(701);
+        } else {
+            panic!("geometry change should be pending");
+        }
+        app.prefs_tick();
+        let loaded = load_prefs(&store_path).unwrap();
+        assert_eq!(loaded.window, WindowSize::new(1440, 900));
+        assert_eq!(loaded.list_scroll, Some(2));
+        // Flush (close/Ctrl+S) saves geometry immediately.
+        app.window_size = WindowSize::new(1280, 820);
+        app.list_scroll = 0;
+        app.prefs_flush();
+        let loaded = load_prefs(&store_path).unwrap();
+        assert_eq!(loaded.window, WindowSize::new(1280, 820));
+        assert_eq!(loaded.list_scroll, Some(0));
+        // A substantive change saves at once, geometry included.
+        app.window_size = WindowSize::new(1920, 1080);
+        app.view = View::Pinned;
+        app.prefs_tick();
+        let loaded = load_prefs(&store_path).unwrap();
+        assert_eq!(loaded.window, WindowSize::new(1920, 1080));
+        assert_eq!(loaded.view, Some(View::Pinned));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

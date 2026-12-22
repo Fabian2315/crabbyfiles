@@ -296,6 +296,21 @@ impl FilesApp {
             "checksum_create" => AgentRequest::ChecksumCreate {
                 path: path("path")?,
                 include_hidden: opt_bool(args, "include_hidden", false)?,
+                // SHA-256 unless explicitly named; weak
+                // algorithms (sha1|md5|crc32) only by name and
+                // labelled weak in plan/response. Unknown tags
+                // refuse by name, never guess.
+                algorithm: match opt_str(args, "algorithm")? {
+                    None => crabby_core::ChecksumAlg::Sha256,
+                    Some(tag) => crabby_core::ChecksumAlg::from_tag(tag).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!(
+                                "unknown checksum algorithm {tag:?} \
+                                 (sha256|sha512|sha384|blake2b512|blake2s256|sha224|sha1|md5|crc32)"
+                            ),
+                        }
+                    })?,
+                },
             },
             "checksum_verify" => AgentRequest::ChecksumVerify {
                 path: path("path")?,
@@ -715,12 +730,15 @@ fn response_json(r: &AgentResponse) -> Json {
         AgentResponse::ChecksumCreated {
             root,
             manifest,
+            algorithm,
             entries,
             skipped,
             skipped_by_tag,
         } => Json::obj(vec![
             ("root", Json::s(root.to_string_lossy())),
             ("manifest", Json::s(manifest.to_string_lossy())),
+            ("algorithm", Json::s(algorithm.tag())),
+            ("weak", Json::Bool(algorithm.is_weak())),
             ("entries", Json::Num(*entries as f64)),
             ("skipped", Json::Num(*skipped as f64)),
             (
@@ -1974,6 +1992,7 @@ fn response_json(r: &AgentResponse) -> Json {
             failures,
             truncated,
             case_collisions,
+            normalization_collisions,
         } => Json::obj(vec![
             ("left", Json::s(left.to_string_lossy())),
             ("right", Json::s(right.to_string_lossy())),
@@ -1990,6 +2009,10 @@ fn response_json(r: &AgentResponse) -> Json {
             ("failures", Json::Num(*failures as f64)),
             ("truncated", Json::Bool(*truncated)),
             ("case_collisions", Json::Num(*case_collisions as f64)),
+            (
+                "normalization_collisions",
+                Json::Num(*normalization_collisions as f64),
+            ),
             (
                 "entries",
                 Json::Arr(
@@ -2355,7 +2378,7 @@ impl SemanticApp for FilesApp {
             desc(
                 "files",
                 "checksum_verify",
-                "Verify a folder (or manifest file) against its SHA256SUMS manifest; read-only, malformed/denied entries count as failures",
+                "Verify a folder (or manifest file) against its checksum manifest (SHA256SUMS/B2SUMS/B2SSUMS/MD5SUMS/.sfv/... strongest first); read-only, malformed/denied entries count as failures, weak cleans counted in weak_ok",
                 false,
                 false,
                 p(&[("path", "string", true)]),
@@ -2614,12 +2637,13 @@ impl SemanticApp for FilesApp {
             desc(
                 "files",
                 "checksum_create",
-                "Create SHA256SUMS in a read-write folder (bounded recursive SHA-256, GNU format; never overwrites, sensitive/denied entries excluded and counted)",
+                "Create a checksum manifest in a read-write folder (bounded recursive hashing, GNU/SFV format; algorithm sha256 default, or sha512|sha384|blake2b512|blake2s256|sha224|sha1|md5|crc32 written as SHA512SUMS|SHA384SUMS|B2SUMS|B2SSUMS|SHA224SUMS|SHA1SUMS|MD5SUMS|checksums.sfv, weak ones labelled weak; never overwrites, sensitive/denied entries excluded and counted)",
                 true,
                 true,
                 p(&[
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
+                    ("algorithm", "string", false),
                 ]),
             ),
             desc(
@@ -7599,6 +7623,10 @@ mod catalog_pin_tests {
             "backup.recovery_kit_record",
             "store.storage_usage_list",
             "store.storage_clear_cache_plan",
+            // Store live storage measure + safe executor
+            // (chief lane 4, 2026-12-22).
+            "store.storage_measure",
+            "store.storage_clear_cache",
             "store.gift_code_validate",
             "store.gift_redeem_plan",
             // Leap-35 BOS: office tracked changes x2,

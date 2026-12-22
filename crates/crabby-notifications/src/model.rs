@@ -16,7 +16,7 @@
 //! never auto-expire (freedesktop convention); other urgencies
 //! expire at their deadline or a default TTL.
 
-use crate::digest::{DigestEntry, DigestQueue, DigestSummary};
+use crate::digest::{DigestEntry, DigestPolicy, DigestQueue, DigestStatus, DigestSummary};
 use crate::schedule::{weekday_minute_from_unix, ScheduleSet};
 
 pub const MAX_TITLE_CHARS: usize = 120;
@@ -38,6 +38,12 @@ pub const MAX_NOTIFICATION_ID: u64 = u32::MAX as u64;
 /// 1970..=2100; anything outside is hostile or corrupt and
 /// would poison relative-label / expiry arithmetic.
 pub const MAX_TIMESTAMP_UNIX: i64 = 4_102_444_800; // 2100-01-01 UTC
+/// App identity the delivered digest summary posts under. It
+/// gets a normal permission row (the user can banner-off or
+/// block it in Apps), but it is never itself queued for a
+/// digest: a silenced summary summarizing itself would loop.
+pub const DIGEST_APP_ID: &str = "crabby-digest";
+pub const DIGEST_APP_NAME: &str = "Crabby Digest";
 
 pub(crate) fn clamp_timestamp(t: i64) -> i64 {
     t.clamp(0, MAX_TIMESTAMP_UNIX)
@@ -383,6 +389,11 @@ pub struct AppPermission {
     pub allow_in_focus: bool,
     /// Keep closed items in history. Off = closed means gone.
     pub keep_history: bool,
+    /// Include silenced items in the grouped digest summary.
+    /// Off = per-app digest opt-out: silenced items wait in
+    /// the inbox only and are never summarized (titles of an
+    /// app the user silenced need not reappear in a banner).
+    pub digest: bool,
 }
 
 impl AppPermission {
@@ -394,6 +405,7 @@ impl AppPermission {
             banners: true,
             allow_in_focus: false,
             keep_history: true,
+            digest: true,
         }
     }
 }
@@ -428,6 +440,68 @@ pub struct PostOutcome {
     pub id: Option<u64>,
     pub delivery: Delivery,
     pub replaced: bool,
+}
+
+/// Result of [`Center::deliver_due_digest`]. Non-delivered
+/// variants leave the queue intact (stale entries pruned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DigestOutcome {
+    Empty,
+    NotDue {
+        queued: usize,
+        next_due_unix: Option<i64>,
+    },
+    /// Due, but a focus mode is in effect; automatic
+    /// delivery waits for it to end.
+    DeferredFocus {
+        queued: usize,
+        next_due_unix: Option<i64>,
+    },
+    /// The user blocked the digest app; nothing drained.
+    Blocked {
+        queued: usize,
+    },
+    Delivered {
+        summary: DigestSummary,
+        outcome: PostOutcome,
+    },
+    /// Drained but the summary post itself was refused
+    /// (defensive; see `deliver_due_digest`).
+    Suppressed {
+        summary: DigestSummary,
+        why: String,
+    },
+}
+
+impl DigestOutcome {
+    pub fn delivered(&self) -> Option<(&DigestSummary, &PostOutcome)> {
+        match self {
+            DigestOutcome::Delivered { summary, outcome } => Some((summary, outcome)),
+            _ => None,
+        }
+    }
+    /// Short label for status lines / CLI output. Counts
+    /// only, never titles.
+    pub fn label(&self) -> String {
+        match self {
+            DigestOutcome::Empty => "digest empty".into(),
+            DigestOutcome::NotDue { queued, .. } => format!("digest not due ({queued} queued)"),
+            DigestOutcome::DeferredFocus { queued, .. } => {
+                format!("digest deferred by focus ({queued} queued)")
+            }
+            DigestOutcome::Blocked { queued } => {
+                format!("digest blocked in Apps ({queued} queued)")
+            }
+            DigestOutcome::Delivered { summary, outcome } => format!(
+                "digest delivered ({} notifications, {})",
+                summary.total,
+                outcome.delivery.label()
+            ),
+            DigestOutcome::Suppressed { summary, why } => {
+                format!("digest suppressed ({} notifications: {why})", summary.total)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1054,6 +1128,16 @@ impl Center {
             self.digest.remove(id);
             return;
         }
+        // Per-app opt-out (and the digest summary itself):
+        // never queue, and drop any entry queued before the
+        // opt-out was set.
+        let opted_out = self.items.iter().find(|n| n.id == id).is_some_and(|n| {
+            n.app_id == DIGEST_APP_ID || self.permission(&n.app_id).is_some_and(|p| !p.digest)
+        });
+        if opted_out {
+            self.digest.remove(id);
+            return;
+        }
         if let Some(n) = self.items.iter().find(|n| n.id == id) {
             let entry = DigestEntry {
                 notification_id: id,
@@ -1068,12 +1152,126 @@ impl Center {
     }
 
     /// Drain the digest into a grouped summary when due (or
-    /// immediately with `force`). The caller banners/posts
-    /// the summary; posting it back through `post` under the
-    /// same focus mode would silence it again, so the center
-    /// deliberately does not self-post.
+    /// immediately with `force`) without delivering it.
+    /// [`Center::deliver_due_digest`] is the wired path the
+    /// GUI timer, CLI and agent use; this stays for callers
+    /// that render the summary themselves.
     pub fn take_due_digest(&mut self, now_unix: i64, force: bool) -> Option<DigestSummary> {
         self.digest.take_due(now_unix, force)
+    }
+
+    /// Counts-only digest state (no titles): queued/critical/
+    /// apps, policy, next automatic due time, and whether an
+    /// automatic flush would currently defer to focus mode.
+    /// Stale entries past the policy max age are excluded
+    /// from the counts without mutating the queue.
+    pub fn digest_status(&self, now_unix: i64) -> DigestStatus {
+        self.digest
+            .status(now_unix, self.effective_focus() != FocusMode::Off)
+    }
+
+    /// Replace the digest policy, storing the clamped
+    /// effective values so what persists is what runs.
+    /// Disabling stops collecting and automatic flushing; a
+    /// queued digest is kept for a manual flush, not dropped.
+    pub fn set_digest_policy(&mut self, policy: DigestPolicy) -> DigestPolicy {
+        self.digest.policy = DigestPolicy {
+            enabled: policy.enabled,
+            interval_secs: policy.effective_interval_secs(),
+            flush_threshold: policy.effective_threshold(),
+            max_age_secs: policy.effective_max_age_secs(),
+        };
+        self.digest.policy
+    }
+
+    /// Set one app's digest opt-in/opt-out. Turning it off
+    /// drops that app's already-queued entries (returns how
+    /// many); turning it on does not retro-queue items that
+    /// were silenced while opted out. Errors, changing
+    /// nothing, on an empty id or a full permission table.
+    pub fn set_app_digest(
+        &mut self,
+        app_id: &str,
+        app_name: &str,
+        enabled: bool,
+    ) -> Result<usize, String> {
+        let app_id = sanitize_text(app_id, 128, false);
+        if app_id.is_empty() {
+            return Err("app id is empty".into());
+        }
+        if self.permission(&app_id).is_none() && self.permissions.len() >= MAX_PERMISSIONS {
+            return Err("permission table is full".into());
+        }
+        self.permission_mut(&app_id, app_name).digest = enabled;
+        Ok(if enabled {
+            0
+        } else {
+            self.digest.remove_app(&app_id)
+        })
+    }
+
+    /// Deliver a due digest as one summary notification
+    /// under [`DIGEST_APP_ID`]. Automatic delivery (`force`
+    /// false) waits until the policy says due *and* no focus
+    /// mode is in effect: banner-ing a "what you missed"
+    /// summary into the do-not-disturb that silenced the
+    /// originals would defeat it, so the queue holds (still
+    /// ageing out) until focus ends. A manual flush drains
+    /// immediately even under focus/disabled policy; the
+    /// summary then obeys the digest app's own permission
+    /// row and focus mode like any post (silent inbox under
+    /// DND, banner when allowed), and never re-queues
+    /// itself. If the user blocked the digest app outright,
+    /// nothing drains: the entries stay queued (and age
+    /// out) rather than being summarized into a suppression.
+    pub fn deliver_due_digest(&mut self, now_unix: i64, force: bool) -> DigestOutcome {
+        let now_unix = clamp_timestamp(now_unix);
+        self.digest.prune(now_unix);
+        if self.digest.is_empty() {
+            return DigestOutcome::Empty;
+        }
+        if !force {
+            if !self.digest.is_due(now_unix) {
+                return DigestOutcome::NotDue {
+                    queued: self.digest.len(),
+                    next_due_unix: self.digest.next_due_unix(),
+                };
+            }
+            if self.effective_focus() != FocusMode::Off {
+                return DigestOutcome::DeferredFocus {
+                    queued: self.digest.len(),
+                    next_due_unix: self.digest.next_due_unix(),
+                };
+            }
+        }
+        if self.permission(DIGEST_APP_ID).is_some_and(|p| !p.allowed) {
+            return DigestOutcome::Blocked {
+                queued: self.digest.len(),
+            };
+        }
+        let Some(summary) = self.digest.take_due(now_unix, true) else {
+            return DigestOutcome::Empty;
+        };
+        let urgency = if summary.critical > 0 {
+            Urgency::Critical
+        } else {
+            Urgency::Normal
+        };
+        let new = NewNotification::new(
+            DIGEST_APP_ID,
+            DIGEST_APP_NAME,
+            summary.title(),
+            summary.body(),
+        )
+        .urgency(urgency)
+        .category("digest");
+        match self.post(new, now_unix) {
+            Ok(outcome) => DigestOutcome::Delivered { summary, outcome },
+            // Title/app are constants and the body is bounded,
+            // so post cannot refuse; keep the summary visible
+            // to the caller rather than dropping it silently.
+            Err(why) => DigestOutcome::Suppressed { summary, why },
+        }
     }
 
     /// Drop digest entries whose live item is gone (restore /
@@ -1085,7 +1283,11 @@ impl Center {
             .digest
             .entries()
             .iter()
-            .filter(|e| live.contains(&e.notification_id))
+            .filter(|e| {
+                live.contains(&e.notification_id)
+                    && e.app_id != DIGEST_APP_ID
+                    && !self.permission(&e.app_id).is_some_and(|p| !p.digest)
+            })
             .cloned()
             .collect();
         if kept.len() != self.digest.len() {

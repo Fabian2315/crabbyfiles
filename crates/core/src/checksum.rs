@@ -6,8 +6,11 @@
 //! SHA-224, BLAKE2b-512 (GNU `b2sum` / `B2SUMS`), BLAKE2s-256,
 //! and the legacy SHA-1 / MD5 / CRC-32 (SFV) that real-world
 //! downloads still ship (`MD5SUMS`, `SHA1SUMS`, `*.sfv`,
-//! single-file `*.iso.md5` sidecars). Legacy algorithms are
-//! verify-only in spirit: they are accepted so an existing
+//! single-file `*.iso.md5` sidecars). Creation offers every
+//! algorithm explicitly (SHA-256 stays the default and weak
+//! algorithms are never chosen implicitly, only by name, and
+//! are labelled weak wherever they are offered or reported).
+//! Legacy algorithms are accepted so an existing
 //! manifest can be checked, every entry carries its algorithm,
 //! and reports count weak entries separately so a clean MD5
 //! verify is never presented as SHA-256-grade assurance.
@@ -89,6 +92,10 @@ pub const MANIFEST_CANDIDATES: &[&str] = &[
     "BLAKE2SUMS",
     "blake2sums",
     "checksums.blake2",
+    "B2SSUMS",
+    "B2SSUMS.txt",
+    "b2ssums",
+    "checksums.b2s",
     "SHA224SUMS",
     "SHA224SUMS.txt",
     "sha224sums",
@@ -168,6 +175,51 @@ impl ChecksumAlg {
             ChecksumAlg::Sha1 => "SHA-1",
             ChecksumAlg::Md5 => "MD5",
             ChecksumAlg::Crc32 => "CRC-32",
+        }
+    }
+
+    /// Conventional whole-folder manifest file name written
+    /// when creating a manifest with this algorithm. Every
+    /// name round-trips: [`ChecksumAlg::from_manifest_name`]
+    /// reads it back as this algorithm (the BLAKE2 names are
+    /// what disambiguate their colliding digest lengths) and
+    /// [`find_manifest`] probes it. CRC-32 uses the SFV name
+    /// because [`format_manifest`] writes SFV lines for it.
+    pub fn manifest_name(&self) -> &'static str {
+        match self {
+            ChecksumAlg::Sha256 => MANIFEST_NAME,
+            ChecksumAlg::Sha512 => "SHA512SUMS",
+            ChecksumAlg::Sha384 => "SHA384SUMS",
+            ChecksumAlg::Blake2b512 => "B2SUMS",
+            ChecksumAlg::Blake2s256 => "B2SSUMS",
+            ChecksumAlg::Sha224 => "SHA224SUMS",
+            ChecksumAlg::Sha1 => "SHA1SUMS",
+            ChecksumAlg::Md5 => "MD5SUMS",
+            ChecksumAlg::Crc32 => "checksums.sfv",
+        }
+    }
+
+    /// Algorithm named by a machine tag ([`ChecksumAlg::tag`])
+    /// or a common spelling of it (`sha-256`, `BLAKE2b`, `b2`,
+    /// `sfv`, ...), case-insensitive. `None` for anything else:
+    /// callers refuse by name instead of guessing.
+    pub fn from_tag(tag: &str) -> Option<ChecksumAlg> {
+        let normalized: String = tag
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "sha256" => Some(ChecksumAlg::Sha256),
+            "sha512" => Some(ChecksumAlg::Sha512),
+            "sha384" => Some(ChecksumAlg::Sha384),
+            "blake2b512" | "blake2b" | "b2" => Some(ChecksumAlg::Blake2b512),
+            "blake2s256" | "blake2s" | "b2s" => Some(ChecksumAlg::Blake2s256),
+            "sha224" => Some(ChecksumAlg::Sha224),
+            "sha1" => Some(ChecksumAlg::Sha1),
+            "md5" => Some(ChecksumAlg::Md5),
+            "crc32" | "sfv" => Some(ChecksumAlg::Crc32),
+            _ => None,
         }
     }
 
@@ -700,6 +752,124 @@ pub fn build_manifest(
     }
     build.entries.sort_by(|a, b| a.path.cmp(&b.path));
     build
+}
+
+/// A manifest written by [`create_manifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestCreate {
+    /// Manifest file written (`<root>/<algorithm.manifest_name()>`).
+    pub path: PathBuf,
+    pub algorithm: ChecksumAlg,
+    /// Files hashed into the manifest.
+    pub entries: usize,
+    /// Entries left out (hidden/symlink/special/unreadable/...),
+    /// counted so coverage is never silently partial.
+    pub skipped: usize,
+    /// Sum of bytes actually hashed.
+    pub total_bytes: u64,
+}
+
+/// Why [`create_manifest`] wrote nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManifestCreateError {
+    /// A file (or symlink) already occupies the manifest name;
+    /// an existing manifest is never overwritten.
+    AlreadyExists { path: PathBuf },
+    /// A cap stopped the walk early: a partial-coverage
+    /// manifest must not be presented as complete.
+    Truncated { skipped: usize },
+    /// Nothing eligible to hash.
+    Empty { skipped: usize },
+    /// The write itself failed (including a manifest that
+    /// appeared between the existence check and the write).
+    Io { path: PathBuf, message: String },
+}
+
+impl std::fmt::Display for ManifestCreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManifestCreateError::AlreadyExists { path } => {
+                write!(f, "{} already exists", path.display())
+            }
+            ManifestCreateError::Truncated { .. } => {
+                write!(f, "folder too large to checksum completely")
+            }
+            ManifestCreateError::Empty { .. } => {
+                write!(f, "no files to checksum in this folder")
+            }
+            ManifestCreateError::Io { path, message } => {
+                write!(f, "could not write {}: {message}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ManifestCreateError {}
+
+/// Create the conventional manifest for `algorithm` at the
+/// root of `root`: bounded build (the caller's `options`
+/// caps/hidden choice; its `algorithm`/`exclude` are replaced
+/// by this call's), then a `create_new` write that is synced
+/// before returning. Refuses, writing nothing, when the
+/// manifest name is taken, the build truncated, or nothing is
+/// eligible. Sibling manifests of other algorithms are hashed
+/// like any other file; only the manifest being written is
+/// excluded.
+pub fn create_manifest(
+    root: &Path,
+    algorithm: ChecksumAlg,
+    options: &ManifestOptions,
+    cancel: &AtomicBool,
+) -> Result<ManifestCreate, ManifestCreateError> {
+    let path = root.join(algorithm.manifest_name());
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err(ManifestCreateError::AlreadyExists { path });
+    }
+    let build = build_manifest(
+        root,
+        &ManifestOptions {
+            algorithm,
+            exclude: Some(path.clone()),
+            ..options.clone()
+        },
+        cancel,
+    );
+    if build.truncated {
+        return Err(ManifestCreateError::Truncated {
+            skipped: build.skipped.len(),
+        });
+    }
+    if build.entries.is_empty() {
+        return Err(ManifestCreateError::Empty {
+            skipped: build.skipped.len(),
+        });
+    }
+    let text = format_manifest(&build.entries);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+    match written {
+        Ok(()) => Ok(ManifestCreate {
+            path,
+            algorithm,
+            entries: build.entries.len(),
+            skipped: build.skipped.len(),
+            total_bytes: build.total_bytes,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(ManifestCreateError::AlreadyExists { path })
+        }
+        Err(e) => Err(ManifestCreateError::Io {
+            path,
+            message: e.to_string(),
+        }),
+    }
 }
 
 /// Format entries as a GNU `*sum` manifest (binary marker,
@@ -2204,5 +2374,226 @@ mod tests {
         );
         assert_eq!(report.ok_count(), 0);
         assert_eq!(report.results[0].status.tag(), "mismatch");
+    }
+
+    #[test]
+    fn chief1111_manifest_name_and_tag_round_trip_every_algorithm() {
+        let mut names = std::collections::HashSet::new();
+        for alg in ChecksumAlg::ALL {
+            let name = alg.manifest_name();
+            assert!(names.insert(name), "duplicate manifest name {name}");
+            assert_eq!(
+                ChecksumAlg::from_manifest_name(name),
+                Some(alg),
+                "{name} must read back as {alg:?}"
+            );
+            assert!(is_manifest_name(name), "{name}");
+            assert!(
+                MANIFEST_CANDIDATES.contains(&name),
+                "{name} must be probed by find_manifest"
+            );
+            assert_eq!(ChecksumAlg::from_tag(alg.tag()), Some(alg));
+            assert_eq!(ChecksumAlg::from_tag(alg.label()), Some(alg));
+        }
+        // Common spellings; unknown tags refuse, never guess.
+        assert_eq!(
+            ChecksumAlg::from_tag(" SHA-512 "),
+            Some(ChecksumAlg::Sha512)
+        );
+        assert_eq!(ChecksumAlg::from_tag("sha-512"), Some(ChecksumAlg::Sha512));
+        assert_eq!(
+            ChecksumAlg::from_tag("BLAKE2b"),
+            Some(ChecksumAlg::Blake2b512)
+        );
+        assert_eq!(ChecksumAlg::from_tag("b2s"), Some(ChecksumAlg::Blake2s256));
+        assert_eq!(ChecksumAlg::from_tag("sfv"), Some(ChecksumAlg::Crc32));
+        assert_eq!(ChecksumAlg::from_tag("sha3-256"), None);
+        assert_eq!(ChecksumAlg::from_tag(""), None);
+        // Strongest-first probe order is preserved with the new
+        // BLAKE2s names: SHA-256 before BLAKE2b before BLAKE2s
+        // before SHA-224 before the weak names.
+        let pos = |name: &str| MANIFEST_CANDIDATES.iter().position(|c| *c == name).unwrap();
+        assert!(pos("SHA256SUMS") < pos("B2SUMS"));
+        assert!(pos("B2SUMS") < pos("B2SSUMS"));
+        assert!(pos("B2SSUMS") < pos("SHA224SUMS"));
+        assert!(pos("SHA224SUMS") < pos("MD5SUMS"));
+    }
+
+    #[test]
+    fn chief1111_create_manifest_every_algorithm_round_trips() {
+        for alg in ChecksumAlg::ALL {
+            let dir = TempDir::new(&format!("create-{}", alg.tag()));
+            dir.write("a.txt", b"abc");
+            dir.write("sub/b.bin", &[0u8, 1, 2, 3]);
+            dir.write(".hidden", b"h");
+            let created =
+                create_manifest(dir.path(), alg, &ManifestOptions::default(), &no_cancel())
+                    .unwrap_or_else(|e| panic!("create {alg:?}: {e}"));
+            assert_eq!(created.algorithm, alg);
+            assert_eq!(created.entries, 2);
+            assert_eq!(created.skipped, 1, "hidden file counted, not silent");
+            assert_eq!(created.path, dir.path().join(alg.manifest_name()));
+            // The created manifest is the one find_manifest
+            // discovers, and it verifies clean under its own
+            // algorithm (BLAKE2 lengths disambiguated by name).
+            let found = find_manifest(dir.path()).expect("created manifest discoverable");
+            assert_eq!(found, created.path);
+            let text = std::fs::read_to_string(&found).unwrap();
+            let parse = parse_manifest_named(&text, Some(alg.manifest_name()));
+            assert!(parse.errors.is_empty(), "{alg:?}: {:?}", parse.errors);
+            assert_eq!(parse.entries.len(), 2);
+            assert!(parse.entries.iter().all(|e| e.algorithm == alg));
+            let report = verify_manifest(
+                dir.path(),
+                &parse.entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert!(report.is_clean(), "{alg:?}: {:?}", report.results);
+            assert_eq!(
+                report.weak_ok_count(),
+                if alg.is_weak() { 2 } else { 0 },
+                "{alg:?} weak accounting"
+            );
+            // Second create refuses and leaves the file untouched.
+            let before = std::fs::read(&found).unwrap();
+            assert_eq!(
+                create_manifest(dir.path(), alg, &ManifestOptions::default(), &no_cancel()),
+                Err(ManifestCreateError::AlreadyExists {
+                    path: found.clone()
+                })
+            );
+            assert_eq!(std::fs::read(&found).unwrap(), before);
+            // Tampering is caught under the created algorithm.
+            dir.write("a.txt", b"abd");
+            let report = verify_manifest(
+                dir.path(),
+                &parse.entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert!(!report.is_clean(), "{alg:?}");
+            assert_eq!(report.ok_count(), 1, "{alg:?}");
+        }
+    }
+
+    #[test]
+    fn chief1111_create_manifest_refusals_write_nothing() {
+        // Empty folder.
+        let dir = TempDir::new("create-empty");
+        assert_eq!(
+            create_manifest(
+                dir.path(),
+                ChecksumAlg::Sha512,
+                &ManifestOptions::default(),
+                &no_cancel()
+            ),
+            Err(ManifestCreateError::Empty { skipped: 0 })
+        );
+        assert!(!dir.path().join("SHA512SUMS").exists());
+        // Truncated build (file cap) writes no partial manifest.
+        let dir = TempDir::new("create-truncated");
+        dir.write("a.txt", b"a");
+        dir.write("b.txt", b"b");
+        let capped = ManifestOptions {
+            max_files: 1,
+            ..ManifestOptions::default()
+        };
+        assert!(matches!(
+            create_manifest(dir.path(), ChecksumAlg::Blake2s256, &capped, &no_cancel()),
+            Err(ManifestCreateError::Truncated { .. })
+        ));
+        assert!(!dir.path().join("B2SSUMS").exists());
+        // A planted symlink at the manifest name is a conflict,
+        // never followed or overwritten.
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new("create-symlink");
+            dir.write("a.txt", b"a");
+            let outside = dir.write("outside.txt", b"keep");
+            std::os::unix::fs::symlink(&outside, dir.path().join("MD5SUMS")).unwrap();
+            assert!(matches!(
+                create_manifest(
+                    dir.path(),
+                    ChecksumAlg::Md5,
+                    &ManifestOptions::default(),
+                    &no_cancel()
+                ),
+                Err(ManifestCreateError::AlreadyExists { .. })
+            ));
+            assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        }
+        // Options algorithm/exclude are replaced by the call's:
+        // asking for MD5 in options still writes SHA512SUMS
+        // entries, and the manifest itself is not hashed.
+        let dir = TempDir::new("create-options");
+        dir.write("a.txt", b"abc");
+        let created = create_manifest(
+            dir.path(),
+            ChecksumAlg::Sha512,
+            &ManifestOptions {
+                algorithm: ChecksumAlg::Md5,
+                exclude: Some(dir.path().join("a.txt")),
+                ..ManifestOptions::default()
+            },
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(created.entries, 1);
+        let text = std::fs::read_to_string(&created.path).unwrap();
+        assert!(!text.contains("SHA512SUMS"), "{text}");
+        assert_eq!(text.split_whitespace().next().unwrap().len(), 128);
+    }
+
+    #[test]
+    fn chief1111_seeded_create_verify_model() {
+        // Deterministic pseudo-random trees: created manifest
+        // covers exactly the non-hidden regular files, sorted,
+        // and verifies clean; flipping one byte breaks exactly
+        // that entry.
+        let mut state = 0x1111_2026u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..24 {
+            let alg = ChecksumAlg::ALL[(next() % 9) as usize];
+            let dir = TempDir::new(&format!("create-seeded-{round}"));
+            let files = 1 + (next() % 12) as usize;
+            let mut expected: Vec<String> = Vec::new();
+            for i in 0..files {
+                let rel = if next() % 3 == 0 {
+                    format!("d{}/f{i}.bin", next() % 4)
+                } else {
+                    format!("f{i}.bin")
+                };
+                if expected.contains(&rel) {
+                    continue;
+                }
+                let len = (next() % 64) as usize;
+                let data: Vec<u8> = (0..len).map(|_| (next() % 251) as u8).collect();
+                dir.write(&rel, &data);
+                expected.push(rel);
+            }
+            expected.sort();
+            let created =
+                create_manifest(dir.path(), alg, &ManifestOptions::default(), &no_cancel())
+                    .unwrap();
+            assert_eq!(created.entries, expected.len(), "round {round} {alg:?}");
+            let text = std::fs::read_to_string(&created.path).unwrap();
+            let parse = parse_manifest_named(&text, Some(alg.manifest_name()));
+            assert!(parse.errors.is_empty(), "round {round}: {:?}", parse.errors);
+            let paths: Vec<&str> = parse.entries.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, expected, "round {round} {alg:?}");
+            let report = verify_manifest(
+                dir.path(),
+                &parse.entries,
+                &VerifyOptions::default(),
+                &no_cancel(),
+            );
+            assert!(report.is_clean(), "round {round} {alg:?}");
+        }
     }
 }

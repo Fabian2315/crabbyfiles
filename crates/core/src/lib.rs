@@ -243,10 +243,11 @@ pub use archive::{
 pub use bzip2::{decode_bzip2, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
-    build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
-    parse_manifest_named, verify_manifest, ChecksumAlg, ManifestBuild, ManifestEntry,
-    ManifestError, ManifestOptions, ManifestParse, SkipReason, SkippedEntry, VerifyEntry,
-    VerifyOptions, VerifyReport, VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
+    build_manifest, create_manifest, find_manifest, format_manifest, is_manifest_name,
+    parse_manifest, parse_manifest_named, verify_manifest, ChecksumAlg, ManifestBuild,
+    ManifestCreate, ManifestCreateError, ManifestEntry, ManifestError, ManifestOptions,
+    ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport,
+    VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use cleanup::{
     classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
@@ -285,7 +286,8 @@ pub use folder_compare::{
     apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
     sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
     FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderRenameCandidate, FolderSideInfo, FolderSyncAction, FolderSyncActionKind,
+    FolderHashMode, FolderNameCollision, FolderNameCollisionKind, FolderRenameCandidate,
+    FolderSideInfo, FolderSyncAction, FolderSyncActionKind,
     FolderSyncApplyOptions, FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan,
     FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES,
     MAX_COMPARE_FAILURES,
@@ -450,13 +452,15 @@ pub use transfer_plan::{
 pub use trash::{Trash, TrashItem};
 pub use trash_service::{
     choose_trash_root, current_uid, decide_volume_trash_root, directorysizes_stamp,
+    discover_trash_roots, stats_of_rooted as trash_stats_of_rooted, MultiTrash,
     encode_recycle_info_v2, filetime_to_unix, format_directorysizes, mount_point_for_path,
     parse_deletion_date, parse_directorysizes, parse_proc_status_uid, parse_recycle_info,
     probe_volume_trash, scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of,
     trash_age_days, trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry,
     OrphanPurge, PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo,
-    RestorePolicy, RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize,
-    TrashSort, TrashStats, VolumeTrashProbe, TRASH_SIZE_MAX_ENTRIES,
+    MultiTrashHealth, MultiTrashListing, RestorePolicy, RetentionPolicy, RootedTrashEntry,
+    TrashBatchReport, TrashEntry, TrashEntryKey, TrashHealth, TrashRootProblem, TrashRootRef,
+    TrashSize, TrashSort, TrashStats, VolumeTrashProbe, TRASH_MAX_ROOTS, TRASH_SIZE_MAX_ENTRIES,
 };
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,

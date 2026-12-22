@@ -8,6 +8,37 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
+
+- Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)
+  were absent (no evaluation, no `_xlfn.`/`COM.MICROSOFT.*`
+  spellings). Now real evaluated spill functions
+  (`groupby.rs`): multi-level fields, eta aggregators single
+  or `HSTACK(...)`, field_headers/total_depth/sort_order/
+  filter_array/field_relationship, PIVOTBY relative_to
+  PERCENTOF bases, record-weighted totals, blank empty
+  intersections. VM tests only.
+- Still open: `LAMBDA(...)`/`VSTACK(...)` aggregators refused
+  `#VALUE!` (LAMBDA aggregators not wired into
+  GROUPBY/PIVOTBY yet), Excel/LibreOffice
+  recalculation and multi-aggregation header layout
+  unverified, no GUI function-picker entry, no
+  real-hardware proof.
+## Office/Sheets LET/LAMBDA family (2026-12-22, chief lane 4)
+
+- Closed: `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/`BYROW`/
+  `BYCOL`/`MAKEARRAY`/`ISOMITTED` were absent (no
+  evaluation, no spill registration, no `_xlfn.`/
+  `COM.MICROSOFT.*` spellings). Now real evaluated
+  functions: sequential LET bindings, LAMBDA closures with
+  optional parameters/`ISOMITTED`, recursive LET-bound
+  lambdas under depth/total-call caps, and the MAP-family
+  helpers over the spill engine. VM tests only.
+- Still open: defined-name LAMBDAs cannot be stored, bare
+  eta function names are not callables, Excel/LibreOffice
+  recalculation unverified, no GUI function-picker entry,
+  no real-hardware proof.
+
 ## Office/Sheets regex functions (2026-12-22, chief lane 4)
 
 - Closed: `REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` were
@@ -31,9 +62,13 @@ nothing here claims real-Windows/Mac proof.
   `<store>.prefs` sidecar (explicit CLI/env wins, vanished
   targets fall back, unknown lines preserved); move targets
   and tag rows page through everything. VM tests only.
-- Still open: window size/position and list scroll not
-  persisted; reminders still do not fire while closed; no
+- Still open: reminders still do not fire while closed; no
   real-hardware proof.
+- Closed (2026-12-22, chief lane 5): window size and list
+  scroll now persist in the same sidecar (strict canonical
+  `window=WxH` / `list-scroll=N`, debounced geometry saves,
+  scroll resolved against the live list, `--window` override).
+  Window position remains open: no platform position API.
 ## Files/PDF info dictionary (2026-12-22, chief lane 1)
 
 - Closed: PDF metadata was read-only in Properties (documented
@@ -80,11 +115,29 @@ nothing here claims real-Windows/Mac proof.
   argon2 backend, no new package). Explorer/agent verify gain
   it through the existing named-parse path; weak accounting
   unchanged (none of the three is weak). VM tests only.
-- Still open: create UI still offers SHA-256 only (core can
-  build the others, BLAKE2 create round-trips only under a
-  BLAKE2 manifest name, like GNU `b2sum -c`); no verification
-  against a real-download manifest corpus (Debian/Ubuntu
-  release files, a GNU `b2sum` producer file) yet.
+- Closed (2026-12-22, chief lane 1, same day): create-side
+  algorithm choice. Core `checksum::create_manifest` writes
+  any algorithm under its conventional name
+  (`ChecksumAlg::manifest_name`: `SHA512SUMS`/`SHA384SUMS`/
+  `B2SUMS`/`B2SSUMS`/`SHA224SUMS`/`SHA1SUMS`/`MD5SUMS`/
+  `checksums.sfv`; `B2SSUMS`/`checksums.b2s` joined the
+  strongest-first probe list so a created BLAKE2s manifest is
+  discoverable), refusing overwrite/truncated/empty with
+  typed errors. Explorer background menu + command palette
+  offer every algorithm (SHA-256 default entry unchanged;
+  weak SHA-1/MD5/CRC-32 labelled weak in menu, palette, and
+  created status; status strings now name the manifest
+  written, 12 locales), and agent `files.checksum_create`
+  gains an optional `algorithm` argument (unknown tags
+  refused by name, weak labelled in plan/response, undo/redo
+  preserve the algorithm; no new catalog verb). VM tests
+  only.
+- Still open: no verification against a real-download
+  manifest corpus (Debian/Ubuntu release files, a GNU
+  `b2sum` producer file) yet; sibling manifests of other
+  algorithms are hashed like any other file when creating;
+  background menu grew by eight entries (scrolls when taller
+  than the window) with no live-UI proof yet.
 ## Files/Folder customization (2026-12-22, chief lane 1)
 
 - Closed: `desktop.ini` / `.directory` folder customization
@@ -113,10 +166,33 @@ nothing here claims real-Windows/Mac proof.
   VM tests only.
 - Still open: neither key is the real NTFS upcase / APFS fold
   table (ligature over-fold documented in `namecheck`);
-  folder-compare's relative-path equivalence key is still
-  Windows-only, so compare/sync does not yet flag a pair
-  differing only by normalization; non-UTF-8 names are still
-  lossy in the tree walk. No real APFS/NTFS proof yet.
+  non-UTF-8 names are still lossy in the tree walk. No real
+  APFS/NTFS proof yet. (Folder-compare/sync normalization
+  flagging closed below.)
+
+## Files/Folder compare normalization collisions (2026-12-22, chief lane 1)
+
+- Closed: folder-compare's relative-path equivalence key was
+  Windows-only, so an NFC name on one side and its NFD twin on
+  the other read as only-left + only-right and a mirror sync
+  planned copy-then-delete — on APFS/HFS+ that destroys the
+  surviving file. Core `folder_compare` now checks both
+  equivalences separately (never merged: they are not
+  transitive together): typed `name_collisions` groups
+  (case / normalization, left / right / both, nested parents
+  included) with `case_collisions` kept as the case view and
+  `normalization_collisions` added; sync planning conflicts
+  every colliding non-identical path in all five modes with a
+  reason naming the rule(s) hit, recomputed from the entries;
+  rename candidates flag `normalization_only`; the Explorer
+  compare dialog status/report and agent `files.compare_folders`
+  (`normalization_collisions` count, no catalog change) surface
+  it, status suffix in 7 locales. VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table; identical-spelling pairs already on both sides are
+  reported but not blocked (nothing to copy or delete);
+  non-UTF-8 names are skipped as partial scans, not compared;
+  no real APFS/NTFS/Windows proof yet.
 
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 
@@ -146,12 +222,27 @@ nothing here claims real-Windows/Mac proof.
   control/`..` injection, symlinked info, orphan info);
   trash-itself/ancestor refused; `empty()` sweeps orphans
   and reports failures honestly. VM tests only.
-- Still open: Trash browser + app delete paths are
-  home-trash only (per-volume items not yet listed in UI);
-  Windows/macOS use the OS bin (read-only `$I`/`.Trash`
-  scans only); non-UTF-8 names lossy in `.trashinfo`;
-  `DeletionDate` written in UTC, not local time. No
-  real-hardware (removable volume) proof yet.
+- Still open: app delete paths (cleanup/duplicate execution,
+  op-queue trash) still target the home/fallback trash rather
+  than the file's per-volume root; Windows/macOS use the OS
+  bin (read-only `$I`/`.Trash` scans only); non-UTF-8 names
+  lossy in `.trashinfo`; `DeletionDate` written in UTC, not
+  local time. No real-hardware (removable volume) proof yet.
+- Closed (2026-12-22, chief lane 1, same day): Trash browser
+  per-volume aggregation. Core `trash_service::MultiTrash`
+  discovers home + per-volume `.Trash/<uid>`/`.Trash-<uid>`
+  roots from the Linux mount table under the existing probe
+  safety rules (unsafe candidates never listed, duplicates
+  collapse, root cap), merges listing/search/stats with each
+  entry tagged by its owning root, and routes restore /
+  restore-here / delete / empty / retention prune (global
+  caps, root bound into the plan fingerprint) / health /
+  orphan purge by root+name, so same-named items on two
+  volumes never cross; one unreadable root is reported
+  without hiding the others. Explorer Trash browser rows
+  name their volume mount, checked set is root+name keyed,
+  unavailable-root count shows in the summary (7 locales).
+  VM tests only.
 ## Closed 2026-12-22 (Store resolver vs brute-force model, #823)
 - 400 seeded generated catalogs check `resolve_install_full`
   against brute-force enumeration (satisfiable/unsatisfiable
@@ -1081,6 +1172,16 @@ surfaces needing a fresh substitution audit first.
   --storage-clear-plan`, bus `store.storage_usage_list`
   sensitive read + `store.storage_clear_cache_plan`
   confirmation-gated. Plan only; deletes nothing.
+  Live measurement + safe clear-cache/logs executor
+  closed 2026-12-22 (chief lane 4): canonical roots
+  (`install/<app>`, `app-storage/<app>/<category>`),
+  bounded walks, symlinks never followed, preflighted
+  confirmed clear of cache/logs contents only
+  (symlink/escape/out-of-bounds refuse, nothing
+  deleted; data/documents/downloads/binary untouched),
+  CLI `--storage-measure/--storage-clear [--confirm]`
+  (dry-run without), bus `store.storage_measure` +
+  `store.storage_clear_cache`, GUI Measure/Clear.
 - Store: gift/redeem code format+checksum validation +
   redeem plans (masked code only, never stored/logged)
   behind Detail > Gift code dialog, CLI
@@ -1089,8 +1190,7 @@ surfaces needing a fresh substitution audit first.
   `store.gift_redeem_plan` confirmation-gated. No
   account/balance backend; nothing redeemed. Catalog
   787 -> 794 measured. Still open: merge execution/
-  sending, split-share generation, clear-cache executor
-  + live measurement, gift backend, production
+  sending, split-share generation, gift backend, production
   server/signing, real-host proof.
 
 ## Closed 2026-12-19 (Backup/Office/Store Leap-33, chief/bos-next18)
