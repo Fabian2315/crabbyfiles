@@ -170,10 +170,20 @@ class ReadmeMasking(unittest.TestCase):
         errors = am.check_readme_table(REAL, masked)
         self.assertTrue(errors)
 
-    def test_malformed_extra_row_not_ignored(self):
-        errors = am.check_readme_table(
-            REAL, README + "| <img src=\"x.svg\"> | **Fake** | row |\n")
-        self.assertTrue(any("malformed" in e for e in errors), errors)
+    def test_extra_or_drifted_app_rows_are_rejected(self):
+        drifted = self.ROW.replace("**Crabby Archive**", "**Crabby Archiver**")
+        self.assertNotEqual(drifted, self.ROW)
+        cases = (
+            (README + '| <img src="x.svg"> | **Fake** | row |\n',
+             "malformed app-table row"),
+            (README + "\n" + self.ROW, "duplicate app-table row for archive"),
+            (README.replace(self.ROW, drifted, 1), "archive name is"),
+        )
+        for readme, expected in cases:
+            with self.subTest(expected=expected):
+                errors = am.check_readme_table(REAL, readme)
+                self.assertTrue(any(expected in error for error in errors),
+                                errors)
 
 
 class CatalogClaims(unittest.TestCase):
