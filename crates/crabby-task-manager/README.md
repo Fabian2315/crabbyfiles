@@ -41,7 +41,14 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   reads, truncation reported); enable/disable writes are atomic
   (unique temp, fsync, rename, preserved-or-owner-only
   permissions) and entries outside the expected startup
-  folders are refused.
+  folders are refused. Commands are parsed for display only
+  (XDG `Exec=` quoting/field codes, Windows Run-style quoting
+  with unquoted-path ambiguity flagged) and never executed or
+  environment-expanded; malformed entries stay listed with the
+  problem named, `TryExec` existence is not checked, and
+  dedupe/shadowing is deterministic regardless of listing
+  order. The Run-record parser is a pure model — the registry
+  itself is still not read.
 - **Insights** — threshold health findings over the live
   snapshot (total CPU/memory/swap/load-per-core, pressure
   stall where PSI exists, single-process CPU/RSS hot spots,

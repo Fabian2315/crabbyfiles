@@ -183,7 +183,10 @@ impl Caller<'_> {
             .memory
             .as_ref()
             .ok_or_else(|| WasmError::Trap("host call with no memory".into()))?;
-        let (start, end) = (ptr as usize, ptr as usize + len as usize);
+        let start = ptr as usize;
+        let end = start
+            .checked_add(len as usize)
+            .ok_or_else(|| WasmError::Trap("host memory read out of bounds".into()))?;
         mem.get(start..end)
             .ok_or_else(|| WasmError::Trap("host memory read out of bounds".into()))
     }
@@ -197,7 +200,10 @@ impl Caller<'_> {
             .memory
             .as_mut()
             .ok_or_else(|| WasmError::Trap("host call with no memory".into()))?;
-        let (start, end) = (ptr as usize, ptr as usize + bytes.len());
+        let start = ptr as usize;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or_else(|| WasmError::Trap("host memory write out of bounds".into()))?;
         let slice = mem
             .get_mut(start..end)
             .ok_or_else(|| WasmError::Trap("host memory write out of bounds".into()))?;
@@ -446,8 +452,22 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
     fn u32_leb(&mut self) -> Result<u32> {
-        let v = self.u64_leb()?;
-        u32::try_from(v).map_err(|_| WasmError::Invalid("u32 LEB overflow".into()))
+        // At most 5 bytes; the 5th may carry only the low 4 bits
+        // and no continuation. Routing through u64_leb accepted
+        // 6-10 byte encodings of small values (malformed modules
+        // other engines reject, a parser-differential hole).
+        let mut result: u32 = 0;
+        for i in 0..5 {
+            let b = self.byte()?;
+            if i == 4 && b > 0x0f {
+                return invalid("u32 LEB overflow");
+            }
+            result |= ((b & 0x7f) as u32) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(result);
+            }
+        }
+        invalid("u32 LEB too long")
     }
     fn u64_leb(&mut self) -> Result<u64> {
         let mut result: u64 = 0;
@@ -468,26 +488,50 @@ impl<'a> Reader<'a> {
         }
     }
     fn i64_leb(&mut self) -> Result<i64> {
-        let mut result: i64 = 0;
-        let mut shift = 0;
-        loop {
+        self.signed_leb(64).map(|v| v as i64)
+    }
+    fn i32_leb(&mut self) -> Result<i32> {
+        self.signed_leb(32).map(|v| v as i32)
+    }
+    /// Signed LEB for a `bits`-wide value: at most ceil(bits/7)
+    /// bytes, and bits above the value width in the final byte
+    /// must be a correct sign extension. The previous decoder
+    /// silently dropped overflow bits, wrap-accepting encodings
+    /// no conforming engine accepts.
+    fn signed_leb(&mut self, bits: u32) -> Result<i128> {
+        let max_bytes = bits.div_ceil(7);
+        let mut result: i128 = 0;
+        let mut shift = 0u32;
+        for i in 0..max_bytes {
             let b = self.byte()?;
-            result |= (((b & 0x7f) as i64) << shift) as i64;
+            let payload = (b & 0x7f) as i128;
+            if i == max_bytes - 1 {
+                if b & 0x80 != 0 {
+                    return invalid("signed LEB128 too long");
+                }
+                // Payload bits at/above the sign position must all
+                // equal the sign bit.
+                let sign_pos = bits - shift - 1;
+                let above = payload >> sign_pos;
+                let want = if above & 1 == 1 {
+                    (1i128 << (7 - sign_pos)) - 1
+                } else {
+                    0
+                };
+                if above != want {
+                    return invalid("signed LEB128 overflow");
+                }
+            }
+            result |= payload << shift;
             shift += 7;
             if b & 0x80 == 0 {
-                if shift < 64 && (b & 0x40) != 0 {
-                    result |= -1i64 << shift;
+                if shift < 128 && (b & 0x40) != 0 {
+                    result |= -1i128 << shift;
                 }
                 return Ok(result);
             }
-            if shift >= 70 {
-                return invalid("signed LEB128 too long");
-            }
         }
-    }
-    fn i32_leb(&mut self) -> Result<i32> {
-        let v = self.i64_leb()?;
-        i32::try_from(v).map_err(|_| WasmError::Invalid("i32 LEB overflow".into()))
+        invalid("signed LEB128 too long")
     }
     fn name(&mut self) -> Result<String> {
         let len = self.u32_leb()? as usize;
@@ -508,12 +552,28 @@ impl<'a> Reader<'a> {
         }
         Ok(n)
     }
+    fn mutability(&mut self) -> Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => invalid(format!("bad global mutability byte {other}")),
+        }
+    }
     fn val_type(&mut self) -> Result<ValType> {
         ValType::from_byte(self.byte()?)
     }
     fn limits(&mut self) -> Result<LimitsDecl> {
+        self.limits_kind(false)
+    }
+    fn memory_limits(&mut self) -> Result<LimitsDecl> {
+        self.limits_kind(true)
+    }
+    fn limits_kind(&mut self, is_memory: bool) -> Result<LimitsDecl> {
         let flags = self.u32_leb()?;
-        if flags & !0b11 != 0 {
+        // Only 0 (min) and 1 (min+max) are plain limits. Flag 2
+        // (shared without max) is malformed and flag 3 is shared
+        // memory: neither may be silently read as plain limits.
+        if flags > 1 {
             return Err(WasmError::Unsupported(format!(
                 "limits flags {flags:#x} (shared/memory64)"
             )));
@@ -524,6 +584,9 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
+        if is_memory && (min > 65_536 || max.is_some_and(|m| m > 65_536)) {
+            return invalid("memory size exceeds 65536 pages");
+        }
         if let Some(max) = max {
             if max < min {
                 return invalid("limits max below min");
@@ -576,7 +639,12 @@ impl Module {
             let size = r.u32_leb()? as usize;
             let body = r.take(size)?;
             if id == 0 {
-                continue; // custom section
+                // Custom sections still carry a well-formed name;
+                // a truncated/non-UTF8 name is a malformed module,
+                // not a section to skip blindly.
+                let mut c = Reader::new(body);
+                c.name()?;
+                continue;
             }
             // Data-count (12) sits between element (9) and code (10).
             let order = if id == 12 { 9 } else { id };
@@ -627,14 +695,14 @@ impl Module {
                                 ImportDeclKind::Table
                             }
                             2 => {
-                                let lim = s.limits()?;
+                                let lim = s.memory_limits()?;
                                 m.memories.push(lim);
                                 m.imported_memories += 1;
                                 ImportDeclKind::Memory(lim)
                             }
                             3 => {
                                 let ty = s.val_type()?;
-                                let mutable = s.byte()? != 0;
+                                let mutable = s.mutability()?;
                                 m.globals.push((ty, mutable, None));
                                 m.imported_globals += 1;
                                 ImportDeclKind::Global(ty, mutable)
@@ -668,13 +736,13 @@ impl Module {
                 }
                 5 => {
                     for _ in 0..s.vec_len("memory")? {
-                        m.memories.push(s.limits()?);
+                        m.memories.push(s.memory_limits()?);
                     }
                 }
                 6 => {
                     for _ in 0..s.vec_len("global")? {
                         let ty = s.val_type()?;
-                        let mutable = s.byte()? != 0;
+                        let mutable = s.mutability()?;
                         let init = read_const_expr(&mut s)?;
                         m.globals.push((ty, mutable, Some(init)));
                     }
@@ -716,6 +784,9 @@ impl Module {
                     }
                 }
                 12 => {
+                    if data_count.is_some() {
+                        return invalid("duplicate data count section");
+                    }
                     data_count = Some(s.u32_leb()?);
                 }
                 10 => {
@@ -1042,7 +1113,7 @@ fn decode_instrs(
         }
     };
     let read_block_type = |r: &mut Reader| -> Result<BlockType> {
-        let v = r.i64_leb()?;
+        let v = r.i32_leb()? as i64;
         Ok(match v {
             -64 => BlockType::Empty,
             -1 => BlockType::Val(ValType::I32),
@@ -3274,5 +3345,40 @@ mod tests {
             codes3
         ]))
         .is_err());
+    }
+    #[test]
+    fn proof62_malformed_sections_and_lebs_rejected() {
+        // Duplicate data-count section (12) must not last-win.
+        let dup_dc = module(&[section(12, &[0]), section(12, &[0])]);
+        assert!(Module::parse(&dup_dc).is_err(), "duplicate data-count");
+        // Custom section with malformed (non-UTF8 / truncated) name.
+        assert!(Module::parse(&module(&[section(0, &[1, 0xff])])).is_err());
+        assert!(Module::parse(&module(&[section(0, &[5, b'a'])])).is_err());
+        assert!(Module::parse(&module(&[section(0, &[])])).is_err());
+        // Global mutability byte is 0/1 only (defined + imported).
+        let g = module(&[section(6, &vec_of(&[vec![0x7f, 2, 0x41, 0, 0x0b]]))]);
+        assert!(Module::parse(&g).is_err(), "mutability 2");
+        // Limits flags: shared-without-max (2) is not a plain memory.
+        let mem = module(&[section(5, &vec_of(&[vec![2, 1]]))]);
+        assert!(Module::parse(&mem).is_err(), "shared limits flag");
+        // Memory min above 65536 pages is invalid for memory32.
+        let big = module(&[section(5, &vec_of(&[vec![0, 0x81, 0x80, 0x04]]))]);
+        assert!(Module::parse(&big).is_err(), "memory pages >65536");
+        // Overlong u32 LEB (6 bytes for section size) is malformed.
+        let mut overlong = b"\0asm\x01\0\0\0".to_vec();
+        overlong.extend([1, 0x84, 0x80, 0x80, 0x80, 0x80, 0x00, 1, 0x60, 0, 0]);
+        assert!(Module::parse(&overlong).is_err(), "overlong u32 leb");
+        // Signed LEB with overflow bits beyond i64 must not wrap-accept:
+        // i64.const encoding whose 10th byte carries bits above bit 63.
+        let types = section(1, &vec_of(&[func_type(&[], &[I64])]));
+        let funcs = section(3, &vec_of(&[vec![0]]));
+        let mut body = vec![0x42];
+        body.extend([0xff; 9]);
+        body.extend([0x02, 0x0b]); // bit above i64 sign, not sign extension
+        let code = section(10, &vec_of(&[code(&[], &body)]));
+        assert!(
+            Module::parse(&module(&[types, funcs, code])).is_err(),
+            "i64 leb overflow"
+        );
     }
 }

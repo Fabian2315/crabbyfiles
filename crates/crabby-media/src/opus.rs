@@ -218,6 +218,14 @@ pub fn parse_opus_head(packet: &[u8]) -> DecodeResult<OpusHead> {
     if packet.len() < 19 || !packet.starts_with(b"OpusHead") {
         return Err(DecodeError::Invalid("not an OpusHead packet".into()));
     }
+    // RFC 7845: a version with the high nibble set (>= 16)
+    // is incompatible and must be rejected, not decoded
+    // as if it were version 1.
+    if packet[8] >= 16 {
+        return Err(DecodeError::Invalid(
+            "OpusHead version is incompatible (>= 16)".into(),
+        ));
+    }
     let channels = packet[9];
     if channels == 0 {
         return Err(DecodeError::Invalid("OpusHead has zero channels".into()));
@@ -234,6 +242,13 @@ pub fn parse_opus_head(packet: &[u8]) -> DecodeResult<OpusHead> {
         }
         None
     } else if matches!(mapping_family, 1 | 255) {
+        // Family 1 is defined for 1-8 channels only;
+        // larger counts need family 255.
+        if mapping_family == 1 && channels > 8 {
+            return Err(DecodeError::Invalid(
+                "OpusHead mapping family 1 with more than 8 channels".into(),
+            ));
+        }
         if packet.len() != 21 + channels as usize {
             return Err(DecodeError::Invalid(
                 "OpusHead channel mapping truncated or trailing bytes".into(),
@@ -462,5 +477,32 @@ mod proof5_tests {
         fam9[18] = 9;
         fam9.extend_from_slice(&[1, 0, 0, 1]);
         assert!(parse_opus_head(&fam9).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    fn head(version: u8, channels: u8, family: u8) -> Vec<u8> {
+        let mut p = b"OpusHead".to_vec();
+        p.extend_from_slice(&[version, channels, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, family]);
+        if family != 0 {
+            p.extend_from_slice(&[channels, 0]);
+            p.extend(0..channels);
+        }
+        p
+    }
+    #[test]
+    fn proof30_opus_head_version_and_family1_channels() {
+        assert!(parse_opus_head(&head(15, 2, 0)).is_ok());
+        assert!(
+            parse_opus_head(&head(16, 2, 0)).is_err(),
+            "incompatible version accepted"
+        );
+        assert!(
+            parse_opus_head(&head(1, 9, 1)).is_err(),
+            "family 1 is 1-8 channels"
+        );
+        assert!(parse_opus_head(&head(1, 9, 255)).is_ok());
     }
 }

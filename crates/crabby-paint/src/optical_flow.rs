@@ -188,7 +188,12 @@ fn sanitize(x: f32) -> f32 {
 
 fn checked_pixels(width: u32, height: u32) -> Option<usize> {
     let n = (width as u64).checked_mul(height as u64)?;
-    if width == 0 || height == 0 || n > MAX_FLOW_PIXELS as u64 {
+    if width == 0
+        || height == 0
+        || width > crate::canvas::MAX_CANVAS_DIM
+        || height > crate::canvas::MAX_CANVAS_DIM
+        || n > MAX_FLOW_PIXELS as u64
+    {
         return None;
     }
     usize::try_from(n).ok()
@@ -210,10 +215,13 @@ fn luma(canvas: &Canvas) -> Vec<f32> {
         .pixels
         .iter()
         .map(|&px| {
+            // Alpha-weighted: invisible stored RGB creates no
+            // apparent motion.
+            let a = ((px >> 24) & 0xff) as f32 / 255.0;
             let r = ((px >> 16) & 0xff) as f32;
             let g = ((px >> 8) & 0xff) as f32;
             let b = (px & 0xff) as f32;
-            (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+            (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 * a
         })
         .collect()
 }
@@ -480,12 +488,17 @@ fn sample_canvas(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
     let px = |xx: u32, yy: u32| {
+        // Premultiplied RGB: bilinear weights must not pull
+        // stored RGB out of transparent pixels into a halo.
+        // `pack` unpremultiplies.
         let p = canvas.pixels[yy as usize * w as usize + xx as usize];
+        let a = ((p >> 24) & 0xff) as f32;
+        let k = a / 255.0;
         [
-            ((p >> 24) & 0xff) as f32,
-            ((p >> 16) & 0xff) as f32,
-            ((p >> 8) & 0xff) as f32,
-            (p & 0xff) as f32,
+            a,
+            ((p >> 16) & 0xff) as f32 * k,
+            ((p >> 8) & 0xff) as f32 * k,
+            (p & 0xff) as f32 * k,
         ]
     };
     let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
@@ -499,6 +512,8 @@ fn sample_canvas(canvas: &Canvas, x: f32, y: f32) -> [f32; 4] {
     out
 }
 
+/// Pack premultiplied `[a, r, g, b]` (0..=255 scale) back to
+/// straight ARGB, canonicalising alpha 0 to `0`.
 fn pack(ch: [f32; 4]) -> u32 {
     let c = |x: f32| -> u32 {
         if x.is_finite() {
@@ -507,7 +522,11 @@ fn pack(ch: [f32; 4]) -> u32 {
             0
         }
     };
-    (c(ch[0]) << 24) | (c(ch[1]) << 16) | (c(ch[2]) << 8) | c(ch[3])
+    if !(ch[0] > 0.5) {
+        return 0;
+    }
+    let un = 255.0 / ch[0];
+    (c(ch[0]) << 24) | (c(ch[1] * un) << 16) | (c(ch[2] * un) << 8) | c(ch[3] * un)
 }
 
 /// Resample `canvas` along `flow`: output pixel `(x, y)`
@@ -521,7 +540,12 @@ pub fn warp_by_flow(canvas: &Canvas, flow: &FlowField, scale: f32) -> Option<Can
     if canvas.width != flow.width || canvas.height != flow.height {
         return None;
     }
-    checked_pixels(canvas.width, canvas.height)?;
+    // A forged field with truncated vectors is corrupt, not
+    // zero flow: refuse instead of returning the identity.
+    let n = checked_pixels(canvas.width, canvas.height)?;
+    if flow.u.len() != n || flow.v.len() != n {
+        return None;
+    }
     let scale = scale.clamp(-8.0, 8.0);
     let mut out = Canvas::new(canvas.width, canvas.height, 0);
     for y in 0..canvas.height {
@@ -544,8 +568,11 @@ pub fn interpolate_frames(a: &Canvas, b: &Canvas, flow_ab: &FlowField, t: f32) -
     if !t.is_finite() {
         return None;
     }
-    pair(a, b)?;
+    let (_, _, n) = pair(a, b)?;
     if flow_ab.width != a.width || flow_ab.height != a.height {
+        return None;
+    }
+    if flow_ab.u.len() != n || flow_ab.v.len() != n {
         return None;
     }
     let t = t.clamp(0.0, 1.0);

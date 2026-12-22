@@ -9,8 +9,13 @@
 //! modal chrome editor (reading item title/tags/note and
 //! tab-group name/color, [`editor`]), Leap-16 tab-strip drag-to-group /
 //! narrow-window chip+tab shrinking / RTL chrome mirroring
-//! ([`strip`]) and save-for-later metadata (site/length tags
-//! + excerpt note) -- and now fetching plus
+//! and Leap-17 multi-select / whole-group drag / tear-off
+//! to a new window ([`strip`]), save-for-later metadata (site/length tags
+//! + excerpt note), Leap-18/19 RTL internal-page / find-bar /
+//! dialog / start / about / print / autofill mirroring
+//! ([`mirror`]), offline reading snapshots
+//! with thumbnail tiles, and the streaming resumable
+//! download writer -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -69,6 +74,15 @@
 //! `referrerpolicy`/`rel="noreferrer"`, fetch() init,
 //! `document.referrer`), and `nosniff` MIME blocking for
 //! script/stylesheet loads; no HSTS preload list ships.
+//! [`websocket`] adds the RFC 6455 client protocol model
+//! (handshake, frame codec, message reassembly, connection
+//! state machine); the JS `WebSocket` constructor and live
+//! socket wiring are still owed (see GAPS.md).
+//! [`extensions`] adds the web-extension manifest model
+//! (MV2/MV3 `manifest.json` parse/validate, Chrome match
+//! patterns, permission-risk/install-consent inventory);
+//! there is no extension runtime, install, or `chrome.*` API
+//! yet (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -108,10 +122,13 @@ pub mod agent;
 pub mod anim_clock;
 pub mod autofill;
 pub mod css_anim;
+pub mod declarative_net;
 pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod extensions;
+pub mod favicon;
 pub mod forms;
 pub mod gzip;
 pub mod i18n;
@@ -120,6 +137,7 @@ pub mod js;
 pub mod library;
 pub mod memory_saver;
 pub mod message_clone;
+pub mod mirror;
 pub mod netstate;
 pub mod omnibox;
 pub mod permission_planner;
@@ -145,13 +163,14 @@ pub mod web_anim;
 pub mod web_security;
 pub mod webapi;
 pub mod webfonts;
+pub mod websocket;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
-    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, RestoreSummaryView,
-    ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView,
-    SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, ReadingSnapshotView,
+    RestoreSummaryView, ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView,
+    SiteDataWriteView, SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use anim_clock::{
     AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
@@ -180,9 +199,9 @@ pub use download_queue::{
 };
 pub use downloads::{
     decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
-    parse_content_range, range_verdict, save_download, sha256_hex, unique_path,
-    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, RangeVerdict,
-    MAX_SAVE_BYTES,
+    parse_content_range, part_path_for, range_verdict, save_download, sha256_hex, unique_path,
+    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, PartDownload,
+    RangeVerdict, ResumeState, MAX_SAVE_BYTES,
 };
 pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
@@ -190,28 +209,42 @@ pub use engine::{
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
-    fetch_from_with_policy, fetch_request, fetch_subresource,
-    fetch_subresource_from, fetch_subresource_with_referrer, fetch_worker_script,
-    hsts_pinned_count, hsts_upgraded_url, host_address_space, image_url_for,
-    is_blocked_link, layout_document, layout_document_animated, layout_document_viewport,
-    layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
-    parse_declarations, parse_declarations_full, parse_html, parse_media_query_list, parse_tracks,
-    pick_srcset, propagate_root_overflow, pseudo_computed_style_at, redirect_refusal, resolve_url,
-    scrollbar_offset_for_thumb, scrollbar_thumb, serialize_computed_style,
-    set_block_third_party_cookies, set_document_cookie, status_text_for, validate_download_url,
-    AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear, ClipRect, Combinator,
-    ComputedStyle, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Declaration,
-    Display, Document, Element, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState,
-    CredentialsMode, HttpRequest, InterceptedResponse, Justify, Layout, LinkHit, MediaEnv,
-    MediaQuery,
-    MediaQueryList, Node, Offset, Overflow, Paint, Position, PseudoClass, RadiusValue,
-    RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit,
-    Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize, ViewportOverflowSource,
-    MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+    fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource, fetch_subresource_from,
+    fetch_subresource_with_referrer, fetch_worker_script, host_address_space, hsts_pinned_count,
+    hsts_upgraded_url, image_url_for, is_blocked_link, is_redirect_status, layout_document, layout_document_animated,
+    layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
+    open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
+    parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
+    pseudo_computed_style_at, redirect_refusal, resolve_url, scrollbar_offset_for_thumb,
+    scrollbar_thumb, serialize_computed_style, set_block_third_party_cookies, set_document_cookie,
+    status_text_for, validate_download_url, AddressSpace, AlignItems, AttrOp, AttrSelector,
+    BorderRadius, Clear, ClipRect, Combinator, ComputedStyle, Containment, ControlHit, ControlKind,
+    CornerRadii, CredentialsMode, CssColor, CssImport, Declaration, Display, Document, Element,
+    FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
+    InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node,
+    Offset, Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow,
+    RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
+    StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
+    MAX_REDIRECTS, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use extensions::{
+    glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,
+    parse_match_pattern, Action as ExtensionAction, Background as ExtensionBackground,
+    ContentScript, Diagnostic as ManifestDiagnostic, ExtensionManifest, HostAccess,
+    HostPattern, ManifestReport, MatchPattern, Permission as ExtensionPermission,
+    Risk as PermissionRisk, SchemePattern, Severity as ManifestSeverity,
+    WebAccessibleResource, MAX_CONTENT_SCRIPTS,
+    MAX_DIAGNOSTICS as MAX_MANIFEST_DIAGNOSTICS,
+    MAX_JSON_DEPTH as MAX_MANIFEST_JSON_DEPTH, MAX_MANIFEST_BYTES, MAX_MATCH_PATTERNS,
+    MAX_PERMISSIONS as MAX_EXTENSION_PERMISSIONS,
+};
+pub use favicon::{
+    capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
+    fallback_url as favicon_fallback_url, fetch_for_document as fetch_favicon_for_document,
+    Favicon, MAX_FAVICON_B64_CHARS, MAX_FAVICON_BYTES, MAX_FAVICON_CANDIDATES, MAX_FAVICON_DIM,
 };
 pub use forms::{
-    encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
-    submit_form_from_document,
+    encode_multipart, encode_text_plain, encode_urlencoded, submit_form, submit_form_from_document,
     ControlKind as FormControlKind, Enctype, Form, FormControl, FormEntry, FormMethod,
     SelectOption, Submission,
 };
@@ -225,9 +258,10 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, dispatch_page_event_detailed, drain_page_animations, run_document_scripts,
-    run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
-    EventDetailValue, PageRuntime, ScriptReport, ScrollRequest,
+    dispatch_page_event, dispatch_page_event_detailed, dispatch_scroll_events,
+    drain_page_animations, run_document_scripts, run_document_scripts_with_runtime,
+    sw_drop_all_worker_realms, DispatchOutcome, ElementScrollMetrics, EventDetailValue,
+    PageRuntime, ScriptReport, ScrollRequest,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,
@@ -247,6 +281,14 @@ pub use memory_saver::{
     MAX_MEMORY_BUDGET_BYTES, MAX_PLAN_INPUTS, MAX_RESTORE_DELAY_MS, MAX_RESTORE_GRACE_SECS,
     MAX_SITE_EXCEPTIONS, MAX_TAB_EST_BYTES, MAX_TRACKED_TABS, MIN_IDLE_THRESHOLD_SECS,
     MIN_MEMORY_BUDGET_BYTES, RESTORE_STAGGER_MS,
+};
+pub use mirror::{
+    about_layout, autofill_layout, autofill_row_layout, dialog_buttons, find_bar_layout,
+    flow as mirror_flow, leading as mirror_leading, leading_icon_cx, print_layout,
+    print_scale_buttons, row_layout as mirror_row_layout, segment_rect, start_layout, start_tile,
+    status_card_layout, text_end, text_start, toggle_knob_cx, trailing as mirror_trailing,
+    AboutLayout, AutofillLayout, AutofillRowLayout, DialogButtons, FindBarLayout, MRect,
+    PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
@@ -273,7 +315,11 @@ pub use print::{
     PrintLine, PrintPage, PrintSettings,
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
-pub use reading_list::{derive_save_metadata, ReadingItem, ReadingList, ReadingSort, SaveMetadata};
+pub use reading_list::{
+    derive_save_metadata, snapshot_export_filename, thumbnail_for, ReadingItem, ReadingList,
+    ReadingSnapshot, ReadingSort, SaveMetadata, Thumbnail, MAX_SNAPSHOT_CHARS,
+    MAX_SNAPSHOT_PARAGRAPHS,
+};
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,
     DedupeMode, FormFieldInput, LoadReport as RestoreLoadReport, LoadedStore, PlannedTab,
@@ -307,10 +353,12 @@ pub use storage::{
     MAX_STORAGE_BYTES_PER_ORIGIN,
 };
 pub use strip::{
-    apply_drop, mirror_x, move_tab_keyboard, plan_strip, reorder_destination, resolve_drop,
-    ChipMode, DragEffect, DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag,
-    TabMode, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W, DRAG_THRESHOLD_PX, LEADING_W,
-    NEW_TAB_W, PINNED_W, TAB_MAX_W, TAB_MIN_W,
+    apply_drop, import_tear_off, mirror_x, move_block_keyboard, move_tab_keyboard, plan_strip,
+    plan_tear_off, remove_torn_tabs, reorder_destination, resolve_drop, ChipMode, DragEffect,
+    DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag, TabMode, TabSelection,
+    TearOffPlan, TornGroup, TornTab, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W,
+    DRAG_THRESHOLD_PX, LEADING_W, MAX_TEAROFF_BYTES, MAX_TEAROFF_TABS, NEW_TAB_W, PINNED_W,
+    TAB_MAX_W, TAB_MIN_W, TEAR_OFF_DY,
 };
 pub use tools::{
     apply_clear, extract_reader, suggestions, suggestions_with_reading, ClearReport,
@@ -334,14 +382,27 @@ pub use webapi::{
 };
 
 pub use transport_security::{
-    content_type_essence, has_nosniff, nosniff_block, referrer_header, HstsStore,
-    NosniffKind, ReferrerPolicy,
-};
-pub use web_security::{
-    check_actual_response, check_preflight_response, filter_exposed_headers,
-    is_cross_origin, mixed_content_verdict, needs_preflight, origin_of,
-    verify_integrity, CspPolicy, CspSet, MixedVerdict, ResourceKind,
+    content_type_essence, has_nosniff, nosniff_block, referrer_header, HstsStore, NosniffKind,
+    ReferrerPolicy,
 };
 pub use urlpattern::{
     ComponentMatch as UrlPatternComponentMatch, UrlPattern, UrlPatternInit, UrlPatternMatch,
+};
+pub use web_security::{
+    check_actual_response, check_preflight_response, filter_exposed_headers, is_cross_origin,
+    mixed_content_verdict, needs_preflight, origin_of, verify_integrity, CspPolicy, CspSet,
+    MixedVerdict, ResourceKind,
+};
+pub use websocket::{
+    accept_key as websocket_accept_key, close_payload as websocket_close_payload, encode_frame,
+    generate_key as websocket_generate_key, is_valid_subprotocol, is_valid_wire_close_code,
+    validate_close_args, validate_subprotocols, validate_url as validate_websocket_url,
+    ClientHandshake as WebSocketHandshake, CloseInfo as WebSocketCloseInfo,
+    Frame as WebSocketFrame, FrameDecoder as WebSocketFrameDecoder,
+    HandshakeOutcome as WebSocketHandshakeOutcome, Message as WebSocketMessage,
+    MessageAssembler as WebSocketMessageAssembler, Opcode as WebSocketOpcode,
+    ReadyState as WebSocketReadyState, ReceiveOutcome as WebSocketReceiveOutcome,
+    Role as WebSocketRole, WsConnection, WsError, WsEvent, MAX_CLOSE_REASON_BYTES,
+    MAX_HANDSHAKE_HEAD_BYTES, MAX_MESSAGE_BYTES as MAX_WEBSOCKET_MESSAGE_BYTES, MAX_SUBPROTOCOLS,
+    MAX_SUBPROTOCOL_CHARS,
 };

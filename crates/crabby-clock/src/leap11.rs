@@ -891,9 +891,13 @@ pub fn fairness_metrics(burdens: &[u64]) -> Option<FairnessMetrics> {
         return None;
     }
     let n = burdens.len() as f64;
+    // `total` saturates at u64::MAX (its field type), but
+    // mean/gini/jain are computed from the f64 sum so an
+    // equal huge distribution still reads as perfectly fair.
     let total: u64 = burdens.iter().fold(0u64, |a, b| a.saturating_add(*b));
-    let mean = total as f64 / n;
-    let (gini, jain) = if total == 0 {
+    let sum_f: f64 = burdens.iter().map(|b| *b as f64).sum();
+    let mean = sum_f / n;
+    let (gini, jain) = if sum_f == 0.0 {
         (0.0, 1.0)
     } else {
         let mut diff_sum = 0f64;
@@ -904,7 +908,7 @@ pub fn fairness_metrics(burdens: &[u64]) -> Option<FairnessMetrics> {
         }
         let gini = diff_sum / (2.0 * n * n * mean);
         let sq_sum: f64 = burdens.iter().map(|b| (*b as f64).powi(2)).sum();
-        let jain = (total as f64).powi(2) / (n * sq_sum);
+        let jain = sum_f.powi(2) / (n * sq_sum);
         (gini.clamp(0.0, 1.0), jain.clamp(0.0, 1.0))
     };
     Some(FairnessMetrics {
@@ -1058,7 +1062,12 @@ pub fn handoff_windows(
     for p in participants {
         // Local work start in UTC minutes, unwrapped.
         let start_utc = p.work_start_min as i64 - p.offset_min as i64;
-        let day_shift = start_utc.div_euclid(1440);
+        // The returned window starts at the wrapped UTC
+        // minute on `utc_weekday`; the local weekday there
+        // is shifted by the offset applied to that wrapped
+        // start (UTC+14 Monday 19:00 is Tuesday local).
+        let wrapped = start_utc.rem_euclid(1440);
+        let day_shift = (wrapped + p.offset_min as i64).div_euclid(1440);
         let local_weekday = (utc_weekday as i64 + day_shift).rem_euclid(7) as usize;
         if p.weekend[local_weekday] {
             out.push(None);
@@ -1488,6 +1497,21 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
 /// placements inside `[window_start, window_end)`, as
 /// `(start, end)` pairs. Useful for offering the freed
 /// time back to the user after a resolution.
+///
+/// The plan is validated against the events before any gap
+/// is reported: exactly one resolution per event (no
+/// missing, duplicated, or unknown ids), every placement
+/// inside its event's window and duration rules (a drop
+/// only where dropping is allowed, a move keeping the
+/// duration, a shorten actually shortening to at least the
+/// minimum), and the stated per-resolution costs, total
+/// cost, and remaining overlap all recomputed and required
+/// to match. A hand-built plan that lies about any of
+/// these is refused (`None`) rather than freeing time the
+/// events never gave up. The `exact` flag is only checked
+/// for the one claim that is decidable here (the exact
+/// pass never runs above [`MAX_EXACT_CONFLICT_EVENTS`]
+/// events); optimality itself is not re-proved.
 pub fn free_gaps_after(
     events: &[ConflictEvent],
     plan: &ConflictPlan,
@@ -1505,18 +1529,87 @@ pub fn free_gaps_after(
     if events.len() > MAX_CONFLICT_EVENTS || events.iter().any(|e| !e.valid()) {
         return None;
     }
-    let mut busy: Vec<(i64, i64)> = plan
-        .resolutions
+    if plan.resolutions.len() != events.len()
+        || (plan.exact && events.len() > MAX_EXACT_CONFLICT_EVENTS)
+    {
+        return None;
+    }
+    let mut event_ids: Vec<u64> = events.iter().map(|e| e.id).collect();
+    event_ids.sort_unstable();
+    if event_ids.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    // Resolve each resolution to its placement, checking
+    // the action against the event and recomputing costs
+    // exactly as `build_plan` states them (saturating).
+    let mut placements: Vec<Option<(i64, i64)>> = Vec::with_capacity(events.len());
+    let mut seen_ids: Vec<u64> = Vec::with_capacity(events.len());
+    let mut total_cost = 0u64;
+    for resolution in &plan.resolutions {
+        if seen_ids.contains(&resolution.id) {
+            return None;
+        }
+        seen_ids.push(resolution.id);
+        let event = events.iter().find(|e| e.id == resolution.id)?;
+        let placement = match resolution.action {
+            ResolutionAction::Keep => Some((event.start, event.end)),
+            ResolutionAction::Drop => {
+                if !event.can_drop {
+                    return None;
+                }
+                None
+            }
+            ResolutionAction::Move { new_start, new_end } => {
+                // A move keeps the duration and actually
+                // moves; anything else is a mislabelled
+                // keep/shorten, which `build_plan` never emits.
+                if new_end.saturating_sub(new_start) != event.duration()
+                    || (new_start, new_end) == (event.start, event.end)
+                {
+                    return None;
+                }
+                Some((new_start, new_end))
+            }
+            ResolutionAction::Shorten { new_start, new_end } => {
+                let duration = new_end.saturating_sub(new_start);
+                if duration >= event.duration() || duration < event.min_duration_secs {
+                    return None;
+                }
+                Some((new_start, new_end))
+            }
+        };
+        if let Some((s, e)) = placement {
+            if s < event.earliest_start || e > event.latest_end {
+                return None;
+            }
+        }
+        let cost = match placement {
+            None => event.drop_cost,
+            Some((s, e)) => placement_cost(event, s, e),
+        };
+        if cost != resolution.cost {
+            return None;
+        }
+        total_cost = total_cost.saturating_add(cost);
+        placements.push(placement);
+    }
+    if total_cost != plan.total_cost {
+        return None;
+    }
+    let mut remaining = 0i64;
+    for i in 0..placements.len() {
+        for j in (i + 1)..placements.len() {
+            if let (Some(a), Some(b)) = (placements[i], placements[j]) {
+                remaining = remaining.saturating_add(overlaps(a, b));
+            }
+        }
+    }
+    if remaining != plan.remaining_overlap_secs {
+        return None;
+    }
+    let mut busy: Vec<(i64, i64)> = placements
         .iter()
-        .filter_map(|r| match r.action {
-            ResolutionAction::Move { new_start, new_end }
-            | ResolutionAction::Shorten { new_start, new_end } => Some((new_start, new_end)),
-            ResolutionAction::Keep => events
-                .iter()
-                .find(|e| e.id == r.id)
-                .map(|e| (e.start, e.end)),
-            ResolutionAction::Drop => None,
-        })
+        .filter_map(|placement| *placement)
         .map(|(s, e)| (s.max(window_start), e.min(window_end)))
         .filter(|(s, e)| e > s)
         .collect();
@@ -1629,8 +1722,11 @@ impl FocusProtocol {
     /// breaks and the closing long break.
     pub fn set_wall_min(&self) -> u32 {
         self.set_focus_min()
-            + self.short_break_min * self.cycles_before_long.saturating_sub(1)
-            + self.long_break_min
+            .saturating_add(
+                self.short_break_min
+                    .saturating_mul(self.cycles_before_long.saturating_sub(1)),
+            )
+            .saturating_add(self.long_break_min)
     }
 }
 
@@ -1671,12 +1767,15 @@ pub struct FocusDayPlan {
 /// merged) until `target_focus_min` of focus is planned or
 /// the windows run out. Breaks are only inserted between
 /// focus blocks and only when the following focus block
-/// also fits somewhere later; a break that would strand
-/// the plan at a window edge is taken at the next window's
-/// start instead. The final focus block may be shortened
-/// to hit the target exactly, but never below 5 minutes —
-/// a smaller remainder is dropped and reported as
-/// shortfall.
+/// also fits somewhere later. Time between windows counts
+/// toward the break owed, but only as far as it goes: a
+/// gap shorter than the break leaves the remainder to be
+/// taken at the next window's start, delaying (or, if the
+/// delayed block no longer fits, stranding) the next focus
+/// block — the break is never silently skipped. The final
+/// focus block may be shortened to hit the target exactly,
+/// but never below 5 minutes — a smaller remainder is
+/// dropped and reported as shortfall.
 pub fn plan_focus_day(
     windows: &[(u32, u32)],
     protocol: &FocusProtocol,
@@ -1705,6 +1804,7 @@ pub fn plan_focus_day(
     let mut focus_done = 0u32;
     let mut cycle = 0u32;
     let mut pending_break: Option<u32> = None; // minutes owed before next focus
+    let mut last_focus_end: Option<u32> = None;
     'windows: for &(ws, we) in &clean {
         let mut cursor = ws;
         loop {
@@ -1719,18 +1819,19 @@ pub fn plan_focus_day(
                 break 'windows;
             }
             let break_len = pending_break.unwrap_or(0);
-            // The break may be split by the window edge: it
-            // is taken inside this window if it fits with
-            // the focus block, otherwise the focus block
-            // starts at the window start and the break is
-            // considered taken during the gap.
-            let start = if cursor + break_len + want <= we {
-                cursor + break_len
-            } else if cursor == ws && ws + want <= we {
-                ws
-            } else {
+            // The next focus may not start until the owed
+            // break has elapsed since the previous focus
+            // ended. A gap between windows therefore covers
+            // the break only up to its own length; any
+            // remainder is taken inside this window (the
+            // break block emitted below is that remainder).
+            let break_ready = last_focus_end
+                .map(|end| end.saturating_add(break_len))
+                .unwrap_or(cursor);
+            let start = cursor.max(break_ready);
+            if start.saturating_add(want) > we {
                 break;
-            };
+            }
             if start > cursor {
                 let kind = if break_len >= protocol.long_break_min {
                     FocusBlockKind::LongBreak
@@ -1753,6 +1854,7 @@ pub fn plan_focus_day(
             });
             focus_done += want;
             cursor = start + want;
+            last_focus_end = Some(cursor);
             pending_break = Some(if cycle % protocol.cycles_before_long == 0 {
                 protocol.long_break_min
             } else {
@@ -2488,10 +2590,18 @@ pub fn temporal_hours(sunrise_min: f64, sunset_min: f64) -> Option<TemporalHours
 }
 
 impl TemporalHours {
+    fn is_valid(&self) -> bool {
+        finite_in(self.sunrise_min, 0.0, 1440.0)
+            && finite_in(self.sunset_min, 0.0, 2880.0)
+            && finite_in(self.day_hour_min, f64::MIN_POSITIVE, 1440.0)
+            && finite_in(self.night_hour_min, f64::MIN_POSITIVE, 1440.0)
+            && (self.day_hour_min * 12.0 + self.night_hour_min * 12.0 - 1440.0).abs() <= 1e-6
+    }
+
     /// Which temporal hour a minute of day falls in:
     /// `(is_day, hour 1..=12, fraction through the hour)`.
     pub fn hour_at(&self, minute_of_day: f64) -> Option<(bool, u32, f64)> {
-        if !finite_in(minute_of_day, 0.0, 1440.0) {
+        if !self.is_valid() || !finite_in(minute_of_day, 0.0, 1440.0) {
             return None;
         }
         // Minutes since sunrise, unwrapped.
@@ -2518,7 +2628,7 @@ impl TemporalHours {
     /// hour: day hours 1..=12 from sunrise, night hours
     /// 1..=12 from sunset.
     pub fn hour_start(&self, is_day: bool, hour: u32) -> Option<f64> {
-        if !(1..=12).contains(&hour) {
+        if !self.is_valid() || !(1..=12).contains(&hour) {
             return None;
         }
         Some(if is_day {
@@ -2604,6 +2714,9 @@ pub fn planetary_ruler_at(
     sunset_min: f64,
     minute_of_day: f64,
 ) -> Option<&'static str> {
+    if weekday > 6 {
+        return None;
+    }
     let temporal = temporal_hours(sunrise_min, sunset_min)?;
     let (is_day, hour, _) = temporal.hour_at(minute_of_day)?;
     // Before sunrise, the night hours belong to the
