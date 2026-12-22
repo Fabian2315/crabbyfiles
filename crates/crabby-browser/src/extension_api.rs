@@ -37,7 +37,10 @@
 //!   sender validation, `alarms.*` scheduling with due-firing
 //!   planning, `action.*` (MV3) / `browserAction.*` /
 //!   `pageAction.*` (MV2) per-tab badge/title/popup/enable
-//!   state, and `i18n` predefined messages plus UI language.
+//!   state, `contextMenus.create/update/remove/removeAll`
+//!   and `commands.getAll` into
+//!   [`crate::extension_menus`], and `i18n` predefined
+//!   messages plus UI language.
 //! - Event listeners are registered per context and gated by
 //!   the same catalog; deliveries are planned values the
 //!   runtime would hand to those contexts. Alarms and global
@@ -54,6 +57,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::extension_menus::{
+    ExtensionMenus, MenuContext, MenuCreate, MenuItemType, MenuUpdate, ShortcutPlatform,
+};
 use crate::extension_package::is_valid_extension_id;
 use crate::extension_registry::ExtensionRegistry;
 use crate::extension_storage::{
@@ -776,7 +782,15 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("contextMenus"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "contextMenus",
+        "update",
+        Some("contextMenus"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "contextMenus",
@@ -784,7 +798,15 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("contextMenus"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "contextMenus",
+        "removeAll",
+        Some("contextMenus"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     evt(
         "contextMenus",
@@ -792,7 +814,7 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("contextMenus"),
         Both,
         CTX_BACKGROUND,
-        false,
+        true,
     ),
     api(
         "webNavigation",
@@ -976,8 +998,8 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         false,
     ),
-    api("commands", "getAll", None, Both, CTX_MAIN, false),
-    evt("commands", "onCommand", None, Both, CTX_BACKGROUND, false),
+    api("commands", "getAll", None, Both, CTX_MAIN, true),
+    evt("commands", "onCommand", None, Both, CTX_BACKGROUND, true),
     api(
         "omnibox",
         "setDefaultSuggestion",
@@ -1268,6 +1290,7 @@ pub struct ExtensionApiHost {
     ports: BTreeMap<u64, Port>,
     pending_messages: BTreeMap<u64, PendingMessage>,
     pending_requests: BTreeMap<u64, PendingPermissionRequest>,
+    menus: ExtensionMenus,
     last_error: BTreeMap<String, String>,
     next_port_id: u64,
     next_message_id: u64,
@@ -1295,6 +1318,7 @@ impl ExtensionApiHost {
             ports: BTreeMap::new(),
             pending_messages: BTreeMap::new(),
             pending_requests: BTreeMap::new(),
+            menus: ExtensionMenus::new(ShortcutPlatform::host()),
             last_error: BTreeMap::new(),
             next_port_id: 1,
             next_message_id: 1,
@@ -1308,6 +1332,14 @@ impl ExtensionApiHost {
     }
     pub fn port_count(&self) -> usize {
         self.ports.values().filter(|p| p.open).count()
+    }
+    /// The context-menu/command model dispatch writes into;
+    /// the shell renders its plans and feeds clicks/keys.
+    pub fn menus_mut(&mut self) -> &mut ExtensionMenus {
+        &mut self.menus
+    }
+    pub fn menus(&self) -> &ExtensionMenus {
+        &self.menus
     }
     pub fn alarm_count(&self, extension_id: &str) -> usize {
         self.alarms
@@ -1324,6 +1356,7 @@ impl ExtensionApiHost {
         self.listeners.retain(|l| l.extension_id != extension_id);
         self.alarms.retain(|(id, _), _| id != extension_id);
         self.action.remove(extension_id);
+        self.menus.forget_extension(extension_id);
         self.last_error.remove(extension_id);
         self.pending_messages
             .retain(|_, m| m.receiver_id != extension_id);
@@ -1723,6 +1756,10 @@ impl ExtensionApiHost {
             || path.starts_with("pageAction.")
         {
             self.dispatch_action(registry, ext, call)
+        } else if path.starts_with("contextMenus.") {
+            self.dispatch_context_menus(ext, call)
+        } else if path.starts_with("commands.") {
+            self.dispatch_commands(registry, ext, call)
         } else if path.starts_with("i18n.") {
             self.dispatch_i18n(ext, call)
         } else if path.starts_with("tabs.") {
@@ -3505,6 +3542,212 @@ impl ExtensionApiHost {
     }
 }
 
+// ---------------------------------------------------------------- context menus / commands dispatch
+
+fn menu_bool(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<bool>, String> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(StorageValue::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn menu_str_list(
+    map: &BTreeMap<String, StorageValue>,
+    key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(value) => Ok(Some(as_str_list(value, key)?)),
+    }
+}
+
+fn menu_contexts(map: &BTreeMap<String, StorageValue>) -> Result<Option<Vec<MenuContext>>, String> {
+    match menu_str_list(map, "contexts")? {
+        None => Ok(None),
+        Some(labels) => {
+            let mut contexts = Vec::new();
+            for label in &labels {
+                contexts.push(
+                    MenuContext::parse(label)
+                        .ok_or_else(|| format!("unknown menu context \"{label}\""))?,
+                );
+            }
+            Ok(Some(contexts))
+        }
+    }
+}
+
+/// `onclick` cannot ride in JSON arguments; the runtime
+/// marks a supplied handler as `true`. Anything else is a
+/// caller bug and refuses by name.
+fn menu_onclick(map: &BTreeMap<String, StorageValue>) -> Result<Option<bool>, String> {
+    match map.get("onclick") {
+        None => Ok(None),
+        Some(StorageValue::Bool(true)) => Ok(Some(true)),
+        Some(_) => Err("onclick must be a function (marked true by the runtime)".into()),
+    }
+}
+
+const MENU_CREATE_KEYS: &[&str] = &[
+    "id",
+    "title",
+    "type",
+    "contexts",
+    "parentId",
+    "documentUrlPatterns",
+    "targetUrlPatterns",
+    "visible",
+    "enabled",
+    "checked",
+    "onclick",
+];
+
+impl ExtensionApiHost {
+    fn dispatch_context_menus(
+        &mut self,
+        ext: &(String, u8, BTreeSet<String>),
+        call: &ApiCall,
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("contextMenus.").unwrap_or_default();
+        let args = &call.args;
+        let mut outcome = ApiOutcome::ok(None);
+        match method {
+            "create" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let map = as_obj(&args[0], "create properties")?;
+                check_keys(map, MENU_CREATE_KEYS, "create properties")?;
+                let create = MenuCreate {
+                    id: match map.get("id") {
+                        None => None,
+                        Some(value) => Some(as_str(value, "id")?.to_string()),
+                    },
+                    title: match map.get("title") {
+                        None => None,
+                        Some(value) => Some(as_str(value, "title")?.to_string()),
+                    },
+                    item_type: match map.get("type") {
+                        None => MenuItemType::Normal,
+                        Some(value) => {
+                            let label = as_str(value, "type")?;
+                            MenuItemType::parse(label)
+                                .ok_or_else(|| format!("unknown menu item type \"{label}\""))?
+                        }
+                    },
+                    contexts: menu_contexts(map)?,
+                    parent_id: match map.get("parentId") {
+                        None => None,
+                        Some(value) => Some(as_str(value, "parentId")?.to_string()),
+                    },
+                    document_url_patterns: menu_str_list(map, "documentUrlPatterns")?
+                        .unwrap_or_default(),
+                    target_url_patterns: menu_str_list(map, "targetUrlPatterns")?
+                        .unwrap_or_default(),
+                    visible: menu_bool(map, "visible")?,
+                    enabled: menu_bool(map, "enabled")?,
+                    checked: menu_bool(map, "checked")?,
+                    has_onclick: menu_onclick(map)?.unwrap_or(false),
+                };
+                let id = self.menus.menus.create(&ext.0, ext.1, &create)?;
+                outcome.value = Some(s(&id));
+            }
+            "update" => {
+                arg_count(args, 2, 2, &call.path)?;
+                let id = as_str(&args[0], "id")?.to_string();
+                let map = as_obj(&args[1], "update properties")?;
+                check_keys(map, MENU_CREATE_KEYS, "update properties")?;
+                if map.contains_key("id") {
+                    return Err("update properties must not carry id".into());
+                }
+                let update = MenuUpdate {
+                    title: match map.get("title") {
+                        None => None,
+                        Some(value) => Some(as_str(value, "title")?.to_string()),
+                    },
+                    item_type: match map.get("type") {
+                        None => None,
+                        Some(value) => {
+                            let label = as_str(value, "type")?;
+                            Some(
+                                MenuItemType::parse(label)
+                                    .ok_or_else(|| format!("unknown menu item type \"{label}\""))?,
+                            )
+                        }
+                    },
+                    contexts: menu_contexts(map)?,
+                    parent_id: match map.get("parentId") {
+                        None => None,
+                        Some(StorageValue::Null) => Some(None),
+                        Some(value) => Some(Some(as_str(value, "parentId")?.to_string())),
+                    },
+                    document_url_patterns: menu_str_list(map, "documentUrlPatterns")?,
+                    target_url_patterns: menu_str_list(map, "targetUrlPatterns")?,
+                    visible: menu_bool(map, "visible")?,
+                    enabled: menu_bool(map, "enabled")?,
+                    checked: menu_bool(map, "checked")?,
+                    has_onclick: menu_onclick(map)?,
+                };
+                self.menus.menus.update(&ext.0, ext.1, &id, &update)?;
+            }
+            "remove" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let id = as_str(&args[0], "id")?;
+                self.menus.menus.remove(&ext.0, id)?;
+            }
+            "removeAll" => {
+                arg_count(args, 0, 0, &call.path)?;
+                self.menus.menus.remove_all(&ext.0);
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        Ok(outcome)
+    }
+
+    fn dispatch_commands(
+        &mut self,
+        registry: &ExtensionRegistry,
+        ext: &(String, u8, BTreeSet<String>),
+        call: &ApiCall,
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("commands.").unwrap_or_default();
+        match method {
+            "getAll" => {
+                arg_count(&call.args, 0, 0, &call.path)?;
+                if !self.menus.commands.is_registered(&ext.0) {
+                    let installed = registry
+                        .get(&ext.0)
+                        .ok_or_else(|| format!("no installed extension with ID {}", ext.0))?;
+                    let definitions = installed.manifest.command_definitions.clone();
+                    self.menus
+                        .commands
+                        .register_extension(&ext.0, &definitions)?;
+                }
+                let commands = self
+                    .menus
+                    .commands
+                    .get_all(&ext.0)
+                    .into_iter()
+                    .map(|command| {
+                        let mut pairs: Vec<(&str, StorageValue)> = vec![("name", s(&command.name))];
+                        if let Some(description) = &command.description {
+                            pairs.push(("description", s(description)));
+                        }
+                        pairs.push((
+                            "shortcut",
+                            command.shortcut.as_deref().map(s).unwrap_or_else(|| s("")),
+                        ));
+                        obj(pairs)
+                    })
+                    .collect();
+                let mut outcome = ApiOutcome::ok(None);
+                outcome.value = Some(arr(commands));
+                Ok(outcome)
+            }
+            _ => Err(format!("no such API: {}", call.path)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- persistence
 
 impl ExtensionApiHost {
@@ -3515,7 +3758,7 @@ impl ExtensionApiHost {
     /// re-validates everything, so a tampered file cannot
     /// smuggle in state dispatch would refuse.
     pub fn save_state(&self) -> String {
-        let mut out = String::from("CRABBY-EXTENSION-API 1\n");
+        let mut out = String::from("CRABBY-EXTENSION-API 2\n");
         let field = |out: &mut String, value: &str| {
             out.push_str(&value.len().to_string());
             out.push('\n');
@@ -3548,6 +3791,7 @@ impl ExtensionApiHost {
             field(&mut out, state.popup.as_deref().unwrap_or_default());
             field(&mut out, if state.enabled { "1" } else { "0" });
         }
+        field(&mut out, &self.menus.save_state());
         out
     }
 
@@ -3559,9 +3803,10 @@ impl ExtensionApiHost {
         }
         let mut reader = StateReader { rest: state };
         let header = reader.line()?;
-        if header != "CRABBY-EXTENSION-API 1" {
+        if header != "CRABBY-EXTENSION-API 1" && header != "CRABBY-EXTENSION-API 2" {
             return Err(format!("unknown extension API state header \"{header}\""));
         }
+        let version2 = header == "CRABBY-EXTENSION-API 2";
         let ui_locale = reader.field()?;
         if ui_locale.is_empty() || ui_locale.len() > 64 {
             return Err("invalid UI locale in extension API state".into());
@@ -3688,6 +3933,10 @@ impl ExtensionApiHost {
             {
                 return Err("duplicate action state in extension API state".into());
             }
+        }
+        if version2 {
+            let menus_state = reader.field()?;
+            host.menus = ExtensionMenus::from_state(&menus_state)?;
         }
         if !reader.rest.is_empty() {
             return Err("trailing data in extension API state".into());
@@ -4725,5 +4974,104 @@ mod tests {
         // State still round-trips after the sweep.
         let state = fx.host.save_state();
         assert!(ExtensionApiHost::from_state(&state).is_ok());
+    }
+
+    #[test]
+    fn context_menus_and_commands_dispatch() {
+        let mut registry = ExtensionRegistry::new();
+        let manifest = r#"{"manifest_version":3,"name":"Menus","version":"1.0",
+            "permissions":["contextMenus"],
+            "background":{"service_worker":"bg.js"},
+            "commands":{
+              "toggle":{"description":"Toggle thing","suggested_key":{"default":"Ctrl+Shift+K"}},
+              "_execute_action":{"suggested_key":{"default":"Alt+Shift+A"}}}}"#;
+        let id = install(&mut registry, manifest, "/ext/menus");
+        let mut storage = ExtensionStorage::new();
+        let mut host = ExtensionApiHost::new("en-US");
+        let bg = ApiCaller::background(&id);
+        let mut now = 50_000u64;
+        let mut call = |host: &mut ExtensionApiHost, path: &str, args: Vec<StorageValue>| {
+            now += 1;
+            host.dispatch(
+                &mut registry,
+                &mut storage,
+                &bg,
+                &ApiCall::new(path, args),
+                now,
+            )
+        };
+        let outcome = call(
+            &mut host,
+            "contextMenus.create",
+            vec![v(
+                r#"{"id":"root","title":"Search %s","contexts":["selection"]}"#,
+            )],
+        );
+        assert!(outcome.is_ok(), "{:?}", outcome.error);
+        assert_eq!(outcome.value, Some(s("root")));
+        // Duplicate, MV3 onclick, unknown key, unknown context.
+        assert!(call(
+            &mut host,
+            "contextMenus.create",
+            vec![v(r#"{"id":"root","title":"Again"}"#)],
+        )
+        .error
+        .unwrap()
+        .contains("already exists"));
+        assert!(call(
+            &mut host,
+            "contextMenus.create",
+            vec![v(r#"{"id":"x","title":"X","onclick":true}"#)],
+        )
+        .error
+        .unwrap()
+        .contains("onClicked"));
+        assert!(call(
+            &mut host,
+            "contextMenus.create",
+            vec![v(r#"{"id":"x","title":"X","bogus":1}"#)],
+        )
+        .error
+        .unwrap()
+        .contains("unknown key"));
+        assert!(call(
+            &mut host,
+            "contextMenus.create",
+            vec![v(r#"{"id":"x","title":"X","contexts":["nope"]}"#)],
+        )
+        .error
+        .unwrap()
+        .contains("unknown menu context"));
+        assert!(call(
+            &mut host,
+            "contextMenus.update",
+            vec![s("root"), v(r#"{"enabled":false}"#)],
+        )
+        .is_ok());
+        assert!(!host.menus().menus.get(&id, "root").unwrap().enabled);
+        // commands.getAll registers manifest definitions.
+        let outcome = call(&mut host, "commands.getAll", vec![]);
+        assert!(outcome.is_ok(), "{:?}", outcome.error);
+        let text = outcome.value.unwrap().to_canonical_json();
+        assert!(text.contains("Ctrl+Shift+K"), "{text}");
+        assert!(text.contains("Toggle thing"), "{text}");
+        assert!(text.contains("_execute_action"), "{text}");
+        // remove / removeAll, then persistence round-trip v2.
+        assert!(call(&mut host, "contextMenus.remove", vec![s("root")]).is_ok());
+        assert!(call(&mut host, "contextMenus.removeAll", vec![]).is_ok());
+        assert!(call(
+            &mut host,
+            "contextMenus.create",
+            vec![v(r#"{"id":"keep","title":"Keep"}"#)],
+        )
+        .is_ok());
+        let state = host.save_state();
+        assert!(state.starts_with("CRABBY-EXTENSION-API 2"));
+        let loaded = ExtensionApiHost::from_state(&state).unwrap();
+        assert!(loaded.menus().menus.get(&id, "keep").is_some());
+        assert_eq!(
+            loaded.menus().commands.get_all(&id)[0].shortcut.as_deref(),
+            Some("Ctrl+Shift+K")
+        );
     }
 }

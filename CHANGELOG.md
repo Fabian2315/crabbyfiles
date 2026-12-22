@@ -48,6 +48,34 @@ version (currently 0.2.0, pre-release; packaging prep on
   merge conflicts resolve to sound off. Honest limit: there
   is still no sound engine, nothing is played, and the D-Bus
   `sound` capability is not advertised.
+### Browser: extension context-menu + command model (2026-12-22)
+- **`chrome.contextMenus` / `chrome.commands` now have a
+  backing model** (AI-assisted, Roshan-directed; chief
+  lane 2), closing the documented context-menu/command
+  surface gap in `crates/crabby-browser`
+  (`src/extension_menus.rs`, dispatch wiring in
+  `src/extension_api.rs`, manifest command definitions
+  retained in full in `src/extensions.rs`). Per-extension
+  menu registry (create/update/remove/removeAll,
+  normal/checkbox/radio/separator, parent trees with
+  cycle/depth refusal, contexts incl.
+  action/page_action/browser_action/tab, document/target
+  URL match patterns, visible/enabled/checked, `%s`
+  selection substitution, radio-group exclusivity and
+  checkbox toggling, MV2 `onclick` vs MV3 `onClicked`),
+  deterministic render plan with Chrome's
+  extension-submenu grouping and separator collapsing,
+  click dispatch with full `OnClickData`, shortcut
+  parsing/normalization/validation (per-platform modifier
+  rules, reserved browser shortcuts, media keys, reserved
+  `_execute_*` names), Chrome's four-suggested-shortcuts
+  cap, cross-extension conflict detection, user remap
+  assignment, `commands.getAll` shaping, onCommand
+  dispatch planning (global vs focused), and bounded
+  persistence re-validated whole on load. Honest limits:
+  model only -- no native menu drawn, no key listener
+  installed, no extension code executes; real-Windows
+  Browser/TLS proof remains owed.
 
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**

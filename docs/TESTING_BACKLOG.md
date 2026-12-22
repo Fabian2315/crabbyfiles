@@ -43,6 +43,21 @@ app, the testing still owed before the app can be called done.
       toggles, and headless Light/Dark/Glass Apps renders.
 - [ ] Screen-reader announcement of the Apps Sound toggle
       and the details-dialog sound row (Orca/UIA/VoiceOver).
+## Browser extension context-menu/command model owed (2026-12-22, chief lane 2)
+- [ ] Shell rendering proof: draw the `extension_menus`
+      render plan as a native context menu (Light/Dark/
+      Glass, submenu grouping, checked/disabled/separator
+      states, `%s` titles) on Linux/Windows/macOS and
+      confirm click routing delivers `OnClickData` to a
+      real extension runtime; offline model tests cover
+      registry/render/click/shortcut/conflict/persistence
+      semantics only.
+- [ ] Native key-listener proof: global vs focused
+      command shortcuts, reserved-shortcut behaviour, and
+      media keys on real Windows/macOS/Linux keyboards;
+      no listener exists yet.
+- [ ] Real-Windows Browser/TLS proof remains owed
+      (unchanged by this bundle).
 
 ## Notifications digest daemon owed (2026-12-22, chief lane 5)
 - [ ] Real-session proof: run `--digest-daemon` against a
