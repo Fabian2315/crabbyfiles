@@ -243,19 +243,50 @@ impl TaskbarItem {
 
 /// Merge pinned and running lists into taskbar order: pinned
 /// order first (running state folded in), then unpinned
-/// running apps in the order given. Duplicate ids fold into
-/// the first occurrence; urgent/focused/badge take the max.
+/// running apps in the order given. Ids canonicalize by
+/// trimming (matching the pin store), so a padded running
+/// report folds into its pin instead of a second button;
+/// items with no id are dropped rather than merging every
+/// orphan into one button. Duplicate ids fold into the
+/// first occurrence (its label wins unless empty);
+/// urgent/badge take the
+/// max. Exactly one button can be focused: the first
+/// focused report wins, and the focused button is never
+/// also urgent.
 pub fn merge_taskbar(pinned: &[TaskbarItem], running: &[TaskbarItem]) -> Vec<TaskbarItem> {
     let mut out: Vec<TaskbarItem> = Vec::new();
+    let mut focused_claimed = false;
     for item in pinned.iter().chain(running.iter()) {
-        if let Some(existing) = out.iter_mut().find(|e| e.id == item.id) {
+        let id = item.id.trim();
+        if id.is_empty() || id.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let focused = item.focused && !focused_claimed;
+        if focused {
+            focused_claimed = true;
+        }
+        if let Some(existing) = out.iter_mut().find(|e| e.id == id) {
             existing.pinned |= item.pinned;
             existing.running |= item.running;
-            existing.focused |= item.focused;
-            existing.urgent |= item.urgent;
+            existing.focused |= focused;
+            existing.urgent |= item.urgent && !item.focused;
             existing.badge = existing.badge.max(item.badge);
+            if existing.label.trim().is_empty() && !item.label.trim().is_empty() {
+                existing.label = item.label.clone();
+            }
         } else {
-            out.push(item.clone());
+            let mut item = item.clone();
+            item.id = id.to_string();
+            item.focused = focused;
+            if focused {
+                item.urgent = false;
+            }
+            out.push(item);
+        }
+    }
+    for item in &mut out {
+        if item.focused {
+            item.urgent = false;
         }
     }
     out
@@ -3556,6 +3587,29 @@ mod tests {
         assert!(merged[0].pinned && merged[0].running && merged[0].focused);
         assert_eq!(merged[0].badge, 3);
         assert_eq!(merged[2].id, "term");
+    }
+
+    #[test]
+    fn lane5_taskbar_merge_hostile_ids_single_focus() {
+        let mut pin = item("files");
+        pin.pinned = true;
+        pin.label = String::new();
+        let mut run = item(" files ");
+        run.label = "Files".into();
+        run.running = true;
+        run.focused = true;
+        run.urgent = true;
+        let mut other = item("mail");
+        other.focused = true;
+        let merged = merge_taskbar(&[pin, item(""), item("  ")], &[run, other]);
+        assert_eq!(merged.len(), 2, "padded folds, id-less dropped");
+        assert_eq!(merged[0].id, "files");
+        assert_eq!(
+            merged[0].label, "Files",
+            "empty pin label fills from running"
+        );
+        assert!(merged[0].focused && !merged[0].urgent);
+        assert!(!merged[1].focused, "exactly one focused button");
     }
 
     #[test]
