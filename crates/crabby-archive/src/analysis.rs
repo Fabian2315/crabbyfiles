@@ -109,8 +109,31 @@ impl ListingHealth {
                     && self.split <= n
             })
             && self.escaping_links.len() <= self.links
-            && self.largest.len() <= 5
-            && self.largest.len() <= self.files
+            && self.largest.len() == self.files.min(5)
+            // Largest are files: sizes sum within the
+            // total, all-empty files total zero, and a
+            // zero-size largest entry means every file
+            // is empty (top-5 of a listing with data
+            // cannot end in a zero while data exists
+            // unless the zero entries are the empty
+            // files and the rest accounts the total).
+            && self
+                .largest
+                .iter()
+                .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size))
+                .is_some_and(|sum| sum <= self.total_unpacked)
+            && (self.empty_files < self.files || self.total_unpacked == 0)
+            && self.largest.iter().all(|(_, size)| {
+                *size > 0
+                    || self.empty_files > 0
+            })
+            && (self.largest.last().is_none_or(|(_, size)| *size > 0)
+                || self.largest.len() == self.files
+                || self
+                    .largest
+                    .iter()
+                    .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size))
+                    .is_some_and(|sum| sum == self.total_unpacked))
             && self
                 .largest
                 .iter()
@@ -313,6 +336,31 @@ pub(crate) fn destination_key(name: &str) -> String {
         .join("/")
 }
 
+/// The payload-root directory spelling: `.` components
+/// only, no leading separator. `./` is the root entry real
+/// RPM/DEB packages carry; `/`, `//`, and `\\` key to the
+/// same empty destination but are absolute/UNC roots some
+/// extractors strip and others honour, so they are not
+/// benign root spellings anywhere.
+pub(crate) fn is_payload_root(name: &str) -> bool {
+    let mut saw_dot = false;
+    for comp in name.split(['/', '\\']) {
+        if comp.is_empty() {
+            // A leading separator is an absolute root;
+            // interior/trailing empties are spelling noise
+            // only after a dot component.
+            if !saw_dot {
+                return false;
+            }
+        } else if comp == "." {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_dot
+}
+
 /// Canonical decomposition of one precomposed Latin letter
 /// into base + combining mark(s), for the destination fold.
 /// Only the letters whose NFC/NFD spellings real filesystems
@@ -365,6 +413,26 @@ fn decompose_latin(c: char, out: &mut String) {
         '\u{022c}' | '\u{022d}' => Some("o\u{0303}\u{0304}"),
         '\u{0230}' | '\u{0231}' => Some("o\u{0307}\u{0304}"),
         '\u{1e9b}' => Some("\u{017f}\u{0307}"),
+        // Latin Extended Additional two-mark letters: the
+        // one-mark table below folded these with only the
+        // first mark (colliding with the one-mark letter,
+        // apart from the decomposed spelling).
+        '\u{1e08}' | '\u{1e09}' => Some("c\u{0327}\u{0301}"),
+        '\u{1e14}' | '\u{1e15}' => Some("e\u{0304}\u{0300}"),
+        '\u{1e16}' | '\u{1e17}' => Some("e\u{0304}\u{0301}"),
+        '\u{1e1c}' | '\u{1e1d}' => Some("e\u{0327}\u{0306}"),
+        '\u{1e2e}' | '\u{1e2f}' => Some("i\u{0308}\u{0301}"),
+        '\u{1e38}' | '\u{1e39}' => Some("l\u{0323}\u{0304}"),
+        '\u{1e4c}' | '\u{1e4d}' => Some("o\u{0303}\u{0301}"),
+        '\u{1e4e}' | '\u{1e4f}' => Some("o\u{0303}\u{0308}"),
+        '\u{1e50}' | '\u{1e51}' => Some("o\u{0304}\u{0300}"),
+        '\u{1e52}' | '\u{1e53}' => Some("o\u{0304}\u{0301}"),
+        '\u{1e5c}' | '\u{1e5d}' => Some("r\u{0323}\u{0304}"),
+        '\u{1e64}' | '\u{1e65}' => Some("s\u{0301}\u{0307}"),
+        '\u{1e66}' | '\u{1e67}' => Some("s\u{030c}\u{0307}"),
+        '\u{1e68}' | '\u{1e69}' => Some("s\u{0323}\u{0307}"),
+        '\u{1e78}' | '\u{1e79}' => Some("u\u{0303}\u{0301}"),
+        '\u{1e7a}' | '\u{1e7b}' => Some("u\u{0304}\u{0308}"),
         '\u{0400}' | '\u{0450}' => Some("\u{0435}\u{0300}"),
         '\u{040d}' | '\u{045d}' => Some("\u{0438}\u{0300}"),
         '\u{04d0}' | '\u{04d1}' => Some("\u{0430}\u{0306}"),
@@ -928,6 +996,7 @@ pub(crate) fn destination_fold(name: &str) -> String {
             // Hebrew points / Arabic marks carry their own
             // canonical classes; ordering only the 0300
             // block left those spellings folding apart.
+            '\u{05c5}' | '\u{05c7}' => 18,
             '\u{05bc}' => 21,
             '\u{05bd}' => 22,
             '\u{05bf}' => 23,
@@ -1196,7 +1265,7 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         // A root directory entry (`./`, the payload root in
         // real RPM/DEB packages) is benign; a file keying to
         // the root is not a name at all.
-        let root_dir = e.is_dir && canonical_empty;
+        let root_dir = e.is_dir && crate::analysis::is_payload_root(&e.name);
         // A file named like a folder (`a.txt/.`, `a.txt/`)
         // is refused by create preflight; health must not
         // call it clean either.
@@ -1619,7 +1688,7 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         // Destination-equivalence key (see `destination_key`):
         // `./a.txt` and `a.txt` are one destination.
         let key = destination_key(&item.archive_name);
-        let root_dir = item.is_dir && key.is_empty();
+        let root_dir = item.is_dir && is_payload_root(&item.archive_name);
         if !item.is_dir
             && (item.archive_name.ends_with(['/', '\\'])
                 || item
