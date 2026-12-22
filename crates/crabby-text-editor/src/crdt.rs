@@ -120,8 +120,14 @@ impl Op {
 pub enum Integrated {
     /// Applied now (and may have unblocked buffered ops).
     Applied,
-    /// Already known; idempotent no-op.
+    /// Already known with the same payload; idempotent no-op.
     Duplicate,
+    /// The id is already known with a *different* payload
+    /// (proof9). Silent first-wins diverged replicas that saw
+    /// the payloads in opposite orders, and a buffered forged
+    /// op poisoned the legitimate op's id forever; the host
+    /// must treat this as a peer/protocol fault, not a retry.
+    Conflict,
     /// Causal dependency missing; held in the pending buffer.
     Buffered,
     /// Refused: a cap was hit or the op is malformed.
@@ -147,6 +153,7 @@ pub struct CrdtStats {
     pub actors: usize,
     pub applied_ops: u64,
     pub duplicate_ops: u64,
+    pub conflict_ops: u64,
     pub refused_ops: u64,
 }
 
@@ -176,6 +183,11 @@ pub struct Crdt {
     /// anchored-on check scan the whole buffer per op /
     /// per tombstone (quadratic at MAX_PENDING).
     pending: HashMap<Id, Op>,
+    /// Delete op id -> target, for payload-conflict checks on
+    /// duplicate deletes (the element only records the first
+    /// deleter). Pruned with its tombstone at GC, after which
+    /// a duplicate delete is unverifiable and stays Duplicate.
+    delete_targets: HashMap<Id, Id>,
     waiting: HashMap<Id, Vec<Id>>,
     /// Maintained pending aggregates for admission checks:
     /// rescanning the buffer per integrate near a cap was
@@ -199,6 +211,7 @@ impl Crdt {
             elements: HashMap::new(),
             children: HashMap::new(),
             pending: HashMap::new(),
+            delete_targets: HashMap::new(),
             waiting: HashMap::new(),
             pending_actor_counts: HashMap::new(),
             pending_inserts: 0,
@@ -430,6 +443,7 @@ impl Crdt {
                     .insert(Reverse((ts, id.actor, id.seq)), id);
             }
             Op::Delete { id, target } => {
+                self.delete_targets.insert(id, target);
                 if let Some(el) = self.elements.get_mut(&target) {
                     if el.deleted_by.is_none() {
                         el.deleted_by = Some(id);
@@ -520,6 +534,10 @@ impl Crdt {
             return Integrated::Refused;
         }
         if self.is_seen(op.id()) || self.pending.contains_key(&op.id()) {
+            if self.payload_conflicts(&op) {
+                self.stats.conflict_ops = self.stats.conflict_ops.saturating_add(1);
+                return Integrated::Conflict;
+            }
             self.stats.duplicate_ops = self.stats.duplicate_ops.saturating_add(1);
             return Integrated::Duplicate;
         }
@@ -535,7 +553,9 @@ impl Crdt {
                     self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
                     return Integrated::Refused;
                 }
+                let applied_id = op.id();
                 self.apply(op);
+                self.drain_pending(Some(applied_id));
                 return Integrated::Applied;
             }
         }
@@ -552,11 +572,11 @@ impl Crdt {
             return Integrated::Buffered;
         }
         let applied_id = op.id();
-        let was_insert = matches!(op, Op::Insert { .. });
         self.apply(op);
-        if was_insert {
-            self.drain_pending(Some(applied_id));
-        }
+        // Deletes drain too (proof9): ops anchored on a delete
+        // op's id resolve once it applies instead of pending
+        // forever.
+        self.drain_pending(Some(applied_id));
         Integrated::Applied
     }
 
@@ -615,7 +635,7 @@ impl Crdt {
                 queue.extend(
                     self.waiting
                         .keys()
-                        .filter(|dep| self.elements.contains_key(dep))
+                        .filter(|dep| self.elements.contains_key(dep) || self.is_seen(**dep))
                         .copied()
                         .collect::<Vec<_>>(),
                 );
@@ -637,15 +657,47 @@ impl Crdt {
         if self.is_seen(op.id()) {
             return;
         }
+        // Dependency seen but absent as an element (a delete
+        // op id, or GC'd): an insert anchored there can never
+        // land — refuse it instead of pending forever; a
+        // delete of it is already effected (proof9).
+        if let Some(dep) = op.dependency() {
+            if !self.elements.contains_key(&dep) && self.is_seen(dep) {
+                if matches!(op, Op::Insert { .. }) {
+                    self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                    return;
+                }
+                let id = op.id();
+                self.apply(op);
+                queue.push(id);
+                return;
+            }
+        }
         if self.apply_cap_refused(&op) {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return;
         }
-        let was_insert = matches!(op, Op::Insert { .. });
         let id = op.id();
         self.apply(op);
-        if was_insert {
-            queue.push(id);
+        queue.push(id);
+    }
+
+    /// True when `op`'s id is known with a different payload.
+    /// Unverifiable ids (GC'd, frontier-only) are not conflicts.
+    fn payload_conflicts(&self, op: &Op) -> bool {
+        if let Some(known) = self.pending.get(&op.id()) {
+            return known != op;
+        }
+        match *op {
+            Op::Insert { id, after, ch, ts } => match self.elements.get(&id) {
+                Some(el) => el.after != after || el.ch != ch || el.ts != ts,
+                // Known id, no element: it was a delete (or GC'd).
+                None => self.delete_targets.contains_key(&id),
+            },
+            Op::Delete { id, target } => match self.delete_targets.get(&id) {
+                Some(known) => *known != target,
+                None => self.elements.contains_key(&id),
+            },
         }
     }
 
@@ -708,6 +760,9 @@ impl Crdt {
         let mut removed = 0;
         for id in doomed {
             if let Some(el) = self.elements.remove(&id) {
+                if let Some(deleter) = el.deleted_by {
+                    self.delete_targets.remove(&deleter);
+                }
                 if let Some(siblings) = self.children.get_mut(&el.after) {
                     siblings.remove(&Reverse((el.ts, id.actor, id.seq)));
                 }
@@ -822,16 +877,21 @@ impl Crdt {
             .pending
             .values()
             .filter(|op| {
-                matches!(op, Op::Insert { .. })
-                    && op
-                        .dependency()
-                        .is_some_and(|dep| !self.elements.contains_key(&dep) && self.is_seen(dep))
+                op.dependency()
+                    .is_some_and(|dep| !self.elements.contains_key(&dep) && self.is_seen(dep))
             })
             .map(|op| op.id())
             .collect();
         for id in orphaned {
-            if self.take_pending(id).is_some() {
-                self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            if let Some(op) = self.take_pending(id) {
+                if matches!(op, Op::Insert { .. }) {
+                    self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                } else {
+                    // Delete of a seen-but-absent target is
+                    // already effected; applying advances the
+                    // frontier instead of pending forever.
+                    self.apply(op);
+                }
             }
         }
         applied
@@ -1461,5 +1521,76 @@ mod tests {
         };
         assert_eq!(a.integrate(forged), Integrated::Refused);
         assert_eq!(a.stats().pending, 0);
+    }
+    #[test]
+    fn proof9_duplicate_id_different_payload_is_conflict() {
+        let mut c = Crdt::new(1);
+        let insert = Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: None,
+            ch: 'a',
+            ts: 1,
+        };
+        assert_eq!(c.integrate(insert), Integrated::Applied);
+        assert_eq!(c.integrate(insert), Integrated::Duplicate);
+        // Same id, different payload: silent first-wins would
+        // diverge replicas that saw the payloads in opposite
+        // orders; it must surface as a conflict, not a duplicate.
+        let forged = Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: None,
+            ch: 'b',
+            ts: 1,
+        };
+        assert_eq!(c.integrate(forged), Integrated::Conflict);
+        let forged_delete = Op::Delete {
+            id: Id { actor: 2, seq: 1 },
+            target: Id { actor: 2, seq: 1 },
+        };
+        assert_eq!(c.integrate(forged_delete), Integrated::Conflict);
+        assert_eq!(c.text(), "a");
+        // Pending-id poisoning: a buffered forged op must not
+        // make the legitimate op a silent duplicate either.
+        let mut d = Crdt::new(1);
+        let pending = Op::Insert {
+            id: Id { actor: 3, seq: 5 },
+            after: Some(Id { actor: 9, seq: 9 }),
+            ch: 'x',
+            ts: 1,
+        };
+        assert_eq!(d.integrate(pending), Integrated::Buffered);
+        let legit = Op::Insert {
+            id: Id { actor: 3, seq: 5 },
+            after: None,
+            ch: 'y',
+            ts: 1,
+        };
+        assert_eq!(d.integrate(legit), Integrated::Conflict);
+        assert_eq!(c.stats().conflict_ops, 2);
+    }
+
+    #[test]
+    fn proof9_pending_insert_anchored_on_delete_drains() {
+        // Insert anchored on a delete op's id, arriving before
+        // the delete: once the delete applies the anchor is
+        // known-absent, so the insert must resolve (refuse)
+        // instead of pending forever.
+        let mut a = Crdt::new(1);
+        let ops = a.insert_local(0, "ab").unwrap();
+        let del = a.delete_local(0).unwrap();
+        let anchored = Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: Some(del.id()),
+            ch: 'z',
+            ts: 9,
+        };
+        let mut b = Crdt::new(3);
+        assert_eq!(b.integrate(anchored), Integrated::Buffered);
+        for op in &ops {
+            b.integrate(*op);
+        }
+        assert_eq!(b.integrate(del), Integrated::Applied);
+        assert_eq!(b.stats().pending, 0);
+        assert_eq!(b.text(), "b");
     }
 }

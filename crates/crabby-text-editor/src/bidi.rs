@@ -145,6 +145,16 @@ pub fn bidi_class(c: char) -> BidiClass {
         | '\u{06d6}'..='\u{06dc}'
         | '\u{20d0}'..='\u{20f0}'
         | '\u{fe20}'..='\u{fe2f}' => NSM,
+        // Canonical invisible-format set is BN (proof9):
+        // deprecated formats, tags, Egyptian controls and
+        // noncharacters defaulted to strong L and set the
+        // paragraph direction. Before the script arms:
+        // U+08E2 sits inside the Arabic block range below.
+        _ if crate::unicode_audit::is_invisible_format(c)
+            && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}') =>
+        {
+            BN
+        }
         // Hebrew letters and punctuation block.
         '\u{05d0}'..='\u{05ea}'
         | '\u{05f0}'..='\u{05f2}'
@@ -168,8 +178,6 @@ pub fn bidi_class(c: char) -> BidiClass {
         | '\u{0750}'..='\u{077f}'
         | '\u{08a0}'..='\u{08ff}'
         | '\u{fe70}'..='\u{fefc}' => AL,
-        // Zero-width / soft hyphen / word joiner: BN.
-        '\u{00ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => BN,
         // ASCII + general punctuation/symbols: neutral ON.
         '!'..='/'
         | ':'..='@'
@@ -867,5 +875,25 @@ mod tests {
         assert!(report.truncated);
         let (_, report) = resolve_levels("abc", None);
         assert!(!report.truncated);
+    }
+    #[test]
+    fn proof9_format_chars_are_not_strong_l() {
+        for c in [
+            '\u{206a}',
+            '\u{e0041}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{2061}',
+            '\u{fff9}',
+        ] {
+            assert_eq!(bidi_class(c), BidiClass::BN, "U+{:04X}", c as u32);
+            let text = format!("{c}\u{5d0}");
+            assert_eq!(
+                paragraph_direction(&text),
+                BaseDirection::Rtl,
+                "U+{:04X}",
+                c as u32
+            );
+        }
     }
 }

@@ -835,10 +835,10 @@ pub struct Diagnostic {
 /// or compromised server must not be able to spoof labels,
 /// reorder displayed text, or hide characters in it.
 fn is_display_hostile(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    // The crate-wide canonical set (proof9): the local copy
+    // missed soft hyphen, deprecated formats, tag chars,
+    // Egyptian format controls, specials and noncharacters.
+    crate::unicode_audit::is_display_hostile(c)
 }
 
 /// Single-line server display text, capped in chars.
@@ -3022,7 +3022,7 @@ impl LspClient {
             let clean = |v: Option<&Json>| {
                 v.and_then(Json::as_str).map(|s| {
                     s.chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| !crate::unicode_audit::is_display_hostile(*c))
                         .take(256)
                         .collect::<String>()
                 })
@@ -5827,5 +5827,19 @@ mod proof_tests {
         assert!(v.to_string_compact().starts_with("[[["));
         drop(cloned);
         drop(v);
+    }
+    #[test]
+    fn proof9_display_sanitizer_canonical_format_set() {
+        let title = "Fix\u{e0041}\u{206a}\u{13430}\u{00ad}\u{180e}\u{fff9}\u{fdd0}\u{2065}x";
+        let shown = sanitize_display(title, 100);
+        assert!(
+            shown.starts_with("Fix") && shown.ends_with('x'),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.chars().any(crate::unicode_audit::is_display_hostile),
+            "{shown:?}"
+        );
+        assert_eq!(sanitize_multiline("a\u{e0080}b\nc", 100), "a b\nc");
     }
 }

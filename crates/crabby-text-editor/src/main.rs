@@ -398,7 +398,10 @@ fn validate_rename_name(name: &str) -> Result<(), String> {
             "the new name is over {MAX_RENAME_NAME_CHARS} characters"
         ));
     }
-    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || crabby_text_editor::unicode_audit::is_display_hostile(c))
+    {
         return Err("the new name cannot contain whitespace or control characters".into());
     }
     Ok(())
@@ -8098,5 +8101,12 @@ mod wrap_tests {
         app.editor.doc_mut().move_to(0, false);
         ensure_visible(&mut app, 640.0, 480.0, &mono);
         assert_eq!(app.editor.doc().scroll_seg, 0);
+    }
+    #[test]
+    fn proof9_rename_name_rejects_format_spoofing() {
+        assert!(validate_rename_name("foo\u{e0041}bar").is_err());
+        assert!(validate_rename_name("foo\u{202e}bar").is_err());
+        assert!(validate_rename_name("foo\u{13430}bar").is_err());
+        assert!(validate_rename_name("foo_bar").is_ok());
     }
 }

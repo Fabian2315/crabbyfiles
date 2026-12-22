@@ -445,7 +445,19 @@ impl Diff {
     /// are sanitised of newlines so a hostile file name cannot
     /// forge extra header lines.
     pub fn render_unified(&self, old_label: &str, new_label: &str, context: usize) -> String {
-        let clean = |s: &str| s.replace(['\n', '\r'], " ");
+        // Newlines forge header lines; escapes/format chars
+        // spoof the label itself (proof9).
+        let clean = |s: &str| {
+            s.chars()
+                .map(|c| {
+                    if crate::unicode_audit::is_display_hostile(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        };
         let mut out = format!("--- {}\n+++ {}\n", clean(old_label), clean(new_label));
         for hunk in self.hunks(context) {
             // Unified headers are 1-based; a zero-count side
@@ -767,5 +779,13 @@ mod tests {
         };
         let out = d.render_unified("a", "b", 0);
         assert!(out.contains("@@"));
+    }
+    #[test]
+    fn proof9_unified_labels_strip_format_and_escape() {
+        let d = diff_texts("a\n", "b\n");
+        let out = d.render_unified("a\u{1b}[31m\u{202e}x", "b\u{e0041}y", 0);
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+        assert!(!out.contains('\u{202e}'), "{out:?}");
+        assert!(!out.contains('\u{e0041}'), "{out:?}");
     }
 }
