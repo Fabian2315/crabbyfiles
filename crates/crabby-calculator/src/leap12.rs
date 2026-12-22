@@ -1132,6 +1132,13 @@ fn neighbours(u: &[f64], i: usize, boundary: Boundary) -> (f64, f64) {
 /// not 0/0). Returns inf/0 only when the true result is
 /// out of f64 range.
 fn scaled_ratio(numerators: &[f64], denominators: &[f64]) -> f64 {
+    // A zero numerator is exactly zero however extreme the
+    // other factors: decompose(0) invented a mantissa and
+    // exponent, and 0 * inf read as NaN (zero-speed
+    // advection on an extreme grid refused).
+    if numerators.iter().any(|v| *v == 0.0) {
+        return 0.0;
+    }
     fn decompose(v: f64) -> (f64, i32) {
         // v > 0 finite. Normalise subnormals first.
         let mut v = v;
@@ -1184,9 +1191,11 @@ fn pde_solution(values: Vec<f64>, dx: f64, dt: f64, steps: usize) -> Option<PdeS
         0.0
     } else {
         let scaled: f64 = values.iter().map(|v| (v / max_abs).powi(2)).sum();
-        let a = max_abs * scaled.sqrt();
-        let b = dx.sqrt();
-        fin(if a.abs() <= b.abs() { a * b } else { b * a })?
+        // Three-factor product via exponent decomposition:
+        // max_abs * sqrt(scaled) overflowed before the
+        // tiny sqrt(dx) could shrink it (4096 values of
+        // 1e308 at dx = 1e-300 refused).
+        fin(scaled_ratio(&[max_abs, scaled.sqrt(), dx.sqrt()], &[]))?
     };
     Some(PdeSolution {
         values,

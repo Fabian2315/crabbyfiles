@@ -2905,7 +2905,11 @@ pub fn poly_compose(outer: &[f64], inner: &[f64]) -> Option<Vec<f64>> {
 }
 
 fn poly_term_scale(coeffs: &[f64], x: f64) -> f64 {
-    let ax = x.abs().max(1.0);
+    // No |x| >= 1 floor: at a critical point near 0 the
+    // floor inflated the scale by the high-degree
+    // coefficients, mistaking (x^2 - 1e-12)(x - 10)'s
+    // critical point 0 for a tangential root.
+    let ax = x.abs();
     coeffs
         .iter()
         .enumerate()
@@ -3020,11 +3024,13 @@ fn poly_roots_rec(coeffs: &[f64]) -> Vec<f64> {
             roots.retain(|r| {
                 !tangential
                     .iter()
-                    .any(|c| (r - c).abs() <= 1e-6 * (1.0 + c.abs()))
+                    .any(|c| (r - c).abs() <= 1e-6 * c.abs().max(bound * 1e-6))
             });
             roots.extend(tangential);
             roots.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())));
+            // No absolute floor: it merged distinct roots
+            // 1e-12 apart. Bound-scaled like the retain above.
+            roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(bound * 1e-6));
             roots
         }
     }

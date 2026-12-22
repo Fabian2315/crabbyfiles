@@ -3280,6 +3280,37 @@ impl Svd {
         if !shape_ok(&self.u, self.rows) || !shape_ok(&self.v, self.cols) {
             return None;
         }
+        // Orthonormality: shape/finiteness alone let a
+        // forged u column of norm 100 through, and the
+        // pseudoinverse certified it. Columns at zero
+        // singular values may be zero (the constructor's
+        // convention) or unit; every other column must be
+        // unit, and distinct columns orthogonal.
+        let tol = 1e-9;
+        let columns_ok = |mat: &[Vec<f64>]| -> bool {
+            let norms: Vec<f64> = (0..k)
+                .map(|j| mat.iter().fold(0.0f64, |acc, row| acc.hypot(row[j])))
+                .collect();
+            for j in 0..k {
+                let unit = (norms[j] - 1.0).abs() <= tol;
+                let zero = norms[j] <= tol;
+                if !unit && !(zero && self.s[j] == 0.0) {
+                    return false;
+                }
+            }
+            for a in 0..k {
+                for b in a + 1..k {
+                    let dot: f64 = mat.iter().map(|row| row[a] * row[b]).sum();
+                    if !dot.is_finite() || dot.abs() > tol {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        if !columns_ok(&self.u) || !columns_ok(&self.v) {
+            return None;
+        }
         Some(())
     }
 

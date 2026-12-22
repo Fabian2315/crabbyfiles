@@ -656,9 +656,17 @@ impl Dual {
     }
 
     pub fn atan(self) -> Option<Self> {
+        // d/(1+v^2) overflowed the denominator at |v| =
+        // 1e200, zeroing a representable derivative; divide
+        // through by v^2 there instead.
+        let d = if self.v.abs() <= 1.0 {
+            self.d / (1.0 + self.v * self.v)
+        } else {
+            ((self.d / self.v) / self.v) / (1.0 + 1.0 / (self.v * self.v))
+        };
         Self {
             v: self.v.atan(),
-            d: self.d / (1.0 + self.v * self.v),
+            d,
         }
         .ok()
     }
@@ -1621,12 +1629,22 @@ impl TriangularFuzzy {
         if x == self.b {
             return 1.0;
         }
-        // Halve before subtracting: b - a overflows for
-        // opposite-signed extremes and the ratio read 0.
+        // Scale by the largest magnitude before
+        // subtracting: b - a overflows for opposite-signed
+        // extremes, and halving flushed subnormal endpoints
+        // to zero (membership read 0/0 = NaN).
+        let m = x
+            .abs()
+            .max(self.a.abs())
+            .max(self.b.abs())
+            .max(self.c.abs());
+        if m == 0.0 {
+            return 1.0;
+        }
         if x < self.b {
-            (x / 2.0 - self.a / 2.0) / (self.b / 2.0 - self.a / 2.0)
+            (x / m - self.a / m) / (self.b / m - self.a / m)
         } else {
-            (self.c / 2.0 - x / 2.0) / (self.c / 2.0 - self.b / 2.0)
+            (self.c / m - x / m) / (self.c / m - self.b / m)
         }
     }
 
@@ -1758,10 +1776,20 @@ impl TrapezoidalFuzzy {
         if (self.b..=self.c).contains(&x) {
             return 1.0;
         }
+        // Scaled ratio, as in TriangularFuzzy::membership.
+        let m = x
+            .abs()
+            .max(self.a.abs())
+            .max(self.b.abs())
+            .max(self.c.abs())
+            .max(self.d.abs());
+        if m == 0.0 {
+            return 1.0;
+        }
         if x < self.b {
-            (x / 2.0 - self.a / 2.0) / (self.b / 2.0 - self.a / 2.0)
+            (x / m - self.a / m) / (self.b / m - self.a / m)
         } else {
-            (self.d / 2.0 - x / 2.0) / (self.d / 2.0 - self.c / 2.0)
+            (self.d / m - x / m) / (self.d / m - self.c / m)
         }
     }
 

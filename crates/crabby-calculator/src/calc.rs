@@ -1335,9 +1335,39 @@ pub fn sanitize(input: &str) -> String {
                     }
                 }
                 '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
-                _ => {
+                _ if c.is_whitespace() => {
                     if !out.is_empty() && !out.ends_with(' ') {
                         out.push(' ');
+                    }
+                }
+                _ => {
+                    // Unknown glyph. It may only act as a
+                    // space separator between two value
+                    // tokens (`2&3` -> `2 3`, which the engine
+                    // refuses as juxtaposition). Anywhere else
+                    // a space would silently drop it and the
+                    // rest would evaluate (`$5`, `5€`, `90°`,
+                    // `sin(90°)`, `5€+3` all read as bare
+                    // expressions), so it becomes a `#` the
+                    // engine refuses, like the dangling caret
+                    // for a baseless superscript.
+                    let prev = out.trim_end().chars().last();
+                    let next = chars[i..].iter().find(|n| !n.is_whitespace());
+                    let prev_is_value = prev
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ')' | '!' | '%'));
+                    let next_is_value = next.is_some_and(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '.' | '(' | '（' | '√' | 'π' | 'τ' | 'φ' | '０'..='９')
+                    });
+                    if prev_is_value && next_is_value {
+                        if !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                    } else if !out.ends_with('#') {
+                        if prev_is_value && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                        out.push('#');
                     }
                 }
             }

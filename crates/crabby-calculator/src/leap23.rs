@@ -2144,11 +2144,29 @@ fn elec_c_mul(a: ElecPhasor, b: ElecPhasor) -> ElecPhasor {
 }
 /// Complex division `a/b`; `None` if `b` is (near-)zero or inputs non-finite.
 fn elec_c_div(a: ElecPhasor, b: ElecPhasor) -> Option<ElecPhasor> {
-    let den = b.0 * b.0 + b.1 * b.1;
-    if !fin(a.0) || !fin(a.1) || !fin(den) || den <= 1.0e-300 {
+    // Scale both phasors by their largest component first:
+    // the raw denominator squared underflowed at 1e-200
+    // (refusing Zin = ZL at zero length) and overflowed
+    // at 1e200; an absolute threshold cannot serve both.
+    if !fin(a.0) || !fin(a.1) || !fin(b.0) || !fin(b.1) {
         return None;
     }
-    let q = ((a.0 * b.0 + a.1 * b.1) / den, (a.1 * b.0 - a.0 * b.1) / den);
+    let mb = b.0.abs().max(b.1.abs());
+    if mb == 0.0 {
+        return None;
+    }
+    let ma = a.0.abs().max(a.1.abs());
+    if ma == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let (as0, as1) = (a.0 / ma, a.1 / ma);
+    let (bs0, bs1) = (b.0 / mb, b.1 / mb);
+    let den = bs0 * bs0 + bs1 * bs1;
+    let scale = ma / mb;
+    let q = (
+        scale * ((as0 * bs0 + as1 * bs1) / den),
+        scale * ((as1 * bs0 - as0 * bs1) / den),
+    );
     if fin(q.0) && fin(q.1) {
         Some(q)
     } else {

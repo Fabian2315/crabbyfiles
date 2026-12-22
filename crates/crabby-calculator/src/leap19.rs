@@ -2462,11 +2462,36 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
     order.sort_by(|&a, &b| jobs[a].1.total_cmp(&jobs[b].1));
     // Max-heap of processing times of scheduled jobs.
     let mut scheduled: Vec<usize> = Vec::new();
-    let mut total = 0.0;
     let mut late = 0usize;
+    // Recompute the total from the scheduled set (sorted,
+    // compensated) each step: a running total stuck at
+    // inf after a drop (inf - 1e308 = inf), judging even
+    // zero-time jobs late.
+    let total_of = |scheduled: &[usize]| -> f64 {
+        let mut times: Vec<f64> = scheduled.iter().map(|&j| jobs[j].0).collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        let (mut total, mut comp) = (0.0f64, 0.0f64);
+        for w in times {
+            let sum = total + w;
+            if !sum.is_finite() {
+                // All times are non-negative, so an infinite
+                // partial sum is a genuinely infinite total
+                // (compensation would turn it into NaN, and
+                // NaN > deadline is false: nothing dropped).
+                return f64::INFINITY;
+            }
+            if total.abs() >= w.abs() {
+                comp += (total - sum) + w;
+            } else {
+                comp += (w - sum) + total;
+            }
+            total = sum;
+        }
+        total + comp
+    };
     for job in order {
         scheduled.push(job);
-        total += jobs[job].0;
+        let total = total_of(&scheduled);
         // Slack relative to the deadline: an absolute
         // 1e-12 declared a 6e-13 job with a 5e-13
         // deadline on-time.
@@ -2478,7 +2503,6 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
                     worst = i;
                 }
             }
-            total -= jobs[scheduled[worst]].0;
             scheduled.remove(worst);
             late += 1;
         }

@@ -560,8 +560,18 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
         {
             return None;
         }
-    } else if cat.name != "Fuel economy"
-        && !(f.to_base.is_finite() && f.to_base > 0.0 && t.to_base.is_finite() && t.to_base > 0.0)
+    } else if cat.name == "Fuel economy" {
+        // Identity included: a forged fuel unit must not
+        // convert to itself just because from == to.
+        if !matches!(f.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
+            || !matches!(t.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
+        {
+            return None;
+        }
+    } else if !(f.to_base.is_finite()
+        && f.to_base > 0.0
+        && t.to_base.is_finite()
+        && t.to_base > 0.0)
     {
         return None;
     }
@@ -1856,7 +1866,9 @@ pub fn power_ratio_to_db(ratio: f64) -> Option<f64> {
 
 pub fn db_to_power_ratio(db: f64) -> Option<f64> {
     let v = 10f64.powf(db / 10.0);
-    (db.is_finite() && v.is_finite()).then_some(v)
+    // Underflow to 0 is not a ratio: 10^-1000 is positive
+    // but unrepresentable, like ph_to_hydrogen's guard.
+    (db.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
@@ -1865,7 +1877,9 @@ pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
 
 pub fn db_to_amplitude_ratio(db: f64) -> Option<f64> {
     let v = 10f64.powf(db / 20.0);
-    (db.is_finite() && v.is_finite()).then_some(v)
+    // Underflow to 0 is not a ratio: 10^-1000 is positive
+    // but unrepresentable, like ph_to_hydrogen's guard.
+    (db.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// dBm (decibels relative to 1 mW) <-> watts.
@@ -1873,7 +1887,7 @@ pub fn dbm_to_watts(dbm: f64) -> Option<f64> {
     // Fold the 1e-3 into the exponent: 3100 dBm is 1e307 W,
     // but forming 10^310 first overflowed to inf.
     let v = 10f64.powf((dbm - 30.0) / 10.0);
-    (dbm.is_finite() && v.is_finite()).then_some(v)
+    (dbm.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 pub fn watts_to_dbm(watts: f64) -> Option<f64> {

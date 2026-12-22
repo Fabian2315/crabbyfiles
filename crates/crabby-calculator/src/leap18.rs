@@ -1816,11 +1816,16 @@ pub fn voronoi_cells(points: &[Point], lo: Point, hi: Point) -> Option<Vec<Vec<P
 }
 
 fn signed_area2(polygon: &[Point]) -> f64 {
+    // Translate to the first vertex first: untranslated
+    // shoelace terms ~1e18 cancelled to exactly 0 for a
+    // unit square at the 1e9 coordinate cap, refusing it
+    // as degenerate.
+    let o = polygon[0];
     let mut s = 0.0;
     for i in 0..polygon.len() {
         let a = polygon[i];
         let b = polygon[(i + 1) % polygon.len()];
-        s += a.x * b.y - b.x * a.y;
+        s += (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y);
     }
     s
 }
@@ -3367,8 +3372,22 @@ pub fn gbm_mean_variance(mu: f64, sigma: f64, x0: f64, t: f64) -> Option<(f64, f
     {
         return None;
     }
-    let mean = x0 * (mu * t).exp();
-    let var = x0 * x0 * (2.0 * mu * t).exp() * ((sigma * sigma * t).exp() - 1.0);
+    // Log-form fallback when exp(mu t) over/underflows
+    // against a compensating x0; variance as
+    // (mean * sqrt(expm1(sigma^2 t)))^2 so x0^2 cannot
+    // overflow before the exponential shrinks it, and
+    // expm1 keeps tiny-sigma variance from cancelling.
+    let mean = {
+        let direct = x0 * (mu * t).exp();
+        if direct.is_finite() && direct > 0.0 {
+            direct
+        } else {
+            (x0.ln() + mu * t).exp()
+        }
+    };
+    let z = (sigma * t.sqrt()).powi(2);
+    let scaled = mean * z.exp_m1().sqrt();
+    let var = scaled * scaled;
     Some((fin(mean)?, fin(var)?))
 }
 
@@ -3397,8 +3416,24 @@ pub fn ou_transition_moments(
         return None;
     }
     let decay = (-theta * dt).exp();
-    let mean = mu + (x - mu) * decay;
-    let var = sigma * sigma * (1.0 - decay * decay) / (2.0 * theta);
+    // Lerp form: x - mu overflowed for opposite extremes.
+    let mean = mu * (1.0 - decay) + x * decay;
+    // Var = sigma^2 * g with g = (1 - e^{-2 theta dt}) /
+    // (2 theta), formed via expm1 (tiny theta*dt
+    // cancelled to 0) and applied as (sigma*sqrt(g))^2
+    // (sigma^2 overflowed at sigma = 1e200).
+    let w = theta * dt;
+    let g = if w < 1.0 {
+        if w == 0.0 {
+            dt
+        } else {
+            dt * (-(-2.0 * w).exp_m1()) / (2.0 * w)
+        }
+    } else {
+        (-(-2.0 * w).exp_m1()) / (2.0 * theta)
+    };
+    let scaled = sigma * g.sqrt();
+    let var = scaled * scaled;
     Some((fin(mean)?, fin(var)?))
 }
 

@@ -1317,11 +1317,16 @@ impl BSpline {
     pub fn curvature(&self, u: f64) -> Option<f64> {
         let v = self.eval_derivative(u)?;
         let a = self.eval_second_derivative(u)?;
-        let speed2 = v.0 * v.0 + v.1 * v.1;
-        if speed2 == 0.0 {
+        // Normalise by speed before forming products:
+        // numerator and speed^3 both overflowed at 1e200
+        // control scale, giving NaN for curvature 5e-201.
+        let speed = v.0.hypot(v.1);
+        if speed == 0.0 || !finite(speed) {
             return None;
         }
-        let k = (v.0 * a.1 - v.1 * a.0) / (speed2 * speed2.sqrt());
+        let (ux, uy) = (v.0 / speed, v.1 / speed);
+        let (ax, ay) = (a.0 / speed, a.1 / speed);
+        let k = (ux * ay - uy * ax) / speed;
         finite(k).then_some(k)
     }
 
@@ -2006,29 +2011,57 @@ pub fn gp_kernel_value(
     }
     let r = r2.sqrt();
     let sf2 = signal_sd * signal_sd;
-    let value = match kernel {
-        GpKernel::SquaredExponential => sf2 * (-0.5 * r2).exp(),
+    // (factor, log factor): the log form rescues cases
+    // where sf2 overflows or the factor underflows but
+    // the product is representable.
+    let (factor, log_factor) = match kernel {
+        GpKernel::SquaredExponential => ((-0.5 * r2).exp(), -0.5 * r2),
         GpKernel::Matern32 => {
             let t = 3.0f64.sqrt() * r;
-            sf2 * (1.0 + t) * (-t).exp()
+            ((1.0 + t) * (-t).exp(), (1.0 + t).ln() - t)
         }
         GpKernel::Matern52 => {
             let t = 5.0f64.sqrt() * r;
-            sf2 * (1.0 + t + t * t / 3.0) * (-t).exp()
+            let poly = 1.0 + t + t * t / 3.0;
+            let log_poly = if poly.is_finite() {
+                poly.ln()
+            } else {
+                2.0 * t.ln() + (1.0 / 3.0 + 1.0 / t + 1.0 / (t * t)).ln()
+            };
+            (poly * (-t).exp(), log_poly - t)
         }
-        GpKernel::Exponential => sf2 * (-r).exp(),
+        GpKernel::Exponential => ((-r).exp(), -r),
         GpKernel::Periodic { period } => {
-            // Sum of per-dimension sin^2 terms (product form).
+            // Sum of per-dimension sin^2 terms (product
+            // form). Divide before squaring: sin^2(0) /
+            // (1e-200)^2 was 0/0 = NaN at identical points.
             let mut s = 0.0;
             for k in 0..x.len() {
                 let phase = std::f64::consts::PI * (x[k] - y[k]).abs() / period;
-                let sin = phase.sin();
-                s += sin * sin / (scales[k] * scales[k]);
+                let scaled_sin = phase.sin() / scales[k];
+                s += scaled_sin * scaled_sin;
             }
-            sf2 * (-2.0 * s).exp()
+            ((-2.0 * s).exp(), -2.0 * s)
         }
-        GpKernel::Linear => sf2 * dot,
-        GpKernel::RationalQuadratic { alpha } => sf2 * (1.0 + r2 / (2.0 * alpha)).powf(-alpha),
+        GpKernel::Linear => (dot, dot.abs().ln()),
+        GpKernel::RationalQuadratic { alpha } => {
+            let ratio = r2 / (2.0 * alpha);
+            let log_factor = if ratio.is_finite() {
+                -alpha * ratio.ln_1p()
+            } else {
+                -alpha * (r2.ln() - (2.0 * alpha).ln())
+            };
+            ((1.0 + ratio).powf(-alpha), log_factor)
+        }
+    };
+    let value = if sf2.is_finite() && factor != 0.0 {
+        sf2 * factor
+    } else if factor == 0.0 && log_factor == f64::NEG_INFINITY {
+        0.0
+    } else {
+        // Sign only matters for the linear kernel.
+        let sign = if factor < 0.0 { -1.0 } else { 1.0 };
+        sign * (2.0 * signal_sd.ln() + log_factor).exp()
     };
     finite(value).then_some(value)
 }
