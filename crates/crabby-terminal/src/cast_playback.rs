@@ -132,6 +132,12 @@ pub struct SeekPlan {
     pub rows: Option<u32>,
     /// Playback-time position of the target.
     pub playback_ms: u64,
+    /// Events inside `[from_event, to_event)` that must
+    /// NOT be replayed (input, sensitive output, bad
+    /// resizes): the range is an index span, not a licence
+    /// to apply every event in it. Filter with
+    /// [`PlaybackPlan::replayable`].
+    pub skipped_events: usize,
     /// True when `from_event` is a keyframe index vs 0.
     /// Keyframes are event indices, not state snapshots:
     /// this is a clean start only if the player snapshotted
@@ -174,8 +180,27 @@ fn parse_resize(data: &str) -> Option<(u32, u32)> {
 }
 
 fn count_osc52(data: &str) -> usize {
-    // Count OSC 52 introducers; payload content is never read out.
-    data.matches("\u{1b}]52").count()
+    // Count clipboard sequences by the shared VT
+    // classification, not a byte pattern: the pattern
+    // missed leading-zero spellings, C1 introducers,
+    // kitty OSC 5522 and iTerm2 copy capture (proof
+    // round 4). Payload content is never read out.
+    // Limits raised to the event size: the default scan
+    // caps would silently stop counting past 1 MiB /
+    // 65536 sequences, under-reporting the audit.
+    crate::vt::scan_with_limits(
+        data.as_bytes(),
+        crate::vt::ScanLimits {
+            max_input_bytes: data.len(),
+            max_string_bytes: data.len(),
+            max_csi_param_bytes: data.len(),
+            max_sequences: data.len().saturating_add(1),
+        },
+    )
+    .sequences
+    .iter()
+    .filter(|seq| seq.kind == crate::vt::SequenceKind::Clipboard)
+    .count()
 }
 
 impl PlaybackPlan {
@@ -251,7 +276,7 @@ impl PlaybackPlan {
                     label: e
                         .data
                         .chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
                         .take(128)
                         .collect(),
                 });
@@ -287,13 +312,26 @@ impl PlaybackPlan {
     }
 
     /// Whether an event may be replayed under policy + safety:
-    /// input only on opt-in; bad resizes never.
+    /// input only on opt-in; bad resizes never; output
+    /// carrying a sensitive sequence (clipboard, query,
+    /// host command, window op, notification, unknown OSC,
+    /// DCS/APC — the shared VT classification) never, as a
+    /// whole event: replaying the text around it would
+    /// require scrubbing, which is the player's explicit
+    /// choice via `vt::sanitize_for_replay`, not a silent
+    /// default here (proof round 4).
     pub fn replayable(&self, index: usize) -> bool {
         match self.events.get(index) {
             Some(e) => match e.kind {
                 EventKind::Input => self.policy.replay_input,
                 EventKind::Resize => parse_resize(&e.data).is_some(),
-                _ => true,
+                EventKind::Output => {
+                    let report = crate::vt::scan(e.data.as_bytes());
+                    // A truncated scan has not seen the tail:
+                    // refuse rather than guess it is clean.
+                    !report.truncated_input && report.max_risk() < crate::vt::Risk::Sensitive
+                }
+                EventKind::Marker => true,
             },
             None => false,
         }
@@ -339,9 +377,14 @@ impl PlaybackPlan {
                 }
             }
         }
+        let from_event = from_event.min(to_event);
+        let skipped_events = (from_event..to_event)
+            .filter(|&i| !self.replayable(i))
+            .count();
         SeekPlan {
-            from_event: from_event.min(to_event),
+            from_event,
             to_event,
+            skipped_events,
             cols,
             rows,
             playback_ms: self.to_playback_ms(target_ms),
@@ -358,6 +401,20 @@ impl PlaybackPlan {
         let mut bytes = 0usize;
         for (i, e) in self.events.iter().enumerate() {
             if !self.replayable(i) {
+                // Split the frame here: a [from,to) range
+                // must never span a skipped event, or a
+                // player applying the range replays it.
+                if let Some(s) = start.take() {
+                    frames.push(Frame {
+                        playback_ms: bucket.saturating_mul(frame_ms),
+                        from_event: s,
+                        to_event: i,
+                        output_bytes: bytes,
+                    });
+                    if frames.len() >= MAX_FRAMES {
+                        return frames;
+                    }
+                }
                 continue;
             }
             let b = self.playback_times[i] / frame_ms;

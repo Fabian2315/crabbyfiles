@@ -15,7 +15,7 @@
     "linux",
     "macos"
   ],
-  "platform_status": "not-yet-standalone-released",
+  "platform_status": "released-prerelease-unsigned",
   "version": "0.2.0",
   "package_id": "crabby-calendar",
   "honest_limits": [

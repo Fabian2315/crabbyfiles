@@ -1200,77 +1200,161 @@ pub fn efibootmgr_argv(state: &InstallerState, parts: &[DetailedPartition]) -> O
 /// be handed to a helper: balanced braces, a boot entry, a
 /// versioned kernel + initrd line, exactly one `root=` per
 /// kernel line, Debian cryptopts (never Arch cryptdevice).
+/// Non-comment, non-empty lines, trimmed. Presence checks
+/// must scan these, never `text.contains`: a comment carrying
+/// `insmod part_gpt` / `title Crabby Linux` / `root=UUID=...`
+/// is not boot configuration, and prefix spoofs
+/// (`insmod part_gpt_evil`) contain the required substring
+/// while loading a different module.
+fn real_boot_lines(text: &str) -> Vec<&str> {
+    // ASCII space/tab indentation only (what the generator
+    // emits): Unicode trim laundered NBSP-indented lines
+    // GRUB/systemd-boot read as different tokens.
+    text.split('\n')
+        .map(|l| l.trim_matches([' ', '\t']))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+/// Kernel/initrd version suffix as Debian spells it
+/// (`6.12.41+deb13-amd64`, or the placeholder): no path
+/// separators, traversal, quotes or format chars.
+fn valid_kernel_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && !v.starts_with(['.', '-'])
+        && !v.contains("..")
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+}
+
 pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationReport {
     let mut r = ValidationReport::default();
-    let opens = text.matches('{').count();
-    let closes = text.matches('}').count();
+    // Generated bootloader text is a few hundred bytes. An
+    // oversized input refuses as one bounded issue instead of
+    // an unbounded Vec of per-line errors copying hostile lines.
+    if text.len() > 65_536 {
+        r.issues.push(Issue::err(
+            "boot-oversized",
+            "bootloader config exceeds 65536 bytes; refusing".into(),
+        ));
+        return r;
+    }
+    // Generated bootloader text is plain ASCII, LF lines.
+    // CR, NBSP/Unicode whitespace and bidi/format chars are
+    // token content to GRUB/systemd-boot, never separators:
+    // a validator splitting on them certifies a different
+    // config than the bootloader reads.
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || (c.is_whitespace() && !c.is_ascii_whitespace())
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{00ad}')
+    }) {
+        r.issues.push(Issue::err(
+            "boot-encoding",
+            "bootloader config contains CR, non-ASCII whitespace or format characters".into(),
+        ));
+        return r;
+    }
+    let real = real_boot_lines(text);
+    let has_exact = |line: &str| real.iter().any(|l| *l == line);
+    // Versioned kernel/initrd path: the version suffix must be
+    // a non-empty token, not the bare `vmlinuz-` prefix.
+    let has_versioned = |prefix: &str| {
+        real.iter().any(|l| {
+            l.strip_prefix(prefix).is_some_and(|rest| {
+                rest.split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|v| !v.is_empty())
+                    && !rest.starts_with(char::is_whitespace)
+            })
+        })
+    };
+    let opens = real.iter().filter(|l| l.ends_with('{')).count();
+    let closes = real.iter().filter(|l| **l == "}").count();
     if opens != closes {
         r.issues.push(Issue::err(
             "boot-braces",
             format!("unbalanced braces in bootloader config ({opens} open, {closes} close)"),
         ));
     }
-    if text.contains("cryptdevice=") {
+    let kernel_tokens: Vec<&str> = real
+        .iter()
+        .filter(|l| l.starts_with("linux ") || l.starts_with("options "))
+        .flat_map(|l| l.split_ascii_whitespace())
+        .collect();
+    if kernel_tokens.iter().any(|t| t.starts_with("cryptdevice=")) {
         r.issues.push(Issue::err(
             "boot-cryptdevice",
             "cryptdevice= is Arch initramfs syntax; Debian uses cryptopts= + /etc/crypttab".into(),
         ));
     }
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("linux ") || trimmed.starts_with("options ") {
-            let roots = trimmed.matches("root=").count();
-            if roots != 1 {
-                r.issues.push(Issue::err(
-                    "boot-root-count",
-                    format!("kernel line has {roots} root= tokens; exactly one is required"),
-                ));
-            }
+    for trimmed in real.iter().filter(|l| {
+        (kind != BootloaderKind::SystemdBoot && l.starts_with("linux "))
+            || l.starts_with("options ")
+    }) {
+        let roots = trimmed
+            .split_ascii_whitespace()
+            .filter(|t| t.starts_with("root="))
+            .count();
+        if roots != 1 {
+            r.issues.push(Issue::err(
+                "boot-root-count",
+                format!("kernel line has {roots} root= tokens; exactly one is required"),
+            ));
         }
     }
     // Line allowlist: presence checks alone let an extra
     // directive (a second menuentry, chainloader, password,
     // set superusers...) ride along in otherwise-valid text.
     // Only lines the generator emits may appear.
-    let count_prefix = |prefix: &str| {
-        text.lines()
-            .filter(|l| l.trim_start().starts_with(prefix))
-            .count()
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
+    let count_prefix = |prefix: &str| real.iter().filter(|l| l.starts_with(prefix)).count();
+    let mut unknown_lines = 0usize;
+    for trimmed in &real {
+        let trimmed = *trimmed;
         let allowed = match kind {
             BootloaderKind::GrubUefi | BootloaderKind::GrubBios => {
+                // Exact generated vocabulary, not prefixes:
+                // `insmod evil_module`, `set default=1` and a
+                // search for some other filesystem all carried
+                // an allowed prefix before.
                 trimmed == "}"
+                    || trimmed == "set default=0"
+                    || trimmed == "set timeout=5"
+                    || trimmed == "menuentry \"Crabby Linux\" {"
+                    || trimmed == "menuentry \"Crabby Linux (recovery)\" {"
                     || [
-                        "set default=",
-                        "set timeout=",
-                        "insmod ",
-                        "cryptomount -u ",
-                        "search --no-floppy --fs-uuid --set=root ",
-                        "menuentry \"Crabby Linux\" {",
-                        "menuentry \"Crabby Linux (recovery)\" {",
-                        "linux /boot/vmlinuz-",
-                        "initrd /boot/initrd.img-",
+                        "part_gpt",
+                        "ext2",
+                        "btrfs",
+                        "xfs",
+                        "fat",
+                        "cryptodisk",
+                        "luks2",
+                        "gcry_rijndael",
+                        "gcry_sha256",
                     ]
                     .iter()
-                    .any(|p| trimmed.starts_with(p))
+                    .any(|m| trimmed == format!("insmod {m}"))
+                    || trimmed
+                        .strip_prefix("cryptomount -u ")
+                        .is_some_and(|a| a.len() == 32 && a.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || trimmed
+                        .strip_prefix("search --no-floppy --fs-uuid --set=root ")
+                        .is_some_and(valid_uuid)
+                    || trimmed.starts_with("linux /boot/vmlinuz-")
+                    || trimmed.starts_with("initrd /boot/initrd.img-")
             }
-            BootloaderKind::SystemdBoot => [
-                "title Crabby Linux",
-                "linux /vmlinuz-",
-                "initrd /initrd.img-",
-                "options ",
-                "default ",
-                "timeout ",
-                "console-mode ",
-                "editor ",
-            ]
-            .iter()
-            .any(|p| trimmed.starts_with(p)),
+            BootloaderKind::SystemdBoot => {
+                trimmed == "title Crabby Linux"
+                    || trimmed == "default crabby.conf"
+                    || trimmed == "timeout 5"
+                    || trimmed == "console-mode max"
+                    || trimmed == "editor no"
+                    || trimmed.starts_with("linux /vmlinuz-")
+                    || trimmed.starts_with("initrd /initrd.img-")
+                    || trimmed.starts_with("options ")
+            }
         };
         // Shell/GRUB metacharacters have no place in any
         // generated line (the menuentry braces are the one
@@ -1279,11 +1363,24 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             .chars()
             .any(|c| c.is_control() || matches!(c, ';' | '$' | '`' | '|' | '&' | '<' | '>'));
         if !allowed || metachars {
-            r.issues.push(Issue::err(
-                "boot-unknown-line",
-                format!("bootloader config line {trimmed:?} is not generated-config vocabulary"),
-            ));
+            unknown_lines += 1;
+            // Bounded report: first few offending lines (each
+            // truncated), then a count — never one copied
+            // hostile line per issue without limit.
+            if unknown_lines <= 16 {
+                let shown: String = trimmed.chars().take(120).collect();
+                r.issues.push(Issue::err(
+                    "boot-unknown-line",
+                    format!("bootloader config line {shown:?} is not generated-config vocabulary"),
+                ));
+            }
         }
+    }
+    if unknown_lines > 16 {
+        r.issues.push(Issue::err(
+            "boot-unknown-line",
+            format!("{unknown_lines} bootloader config lines are not generated-config vocabulary (truncated)"),
+        ));
     }
     match kind {
         BootloaderKind::GrubUefi | BootloaderKind::GrubBios => {
@@ -1296,32 +1393,28 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
                     "GRUB config must carry exactly the main and recovery entries".into(),
                 ));
             }
-            if !text.contains("menuentry \"Crabby Linux\"") {
+            if !has_exact("menuentry \"Crabby Linux\" {")
+                || !has_exact("menuentry \"Crabby Linux (recovery)\" {")
+            {
                 r.issues.push(Issue::err(
                     "boot-entry",
                     "GRUB config has no Crabby Linux menuentry".into(),
                 ));
             }
-            if !text
-                .lines()
-                .any(|l| l.trim_start().starts_with("linux /boot/vmlinuz-"))
-            {
+            if !has_versioned("linux /boot/vmlinuz-") {
                 r.issues.push(Issue::err(
                     "boot-kernel",
                     "GRUB config has no linux /boot/vmlinuz-<version> line (Debian versioned path)"
                         .into(),
                 ));
             }
-            if !text
-                .lines()
-                .any(|l| l.trim_start().starts_with("initrd /boot/initrd.img-"))
-            {
+            if !has_versioned("initrd /boot/initrd.img-") {
                 r.issues.push(Issue::err(
                     "boot-initrd",
                     "GRUB config has no initrd /boot/initrd.img-<version> line".into(),
                 ));
             }
-            if !text.contains("insmod part_gpt") {
+            if !has_exact("insmod part_gpt") {
                 r.issues.push(Issue::err(
                     "boot-part-gpt",
                     "GRUB config does not insmod part_gpt for a GPT disk".into(),
@@ -1329,43 +1422,326 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             }
         }
         BootloaderKind::SystemdBoot => {
-            if count_prefix("title ") > 1
-                || count_prefix("linux ") > 1
-                || count_prefix("initrd ") > 1
-                || count_prefix("options ") > 1
+            // Exactly one of each entry line: a missing
+            // initrd/options line is an unbootable entry, not
+            // a partial pass (loader.conf lines default/timeout/
+            // console-mode/editor stay optional here).
+            if count_prefix("title ") != 1
+                || count_prefix("linux ") != 1
+                || count_prefix("initrd ") != 1
+                || count_prefix("options ") != 1
             {
                 r.issues.push(Issue::err(
                     "boot-entry-count",
-                    "systemd-boot text carries duplicate entry lines".into(),
+                    "systemd-boot entry must carry exactly one title/linux/initrd/options line"
+                        .into(),
                 ));
             }
-            if !text.contains("title Crabby Linux") || !text.contains("options ") {
+            if !has_exact("title Crabby Linux") {
                 r.issues.push(Issue::err(
                     "boot-entry",
-                    "systemd-boot entry lacks title/options".into(),
+                    "systemd-boot entry lacks the Crabby Linux title".into(),
                 ));
             }
-            if !text.contains("linux /vmlinuz-") {
+            if !has_versioned("linux /vmlinuz-") {
                 r.issues.push(Issue::err(
                     "boot-kernel",
                     "systemd-boot entry has no versioned linux /vmlinuz-<version> line".into(),
                 ));
             }
+            if !has_versioned("initrd /initrd.img-") {
+                r.issues.push(Issue::err(
+                    "boot-initrd",
+                    "systemd-boot entry has no versioned initrd /initrd.img-<version> line".into(),
+                ));
+            }
         }
     }
-    if !text.contains("root=UUID=") {
+    // root= must be a kernel-line token naming a real UUID;
+    // a comment, or bare `root=UUID=`, proves nothing.
+    if !kernel_tokens
+        .iter()
+        .any(|t| t.strip_prefix("root=UUID=").is_some_and(valid_uuid))
+    {
         r.issues.push(Issue::err(
             "boot-root",
-            "bootloader config has no root=UUID= kernel parameter".into(),
+            "bootloader config has no root=UUID=<uuid> kernel parameter".into(),
         ));
     }
-    if text.contains("root=/dev/sd")
-        || text.contains("root=/dev/nvme")
-        || text.contains("root=/dev/mapper/")
-    {
+    if kernel_tokens.iter().any(|t| {
+        t.starts_with("root=/dev/sd")
+            || t.starts_with("root=/dev/nvme")
+            || t.starts_with("root=/dev/mapper/")
+    }) {
         r.issues.push(Issue::err(
             "boot-root-device",
             "root must be the inner filesystem UUID, never a device/mapper node".into(),
+        ));
+    }
+    // ---- strict structure, kernel-param vocabulary, parity ----
+    // Presence/prefix checks alone let `init=/bin/sh` ride the
+    // kernel line, a nested/empty menuentry satisfy counts,
+    // entries boot different roots/kernels, and the recovery
+    // entry lose (or the main entry gain) `single`.
+    let grub = kind != BootloaderKind::SystemdBoot;
+    let mut structure_ok = true;
+    if grub {
+        // Preamble (set/insmod/cryptomount/search), then main
+        // entry {linux, initrd}, then recovery {linux, initrd},
+        // nothing else, in generated order.
+        let mut i = 0usize;
+        while i < real.len()
+            && (real[i].starts_with("set ")
+                || real[i].starts_with("insmod ")
+                || real[i].starts_with("cryptomount ")
+                || real[i].starts_with("search "))
+        {
+            i += 1;
+        }
+        let expect = [
+            "menuentry \"Crabby Linux\" {",
+            "linux ",
+            "initrd ",
+            "}",
+            "menuentry \"Crabby Linux (recovery)\" {",
+            "linux ",
+            "initrd ",
+            "}",
+        ];
+        if real.len() - i != expect.len()
+            || expect.iter().enumerate().any(|(j, e)| {
+                if e.ends_with(' ') {
+                    !real[i + j].starts_with(e)
+                } else {
+                    real[i + j] != *e
+                }
+            })
+        {
+            structure_ok = false;
+        }
+        for line in ["set default=0", "set timeout=5", "insmod part_gpt"] {
+            if real.iter().filter(|l| **l == line).count() != 1 {
+                structure_ok = false;
+            }
+        }
+        // Exactly one filesystem module, each module once,
+        // exactly one search, at most one cryptomount.
+        let fs_modules = ["ext2", "btrfs", "xfs", "fat"]
+            .iter()
+            .filter(|m| has_exact(&format!("insmod {m}")))
+            .count();
+        let mut seen_lines: Vec<&str> = Vec::new();
+        for l in &real {
+            if (l.starts_with("insmod ")
+                || l.starts_with("set ")
+                || l.starts_with("search ")
+                || l.starts_with("cryptomount "))
+                && seen_lines.contains(l)
+            {
+                structure_ok = false;
+            }
+            seen_lines.push(l);
+        }
+        if fs_modules != 1 || count_prefix("search ") != 1 || count_prefix("cryptomount ") > 1 {
+            structure_ok = false;
+        }
+    } else {
+        // Optional loader.conf lines first, then the entry in
+        // generated order, nothing after.
+        let mut i = 0usize;
+        while i < real.len()
+            && ["default ", "timeout ", "console-mode ", "editor "]
+                .iter()
+                .any(|p| real[i].starts_with(p))
+        {
+            i += 1;
+        }
+        let expect = ["title Crabby Linux", "linux ", "initrd ", "options "];
+        if real.len() - i != expect.len()
+            || expect.iter().enumerate().any(|(j, e)| {
+                if e.ends_with(' ') {
+                    !real[i + j].starts_with(e)
+                } else {
+                    real[i + j] != *e
+                }
+            })
+            || ["default ", "timeout ", "console-mode ", "editor "]
+                .iter()
+                .any(|p| count_prefix(p) > 1)
+        {
+            structure_ok = false;
+        }
+    }
+    if !structure_ok {
+        r.issues.push(Issue::err(
+            "boot-structure",
+            "bootloader config is not the generated preamble/entry structure".into(),
+        ));
+    }
+    // Kernel/initrd versions: well-formed and identical
+    // everywhere (a mismatched initrd is an unbootable entry).
+    let mut versions: Vec<&str> = Vec::new();
+    for l in &real {
+        for prefix in [
+            "linux /boot/vmlinuz-",
+            "initrd /boot/initrd.img-",
+            "linux /vmlinuz-",
+            "initrd /initrd.img-",
+        ] {
+            if let Some(rest) = l.strip_prefix(prefix) {
+                versions.push(rest.split_ascii_whitespace().next().unwrap_or(""));
+            }
+        }
+    }
+    if versions.is_empty()
+        || versions.iter().any(|v| !valid_kernel_version(v))
+        || versions.windows(2).any(|w| w[0] != w[1])
+    {
+        r.issues.push(Issue::err(
+            "boot-version",
+            "kernel/initrd versions are malformed or do not match".into(),
+        ));
+    }
+    // Kernel parameters: exact generated vocabulary in
+    // generated order. Anything else (`init=`, `systemd.unit=`,
+    // persistence params, a second root) refuses.
+    // GRUB carries params on the linux line; systemd-boot
+    // on the options line (its linux line is the path only,
+    // and params there would be a second, divergent set).
+    if !grub
+        && real
+            .iter()
+            .filter(|l| l.starts_with("linux "))
+            .any(|l| l.split_ascii_whitespace().count() != 2)
+    {
+        r.issues.push(Issue::err(
+            "boot-kernel-param",
+            "systemd-boot linux line must carry the kernel path only".into(),
+        ));
+    }
+    let kernel_lines: Vec<&str> = real
+        .iter()
+        .filter(|l| (grub && l.starts_with("linux ")) || l.starts_with("options "))
+        .copied()
+        .collect();
+    let mut root_uuids: Vec<&str> = Vec::new();
+    let mut cryptopts_seen: Vec<bool> = Vec::new();
+    for (idx, line) in kernel_lines.iter().enumerate() {
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        let params: &[&str] = if line.starts_with("linux ") {
+            tokens.get(2..).unwrap_or(&[])
+        } else {
+            tokens.get(1..).unwrap_or(&[])
+        };
+        let recovery = grub && idx == 1;
+        let mut order: Vec<usize> = Vec::new();
+        let mut counts = [0usize; 9];
+        for param in params {
+            let (slot, ok) = if let Some(u) = param.strip_prefix("root=UUID=") {
+                root_uuids.push(u);
+                (0, valid_uuid(u))
+            } else if *param == "ro" {
+                (1, true)
+            } else if *param == "quiet" {
+                (2, true)
+            } else if *param == "splash" {
+                (3, true)
+            } else if let Some(rest) =
+                param.strip_prefix("cryptopts=target=crabby-root,source=UUID=")
+            {
+                let ok = rest
+                    .strip_suffix(",luks")
+                    .is_some_and(|u| valid_uuid(u) && !root_uuids.contains(&u));
+                (4, ok)
+            } else if let Some(u) = param.strip_prefix("resume=UUID=") {
+                (5, valid_uuid(u) && !root_uuids.contains(&u))
+            } else if let Some(v) = param.strip_prefix("crabby.locale=") {
+                (6, valid_locale(v))
+            } else if let Some(v) = param.strip_prefix("crabby.keyboard=") {
+                (7, valid_keyboard_code(v))
+            } else if *param == "single" {
+                (8, recovery)
+            } else {
+                (9, false)
+            };
+            if slot == 9 || !ok {
+                r.issues.push(Issue::err(
+                    "boot-kernel-param",
+                    format!("kernel parameter {param:?} is not generated-config vocabulary"),
+                ));
+            } else {
+                counts[slot] += 1;
+                order.push(slot);
+            }
+        }
+        cryptopts_seen.push(counts[4] == 1);
+        let required_ok = counts[0] == 1
+            && counts[1] == 1
+            && counts[2] == 1
+            && counts[3] == 1
+            && counts[4] <= 1
+            && counts[5] <= 1
+            && counts[6] == 1
+            && counts[7] == 1
+            && counts[8] == usize::from(recovery)
+            && order.windows(2).all(|w| w[0] < w[1]);
+        if !required_ok {
+            r.issues.push(Issue::err(
+                "boot-kernel-param",
+                "kernel line does not carry the generated parameters exactly once in order".into(),
+            ));
+        }
+    }
+    // Root parity: every entry boots the same root, and the
+    // GRUB search target is that root.
+    if root_uuids.windows(2).any(|w| w[0] != w[1]) {
+        r.issues.push(Issue::err(
+            "boot-parity",
+            "boot entries do not agree on the root UUID".into(),
+        ));
+    }
+    if grub {
+        if let Some(root) = root_uuids.first() {
+            if !has_exact(&format!("search --no-floppy --fs-uuid --set=root {root}")) {
+                r.issues.push(Issue::err(
+                    "boot-parity",
+                    "GRUB search target is not the kernel root UUID".into(),
+                ));
+            }
+            // cryptomount unlocks the container, never the
+            // inner filesystem layer.
+            let root_dashless = root.replace('-', "");
+            if real.iter().any(|l| {
+                l.strip_prefix("cryptomount -u ")
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&root_dashless))
+            }) {
+                r.issues.push(Issue::err(
+                    "boot-parity",
+                    "cryptomount target is the inner root UUID, not the LUKS container".into(),
+                ));
+            }
+        }
+        // LUKS all-or-none: unlock modules + cryptomount iff
+        // every kernel line carries cryptopts.
+        let luks_modules = ["cryptodisk", "luks2", "gcry_rijndael", "gcry_sha256"]
+            .iter()
+            .filter(|m| has_exact(&format!("insmod {m}")))
+            .count();
+        let unlock = cryptopts_seen.iter().all(|c| *c) && !cryptopts_seen.is_empty();
+        let partial = cryptopts_seen.iter().any(|c| *c) && !unlock;
+        if partial
+            || (unlock && (luks_modules != 4 || count_prefix("cryptomount ") != 1))
+            || (!unlock && (luks_modules != 0 || count_prefix("cryptomount ") != 0))
+        {
+            r.issues.push(Issue::err(
+                "boot-luks-parity",
+                "LUKS unlock configuration is partial or inconsistent".into(),
+            ));
+        }
+    } else if cryptopts_seen.iter().any(|c| *c) != cryptopts_seen.iter().all(|c| *c) {
+        r.issues.push(Issue::err(
+            "boot-luks-parity",
+            "LUKS unlock configuration is partial".into(),
         ));
     }
     r
@@ -1381,13 +1757,42 @@ pub fn validate_bootloader_text_for(
 ) -> ValidationReport {
     let kind = BootloaderKind::for_state(state);
     let mut r = validate_bootloader_text(kind, text);
+    if r.issues.iter().any(|i| i.code == "boot-oversized") {
+        return r;
+    }
+    // Presence is real lines/tokens only, as in
+    // validate_bootloader_text: comments and prefix spoofs
+    // (`insmod ext2_evil`) must not satisfy or trigger checks.
+    // Generated bootloader text is plain ASCII, LF lines.
+    // CR, NBSP/Unicode whitespace and bidi/format chars are
+    // token content to GRUB/systemd-boot, never separators:
+    // a validator splitting on them certifies a different
+    // config than the bootloader reads.
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || (c.is_whitespace() && !c.is_ascii_whitespace())
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{00ad}')
+    }) {
+        r.issues.push(Issue::err(
+            "boot-encoding",
+            "bootloader config contains CR, non-ASCII whitespace or format characters".into(),
+        ));
+        return r;
+    }
+    let real = real_boot_lines(text);
+    let has_exact = |line: &str| real.iter().any(|l| *l == line);
+    let kernel_tokens: Vec<&str> = real
+        .iter()
+        .filter(|l| l.starts_with("linux ") || l.starts_with("options "))
+        .flat_map(|l| l.split_ascii_whitespace())
+        .collect();
     let Some(root) = parts.iter().find(|p| p.mount == "/") else {
         r.issues
             .push(Issue::err("no-root", "no root partition".into()));
         return r;
     };
     if let Some(module) = grub_fs_module(&root.fs) {
-        if !text.contains(&format!("insmod {module}")) {
+        if !has_exact(&format!("insmod {module}")) {
             r.issues.push(Issue::err(
                 "boot-fs-module",
                 format!(
@@ -1399,7 +1804,7 @@ pub fn validate_bootloader_text_for(
         // A wrong-fs module alongside is how a btrfs root ends
         // up with only the ext2 driver loaded.
         for other in ["ext2", "btrfs", "xfs"] {
-            if other != module && text.contains(&format!("insmod {other}")) {
+            if other != module && has_exact(&format!("insmod {other}")) {
                 r.issues.push(Issue::err(
                     "boot-fs-module",
                     format!(
@@ -1445,7 +1850,21 @@ pub fn validate_bootloader_text_for(
                 "encrypted root: kernel line has no Debian cryptopts= unlock token",
             ),
         ] {
-            if !text.contains(needle) {
+            // insmod needles are whole lines; cryptomount
+            // needs a non-empty UUID argument on its line;
+            // cryptopts must be a kernel-line token.
+            let present = if needle.starts_with("insmod ") {
+                has_exact(needle)
+            } else if needle.starts_with("cryptomount") {
+                real.iter().any(|l| {
+                    l.strip_prefix(needle).is_some_and(|arg| {
+                        arg.len() == 32 && arg.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                })
+            } else {
+                kernel_tokens.iter().any(|t| t.starts_with(needle))
+            };
+            if !present {
                 r.issues.push(Issue::err(code, message.into()));
             }
         }
@@ -1457,22 +1876,24 @@ pub fn validate_bootloader_text_for(
         }
         // Recovery parity: every linux line must carry the
         // same cryptopts unlock token as the main entry.
-        let cryptopts: Vec<&str> = text
-            .lines()
-            .filter(|l| l.trim_start().starts_with("linux "))
-            .filter_map(|l| l.split_whitespace().find(|t| t.starts_with("cryptopts=")))
+        let cryptopts: Vec<&str> = real
+            .iter()
+            .filter(|l| l.starts_with("linux "))
+            .filter_map(|l| {
+                l.split_ascii_whitespace()
+                    .find(|t| t.starts_with("cryptopts="))
+            })
             .collect();
-        let linux_lines = text
-            .lines()
-            .filter(|l| l.trim_start().starts_with("linux "))
-            .count();
+        let linux_lines = real.iter().filter(|l| l.starts_with("linux ")).count();
         if cryptopts.len() != linux_lines || cryptopts.windows(2).any(|w| w[0] != w[1]) {
             r.issues.push(Issue::err(
                 "boot-recovery-parity",
                 "recovery entry does not carry the same LUKS unlock token as the main entry".into(),
             ));
         }
-    } else if text.contains("cryptomount") || text.contains("cryptopts=") {
+    } else if real.iter().any(|l| l.starts_with("cryptomount"))
+        || kernel_tokens.iter().any(|t| t.starts_with("cryptopts="))
+    {
         r.issues.push(Issue::err(
             "boot-luks-unexpected",
             "unencrypted plan carries LUKS unlock configuration".into(),
@@ -2233,6 +2654,115 @@ mod tests {
         ] {
             assert!(
                 !validate_bootloader_text(BootloaderKind::GrubUefi, &evil).is_ok(),
+                "{evil}"
+            );
+        }
+        // Comment-only and prefix-spoofed presence claims are
+        // not boot configuration: `text.contains` let a comment
+        // stand in for insmod/title/kernel/root, and
+        // `insmod part_gpt_evil` contains `insmod part_gpt`.
+        for evil in [
+            cfg.replace("insmod part_gpt", "# insmod part_gpt"),
+            cfg.replace("insmod part_gpt", "insmod part_gpt_evil"),
+            cfg.replace("insmod ext2", "# insmod ext2"),
+        ] {
+            assert!(
+                !validate_bootloader_text_for(&s, &parts, &evil).is_ok(),
+                "{evil}"
+            );
+        }
+        // systemd-boot: a comment-only entry is unbootable,
+        // however many required substrings the comments carry.
+        let comment_only = "# title Crabby Linux\n# linux /vmlinuz-6.1\n\
+                            # options root=UUID=00000000-0000-4000-8000-000000000001\n";
+        assert!(!validate_bootloader_text(BootloaderKind::SystemdBoot, comment_only).is_ok());
+        let spoofed = "title Crabby LinuxEvil\nlinux /vmlinuz-\n\
+                       initrd /initrd.img-\noptions root=UUID=\n";
+        assert!(!validate_bootloader_text(BootloaderKind::SystemdBoot, spoofed).is_ok());
+        // Oversized text refuses as one bounded issue, not an
+        // unbounded Vec of per-line errors copying hostile lines.
+        let huge = "evil line\n".repeat(20_000);
+        let report = validate_bootloader_text(BootloaderKind::GrubUefi, &huge);
+        assert!(!report.is_ok());
+        assert!(report.issues.len() <= 4, "{}", report.issues.len());
+    }
+
+    #[test]
+    fn proof45_bootloader_vocabulary_structure_and_parity() {
+        let s = ready();
+        let parts = detailed_partitions(&s);
+        let cfg = grub_cfg(&s, &parts).unwrap();
+        assert!(
+            validate_bootloader_text(BootloaderKind::GrubUefi, &cfg).is_ok(),
+            "{cfg}"
+        );
+        let root_uuid = parts
+            .iter()
+            .find(|p| p.mount == "/")
+            .unwrap()
+            .fs_uuid_placeholder()
+            .to_string();
+        let other_uuid = "00000000-0000-4000-8000-000000000099";
+        let mut evils = vec![
+            cfg.replacen(" ro quiet", " ro quiet init=/bin/sh", 1),
+            cfg.replacen(" ro quiet", " ro quiet systemd.unit=rescue.target", 1),
+            cfg.replace("insmod part_gpt\n", "insmod part_gpt\ninsmod evil_module\n"),
+            cfg.replace("set timeout=5\n", "set timeout=5\nset timeout=0\n"),
+            cfg.replace("set default=0", "set default=1"),
+            cfg.replacen(" root=UUID=", "\u{a0}root=UUID=", 1),
+            cfg.replacen(
+                "initrd /boot/initrd.img-CRABBY-KERNEL-VERSION",
+                "initrd /boot/initrd.img-9.9.9",
+                1,
+            ),
+            cfg.replacen(
+                "linux /boot/vmlinuz-CRABBY-KERNEL-VERSION",
+                "linux /boot/vmlinuz-../../evil",
+                1,
+            ),
+            cfg.replacen(
+                &format!("search --no-floppy --fs-uuid --set=root {root_uuid}"),
+                &format!("search --no-floppy --fs-uuid --set=root {other_uuid}"),
+                1,
+            ),
+            cfg.replace(" single\n", "\n"),
+            cfg.replacen("splash resume", "splash single resume", 1),
+        ];
+        // Second entry root differs from the first.
+        let pos = cfg.rfind(&root_uuid).unwrap();
+        let mut diff_root = cfg.clone();
+        diff_root.replace_range(pos..pos + root_uuid.len(), other_uuid);
+        evils.push(diff_root);
+        // Nested menuentry: brace counts still balance.
+        evils.push(format!(
+            "{} }}\n",
+            cfg.replacen(
+                "}\nmenuentry \"Crabby Linux (recovery)\"",
+                "menuentry \"Crabby Linux (recovery)\"",
+                1
+            )
+        ));
+        for evil in &evils {
+            assert!(
+                !validate_bootloader_text(BootloaderKind::GrubUefi, evil).is_ok(),
+                "{evil}"
+            );
+        }
+        // systemd-boot vocabulary.
+        let entry = format!("title Crabby Linux\nlinux /vmlinuz-6.1\ninitrd /initrd.img-6.1\noptions root=UUID={root_uuid} ro quiet splash crabby.locale=en_US.UTF-8 crabby.keyboard=us\n");
+        assert!(
+            validate_bootloader_text(BootloaderKind::SystemdBoot, &entry).is_ok(),
+            "{:?}",
+            validate_bootloader_text(BootloaderKind::SystemdBoot, &entry).issues
+        );
+        for evil in [
+            format!("editor yes\n{entry}"),
+            format!("default evil.conf\n{entry}"),
+            entry.replace("splash", "splash init=/bin/sh"),
+            entry.replace("initrd.img-6.1", "initrd.img-6.2"),
+        ] {
+            assert!(
+                !validate_bootloader_text(BootloaderKind::SystemdBoot, &evil).is_ok(),
                 "{evil}"
             );
         }

@@ -165,7 +165,16 @@ pub fn parse_cf_html(payload: &str) -> Result<CfHtml, String> {
     {
         Some(raw) => {
             let (clean, had) = strip_userinfo(&raw);
-            (Some(clean), had)
+            // Userinfo stripping is not enough: a token in
+            // the query/fragment is still a credential, so
+            // a sensitive-looking source URL is withheld
+            // whole, like a sensitive fragment.
+            if looks_sensitive(&clean) {
+                diagnostics.push("source URL withheld: looks sensitive".into());
+                (None, had)
+            } else {
+                (Some(clean), had)
+            }
         }
         None => (None, false),
     };
@@ -268,7 +277,19 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> Result<String,
     }
     let source_line = match source_url {
         Some(url) => {
+            // The URL is interpolated into the offset
+            // header, so it must not carry control
+            // characters (CRLF would inject duplicate
+            // offset headers), must be size-bounded, and
+            // must not package a credential (token query)
+            // verbatim. Userinfo is stripped as before.
+            if url.len() > 16 * 1024 || url.chars().any(|c| c.is_control()) {
+                return Err("source URL is oversized or contains control characters".into());
+            }
             let (clean, _) = strip_userinfo(url);
+            if looks_sensitive(&clean) {
+                return Err("refused: sensitive-looking source URL is never packaged".into());
+            }
             format!("SourceURL:{clean}\r\n")
         }
         None => String::new(),
