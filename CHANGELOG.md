@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Store: resolver brute-force corpus extended, clash naming (#823, 2026-12-22)
+- The 400-catalog seeded brute-force sweep now also generates
+  revoked installed builds, plain/ranged self-dependencies,
+  self-conflicts, and an empty range admitting no version;
+  the model excludes known-revoked installed candidates
+  (previously it could count one as satisfying). Two real
+  gaps found and fixed: a conflict between two required
+  apps went unnamed when one could not be included at all
+  (revoked/out-of-range, so it never reached the batch
+  closure) — clashing pairs over the whole required closure
+  are now named once; and self-relations/malformed rows
+  declared by apps outside the required closure blocked
+  unrelated requests — validation is now scoped to the
+  closure (structural row problems still block for
+  installed apps). Cycle reporting is bounded to one named
+  cycle instead of one blocker per back edge (dense cyclic
+  graph asserted). Honest limits: one offered + one
+  installed build per app (manifest shape), required
+  relations only in the model (recommended/optional covered
+  by hand cases), no install/download/signing changes,
+  `version_range.rs` semantics unchanged.
 ### Files: atomic Replace + exact undo/redo (2026-12-22)
 - **Replace no longer destroys the replaced item.** Copy/move
   Replace (sequential and parallel queue paths, plus
