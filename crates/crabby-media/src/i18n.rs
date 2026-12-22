@@ -10,10 +10,21 @@ pub enum Locale {
 }
 impl Locale {
     pub fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().get(..2).unwrap_or("") {
-            "fr" => Self::Fr,
-            "de" => Self::De,
-            "es" => Self::Es,
+        // The language subtag must end at a boundary:
+        // "fr_FR.UTF-8" is French, a word merely starting
+        // with the code ("french", "deutsch") is not.
+        let s = s.trim().to_ascii_lowercase();
+        let boundary = s
+            .as_bytes()
+            .get(2)
+            .is_none_or(|b| matches!(b, b'_' | b'-' | b'.' | b'@'));
+        if !boundary {
+            return Self::En;
+        }
+        match s.get(..2) {
+            Some("fr") => Self::Fr,
+            Some("de") => Self::De,
+            Some("es") => Self::Es,
             _ => Self::En,
         }
     }
@@ -361,5 +372,21 @@ mod tests {
                 assert_ne!(locale.tr(key), "?", "{key}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_locale_parse_needs_a_language_boundary() {
+        assert_eq!(Locale::parse(" fr_FR.UTF-8 "), Locale::Fr);
+        assert_eq!(Locale::parse("de-DE"), Locale::De);
+        // A word merely starting with a language code is not
+        // that locale.
+        assert_eq!(Locale::parse("french"), Locale::En);
+        assert_eq!(Locale::parse("deutsch"), Locale::En);
+        assert_eq!(Locale::parse("espanol"), Locale::En);
+        assert_eq!(Locale::parse("frx"), Locale::En);
     }
 }

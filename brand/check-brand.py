@@ -9,9 +9,12 @@ re-export at the wrong size would silently break those uploads,
 and nothing verified them. This checker (stdlib only, no image
 library) asserts:
 
-- every PNG under brand/ is a real PNG whose IHDR dimensions
+- every PNG under brand/ is a structurally whole PNG (chunk
+  CRCs, IDAT present, IEND exactly at EOF -- a file truncated
+  after IHDR used to pass on dims alone) whose IHDR dimensions
   match any size claim in its filename (-NNN = square NNN,
-  -WxH = exact);
+  -WxH = exact); uppercase .PNG/.SVG extensions are flagged
+  rather than invisible to the inventory;
 - the README social table's Size column matches the actual
   dimensions of the file it names;
 - the README inventory tables and the files on disk agree
@@ -22,8 +25,9 @@ library) asserts:
   must be listed by brand-relative path instead);
 - every SVG is well-formed XML with a numeric viewBox, carries
   no <script> and no external references (href/src in either
-  quote style, CSS url(...) and @import, to http/https/file/
-  data), so the vector source stays self-contained;
+  quote style, CSS url(...) and @import; only internal #fragment
+  refs allowed -- a relative <image href="other.png"> is just as
+  external as an https one), so the vector stays self-contained;
 - each *lockup* PNG is exactly 2x its SVG viewBox, so the
   raster and vector lockups cannot drift apart in aspect
   (scoped to lockups: a future 1x raster/vector pair elsewhere
@@ -42,6 +46,7 @@ import os
 import stat
 import pathlib
 import re
+import binascii
 import struct
 import sys
 
@@ -88,11 +93,44 @@ PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
 def png_dims(path):
-    data = read_head_bounded(path, 33)
-    if len(data) < 33 or not data.startswith(PNG_SIG) \
-            or data[12:16] != b"IHDR":
+    data = read_bytes_bounded(path)
+    if png_problem(data) is not None or data[12:16] != b"IHDR":
         return None
     return struct.unpack(">II", data[16:24])
+
+
+def png_problem(data):
+    """Structural PNG validation beyond the IHDR dims claim.
+
+    Dims-only checking passed a file truncated right after IHDR
+    (33 bytes, no image data) and any trailing polyglot bytes.
+    Walk the chunks: CRC32 each, IHDR first, at least one IDAT,
+    IEND last and exactly at EOF."""
+    if len(data) < 33 or not data.startswith(PNG_SIG):
+        return "not a valid PNG (signature/IHDR)"
+    pos, seen_idat, first = 8, False, True
+    while pos < len(data):
+        if pos + 12 > len(data):
+            return "truncated PNG chunk"
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            return f"truncated PNG {kind!r} chunk"
+        crc = struct.unpack(">I", data[end - 4:end])[0]
+        if binascii.crc32(data[pos + 4:end - 4]) & 0xffffffff != crc:
+            return f"PNG {kind.decode('latin1')} chunk CRC mismatch"
+        if first and kind != b"IHDR":
+            return "first PNG chunk is not IHDR"
+        if kind == b"IDAT":
+            seen_idat = True
+        if kind == b"IEND":
+            if end != len(data):
+                return "trailing bytes after PNG IEND"
+            return None if seen_idat else "PNG has no IDAT"
+        first = False
+        pos = end
+    return "PNG has no IEND"
 
 
 def readme_inventory(readme):
@@ -129,7 +167,13 @@ def check(root):
     if not brand.is_dir():
         return [f"{brand}: missing brand directory"]
     assets = sorted(p for p in brand.rglob("*")
-                    if p.suffix in (".png", ".svg"))
+                    if p.is_file() and p.suffix.lower() in (".png", ".svg"))
+    for p in assets:
+        if p.suffix not in (".png", ".svg"):
+            problems.append(
+                f"{p.relative_to(root)}: uppercase extension "
+                f"{p.suffix!r} (inventory/packaging match lowercase)")
+    assets = [p for p in assets if p.suffix in (".png", ".svg")]
     if not assets:
         problems.append("brand/: no png/svg assets found")
 
@@ -139,7 +183,8 @@ def check(root):
         if p.suffix == ".png":
             d = png_dims(p)
             if d is None:
-                problems.append(f"{rel}: not a valid PNG (IHDR)")
+                problems.append(
+                    f"{rel}: {png_problem(read_bytes_bounded(p))}")
                 continue
             dims[p.relative_to(brand).as_posix()] = d
             m = re.search(r"-(\d+)x(\d+)\.png$", p.name)
@@ -173,9 +218,10 @@ def check(root):
             refs += re.findall(
                 r"""@import\s+(?:url\()?\s*["']([^"']+)["']""", text)
             for ref in refs:
-                if re.match(r"(?:https?|file|data):", ref.strip()):
+                if not ref.strip().startswith("#"):
                     problems.append(
-                        f"{rel}: SVG external reference {ref!r}")
+                        f"{rel}: SVG external reference {ref!r} "
+                        "(only internal #fragment refs allowed)")
             # Lockup raster must stay 2x the vector viewBox.
             png = p.with_suffix(".png")
             png_rel = png.relative_to(brand).as_posix()

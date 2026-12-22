@@ -100,6 +100,17 @@ pub enum BusAddress {
 }
 
 fn percent_decode(value: &str) -> Result<String> {
+    // Literal whitespace/control/format chars in a raw value are
+    // non-canonical: the address grammar percent-encodes them
+    // (%20 for a space in a path stays valid).
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::dnd::is_format_char(c))
+    {
+        return Err(ClientError::InvalidAddress(
+            "unescaped special character in address value".into(),
+        ));
+    }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -119,7 +130,10 @@ fn percent_decode(value: &str) -> Result<String> {
     }
     let decoded = String::from_utf8(out)
         .map_err(|_| ClientError::InvalidAddress("address value is not UTF-8".into()))?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if decoded
+        .chars()
+        .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+    {
         return Err(ClientError::InvalidAddress(
             "control character in address value".into(),
         ));
@@ -141,9 +155,13 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
         if out.len() >= MAX_ADDRESSES {
             return Err(ClientError::InvalidAddress("too many bus addresses".into()));
         }
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
+        // No padded or empty address parts: " unix:...", a
+        // leading/trailing ';' or ';;' are second spellings of
+        // the same endpoint list.
+        if part.is_empty() || part != part.trim() {
+            return Err(ClientError::InvalidAddress(
+                "empty or padded bus address".into(),
+            ));
         }
         let (transport, params) = part
             .split_once(':')
@@ -154,7 +172,12 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
         // Error messages never echo the address (it can contain
         // paths/credentials a user pasted into the env var).
         let mut seen: Vec<&str> = Vec::new();
-        for pair in params.split(',').filter(|p| !p.is_empty()) {
+        for pair in params.split(',') {
+            if pair.is_empty() {
+                return Err(ClientError::InvalidAddress(
+                    "empty address parameter".into(),
+                ));
+            }
             let (k, v) = pair
                 .split_once('=')
                 .ok_or_else(|| ClientError::InvalidAddress("malformed address parameter".into()))?;
@@ -165,8 +188,9 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
             }
             seen.push(k);
             if k == "guid" {
-                let guid = percent_decode(v)?;
-                if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // Plain hex only; a percent-escaped guid is a
+                // second spelling of the same identity.
+                if v.len() != 32 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(ClientError::InvalidAddress("bad guid in address".into()));
                 }
             }
@@ -183,6 +207,17 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
         };
         match transport {
             "unix" => {
+                // path/abstract/runtime are mutually exclusive;
+                // ambiguity must not silently pick one endpoint.
+                let selectors = ["path", "abstract", "runtime"]
+                    .iter()
+                    .filter(|k| seen.contains(k))
+                    .count();
+                if selectors > 1 {
+                    return Err(ClientError::InvalidAddress(
+                        "ambiguous unix bus address".into(),
+                    ));
+                }
                 if let Some(path) = get("path")? {
                     let path = PathBuf::from(path);
                     if !path.is_absolute() {
@@ -219,12 +254,23 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
                 })?;
                 if host.is_empty()
                     || host.len() > 255
-                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || host.chars().any(|c| {
+                        c.is_whitespace() || c.is_control() || crate::dnd::is_format_char(c)
+                    })
                 {
                     return Err(ClientError::InvalidAddress("bad tcp host".into()));
                 }
-                let port = get("port")?
-                    .ok_or_else(|| ClientError::InvalidAddress("tcp address without port".into()))?
+                let port_text = get("port")?.ok_or_else(|| {
+                    ClientError::InvalidAddress("tcp address without port".into())
+                })?;
+                // Canonical decimal port (no sign / leading zeros).
+                if port_text.is_empty()
+                    || !port_text.bytes().all(|b| b.is_ascii_digit())
+                    || (port_text.len() > 1 && port_text.starts_with('0'))
+                {
+                    return Err(ClientError::InvalidAddress("bad tcp port".into()));
+                }
+                let port = port_text
                     .parse::<u16>()
                     .ok()
                     .filter(|p| *p != 0)
@@ -608,7 +654,10 @@ impl Connection {
                 let message = match values.into_iter().next() {
                     Some(Value::String(s)) => {
                         let mut out = String::new();
-                        for c in s.chars().filter(|c| !c.is_control()) {
+                        for c in s
+                            .chars()
+                            .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
+                        {
                             if out.len() + c.len_utf8() > MAX_REMOTE_ERROR_BYTES {
                                 break;
                             }
@@ -711,7 +760,9 @@ impl Connection {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.stream.set_read_timeout(Some(remaining))?;
+            // >=1ms: zero timeval is EINVAL on macOS.
+            self.stream
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(ClientError::Closed),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
@@ -1015,5 +1066,64 @@ mod tests {
             "unix:path=/run/user/1000/bus,guid=0123456789abcdef0123456789abcdef"
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_bus_address_ambiguity_and_canonical_port() {
+        assert!(parse_bus_addresses("unix:path=/run/bus,abstract=/tmp/bus").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus,runtime=yes").is_err());
+        assert!(parse_bus_addresses("tcp:host=localhost,port=+1234").is_err());
+        assert!(parse_bus_addresses("tcp:host=localhost,port=01234").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{202e}host,port=1234").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus").is_ok());
+        assert!(parse_bus_addresses("tcp:host=localhost,port=1234").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_bus_address_format_chars_refused() {
+        // Percent-encoded invisible/format chars in any value, and
+        // extended format chars in a tcp host, are refused.
+        assert!(parse_bus_addresses("unix:path=/run/%e2%81%a1bus").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/\u{061c}bus").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{2061}host,port=1234").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{3164}host,port=1234").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_bus_address_canonical_parts() {
+        // Padded / empty address parts and empty parameter pairs
+        // are second spellings of the same endpoint.
+        for bad in [
+            " unix:path=/run/bus",
+            "unix:path=/run/bus ",
+            ";unix:path=/run/bus",
+            "unix:path=/run/bus;",
+            "unix:path=/run/bus,,guid=0123456789abcdef0123456789abcdef",
+            "unix:path=/run/bus,",
+            // Literal space in a value must be percent-encoded.
+            "unix:path=/run/my bus",
+            "unix:abstract=/tmp/my bus",
+            // Guid is plain hex, not percent-escaped hex.
+            "unix:path=/run/bus,guid=%30123456789abcdef0123456789abcdef",
+        ] {
+            assert!(parse_bus_addresses(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_bus_addresses("unix:path=/run/my%20bus").is_ok());
+        assert!(
+            parse_bus_addresses("unix:path=/run/bus,guid=0123456789abcdef0123456789abcdef").is_ok()
+        );
     }
 }

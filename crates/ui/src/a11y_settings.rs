@@ -152,6 +152,7 @@ impl HighContrastTheme {
                 content: hex(0x000000),
                 control: hex(0x000000),
                 control_hover: hex(0x1a1a1a),
+                control_pressed: hex(0x333333),
                 surface_hover: hex(0x1a1a1a),
                 // Selection inverts: yellow fill, black text is
                 // carried by `accent_text`; row text stays white on
@@ -162,6 +163,8 @@ impl HighContrastTheme {
                 text_muted: hex(0xf2f2f2),
                 text_faint: hex(0xe6e6e6),
                 accent: hex(0xffff00),
+                accent_hover: hex(0xffff66),
+                accent_pressed: hex(0xe6e600),
                 accent_text: hex(0x000000),
                 danger: hex(0xffb8b8),
                 danger_text: hex(0x000000),
@@ -172,6 +175,7 @@ impl HighContrastTheme {
                 content: hex(0x081527),
                 control: hex(0x0d2138),
                 control_hover: hex(0x16324f),
+                control_pressed: hex(0x1f4266),
                 surface_hover: hex(0x16324f),
                 surface_selected: hex(0x0e3a4a),
                 border: hex(0xbfe3ff),
@@ -179,6 +183,8 @@ impl HighContrastTheme {
                 text_muted: hex(0xeaf6ff),
                 text_faint: hex(0xd9efff),
                 accent: hex(0x4de3ff),
+                accent_hover: hex(0x80ecff),
+                accent_pressed: hex(0x2bc4e6),
                 accent_text: hex(0x00222b),
                 danger: hex(0xffb3b3),
                 danger_text: hex(0x2b0000),
@@ -189,6 +195,7 @@ impl HighContrastTheme {
                 content: hex(0xffffff),
                 control: hex(0xffffff),
                 control_hover: hex(0xf5ead0),
+                control_pressed: hex(0xe8d9b0),
                 surface_hover: hex(0xf5ead0),
                 surface_selected: hex(0xffe9a8),
                 border: hex(0x3d2c00),
@@ -196,6 +203,8 @@ impl HighContrastTheme {
                 text_muted: hex(0x2e2100),
                 text_faint: hex(0x3d2c00),
                 accent: hex(0x0033aa),
+                accent_hover: hex(0x002a8c),
+                accent_pressed: hex(0x002266),
                 accent_text: hex(0xffffff),
                 danger: hex(0x9b0000),
                 danger_text: hex(0xffffff),
@@ -206,6 +215,7 @@ impl HighContrastTheme {
                 content: hex(0x180c20),
                 control: hex(0x261636),
                 control_hover: hex(0x37204d),
+                control_pressed: hex(0x472a63),
                 surface_hover: hex(0x37204d),
                 surface_selected: hex(0x4a2a12),
                 border: hex(0xffe8c8),
@@ -213,6 +223,8 @@ impl HighContrastTheme {
                 text_muted: hex(0xfff1dd),
                 text_faint: hex(0xffe8c8),
                 accent: hex(0xffb340),
+                accent_hover: hex(0xffc266),
+                accent_pressed: hex(0xe69a26),
                 accent_text: hex(0x2b1600),
                 danger: hex(0xffbcbc),
                 danger_text: hex(0x2b0000),
@@ -237,6 +249,7 @@ impl HighContrastTheme {
         theme.content = p.content;
         theme.control = p.control;
         theme.control_hover = p.control_hover;
+        theme.control_pressed = p.control_pressed;
         theme.surface_hover = p.surface_hover;
         theme.surface_selected = p.surface_selected;
         theme.border = p.border;
@@ -244,7 +257,20 @@ impl HighContrastTheme {
         theme.text_muted = p.text_muted;
         theme.text_faint = p.text_faint;
         theme.accent = p.accent;
+        theme.accent_hover = p.accent_hover;
+        theme.accent_pressed = p.accent_pressed;
         theme.accent_text = p.accent_text;
+        // Focus ring is the highlight itself (maximum contrast
+        // against every surface, WCAG 2.4.13); dividers are as
+        // strong as borders — in high contrast a hairline that
+        // disappears is a boundary that disappears. Disabled
+        // text stays legible (muted token): HC users still need
+        // to read why a control is unavailable. Shadow is
+        // opaque black; elevation reads from the border.
+        theme.focus_ring = p.accent;
+        theme.divider = p.border;
+        theme.text_disabled = p.text_muted;
+        theme.shadow = Color::BLACK;
         theme.danger = p.danger;
         theme.danger_text = p.danger_text;
         theme.radius_sm = theme.radius_sm.min(4.0);
@@ -265,6 +291,7 @@ struct HcPalette {
     content: Color,
     control: Color,
     control_hover: Color,
+    control_pressed: Color,
     surface_hover: Color,
     surface_selected: Color,
     border: Color,
@@ -272,6 +299,8 @@ struct HcPalette {
     text_muted: Color,
     text_faint: Color,
     accent: Color,
+    accent_hover: Color,
+    accent_pressed: Color,
     accent_text: Color,
     danger: Color,
     danger_text: Color,
@@ -651,6 +680,24 @@ impl SettingsChange {
     pub fn needs_relayout(&self) -> bool {
         self.text_scale
     }
+    /// Painted pixels change (colours, ring, transparency,
+    /// text) even when layout does not.
+    pub fn needs_repaint(&self) -> bool {
+        self.theme || self.transparency || self.focus_indicator || self.text_scale
+    }
+}
+
+/// Fully-resolved accessibility state (see
+/// [`AccessibilitySettings::resolved`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedAccessibility {
+    pub high_contrast: Option<HighContrastTheme>,
+    pub reduced_motion: bool,
+    pub reduced_transparency: bool,
+    pub text_scale_pct: u16,
+    pub focus_indicator: FocusIndicator,
+    pub underline_links: bool,
+    pub cursor_scale: f32,
 }
 
 /// The complete accessibility settings object.
@@ -732,7 +779,9 @@ impl AccessibilitySettings {
     /// host's while following the system.
     pub fn text_scale_pct(&self, system: &SystemPreferences) -> u16 {
         if self.text_scale_follows_system {
-            if let Some(pct) = system.text_scale_pct {
+            // A host reporting 0 means "no text scale", not
+            // "shrink text to the 80% floor".
+            if let Some(pct) = system.text_scale_pct.filter(|&pct| pct > 0) {
                 return UiScaleSettings::new(Density::Comfortable, 100, pct as i64).text_scale_pct;
             }
         }
@@ -773,6 +822,8 @@ impl AccessibilitySettings {
             theme.surface_hover = theme.surface_hover.blend_over(bg);
             theme.surface_selected = theme.surface_selected.blend_over(bg);
             theme.border = theme.border.blend_over(bg);
+            theme.control_pressed = theme.control_pressed.blend_over(bg);
+            theme.divider = theme.divider.blend_over(bg);
         }
         if let Some(hc) = self.high_contrast(system) {
             theme = hc.apply(theme);
@@ -787,6 +838,68 @@ impl AccessibilitySettings {
     pub fn min_target_px(&self, system: &SystemPreferences) -> f32 {
         let text = self.text_scale_pct(system) as f32 / 100.0;
         (36.0 * text).clamp(36.0, 64.0)
+    }
+
+    /// The fully-resolved state a surface actually renders:
+    /// preferences already combined with the host's. Two
+    /// snapshots differ exactly when the user would see or
+    /// feel a difference.
+    pub fn resolved(&self, system: &SystemPreferences) -> ResolvedAccessibility {
+        ResolvedAccessibility {
+            high_contrast: self.high_contrast(system),
+            reduced_motion: self.motion_reduced(system),
+            reduced_transparency: self.transparency_reduced(system),
+            text_scale_pct: self.text_scale_pct(system),
+            focus_indicator: self.effective_focus_indicator(system),
+            underline_links: self.underline_links,
+            cursor_scale: self.clamped().cursor_scale,
+        }
+    }
+
+    /// What changed between this settings+host pair and
+    /// another. Unlike [`Self::diff`] (settings only), this
+    /// catches host-side flips — the OS turning high contrast
+    /// or reduce-motion on while Crabby settings stay put —
+    /// which previously reported "no change" and left surfaces
+    /// rendering the old resolution.
+    pub fn diff_resolved(
+        &self,
+        system: &SystemPreferences,
+        other: &AccessibilitySettings,
+        other_system: &SystemPreferences,
+    ) -> SettingsChange {
+        let a = self.resolved(system);
+        let b = other.resolved(other_system);
+        let mut change = self.diff(other);
+        change.theme |= a.high_contrast != b.high_contrast
+            || a.underline_links != b.underline_links
+            || a.cursor_scale != b.cursor_scale;
+        change.motion |= a.reduced_motion != b.reduced_motion;
+        change.transparency |= a.reduced_transparency != b.reduced_transparency;
+        change.text_scale |= a.text_scale_pct != b.text_scale_pct;
+        change.focus_indicator |= a.focus_indicator != b.focus_indicator;
+        change
+    }
+
+    /// Focus indicator as rendered: in high contrast the ring
+    /// is always visible (pointer focus included) and at
+    /// least 2px thick (WCAG 2.4.13 focus appearance), whatever
+    /// the stored preference says.
+    pub fn effective_focus_indicator(&self, system: &SystemPreferences) -> FocusIndicator {
+        let fi = FocusIndicator::new(
+            self.focus_indicator.thickness,
+            self.focus_indicator.offset,
+            self.focus_indicator.always_visible,
+        );
+        if self.high_contrast(system).is_some() {
+            FocusIndicator {
+                thickness: fi.thickness.max(2.0),
+                always_visible: true,
+                ..fi
+            }
+        } else {
+            fi
+        }
     }
 
     pub fn diff(&self, other: &AccessibilitySettings) -> SettingsChange {
@@ -811,6 +924,12 @@ impl AccessibilitySettings {
     /// config was adjusted instead of silently rewriting it.
     pub fn diagnose(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
+        if !(75..=200).contains(&self.scale.ui_scale_pct) {
+            out.push("ui-scale-out-of-range");
+        }
+        if !(80..=225).contains(&self.scale.text_scale_pct) {
+            out.push("text-scale-out-of-range");
+        }
         if !self.cursor_scale.is_finite() || !(1.0..=4.0).contains(&self.cursor_scale) {
             out.push("cursor-scale-out-of-range");
         }
@@ -885,9 +1004,19 @@ impl AccessibilitySettings {
 
     /// Parse config text over the defaults. Unknown keys and
     /// malformed values are ignored (forward/backward compatible),
-    /// everything numeric is clamped.
+    /// everything numeric is clamped. The first occurrence of a
+    /// known key wins: appended duplicate lines cannot rewrite
+    /// earlier settings. Numerics must be canonical decimal
+    /// (`+150`, `0125`, `-0`, `2e0`, `.5` are ignored, not
+    /// coerced); the writer only emits canonical forms.
     pub fn from_config_str(text: &str) -> Self {
         let mut s = Self::default();
+        let mut seen: Vec<String> = Vec::new();
+        // Whether the file explicitly stated the follow-system
+        // choice; an explicit statement wins over the implicit
+        // "slider value present" inference regardless of line
+        // order (previously order-dependent).
+        let mut follows_explicit = false;
         let mut density = s.scale.density;
         let mut ui_pct = s.scale.ui_scale_pct as i64;
         let mut text_pct = s.scale.text_scale_pct as i64;
@@ -911,7 +1040,63 @@ impl AccessibilitySettings {
                 Some((v, _)) => v.trim(),
                 None => value.trim(),
             };
-            let finite_f32 = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
+            const KNOWN_KEYS: &[&str] = &[
+                "contrast",
+                "reduced_motion",
+                "reduced_transparency",
+                "density",
+                "ui_scale_pct",
+                "text_scale_pct",
+                "text_scale_follows_system",
+                "focus_thickness",
+                "focus_offset",
+                "focus_always_visible",
+                "underline_links",
+                "cursor_scale",
+                "sticky_keys",
+                "slow_keys",
+                "slow_keys_delay_ms",
+                "bounce_keys",
+                "bounce_keys_window_ms",
+                "mouse_keys",
+                "mouse_keys_speed",
+            ];
+            if KNOWN_KEYS.contains(&key) {
+                if seen.iter().any(|k| k == key) {
+                    continue;
+                }
+                seen.push(key_owned.clone());
+            }
+            fn canonical_i64(v: &str) -> Option<i64> {
+                let digits = v.strip_prefix('-').unwrap_or(v);
+                if digits.is_empty()
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                    || (digits.len() > 1 && digits.starts_with('0'))
+                    || v == "-0"
+                {
+                    return None;
+                }
+                v.parse().ok()
+            }
+            fn canonical_f32(v: &str) -> Option<f32> {
+                let body = v.strip_prefix('-').unwrap_or(v);
+                let (int, frac) = match body.split_once('.') {
+                    Some((i, f)) => (i, Some(f)),
+                    None => (body, None),
+                };
+                if int.is_empty()
+                    || !int.bytes().all(|b| b.is_ascii_digit())
+                    || (int.len() > 1 && int.starts_with('0'))
+                    || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+                    || (v.starts_with('-')
+                        && int == "0"
+                        && frac.is_none_or(|f| f.bytes().all(|b| b == b'0')))
+                {
+                    return None;
+                }
+                v.parse::<f32>().ok().filter(|x| x.is_finite())
+            }
+            let finite_f32 = canonical_f32;
             let bool_val = |v: &str| match v.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Some(true),
                 "false" | "no" | "off" | "0" => Some(false),
@@ -939,22 +1124,25 @@ impl AccessibilitySettings {
                     }
                 }
                 "ui_scale_pct" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         ui_pct = v;
                     }
                 }
                 "text_scale_pct" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         text_pct = v;
                         // An explicit slider value in the file means
                         // the user set it; stop following the host
                         // unless the file also says to follow.
-                        s.text_scale_follows_system = false;
+                        if !follows_explicit {
+                            s.text_scale_follows_system = false;
+                        }
                     }
                 }
                 "text_scale_follows_system" => {
                     if let Some(v) = bool_val(value) {
                         s.text_scale_follows_system = v;
+                        follows_explicit = true;
                     }
                 }
                 "focus_thickness" => {
@@ -993,7 +1181,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "slow_keys_delay_ms" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         s.key_filter.accept_delay_ms = v.clamp(0, 60_000) as u64;
                     }
                 }
@@ -1003,7 +1191,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "bounce_keys_window_ms" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         s.key_filter.bounce_window_ms = v.clamp(0, 60_000) as u64;
                     }
                 }
@@ -1013,7 +1201,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "mouse_keys_speed" => {
-                    if let Ok(v) = value.parse::<i64>() {
+                    if let Some(v) = canonical_i64(value) {
                         s.mouse_keys_speed = v.clamp(0, 100_000) as u32;
                     }
                 }
@@ -1319,5 +1507,166 @@ mod tests {
         assert!(codes.contains(&"cursor-scale-out-of-range"));
         assert!(codes.contains(&"mouse-keys-speed-out-of-range"));
         assert!(AccessibilitySettings::default().diagnose().is_empty());
+    }
+
+    #[test]
+    fn proof43_config_first_wins_and_canonical_numbers() {
+        // Appended duplicate lines must not rewrite earlier settings
+        // (case variants are the same key).
+        let parsed = AccessibilitySettings::from_config_str(
+            "sticky_keys=true\nSTICKY_KEYS=false\ncontrast=off\ncontrast=night-sky\n",
+        );
+        assert!(parsed.sticky_keys);
+        assert_eq!(parsed.contrast, ContrastMode::Off);
+        // Non-canonical numerics are ignored, never coerced.
+        let parsed = AccessibilitySettings::from_config_str(
+            "ui_scale_pct=+150\ntext_scale_pct=0125\ncursor_scale=2e0\n\
+             focus_thickness=.5\nfocus_offset=2.\nslow_keys_delay_ms=-0\n\
+             mouse_keys_speed=0600\n",
+        );
+        assert_eq!(parsed.scale.ui_scale_pct, 100);
+        assert_eq!(parsed.scale.text_scale_pct, 100);
+        assert!(parsed.text_scale_follows_system);
+        assert_eq!(parsed.cursor_scale, 1.0);
+        assert_eq!(parsed.focus_indicator.thickness, 2.0);
+        assert_eq!(parsed.focus_indicator.offset, 2.0);
+        assert_eq!(parsed.key_filter.accept_delay_ms, 500);
+        assert_eq!(parsed.mouse_keys_speed, 400);
+    }
+    #[test]
+    fn high_contrast_replaces_every_token() {
+        // Regression: control_pressed / accent states /
+        // focus_ring / divider / text_disabled / shadow used to
+        // leak through from the base theme (e.g. a Glass focus
+        // ring on Desert paper, translucent dividers).
+        for hc in HighContrastTheme::ALL {
+            for base in [Theme::light(), Theme::dark(), Theme::glass()] {
+                let t = hc.apply(base);
+                for (name, c) in [
+                    ("control_pressed", t.control_pressed),
+                    ("accent_hover", t.accent_hover),
+                    ("accent_pressed", t.accent_pressed),
+                    ("focus_ring", t.focus_ring),
+                    ("divider", t.divider),
+                    ("text_disabled", t.text_disabled),
+                    ("shadow", t.shadow),
+                ] {
+                    assert_eq!(c.a, 255, "{hc:?} {name} not opaque over {base:?}");
+                }
+                assert_eq!(t.focus_ring, t.accent, "{hc:?}");
+                assert_eq!(t.divider, t.border, "{hc:?}");
+                // Disabled text and focus ring stay legible on
+                // every surface (AAA text, >=4.5 ring).
+                for bg in [t.background, t.surface, t.content, t.control] {
+                    assert!(
+                        t.text_disabled.contrast_ratio(bg) >= 7.0,
+                        "{hc:?} text_disabled on {}",
+                        bg.to_hex()
+                    );
+                    assert!(
+                        t.focus_ring.contrast_ratio(bg) >= 4.5,
+                        "{hc:?} focus_ring on {}",
+                        bg.to_hex()
+                    );
+                    assert!(
+                        t.accent_hover.contrast_ratio(bg) >= 4.5,
+                        "{hc:?} accent_hover on {}",
+                        bg.to_hex()
+                    );
+                }
+                assert!(
+                    t.accent_text.contrast_ratio(t.accent_hover) >= 4.5,
+                    "{hc:?}"
+                );
+                assert!(
+                    t.accent_text.contrast_ratio(t.accent_pressed) >= 4.5,
+                    "{hc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_flips_propagate_through_resolved_diff() {
+        let s = AccessibilitySettings::default();
+        let calm = SystemPreferences::default();
+        let hc_on = SystemPreferences {
+            high_contrast: true,
+            reduced_motion: true,
+            reduced_transparency: true,
+            text_scale_pct: Some(150),
+        };
+        // Settings identical, host flipped: plain diff is blind
+        // to it, resolved diff is not.
+        assert!(!s.diff(&s).any());
+        let change = s.diff_resolved(&calm, &s, &hc_on);
+        assert!(change.theme && change.motion && change.transparency && change.text_scale);
+        assert!(change.needs_repaint() && change.needs_relayout());
+        assert!(change.focus_indicator, "HC forces ring visible/thicker");
+        // Explicit Off preferences do not flip with the host.
+        let pinned = AccessibilitySettings {
+            contrast: ContrastMode::Off,
+            reduced_motion: Preference::Off,
+            reduced_transparency: Preference::Off,
+            text_scale_follows_system: false,
+            ..Default::default()
+        };
+        assert!(!pinned.diff_resolved(&calm, &pinned, &hc_on).any());
+        // HC focus rules; non-HC keeps the stored indicator.
+        let thin = AccessibilitySettings {
+            focus_indicator: FocusIndicator::new(1.0, 2.0, false),
+            ..Default::default()
+        };
+        let eff = thin.effective_focus_indicator(&hc_on);
+        assert!(eff.always_visible && eff.thickness >= 2.0);
+        assert_eq!(thin.effective_focus_indicator(&calm).thickness, 1.0);
+        // Host text scale 0 = no report, not the 80% floor.
+        let zero = SystemPreferences {
+            text_scale_pct: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(s.text_scale_pct(&zero), 100);
+        let huge = SystemPreferences {
+            text_scale_pct: Some(u16::MAX),
+            ..Default::default()
+        };
+        assert_eq!(s.text_scale_pct(&huge), 225);
+    }
+
+    #[test]
+    fn config_follow_system_is_order_independent() {
+        for text in [
+            "text_scale_follows_system=true\ntext_scale_pct=150\n",
+            "text_scale_pct=150\ntext_scale_follows_system=true\n",
+        ] {
+            let parsed = AccessibilitySettings::from_config_str(text);
+            assert!(parsed.text_scale_follows_system, "{text:?}");
+            assert_eq!(parsed.scale.text_scale_pct, 150);
+        }
+        // Without an explicit follow line, a slider value still
+        // implies the user set it.
+        let parsed = AccessibilitySettings::from_config_str("text_scale_pct=150\n");
+        assert!(!parsed.text_scale_follows_system);
+        // Diagnose covers scale fields now.
+        let bad = AccessibilitySettings {
+            scale: UiScaleSettings {
+                density: Density::Comfortable,
+                ui_scale_pct: 0,
+                text_scale_pct: 999,
+            },
+            ..Default::default()
+        };
+        let codes = bad.diagnose();
+        assert!(codes.contains(&"ui-scale-out-of-range"));
+        assert!(codes.contains(&"text-scale-out-of-range"));
+        // Reduced transparency opaque-ifies pressed/divider too.
+        let s = AccessibilitySettings {
+            contrast: ContrastMode::Off,
+            reduced_transparency: Preference::On,
+            ..Default::default()
+        };
+        let glass = s.apply_to_theme(Theme::glass(), &SystemPreferences::default());
+        assert_eq!(glass.control_pressed.a, 255);
+        assert_eq!(glass.divider.a, 255);
     }
 }
