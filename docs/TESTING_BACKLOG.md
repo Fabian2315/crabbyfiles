@@ -1170,6 +1170,14 @@ app, the testing still owed before the app can be called done.
       Windows toast/macOS UNUserNotificationCenter transport,
       AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
       screenshot trio visual QA
+- [ ] Notifications timezone clock (2026-12-22): quiet hours
+      across a real DST transition on a host with system
+      tzdata (GUI + --serve-dbus + --post agreeing), --tz on
+      Windows/macOS where zoneinfo files may be absent
+      (fixed-offset fallback labelling), and a zone file
+      update picked up without restart (currently read once
+      at startup; offset re-evaluated per tick from the
+      loaded transitions/footer)
 
 - [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
   screen-reader bridge over `access::describe_view`; follow mode

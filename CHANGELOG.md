@@ -7,6 +7,34 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notifications: DST-aware timezone clock (2026-12-22)
+- **Quiet hours and focus schedules now follow real DST
+  transitions** (AI-assisted, Roshan-directed; chief lane 5).
+  They previously used a fixed UTC offset discovered once at
+  startup, so they were wrong by an hour after every DST
+  change until restart. New `crates/crabby-notifications/src/tz.rs`:
+  pure-Rust TZif reader (RFC 8536 v1-v4, hostile-input caps,
+  truncation/mutation-refusal tests) plus POSIX TZ footer
+  evaluation (`EST5EDT,M3.2.0/2,M11.1.0/2`, `Jn`/`n`/`Mm.w.d`
+  rules, wall/standard/UTC suffixes, southern-hemisphere
+  wrap, quoted abbreviations) for instants past the last
+  recorded transition.
+- **One `LocalClock` for every path**: GUI (re-evaluated each
+  tick), `--serve-dbus`, `--post`, and `--summary` resolve
+  `--tz NAME` > `--offset-min` > `CRABBY_TZ_OFFSET_SECS` >
+  `TZ` (zone name or POSIX rule) > `/etc/localtime` > legacy
+  fixed-offset discovery. An unloadable `--tz` errors
+  instead of silently substituting another zone; zone names
+  are validated against path escape. Demo/render stay
+  deterministic at UTC-5 unless explicitly pinned.
+- Honest limits: no bundled tzdata (hosts without zoneinfo
+  files fall back to the fixed offset unless `TZ` carries a
+  POSIX rule), leap seconds validated but not applied, a
+  POSIX DST name without rules is refused rather than
+  guessed, and the zone file is read once at startup (a
+  tzdata update needs a restart; transitions themselves do
+  not). VM/unit proof only, no real-hardware DST proof yet.
+
 ### Notes: persisted UI preferences + full Organize paging (2026-12-22)
 - **Sort order and panel state are no longer session-only**
   (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
