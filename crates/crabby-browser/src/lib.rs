@@ -95,9 +95,7 @@
 //! persistence re-validated on load). Inspecting/unpacking
 //! grants and executes nothing; there is still no extension
 //! runtime or `chrome.*` API (see GAPS.md).
-//! contained unpack writer. Inspecting/unpacking grants and
-//! executes nothing; there is still no extension runtime or
-//! `chrome.*` API (see GAPS.md). [`extension_registry`] is
+//! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
 //! grants, declarativeNetRequest evaluation), and
@@ -281,6 +279,7 @@ pub use extension_storage::{
     MAX_STORAGE_VALUE_NODES, SESSION_QUOTA_BYTES, SYNC_MAX_ITEMS,
     SYNC_MAX_WRITES_PER_HOUR, SYNC_MAX_WRITES_PER_MINUTE, SYNC_QUOTA_BYTES,
     SYNC_QUOTA_BYTES_PER_ITEM, UNLIMITED_LOCAL_QUOTA_BYTES,
+};
 pub use extension_update::{
     compare_extension_versions, evaluate_update, parse_update_manifest, plan_update_check,
     plan_update_checks, AppUpdate, AvailableUpdate, ExtensionUpdateState, InstalledForUpdate,
