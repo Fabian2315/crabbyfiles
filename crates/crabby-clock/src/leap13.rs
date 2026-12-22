@@ -483,6 +483,41 @@ impl ClockFilter {
     }
 }
 
+/// Split a positive finite `x` into `(mantissa, exponent)`
+/// with `x = mantissa * 2^exponent` and mantissa in
+/// `[1, 2)`. Subnormals are first scaled up by `2^64`
+/// (exact, and enough to reach the normal range).
+fn decompose_pow2(x: f64) -> (f64, i32) {
+    debug_assert!(x > 0.0 && x.is_finite());
+    let (x, adjust) = if x < f64::MIN_POSITIVE {
+        (x * 18_446_744_073_709_551_616.0, -64) // 2^64
+    } else {
+        (x, 0)
+    };
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    (mantissa, exponent + adjust)
+}
+
+/// Multiply `v` by `2^exponent` in chunks, so a result
+/// that is representable (including as a subnormal) is
+/// reached without an overflowing/underflowing
+/// intermediate power.
+fn scale_pow2(mut v: f64, mut exponent: i32) -> f64 {
+    while exponent > 0 {
+        let step = exponent.min(512);
+        v *= 2.0f64.powi(step);
+        exponent -= step;
+    }
+    while exponent < 0 {
+        let step = exponent.max(-512);
+        v *= 2.0f64.powi(step);
+        exponent -= step;
+    }
+    v
+}
+
 /// One point of an Allan-deviation curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AllanPoint {
@@ -509,20 +544,59 @@ pub fn allan_deviation(phase_secs: &[f64], tau0_secs: f64) -> Option<Vec<AllanPo
     if phase_secs.iter().any(|v| !finite(*v)) {
         return None;
     }
-    let n = phase_secs.len();
+    // Scale the whole series by a power of two before any
+    // differencing or squaring: second differences of
+    // ~1e-200 underflowed when squared, and differences /
+    // tau^2 of ~1e200 overflowed to inf/inf. Power-of-two
+    // scaling is exact (bar values negligible next to the
+    // largest), and the scale is folded back into the
+    // deviation through its exponent, never as a squared
+    // or divided intermediate.
+    let max_phase = phase_secs.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let phase_exponent = if max_phase == 0.0 {
+        0
+    } else {
+        decompose_pow2(max_phase).1
+    };
+    let scaled: Vec<f64> = phase_secs
+        .iter()
+        .map(|v| scale_pow2(*v, -phase_exponent))
+        .collect();
+    let n = scaled.len();
     let mut out = Vec::new();
     let mut m = 1usize;
     while n >= 2 * m + 8 {
         let terms = n - 2 * m;
-        let mut ss = 0.0f64;
+        // Second differences of scaled values lie in
+        // [-4, 4]; find the largest, then sum squares of
+        // ratios to it so no square can over/underflow.
+        let second_diff =
+            |i: usize| (scaled[i + 2 * m] - scaled[i + m]) + (scaled[i] - scaled[i + m]);
+        let mut max_diff = 0.0f64;
         for i in 0..terms {
-            let d = phase_secs[i + 2 * m] - 2.0 * phase_secs[i + m] + phase_secs[i];
-            ss += d * d;
+            max_diff = max_diff.max(second_diff(i).abs());
         }
         let tau = tau0_secs * m as f64;
-        let var = ss / (2.0 * terms as f64 * tau * tau);
-        let deviation = var.sqrt();
-        if !finite(tau) || !finite(deviation) {
+        if !finite(tau) {
+            return None;
+        }
+        let deviation = if max_diff == 0.0 {
+            0.0
+        } else {
+            let mut ss = 0.0f64;
+            for i in 0..terms {
+                let ratio = second_diff(i) / max_diff;
+                ss += ratio * ratio;
+            }
+            // deviation = sqrt(ss / (2*terms)) * max_diff
+            //             * 2^phase_exponent / tau, with the
+            // division done on mantissas and the powers of
+            // two combined as an exponent.
+            let (tau_mantissa, tau_exponent) = decompose_pow2(tau);
+            let mantissa = (ss / (2.0 * terms as f64)).sqrt() * max_diff / tau_mantissa;
+            scale_pow2(mantissa, phase_exponent - tau_exponent)
+        };
+        if !finite(deviation) {
             return None;
         }
         out.push(AllanPoint {
@@ -689,9 +763,19 @@ impl KalmanClock {
         let innovation = measured_offset - predicted_offset;
         let new_offset = predicted_offset + k0 * innovation;
         let new_drift = self.drift + k1 * innovation;
-        let new_p00 = (1.0 - k0) * np00;
-        let new_p01 = (1.0 - k0) * np01;
-        let new_p11 = np11 - k1 * np01;
+        // Joseph-form covariance update,
+        // P = (I-KH) P (I-KH)^T + K R K^T with H = [1, 0],
+        // instead of (1-k0)*np00: when the measurement
+        // variance is far below np00, k0 rounds to exactly
+        // 1 and the simple form collapses the posterior
+        // variance to 0 (true value ~meas_var), after
+        // which the filter ignores every later update.
+        // `a` is 1-k0 computed as meas_var/s, which keeps
+        // its value when k0 itself has rounded to 1.
+        let a = meas_var / s;
+        let new_p00 = a * a * np00 + k0 * k0 * meas_var;
+        let new_p01 = a * a * np01 + k0 * k1 * meas_var;
+        let new_p11 = np11 - 2.0 * k1 * np01 + k1 * k1 * s;
         if !finite(innovation)
             || !finite(new_offset)
             || !finite(new_drift)
@@ -1276,16 +1360,20 @@ fn finish_firing(
                 lateness_secs: 0,
             },
         );
-        let refire = now.saturating_add(a.snooze_secs);
-        if refire <= horizon_end_unix {
-            heap.push(Reverse(QueueItem {
-                at: refire,
-                seq: *seq,
-                kind: QueueKind::Fire,
-                alarm: idx,
-                scheduled_fire: refire,
-            }));
-            *seq = seq.saturating_add(1);
+        // Checked, not saturating: a snooze that would
+        // refire past i64::MAX must not refire *at*
+        // i64::MAX instead.
+        if let Some(refire) = now.checked_add(a.snooze_secs) {
+            if refire <= horizon_end_unix {
+                heap.push(Reverse(QueueItem {
+                    at: refire,
+                    seq: *seq,
+                    kind: QueueKind::Fire,
+                    alarm: idx,
+                    scheduled_fire: refire,
+                }));
+                *seq = seq.saturating_add(1);
+            }
         }
         return;
     }
@@ -1303,20 +1391,26 @@ fn finish_firing(
     );
     if a.repeat_every_secs > 0 && states[idx].fires_done < a.max_fires {
         // Next repeat is anchored to the original schedule,
-        // not to when this firing happened to end.
-        let base = a
-            .fire_unix
-            .saturating_add((states[idx].fires_done as i64).saturating_mul(a.repeat_every_secs));
-        let next = base.max(now.saturating_add(1));
-        if next <= horizon_end_unix {
-            heap.push(Reverse(QueueItem {
-                at: next,
-                seq: *seq,
-                kind: QueueKind::Fire,
-                alarm: idx,
-                scheduled_fire: base,
-            }));
-            *seq = seq.saturating_add(1);
+        // not to when this firing happened to end. Checked
+        // arithmetic throughout: a repeat whose scheduled
+        // instant overflows i64 (or which could only fire
+        // after i64::MAX) does not exist, and must not be
+        // saturated into a fabricated firing at i64::MAX.
+        let base = (states[idx].fires_done as i64)
+            .checked_mul(a.repeat_every_secs)
+            .and_then(|offset| a.fire_unix.checked_add(offset));
+        if let (Some(base), Some(after_now)) = (base, now.checked_add(1)) {
+            let next = base.max(after_now);
+            if next <= horizon_end_unix {
+                heap.push(Reverse(QueueItem {
+                    at: next,
+                    seq: *seq,
+                    kind: QueueKind::Fire,
+                    alarm: idx,
+                    scheduled_fire: base,
+                }));
+                *seq = seq.saturating_add(1);
+            }
         }
     }
 }
@@ -1434,7 +1528,11 @@ pub struct PeriodicFeasibility {
 /// Rate-monotonic and EDF feasibility for periodic timers:
 /// utilization, the Liu–Layland bound, and exact
 /// response-time analysis `R = C + sum ceil(R/T_j) C_j`
-/// iterated to a fixed point per task.
+/// iterated to a fixed point per task. A task whose
+/// cumulative (itself plus higher-priority) utilization
+/// exceeds 1 is unschedulable outright; a set whose exact
+/// analysis would exceed the aggregate work budget is
+/// refused (`None`) instead of running unbounded.
 pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibility> {
     if tasks.is_empty() || tasks.len() > MAX_PERIODIC_TASKS {
         return None;
@@ -1461,7 +1559,33 @@ pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibilit
     order.sort_by_key(|&i| tasks[i].period_ms);
     let mut response: Vec<Option<i64>> = vec![None; tasks.len()];
     let mut rm_schedulable = true;
+    // Aggregate work budget across every task's analysis,
+    // counted in higher-priority interference terms (the
+    // i128 divisions). The per-task caps below (q and the
+    // fixed-point iteration) multiply by the number of
+    // higher-priority tasks, so on their own they allowed
+    // ~1e9 divisions for a 256-task set whose busy period
+    // grows without bound. A set too hard to analyse
+    // within the budget is refused (`None`) rather than
+    // burning unbounded time or guessing a verdict.
+    const MAX_RTA_TERMS: u64 = 2_000_000;
+    let mut rta_terms: u64 = 0;
+    // Cumulative utilization of the tasks at this rank and
+    // above. Above 1 the level-i busy period never ends
+    // and job response times grow without bound, so some
+    // job eventually misses any finite deadline: the task
+    // is unschedulable outright, with no q-loop to burn
+    // through first. (The epsilon keeps a set whose true
+    // utilization is exactly 1, summed in floating point,
+    // on the exact-analysis path; the work budget still
+    // bounds that path.)
+    let mut cumulative_utilization = 0.0f64;
     for (rank, &i) in order.iter().enumerate() {
+        cumulative_utilization += tasks[i].wcet_ms as f64 / tasks[i].period_ms as f64;
+        if cumulative_utilization > 1.0 + 1.0e-12 {
+            rm_schedulable = false;
+            continue;
+        }
         let higher = &order[..rank];
         // Arbitrary-deadline analysis over the level-i busy
         // period: check every job q released before the
@@ -1482,6 +1606,15 @@ pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibilit
             let mut w: i128 = (q + 1) * tasks[i].wcet_ms as i128;
             let mut converged = false;
             for _ in 0..10_000 {
+                // Charge this fixed-point step (its own work
+                // plus one term per higher-priority task)
+                // against the aggregate budget before doing
+                // it, so the budget bounds the whole call,
+                // not just each task in isolation.
+                rta_terms += higher.len() as u64 + 1;
+                if rta_terms > MAX_RTA_TERMS {
+                    return None;
+                }
                 let mut next: i128 = (q + 1) * tasks[i].wcet_ms as i128;
                 for &j in higher {
                     let tj = tasks[j].period_ms as i128;
@@ -3517,16 +3650,27 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
     Some(out)
 }
 
-/// Next holiday on or after a date, searching the given
-/// year and the next.
+/// Next holiday on or after a date, searching occurrences
+/// in the given year and the next. Nominal rule years
+/// from one before to two after are resolved, because an
+/// occurrence can spill across a year boundary in either
+/// direction: Easter + 366 days from last year's Easter
+/// lands in this year (and was missed when only this and
+/// next nominal year were searched, returning the
+/// following year's occurrence instead), while Easter
+/// − 366 days from the nominal year after next lands in
+/// next year. Occurrences are still only accepted
+/// through the end of next year, preserving the search
+/// horizon for sparse rules (a 29 February rule whose
+/// next occurrence is further out still reads `None`).
 pub fn next_holiday(from: CivilDate, defs: &[HolidayDef]) -> Option<(Holiday, i64)> {
     if !valid_civil(from) {
         return None;
     }
     let mut best: Option<Holiday> = None;
-    for year in from.year..=from.year + 1 {
+    for year in from.year - 1..=from.year + 2 {
         for h in holidays_in_year(defs, year)? {
-            if h.date >= from {
+            if h.date >= from && h.date.year <= from.year + 1 {
                 if best.map(|b| h.date < b.date).unwrap_or(true) {
                     best = Some(h);
                 }

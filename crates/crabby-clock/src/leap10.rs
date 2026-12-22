@@ -46,7 +46,14 @@ fn valid_geo(lat_deg: f64, lon_deg: f64, offset_min: i32) -> bool {
 }
 
 fn wrap_min(minutes: f64) -> f64 {
-    minutes.rem_euclid(1440.0)
+    let wrapped = minutes.rem_euclid(1440.0);
+    // A tiny negative input rounds up to exactly 1440.0;
+    // the documented range is 0..1440, so fold it to 0.
+    if wrapped >= 1440.0 {
+        0.0
+    } else {
+        wrapped
+    }
 }
 
 // ---------- prayer / astronomical times ----------
@@ -289,7 +296,32 @@ pub struct PrayerTimes {
 }
 
 impl PrayerTimes {
+    /// Whether the (public) fields form a day the readers
+    /// can trust: a valid date and every present minute
+    /// finite and in `0..1440` (the range
+    /// [`prayer_times_at`] wraps into). Hand-built values
+    /// that fail yield `None`/empty from every reader
+    /// instead of NaN spans or minutes-until far beyond a
+    /// day (proof round 8). Ordering is deliberately not
+    /// required: wrapped past-midnight Isha and per-prayer
+    /// adjustments can legitimately reorder neighbours.
+    pub fn is_valid(&self) -> bool {
+        fn minute_ok(minute: Option<f64>) -> bool {
+            minute.map_or(true, |m| m.is_finite() && (0.0..1440.0).contains(&m))
+        }
+        self.date.is_valid()
+            && minute_ok(self.fajr_min)
+            && minute_ok(self.sunrise_min)
+            && minute_ok(Some(self.dhuhr_min))
+            && minute_ok(self.asr_min)
+            && minute_ok(self.maghrib_min)
+            && minute_ok(self.isha_min)
+    }
+
     pub fn get(&self, prayer: Prayer) -> Option<f64> {
+        if !self.is_valid() {
+            return None;
+        }
         match prayer {
             Prayer::Fajr => self.fajr_min,
             Prayer::Sunrise => self.sunrise_min,
@@ -304,6 +336,9 @@ impl PrayerTimes {
     /// wrapped minutes of an estimated Isha can fall after
     /// midnight; ordering here is by prayer, not by minute.
     pub fn ordered(&self) -> Vec<(Prayer, f64)> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
         Prayer::ALL
             .iter()
             .filter_map(|&p| self.get(p).map(|m| (p, m)))
@@ -313,6 +348,9 @@ impl PrayerTimes {
     /// Fasting length Fajr→Maghrib in minutes, when both
     /// exist. Handles a Maghrib wrapped past midnight.
     pub fn fasting_minutes(&self) -> Option<f64> {
+        if !self.is_valid() {
+            return None;
+        }
         let fajr = self.fajr_min?;
         let maghrib = self.maghrib_min?;
         let span = maghrib - fajr;
@@ -323,6 +361,9 @@ impl PrayerTimes {
     /// one day alone; this is sunset→sunrise of the same
     /// civil date (the night that ends this morning).
     pub fn night_minutes(&self) -> Option<f64> {
+        if !self.is_valid() {
+            return None;
+        }
         let sunrise = self.sunrise_min?;
         let maghrib = self.maghrib_min?;
         let span = sunrise - maghrib;
@@ -335,6 +376,9 @@ impl PrayerTimes {
     /// minutes. An approximation — tomorrow's Fajr shifts
     /// by a minute or so a day.
     pub fn night_thirds(&self) -> Option<(f64, f64)> {
+        if !self.is_valid() {
+            return None;
+        }
         let maghrib = self.maghrib_min?;
         let fajr = self.fajr_min?;
         let night = {
@@ -512,7 +556,7 @@ pub fn next_prayer(
     tomorrow: Option<&PrayerTimes>,
     now_min: f64,
 ) -> Option<(Prayer, f64, bool)> {
-    if !now_min.is_finite() {
+    if !now_min.is_finite() || !today.is_valid() {
         return None;
     }
     let now = wrap_min(now_min);
@@ -532,6 +576,9 @@ pub fn next_prayer(
         return Some((prayer, at - now, at >= 1440.0));
     }
     let tomorrow = tomorrow?;
+    if !tomorrow.is_valid() {
+        return None;
+    }
     let fajr = tomorrow.fajr_min?;
     Some((Prayer::Fajr, 1440.0 - now + fajr, true))
 }
@@ -540,7 +587,7 @@ pub fn next_prayer(
 /// minutes since it. `None` before Fajr (that prayer was
 /// yesterday's Isha, which one day alone cannot date).
 pub fn current_prayer(today: &PrayerTimes, now_min: f64) -> Option<(Prayer, f64)> {
-    if !now_min.is_finite() {
+    if !now_min.is_finite() || !today.is_valid() {
         return None;
     }
     let now = wrap_min(now_min);
@@ -1012,7 +1059,16 @@ impl ZoneHistory {
     /// abbreviations. Returns a refusal reason, never panics.
     pub fn new(zone: impl Into<String>, eras: Vec<OffsetEra>) -> Result<ZoneHistory, String> {
         let zone = zone.into();
-        if zone.chars().count() > 128 {
+        Self::validate(&zone, &eras)?;
+        Ok(ZoneHistory { zone, eras })
+    }
+
+    fn validate(zone: &str, eras: &[OffsetEra]) -> Result<(), String> {
+        // Byte-length pre-checks keep the char counts
+        // bounded on hostile hand-built strings (a char is
+        // at most 4 bytes, so past 4x the cap the count is
+        // certainly over it).
+        if zone.len() > 4 * 128 || zone.chars().count() > 128 {
             return Err("zone name too long".into());
         }
         if eras.is_empty() || eras.len() > MAX_ZONE_ERAS {
@@ -1023,6 +1079,7 @@ impl ZoneHistory {
                 return Err("era offset out of bounds".into());
             }
             if era.abbrev.is_empty()
+                || era.abbrev.len() > 4 * MAX_ABBREV_CHARS
                 || era.abbrev.chars().count() > MAX_ABBREV_CHARS
                 || era.abbrev.chars().any(|c| c.is_control())
             {
@@ -1032,17 +1089,27 @@ impl ZoneHistory {
                 return Err("eras not strictly increasing".into());
             }
         }
-        Ok(ZoneHistory { zone, eras })
+        Ok(())
+    }
+
+    /// Whether the (public) fields pass the same validation
+    /// [`ZoneHistory::new`] enforces. Every reader checks
+    /// this first: a hand-built history with unsorted eras
+    /// or out-of-range offsets yields `None`/empty/0 rather
+    /// than answers from a binary search over a lie or an
+    /// overflowing jump subtraction (proof round 8).
+    pub fn is_valid(&self) -> bool {
+        Self::validate(&self.zone, &self.eras).is_ok()
     }
 
     /// Era in force at an instant; instants before the first
     /// era report the first era (histories are samples, and
     /// the first era is usually LMT "since forever").
-    /// `None` for a hand-built history with no eras (the
-    /// fields are public, so `new` is not the only way in;
-    /// this used to panic on the empty vec).
+    /// `None` for a hand-built history that fails
+    /// [`ZoneHistory::is_valid`] (the fields are public, so
+    /// `new` is not the only way in).
     pub fn era_at(&self, unix: i64) -> Option<&OffsetEra> {
-        if self.eras.is_empty() {
+        if !self.is_valid() {
             return None;
         }
         let idx = match self.eras.binary_search_by_key(&unix, |e| e.from_unix) {
@@ -1059,13 +1126,16 @@ impl ZoneHistory {
 
     /// Next era change strictly after `unix`, if any.
     pub fn next_change(&self, unix: i64) -> Option<&OffsetEra> {
+        if !self.is_valid() {
+            return None;
+        }
         self.eras.iter().find(|e| e.from_unix > unix)
     }
 
     /// Era changes inside `[from_unix, to_unix)`, bounded by
     /// the era count. Empty when the range is inverted.
     pub fn changes_between(&self, from_unix: i64, to_unix: i64) -> Vec<&OffsetEra> {
-        if to_unix <= from_unix {
+        if to_unix <= from_unix || !self.is_valid() {
             return Vec::new();
         }
         self.eras
@@ -1077,6 +1147,9 @@ impl ZoneHistory {
     /// Distinct abbreviations the zone has used, in first-
     /// use order.
     pub fn abbreviations_used(&self) -> Vec<&str> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
         let mut out: Vec<&str> = Vec::new();
         for era in &self.eras {
             if !out.contains(&era.abbrev.as_str()) {
@@ -1090,7 +1163,7 @@ impl ZoneHistory {
     /// according to the era flags. Saturating; inverted or
     /// absurd ranges yield 0 / a capped total.
     pub fn dst_seconds_between(&self, from_unix: i64, to_unix: i64) -> i64 {
-        if to_unix <= from_unix {
+        if to_unix <= from_unix || !self.is_valid() {
             return 0;
         }
         let mut total: i128 = 0;
@@ -1115,15 +1188,21 @@ impl ZoneHistory {
     /// Largest single clock jump (seconds, signed) between
     /// consecutive eras — e.g. Apia's +24h date-line skip.
     pub fn largest_jump_secs(&self) -> Option<i32> {
+        if !self.is_valid() {
+            return None;
+        }
         self.eras
             .windows(2)
-            .map(|w| w[1].offset_secs - w[0].offset_secs)
+            .map(|w| w[1].offset_secs.saturating_sub(w[0].offset_secs))
             .max_by_key(|j| j.unsigned_abs())
     }
 
     /// Number of times the offset (not just the label)
     /// changed.
     pub fn offset_change_count(&self) -> usize {
+        if !self.is_valid() {
+            return 0;
+        }
         self.eras
             .windows(2)
             .filter(|w| w[0].offset_secs != w[1].offset_secs)
@@ -2337,7 +2416,12 @@ pub fn next_event<'a>(events: &'a [PlannedEvent], now_unix: i64) -> Option<&'a P
 }
 
 /// Pairs of events closer than `within_secs` (clashes /
-/// double-bookings), as input index pairs, bounded output.
+/// double-bookings), as input index pairs in time order
+/// (earlier event first), bounded output. Every pair is
+/// reported, not just time-adjacent ones: three events
+/// inside one window clash three ways (proof round 8).
+/// Output is capped at [`MAX_EVENTS`] pairs, earliest
+/// first.
 pub fn event_clashes(events: &[PlannedEvent], within_secs: i64) -> Vec<(usize, usize, i64)> {
     if events.len() > MAX_EVENTS || within_secs < 0 {
         return Vec::new();
@@ -2345,14 +2429,15 @@ pub fn event_clashes(events: &[PlannedEvent], within_secs: i64) -> Vec<(usize, u
     let mut order: Vec<usize> = (0..events.len()).collect();
     order.sort_by_key(|&i| events[i].target_unix);
     let mut out = Vec::new();
-    for w in order.windows(2) {
-        let gap = events[w[1]]
-            .target_unix
-            .saturating_sub(events[w[0]].target_unix);
-        if gap <= within_secs {
-            out.push((w[0], w[1], gap));
+    for (a, &i) in order.iter().enumerate() {
+        for &j in &order[a + 1..] {
+            let gap = events[j].target_unix.saturating_sub(events[i].target_unix);
+            if gap > within_secs {
+                break; // sorted: later events only get farther
+            }
+            out.push((i, j, gap));
             if out.len() >= MAX_EVENTS {
-                break;
+                return out;
             }
         }
     }

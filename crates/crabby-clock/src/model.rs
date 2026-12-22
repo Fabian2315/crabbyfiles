@@ -3093,8 +3093,12 @@ pub fn alarm_collisions(
     let window = window_secs.clamp(0, 7 * 86_400);
     let within = within_secs.clamp(0, 3600);
     let horizon = now_unix.saturating_add(window);
+    // Filter before the cap: disabled/invalid-time alarms
+    // never trigger, so taking 512 raw alarms first let a
+    // prefix of them hide every real collision behind it.
     let mut occurrences: Vec<(i64, u64)> = alarms
         .iter()
+        .filter(|a| a.enabled && a.is_valid_time())
         .take(512)
         .flat_map(|a| {
             a.upcoming_triggers(now_unix, offset_min, MAX_PLAN_ENTRIES)

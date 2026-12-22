@@ -656,6 +656,17 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             } else {
                 label
             };
+            // Clamp the clock-skew allowance on load: a
+            // running end beyond now+duration (accepted above
+            // within a day) would restore remaining > duration,
+            // which the next save refuses, poisoning the store
+            // it just loaded from. The excess is skew, not
+            // extra countdown time.
+            let ends = if state == TimerState::Running {
+                ends.min(now_ms.saturating_add(duration))
+            } else {
+                ends
+            };
             let mut timer = CountdownTimer::restore(
                 id,
                 label,
@@ -878,6 +889,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 {
                     return Err(parse("focus remaining/end"));
                 }
+                // Clamp the clock-skew allowance on load, as
+                // for timers: a running end beyond now+phase
+                // would restore remaining > phase and the next
+                // save would refuse the store it just loaded.
+                let ends = if state == TimerState::Running {
+                    ends.min(now_ms.saturating_add(phase_ms))
+                } else {
+                    ends
+                };
                 // Credit a phase that ended while closed to the
                 // local day it ended on (the caller's offset),
                 // not the UTC day or the reopening day.
@@ -1017,8 +1037,8 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             ));
         }
         // The serialised remaining must satisfy the loader's
-        // remaining <= duration, whatever the end instant is.
-        if t.remaining_ms(now_ms) > t.duration_ms {
+        // 0 <= remaining <= duration, whatever the end is.
+        if !(0..=t.duration_ms).contains(&t.remaining_ms(now_ms)) {
             return Err("timer remaining exceeds its duration; refusing to save".into());
         }
         match (t.state, t.ends_at_ms()) {
@@ -1052,7 +1072,7 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         {
             return Err("focus session out of range; refusing to save".into());
         }
-        if f.remaining_ms(now_ms) > f.phase_duration_ms() {
+        if !(0..=f.phase_duration_ms()).contains(&f.remaining_ms(now_ms)) {
             return Err("focus remaining exceeds its phase; refusing to save".into());
         }
         match (f.state, f.ends_at_ms()) {
@@ -1066,7 +1086,12 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             }
         }
     }
-    let mut pins: Vec<String> = Vec::new();
+    // HashSet dedup with the distinct-count cap checked as
+    // soon as it is exceeded: a linear contains() scan over
+    // an uncapped pin list was quadratic before the cap was
+    // ever reached. Duplicates/empties still collapse exactly
+    // as the loader collapses them.
+    let mut pins: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in &store.pinned_cities {
         let name = clean_label(name);
         if name.chars().count() > MAX_CITY_CHARS {
@@ -1074,14 +1099,14 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
                 "pinned city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
         }
-        if !name.is_empty() && !pins.contains(&name) {
-            pins.push(name);
+        if !name.is_empty() {
+            pins.insert(name);
+            if pins.len() > MAX_PINNED_CITIES {
+                return Err(format!(
+                    "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
+                ));
+            }
         }
-    }
-    if pins.len() > MAX_PINNED_CITIES {
-        return Err(format!(
-            "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
-        ));
     }
     if !matches!(
         store.prefs.locale.as_str(),
@@ -1108,7 +1133,12 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             return Err("stopwatch out of range; refusing to save".into());
         }
         if let Some(started) = sw.started_at_ms() {
-            if !(0..=MAX_UNIX_MS).contains(&started) {
+            // Mirror the loader exactly, including its one-day
+            // clock-skew allowance for a future start: saving
+            // a start further out wrote a primary+backup pair
+            // the loader then refused both of.
+            if !(0..=MAX_UNIX_MS).contains(&started) || started > now_ms.saturating_add(86_400_000)
+            {
                 return Err("stopwatch start out of range; refusing to save".into());
             }
         }

@@ -1497,6 +1497,21 @@ fn resolve_exact(events: &[ConflictEvent]) -> ConflictPlan {
 /// placements inside `[window_start, window_end)`, as
 /// `(start, end)` pairs. Useful for offering the freed
 /// time back to the user after a resolution.
+///
+/// The plan is validated against the events before any gap
+/// is reported: exactly one resolution per event (no
+/// missing, duplicated, or unknown ids), every placement
+/// inside its event's window and duration rules (a drop
+/// only where dropping is allowed, a move keeping the
+/// duration, a shorten actually shortening to at least the
+/// minimum), and the stated per-resolution costs, total
+/// cost, and remaining overlap all recomputed and required
+/// to match. A hand-built plan that lies about any of
+/// these is refused (`None`) rather than freeing time the
+/// events never gave up. The `exact` flag is only checked
+/// for the one claim that is decidable here (the exact
+/// pass never runs above [`MAX_EXACT_CONFLICT_EVENTS`]
+/// events); optimality itself is not re-proved.
 pub fn free_gaps_after(
     events: &[ConflictEvent],
     plan: &ConflictPlan,
@@ -1514,18 +1529,87 @@ pub fn free_gaps_after(
     if events.len() > MAX_CONFLICT_EVENTS || events.iter().any(|e| !e.valid()) {
         return None;
     }
-    let mut busy: Vec<(i64, i64)> = plan
-        .resolutions
+    if plan.resolutions.len() != events.len()
+        || (plan.exact && events.len() > MAX_EXACT_CONFLICT_EVENTS)
+    {
+        return None;
+    }
+    let mut event_ids: Vec<u64> = events.iter().map(|e| e.id).collect();
+    event_ids.sort_unstable();
+    if event_ids.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    // Resolve each resolution to its placement, checking
+    // the action against the event and recomputing costs
+    // exactly as `build_plan` states them (saturating).
+    let mut placements: Vec<Option<(i64, i64)>> = Vec::with_capacity(events.len());
+    let mut seen_ids: Vec<u64> = Vec::with_capacity(events.len());
+    let mut total_cost = 0u64;
+    for resolution in &plan.resolutions {
+        if seen_ids.contains(&resolution.id) {
+            return None;
+        }
+        seen_ids.push(resolution.id);
+        let event = events.iter().find(|e| e.id == resolution.id)?;
+        let placement = match resolution.action {
+            ResolutionAction::Keep => Some((event.start, event.end)),
+            ResolutionAction::Drop => {
+                if !event.can_drop {
+                    return None;
+                }
+                None
+            }
+            ResolutionAction::Move { new_start, new_end } => {
+                // A move keeps the duration and actually
+                // moves; anything else is a mislabelled
+                // keep/shorten, which `build_plan` never emits.
+                if new_end.saturating_sub(new_start) != event.duration()
+                    || (new_start, new_end) == (event.start, event.end)
+                {
+                    return None;
+                }
+                Some((new_start, new_end))
+            }
+            ResolutionAction::Shorten { new_start, new_end } => {
+                let duration = new_end.saturating_sub(new_start);
+                if duration >= event.duration() || duration < event.min_duration_secs {
+                    return None;
+                }
+                Some((new_start, new_end))
+            }
+        };
+        if let Some((s, e)) = placement {
+            if s < event.earliest_start || e > event.latest_end {
+                return None;
+            }
+        }
+        let cost = match placement {
+            None => event.drop_cost,
+            Some((s, e)) => placement_cost(event, s, e),
+        };
+        if cost != resolution.cost {
+            return None;
+        }
+        total_cost = total_cost.saturating_add(cost);
+        placements.push(placement);
+    }
+    if total_cost != plan.total_cost {
+        return None;
+    }
+    let mut remaining = 0i64;
+    for i in 0..placements.len() {
+        for j in (i + 1)..placements.len() {
+            if let (Some(a), Some(b)) = (placements[i], placements[j]) {
+                remaining = remaining.saturating_add(overlaps(a, b));
+            }
+        }
+    }
+    if remaining != plan.remaining_overlap_secs {
+        return None;
+    }
+    let mut busy: Vec<(i64, i64)> = placements
         .iter()
-        .filter_map(|r| match r.action {
-            ResolutionAction::Move { new_start, new_end }
-            | ResolutionAction::Shorten { new_start, new_end } => Some((new_start, new_end)),
-            ResolutionAction::Keep => events
-                .iter()
-                .find(|e| e.id == r.id)
-                .map(|e| (e.start, e.end)),
-            ResolutionAction::Drop => None,
-        })
+        .filter_map(|placement| *placement)
         .map(|(s, e)| (s.max(window_start), e.min(window_end)))
         .filter(|(s, e)| e > s)
         .collect();
@@ -1683,12 +1767,15 @@ pub struct FocusDayPlan {
 /// merged) until `target_focus_min` of focus is planned or
 /// the windows run out. Breaks are only inserted between
 /// focus blocks and only when the following focus block
-/// also fits somewhere later; a break that would strand
-/// the plan at a window edge is taken at the next window's
-/// start instead. The final focus block may be shortened
-/// to hit the target exactly, but never below 5 minutes —
-/// a smaller remainder is dropped and reported as
-/// shortfall.
+/// also fits somewhere later. Time between windows counts
+/// toward the break owed, but only as far as it goes: a
+/// gap shorter than the break leaves the remainder to be
+/// taken at the next window's start, delaying (or, if the
+/// delayed block no longer fits, stranding) the next focus
+/// block — the break is never silently skipped. The final
+/// focus block may be shortened to hit the target exactly,
+/// but never below 5 minutes — a smaller remainder is
+/// dropped and reported as shortfall.
 pub fn plan_focus_day(
     windows: &[(u32, u32)],
     protocol: &FocusProtocol,
@@ -1717,6 +1804,7 @@ pub fn plan_focus_day(
     let mut focus_done = 0u32;
     let mut cycle = 0u32;
     let mut pending_break: Option<u32> = None; // minutes owed before next focus
+    let mut last_focus_end: Option<u32> = None;
     'windows: for &(ws, we) in &clean {
         let mut cursor = ws;
         loop {
@@ -1731,18 +1819,19 @@ pub fn plan_focus_day(
                 break 'windows;
             }
             let break_len = pending_break.unwrap_or(0);
-            // The break may be split by the window edge: it
-            // is taken inside this window if it fits with
-            // the focus block, otherwise the focus block
-            // starts at the window start and the break is
-            // considered taken during the gap.
-            let start = if cursor + break_len + want <= we {
-                cursor + break_len
-            } else if cursor == ws && ws + want <= we {
-                ws
-            } else {
+            // The next focus may not start until the owed
+            // break has elapsed since the previous focus
+            // ended. A gap between windows therefore covers
+            // the break only up to its own length; any
+            // remainder is taken inside this window (the
+            // break block emitted below is that remainder).
+            let break_ready = last_focus_end
+                .map(|end| end.saturating_add(break_len))
+                .unwrap_or(cursor);
+            let start = cursor.max(break_ready);
+            if start.saturating_add(want) > we {
                 break;
-            };
+            }
             if start > cursor {
                 let kind = if break_len >= protocol.long_break_min {
                     FocusBlockKind::LongBreak
@@ -1765,6 +1854,7 @@ pub fn plan_focus_day(
             });
             focus_done += want;
             cursor = start + want;
+            last_focus_end = Some(cursor);
             pending_break = Some(if cycle % protocol.cycles_before_long == 0 {
                 protocol.long_break_min
             } else {

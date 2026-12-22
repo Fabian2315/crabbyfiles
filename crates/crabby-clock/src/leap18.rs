@@ -587,23 +587,38 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
         .iter()
         .map(|&(t, _)| (t as i128 - t0 as i128) as f64 / 86_400.0)
         .collect();
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    // Centered sums. The uncentered normal equations
+    // (n*Sxx - Sx^2, n*Sxy - Sx*Sy) cancel catastrophically
+    // when the errors carry a large common offset: a
+    // 0.01 s/day slope on a 1e9 s offset was lost in the
+    // ~1e9-magnitude cross terms. Shifting y by the first
+    // observation and centering both axes on their means
+    // keeps every accumulated term at the scale of the
+    // variation, not the offset.
+    let y0 = pts[0].1;
+    let mean_x = xs.iter().sum::<f64>() / n;
+    let mean_dy = pts.iter().map(|&(_, y)| y - y0).sum::<f64>() / n;
+    let (mut sxx, mut sxy) = (0.0, 0.0);
     for (i, &(_, y)) in pts.iter().enumerate() {
-        sx += xs[i];
-        sy += y;
-        sxx += xs[i] * xs[i];
-        sxy += xs[i] * y;
+        let dx = xs[i] - mean_x;
+        sxx += dx * dx;
+        sxy += dx * ((y - y0) - mean_dy);
     }
-    let denom = n * sxx - sx * sx;
-    if denom <= 0.0 || !denom.is_finite() {
+    if sxx <= 0.0 || !sxx.is_finite() || !sxy.is_finite() {
         return None;
     }
-    let slope = (n * sxy - sx * sy) / denom;
-    let intercept = (sy - slope * sx) / n;
+    let slope = sxy / sxx;
+    // Fitted error at x = 0 (the first observation).
+    let intercept = y0 + (mean_dy - slope * mean_x);
     let mut ss = 0.0;
     for (i, &(_, y)) in pts.iter().enumerate() {
-        let r = y - (intercept + slope * xs[i]);
+        // Residual in shifted/centered coordinates, so a
+        // large common offset does not cancel here either.
+        let r = ((y - y0) - mean_dy) - slope * (xs[i] - mean_x);
         ss += r * r;
+    }
+    if !slope.is_finite() || !intercept.is_finite() || !ss.is_finite() {
+        return None;
     }
     let mean_variation = if pts.len() >= 3 {
         let mut daily: Vec<f64> = Vec::new();
@@ -616,8 +631,17 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
         if daily.is_empty() {
             None
         } else {
-            let mean = daily.iter().sum::<f64>() / daily.len() as f64;
-            Some(daily.iter().map(|d| (d - mean).abs()).sum::<f64>() / daily.len() as f64)
+            // Shift by the first daily rate before averaging,
+            // for the same offset-cancellation reason.
+            let shift = daily[0];
+            let mean_shift = daily.iter().map(|d| d - shift).sum::<f64>() / daily.len() as f64;
+            Some(
+                daily
+                    .iter()
+                    .map(|d| ((d - shift) - mean_shift).abs())
+                    .sum::<f64>()
+                    / daily.len() as f64,
+            )
         }
     } else {
         None
@@ -631,23 +655,46 @@ pub fn fit_rate18(obs: &[RateObs18]) -> Option<RateFit18> {
     })
 }
 
+/// Whether a (possibly hand-built) fit could have come
+/// from [`fit_rate18`]: field ranges are generous margins
+/// over what that function can produce from observations
+/// with |error| <= 1e9 s at distinct instants at least a
+/// second apart (rate at most ~7.8e15 s/day, intercept at
+/// most ~6.5e10 s, RMS residual at most 1e9 s, mean
+/// variation at most ~3.5e14 s/day). A forged fit outside
+/// them — e.g. a 1e308 s/day rate, which projected to
+/// `Some(inf)` — is refused by every reader instead of
+/// being extrapolated.
+fn valid_rate_fit18(fit: &RateFit18) -> bool {
+    (2..=MAX_RATE_OBS18).contains(&fit.observations)
+        && finite_in18(fit.rate_s_per_day, -1e16, 1e16)
+        && finite_in18(fit.error_at_first_secs, -1e12, 1e12)
+        && finite_in18(fit.rms_residual_secs, 0.0, 2e9)
+        && match fit.mean_variation_s_per_day {
+            None => true,
+            Some(variation) => fit.observations >= 3 && finite_in18(variation, 0.0, 1e15),
+        }
+}
+
 /// Projected clock error (seconds) `days` after the first
 /// observation, from a rate fit.
 pub fn project_error18(fit: &RateFit18, days: f64) -> Option<f64> {
-    if !finite_in18(days, -1e7, 1e7)
-        || !fit.rate_s_per_day.is_finite()
-        || !fit.error_at_first_secs.is_finite()
-    {
+    if !finite_in18(days, -1e7, 1e7) || !valid_rate_fit18(fit) {
         return None;
     }
-    Some(fit.error_at_first_secs + fit.rate_s_per_day * days)
+    let projected = fit.error_at_first_secs + fit.rate_s_per_day * days;
+    if projected.is_finite() {
+        Some(projected)
+    } else {
+        None
+    }
 }
 
 /// Days from the first observation until the projected
 /// error crosses zero (`None` if the rate is zero or the
 /// crossing is in the past).
 pub fn days_until_zero_error18(fit: &RateFit18) -> Option<f64> {
-    if !fit.rate_s_per_day.is_finite() || fit.rate_s_per_day == 0.0 {
+    if !valid_rate_fit18(fit) || fit.rate_s_per_day == 0.0 {
         return None;
     }
     let d = -fit.error_at_first_secs / fit.rate_s_per_day;

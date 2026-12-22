@@ -33,7 +33,10 @@
 //! forecasts and change points are stated statistical
 //! heuristics over the supplied series, not measurements.
 
-use crate::dst::{effective_offset, transitions_between};
+use crate::dst::{
+    analytics_coverage_start, effective_offset, resolve_local, rule_for_city, transitions_between,
+    valid_std_offset, LocalResolution,
+};
 use crate::leap6::ByDay;
 use crate::model::WorldCity;
 use crate::planner::CivilDate;
@@ -62,6 +65,17 @@ pub const MAX_COLOUR_INTERVALS: usize = 4_096;
 pub const MAX_PLAN_CITIES: usize = 64;
 /// Most legs in one itinerary.
 pub const MAX_ITINERARY_LEGS: usize = 64;
+/// Most cities in an itinerary catalogue (the built-in
+/// catalogue has 88; a hand-built one is capped so leg
+/// lookups stay bounded).
+pub const MAX_ITINERARY_CATALOGUE: usize = 512;
+/// Aggregate candidate-instant budget for one recurrence
+/// expansion (or one whole recurrence set): periods times
+/// candidates per period, not either factor alone. Matches
+/// the 2M period-step cap the sub-daily search already had;
+/// exceeding it refuses (`None`) instead of returning a
+/// partial expansion dressed as complete.
+const MAX_RRULE2_CANDIDATE_WORK: usize = 2_000_000;
 /// Most points in one time series.
 pub const MAX_SERIES_POINTS: usize = 4_096;
 /// Most forecast steps returned.
@@ -181,6 +195,22 @@ impl Rrule2 {
         if self.count.is_some() && self.until_unix.is_some() {
             return false;
         }
+        // Length caps before any scan of the lists: the
+        // duplicate check below is quadratic, so an oversized
+        // hand-built list must be refused by length alone,
+        // never scanned first (proof round 8).
+        if self.by_month.len() > MAX_BY_LIST
+            || self.by_week_no.len() > MAX_BY_LIST
+            || self.by_year_day.len() > MAX_BY_LIST
+            || self.by_month_day.len() > MAX_BY_LIST
+            || self.by_day.len() > MAX_BY_LIST
+            || self.by_hour.len() > MAX_BY_LIST
+            || self.by_minute.len() > MAX_BY_LIST
+            || self.by_second.len() > MAX_BY_LIST
+            || self.by_set_pos.len() > MAX_BY_LIST
+        {
+            return false;
+        }
         fn no_dups<T: PartialEq>(list: &[T]) -> bool {
             list.iter().enumerate().all(|(i, v)| !list[..i].contains(v))
         }
@@ -215,17 +245,7 @@ impl Rrule2 {
         {
             return false;
         }
-        let lists_ok = self.by_month.len() <= MAX_BY_LIST
-            && self.by_week_no.len() <= MAX_BY_LIST
-            && self.by_year_day.len() <= MAX_BY_LIST
-            && self.by_month_day.len() <= MAX_BY_LIST
-            && self.by_day.len() <= MAX_BY_LIST
-            && self.by_hour.len() <= MAX_BY_LIST
-            && self.by_minute.len() <= MAX_BY_LIST
-            && self.by_second.len() <= MAX_BY_LIST
-            && self.by_set_pos.len() <= MAX_BY_LIST;
-        lists_ok
-            && self.by_month.iter().all(|&m| (1..=12).contains(&m))
+        self.by_month.iter().all(|&m| (1..=12).contains(&m))
             && self
                 .by_week_no
                 .iter()
@@ -498,7 +518,15 @@ pub fn parse_rrule2(text: &str) -> Result<Rrule2, String> {
 pub fn format_rrule2(rule: &Rrule2) -> String {
     fn clean<T: Copy + PartialEq>(vals: &[T], keep: impl Fn(&T) -> bool) -> Vec<T> {
         let mut out: Vec<T> = Vec::new();
-        for v in vals.iter().copied().filter(|v| keep(v)) {
+        // Bounded scan: a hostile list of invalid/duplicate
+        // entries must not make the sanitiser walk (and
+        // linearly probe `out` for) an unbounded slice.
+        for v in vals
+            .iter()
+            .take(MAX_BY_LIST * 4)
+            .copied()
+            .filter(|v| keep(v))
+        {
             if !out.contains(&v) {
                 out.push(v);
             }
@@ -896,9 +924,20 @@ fn sub_daily_matches(rule: &Rrule2, local: &Civil, date: CivilDate) -> bool {
 /// [`MAX_RRULE2_OCCURRENCES`] instants, sorted; `None` for
 /// an invalid rule/offset or an unrepresentable DTSTART.
 /// Expansion search is period/step capped, so a rule that
-/// can never fire again terminates with what it has.
+/// can never fire again terminates with what it has —
+/// unless the aggregate candidate work (periods times
+/// candidates per period) exceeds the work budget first,
+/// in which case it refuses (`None`) rather than burning
+/// unbounded time or returning a partial expansion.
 pub fn expand_rrule2(rule: &Rrule2, dtstart_unix: i64, offset_min: i32) -> Option<Vec<i64>> {
-    expand_rrule2_capped(rule, dtstart_unix, offset_min, MAX_RRULE2_OCCURRENCES)
+    let mut work_budget = MAX_RRULE2_CANDIDATE_WORK;
+    expand_rrule2_capped(
+        rule,
+        dtstart_unix,
+        offset_min,
+        MAX_RRULE2_OCCURRENCES,
+        &mut work_budget,
+    )
 }
 
 fn expand_rrule2_capped(
@@ -906,6 +945,7 @@ fn expand_rrule2_capped(
     dtstart_unix: i64,
     offset_min: i32,
     cap: usize,
+    work_budget: &mut usize,
 ) -> Option<Vec<i64>> {
     if !rule.is_valid() || !valid_offset(offset_min) {
         return None;
@@ -959,7 +999,11 @@ fn expand_rrule2_capped(
             _ => vec![local.second as i64],
         };
         // At most ~2M period steps (every second for 23
-        // days, every hour for 228 years).
+        // days, every hour for 228 years) — and at most the
+        // aggregate candidate budget across all periods, so
+        // HOURLY with 60x60 BYMINUTE/BYSECOND candidates
+        // cannot multiply the period cap by 3600.
+        let candidates_per_period = minutes.len() * seconds.len();
         for period in 0..2_000_000i64 {
             let Some(base) = period
                 .checked_mul(step)
@@ -967,6 +1011,8 @@ fn expand_rrule2_capped(
             else {
                 break;
             };
+            let budget_exceeded = candidates_per_period > *work_budget;
+            *work_budget = work_budget.saturating_sub(candidates_per_period);
             // base is local-as-UTC; convert candidates back.
             let mut instants: Vec<i64> = Vec::new();
             for &minute in &minutes {
@@ -1016,6 +1062,12 @@ fn expand_rrule2_capped(
                 .is_some_and(|u| base - offset_min as i64 * 60 > u)
             {
                 break;
+            }
+            if budget_exceeded {
+                // Search incomplete and out of work budget:
+                // refuse rather than return what it has as
+                // if the rule had been fully expanded.
+                return None;
             }
         }
         out.sort_unstable();
@@ -1167,6 +1219,13 @@ fn expand_rrule2_capped(
                 break;
             }
         }
+        // Aggregate work budget, as in the sub-daily path:
+        // materialised candidates accumulate across periods,
+        // so a per-period cap alone cannot be multiplied by
+        // the 20k period cap.
+        let period_work = instants.len().saturating_add(period_dates.len());
+        let budget_exceeded = period_work > *work_budget;
+        *work_budget = work_budget.saturating_sub(period_work);
         instants = apply_set_pos(instants, &rule.by_set_pos);
         let mut stop = false;
         for instant in instants {
@@ -1191,6 +1250,9 @@ fn expand_rrule2_capped(
                     }
                 }
             }
+        }
+        if budget_exceeded {
+            return None;
         }
     }
     out.sort_unstable();
@@ -1259,7 +1321,10 @@ impl RecurrenceSet {
 
 /// Expand a recurrence set at a fixed offset: sorted,
 /// deduplicated, exclusions removed, capped at `limit`
-/// (itself capped at [`MAX_RRULE2_OCCURRENCES`]).
+/// (itself capped at [`MAX_RRULE2_OCCURRENCES`]). One
+/// aggregate candidate-work budget covers every rule,
+/// exrule, and re-expansion below, so the component caps
+/// cannot multiply the per-rule budget.
 pub fn expand_recurrence_set(
     set: &RecurrenceSet,
     offset_min: i32,
@@ -1272,6 +1337,7 @@ pub fn expand_recurrence_set(
     if limit == 0 {
         return Some(Vec::new());
     }
+    let mut work_budget = MAX_RRULE2_CANDIDATE_WORK;
     // Exclusions must not consume the limit: expand rules
     // deeper than `limit` when excluded instants eat into
     // the prefix, doubling the cap until the requested
@@ -1283,7 +1349,7 @@ pub fn expand_recurrence_set(
         let mut included: Vec<i64> = Vec::new();
         let mut included_saturated = false;
         for (rule, dtstart) in &set.rules {
-            let expanded = expand_rrule2_capped(rule, *dtstart, offset_min, cap)?;
+            let expanded = expand_rrule2_capped(rule, *dtstart, offset_min, cap, &mut work_budget)?;
             if expanded.len() >= cap && rule.count.is_none_or(|c| c as usize > cap) {
                 included_saturated = true;
             }
@@ -1294,7 +1360,7 @@ pub fn expand_recurrence_set(
         let mut exrule_last: Option<i64> = None;
         let mut exrule_saturated = false;
         for (rule, dtstart) in &set.exrules {
-            let expanded = expand_rrule2_capped(rule, *dtstart, offset_min, cap)?;
+            let expanded = expand_rrule2_capped(rule, *dtstart, offset_min, cap, &mut work_budget)?;
             if expanded.len() >= cap && rule.count.is_none_or(|c| c as usize > cap) {
                 exrule_saturated = true;
                 if let Some(&last) = expanded.last() {
@@ -2363,6 +2429,10 @@ pub const SAROS_DAYS: f64 = 6_585.321_1;
 /// A known new moon near a node: the total solar eclipse of
 /// 2024-04-08 18:21 UTC.
 const ECLIPSE_EPOCH_UNIX: i64 = 1_712_600_460;
+/// Supported instant magnitude for the mean-motion eclipse
+/// geometry; beyond it the helpers refuse instead of
+/// extrapolating (or returning an empty success).
+const MAX_ECLIPSE_UNIX: i64 = 4_000_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EclipseKind {
@@ -2396,7 +2466,7 @@ fn eclipse_outlook_for_syzygy(syzygy_index: i64) -> Option<EclipseOutlook> {
     // from the epoch new moon.
     let half_month_secs = SYNODIC_MONTH_DAYS2 * 43_200.0;
     let syzygy = ECLIPSE_EPOCH_UNIX as f64 + syzygy_index as f64 * half_month_secs;
-    if !finite(syzygy) || syzygy.abs() > 4.0e12 {
+    if !finite(syzygy) || syzygy.abs() > MAX_ECLIPSE_UNIX as f64 {
         return None;
     }
     // Moon's argument of latitude at syzygy: at the epoch it
@@ -2436,11 +2506,17 @@ pub fn eclipse_outlook(unix_secs: i64) -> Option<EclipseOutlook> {
 }
 
 /// Upcoming eclipse-possible syzygies after an instant
-/// (mean-motion possibilities, capped count).
+/// (mean-motion possibilities, capped count). `None` when
+/// `after_unix` is outside the supported range or the
+/// requested count cannot be established within it — an
+/// empty or short list is never dressed as success.
 pub fn upcoming_eclipse_possibilities(
     after_unix: i64,
     count: usize,
 ) -> Option<Vec<EclipseOutlook>> {
+    if !(-MAX_ECLIPSE_UNIX..=MAX_ECLIPSE_UNIX).contains(&after_unix) {
+        return None;
+    }
     let count = count.min(64);
     let half_month_secs = SYNODIC_MONTH_DAYS2 * 43_200.0;
     let start = ((after_unix as f64 - ECLIPSE_EPOCH_UNIX as f64) / half_month_secs).ceil();
@@ -2454,12 +2530,16 @@ pub fn upcoming_eclipse_possibilities(
         if out.len() >= count {
             break;
         }
-        if let Some(outlook) = eclipse_outlook_for_syzygy(index) {
-            if outlook.possible && outlook.syzygy_unix > after_unix {
-                out.push(outlook);
-            }
+        // A syzygy outside the supported range ends the
+        // scan as a refusal, not as "no eclipses coming".
+        let outlook = eclipse_outlook_for_syzygy(index)?;
+        if outlook.possible && outlook.syzygy_unix > after_unix {
+            out.push(outlook);
         }
         index = index.checked_add(1)?;
+    }
+    if out.len() < count {
+        return None;
     }
     Some(out)
 }
@@ -2468,12 +2548,18 @@ pub fn upcoming_eclipse_possibilities(
 /// season's approximate half-width in days. Seasons recur
 /// every half eclipse year from the epoch season.
 pub fn eclipse_season(unix_secs: i64) -> Option<(i64, f64)> {
+    if !(-MAX_ECLIPSE_UNIX..=MAX_ECLIPSE_UNIX).contains(&unix_secs) {
+        return None;
+    }
     let half_year_secs = ECLIPSE_YEAR_DAYS * 43_200.0;
     let index = ((unix_secs as f64 - ECLIPSE_EPOCH_UNIX as f64) / half_year_secs).round();
     if !finite(index) || index.abs() > 1.0e9 {
         return None;
     }
     let centre = ECLIPSE_EPOCH_UNIX as f64 + index * half_year_secs;
+    if !finite(centre) || centre.abs() > MAX_ECLIPSE_UNIX as f64 + half_year_secs {
+        return None;
+    }
     // A season spans about 34 days (the window in which a
     // syzygy can fall within the solar node-distance limit).
     Some((centre.round() as i64, 17.0))
@@ -2501,11 +2587,49 @@ pub struct MergedTransition {
     pub dst_after: bool,
 }
 
+/// A hand-built city is only planned with when it could be
+/// a real catalogue entry: a bounded name, coordinates on
+/// the globe, and a standard offset that exists for its
+/// DST rule (a DST city at std +14:00 would report
+/// UTC+15:00 in summer). Mirrors the participant/planner
+/// validation elsewhere in the crate.
+fn planning_city_valid(city: &WorldCity) -> bool {
+    !city.name.is_empty()
+        && city.name.len() <= 128
+        && city.country.len() <= 128
+        && city.aliases.len() <= 512
+        && city.lat_deg.is_finite()
+        && (-90.0..=90.0).contains(&city.lat_deg)
+        && city.lon_deg.is_finite()
+        && (-180.0..=180.0).contains(&city.lon_deg)
+        && valid_std_offset(rule_for_city(city), city.offset_min)
+}
+
+/// Effective offset for planning, with coverage honesty:
+/// `None` for a forged city or an instant before the
+/// city's modelled era (DST-rule and late-abolition cities;
+/// plain fixed-offset cities are not era-dependent in the
+/// catalogue, matching `analytics_coverage_start`).
+fn planning_offset(city: &WorldCity, unix_secs: i64) -> Option<(i32, bool)> {
+    if !planning_city_valid(city) {
+        return None;
+    }
+    if analytics_coverage_start(city).is_some_and(|coverage| unix_secs < coverage) {
+        return None;
+    }
+    let (offset, dst) = effective_offset(city, unix_secs);
+    // Bound the instant to the representable civil range.
+    checked_civil_from_unix(unix_secs, offset)?;
+    Some((offset, dst))
+}
+
 /// Every DST transition of several cities in a window,
 /// merged and sorted by instant (ties by city name) — the
 /// "what changes this month, worldwide" view. Window is
 /// capped at about five years; cities at
-/// [`MAX_PLAN_CITIES`].
+/// [`MAX_PLAN_CITIES`]. A forged city, or a window starting
+/// before a city's modelled era, is refused rather than
+/// reported as a window with no transitions.
 pub fn merged_transition_calendar(
     cities: &[&WorldCity],
     from_unix: i64,
@@ -2517,11 +2641,14 @@ pub fn merged_transition_calendar(
     if to_unix.checked_sub(from_unix)? > 5 * 366 * 86_400 {
         return None;
     }
+    for city in cities {
+        planning_offset(city, from_unix)?;
+    }
     let mut out: Vec<MergedTransition> = Vec::new();
     for city in cities {
         for (instant, dst_after) in transitions_between(city, from_unix, to_unix) {
-            let (before, _) = effective_offset(city, instant.saturating_sub(1));
-            let (after, _) = effective_offset(city, instant);
+            let (before, _) = planning_offset(city, instant.saturating_sub(1))?;
+            let (after, _) = planning_offset(city, instant)?;
             out.push(MergedTransition {
                 unix: instant,
                 city: city.name,
@@ -2590,7 +2717,10 @@ pub struct DriftOccurrence {
 /// instant is resolved with the anchor's effective offset
 /// each week (gap/fold weeks use the post-transition
 /// offset; the report shows the resulting local times so
-/// nothing is hidden).
+/// nothing is hidden). A forged city, a forged anchor date,
+/// or occurrences before either city's modelled era are
+/// refused: modern DST rules are never extrapolated
+/// backwards into a plausible-looking report.
 pub fn meeting_drift(
     anchor: &WorldCity,
     other: &WorldCity,
@@ -2598,7 +2728,13 @@ pub fn meeting_drift(
     anchor_minute_of_day: u32,
     weeks: usize,
 ) -> Option<Vec<DriftOccurrence>> {
-    if anchor_minute_of_day >= 1_440 || weeks == 0 || weeks > 260 {
+    if anchor_minute_of_day >= 1_440
+        || weeks == 0
+        || weeks > 260
+        || !first_anchor_date.is_valid()
+        || !planning_city_valid(anchor)
+        || !planning_city_valid(other)
+    {
         return None;
     }
     let mut out: Vec<DriftOccurrence> = Vec::with_capacity(weeks);
@@ -2614,12 +2750,12 @@ pub fn meeting_drift(
             .checked_add(anchor_minute_of_day as i64 * 60)?;
         let mut unix = naive.checked_sub(anchor.offset_min as i64 * 60)?;
         for _ in 0..2 {
-            let (offset, _) = effective_offset(anchor, unix);
+            let (offset, _) = planning_offset(anchor, unix)?;
             unix = naive.checked_sub(offset as i64 * 60)?;
         }
-        let (anchor_offset, _) = effective_offset(anchor, unix);
+        let (anchor_offset, _) = planning_offset(anchor, unix)?;
         let anchor_local = checked_civil_from_unix(unix, anchor_offset)?;
-        let (other_offset, _) = effective_offset(other, unix);
+        let (other_offset, _) = planning_offset(other, unix)?;
         let other_local = checked_civil_from_unix(unix, other_offset)?;
         let anchor_date = CivilDate::new(anchor_local.year, anchor_local.month, anchor_local.day)?;
         let other_date = CivilDate::new(other_local.year, other_local.month, other_local.day)?;
@@ -2652,13 +2788,15 @@ pub struct DateSpread {
     pub latest_cities: Vec<&'static str>,
 }
 
+/// `None` for an empty/oversized set, a forged city, or an
+/// instant before a city's modelled era.
 pub fn date_spread(cities: &[&WorldCity], unix_secs: i64) -> Option<DateSpread> {
     if cities.is_empty() || cities.len() > MAX_PLAN_CITIES {
         return None;
     }
     let mut dated: Vec<(CivilDate, &'static str)> = Vec::with_capacity(cities.len());
     for city in cities {
-        let (offset, _) = effective_offset(city, unix_secs);
+        let (offset, _) = planning_offset(city, unix_secs)?;
         let local = checked_civil_from_unix(unix_secs, offset)?;
         dated.push((
             CivilDate::new(local.year, local.month, local.day)?,
@@ -2686,6 +2824,8 @@ pub fn date_spread(cities: &[&WorldCity], unix_secs: i64) -> Option<DateSpread> 
 
 /// Cities grouped by effective UTC offset at an instant,
 /// west to east — who shares a clock reading right now.
+/// `None` for an oversized set, a forged city, or an
+/// instant before a city's modelled era.
 pub fn offset_clusters(
     cities: &[&WorldCity],
     unix_secs: i64,
@@ -2695,7 +2835,7 @@ pub fn offset_clusters(
     }
     let mut groups: Vec<(i32, Vec<&'static str>)> = Vec::new();
     for city in cities {
-        let (offset, _) = effective_offset(city, unix_secs);
+        let (offset, _) = planning_offset(city, unix_secs)?;
         match groups.iter_mut().find(|(o, _)| *o == offset) {
             Some((_, names)) => names.push(city.name),
             None => groups.push((offset, vec![city.name])),
@@ -2747,34 +2887,59 @@ pub struct ItineraryReport {
 }
 
 fn resolve_city_local(city: &WorldCity, local: &Civil) -> Option<i64> {
-    let date = CivilDate::new(local.year, local.month, local.day)?;
-    if local.hour >= 24 || local.minute >= 60 || local.second >= 60 {
+    if !planning_city_valid(city) {
         return None;
     }
-    let naive = date
-        .to_days()
-        .checked_mul(86_400)?
-        .checked_add(local.hour as i64 * 3_600 + local.minute as i64 * 60 + local.second as i64)?;
-    let mut unix = naive.checked_sub(city.offset_min as i64 * 60)?;
-    for _ in 0..2 {
-        let (offset, _) = effective_offset(city, unix);
-        unix = naive.checked_sub(offset as i64 * 60)?;
-    }
+    // Only a wall time that occurs exactly once resolves.
+    // A spring-forward gap time never occurs and a
+    // fall-back fold time occurs twice; silently moving or
+    // picking one would fabricate the leg's elapsed time.
+    let unix = match resolve_local(
+        city,
+        local.year,
+        local.month,
+        local.day,
+        local.hour,
+        local.minute,
+        local.second,
+    )? {
+        LocalResolution::Unique(unix) => unix,
+        LocalResolution::Ambiguous(..) | LocalResolution::Nonexistent(_) => return None,
+    };
+    // Coverage honesty, as in the other planning helpers.
+    planning_offset(city, unix)?;
     Some(unix)
 }
 
 /// Resolve an itinerary stated in local times (cities looked
 /// up by exact catalogue name) and check connection
-/// feasibility against `min_connection_secs`.
+/// feasibility against `min_connection_secs`. The catalogue
+/// is capped at [`MAX_ITINERARY_CATALOGUE`] entries, every
+/// entry must be a plausible city, and duplicate names are
+/// refused (a shadow entry must not win the lookup). A leg
+/// stated at a nonexistent (spring-forward gap) or
+/// ambiguous (fall-back fold) local time, or before a
+/// city's modelled era, refuses the whole itinerary.
 pub fn analyse_itinerary(
     legs: &[ItineraryLeg],
     catalogue: &[WorldCity],
     min_connection_secs: i64,
 ) -> Option<ItineraryReport> {
-    if legs.is_empty() || legs.len() > MAX_ITINERARY_LEGS {
+    if legs.is_empty()
+        || legs.len() > MAX_ITINERARY_LEGS
+        || catalogue.len() > MAX_ITINERARY_CATALOGUE
+    {
         return None;
     }
     if !(0..=7 * 86_400).contains(&min_connection_secs) {
+        return None;
+    }
+    if catalogue.iter().any(|city| !planning_city_valid(city)) {
+        return None;
+    }
+    let mut names: Vec<&str> = catalogue.iter().map(|city| city.name).collect();
+    names.sort_unstable();
+    if names.windows(2).any(|w| w[0] == w[1]) {
         return None;
     }
     let find = |name: &str| catalogue.iter().find(|c| c.name == name);
@@ -2821,8 +2986,8 @@ pub fn analyse_itinerary(
     problems.sort_unstable();
     let first_city = find(legs[0].from_city)?;
     let last_city = find(legs[legs.len() - 1].to_city)?;
-    let (first_offset, _) = effective_offset(first_city, resolved[0].depart_unix);
-    let (last_offset, _) = effective_offset(last_city, resolved[resolved.len() - 1].arrive_unix);
+    let (first_offset, _) = planning_offset(first_city, resolved[0].depart_unix)?;
+    let (last_offset, _) = planning_offset(last_city, resolved[resolved.len() - 1].arrive_unix)?;
     Some(ItineraryReport {
         total_secs: resolved[resolved.len() - 1]
             .arrive_unix
@@ -2936,11 +3101,36 @@ pub struct ChangePoint {
 /// larger = fewer points). At most `max_points` returned,
 /// index ascending. This is how a habit log shows "the
 /// routine actually changed in March".
+///
+/// The series is centred on its first value and scaled by
+/// its largest centred magnitude before any squares are
+/// taken, so detection is translation- and scale-invariant:
+/// a constant series at 1e12 has no change points, and a
+/// +10 shift on a 1e12 offset is found with the shift
+/// intact. (Uncentred prefix squares invented regimes in
+/// the first case and hid them in the second.) Any finite
+/// series within the length cap is accepted; a series whose
+/// range itself overflows `f64` is refused.
 pub fn change_points(series: &[f64], penalty: f64, max_points: usize) -> Option<Vec<ChangePoint>> {
-    let y = clean_series(series)?;
-    if y.len() < 8 || !finite(penalty) || penalty <= 0.0 || max_points > 64 {
+    if series.len() < 8
+        || series.len() > MAX_SERIES_POINTS
+        || series.iter().any(|v| !finite(*v))
+        || !finite(penalty)
+        || penalty <= 0.0
+        || max_points > 64
+    {
         return None;
     }
+    let origin = series[0];
+    let centred: Vec<f64> = series.iter().map(|v| v - origin).collect();
+    if centred.iter().any(|v| !finite(*v)) {
+        return None;
+    }
+    let scale = centred.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Some(Vec::new());
+    }
+    let y: Vec<f64> = centred.iter().map(|v| v / scale).collect();
     // Prefix sums for O(1) segment SSE.
     let n = y.len();
     let mut prefix = vec![0.0f64; n + 1];
@@ -2993,12 +3183,19 @@ pub fn change_points(series: &[f64], penalty: f64, max_points: usize) -> Option<
     bounds.push(n);
     let mut out = Vec::new();
     for (i, &index) in found.iter().enumerate() {
+        // Regime means from the centred/scaled series, so a
+        // large offset cannot round the shift away.
         let before = &y[bounds[i]..index];
         let after = &y[index..bounds[i + 2]];
+        let mean_before = origin + scale * mean_of(before);
+        let mean_after = origin + scale * mean_of(after);
+        if !finite(mean_before) || !finite(mean_after) {
+            return None;
+        }
         out.push(ChangePoint {
             index,
-            mean_before: mean_of(before),
-            mean_after: mean_of(after),
+            mean_before,
+            mean_after,
         });
     }
     Some(out)
