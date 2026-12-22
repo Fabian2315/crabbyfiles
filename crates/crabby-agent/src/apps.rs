@@ -2542,7 +2542,7 @@ impl SemanticApp for FilesApp {
             desc(
                 "files",
                 "name_audit",
-                "Audit filename portability under a folder (Windows reserved/invalid/trailing/collision issues with safe-rename suggestions); read-only, nothing renamed, credential-named entries excluded and counted",
+                "Audit filename portability under a folder (Windows reserved/invalid/trailing issues, case and canonical-normalization sibling collisions, safe-rename suggestions); read-only, nothing renamed, credential-named entries excluded and counted",
                 false,
                 false,
                 p(&[("path", "string", true), ("limit", "integer", false)]),

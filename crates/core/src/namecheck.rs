@@ -26,12 +26,28 @@
 //! - Sibling collisions under Windows equivalence: case-insensitive
 //!   (Unicode lowercase folding) after trailing dot/space trim, so
 //!   `Readme.md` vs `README.md` and `notes.` vs `notes` both flag.
+//! - Sibling collisions under canonical (macOS/APFS) equivalence:
+//!   canonically decomposed, combining-class ordered, case-folded
+//!   ([`crate::unicode_norm::equivalence_key`]), so NFC `café` vs
+//!   NFD `cafe` + combining acute, Hangul syllable vs jamo, and
+//!   final-sigma / micro-sign / long-s spellings flag even though
+//!   they coexist happily on Linux and NTFS. A lone NFD name is
+//!   not an issue; only a colliding sibling pair is. A pair that
+//!   collides under both equivalences is reported once, as the
+//!   Windows case collision.
 //!
-//! Honest limits: case folding is `char::to_lowercase`, not full
-//! NTFS upcase tables (e.g. `ß`/`SS` and Turkish dotless-i are not
-//! folded); Unicode normalization (NFC vs NFD) collisions are not
-//! detected; the audit never renames anything itself — suggestions
-//! are advisory and collision-checked against the sibling set.
+//! Honest limits: neither key is the real NTFS upcase table or
+//! the APFS fold table. The Windows key is `char::to_lowercase`
+//! (`ß`/`SS` not folded, correctly for NTFS; dotless-i folds to
+//! `i` only in the canonical key); the canonical key folds
+//! through uppercase, so a few compatibility spellings with an
+//! uppercase expansion (the `ﬁ` ligature vs `fi`) flag as
+//! collisions no filesystem would actually merge — the safe
+//! direction for an advisory audit, and the same fold the rename
+//! planner already uses. Compatibility decompositions proper
+//! (full-width forms) are not folded. The audit never renames
+//! anything itself — suggestions are advisory and collision-
+//! checked against the sibling set under both equivalences.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -66,6 +82,11 @@ pub enum NameIssueKind {
     PathTooLong { chars: usize },
     /// Another sibling is the same name under Windows equivalence.
     CaseCollision { other: String },
+    /// Another sibling is the same name under canonical
+    /// (normalization + case) equivalence, so the pair cannot
+    /// coexist on a normalization-insensitive volume (APFS/HFS+),
+    /// even though the Windows key keeps them apart.
+    NormalizationCollision { other: String },
 }
 
 impl NameIssueKind {
@@ -82,6 +103,7 @@ impl NameIssueKind {
             NameIssueKind::ComponentTooLong { .. } => "component-too-long",
             NameIssueKind::PathTooLong { .. } => "path-too-long",
             NameIssueKind::CaseCollision { .. } => "case-collision",
+            NameIssueKind::NormalizationCollision { .. } => "normalization-collision",
         }
     }
 
@@ -111,6 +133,11 @@ impl NameIssueKind {
             NameIssueKind::CaseCollision { other } => {
                 format!("collides with '{other}' on case-insensitive filesystems")
             }
+            NameIssueKind::NormalizationCollision { other } => {
+                format!(
+                    "collides with '{other}' on normalization-insensitive filesystems (macOS/APFS)"
+                )
+            }
         }
     }
 }
@@ -123,8 +150,9 @@ pub struct NameIssue {
     pub name: String,
     pub kind: NameIssueKind,
     /// Collision-checked safe rename, when one exists. `None` for
-    /// path-length and collision issues, where the fix is a move
-    /// or a human choice between the colliding names.
+    /// path-length and collision issues (both kinds), where the
+    /// fix is a move or a human choice between the colliding
+    /// names.
     pub suggestion: Option<String>,
 }
 
@@ -210,6 +238,35 @@ pub fn windows_equivalence_key(name: &str) -> String {
         .collect()
 }
 
+/// Canonical-equivalence key: format/invisible characters removed
+/// (so a name displays-colliding with its visible twin also
+/// key-collides), then canonically decomposed, combining-class
+/// ordered, and case-folded via
+/// [`crate::unicode_norm::equivalence_key`]. Unlike the Windows
+/// key, trailing dots/spaces are kept: APFS treats `notes.` and
+/// `notes` as different names, and only the Windows key may
+/// merge them. Two distinct names with equal keys cannot coexist
+/// on APFS/HFS+ (and would be one name to the rename planner).
+pub fn normalization_equivalence_key(name: &str) -> String {
+    let visible: String = name
+        .chars()
+        .filter(|c| !crate::dup_detect::is_hostile_char(*c))
+        .collect();
+    crate::unicode_norm::equivalence_key(&visible)
+}
+
+/// True when two distinct sibling names collide under either
+/// equivalence (Windows or canonical). This is the pairwise
+/// test; the two equivalences are not merged into one key,
+/// because they are not transitive together (`café.` collides
+/// with NFC `café` on Windows, NFC `café` collides with NFD
+/// `café` on APFS, yet `café.` and NFD `café` coexist on both).
+pub fn names_collide(a: &str, b: &str) -> bool {
+    a != b
+        && (windows_equivalence_key(a) == windows_equivalence_key(b)
+            || normalization_equivalence_key(a) == normalization_equivalence_key(b))
+}
+
 /// Audit one name component (no sibling context). Collision and
 /// path-length checks live in `audit_names` / `audit_tree`.
 pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
@@ -273,9 +330,10 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
 /// `_`, trailing dots/spaces and leading spaces are trimmed, a
 /// reserved stem gains a trailing `_`, an empty stem becomes
 /// `file`, and the result is truncated to the component limit
-/// (extension preserved when it fits). `taken` is consulted with
-/// Windows-equivalence semantics by the caller; collisions get a
-/// ` (2)`, ` (3)`, ... suffix before the extension.
+/// (extension preserved when it fits). `taken` is consulted by
+/// the caller with both-equivalence semantics (see
+/// [`names_collide`]); collisions get a ` (2)`, ` (3)`, ...
+/// suffix before the extension.
 pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
     let mut cleaned: String = name
         .chars()
@@ -387,26 +445,45 @@ fn truncate_component(stem: &str, ext: &str) -> String {
 }
 
 /// Audit a sibling set (one directory's names): per-name checks
-/// plus Windows-equivalence collisions. Suggestions are checked
-/// against the whole set (and against earlier suggestions).
+/// plus sibling collisions under both equivalences (Windows
+/// first, so a pair colliding under both is reported once).
+/// Suggestions are checked against the whole set (and against
+/// earlier suggestions) under both equivalences, so a suggested
+/// rename never lands on a name that only differs by
+/// normalization. Exact duplicate names in the input are one
+/// entry listed twice, not a collision, and are not flagged.
 pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
     let mut issues = Vec::new();
-    let mut first_by_key: HashMap<String, String> = HashMap::new();
-    let mut suggested_keys: Vec<String> = Vec::new();
-    let taken =
-        |candidate: &str, names: &[String], suggested_keys: &[String], except: &str| -> bool {
-            let key = windows_equivalence_key(candidate);
-            suggested_keys.contains(&key)
-                || names
-                    .iter()
-                    .any(|n| n != except && windows_equivalence_key(n) == key)
-        };
+    let mut first_by_windows_key: HashMap<String, String> = HashMap::new();
+    let mut first_by_norm_key: HashMap<String, String> = HashMap::new();
+    // (windows key, normalization key) of every suggestion made.
+    let mut suggested_keys: Vec<(String, String)> = Vec::new();
+    let taken = |candidate: &str,
+                 names: &[String],
+                 suggested_keys: &[(String, String)],
+                 except: &str|
+     -> bool {
+        let windows_key = windows_equivalence_key(candidate);
+        let norm_key = normalization_equivalence_key(candidate);
+        suggested_keys
+            .iter()
+            .any(|(w, n)| *w == windows_key || *n == norm_key)
+            || names.iter().any(|n| {
+                n != except
+                    && (windows_equivalence_key(n) == windows_key
+                        || normalization_equivalence_key(n) == norm_key)
+            })
+    };
+    let mut seen_exact: Vec<&str> = Vec::new();
     for name in names {
         let kinds = audit_name(name);
         if !kinds.is_empty() {
             let suggestion = {
                 let s = suggest_safe_name(name, &|c| taken(c, names, &suggested_keys, name));
-                suggested_keys.push(windows_equivalence_key(&s));
+                suggested_keys.push((
+                    windows_equivalence_key(&s),
+                    normalization_equivalence_key(&s),
+                ));
                 Some(s)
             };
             for kind in kinds {
@@ -418,22 +495,36 @@ pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
                 });
             }
         }
-        let key = windows_equivalence_key(name);
-        match first_by_key.get(&key) {
-            Some(other) if other != name => {
+        let windows_key = windows_equivalence_key(name);
+        let norm_key = normalization_equivalence_key(name);
+        if !seen_exact.contains(&name.as_str()) {
+            let collision = match first_by_windows_key.get(&windows_key) {
+                Some(other) if other != name => Some(NameIssueKind::CaseCollision {
+                    other: other.clone(),
+                }),
+                _ => match first_by_norm_key.get(&norm_key) {
+                    Some(other) if other != name => Some(NameIssueKind::NormalizationCollision {
+                        other: other.clone(),
+                    }),
+                    _ => None,
+                },
+            };
+            if let Some(kind) = collision {
                 issues.push(NameIssue {
                     path: PathBuf::from(name),
                     name: name.clone(),
-                    kind: NameIssueKind::CaseCollision {
-                        other: other.clone(),
-                    },
+                    kind,
                     suggestion: None,
                 });
             }
-            _ => {
-                first_by_key.entry(key).or_insert_with(|| name.clone());
-            }
+            seen_exact.push(name.as_str());
         }
+        first_by_windows_key
+            .entry(windows_key)
+            .or_insert_with(|| name.clone());
+        first_by_norm_key
+            .entry(norm_key)
+            .or_insert_with(|| name.clone());
     }
     issues
 }
@@ -1024,17 +1115,225 @@ mod chief1725_tests {
     use super::*;
     #[test]
     fn chief1725_audit_flags_canonical_format_set() {
-        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0100}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
             let kinds = audit_name(&format!("report{c}.txt"));
-            assert!(kinds.iter().any(|k| k.tag() == "format-char"), "{c:?} {kinds:?}");
+            assert!(
+                kinds.iter().any(|k| k.tag() == "format-char"),
+                "{c:?} {kinds:?}"
+            );
             let s = suggest_safe_name(&format!("report{c}.txt"), &|_| false);
             assert!(!s.contains(c), "{c:?} suggestion {s:?}");
-            assert_eq!(windows_equivalence_key(&format!("Report{c}.TXT")), "report.txt", "{c:?}");
+            assert_eq!(
+                windows_equivalence_key(&format!("Report{c}.TXT")),
+                "report.txt",
+                "{c:?}"
+            );
         }
         // Format-split reserved stem and sibling collision.
-        assert!(audit_name("C\u{13430}ON.txt").iter().any(|k| matches!(k, NameIssueKind::ReservedDevice)));
+        assert!(audit_name("C\u{13430}ON.txt")
+            .iter()
+            .any(|k| matches!(k, NameIssueKind::ReservedDevice)));
         let issues = audit_names(&["report.txt".into(), "report\u{13430}.txt".into()]);
-        assert!(issues.iter().any(|i| matches!(i.kind, NameIssueKind::CaseCollision { .. })), "{issues:?}");
+        assert!(
+            issues
+                .iter()
+                .any(|i| matches!(i.kind, NameIssueKind::CaseCollision { .. })),
+            "{issues:?}"
+        );
     }
 }
 
+#[cfg(test)]
+mod chief0611_tests {
+    use super::*;
+
+    fn collisions(names: &[&str]) -> Vec<(String, &'static str, String)> {
+        let owned: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        audit_names(&owned)
+            .into_iter()
+            .filter_map(|i| match &i.kind {
+                NameIssueKind::CaseCollision { other }
+                | NameIssueKind::NormalizationCollision { other } => {
+                    Some((i.name.clone(), i.kind.tag(), other.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nfc_nfd_siblings_flag_normalization_collision() {
+        // NFC cafe-acute vs NFD e + combining acute: distinct on
+        // Linux/NTFS, one name on APFS. The Windows key alone
+        // kept them apart, so the audit used to call this clean.
+        let nfc = "caf\u{e9}.txt";
+        let nfd = "cafe\u{301}.txt";
+        assert_ne!(windows_equivalence_key(nfc), windows_equivalence_key(nfd));
+        assert_eq!(
+            normalization_equivalence_key(nfc),
+            normalization_equivalence_key(nfd)
+        );
+        assert!(names_collide(nfc, nfd));
+        assert_eq!(
+            collisions(&[nfc, nfd]),
+            vec![(nfd.to_string(), "normalization-collision", nfc.to_string())]
+        );
+        // A lone NFD name is portable; only the pair flags.
+        assert!(audit_names(&[nfd.to_string()]).is_empty());
+        assert!(audit_name(nfd).is_empty());
+        // Combining-mark order is canonicalized too.
+        assert!(names_collide("e\u{301}\u{327}.txt", "e\u{327}\u{301}.txt"));
+        // Hangul syllable vs jamo sequence.
+        assert!(names_collide("\u{ac00}.txt", "\u{1100}\u{1161}.txt"));
+    }
+
+    #[test]
+    fn canonical_case_folds_flag_but_sharp_s_does_not_merge_with_ss() {
+        // Folds the lowercase-only Windows key misses.
+        for (a, b) in [
+            ("\u{3c2}.txt", "\u{3c3}.txt"),     // final sigma vs sigma
+            ("\u{b5}.txt", "\u{3bc}.txt"),      // micro sign vs mu
+            ("\u{17f}ecret.txt", "secret.txt"), // long s
+            ("\u{212a}.txt", "k.txt"),          // Kelvin sign
+            ("\u{1e9e}.txt", "\u{df}.txt"),     // capital sharp s vs sharp s
+        ] {
+            assert!(names_collide(a, b), "{a:?} vs {b:?}");
+            assert_eq!(collisions(&[a, b]).len(), 1, "{a:?} vs {b:?}");
+        }
+        // Sharp s is its own name on NTFS/APFS, not "ss".
+        assert!(!names_collide("stra\u{df}e.txt", "strasse.txt"));
+        assert!(collisions(&["stra\u{df}e.txt", "strasse.txt"]).is_empty());
+        // Compatibility forms are not canonical equivalents.
+        assert!(!names_collide("\u{ff21}.txt", "A.txt")); // full-width A
+                                                          // Documented over-fold: the fi ligature uppercases to FI,
+                                                          // so it flags against "fi" (safe direction, same fold as
+                                                          // the rename planner).
+        assert!(names_collide("\u{fb01}le.txt", "file.txt"));
+    }
+
+    #[test]
+    fn pair_colliding_under_both_is_reported_once_as_case() {
+        // Same spelling modulo case only: both keys collide.
+        assert_eq!(
+            collisions(&["Readme.md", "README.md"]),
+            vec![(
+                "README.md".to_string(),
+                "case-collision",
+                "Readme.md".to_string()
+            )]
+        );
+        // Case + normalization together still report once.
+        let got = collisions(&["caf\u{e9}.txt", "CAFE\u{301}.txt"]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        // Trailing dot merges only under the Windows key; the
+        // canonical key keeps "notes." and "notes" apart, and the
+        // pair is a case collision, not a normalization one.
+        assert_ne!(
+            normalization_equivalence_key("notes."),
+            normalization_equivalence_key("notes")
+        );
+        assert_eq!(
+            collisions(&["notes", "notes."]),
+            vec![("notes.".to_string(), "case-collision", "notes".to_string())]
+        );
+        // Non-transitivity: each adjacent pair collides, the ends
+        // coexist on both filesystem families and must not flag.
+        let a = "caf\u{e9}."; // Windows-collides with b
+        let b = "caf\u{e9}"; // normalization-collides with c
+        let c = "cafe\u{301}";
+        assert!(names_collide(a, b) && names_collide(b, c));
+        assert!(!names_collide(a, c));
+        assert!(collisions(&[a, c]).is_empty());
+    }
+
+    #[test]
+    fn suggestions_avoid_normalization_collisions() {
+        // The safe rename for the trailing-space name would be
+        // NFC "cafe-acute.txt", but an NFD sibling already owns
+        // that name on APFS, so the suggestion must step aside.
+        let nfd_sibling = "cafe\u{301}.txt".to_string();
+        let bad = "caf\u{e9}.txt ".to_string();
+        let issues = audit_names(&[nfd_sibling, bad]);
+        let suggestion = issues
+            .iter()
+            .find(|i| i.kind.tag() == "trailing-dot-or-space")
+            .and_then(|i| i.suggestion.clone())
+            .expect("suggestion");
+        assert_eq!(suggestion, "caf\u{e9} (2).txt");
+        assert!(!names_collide(&suggestion, "cafe\u{301}.txt"));
+        // Two suggestions in one audit also avoid each other
+        // under normalization, not just exact/Windows keys.
+        let issues = audit_names(&["caf\u{e9}<.txt".to_string(), "cafe\u{301}>.txt".to_string()]);
+        let mut suggestions: Vec<String> =
+            issues.iter().filter_map(|i| i.suggestion.clone()).collect();
+        suggestions.sort();
+        suggestions.dedup();
+        assert_eq!(suggestions.len(), 2, "{issues:?}");
+        assert!(
+            !names_collide(&suggestions[0], &suggestions[1]),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn exact_duplicates_are_not_collisions() {
+        assert!(collisions(&["a.txt", "a.txt"]).is_empty());
+        let nfc = "caf\u{e9}.txt";
+        let nfd = "cafe\u{301}.txt";
+        // The distinct third spelling flags once; the exact
+        // repeat of the first does not add a second report.
+        assert_eq!(collisions(&[nfc, nfc, nfd]).len(), 1);
+        assert_eq!(collisions(&[nfd, nfc, nfc]).len(), 1);
+    }
+
+    #[test]
+    fn normalization_collision_tag_label_and_counts() {
+        let kind = NameIssueKind::NormalizationCollision {
+            other: "cafe\u{301}.txt".to_string(),
+        };
+        assert_eq!(kind.tag(), "normalization-collision");
+        assert!(kind.label().contains("APFS"), "{}", kind.label());
+        let audit = NameAudit {
+            issues: audit_names(&["caf\u{e9}.txt".to_string(), "cafe\u{301}.txt".to_string()]),
+            scanned: 2,
+            dirs_scanned: 1,
+            truncated: false,
+        };
+        assert_eq!(audit.counts_by_tag(), [("normalization-collision", 1)]);
+        assert!(!audit.is_clean());
+    }
+}

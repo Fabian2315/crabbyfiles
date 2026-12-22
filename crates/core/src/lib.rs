@@ -19,8 +19,9 @@
 //!   verify), GNU/BSD/SFV/sidecar interop, weak-algorithm
 //!   accounting, traversal/symlink-safe verification
 //! - [`namecheck`]: filename portability audit (Windows reserved
-//!   names, invalid chars, trailing dots/spaces, case collisions,
-//!   component/path length) with safe-rename suggestions
+//!   names, invalid chars, trailing dots/spaces, case and
+//!   canonical-normalization sibling collisions, component/path
+//!   length) with safe-rename suggestions
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
@@ -312,8 +313,9 @@ pub use lzma::{
     encode_lzma_alone, lzma2_dict_size, LzmaProps,
 };
 pub use namecheck::{
-    audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
-    NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
+    audit_name, audit_names, audit_tree, names_collide, normalization_equivalence_key,
+    suggest_safe_name, windows_equivalence_key, NameAudit, NameAuditOptions, NameIssue,
+    NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
