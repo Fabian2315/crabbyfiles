@@ -320,6 +320,7 @@ pub use mirror::{
 pub use netstate::{
     schemeful_site, CacheDecision, CacheEntry, CacheLookup, CacheMode, Cookie, CookieContext,
     CookieJar, HttpCache, NetState, RequestCacheDirectives, SameSite, LAX_ALLOW_UNSAFE_SECS,
+    MAX_VARIANTS_PER_URL, MAX_VARY_FIELDS, MAX_VARY_VALUE_BYTES,
 };
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{

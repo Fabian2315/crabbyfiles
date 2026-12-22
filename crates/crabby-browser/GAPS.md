@@ -88,11 +88,28 @@ what is real today; this file is the owed list.
   reload; HEAD responses update/remove the stored GET entry
   without creating one; cache-entry disk format v2 tail
   (v1 entries still load, fields re-derived from headers).
-  Still owed: multi-variant `Vary` secondary keys (non-
-  Accept-Encoding Vary is not stored), background (async)
-  stale-while-revalidate revalidation, `Age` header
-  synthesis on cache hits (stored `Age` is replayed as-is),
-  and real-Windows proof of the whole network path (TLS
+  Multi-variant `Vary` + `Age` synthesis (2026-12-22):
+  several stored responses per URI selected by the stored
+  selecting request-header values (RFC 9111 4.1; engine
+  passes the effective headers as sent -- Accept by kind,
+  Accept-Language, Origin/Referer, custom fields -- while
+  Cookie/Authorization never enter the cache layer), most
+  recent suitable variant wins, per-variant
+  freshness/revalidation/HEAD/no-store/authorized-reuse,
+  unsafe-method invalidation drops every variant, caps of
+  8 variants/URI, 16 selecting fields, 1 KiB selecting
+  values (labeled), `Vary: *` and credential-field `Vary`
+  (`Cookie`/`Authorization`) never stored and purge the
+  URI's variants fail-closed, disk format v3 tail records
+  the secondary key (v1/v2 entries load; a recorded key
+  that does not match the stored `Vary` header, a
+  credential key, or trailing junk refuses the entry;
+  non-varying entries keep their legacy file name), and
+  served entries carry a synthesized `Age` (corrected
+  initial age + resident time) instead of replaying the
+  stored value. Still owed: background (async)
+  stale-while-revalidate revalidation, and real-Windows
+  proof of the whole network path (TLS
   root-store fix landed earlier is still not
   real-Windows-proven).
 - WebSocket protocol model landed (2026-12-22,

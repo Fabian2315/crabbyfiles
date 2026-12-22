@@ -26,6 +26,40 @@ version (currently 0.2.0, pre-release; packaging prep on
   `files.compare_folders` count surface it. Honest limits: VM
   tests only, no real APFS/NTFS proof; neither key is the real
   NTFS upcase / APFS fold table.
+### Browser: multi-variant Vary cache + Age synthesis (2026-12-22)
+- **The HTTP cache now stores several variants per URI**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  documented multi-variant `Vary` / `Age`-synthesis gap in
+  `crates/crabby-browser` (`src/netstate.rs`, engine wiring
+  in `src/engine.rs`). Stored responses are selected by the
+  selecting request-header values they were stored for
+  (RFC 9111 4.1; the engine passes the effective headers as
+  sent -- Accept by kind, Accept-Language, Origin/Referer,
+  custom fields -- while Cookie/Authorization never enter
+  the cache layer), most recent suitable variant wins, and
+  freshness, revalidation (304 re-keys on a changed `Vary`),
+  HEAD updates, `no-store` removal, authorized-reuse
+  exceptions and LRU eviction all act per variant;
+  unsafe-method invalidation drops every variant. Labeled
+  caps: 8 variants/URI, 16 selecting fields, 1 KiB
+  selecting values. `Vary: *`, credential-field `Vary`
+  (`Cookie`/`Authorization`/`Proxy-Authorization`),
+  non-token fields and oversized selecting values are never
+  stored and purge the URI's existing variants fail-closed,
+  so credentials are never persisted as a cache key. Disk
+  format v3 tail records the secondary key (v1/v2 entries
+  still load, non-varying entries keep their legacy file
+  name; a recorded key mismatching the stored `Vary`
+  header, a credential key, or trailing junk refuses the
+  entry). Served entries carry a synthesized `Age`
+  (corrected initial age + resident time, single line)
+  instead of replaying the stored value as-is.
+- Honest limits: selecting-value comparison is exact after
+  OWS/list normalization (no case folding of opaque
+  values), background async stale-while-revalidate is
+  still synchronous, and real-Windows proof of the network
+  path (incl. the TLS root-store fix) remains owed -- not
+  claimed.
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

@@ -342,7 +342,11 @@ Real today:
   forms, Expires, Age/Date corrected-age, Last-Modified heuristic
   freshness capped at 24h, ETag/Last-Modified revalidation with
   304 reuse, cacheable statuses beyond 200 incl. permanent
-  redirects followed from cache, Vary handling, RFC 5861
+  redirects followed from cache, multi-variant `Vary`
+  secondary keys (per-language/encoding variants selected by
+  the effective request headers as sent; `Vary: *` and
+  credential-field `Vary` refused fail-closed) with
+  synthesized `Age` on hits, RFC 5861
   stale-while-revalidate/stale-if-error, request Cache-Control
   and fetch() cache modes, authorized GETs served/stored only
   under the RFC 9111 section 3.5 exceptions, HEAD cache

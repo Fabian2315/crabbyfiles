@@ -13,9 +13,17 @@
 //!   is rejected, and tenant subdomains of private suffixes are
 //!   separate sites. Unlisted multi-label registries fall back
 //!   to the last-two-labels rule (see that module's limits).
-//! * `Vary` responses other than `Accept-Encoding` are not stored
-//!   (we always send the same Accept-Encoding), `Vary: *` never;
-//!   there is no multi-variant secondary key yet.
+//! * Multi-variant `Vary` secondary keys are real (RFC 9111
+//!   4.1): several stored responses per URI, selected by the
+//!   stored selecting request-header values, capped at
+//!   [`MAX_VARIANTS_PER_URL`] variants / [`MAX_VARY_FIELDS`]
+//!   fields (labeled subset caps). `Vary: *` is never stored,
+//!   and neither is a response varying on `Cookie` /
+//!   `Authorization` (selecting values would persist
+//!   credentials); an unstoreable `Vary` also purges the URI's
+//!   existing variants, fail-closed. Served entries carry a
+//!   synthesized `Age` (resident time + corrected initial age),
+//!   never the stored value replayed as-is.
 //! * Responses to authorized requests are stored/reused only
 //!   under the RFC 9111 section 3.5 exceptions (`public`,
 //!   `s-maxage`, or `must-revalidate` in the response).
@@ -1057,6 +1065,16 @@ pub struct CacheEntry {
     /// exception (`public` / `s-maxage` / `must-revalidate`).
     pub authorized_reuse: bool,
     pub immutable: bool,
+    /// Selecting field names from the response `Vary` header
+    /// (lowercased, deduplicated, in header order; empty when
+    /// the response did not vary). Parallel to `vary_values`.
+    pub vary_fields: Vec<String>,
+    /// The selecting request-header values this variant was
+    /// stored for, normalized (repeated lines combined, OWS
+    /// collapsed); `None` when the request carried no such
+    /// field. A later request selects this variant only when
+    /// every selecting value matches exactly.
+    pub vary_values: Vec<Option<String>>,
 }
 
 impl CacheEntry {
@@ -1119,6 +1137,17 @@ impl CacheEntry {
         ));
         self
     }
+    /// Copy with the `Age` header synthesized for serving at
+    /// `now` (RFC 9111 5.1): any stored `Age` lines are
+    /// replaced by the single current age, so a hit an hour
+    /// after storing does not replay the origin's `Age: 0`.
+    /// The stored entry itself is never mutated by serving.
+    pub fn with_age(mut self, now: i64) -> CacheEntry {
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("age"));
+        self.headers
+            .push(("Age".into(), self.age(now).max(0).to_string()));
+        self
+    }
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -1132,7 +1161,27 @@ impl CacheEntry {
                 .headers
                 .iter()
                 .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+            + self.vary_fields.iter().map(|f| f.len()).sum::<usize>()
+            + self
+                .vary_values
+                .iter()
+                .map(|v| v.as_ref().map_or(0, |v| v.len()))
                 .sum::<usize>()) as u64
+    }
+    /// Does this variant's secondary key match a request
+    /// carrying `request_headers`? Every selecting value must
+    /// equal the stored one (absent matches only absent).
+    fn vary_matches(&self, request_headers: &[(String, String)]) -> bool {
+        if self.vary_fields.len() != self.vary_values.len() {
+            return false; // crafted/corrupt entry never selects
+        }
+        self.vary_fields
+            .iter()
+            .zip(&self.vary_values)
+            .all(|(field, stored)| {
+                selecting_value(request_headers, field).as_ref() == stored.as_ref()
+            })
     }
 }
 
@@ -1527,9 +1576,147 @@ fn is_unstorable_header(name: &str) -> bool {
     )
 }
 
+/// Labeled subset caps for multi-variant storage: a hostile
+/// or pathological origin cannot grow one URI's variant set
+/// (or one selecting key) without bound. Past a cap the
+/// response is simply not stored (and existing variants for
+/// the URI are purged, fail-closed); the LRU variant is
+/// evicted when a URI exceeds the variant cap.
+pub const MAX_VARIANTS_PER_URL: usize = 8;
+pub const MAX_VARY_FIELDS: usize = 16;
+pub const MAX_VARY_VALUE_BYTES: usize = 1024;
+
+/// Selecting fields whose values must never be persisted as a
+/// cache secondary key: they are credentials, and a variant
+/// keyed by them would write them to the cache directory.
+fn is_sensitive_vary_field(field: &str) -> bool {
+    matches!(
+        field,
+        "cookie" | "cookie2" | "authorization" | "proxy-authorization"
+    )
+}
+
+fn is_header_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// The selecting field names named by every `Vary` line of a
+/// response, lowercased and deduplicated in header order.
+/// `None` means unstoreable: `Vary: *`, a non-token field
+/// name, a credential field, or more than [`MAX_VARY_FIELDS`]
+/// fields.
+fn vary_fields_of(headers: &[(String, String)]) -> Option<Vec<String>> {
+    let mut fields: Vec<String> = Vec::new();
+    for vary in header_values(headers, "vary") {
+        for part in split_list(vary) {
+            let field = part.trim().to_ascii_lowercase();
+            if field == "*" || !is_header_token(&field) || is_sensitive_vary_field(&field) {
+                return None;
+            }
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+    }
+    if fields.len() > MAX_VARY_FIELDS {
+        return None;
+    }
+    Some(fields)
+}
+
+/// Normalized selecting value of `field` in a request:
+/// repeated lines combined with `, ` (RFC 9110 list
+/// combination), optional whitespace collapsed. `None` when
+/// the request carries no such field -- distinct from a
+/// present-but-empty value, which normalizes to `Some("")`.
+/// Comparison is exact after this normalization (values are
+/// opaque; case-folding them could serve the wrong variant).
+fn selecting_value(headers: &[(String, String)], field: &str) -> Option<String> {
+    let values = header_values(headers, field);
+    if values.is_empty() {
+        return None;
+    }
+    let combined = values.join(", ");
+    Some(
+        combined
+            .split(',')
+            .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Selecting values for `fields` from a request, or `None`
+/// when one value exceeds [`MAX_VARY_VALUE_BYTES`] (the
+/// response is then unstoreable rather than keyed by a
+/// truncated, colliding prefix).
+fn selecting_values(
+    fields: &[String],
+    request_headers: &[(String, String)],
+) -> Option<Vec<Option<String>>> {
+    let mut out = Vec::with_capacity(fields.len());
+    for field in fields {
+        let value = selecting_value(request_headers, field);
+        if value
+            .as_ref()
+            .map_or(false, |v| v.len() > MAX_VARY_VALUE_BYTES)
+        {
+            return None;
+        }
+        out.push(value);
+    }
+    Some(out)
+}
+
+/// Merge update headers (304 / HEAD) into stored headers:
+/// every stored line of an updated name is replaced by the
+/// update's lines for that name (a split `Vary`/`Cache-Control`
+/// must not leave a stale second line behind). Hop-by-hop and
+/// credential headers are never merged.
+fn merge_update_headers(stored: &mut Vec<(String, String)>, update: &[(String, String)]) {
+    let mut names: Vec<String> = Vec::new();
+    for (k, _) in update {
+        if is_unstorable_header(k) {
+            continue;
+        }
+        let lower = k.to_ascii_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+    }
+    stored.retain(|(k, _)| !names.contains(&k.to_ascii_lowercase()));
+    for (k, v) in update {
+        if !is_unstorable_header(k) {
+            stored.push((k.clone(), v.clone()));
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpCache {
-    entries: HashMap<String, CacheEntry>,
+    /// Stored variants per normalized URL (RFC 9111 4.1
+    /// secondary keys); a URL with no `Vary` has one variant.
+    entries: HashMap<String, Vec<CacheEntry>>,
     pub cap_bytes: u64,
     disk_dir: Option<PathBuf>,
 }
@@ -1552,21 +1739,26 @@ impl HttpCache {
         }
     }
 
+    /// Total stored variants across all URLs.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.values().map(|v| v.len()).sum()
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.values().all(|v| v.is_empty())
     }
     pub fn bytes(&self) -> u64 {
-        self.entries.values().map(|e| e.approx_bytes()).sum()
+        self.entries
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|e| e.approx_bytes())
+            .sum()
     }
 
     pub fn clear(&mut self) -> u64 {
         let bytes = self.bytes();
         if let Some(dir) = &self.disk_dir {
-            for url in self.entries.keys() {
-                let _ = std::fs::remove_file(disk_path(dir, url));
+            for entry in self.entries.values().flat_map(|v| v.iter()) {
+                let _ = std::fs::remove_file(disk_path_for(dir, entry));
             }
         }
         self.entries.clear();
@@ -1580,6 +1772,7 @@ impl HttpCache {
     pub fn open_disk(&mut self, dir: &Path) -> std::io::Result<usize> {
         std::fs::create_dir_all(dir)?;
         let canon = dir.canonicalize()?;
+        self.disk_dir = Some(canon.clone());
         let mut loaded = 0;
         if let Ok(read) = std::fs::read_dir(&canon) {
             for item in read.flatten() {
@@ -1602,32 +1795,72 @@ impl HttpCache {
                     continue;
                 }
                 if let Some(mut entry) = decode_entry(&bytes) {
-                    // The file name must be the hash of its URL:
-                    // a renamed/planted file cannot shadow another.
-                    if disk_path(&canon, &entry.url) == path {
+                    // The file name must be the hash of its URL +
+                    // secondary key: a renamed/planted file
+                    // cannot shadow another variant.
+                    if disk_path_for(&canon, &entry) == path {
                         // Entries written before key normalization
                         // may carry a fragment/default port; the
                         // map key and entry URL are the normalized
                         // form from here on.
                         entry.url = cache_key(&entry.url);
-                        self.entries.insert(entry.url.clone(), entry);
+                        self.insert_variant(entry);
                         loaded += 1;
                     }
                 }
             }
         }
-        self.disk_dir = Some(canon);
         self.evict_to_cap();
         Ok(loaded)
     }
 
+    /// Index of the variant a request selects: among variants
+    /// whose secondary key matches `request_headers`, the most
+    /// recently stored wins (RFC 9111 4.1 -- when several
+    /// stored responses are suitable, use the most recent).
+    /// With `authorized`, variants without a section 3.5 reuse
+    /// exception are invisible and never selected.
+    fn select_index(
+        &self,
+        key: &str,
+        request_headers: &[(String, String)],
+        authorized: bool,
+    ) -> Option<usize> {
+        let variants = self.entries.get(key)?;
+        variants
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.vary_matches(request_headers))
+            .filter(|(_, e)| !authorized || e.authorized_reuse)
+            .max_by_key(|(i, e)| (e.stored_at, e.last_access, *i))
+            .map(|(i, _)| i)
+    }
+
+    /// Touch the selected variant and clone it for serving,
+    /// with `Age` synthesized at `now`.
+    fn touch_clone(&mut self, key: &str, index: usize, now: i64) -> CacheEntry {
+        let entry = &mut self.entries.get_mut(key).expect("selected")[index];
+        entry.last_access = now;
+        entry.clone().with_age(now)
+    }
+
     pub fn lookup(&mut self, url: &str, now: i64) -> CacheLookup {
+        self.lookup_for_request(url, now, &[])
+    }
+
+    /// [`HttpCache::lookup`] selecting the variant by the
+    /// request's selecting header values.
+    pub fn lookup_for_request(
+        &mut self,
+        url: &str,
+        now: i64,
+        request_headers: &[(String, String)],
+    ) -> CacheLookup {
         let key = cache_key(url);
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(index) = self.select_index(&key, request_headers, false) else {
             return CacheLookup::Miss;
         };
-        entry.last_access = now;
-        let entry = entry.clone();
+        let entry = self.touch_clone(&key, index, now);
         if entry.is_fresh(now) {
             CacheLookup::Fresh(entry)
         } else {
@@ -1638,12 +1871,6 @@ impl HttpCache {
         }
     }
 
-    /// Full cache decision for one GET/HEAD request, combining
-    /// the fetch() cache mode, request directives, freshness,
-    /// RFC 5861 stale windows and the authorized-reuse rule.
-    /// The caller owns store policy: `NoStore` mode or a
-    /// request `no-store` must not store the response;
-    /// `Reload`/`NoCache` responses are stored normally.
     pub fn decide(
         &mut self,
         url: &str,
@@ -1652,14 +1879,39 @@ impl HttpCache {
         directives: &RequestCacheDirectives,
         authorized: bool,
     ) -> CacheDecision {
+        self.decide_for_request(url, now, mode, directives, authorized, &[])
+    }
+
+    /// Full cache decision for one GET/HEAD request, combining
+    /// variant selection by `request_headers` (the effective
+    /// headers as sent), the fetch() cache mode, request
+    /// directives, freshness, RFC 5861 stale windows and the
+    /// authorized-reuse rule. The caller owns store policy:
+    /// `NoStore` mode or a request `no-store` must not store
+    /// the response; `Reload`/`NoCache` responses are stored
+    /// normally.
+    pub fn decide_for_request(
+        &mut self,
+        url: &str,
+        now: i64,
+        mode: CacheMode,
+        directives: &RequestCacheDirectives,
+        authorized: bool,
+        request_headers: &[(String, String)],
+    ) -> CacheDecision {
         if mode == CacheMode::NoStore || directives.no_store {
             return CacheDecision::Network {
                 stale_fallback: None,
             };
         }
         let key = cache_key(url);
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return if mode == CacheMode::OnlyIfCached || directives.only_if_cached {
+        let only_cached = mode == CacheMode::OnlyIfCached || directives.only_if_cached;
+        // An authorized request may only reuse a response the
+        // origin marked reusable for it (RFC 9111 3.5); other
+        // variants are invisible, including as stale fallbacks,
+        // and only-if-cached misses rather than leaking one.
+        let Some(index) = self.select_index(&key, request_headers, authorized) else {
+            return if only_cached {
                 CacheDecision::OnlyIfCachedMiss
             } else {
                 CacheDecision::Network {
@@ -1667,23 +1919,8 @@ impl HttpCache {
                 }
             };
         };
-        entry.last_access = now;
-        let entry = entry.clone();
-        // An authorized request may only reuse a response the
-        // origin marked reusable for it (RFC 9111 3.5); other
-        // entries are invisible, including as stale fallbacks,
-        // and only-if-cached misses rather than leaking one.
-        if authorized && !entry.authorized_reuse {
-            return if mode == CacheMode::OnlyIfCached || directives.only_if_cached {
-                CacheDecision::OnlyIfCachedMiss
-            } else {
-                CacheDecision::Network {
-                    stale_fallback: None,
-                }
-            };
-        }
+        let entry = self.touch_clone(&key, index, now);
         let fresh = entry.is_fresh(now);
-        let only_cached = mode == CacheMode::OnlyIfCached || directives.only_if_cached;
         if mode == CacheMode::Reload {
             // Reload bypasses reuse but a stale-if-error entry
             // may still rescue a failed reload. A fresh
@@ -1763,25 +2000,65 @@ impl HttpCache {
         CacheDecision::Revalidate { entry }
     }
 
-    /// Drop any entry for `url` (unsafe-method invalidation).
+    /// Drop every variant for `url` (unsafe-method
+    /// invalidation, RFC 9111 4.4: the target URI, all
+    /// variants of it).
     pub fn invalidate(&mut self, url: &str) {
         self.remove(&cache_key(url));
     }
 
     fn remove(&mut self, key: &str) {
-        self.entries.remove(key);
-        if let Some(dir) = &self.disk_dir {
-            let _ = std::fs::remove_file(disk_path(dir, key));
+        if let Some(variants) = self.entries.remove(key) {
+            if let Some(dir) = &self.disk_dir {
+                for entry in &variants {
+                    let _ = std::fs::remove_file(disk_path_for(dir, entry));
+                }
+            }
         }
     }
 
-    /// Decide storability and store a GET response. Returns true
-    /// when stored. `request_had_authorization` gates storage
-    /// per RFC 9111 3.5; response directives are parsed here. Only [`cacheable_status`] statuses are stored, and
-    /// only with explicit/heuristic freshness or a validator to
-    /// revalidate with -- except permanent redirects (301/308),
-    /// which browsers retain heuristically even without explicit
-    /// freshness (a `Location` is the reusable payload).
+    fn remove_variant(&mut self, key: &str, index: usize) {
+        let entry = {
+            let Some(variants) = self.entries.get_mut(key) else {
+                return;
+            };
+            if index >= variants.len() {
+                return;
+            }
+            variants.remove(index)
+        };
+        if self.entries.get(key).map_or(false, |v| v.is_empty()) {
+            self.entries.remove(key);
+        }
+        if let Some(dir) = &self.disk_dir {
+            let _ = std::fs::remove_file(disk_path_for(dir, &entry));
+        }
+    }
+
+    /// Insert a variant, replacing any existing variant with
+    /// the identical secondary key and evicting LRU variants
+    /// of the same URL past [`MAX_VARIANTS_PER_URL`]. Evicted
+    /// variants' disk files are removed when a directory is
+    /// attached (a replaced variant shares the new entry's
+    /// file, already written by the caller on the store path).
+    fn insert_variant(&mut self, entry: CacheEntry) {
+        let key = entry.url.clone();
+        let variants = self.entries.entry(key.clone()).or_default();
+        variants.retain(|e| {
+            !(e.vary_fields == entry.vary_fields && e.vary_values == entry.vary_values)
+        });
+        variants.push(entry);
+        while self.entries.get(&key).map_or(0, |v| v.len()) > MAX_VARIANTS_PER_URL {
+            let victim = self.entries[&key]
+                .iter()
+                .enumerate()
+                .min_by_key(|(i, e)| (e.last_access, e.stored_at, *i))
+                .map(|(i, _)| i)
+                .expect("over cap implies non-empty");
+            self.remove_variant(&key, victim);
+        }
+    }
+
     pub fn store(
         &mut self,
         url: &str,
@@ -1790,6 +2067,38 @@ impl HttpCache {
         body: &[u8],
         now: i64,
         request_had_authorization: bool,
+    ) -> bool {
+        self.store_for_request(
+            url,
+            status,
+            headers,
+            body,
+            now,
+            request_had_authorization,
+            &[],
+        )
+    }
+
+    /// Decide storability and store a GET response as the
+    /// variant selected by `request_headers` (the effective
+    /// headers as sent). Returns true when stored.
+    /// `request_had_authorization` gates storage per RFC 9111
+    /// 3.5; response directives are parsed here. Only
+    /// [`cacheable_status`] statuses are stored, and only with
+    /// explicit/heuristic freshness or a validator to
+    /// revalidate with -- except permanent redirects
+    /// (301/308), which browsers retain heuristically even
+    /// without explicit freshness (a `Location` is the
+    /// reusable payload).
+    pub fn store_for_request(
+        &mut self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        now: i64,
+        request_had_authorization: bool,
+        request_headers: &[(String, String)],
     ) -> bool {
         let key = cache_key(url);
         if !cacheable_status(status) || body.len() > MAX_CACHE_ENTRY_BYTES {
@@ -1802,25 +2111,37 @@ impl HttpCache {
         if request_had_authorization && !authorized_reuse {
             return false;
         }
-        if cc.no_store {
+        // Secondary key from every Vary line. An unstoreable
+        // Vary (`*`, credential field, non-token, too many
+        // fields, oversized selecting value) purges the URI's
+        // existing variants too: the origin just declared the
+        // response varies on something we cannot key, so a
+        // previously stored variant may be the wrong one for
+        // the next request (fail-closed).
+        let vary = vary_fields_of(headers)
+            .and_then(|fields| selecting_values(&fields, request_headers).map(|v| (fields, v)));
+        let Some((vary_fields, vary_values)) = vary else {
             self.remove(&key);
+            return false;
+        };
+        if cc.no_store {
+            // Remove only the variant this response would have
+            // replaced; a no-store for one language must not
+            // purge another language's variant. A no-store
+            // without Vary removes every variant.
+            if vary_fields.is_empty() {
+                self.remove(&key);
+            } else if let Some(index) = self.entries.get(&key).and_then(|variants| {
+                variants
+                    .iter()
+                    .position(|e| e.vary_fields == vary_fields && e.vary_values == vary_values)
+            }) {
+                self.remove_variant(&key, index);
+            }
             return false;
         }
         // private is fine for a single-user browser cache.
         let _ = cc.private;
-        // Every Vary field line counts; anything beyond
-        // Accept-Encoding (which we always send identically)
-        // makes the stored response unsafe to reuse blindly,
-        // including `Vary: *`.
-        for vary in header_values(headers, "vary") {
-            let fields: Vec<String> = split_list(vary)
-                .iter()
-                .map(|f| f.trim().to_ascii_lowercase())
-                .collect();
-            if fields.iter().any(|f| f != "accept-encoding") {
-                return false;
-            }
-        }
         let (lifetime, must_revalidate, initial_age) = freshness_lifetime(headers, now);
         let etag = header_value(headers, "etag").map(|v| v.to_string());
         let last_modified = header_value(headers, "last-modified").map(|v| v.to_string());
@@ -1867,43 +2188,47 @@ impl HttpCache {
             no_cache_response: cc.no_cache,
             authorized_reuse,
             immutable: cc.immutable,
+            vary_fields,
+            vary_values,
         };
         if let Some(dir) = &self.disk_dir {
             let _ = write_entry_file(dir, &entry);
         }
-        self.entries.insert(key, entry);
+        self.insert_variant(entry);
         self.evict_to_cap();
         true
     }
 
-    /// A 304 arrived for `url`: merge its headers into the stored
-    /// entry, refresh freshness, return the reusable entry.
-    /// Hop-by-hop/credential headers in the 304 are never merged.
-    /// If the 304 (or the merged result) says `no-store`, or
-    /// varies on something we do not model, the entry is served
-    /// this once and removed rather than retained.
     pub fn revalidated(
         &mut self,
         url: &str,
         headers_304: &[(String, String)],
         now: i64,
     ) -> Option<CacheEntry> {
+        self.revalidated_for_request(url, headers_304, now, &[])
+    }
+
+    /// A 304 arrived for `url`: merge its headers into the
+    /// variant the revalidating request selected, refresh
+    /// freshness, return the reusable entry (with synthesized
+    /// `Age`). Hop-by-hop/credential headers in the 304 are
+    /// never merged. If the merged result says `no-store` or
+    /// varies on something unstoreable, the variant is served
+    /// this once and removed rather than retained; a changed
+    /// `Vary` re-keys the variant from the revalidating
+    /// request's selecting values.
+    pub fn revalidated_for_request(
+        &mut self,
+        url: &str,
+        headers_304: &[(String, String)],
+        now: i64,
+        request_headers: &[(String, String)],
+    ) -> Option<CacheEntry> {
         let key = cache_key(url);
-        let entry = self.entries.get_mut(&key)?;
-        for (k, v) in headers_304 {
-            if is_unstorable_header(k) {
-                continue;
-            }
-            if let Some(slot) = entry
-                .headers
-                .iter_mut()
-                .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
-            {
-                slot.1 = v.clone();
-            } else {
-                entry.headers.push((k.clone(), v.clone()));
-            }
-        }
+        let index = self.select_index(&key, request_headers, false)?;
+        let old_path_entry = self.entries[&key][index].clone();
+        let entry = &mut self.entries.get_mut(&key).expect("selected")[index];
+        merge_update_headers(&mut entry.headers, headers_304);
         entry.stored_at = now;
         entry.last_access = now;
         let merged = entry.headers.clone();
@@ -1924,30 +2249,52 @@ impl HttpCache {
         if let Some(lm) = header_value(headers_304, "last-modified") {
             entry.last_modified = Some(lm.to_string());
         }
-        let out = entry.clone();
-        let cc = parse_cache_control(&out.headers);
-        let vary_unmodelled = header_values(&out.headers, "vary").iter().any(|vary| {
-            split_list(vary)
-                .iter()
-                .any(|f| !f.trim().eq_ignore_ascii_case("accept-encoding"))
-        });
-        if cc.no_store || vary_unmodelled {
-            self.remove(&key);
+        let vary = vary_fields_of(&merged)
+            .and_then(|fields| selecting_values(&fields, request_headers).map(|v| (fields, v)));
+        let Some((vary_fields, vary_values)) = vary else {
+            let out = self.entries[&key][index].clone().with_age(now);
+            self.remove_variant(&key, index);
+            return Some(out);
+        };
+        if cc_merged.no_store {
+            let out = self.entries[&key][index].clone().with_age(now);
+            self.remove_variant(&key, index);
             return Some(out);
         }
+        let entry = &mut self.entries.get_mut(&key).expect("selected")[index];
+        entry.vary_fields = vary_fields;
+        entry.vary_values = vary_values;
+        let out = entry.clone();
+        // Re-keying may collide with another variant or move
+        // the disk file; drop a colliding sibling and the old
+        // file, then write through under the new key.
         if let Some(dir) = &self.disk_dir.clone() {
+            let old_path = disk_path_for(dir, &old_path_entry);
+            if old_path != disk_path_for(dir, &out) {
+                let _ = std::fs::remove_file(old_path);
+            }
             let _ = write_entry_file(dir, &out);
         }
-        Some(out)
+        // Drop siblings the re-key now collides with (the
+        // revalidated variant itself, at `index`, stays).
+        let mut self_index = index;
+        let mut i = 0;
+        while i < self.entries[&key].len() {
+            let collides = i != self_index
+                && self.entries[&key][i].vary_fields == out.vary_fields
+                && self.entries[&key][i].vary_values == out.vary_values;
+            if collides {
+                self.remove_variant(&key, i);
+                if i < self_index {
+                    self_index -= 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        Some(out.with_age(now))
     }
 
-    /// A HEAD response for `url`: update the stored GET entry's
-    /// headers/freshness in place (RFC 9111 4.3.5 allows a HEAD
-    /// to update stored header fields), never its body. A HEAD
-    /// saying `no-store`, or varying on an unmodelled field,
-    /// removes the entry. Returns true when an entry was
-    /// updated or removed. No entry is created from a HEAD
-    /// alone: there is no body to serve later.
     pub fn head_update(
         &mut self,
         url: &str,
@@ -1955,18 +2302,48 @@ impl HttpCache {
         headers: &[(String, String)],
         now: i64,
     ) -> bool {
+        self.head_update_for_request(url, status, headers, now, &[])
+    }
+
+    /// A HEAD response for `url`: update the selected
+    /// variant's headers/freshness in place (RFC 9111 4.3.5
+    /// allows a HEAD to update stored header fields), never
+    /// its body. A HEAD saying `no-store`, or varying on an
+    /// unstoreable field, removes that variant; a changed
+    /// `Vary` re-keys it from the HEAD request's selecting
+    /// values. Returns true when a variant was updated or
+    /// removed. No entry is created from a HEAD alone: there
+    /// is no body to serve later.
+    pub fn head_update_for_request(
+        &mut self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        now: i64,
+        request_headers: &[(String, String)],
+    ) -> bool {
         let key = cache_key(url);
-        if !self.entries.contains_key(&key) {
+        let Some(index) = self.select_index(&key, request_headers, false) else {
             return false;
-        }
+        };
         let cc = parse_cache_control(headers);
-        let vary_unmodelled = header_values(headers, "vary").iter().any(|vary| {
-            split_list(vary)
-                .iter()
-                .any(|f| !f.trim().eq_ignore_ascii_case("accept-encoding"))
-        });
-        if cc.no_store || vary_unmodelled {
-            self.remove(&key);
+        // A HEAD carrying its own Vary must be keyable; one
+        // without inherits the stored variant's secondary key.
+        let head_vary = if header_values(headers, "vary").is_empty() {
+            None
+        } else {
+            match vary_fields_of(headers)
+                .and_then(|f| selecting_values(&f, request_headers).map(|v| (f, v)))
+            {
+                Some(vary) => Some(vary),
+                None => {
+                    self.remove_variant(&key, index);
+                    return true;
+                }
+            }
+        };
+        if cc.no_store {
+            self.remove_variant(&key, index);
             return true;
         }
         // Only a successful HEAD refreshes; an error HEAD is
@@ -1974,21 +2351,9 @@ impl HttpCache {
         if !(200..300).contains(&status) {
             return false;
         }
-        let entry = self.entries.get_mut(&key).expect("checked above");
-        for (k, v) in headers {
-            if is_unstorable_header(k) {
-                continue;
-            }
-            if let Some(slot) = entry
-                .headers
-                .iter_mut()
-                .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
-            {
-                slot.1 = v.clone();
-            } else {
-                entry.headers.push((k.clone(), v.clone()));
-            }
-        }
+        let old_path_entry = self.entries[&key][index].clone();
+        let entry = &mut self.entries.get_mut(&key).expect("selected")[index];
+        merge_update_headers(&mut entry.headers, headers);
         entry.stored_at = now;
         entry.last_access = now;
         let merged = entry.headers.clone();
@@ -2009,8 +2374,16 @@ impl HttpCache {
         if let Some(lm) = header_value(headers, "last-modified") {
             entry.last_modified = Some(lm.to_string());
         }
+        if let Some((fields, values)) = head_vary {
+            entry.vary_fields = fields;
+            entry.vary_values = values;
+        }
         let out = entry.clone();
         if let Some(dir) = &self.disk_dir.clone() {
+            let old_path = disk_path_for(dir, &old_path_entry);
+            if old_path != disk_path_for(dir, &out) {
+                let _ = std::fs::remove_file(old_path);
+            }
             let _ = write_entry_file(dir, &out);
         }
         true
@@ -2018,34 +2391,60 @@ impl HttpCache {
 
     fn evict_to_cap(&mut self) {
         while self.bytes() > self.cap_bytes {
-            let Some(victim) = self
+            let victim = self
                 .entries
-                .values()
-                .min_by_key(|e| e.last_access)
-                .map(|e| e.url.clone())
-            else {
+                .iter()
+                .flat_map(|(key, variants)| {
+                    variants
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, e)| (key.clone(), i, e.last_access, e.stored_at))
+                })
+                .min_by_key(|(_, i, last_access, stored_at)| (*last_access, *stored_at, *i))
+                .map(|(key, i, _, _)| (key, i));
+            let Some((key, index)) = victim else {
                 break;
             };
-            self.remove(&victim);
+            self.remove_variant(&key, index);
         }
     }
 }
 
-/// FNV-1a 64 over the URL, hex. Collision risk only means one
-/// entry shadows another; the stored URL is verified on load and
-/// on lookup the map key is the real URL, so a collision can
-/// never serve the wrong page.
-fn disk_path(dir: &Path, url: &str) -> PathBuf {
+/// FNV-1a 64 over the URL plus, for a variant, its secondary
+/// key (fields and selecting values, NUL-separated with a
+/// distinct marker for an absent value), hex. A non-varying
+/// entry keeps the legacy URL-only name, so pre-variant cache
+/// directories load unchanged. Collision risk only means one
+/// entry shadows another; the stored URL + secondary key are
+/// verified against the file name on load and the map key is
+/// the real URL, so a collision can never serve the wrong
+/// page or variant.
+fn disk_path_for(dir: &Path, entry: &CacheEntry) -> PathBuf {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in url.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(entry.url.as_bytes());
+    for (field, value) in entry.vary_fields.iter().zip(&entry.vary_values) {
+        mix(&[0]);
+        mix(field.as_bytes());
+        mix(&[0]);
+        match value {
+            Some(v) => {
+                mix(&[1]);
+                mix(v.as_bytes());
+            }
+            None => mix(&[2]),
+        }
     }
     dir.join(format!("{hash:016x}.entry"))
 }
 
 fn write_entry_file(dir: &Path, entry: &CacheEntry) -> std::io::Result<()> {
-    let path = disk_path(dir, &entry.url);
+    let path = disk_path_for(dir, entry);
     // Containment: the final path must sit directly in `dir`.
     if path.parent() != Some(dir) {
         return Err(std::io::Error::new(
@@ -2107,6 +2506,13 @@ fn encode_entry(e: &CacheEntry) -> Vec<u8> {
     out.push(u8::from(e.no_cache_response));
     out.push(u8::from(e.authorized_reuse));
     out.push(u8::from(e.immutable));
+    // v3 tail: the Vary secondary key (fields + selecting
+    // values). Older readers stop after the v2 tail.
+    put_u32(&mut out, e.vary_fields.len() as u32);
+    for (field, value) in e.vary_fields.iter().zip(&e.vary_values) {
+        put_str(&mut out, field);
+        put_opt(&mut out, value);
+    }
     out
 }
 
@@ -2212,6 +2618,52 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
                 cc.immutable,
             )
         };
+    // v3 tail when present: the Vary secondary key. A v1/v2
+    // entry has none recorded; it was only ever stored when
+    // its Vary was absent or Accept-Encoding-only (constant
+    // then), so an empty key is exact -- but a crafted/legacy
+    // entry varying on anything else has unknown selecting
+    // values and must not be served blindly.
+    let (vary_fields, vary_values) = if r.pos < data.len() {
+        let count = r.u32()? as usize;
+        if count > MAX_VARY_FIELDS {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            let field = r.string()?;
+            let value = r.opt_string()?;
+            if !is_header_token(&field)
+                || field != field.to_ascii_lowercase()
+                || is_sensitive_vary_field(&field)
+                || fields.contains(&field)
+                || value
+                    .as_ref()
+                    .map_or(false, |v| v.len() > MAX_VARY_VALUE_BYTES)
+            {
+                return None;
+            }
+            fields.push(field);
+            values.push(value);
+        }
+        if r.pos != data.len() {
+            return None; // trailing junk: tampered entry
+        }
+        // The recorded key must be the key the stored Vary
+        // header names; a mismatch is a crafted entry.
+        if vary_fields_of(&headers).as_ref() != Some(&fields) {
+            return None;
+        }
+        (fields, values)
+    } else {
+        match vary_fields_of(&headers) {
+            Some(fields) if fields.is_empty() || fields == ["accept-encoding".to_string()] => {
+                (Vec::new(), Vec::new())
+            }
+            _ => return None,
+        }
+    };
     Some(CacheEntry {
         url,
         status,
@@ -2229,6 +2681,8 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
         no_cache_response,
         authorized_reuse,
         immutable,
+        vary_fields,
+        vary_values,
     })
 }
 
@@ -3141,14 +3595,29 @@ mod tests {
             cache.lookup("https://e.com/b", NOW),
             CacheLookup::Stale(_)
         ));
-        // Vary beyond Accept-Encoding: not stored.
-        assert!(!cache.store(
+        // Vary beyond Accept-Encoding: stored as a variant keyed
+        // by the selecting value (absent here, since store()
+        // carries no request headers); a request carrying the
+        // field does not select it.
+        assert!(cache.store(
             "https://e.com/c",
             200,
             &headers(&[("Cache-Control", "max-age=60"), ("Vary", "Accept-Language")]),
             b"x",
             NOW,
             false
+        ));
+        assert!(matches!(
+            cache.lookup("https://e.com/c", NOW),
+            CacheLookup::Fresh(_)
+        ));
+        assert!(matches!(
+            cache.lookup_for_request(
+                "https://e.com/c",
+                NOW,
+                &headers(&[("Accept-Language", "en")])
+            ),
+            CacheLookup::Miss
         ));
         assert!(cache.store(
             "https://e.com/d",
@@ -3439,8 +3908,9 @@ mod tests {
             NOW,
             false
         ));
-        // Second Vary line counts too.
-        assert!(!cache.store(
+        // Second Vary line counts too: both fields key the
+        // variant, so a request matching only one misses.
+        assert!(cache.store_for_request(
             "https://e.com/b",
             200,
             &headers(&[
@@ -3450,7 +3920,16 @@ mod tests {
             ]),
             b"x",
             NOW,
-            false
+            false,
+            &headers(&[("Accept-Encoding", "gzip"), ("Accept-Language", "en")])
+        ));
+        assert!(matches!(
+            cache.lookup_for_request(
+                "https://e.com/b",
+                NOW,
+                &headers(&[("Accept-Encoding", "gzip")])
+            ),
+            CacheLookup::Miss
         ));
         // Quoted field-name forms and spaces around `=`.
         assert!(cache.store(
@@ -4150,10 +4629,16 @@ mod tests {
         assert_eq!(decoded.stale_while_revalidate, Some(60));
         assert_eq!(decoded.stale_if_error, Some(120));
         assert!(decoded.authorized_reuse);
-        // Truncating the v2 tail yields a v1 entry whose fields
-        // are re-derived from the stored headers.
+        // Truncating the v3 tail yields a v2 entry; truncating
+        // both tails yields a v1 entry whose fields are
+        // re-derived from the stored headers.
+        let mut v2_bytes = encode_entry(&entry);
+        v2_bytes.truncate(v2_bytes.len() - 4);
+        let v2 = decode_entry(&v2_bytes).expect("v2 decode");
+        assert_eq!(v2.stale_while_revalidate, Some(60));
+        assert!(v2.vary_fields.is_empty());
         let mut bytes = encode_entry(&entry);
-        bytes.truncate(bytes.len() - (8 + 9 + 9 + 3));
+        bytes.truncate(bytes.len() - (4 + 8 + 9 + 9 + 3));
         let v1 = decode_entry(&bytes).expect("v1 decode");
         assert_eq!(v1.stale_while_revalidate, Some(60));
         assert_eq!(v1.body, b"body");
@@ -4163,5 +4648,612 @@ mod tests {
             warned.header("warning"),
             Some("111 - \"Revalidation Failed\"")
         );
+    }
+
+    fn vary_store(
+        cache: &mut HttpCache,
+        url: &str,
+        vary: &str,
+        body: &[u8],
+        now: i64,
+        request: &[(&str, &str)],
+    ) -> bool {
+        cache.store_for_request(
+            url,
+            200,
+            &headers(&[("Cache-Control", "max-age=600"), ("Vary", vary)]),
+            body,
+            now,
+            false,
+            &headers(request),
+        )
+    }
+
+    fn fresh_body(cache: &mut HttpCache, url: &str, now: i64, request: &[(&str, &str)]) -> Vec<u8> {
+        match cache.lookup_for_request(url, now, &headers(request)) {
+            CacheLookup::Fresh(e) => e.body,
+            other => panic!("expected fresh for {request:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_vary_variants_select_replace_and_invalidate() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        let url = "https://e.com/lang";
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"en",
+            NOW,
+            &[("Accept-Language", "en")]
+        ));
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"fr",
+            NOW + 1,
+            &[("Accept-Language", "fr")]
+        ));
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"none",
+            NOW + 2,
+            &[]
+        ));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 3, &[("Accept-Language", "en")]),
+            b"en"
+        );
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 3, &[("Accept-Language", "fr")]),
+            b"fr"
+        );
+        assert_eq!(fresh_body(&mut cache, url, NOW + 3, &[]), b"none");
+        // A language never stored misses; present-but-empty is
+        // its own selecting value, distinct from absent.
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 3, &headers(&[("Accept-Language", "de")])),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 3, &headers(&[("Accept-Language", "")])),
+            CacheLookup::Miss
+        ));
+        // Re-storing the same selecting tuple replaces that
+        // variant only.
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"en2",
+            NOW + 4,
+            &[("Accept-Language", "en")]
+        ));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 5, &[("Accept-Language", "en")]),
+            b"en2"
+        );
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 5, &[("Accept-Language", "fr")]),
+            b"fr"
+        );
+        // Whitespace / list-combination normalization: repeated
+        // request lines and OWS spellings select the same
+        // variant; values stay case-sensitive.
+        assert!(vary_store(
+            &mut cache,
+            "https://e.com/enc",
+            "Accept-Encoding",
+            b"gz",
+            NOW,
+            &[("Accept-Encoding", "gzip, deflate")]
+        ));
+        assert_eq!(
+            fresh_body(
+                &mut cache,
+                "https://e.com/enc",
+                NOW,
+                &[("Accept-Encoding", "gzip,deflate")]
+            ),
+            b"gz"
+        );
+        assert_eq!(
+            fresh_body(
+                &mut cache,
+                "https://e.com/enc",
+                NOW,
+                &[("Accept-Encoding", "gzip"), ("Accept-Encoding", "deflate")]
+            ),
+            b"gz"
+        );
+        assert!(matches!(
+            cache.lookup_for_request(
+                "https://e.com/enc",
+                NOW,
+                &headers(&[("Accept-Encoding", "GZIP, deflate")])
+            ),
+            CacheLookup::Miss
+        ));
+        // Unsafe-method invalidation drops every variant.
+        cache.invalidate(url);
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 6, &headers(&[("Accept-Language", "en")])),
+            CacheLookup::Miss
+        ));
+        assert_eq!(cache.len(), 1); // only /enc remains
+    }
+
+    #[test]
+    fn cache_vary_unstoreable_purges_and_caps() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        let url = "https://e.com/v";
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"en",
+            NOW,
+            &[("Accept-Language", "en")]
+        ));
+        // Vary: * is never stored and purges existing variants.
+        assert!(!vary_store(
+            &mut cache,
+            url,
+            "*",
+            b"star",
+            NOW + 1,
+            &[("Accept-Language", "en")]
+        ));
+        assert!(cache.is_empty());
+        // Credential selecting fields are never persisted.
+        for field in ["Cookie", "Authorization", "Proxy-Authorization"] {
+            assert!(vary_store(
+                &mut cache,
+                url,
+                "Accept-Language",
+                b"en",
+                NOW,
+                &[("Accept-Language", "en")]
+            ));
+            assert!(!vary_store(
+                &mut cache,
+                url,
+                field,
+                b"x",
+                NOW + 1,
+                &[(field, "secret")]
+            ));
+            assert!(cache.is_empty(), "{field} variant retained");
+        }
+        // Non-token field name, too many fields, oversized
+        // selecting value: all unstoreable.
+        assert!(!vary_store(&mut cache, url, "Bad Field", b"x", NOW, &[]));
+        let many = (0..=MAX_VARY_FIELDS)
+            .map(|i| format!("X-F{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(!vary_store(&mut cache, url, &many, b"x", NOW, &[]));
+        let huge = "x".repeat(MAX_VARY_VALUE_BYTES + 1);
+        assert!(!vary_store(
+            &mut cache,
+            url,
+            "X-Big",
+            b"x",
+            NOW,
+            &[("X-Big", &huge)]
+        ));
+        assert!(cache.is_empty());
+        // Variant cap: LRU variant of the URL is evicted.
+        for i in 0..=MAX_VARIANTS_PER_URL {
+            let lang = format!("l{i}");
+            assert!(vary_store(
+                &mut cache,
+                url,
+                "Accept-Language",
+                lang.as_bytes(),
+                NOW + i as i64,
+                &[("Accept-Language", &lang)]
+            ));
+        }
+        assert_eq!(cache.len(), MAX_VARIANTS_PER_URL);
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 99, &headers(&[("Accept-Language", "l0")])),
+            CacheLookup::Miss
+        ));
+        let newest = format!("l{MAX_VARIANTS_PER_URL}");
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 99, &[("Accept-Language", &newest)]),
+            newest.as_bytes()
+        );
+    }
+
+    #[test]
+    fn cache_vary_no_store_and_field_set_change() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        let url = "https://e.com/ns";
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"en",
+            NOW,
+            &[("Accept-Language", "en")]
+        ));
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"fr",
+            NOW,
+            &[("Accept-Language", "fr")]
+        ));
+        // A no-store response removes only its own variant.
+        assert!(!cache.store_for_request(
+            url,
+            200,
+            &headers(&[("Cache-Control", "no-store"), ("Vary", "Accept-Language")]),
+            b"en-secret",
+            NOW + 1,
+            false,
+            &headers(&[("Accept-Language", "en")]),
+        ));
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 2, &headers(&[("Accept-Language", "en")])),
+            CacheLookup::Miss
+        ));
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 2, &[("Accept-Language", "fr")]),
+            b"fr"
+        );
+        // A newer non-varying response shadows older variants
+        // for every request (most recent suitable wins), while
+        // a newer variant shadows only its selecting tuple.
+        assert!(cache.store(
+            url,
+            200,
+            &headers(&[("Cache-Control", "max-age=600")]),
+            b"plain",
+            NOW + 3,
+            false
+        ));
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 4, &[("Accept-Language", "fr")]),
+            b"plain"
+        );
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"fr2",
+            NOW + 5,
+            &[("Accept-Language", "fr")]
+        ));
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 6, &[("Accept-Language", "fr")]),
+            b"fr2"
+        );
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 6, &[("Accept-Language", "de")]),
+            b"plain"
+        );
+    }
+
+    #[test]
+    fn cache_vary_decide_authorized_and_revalidation() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        let url = "https://e.com/d";
+        // en fresh for 600s, fr stale immediately with a
+        // validator: decide() answers per variant.
+        assert!(vary_store(
+            &mut cache,
+            url,
+            "Accept-Language",
+            b"en",
+            NOW,
+            &[("Accept-Language", "en")]
+        ));
+        assert!(cache.store_for_request(
+            url,
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=0"),
+                ("Vary", "Accept-Language"),
+                ("ETag", "\"fr1\""),
+            ]),
+            b"fr",
+            NOW,
+            false,
+            &headers(&[("Accept-Language", "fr")]),
+        ));
+        let directives = RequestCacheDirectives::default();
+        match cache.decide_for_request(
+            url,
+            NOW + 10,
+            CacheMode::Default,
+            &directives,
+            false,
+            &headers(&[("Accept-Language", "en")]),
+        ) {
+            CacheDecision::Serve { entry, stale, .. } => {
+                assert_eq!(entry.body, b"en");
+                assert!(!stale);
+            }
+            other => panic!("expected en serve, got {other:?}"),
+        }
+        match cache.decide_for_request(
+            url,
+            NOW + 10,
+            CacheMode::Default,
+            &directives,
+            false,
+            &headers(&[("Accept-Language", "fr")]),
+        ) {
+            CacheDecision::Revalidate { entry } => assert_eq!(entry.body, b"fr"),
+            other => panic!("expected fr revalidate, got {other:?}"),
+        }
+        // 304 refreshes only the fr variant and can re-key it
+        // when Vary changes; en is untouched.
+        let out = cache
+            .revalidated_for_request(
+                url,
+                &headers(&[
+                    ("Cache-Control", "max-age=600"),
+                    ("Vary", "Accept-Language, X-Mode"),
+                ]),
+                NOW + 20,
+                &headers(&[("Accept-Language", "fr"), ("X-Mode", "a")]),
+            )
+            .expect("304 reuse");
+        assert_eq!(out.body, b"fr");
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 21, &headers(&[("Accept-Language", "fr")])),
+            CacheLookup::Miss
+        ));
+        assert_eq!(
+            fresh_body(
+                &mut cache,
+                url,
+                NOW + 21,
+                &[("Accept-Language", "fr"), ("X-Mode", "a")]
+            ),
+            b"fr"
+        );
+        assert_eq!(
+            fresh_body(&mut cache, url, NOW + 21, &[("Accept-Language", "en")]),
+            b"en"
+        );
+        // A 304 varying on a credential serves once, then the
+        // variant is gone.
+        let out = cache
+            .revalidated_for_request(
+                url,
+                &headers(&[("Cache-Control", "max-age=600"), ("Vary", "Cookie")]),
+                NOW + 30,
+                &headers(&[("Accept-Language", "en")]),
+            )
+            .expect("304 serve once");
+        assert_eq!(out.body, b"en");
+        assert!(matches!(
+            cache.lookup_for_request(url, NOW + 31, &headers(&[("Accept-Language", "en")])),
+            CacheLookup::Miss
+        ));
+        // Authorized requests see only section 3.5 variants,
+        // per selecting tuple.
+        let auth_url = "https://e.com/auth-vary";
+        assert!(cache.store_for_request(
+            auth_url,
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=600, public"),
+                ("Vary", "Accept-Language")
+            ]),
+            b"pub-en",
+            NOW,
+            true,
+            &headers(&[("Accept-Language", "en")]),
+        ));
+        assert!(vary_store(
+            &mut cache,
+            auth_url,
+            "Accept-Language",
+            b"fr",
+            NOW,
+            &[("Accept-Language", "fr")]
+        ));
+        match cache.decide_for_request(
+            auth_url,
+            NOW + 1,
+            CacheMode::OnlyIfCached,
+            &directives,
+            true,
+            &headers(&[("Accept-Language", "en")]),
+        ) {
+            CacheDecision::Serve { entry, .. } => assert_eq!(entry.body, b"pub-en"),
+            other => panic!("expected authorized serve, got {other:?}"),
+        }
+        assert!(matches!(
+            cache.decide_for_request(
+                auth_url,
+                NOW + 1,
+                CacheMode::OnlyIfCached,
+                &directives,
+                true,
+                &headers(&[("Accept-Language", "fr")]),
+            ),
+            CacheDecision::OnlyIfCachedMiss
+        ));
+        // HEAD updates only its variant; HEAD no-store removes
+        // only its variant.
+        assert!(cache.head_update_for_request(
+            auth_url,
+            200,
+            &headers(&[("Cache-Control", "max-age=0"), ("ETag", "\"e\"")]),
+            NOW + 2,
+            &headers(&[("Accept-Language", "fr")]),
+        ));
+        assert!(matches!(
+            cache.lookup_for_request(auth_url, NOW + 3, &headers(&[("Accept-Language", "fr")])),
+            CacheLookup::Stale(_)
+        ));
+        assert_eq!(
+            fresh_body(&mut cache, auth_url, NOW + 3, &[("Accept-Language", "en")]),
+            b"pub-en"
+        );
+    }
+
+    #[test]
+    fn cache_age_synthesized_on_serve() {
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        // Origin Age: 100 with max-age 600: fresh for 500s of
+        // resident time, and served Age grows from 100.
+        assert!(cache.store(
+            "https://e.com/age",
+            200,
+            &headers(&[("Cache-Control", "max-age=600"), ("Age", "100")]),
+            b"x",
+            NOW,
+            false
+        ));
+        match cache.lookup("https://e.com/age", NOW + 30) {
+            CacheLookup::Fresh(e) => assert_eq!(e.header("age"), Some("130")),
+            other => panic!("{other:?}"),
+        }
+        // No stored Age: synthesized from resident time alone,
+        // exactly one Age line, stored entry unmutated (a later
+        // lookup reports the later age, not a replay).
+        assert!(cache.store(
+            "https://e.com/age2",
+            200,
+            &headers(&[("Cache-Control", "max-age=600")]),
+            b"x",
+            NOW,
+            false
+        ));
+        for (at, want) in [(NOW, "0"), (NOW + 45, "45"), (NOW + 90, "90")] {
+            match cache.lookup("https://e.com/age2", at) {
+                CacheLookup::Fresh(e) => {
+                    assert_eq!(e.header("age"), Some(want));
+                    assert_eq!(
+                        e.headers
+                            .iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("age"))
+                            .count(),
+                        1
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Stale serves and 304 reuse carry Age too; a 304 with
+        // its own Age re-bases the synthesized value.
+        assert!(cache.store(
+            "https://e.com/age3",
+            200,
+            &headers(&[("Cache-Control", "max-age=10"), ("ETag", "\"e\"")]),
+            b"x",
+            NOW,
+            false
+        ));
+        match cache.lookup("https://e.com/age3", NOW + 70) {
+            CacheLookup::Stale(e) => assert_eq!(e.header("age"), Some("70")),
+            other => panic!("{other:?}"),
+        }
+        let out = cache
+            .revalidated(
+                "https://e.com/age3",
+                &headers(&[("Cache-Control", "max-age=600"), ("Age", "5")]),
+                NOW + 70,
+            )
+            .expect("304");
+        assert_eq!(out.header("age"), Some("5"));
+        match cache.lookup("https://e.com/age3", NOW + 100) {
+            CacheLookup::Fresh(e) => assert_eq!(e.header("age"), Some("35")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_vary_disk_roundtrip_and_tamper() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-cache-vary-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://e.com/lang";
+        {
+            let mut cache = HttpCache::default();
+            cache.open_disk(&dir).unwrap();
+            assert!(vary_store(
+                &mut cache,
+                url,
+                "Accept-Language",
+                b"en",
+                NOW,
+                &[("Accept-Language", "en")]
+            ));
+            assert!(vary_store(
+                &mut cache,
+                url,
+                "Accept-Language",
+                b"fr",
+                NOW,
+                &[("Accept-Language", "fr")]
+            ));
+            assert!(cache.store(
+                "https://e.com/plain",
+                200,
+                &headers(&[("Cache-Control", "max-age=600")]),
+                b"plain",
+                NOW,
+                false
+            ));
+            assert_eq!(cache.len(), 3);
+        }
+        // Three distinct files; variants survive a reopen and
+        // still select by language.
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(files, 3);
+        let mut reopened = HttpCache::default();
+        assert_eq!(reopened.open_disk(&dir).unwrap(), 3);
+        assert_eq!(
+            fresh_body(&mut reopened, url, NOW + 1, &[("Accept-Language", "en")]),
+            b"en"
+        );
+        assert_eq!(
+            fresh_body(&mut reopened, url, NOW + 1, &[("Accept-Language", "fr")]),
+            b"fr"
+        );
+        // Invalidating removes every variant file.
+        reopened.invalidate(url);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A crafted entry whose recorded secondary key does not
+        // match its stored Vary header does not decode; neither
+        // does one keyed by a credential field or with
+        // trailing junk.
+        let mut entry = match reopened.lookup("https://e.com/plain", NOW + 1) {
+            CacheLookup::Fresh(e) => e,
+            other => panic!("{other:?}"),
+        };
+        entry
+            .headers
+            .push(("Vary".into(), "Accept-Language".into()));
+        assert!(decode_entry(&encode_entry(&entry)).is_none());
+        entry.vary_fields = vec!["accept-language".into()];
+        entry.vary_values = vec![Some("en".into())];
+        assert!(decode_entry(&encode_entry(&entry)).is_some());
+        entry.vary_fields = vec!["cookie".into()];
+        entry
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("vary"));
+        entry.headers.push(("Vary".into(), "Cookie".into()));
+        assert!(decode_entry(&encode_entry(&entry)).is_none());
+        let mut bytes = encode_entry(&entry);
+        bytes.push(0);
+        assert!(decode_entry(&bytes).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

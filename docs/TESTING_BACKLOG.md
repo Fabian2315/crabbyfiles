@@ -5745,3 +5745,19 @@ app, the testing still owed before the app can be called done.
       decisions wired into the live fetch path on
       Windows/macOS/Linux, and Roshan's real-Windows Browser
       TLS ROOT-store retest (not claimed by this bundle).
+
+## Browser multi-variant Vary cache + Age synthesis (2026-12-22, chief/0941-lane2)
+- [x] Offline tests (chief/0941-lane2): `cargo test
+      -p crabby-browser --offline -j2 --lib netstate::`
+      38 passed (6 new Vary/Age tests); full
+      `crabby-browser --lib` 821 passed, 0 failed
+      (815 base + 6).
+- [ ] Real-server proof owed: a live origin serving
+      `Vary: Accept-Language` / `Vary: Accept` variants and
+      `Vary: *` / `Vary: Cookie` refusals through the GUI
+      fetch path (offline model + engine wiring only here).
+- [ ] Real-Windows/macOS proof of the whole network path,
+      incl. Roshan's Browser TLS ROOT-store retest (still
+      owed, not claimed by this bundle).
+- [ ] Light/Dark/Glass screenshots: no UI change in this
+      bundle (cache behavior only), nothing owed.
