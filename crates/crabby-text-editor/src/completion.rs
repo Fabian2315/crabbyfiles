@@ -256,6 +256,24 @@ pub fn score_match(prefix: &str, label: &str) -> Option<i64> {
     if label == prefix {
         return Some(1_000_000);
     }
+    // Bounded work: candidate labels are capped at
+    // MAX_LABEL_CHARS, so a prefix far longer than any label
+    // can only exact/prefix-match. Collecting a hostile
+    // 1M-char prefix per candidate was quadratic allocation.
+    if prefix.chars().take(513).count() > 512 {
+        return if label.starts_with(prefix) {
+            Some(900_000 - 200)
+        } else {
+            None
+        };
+    }
+    if label.chars().take(513).count() > 512 {
+        return if label.starts_with(prefix) {
+            Some(900_000 - 200)
+        } else {
+            None
+        };
+    }
     let label_chars: Vec<char> = label.chars().collect();
     let prefix_chars: Vec<char> = prefix.chars().collect();
     if prefix_chars.len() > label_chars.len() * 2 {
@@ -342,10 +360,36 @@ pub fn complete(
     }
     for cand in extra.iter().take(MAX_CANDIDATES) {
         if !cand.label.is_empty() {
-            by_label.insert(cand.label.clone(), cand.clone());
+            // Caller-supplied fields are hostile-sized until
+            // capped: label/insert/detail bounds match what
+            // Candidate::new and the UI can display.
+            let cap_bytes = |text: &str, cap: usize| -> String {
+                if text.len() <= cap {
+                    return text.to_string();
+                }
+                let mut end = cap;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text[..end].to_string()
+            };
+            let capped = Candidate {
+                label: cand.label.chars().take(MAX_LABEL_CHARS).collect(),
+                kind: cand.kind,
+                insert_text: cap_bytes(&cand.insert_text, 4096),
+                detail: cap_bytes(&cand.detail, 512),
+            };
+            by_label.insert(capped.label.clone(), capped);
         }
     }
     report.considered = by_label.len();
+    // Every label in play is at most MAX_LABEL_CHARS, so a
+    // longer typed prefix matches nothing (the exact word is
+    // excluded anyway); skip scoring entirely instead of
+    // rescanning the prefix per candidate.
+    if report.prefix_len > MAX_LABEL_CHARS {
+        return (Vec::new(), report);
+    }
     let mut items: Vec<CompletionItem> = Vec::new();
     for cand in by_label.into_values() {
         if cand.label == prefix {
@@ -440,58 +484,106 @@ impl Signature {
     /// split on top-level commas (nested `()<>[]` respected).
     /// `None` if there's no parenthesised parameter list.
     pub fn parse(label: &str) -> Option<Signature> {
-        let open = label.find('(')?;
-        let mut depth = 0i32;
-        let mut close = None;
-        let mut prev = '\0';
-        for (i, c) in label.char_indices().skip_while(|(i, _)| *i < open) {
-            if c == '>' && prev == '-' {
-                prev = c;
-                continue; // arrow, not a generic close
-            }
-            prev = c;
-            match c {
-                '(' | '[' | '<' => depth += 1,
-                ')' | ']' | '>' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let close = close?;
-        let inner = &label[open + 1..close];
-        let mut params = Vec::new();
-        if !inner.trim().is_empty() {
-            let mut depth = 0i32;
-            let mut start = 0usize;
-            let mut parts: Vec<&str> = Vec::new();
+        // Bracket-kind stack with string awareness: a `)`
+        // inside a string default or a mismatched `]` used to
+        // close the list early and silently drop the remaining
+        // params. Param collection stops at MAX_PARAMS (the
+        // parts Vec was materialised whole first) and param
+        // labels are capped like the signature label.
+        fn scan(text: &str, from: usize) -> Option<(usize, Vec<(usize, usize)>)> {
+            // Returns (close byte idx, top-level comma spans
+            // of the inner text) for the '(' at `from`.
+            let mut stack: Vec<char> = Vec::new();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            let mut part_start = from + 1;
+            let mut in_str: Option<char> = None;
+            let mut escaped = false;
             let mut prev = '\0';
-            for (i, c) in inner.char_indices() {
-                if c == '>' && prev == '-' {
+            for (i, c) in text.char_indices().skip_while(|(i, _)| *i < from) {
+                if let Some(q) = in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == q {
+                        in_str = None;
+                    }
                     prev = c;
                     continue;
                 }
+                if c == '"' || c == '\'' {
+                    // A lone apostrophe in a lifetime (`&'a T`)
+                    // is not a string opener: only treat ' as a
+                    // quote when a closing ' exists on the line
+                    // before any comma/bracket at this level.
+                    if c == '"' {
+                        in_str = Some(c);
+                    } else {
+                        let rest = &text[i + 1..];
+                        let closes = rest
+                            .chars()
+                            .take_while(|&ch| {
+                                !matches!(ch, ',' | '(' | ')' | '[' | ']' | '<' | '>')
+                            })
+                            .any(|ch| ch == '\'');
+                        if closes {
+                            in_str = Some(c);
+                        }
+                    }
+                    prev = c;
+                    continue;
+                }
+                if c == '>' && prev == '-' {
+                    prev = c;
+                    continue; // arrow, not a generic close
+                }
                 prev = c;
                 match c {
-                    '(' | '[' | '<' | '{' => depth += 1,
-                    ')' | ']' | '>' | '}' => depth -= 1,
-                    ',' if depth == 0 => {
-                        parts.push(&inner[start..i]);
-                        start = i + 1;
+                    '(' | '[' | '<' | '{' => {
+                        if stack.len() >= 256 {
+                            return None;
+                        }
+                        stack.push(match c {
+                            '(' => ')',
+                            '[' => ']',
+                            '<' => '>',
+                            _ => '}',
+                        });
+                    }
+                    ')' | ']' | '>' | '}' => {
+                        if stack.last() != Some(&c) {
+                            return None;
+                        }
+                        stack.pop();
+                        if stack.is_empty() {
+                            if c != ')' {
+                                return None;
+                            }
+                            spans.push((part_start, i));
+                            return Some((i, spans));
+                        }
+                    }
+                    ',' if stack.len() == 1 => {
+                        if spans.len() < MAX_PARAMS {
+                            spans.push((part_start, i));
+                        }
+                        part_start = i + 1;
                     }
                     _ => {}
                 }
             }
-            parts.push(&inner[start..]);
-            for part in parts.into_iter().take(MAX_PARAMS) {
-                let label = part.trim().to_string();
-                if !label.is_empty() {
+            None
+        }
+        let open = label.find('(')?;
+        let (close, spans) = scan(label, open)?;
+        let inner = &label[open + 1..close];
+        let mut params = Vec::new();
+        if !inner.trim().is_empty() {
+            for (a, b) in spans.into_iter().take(MAX_PARAMS) {
+                let part = label[a..b].trim();
+                if !part.is_empty() {
                     params.push(Param {
-                        label,
+                        label: part.chars().take(512).collect(),
                         documentation: String::new(),
                     });
                 }
@@ -721,5 +813,40 @@ mod tests {
         assert!(items.len() <= 10);
         let long_label = "x".repeat(10_000);
         assert!(score_match("x", &long_label).is_some());
+    }
+    #[test]
+    fn proof4_huge_prefix_and_hostile_extra_candidates() {
+        let prefix = "a".repeat(100_000);
+        assert_eq!(score_match(&prefix, "apple"), None);
+        let text = format!("apple apply {}", "a".repeat(100_000));
+        let (items, report) = complete(&text, text.len(), &[], 10);
+        assert!(items.is_empty());
+        assert_eq!(report.prefix_len, 100_000);
+        // Caller-supplied candidate with unbounded fields is capped.
+        let hostile = Candidate {
+            label: "zebra".into(),
+            kind: CandidateKind::Word,
+            insert_text: "x".repeat(1_000_000),
+            detail: "y".repeat(1_000_000),
+        };
+        let (items, _) = complete("zeb", 3, &[hostile], 10);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].insert_text.len() <= 4096);
+        assert!(items[0].detail.len() <= 512);
+    }
+
+    #[test]
+    fn proof10_signature_parse_caps_and_bracket_honesty() {
+        // Param labels were cloned uncapped; a ')' inside a
+        // string closed the list early, silently dropping the
+        // remaining params; mismatched ']' closed it too.
+        let sig = Signature::parse(&format!("f({})", "a".repeat(100_000))).unwrap();
+        assert!(sig.params[0].label.chars().count() <= 512);
+        let sig = Signature::parse("f(a=\")\", b)").unwrap();
+        assert_eq!(sig.params.len(), 2, "{sig:?}");
+        assert!(Signature::parse("f(a], b)").is_none());
+        let many = format!("f({}a)", "a,".repeat(100_000));
+        let sig = Signature::parse(&many).unwrap();
+        assert!(sig.params.len() <= MAX_PARAMS);
     }
 }

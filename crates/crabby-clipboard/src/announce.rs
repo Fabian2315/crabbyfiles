@@ -25,7 +25,7 @@
 //! when. No audio, no platform calls, no state beyond the
 //! queue the caller owns.
 
-use crate::model::Entry;
+use crate::model::{looks_sensitive, Entry};
 
 /// Events retained in one planning pass.
 pub const MAX_ANNOUNCE_EVENTS: usize = 512;
@@ -187,7 +187,11 @@ impl AnnounceEvent {
 /// every caller-supplied label/title/message and to entry
 /// previews before they can reach a live region.
 pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut cleaned = String::with_capacity(text.len().min(1024));
+    let mut cleaned_chars = 0usize;
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
         let spoofing = c.is_control()
@@ -199,13 +203,15 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
         if spoofing || c.is_whitespace() {
             if !last_space {
                 cleaned.push(' ');
+                cleaned_chars += 1;
                 last_space = true;
             }
         } else {
             cleaned.push(c);
+            cleaned_chars += 1;
             last_space = false;
         }
-        if cleaned.chars().count() > max_chars.saturating_add(64) {
+        if cleaned_chars > max_chars.saturating_add(64) {
             break;
         }
     }
@@ -239,6 +245,36 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Caller-supplied strings (error messages, window
+/// titles, transform/setting/widget names) are spoken
+/// verbatim only when they do not look sensitive and
+/// carry no email address: an error like "sync failed
+/// for alice@example.com token …" must not be read
+/// aloud or land in a live-region log. Sensitive-looking
+/// strings collapse to a generic label.
+fn spoken_caller_string(text: &str, max_chars: usize, generic: &str) -> String {
+    if looks_sensitive(text) || contains_email_shape(text) {
+        return generic.to_string();
+    }
+    sanitize_spoken(text, max_chars)
+}
+
+fn contains_email_shape(text: &str) -> bool {
+    text.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@');
+        match token.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && domain.contains('.')
+                    && domain.rsplit_once('.').is_some_and(|(_, tld)| {
+                        tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                    })
+            }
+            None => false,
+        }
+    })
+}
+
 fn entry_label(entry: &Entry, verbosity: Verbosity) -> String {
     if entry.is_sensitive() {
         return "a sensitive entry".to_string();
@@ -246,6 +282,12 @@ fn entry_label(entry: &Entry, verbosity: Verbosity) -> String {
     match verbosity {
         Verbosity::Terse => format!("a {} entry", entry.kind.label().to_lowercase()),
         Verbosity::Standard | Verbosity::Verbose => {
+            // A non-sensitive preview can still be
+            // personal data (an email address is a normal
+            // clipboard entry); speak the kind only.
+            if contains_email_shape(&entry.preview()) {
+                return format!("a {} entry", entry.kind.label().to_lowercase());
+            }
             let preview = sanitize_spoken(&entry.preview(), 60);
             if preview.is_empty() {
                 format!("a {} entry", entry.kind.label().to_lowercase())
@@ -311,7 +353,7 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
             n => format!("{n} matching entries"),
         },
         AnnounceEvent::TransformApplied { label } => {
-            format!("Applied {}", sanitize_spoken(label, 60))
+            format!("Applied {}", spoken_caller_string(label, 60, "a transform"))
         }
         AnnounceEvent::Exported { count } => {
             format!("Exported {}", plural(*count, "entry", "entries"))
@@ -330,11 +372,11 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
         AnnounceEvent::SettingToggled { surface, name, on } => format!(
             "{}: {} {}",
             surface.label(),
-            sanitize_spoken(name, 60),
+            spoken_caller_string(name, 60, "a setting"),
             if *on { "on" } else { "off" }
         ),
         AnnounceEvent::WidgetUpdated { name } => {
-            format!("{} widget updated", sanitize_spoken(name, 60))
+            format!("{} widget updated", spoken_caller_string(name, 60, "a"))
         }
         AnnounceEvent::Locked => "Screen locked".to_string(),
         AnnounceEvent::Unlocked => "Screen unlocked".to_string(),
@@ -347,15 +389,15 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
             None => "Sign-in failed".to_string(),
         },
         AnnounceEvent::WindowFocused { title } => {
-            format!("{} window", sanitize_spoken(title, 80))
+            format!("{} window", spoken_caller_string(title, 80, "a"))
         }
         AnnounceEvent::WindowClosed { title } => {
-            format!("Closed {} window", sanitize_spoken(title, 80))
+            format!("Closed {} window", spoken_caller_string(title, 80, "a"))
         }
         AnnounceEvent::Error { surface, message } => format!(
             "{} error: {}",
             surface.label(),
-            sanitize_spoken(message, 160)
+            spoken_caller_string(message, 160, "an error occurred")
         ),
     };
     let text = if repeat > 1 {
@@ -440,7 +482,24 @@ impl Default for AnnounceConfig {
 ///   queue stays bounded; the newest are kept verbatim.
 pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> AnnouncementPlan {
     let truncated = events.len().saturating_sub(MAX_ANNOUNCE_EVENTS);
-    let mut sorted: Vec<&TimedEvent> = events.iter().take(MAX_ANNOUNCE_EVENTS).collect();
+    // Assertive events are never dropped: selection for
+    // the cap is by priority first, so a safety event
+    // after 512 polite ones still plans. Polite events
+    // fill the remaining slots in input order.
+    let mut sorted: Vec<&TimedEvent> = Vec::with_capacity(events.len().min(MAX_ANNOUNCE_EVENTS));
+    for timed in events {
+        if timed.event.priority() == Priority::Assertive && sorted.len() < MAX_ANNOUNCE_EVENTS {
+            sorted.push(timed);
+        }
+    }
+    for timed in events {
+        if sorted.len() >= MAX_ANNOUNCE_EVENTS {
+            break;
+        }
+        if timed.event.priority() != Priority::Assertive {
+            sorted.push(timed);
+        }
+    }
     sorted.sort_by_key(|e| e.at_ms);
 
     // Coalesce consecutive polite events sharing a key.
@@ -480,7 +539,10 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
         .count();
     let mut dropped_polite = 0usize;
     let mut summary_at: Option<i64> = None;
-    if polite_total > config.max_polite && config.max_polite > 0 {
+    // `max_polite: 0` means no polite announcement passes
+    // verbatim — all collapse into the summary. It must
+    // not disable rate limiting.
+    if polite_total > config.max_polite {
         let excess = polite_total - config.max_polite;
         let mut seen_polite = 0usize;
         let mut kept: Vec<Group> = Vec::with_capacity(groups.len());
@@ -566,28 +628,35 @@ pub struct FocusAudit {
 }
 
 pub fn audit_focus_order(labels: &[&str]) -> FocusAudit {
-    let bounded = &labels[..labels.len().min(MAX_ANNOUNCE_EVENTS)];
+    // Every label is examined: stopping at a window and
+    // reporting `ok` would bless empty/duplicate stops
+    // beyond it. Reported lists are capped, the verdict
+    // is not.
     let mut empty_labels = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut duplicate_labels: Vec<String> = Vec::new();
-    for (i, label) in bounded.iter().enumerate() {
+    let mut any_empty = false;
+    let mut any_duplicate = false;
+    for (i, label) in labels.iter().enumerate() {
         let clean = sanitize_spoken(label, MAX_ANNOUNCE_CHARS);
         if clean.is_empty() {
-            empty_labels.push(i);
+            any_empty = true;
+            if empty_labels.len() < MAX_ANNOUNCE_EVENTS {
+                empty_labels.push(i);
+            }
             continue;
         }
         let key = clean.to_lowercase();
-        if seen.contains(&key) {
-            if !duplicate_labels.contains(&clean) {
+        if !seen.insert(key) {
+            any_duplicate = true;
+            if duplicate_labels.len() < MAX_ANNOUNCE_EVENTS && !duplicate_labels.contains(&clean) {
                 duplicate_labels.push(clean);
             }
-        } else {
-            seen.push(key);
         }
     }
     FocusAudit {
-        stops: bounded.len(),
-        ok: empty_labels.is_empty() && duplicate_labels.is_empty(),
+        stops: labels.len(),
+        ok: !any_empty && !any_duplicate,
         empty_labels,
         duplicate_labels,
     }

@@ -29,6 +29,119 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+
+## Search clipboard store refresh owed (2026-12-22 08:41 EST, chief/0841-lane5)
+- [ ] Real-host proof: run the overlay with
+      `--clipboard-store` against a store the Crabby
+      Clipboard app is actively writing on Linux, Windows,
+      and macOS; copy new entries, delete entries, delete
+      the store, and corrupt the primary, confirming the
+      overlay refreshes/clears/recovers with honest notes
+      and no restart. Offline chief0841 tests cover the
+      transitions against fixture store files (refresh,
+      appear, delete, unreadable-keep-last-good without a
+      re-read loop, backup recovery labelling, sensitive
+      exclusion on refresh, same-size atomic-rename on
+      Unix); Windows/macOS stamp identity (creation time /
+      inode) and live-writer races are unproven on hardware.
+- [ ] Canonical default clipboard store location shared by
+      Clipboard/Search/shell (still opt-in via
+      `--clipboard-store` only).
+
+## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
+- [ ] Real-corpus proof: verify against producer manifests from
+      real downloads (Debian MD5SUMS/SHA256SUMS/SHA512SUMS,
+      Ubuntu SHA256SUMS + .gpg-adjacent sidecars, an SFV from a
+      Windows tool, BSD `shasum -a 512` output from macOS) and
+      cross-check Crabby-written MD5/SHA1/SHA512/SFV manifests
+      with GNU `md5sum -c` / `sha1sum -c` / `sha512sum -c`.
+      Offline chief0411 tests cover known vectors, mixed/BSD/
+      SFV/sidecar parsing, hostile lines, and weak accounting
+      on Linux only. SHA-224/BLAKE2 (2026-12-22, chief lane 1):
+      also cross-check a GNU `b2sum`-produced `B2SUMS` and
+      `sha224sum` output against Crabby verify, and Crabby-built
+      BLAKE2/SHA-224 manifests against `b2sum -c`/`sha224sum -c`;
+      offline tests cover FIPS/RFC vectors, hint disambiguation
+      (incl. hint/length disagreement and unnamed SHA-2
+      default), BSD tags, and sidecars on Linux only.
+- [ ] Live-UI proof: weak-clean status line in Light/Dark/Glass
+      and a selected `.sfv`/`.md5` sidecar verify from the
+      Explorer menu on real Windows/macOS.
+## Files folder customization owed (2026-12-22 05:11 EST, chief/0511-lane1b)
+- [ ] Real-Windows proof: desktop.ini written by Crabby
+      honored by Explorer (display name/icon/tooltip, folder
+      read-only bit + hidden/system attributes), and
+      Explorer-written UTF-16 desktop.ini with resource-string
+      names read back; Dolphin .directory round-trip on KDE.
+      Offline chief0511 tests cover parse/merge/write,
+      hostile truncation/mutation, symlink refusal, and the
+      agent verb on Linux.
+- [ ] GUI wiring proof: listing display names/icons and a
+      Properties > Customize surface (Light/Dark/Glass),
+      including escaping/UNC/env-var icon gating for
+      untrusted folders.
+## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
+- [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
+      `Disabled` toggle on a real Mac (plutil-written and
+      installer-written agents, launchd honouring the rewritten
+      file at next login), and `.lnk` target resolution against
+      Explorer-written Startup shortcuts on real Windows (local,
+      UNC/mapped-drive, environment-block, relative-only).
+      Offline: startup/startup_binary tests incl. a Python
+      plistlib interop fixture and truncation/mutation sweeps.
+- [ ] Producer corpus: `.lnk` files from third-party installers
+      (property-store / tracker / shim extra blocks in the wild)
+      and binary plists from `plutil`/Xcode, checked in as
+      fixtures if licensing allows.
+
+## Files atomic Replace / merge undo owed (2026-12-22 01:11 EST, chief/0111-lane1)
+- [ ] Real-host proof: Replace staging/undo/redo on Windows
+      (case-insensitive volume name spellings, folder onto
+      junction/link, read-only destination trees) and macOS
+      (case-insensitive APFS, symlink replace), cross-volume
+      replace move with rollback, and large-tree merge
+      rollback cost/cancel behaviour on real hardware. Offline
+      chief0111 tests cover the model on Linux (sequential +
+      parallel queue, merge extras, partial-failure rollback,
+      tampered stash, symlink/hardlink children).
+- [ ] Stash lifecycle: `.crabby-replaced-*` retention/GC policy
+      when undo history is dropped or the app restarts
+      (replace/merge actions are not journaled yet), and
+      merge folder mode/mtime restoration on undo.
+
+## Files name-audit normalization collisions owed (2026-12-22 06:11 EST, chief/0611-lane1b)
+- [ ] Real-host proof: NFC/NFD sibling pair and safe-rename
+      fix-all on a real APFS volume (pair cannot be created
+      there, so verify the audit of a Linux-created tree copied
+      over, plus rename-onto-NFD-twin refusal in the dialog),
+      and on NTFS (pair coexists; audit must still flag it as
+      a portability issue without claiming NTFS merges it).
+      Offline chief0611 tests cover the model on Linux
+      (NFC/NFD, combining order, Hangul jamo, sigma/micro/
+      long-s/Kelvin folds, sharp-s non-merge, suggestion and
+      fix-row avoidance, both-equivalence dedupe).
+
+## Files compare/duplicates depth owed (2026-12-21 23:41 EST, chief/2341-lane1, #826)
+- [ ] Real-host proof: rename detection and unreadable-folder
+      partial-scan refusal on Windows/macOS (case-insensitive
+      volumes, ACL-denied folders), sparse-file duplicate scan
+      on NTFS/APFS, and large-tree rename-candidate hashing
+      cost on real hardware. Offline chief2341 tests cover the
+      model; permission fixtures self-skip under privileged
+      runners.
+
+## Chief lane 1 search depth owed (2026-12-21 21:41 EST)
+
+- [ ] Explorer search query/ranking/freshness depth (negation of
+  every term kind, negated content, Unicode case folding, query
+  caps, iterative wildcard, OR/dedup ranking, future-mtime
+  recency, SearchIndex refresh_tree, junk-toggle prune): model and
+  hostile tests are in `crates/core/src/search.rs` +
+  `crates/core/src/index.rs`; still owed a real Windows/macOS pass
+  for Unicode case folding against NTFS/APFS filename casing and
+  a GUI pass that invalid-operator queries (`content:`, `ext:`)
+  read as "no results" rather than a broken search box while typing.
+
 ## Chief 22:11 EST cycle owed (2026-12-17 night)
 
 - [x] crabby-agent catalog recount: stale pins (bus 422, ttev
@@ -99,11 +212,93 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer PDF info dictionary (2026-12-22, chief lane 1)
+- [ ] Real-producer corpus: PDFs from Acrobat/Chrome/LibreOffice/
+      qpdf (xref streams, object streams, linearized, hybrid)
+      read/edit/strip, then re-opened in a strict reader;
+      Ghostscript 10.02 + poppler pdfinfo verified 2026-12-22,
+      rest still owed
+- [ ] Signed/encrypted real files: refusal wording in Properties
+      dialog; `/ByteRange` text inside a content stream false-
+      positive check
+- [ ] Properties dialog PDF Details tab Light/Dark/Glass +
+      real-Windows/Mac proof; agent `files.properties` on a real
+      profile
+
+## Explorer file-operations safety (2026-12-20, chief lane1)
+- [ ] Real-Windows/macOS proof: parallel copy/move replace over
+      destination symlinks and junctions, staged-replace restore
+      after a cross-device failure, batch-rename rollback when a
+      final name is claimed mid-batch, 255-byte unique-name and
+      rename-suffix truncation on NTFS/APFS (unit evidence only)
+- [ ] Real-volume proof: copy/move into own subfolder via
+      symlinked/junctioned destination parents on Windows/macOS,
+      trash restore into a destination inside the payload
+- [ ] Large-tree proof: parallel expansion depth/cycle bound and
+      trash payload-size entry bound on a 100k-entry tree
+      (latency + memory), prune revalidation against a trash
+      mutated between plan and apply
+
+## Explorer session/tab restore + history (2026-12-21, chief lane1)
+- [ ] Real-Windows proof: session v2 restore (locked tabs,
+      per-tab scroll/selection/sort/group) after clean exit and
+      after kill, dead-folder history pruning with mapped/
+      unmapped drives, Notepad BOM/CRLF hand-edited session,
+      non-UTF8 session preserved as .corrupt-backup (unit
+      evidence only so far)
+- [ ] Live-UI proof: locked tab close refusal status and
+      navigate-away-opens-new-tab, restored scroll position
+      clamping in a huge folder, Light/Dark/Glass tab strip
+      with pinned+locked tabs (no lock toggle UI yet — locked
+      state currently arrives via session restore only)
+- [ ] Multi-window proof: two Explorer windows saving sessions
+      concurrently (atomic rename, last writer wins by design)
+
+## Explorer operation journal/recovery (2026-12-19, chief lane next12)
+- [ ] Real-crash proof: kill/power-loss mid batch-rename and
+      mid transfer on real Windows/macOS/Linux volumes, then
+      rollback and roll-forward from the journal dialog
+      (headless/unit evidence only so far)
+- [ ] Real-Windows/macOS proof: journal undo of trash/copy
+      against OS Recycle Bin/Trash locations, case-only and
+      cycle batch renames on case-insensitive volumes,
+      non-UTF8 names in journal paths on Windows (lossy by
+      design, manual-review surface)
+- [ ] Screen-reader proof: journal dialog rows, buttons, and
+      actions under AT-SPI/UIA/NSAccessibility (headless tree
+      only so far)
+- [ ] Large-journal proof: 200-transaction prune, 10k-step
+      batch write-ahead save latency, recovery probing over
+      network/unmounted paths (Unknown verdicts)
+
 ## Chief lane
 
 ### Explorer (chief)
 
+- [ ] Explorer compare/name-audit (next10): real-volume sync
+      (FAT/exFAT mtime granularity, network share), mirror
+      delete + verify-copies on a real failing volume,
+      screen-reader pass (NVDA/VoiceOver/Orca) over both
+      dialogs, name-audit fix-all opened in real Windows
+      Explorer/Finder, ISO/cpio/deb extraction against
+      third-party-produced images (VM/headless + unit evidence
+      only so far)
+
 - [ ] Standard end gate for the completed app
+- [ ] Explorer depth (next9): real Windows/macOS clipboard and
+      drag interop with Explorer/Finder (inspector formats,
+      keyboard-drag drop), real Recycle Bin / Finder Trash
+      behavior vs the freedesktop trash browser, screen-reader
+      pass (NVDA/VoiceOver/Orca) over properties Metadata tab,
+      trash, transfer queue, clipboard inspector and keyboard
+      drag, tag edits opened in real media players/photo apps,
+      transfer-queue retry against a real failing volume
+      (VM/headless + unit evidence only so far)
+- [ ] Index/cache + saved-search managers (next8): real-profile
+      cancel/rebuild timing on Roshan's large tree, screen-reader
+      pass over both dialogs, `.search-ms`/`.savedSearch` exports
+      opened by real Windows Explorer / macOS Finder (VM/unit
+      evidence only so far)
 - [ ] Real-Windows proof: OLE drag-out, NTFS ACL read/apply incl.
       special-permissions editor (landed, windows-gnu
       compile-checked, model/UI unit-tested, Linux-VM
@@ -206,6 +401,14 @@ app, the testing still owed before the app can be called done.
 - [ ] Real IMAP/SMTP server interop (IDLE, APPEND, expunge,
       CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
       PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN)
+- [ ] Real POP3 server interop for `src/pop3.rs`
+      (2026-12-22): implicit-TLS and STLS against a real
+      server, APOP/SASL variants per provider, UIDL
+      stability across sessions, delete-after-download
+      commit on QUIT vs disconnect, oversized-message
+      drain; POP3 account kind + setup GUI wiring owed
+      before any of this is user-reachable. VM proof:
+      mock-stream unit tests only.
 - [ ] OAuth sign-in with a real provider account (client ID owed)
 - [ ] PGP/Sieve if implemented; multi-folder sync against a
       second client on the same account
@@ -235,6 +438,209 @@ app, the testing still owed before the app can be called done.
       with real grants (mail_registry pins it in-process);
       manifest long_description/associations confirmed by
       owner before any store submission or OS registration
+- [ ] Mail Leap-23 live proof: real JMAP provider account
+      (session discovery incl. redirect, Bearer and Basic
+      app-password sign-in, Mailbox/Email initial sync past
+      the 200-per-mailbox cap, Email/changes incremental +
+      destroyed handling, EmailSubmission send filed into
+      Sent, attachment blob download, submission-refused
+      provider keeps mail queued); reading-pane safety
+      banner + accounts quota strip on real Windows/macOS;
+      es/fr/de safety/quota/JMAP strings reviewed by a
+      native speaker. VM proof: scripted-transport tests
+      only, Light/Dark/Glass screenshots for the JMAP
+      dialog and safety banner. (JMAP local
+      flag/move/delete push, mailbox-deletion pruning,
+      push/EventSource, vacation GUI and JMAP quota fetch
+      landed in Leap-24; live proof for them is the next
+      item.)
+- [ ] Mail JIS X 0213 owed proof (2026-12-22, chief lane 3):
+      offline unit tests cover ISO-2022-JP-3/2004 O/P/Q
+      states, EUC-JISX0213/2004, Shift_JISX0213/2004,
+      2000/2004 revision split, two-scalar sequences, and
+      hostile resync; tables generated by enumerating every
+      ku/ten pair against a reference codec and the
+      Shift_JIS lead/trail formula verified exhaustively
+      against it. Still owed a real Japanese mailbox corpus
+      (ISO-2022-JP-2004 / Shift_JIS-2004 .eml from a real
+      client) and the Mail real-Windows launch retest.
+- [ ] Mail ISO-2022-CN owed proof (2026-12-22, chief lane 3):
+      offline unit tests cover GB2312/CNS planes 1-7 state
+      machine, single-shifts, hostile resync; still owed a real
+      ISO-2022-CN mailbox corpus (Thunderbird/Apple Mail produced
+      .eml) and ISO-IR-165 mapping if a corpus ever shows it.
+- [ ] Mail Leap-24 live proof: real JMAP provider account
+      for Email/set edit push (flag/move/destroy incl.
+      another-client conflict and stateMismatch race),
+      mailbox deletion on another client pruning locally,
+      Quota/get values against the provider's own UI,
+      VacationResponse get/set round trip, EventSource
+      push delivery + reconnect, initial sync paging past
+      200/mailbox with cancel/resume, submission retry
+      after a lost response (no duplicate draft/send);
+      vacation dialog + sync progress/cancel on real
+      Windows/macOS; es/fr/de vacation strings reviewed
+      by a native speaker. VM proof: scripted-transport
+      tests only, Light/Dark/Glass screenshots for the
+      vacation dialog and accounts panel.
+- [ ] Calendar Leap-24 live proof: timeline drag
+      move/resize on real Windows/macOS (pointer capture,
+      high-DPI), drag of a Microsoft-mapped event replaying
+      through the pending-write queue against a real
+      account. VM proof: pure planner tests + drag-ghost
+      screenshots Light/Dark/Glass.
+- [ ] Mail Leap-25 live proof: real autoconfig and
+      Autodiscover providers (including same-domain and
+      cross-provider redirects, OAuth2-only providers,
+      plaintext/POP3-only results, malformed/oversized
+      documents) from the account dialog; RFC 6186 SRV
+      lookup once a DNS resolver exists; rules manager,
+      operator search, custom saved searches, and save-all
+      attachments on real Windows/macOS incl. high-DPI,
+      screen reader, and es/fr/de native review. VM proof:
+      scripted-transport/unit tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Calendar Leap-25 live proof: CalDAV ACL and
+      Microsoft Graph sharing/delegation enforcement and
+      interop (local grants currently change no server
+      permission), VFREEBUSY exchange with real
+      Google/Apple/Outlook clients, and "this and
+      following" split on real Windows/macOS incl.
+      high-DPI, screen reader, and es/fr/de native review.
+      VM proof: unit/GUI tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Mail Leap-26 live proof: RFC 6186 SRV discovery
+      against real providers (incl. `.` not-offered,
+      cross-host delegation, truncated/TC answers, no
+      resolv.conf), CardDAV sync against real servers
+      (Radicale/Baikal/Nextcloud/iCloud: discovery,
+      conditional PUT/DELETE, ETag-less responses,
+      conflicts, large books, full-listing cost), DSN/MDN
+      samples from real providers, ARC chains from real
+      forwarders (structural banner only; cryptographic
+      verification + DNS still unimplemented), Contacts/
+      Delivery dialogs on real Windows/macOS incl.
+      high-DPI, screen reader, es/fr/de native review.
+      VM proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+- [ ] Calendar Leap-26 live proof: Presence/Tasks/Journal
+      dialogs on real Windows/macOS incl. high-DPI,
+      screen reader, es/fr/de native review; tasks/journal
+      ICS round-trip against Google/Apple/Outlook files.
+      CalDAV VTODO/VJOURNAL sync and presence publishing
+      are not implemented (local persistence only). VM
+      proof: unit tests and Light/Dark/Glass screenshots.
+- [ ] Mail/Calendar Leap-27 live proof: CardDAV
+      incremental sync against real servers (token expiry,
+      multiget chunking, tombstones, large books), CalDAV
+      VTODO/VJOURNAL sync against real servers (supported-
+      set variants, component conflicts, delete
+      propagation), ARC verification against chains from
+      real forwarders with live DNS TXT (incl. RSA and
+      Ed25519 sealers, DNSSEC absence noted), presence
+      publish ICS interop with Google/Apple/Outlook
+      import, Publish gates dialog on real Windows/macOS
+      incl. high-DPI, screen reader, es/fr/de native
+      review. VM proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar Leap-28 live proof: TNEF parts from
+      real Outlook/Exchange (RTF bodies, OLE attachments,
+      codepages, MAPI fixed-value padding variants), DKIM
+      verification against real provider mail with live DNS
+      (RSA + Ed25519, alignment vs DMARC), S/MIME against
+      real signed/encrypted mail (chain/revocation still
+      unimplemented by design), CalDAV scheduling against
+      real servers (discovery variants, freebusy-query,
+      iTIP outbox delivery, inbox listing), WebCal feeds
+      from Google/Apple/Outlook (conditional refresh,
+      redirects, TTL hints), Subscriptions dialog and
+      TNEF/S-MIME banners on real Windows/macOS incl.
+      high-DPI, screen reader, es/fr/de native review. VM
+      proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar Leap-32 live proof: real vCard/CardDAV
+      BDAY/ANNIVERSARY/CATEGORIES/PHOTO interop (Google/
+      iCloud/Thunderbird cards incl. yearless dates and
+      binary photos), group expansion and merge against a
+      real address book, real mbox/.eml files from
+      Thunderbird/Apple Mail/Outlook (mboxo/mboxrd/mboxcl2
+      variants, Content-Length, large files, malformed
+      quarantine review) and export re-import into those
+      clients, smart-folder counts against a large real
+      mailbox, live account diagnostics against providers
+      (reachability, quota, TLS version/cipher recording,
+      auth/TLS/DNS error explanations, connection-test
+      execution in a live session), real resource servers
+      (room mailboxes, booking accept/decline) and sharing
+      servers (CalDAV ACLs, Google/Outlook sharing,
+      delegation, revoke propagation), year heatmap against
+      a large real calendar, and the contacts32/importexport/
+      smart32/diagnostics/resources/sharing32/year32 surfaces
+      on real Windows/macOS incl. high-DPI, screen reader,
+      es/fr/de native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
+- [ ] Mail/Calendar Leap-31 live proof: real S/MIME
+      interop (sign/verify opaque + clear-signed against
+      Thunderbird/Outlook/Apple Mail, CA chain building
+      and revocation checking, which are not implemented;
+      OS-keychain signer binding on Windows/macOS/Linux so
+      GUI signing leaves plan-only), live snooze
+      resurfacing against a real mailbox (inbox hiding,
+      badge, unsnooze across restarts) and follow-up reply
+      detection on real threads, provider categories/OOO
+      interop (Google/Outlook category colours and sets,
+      OOO decline/auto-reply behaviour), working-hours and
+      travel-buffer behaviour against provider calendars,
+      real printing of the agenda (OS print path, page
+      breaks) and agenda file export, birthday generation
+      once mail contacts carry a BDAY/anniversary field,
+      and the certs/templates/reminders/categories/
+      work-hours/agenda surfaces on real Windows/macOS
+      incl. high-DPI, screen reader, es/fr/de native
+      review. VM proof: unit tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Mail/Calendar Leap-30 live proof: one-click
+      List-Unsubscribe POST against real list endpoints
+      (Mailman/Google Groups/provider lists, exact-host
+      confirm, session-gated send, mailto unsubscribe
+      delivery), Autocrypt against real peers (mutual/
+      nopreference negotiation, gossip in group mail,
+      stale-key refresh, key rotation/revocation),
+      compose crypto against real S/MIME/PGP recipients
+      (S/MIME signing/encryption is plan-only until a
+      verified compose path and certificate store exist;
+      PGP downgrade/subject-protection interop with
+      Thunderbird/Outlook/Apple Mail), scheduling polls
+      with live invitees (invitation delivery, vote
+      collection, timezone display for remote viewers),
+      template/duplicate fidelity against provider events,
+      recurrence-exception/scope edits against Google/
+      Apple/Outlook/CalDAV providers (EXDATE/RECURRENCE-ID
+      overrides, series split COUNT/UNTIL, revert), and
+      the list/Autocrypt/compose-crypto/poll/templates/
+      scope surfaces on real Windows/macOS incl. high-DPI,
+      screen reader, es/fr/de native review. VM proof:
+      unit tests and Light/Dark/Glass screenshots only.
+- [ ] Mail/Calendar Leap-29 live proof: ManageSieve
+      against a real server (Dovecot/Cyrus: capability
+      variants, STARTTLS, AUTHENTICATE PLAIN/LOGIN,
+      PUTSCRIPT/CHECKSCRIPT refusals, quota HAVESPACE,
+      active-script semantics), conversation threading
+      against a real threaded mailbox (deep References
+      chains, missing parents, subject-only senders),
+      duplicate review on a real mailbox copy, VTIMEZONE
+      generation against a live tz authority and
+      Google/Apple/Outlook import of generated observances
+      (incl. southern-hemisphere zones), conflict
+      suggestions against real CalDAV free-busy, import
+      dedupe against real provider ICS exports, and the
+      Server Scripts / duplicates / threaded list /
+      conflict panel / import preview surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: scripted/unit tests and
+      Light/Dark/Glass screenshots only.
 
 ### Calendar (chief)
 
@@ -304,11 +710,20 @@ app, the testing still owed before the app can be called done.
       unit-covered, not benchmarked at 2M+ records); oversize
       manifest/history refusal at the real caps (512 MiB /
       4 MiB tail unit-covered at reduced scale)
-- [ ] Restore fidelity: mode/mtime, hard links, symlinks,
+- [x] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
-      clean tree and diff
+      clean tree and diff (2026-12-21, #771: Linux tree-diff
+      test covers all five plus anchored/dir-only/negated
+      excludes; Windows/Mac semantics remain the item below)
+- [x] Interrupted-backup resume (2026-12-22, chief lane 4):
+      checkpoint journal in the partial, next run adopts and
+      completes it reusing scan-hash-verified checkpointed
+      files; changed-source/missing-chunk/foreign/corrupt/
+      torn-tail/symlink cases unit-covered in `resume::tests`.
+      Owed: real power-loss/Windows/macOS proof, GUI + agent-bus
+      resume surfaces
 - [ ] Signed manifests / daemon / cloud destination if
-      implemented; interrupted-backup resume
+      implemented
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
       points, extended attributes); real screen reader pass
       for editor text fields; RTL layout mirroring
@@ -336,10 +751,27 @@ app, the testing still owed before the app can be called done.
       LibreOffice; open theirs in Crabby)
 - [ ] Formula correctness cross-check (Sheets *IFS, MATCH/INDEX,
       wildcards) against LibreOffice results
+- [ ] TEXTBEFORE/TEXTAFTER/VALUETOTEXT/ARRAYTOTEXT (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the `_xlfn.` /
+      `COM.MICROSOFT.*` spellings and edge semantics (empty
+      delimiter, match_end, blank coercion) against real Excel
+- [ ] REGEXTEST/REGEXEXTRACT/REGEXREPLACE (chief lane 4,
+      2026-12-22): Excel/LibreOffice recalculation of the
+      `_xlfn.` / `COM.MICROSOFT.*` spellings and edge semantics
+      (return_mode 2 non-participating groups, empty-match
+      enumeration, occurrence past the match count, replacement
+      `$` refs) against real Excel
 - [ ] Large-document performance and fidelity (styles, tables,
       images, tracked changes if claimed)
 
 ### Store (chief)
+
+- [x] Dependency resolver vs brute-force model (#823,
+      2026-12-21): 400 seeded catalogs agree on
+      satisfiable/unsatisfiable, chosen versions satisfy every
+      range/minimum, conflicts name both packages, cyclic and
+      600-deep graphs terminate with named blockers; gaps found
+      fixed in the same change (see CHANGELOG)
 
 - [x] Standard end gate for the completed app (2026-12-17
       whole-app run: fmt clean for touched crates, one
@@ -853,6 +1285,14 @@ app, the testing still owed before the app can be called done.
       Windows toast/macOS UNUserNotificationCenter transport,
       AT-SPI/UIA/VoiceOver bridge for inbox_tree, locale-fr
       screenshot trio visual QA
+- [ ] Notifications timezone clock (2026-12-22): quiet hours
+      across a real DST transition on a host with system
+      tzdata (GUI + --serve-dbus + --post agreeing), --tz on
+      Windows/macOS where zoneinfo files may be absent
+      (fixed-offset fallback labelling), and a zone file
+      update picked up without restart (currently read once
+      at startup; offset re-evaluated per tick from the
+      loaded transitions/footer)
 
 - [ ] Event Viewer: real Windows wevtapi + macOS unified-log runs;
   screen-reader bridge over `access::describe_view`; follow mode
@@ -1398,9 +1838,9 @@ app, the testing still owed before the app can be called done.
 ## Chief Leap-11 bundles + integration catalog wiring (2026-12-18, catalog 574 -> 612)
 - [ ] Explorer Leap-11 batch rename: batch-rename dialog
       Light/Dark/Glass screenshots (chain/cycle/collision rows,
-      blocked/unchanged states, staged temp steps) plus the
-      operation-journal recovery prompt (interrupted batch,
-      undo/redo states); real-input batch rename on a real
+      blocked/unchanged states, staged temp steps); operation-
+      journal dialog Light/Dark/Glass landed next12 (interrupted
+      batch + verdicts); real-input batch rename on a real
       folder incl. case-only rename on real Windows and macOS
       (case-insensitive volumes) and journal recovery with
       non-Unicode paths on real Windows/macOS
@@ -2298,6 +2738,28 @@ app, the testing still owed before the app can be called done.
 - [ ] Slow-server cancel latency: single transfer/listing/
       connect cancel lands only when the server answers or
       the core timeout fires, by design
+## Backup + Office + Store Leap-26 (2026-12-18, chief lane 4/5)
+- [ ] Office: Excel + LibreOffice recalculation/acceptance of
+      literal `@` and `A1#` export, `_xlfn.RANDARRAY`,
+      `COM.MICROSOFT.RANDARRAY`, LINEST stats block, and
+      `_xlfn.SINGLE`/`_xlfn.ANCHORARRAY` import fixtures from
+      real Excel/LibreOffice producers (headless model tests
+      only so far); real Windows/Mac/high-DPI Sheets input +
+      spill/pivot rendering proof
+- [ ] Backup: Manage dialog with a real screen reader;
+      key ceremony on real Windows/Mac (non-Unix seed
+      generation refuses honestly today) and high-DPI;
+      shared-store migration/GC + orchestration confirm-run
+      against real multi-job destinations
+- [ ] Store: batch dialog with a real screen reader and on
+      real Windows/Mac/high-DPI; batch install/uninstall
+      against a real signed production manifest/server when
+      one exists (none yet); synchronous execution means no
+      live progress/cancel proof is claimed
+- [ ] Agent bus: Leap-26 backup/store/office verbs through
+      a real host session (grants + confirmation tokens +
+      approver plans) against real jobs/store home; unit
+      dispatch + catalog pin only so far
 
 ## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 739)
 - [ ] GUI/gallery proof for the wired verbs' surfaces in
@@ -2455,3 +2917,2817 @@ app, the testing still owed before the app can be called done.
       proof, screenshot verification Light/Dark/Glass
 - [ ] Full workspace test suite + CI re-enable only at
       completion for GitHub-only checks (Roshan 2026-12-18)
+
+## Explorer storage/links/organize/duplicates (2026-12-19, chief lane next11)
+- [ ] Real-volume proof: storage analyzer on a large real tree
+      (progress/cancel latency, hard-link/sparse accounting vs
+      `du`), snapshot growth across days, stale thresholds
+- [ ] Real-Windows/macOS proof: link creation (file/dir
+      symlink kinds, Developer Mode), hard links across
+      volumes, repoint replace semantics, organize moves
+      across volumes, duplicate trash via OS Recycle Bin/Trash
+- [ ] Screen-reader proof: storage/links dialog rows, buttons,
+      and actions under AT-SPI/UIA/NSAccessibility (headless
+      tree only so far)
+- [ ] Organize cycle/swap execution and undo on real folders
+      with open files; duplicate scan cancel on a slow disk
+
+## Mail/Calendar/Notes Leap-33/34 live proof (2026-12-19, chief/mailcal-next20)
+- [ ] Mail/Calendar Leap-33 live proof: real mailbox
+      retention against providers (IMAP/JMAP folder moves,
+      legal-hold semantics, large-mailbox dry-run timing),
+      real printing (OS print dialog, pagination, HTML
+      export opened in browsers/mail clients), provider
+      identity/attachment interop (identity/signature
+      round-trip with Thunderbird/Apple Mail/Outlook,
+      ATTACH URI/inline handling in Google/Outlook/iCloud,
+      real virus scanner reporting clean/flagged instead of
+      unknown), smart-query/import/export/diagnostics file
+      flows against real mbox/.eml files, booking picker and
+      invitee creation against real resource/sharing servers,
+      planner drag on a real desktop, travel dual-zone
+      across DST boundaries, reminder escalation delivery,
+      and the smartedit/retention/sourceprint/identities/
+      picker/attach/planner/escalate surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar/Notes Leap-34 live proof: focus-queue
+      scoring against real large mailboxes (known-
+      correspondent scan cost, snooze resurface timing),
+      waiting-on detection against providers (replies that
+      do not cite Message-ID, list replies), attachment
+      audit against real risky/duplicate corpora and a real
+      scanner verdict, folder forecast vs provider quota
+      (IMAP QUOTA/JMAP) over weeks of growth, meeting-load/
+      focus-block/RSVP/series-health against real CalDAV/
+      Google/Outlook calendars (PARTSTAT round-trip, orphan
+      override sync behaviour, focus-event visibility to
+      other clients), notes health/tag-merge on a large
+      real library (merge undo, sync propagation), and the
+      focus/waiting/attachaudit/forecast, load/focusblocks/
+      rsvp/series and Notes Health surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
+
+## Backup + Office + Store Leap-27 GUI wiring (2026-12-18, chief/bos-next12)
+- [x] Offline unit tests: Office DV picker open/move/apply/
+      refusal/Esc/modal + TOC insert + stats/timing panels +
+      deck find/replace; Backup timeline dialog report/modal/
+      typed file path/Esc; Store host-conditions dialog
+      probe/unknowns/modal/refresh/Esc (counts in commit)
+- [x] Light/Dark/Glass renders visually verified:
+      office-dv-picker, backup-timeline, store-host
+      (gallery recount exact in commit)
+- [ ] Real-host proof: Office picker/TOC/stats/timing under
+      real pointer + screen reader, high-DPI; Backup timeline
+      on a real multi-snapshot job (demo temp snapshots only
+      in renders); Store host probe on real Windows/macOS
+      (sysfs absent there: all-unknown is the honest result,
+      never run) and on a battery laptop (VM has no battery)
+- [ ] Native-speaker review of new es/de/fr strings
+      (Office picker, Backup timeline, Store host dialog)
+
+## Backup + Office + Store Leap-28 agent/bus + picker + host legs (2026-12-19, chief/bos-next13)
+- [x] Offline tests: Office DV choices/apply gates, contents/
+      insert, stats, timing, deck replace; Backup timeline
+      picker candidates/dialog pick, timeline_report facade;
+      Store Windows/pmset decoder honesty; catalog pin 746
+      measured on bos-next12 base f8d30463 (730 actual,
+      stale 691 pin corrected, + 16)
+- [x] Light/Dark/Glass renders visually verified:
+      office-dv-picker (localised current marker),
+      backup-timeline (file picker), store-host
+      (gallery recount exact in commit)
+- [ ] Real-host proof: Windows GetSystemPowerStatus +
+      GetDiskFreeSpaceExW and macOS pmset/statvfs legs on
+      real hardware (decoders unit-tested only; never run),
+      battery laptop charge/discharge transitions, metered/
+      user-active sources still named unknown everywhere
+- [ ] Real pointer/screen-reader proof: Backup timeline
+      picker rows + Up/Down cycling, Office picker marker
+      in es/de/fr; native-speaker review of new strings
+- [ ] Bus end-to-end with a live host grant/confirmation
+      flow for the 16 new verbs (catalog/descriptor/dispatch
+      unit-covered; no live agent session run)
+
+## Backup + Office + Store Leap-47 solver/text-boxes/equations/array-formulas/catalog-search/ratings-histogram (2026-12-19, chief/bos-next32)
+
+- [x] Substitution audit of Leap-46 partial-base rows:
+      six built as missing manager layer only; writer
+      TOC manager remains sole partial-base row.
+- [x] Scoped offline tests: crabby-office 363 lib + 3
+      bins, crabby-backup 329 lib + 32 bins,
+      crabby-store 277 lib + 47 bins, all passing.
+      Catalog pin test passing at 934 (922 + 12).
+      Full crabby-agent lib: 58 passed, 2 failed
+      pre-existing/unrelated (calculator programmer
+      64-bit expected-string typo at base, live undo
+      tokens needing nmcli/rfkill absent on VM).
+- [x] CLI smoke isolated HOME: office solver
+      record+confirm+sidecar 0600, text-boxes/
+      equations/array-formulas list, infeasible solver
+      refusal exit 2; backup catalog-search record
+      0600; store ratings-histogram record 0600.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), solver-light, ratings-glass
+      and catalog-dark visually read, clean, Glass
+      opaque. Gallery recount header == refs == disk
+      == 2442 (2424 + 18), no duplicate refs.
+- [ ] Owed proof: real solver/text-box/equation/array
+      interop and execution, catalog search over real
+      manifests, store server ratings derivation,
+      live-host bus grants for 12 new verbs,
+      Windows/macOS/high-DPI/screen-reader proof,
+      native-speaker review of es/fr/de strings,
+      writer TOC manager substitution audit.
+
+## Backup + Office + Store Leap-46 master-document/custom-shows/sparklines/notification-rules/download-history/developer-verification (2026-12-19, chief/bos-next31)
+
+- [x] Fresh audit first: 24 candidates checked
+      against base 52be348a (table in
+      docs/CORE_SUITE_GAPS.md); 11 already whole-wired
+      and not rebuilt, 7 partial-base rows left as
+      unaudited depth (sheets solver, writer text
+      boxes/shapes, equation editor, array formulas,
+      TOC manager, backup catalog search, ratings
+      histogram), 6 genuinely absent and built.
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0, isolated HOME):
+      crabby-office 350 lib + 3 bins (was 339+3),
+      crabby-backup 326 lib + 31 bins (was 323+30),
+      crabby-store 274 lib + 45 bins (was 268+44),
+      all passing. New tests exactly once: 3 model
+      tests per surface (18) + Office panel test +
+      Office ribbon hit non-overlap test (1280px and
+      760px, new Master doc/Sparklines/Custom shows
+      buttons present at 1280px) + Store dialog test
+      (detail buttons incl. eighth row pairwise
+      disjoint at 1180px and 760px, inside at
+      1180px) + Backup health section test (all 14
+      health buttons pairwise disjoint at 1280px
+      and 760px, inside dialog at 1280px; at 760px
+      the pre-existing x+540 column already escapes
+      the 600px dialog, unchanged) = 22. Catalog pin
+      measured 922 (910 base 52be348a + 12), pin
+      test passing. p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other
+      lanes (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-46 backup/store verbs present on both
+      sides, office verbs in the main catalog. Not
+      chased (other lanes).
+- [x] Re-run disclosures: format-string field-access
+      compile errors in the six new modules fixed to
+      positional args, then check green; Backup
+      health test first asserted inside-dialog at
+      760px and failed on the pre-existing x+540
+      column, assertion scoped to 1280px (overlap
+      still asserted at both widths); Store dialog
+      test first expected the unverified finding
+      first, corrected to the actual first finding
+      (recent-failure). No other assertions weakened.
+- [x] CLI smoke with isolated HOME: office
+      --master-document record+confirm+sidecar
+      (0600), --custom-shows duplicate-slide refusal
+      exit 2, --sparklines plan; backup
+      --notification-rules record (0600) and
+      critical-disable refusal exit 2; store
+      --download-history record (0600),
+      --developer-verification secret-shaped
+      evidence refusal exit 1 then record (0600).
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read (full-size
+      trio + contact sheet of all 18); Glass opaque,
+      no overlap/tofu, Backup notification section
+      and Record rule button visible, Store dialogs
+      clean. Gallery recount: header == refs ==
+      disk == 2424 (2406 + 18), no duplicate refs,
+      refs/disk sets equal; ### headings 2421, the
+      3-heading gap is pre-existing at base
+      52be348a, unchanged by this leap.
+- [ ] Owed proof: OOXML/ODF interop for master
+      document/custom shows/sparklines (no
+      subdocument read/merged, nothing played, no
+      cell read/drawn); real data sources instead of
+      demo seeds; rendering/printing of expanded
+      master, custom-show playback and in-cell
+      sparkline drawing; backup daemon dispatch/
+      enforcement of notification rules to real
+      desktop/email/webhook channels and real
+      backup targets/restores; production Store
+      server/signing/checkout for download history
+      derivation and developer verification;
+      live-host bus grants for the 12 new verbs;
+      Windows/macOS/high-DPI/screen-reader proof;
+      native-speaker review of new es/fr/de strings.
+      Fresh BOS candidate audit owed (backlog empty
+      of audited candidates after Leap-46; seven
+      partial-base rows need substitution audits).
+
+## Backup + Office + Store Leap-45 dv-manager/data-connections/presenter-view/restore-compare/update-scheduling/family-approvals (2026-12-19, chief/bos-next30)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 339 lib +
+      3 bins (was 328+3), crabby-store 268 lib + 44
+      bins (was 262+43), crabby-backup 323 lib + 30
+      bins (was 320+29), all passing. New tests
+      exactly once: 3 model tests per surface (18) +
+      Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px, new
+      DV/connections/presenter buttons present at
+      1280px) + Store dialog test (seventh-row detail
+      buttons pairwise disjoint at 1180px and 760px,
+      inside at 1180px) + Backup health section test
+      (all 13 health buttons pairwise disjoint and
+      inside the dialog at 1180x760, fourth row) =
+      22. Catalog pin measured 910 from the pin test
+      failure output (left 910, right 898), pin
+      updated with reason, pin test re-run passing.
+      p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-45 backup/store verbs present on both
+      sides. Not chased (other lanes).
+- [x] Re-run disclosures: first catalog compile
+      failed (store call arms initially landed in the
+      approver-plan match), arms moved to the call
+      match, pin then measured. CLI smoke found the
+      Office --confirm guard missing the three new
+      --add-* flags; guard extended, office bin
+      rebuilt, confirm smoke re-run green. No test
+      assertions were weakened.
+- [x] CLI smoke with isolated dirs: all six surfaces
+      recorded via CLI, sidecars verified mode 600;
+      refusals (credential-shaped connection source
+      and reversed DV range exit 2, wrong-role family
+      decision refused, duplicate restore point exit
+      2); office record without --confirm prints plan
+      only.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read; Glass opaque,
+      no overlap or blank panels, Backup fourth
+      button row visible. Gallery recount: header ==
+      refs == disk == 2406 (2388 + 18); ### headings
+      2403, the 3-heading gap (browser-locale-fr
+      trio refs without headings) is pre-existing at
+      base 176dc1f5, unchanged by this leap.
+- [ ] Owed proof: real workbook/deck interop for DV
+      manager, connections and presenter view (no
+      cell read/changed, nothing fetched, nothing
+      played); deriving restore-point counts from
+      real manifests in the GUI; real update-schedule
+      and family-approval data sources (recorded
+      model only); live host grant/confirmation flow
+      for the 12 new verbs; real pointer/screen-reader
+      proof; native-speaker review of new strings.
+      Fresh BOS candidate audit owed (backlog empty
+      of audited candidates after Leap-45).
+
+## Backup + Office + Store Leap-44 transitions/sections/footnotes/properties/subscriptions/job-health (2026-12-19, chief/bos-next29)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 328 lib +
+      3 bins (was 314+3), crabby-store 262 lib + 43
+      bins (was 259+42), crabby-backup 320 lib + 29
+      bins (was 317+28), all passing. New tests
+      exactly once: 3 model tests per surface (18) +
+      Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px) + Store
+      dialog test (detail rows non-overlap at 1180px
+      and 760px; new seventh-row button inside at
+      both widths, pre-existing sixth row clips at
+      760px as before) + Backup health section test
+      (all 12 health buttons pairwise disjoint) = 22.
+      Catalog pin measured 898 from the pin test
+      failure output (left 898, right 886 with the pin
+      temporarily restored), pin updated with reason,
+      pin test re-run passing. p1_registry: 13
+      passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-44 backup/store verbs present on both
+      sides. Not chased (other lanes).
+- [x] Re-run disclosures: first Store bins run 42
+      passed + 1 failed (new test asserted the
+      pre-existing sixth detail row inside 760px; it
+      clips by design), assertion narrowed to the new
+      button at 760px, re-run 43 green. First Backup
+      bins run 28 passed + 1 failed (job-health
+      section missing from the snapshots health_lines
+      branch), branch extended, subset then full
+      re-run green. Screenshot-driven fix:
+      "propertie(s)" typo corrected, doc-properties
+      trio re-rendered. Final full Office+Backup
+      scoped re-run after regeneration green.
+- [x] CLI smoke with isolated dirs: all six surfaces
+      recorded via CLI, sidecars verified mode 600;
+      refusals exit 2 (unknown transition kind,
+      secret-shaped property value, predated health
+      outcome) and duplicate subscription refused;
+      office record without --confirm prints plan
+      only and persists nothing.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read; Glass opaque,
+      no overlap or blank panels. Gallery recount
+      exact (header == refs == disk == TOC).
+- [ ] Owed proof: real document/deck interop for
+      transitions, sections, notes and properties (no
+      file format writes them yet); real subscription
+      and job-health data sources (recorded model
+      only); live host grant/confirmation flow for
+      the 12 new verbs; real pointer/screen-reader
+      proof; native-speaker review of new strings.
+
+## Backup + Office + Store Leap-43 theme-variants/cf-manager/cross-refs/slide-animation/bundle-depth/region-pricing (2026-12-19, chief/bos-next28)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 314 lib + 3
+      bins, crabby-backup 317 lib + 28 bins (unchanged
+      this leap, re-run in the same scoped batch),
+      crabby-store 259 lib + 42 bins, all passing. New
+      tests exactly once: 3 model tests per surface (18)
+      + Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px, act: hits
+      pairwise disjoint and in-window) + Store dialog
+      test (incl. detail sixth-row non-overlap) = 21.
+      Catalog pin measured 886 from the pin test failure
+      output (left 886, right 874), pin updated with
+      reason, pin test re-run passing. p1_registry: 13
+      passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan); all
+      Leap-43 store verbs present on both sides. Not
+      chased (other lanes).
+- [x] Re-run disclosures: first scoped Office run 12
+      passed + 2 failed (cross-ref plan assertion
+      quoting; animation retime spec separators), first
+      Store model run 2 passed + 4 failed (bundle/region
+      step-spec separators in demo/tests); fixed, subsets
+      re-run green. Full Office+Store+Backup batch:
+      Backup 317+28 green, Office 313 lib + 1 failed
+      (freeze_and_filter ribbon hit: the CF manager
+      button in the Sheets Formulas/Data row pushed Data
+      > Freeze off 1280px) and Store bins not reached;
+      CF manager moved to a shorter Sheets Insert-tab
+      row, subset re-run green, then full Office 314+3
+      and Store 259 lib green with Store bins 41+1
+      failed (detail sixth-row hits absent because the
+      demo seed selects a non-catalog app; test now
+      selects a catalog app), Store bins re-run 42
+      green. Screenshot-driven fixes: CF preview moved
+      before the ordered rule list, cross-ref findings
+      reordered dangling-first, animation demo trimmed
+      so the preview timeline fits the modal; affected
+      subsets re-run green (11 tests) and the three
+      Office trios re-rendered and re-read.
+- [x] CLI smoke with isolated dirs: Office theme
+      variants list/add plan/apply+confirm+save-sidecar,
+      bad-colour refusal exit 2; CF manager move+confirm
+      +save, reversed-between refusal exit 2; cross-refs
+      add-bookmark+confirm+save, duplicate-target
+      refusal exit 2; slide animation add+confirm+save,
+      appear-with-duration refusal exit 2. Store bundle
+      depth record + update step, refund-from-
+      update-pending refusal exit 1; region pricing
+      record US+DE with labelled conversion estimates,
+      duplicate-region refusal exit 1. All six sidecars
+      verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-theme-variants, office-cf-manager,
+      office-cross-refs, office-slide-animation,
+      store-bundle-depth, store-region-pricing),
+      visually read (Light+Glass per surface, Dark
+      spot-checked): Glass modals opaque, no overlap/
+      truncation of controls, audit findings and plans
+      visible in-modal. Gallery recount exact:
+      header == refs == disk == TOC == 2370
+      (Office 144, Store 117).
+- [ ] Owed proof (unchanged): Office OOXML/ODF
+      theme/CF/cross-ref/animation interop and real GUI
+      data sources instead of demo seeds; actual
+      rendering/formatting/insertion/playback;
+      production Store server/signing/checkout, real
+      refunds/gift delivery, live rates/catalog;
+      live-host bus grants; Windows/macOS/high-DPI/
+      screen-reader proof; es/fr/de native review. The
+      audited BOS candidate backlog is empty after this
+      leap; possible future surfaces (slides
+      transitions, writer sections/headers-footers,
+      sheets data-validation manager, store
+      subscriptions) need a fresh audit before building.
+
+## Backup + Office + Store Leap-42 slide-master/print-titles/restore-tags/job-priority/dev-responses/search-facets (2026-12-19, chief/bos-next27)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 300 lib + 3
+      bins, crabby-backup 317 lib + 28 bins, crabby-store
+      253 lib + 41 bins, all passing. New tests: 3 model
+      tests per surface (18) + Office panel test + Backup
+      health-section test (incl. health button
+      non-overlap) + Store dialog test. Catalog pin
+      measured 874 from the pin test failure output
+      (left 874, right 862), pin updated with reason, pin
+      test re-run passing. p1_registry: 13 passed, 1
+      failed (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan); all
+      Leap-42 p1 verbs present on both sides. Not chased
+      (other lanes).
+- [x] Re-run disclosures: Office first full run 299 lib
+      passed + 1 failed (freeze_and_filter ribbon hit:
+      the new Print titles button in the Formulas/Data
+      ribbon pushed Data > Freeze off 1280px); Print
+      titles kept on the Home-tab Formulas group only,
+      subset re-run green, then full Office lib re-run
+      300 passing. Store agent dispatch first landed in
+      the approver-plan match (compile error), moved to
+      the dispatch match, then pin measured. Backup
+      health_lines first duplicated tags/priority in the
+      empty-snapshots branch and missed the snapshots
+      branch (screenshot showed no Leap-42 sections);
+      fixed, backup rebuilt and its trios re-rendered.
+- [x] CLI smoke with isolated dirs: Office slide master
+      list/add plan/confirm+save-sidecar, blank-layout-
+      with-placeholder refusal exit 2; print titles plan
+      + scale=70 confirm + save, backwards repeat-rows
+      refusal exit 2. Backup restore tags add + as-of
+      retention plan, duplicate refusal exit 2; job
+      priority add + queue plan, queued->done illegal
+      refusal exit 2. Store dev responses record +
+      respond draft, publish-after-publish refusal
+      exit 1; search facets record + filtered facet
+      counts, free-with-max-price contradiction refusal
+      exit 1. All six sidecars verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-slide-master, office-print-titles,
+      backup-restore-tags and backup-job-priority health
+      dialog scrolled to the Leap-42 sections with Pin
+      point / Record priority buttons, store-dev-responses,
+      store-search-facets), visually read: Glass modals
+      opaque, no overlap/truncation of controls, Master
+      button in the Slides group, Print titles in the
+      Sheets Home Formulas group at 1280px, health
+      buttons four-across 160px with no overlap (also
+      unit-asserted). Store detail view checked
+      separately: new sixth row (Dev responses / Search
+      filters) fits and About/What's-new sit below it;
+      the install-plan panel no longer fits at 760px and
+      is dropped by its existing guard. Gallery recount
+      exact: header == refs == disk == TOC == 2352
+      (Backup 111, Office 132, Store 111).
+- [ ] Owed proof (unchanged): Office OOXML/ODF master
+      and print-title interop (export still emits a fixed
+      master) and real GUI data sources instead of demo
+      seeds; actual rendering/printing; daemon/service
+      enforcement, real snapshot pinning/expiry and
+      scheduler execution; production Store server/
+      signing/checkout, publishing responses, live
+      catalog search; live-host bus grants;
+      Windows/macOS/high-DPI/screen-reader proof;
+      es/fr/de native review. Remaining audited BOS
+      candidates: Office themes/variants depth, sheets
+      conditional-format manager depth, writer cross-
+      references/bookmarks manager, slides animation/
+      trigger model, store app bundles depth, store
+      currency/region pricing model.
+
+## Backup + Office + Store Leap-41 defined-names/consolidation/handouts/encryption-audit/notes-diff/sandbox-grants (2026-12-19, chief/bos-next26)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 293 lib + 3
+      bins, crabby-backup 311 lib + 27 bins, crabby-store
+      247 lib + 40 bins, all passing. New tests: 3 model
+      tests per surface (18) + Office panel test + Store
+      dialog test. Catalog pin measured 862 from the pin
+      test failure output (left 862, right 850), pin
+      updated with reason, pin test re-run passing.
+      p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all six Leap-41 p1 verbs present on both sides.
+      Not chased (other lanes).
+- [x] Re-run disclosures: Office first run 292 lib
+      passed + 1 failed on the pre-existing Leap-40
+      subtotals assertion expecting "Grand sum = 5065"
+      where subtotals_lines() truncates the plan to
+      "insert grand sum = 5065"; assertion corrected to
+      the visible line and the crate re-run green.
+      Backup first run 310 + 1 failed on the new
+      encryption-audit demo (documents verified day 900
+      was stale at day 1000); demo day fixed to 950 and
+      re-run green. Store compile-fix re-runs for the
+      ReleaseNote/DiffNote name collision. Agent
+      dispatch first landed in the approver-plan match
+      (compile error), moved to the dispatch match, then
+      pin measured. Office --confirm guard extended for
+      the new add flags after CLI smoke refusal. Store
+      bins re-run green (40) after the detail-row fit.
+- [x] CLI smoke with isolated HOME: Office defined
+      names list/add plan/confirm+save-sidecar, invalid
+      name A1 refusal exit 2; consolidation sums +
+      confirm + save; handouts page plan + confirm +
+      save, per-page 5 refusal exit 2 (not clamped).
+      Backup encryption audit add x2, score 34/100 with
+      weak-des + key-age criticals and remediation plan,
+      duplicate refusal exit 2, coverage 101 refusal
+      exit 2. Store notes diff record + security line,
+      backwards-version refusal exit 1; sandbox grants
+      record, granted->revoked transition,
+      revoked->granted illegal refusal exit 1. All six
+      sidecars verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-defined-names, office-consolidation,
+      office-handouts, backup-encryption-audit health
+      dialog scrolled to the Leap-41 section with the
+      Record posture button in the free third slot,
+      store-notes-diff, store-sandbox-grants), visually
+      read: Glass modals opaque, no overlap/truncation
+      of controls, Handouts button visible in the Slides
+      Show group. Names/Consolidate sit in the Sheets
+      Formulas group; growing it pushed the 17-button
+      Data group past 1280px and the ribbon dropped the
+      whole group (freeze hit test failed on re-run), so
+      ribbon groups now draw the buttons that fit
+      instead of dropping partial groups; Office re-run
+      green 293 + 3 after the fix. Store detail view checked separately: the
+      four-across preorder/addons/notes-diff/grants row
+      was fitted to 160px buttons inside the content
+      column (grants was clipped) and About/What's-new
+      moved below the five button rows (they overlapped
+      rows 3-5); install-plan panel still visible.
+      Gallery recount exact: header == refs == disk ==
+      TOC == 2334 (Backup 105, Office 126, Store 105).
+- [ ] Owed proof (unchanged): Office OOXML/ODF interop
+      for defined names/consolidation/handouts and real
+      GUI data sources instead of demo seeds; actual
+      handout rendering/printing; daemon/service
+      enforcement, real backup targets/restores and
+      re-encryption/rotation execution; production Store
+      server/signing/checkout; live-host bus grants and
+      sandbox enforcement; Windows/macOS/high-DPI/
+      screen-reader proof; es/fr/de native review.
+      Remaining BOS candidates: slide master editor,
+      print titles, developer responses.
+
+## Backup + Office + Store Leap-40 readability/subtotals/hooks/media-rotation/preorder/addons (2026-12-19, chief/bos-next25)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 308 lib + 27 bin passed;
+      crabby-office 283 lib + 3 bin passed; crabby-store
+      241 lib + 39 bin passed; crabby-agent catalog pin
+      850 measured (838 base 624cb95d + 12 Leap-40 verbs,
+      measured from pin-test failure left=850 before the
+      pin update, then pin test passed).
+      New tests: readability 3 + subtotals 3 + office
+      GUI 1, hooks 3 + media_rotation 3, preorder 3 +
+      addons 3 + store GUI 1.
+      Re-runs disclosed: first scoped run failed office
+      subtotals orphan-rollback + Sheets Data ribbon
+      freeze-hit (Subtotals button overflowed the Data
+      group; moved to Sheets Home Formulas); office+store
+      suites re-run once after fixes (283+3 / 241+39
+      passed), subtotals module tests re-run once after
+      the insert-plan sheet-row label fix (3 passed),
+      backup suite re-run once after the health-dialog
+      scroll fix (308+27 passed).
+      Light/Dark/Glass renders visually read (18):
+      office-readability, office-subtotals,
+      backup-job-hooks, backup-media-rotation (health
+      dialog scrolled to the Leap-40 sections; wheel +
+      PageUp/PageDown scroll added so sections past the
+      fold are reachable, not truncated), store-preorder,
+      store-addons trios (Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2316
+      (Backup 102, Office 117, Store 99).
+      CLI smoke: office --readability analysis + record
+      plan + --confirm sidecar, password= text refusal
+      (exit 2), readability.txt 0600; --subtotals group
+      sums + insert plan, add-outline plan + --confirm,
+      orphan outline refusal (exit 2), subtotals.txt
+      0600; backup --job-hooks add + pre plan + enable
+      flip, rm -rf and shell-metacharacter refusals
+      (exit 2), job-hooks.txt 0600; --media-rotation add
+      + next-medium plan + transition, retired->available
+      refusal (exit 2), media-rotation.txt 0600; store
+      --preorder-offer/-reserve/-plan (USD 49.99 due),
+      2027-02-30 refusal, transition plan,
+      preorder.txt 0600; --addon-record/-own plan +
+      --confirm, collection quote, base-version install
+      plan blockers, addons.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      8 Leap-40 p1 BOS verbs are present on both sides
+      (office readability/subtotals verbs are in the main
+      catalog).
+- [ ] Office readability + subtotals: OOXML/ODF interop
+      (readability/outline/subtotal parts extraction),
+      real document/sheet data sources in the GUI (demo
+      today), dictionary syllable counts; live-host bus
+      grants for writer_readability* and
+      sheets_subtotals*; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Backup hooks + media rotation: daemon/service
+      hook execution with timeout/failure enforcement,
+      real media handling (mount/label/eject, capacity
+      measurement), real targets/restores on
+      Windows/macOS/Linux; live-host bus grant/
+      confirmation for job_hooks_record and
+      media_rotation_record; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store preorder + addons: production Store
+      server/signing/checkout, real publisher
+      reservations, entitlement/download/install
+      backend (local records only today); live-host bus
+      grants; real pointer/screen reader/high-DPI,
+      native review
+
+## Backup + Office + Store Leap-39 figures-index/autocorrect/restore-remap/job-deps/editorial/parental (2026-12-19, chief/bos-next24)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 302 lib + 27 bin passed;
+      crabby-office 276 lib + 3 bin passed; crabby-store
+      235 lib + 38 bin passed; crabby-agent catalog pin
+      838 measured (826 base dae2d618 + 12 Leap-39 verbs).
+      New tests: figures_index 3 + autocorrect 3 + office
+      GUI 1, restore_remap 3 + job_deps 3 + backup GUI 1,
+      editorial 3 + parental 3 + store GUI 1, run once in
+      the scoped suites; after screenshot-driven visual
+      fixes (ribbon label, health-dialog line fit) the two
+      affected GUI tests were re-run once each and passed.
+      Light/Dark/Glass renders visually read (15):
+      office-figures-index, office-autocorrect,
+      backup-restore-remap (health dialog showing both
+      remap and job-deps sections), store-editorial,
+      store-parental trios (Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2298
+      (Backup 96, Office 111, Store 93).
+      CLI smoke: office --figures-index report + insert
+      plan, --confirm record, token-caption refusal
+      (exit 2), figures-index.txt 0600; --autocorrect
+      preview naming 3 changes, add plan, duplicate-
+      trigger refusal (exit 2), autocorrect.txt 0600;
+      backup --restore-remap add + exact plan (mapped/
+      unmapped named), self-map refusal (exit 2),
+      restore-remap.txt 0600; --job-deps add/link/order
+      waves + critical path, cycle-link refusal (exit 2),
+      job-deps.txt 0600; store --editorial-record +
+      publish plan, published->draft refusal,
+      editorial.txt 0600; --parental-profile/-rating
+      records, 4-blocker check, request + denied
+      decision, re-decide refusal, parental.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      8 Leap-39 p1 BOS verbs are present on both sides
+      (office figures/autocorrect verbs are in the main
+      catalog).
+- [ ] Office figures/index + autocorrect: OOXML/ODF
+      caption/index-field extraction and autocorrect
+      interop, real caption/entry sources in the GUI
+      (demo today); live-host bus grants for
+      writer_figures_index* and writer_autocorrect*;
+      real pointer/screen reader/high-DPI,
+      native-speaker review of es/fr/de
+- [ ] Backup remap + job deps: real alternate-location
+      restore execution with conflict handling, daemon/
+      service enforcement of dependency order, real
+      targets/restores on Windows/macOS/Linux; live-host
+      bus grant/confirmation for restore_remap_record and
+      job_deps_record; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store editorial + parental: production Store
+      server/signing/checkout, real editorial publishing/
+      featuring, real age/identity verification and family
+      account backend (recorded facts only today);
+      live-host bus grants; real pointer/screen reader/
+      high-DPI, native review
+
+## Backup + Office + Store Leap-38 bibliography/pdf-options/backup-sets/compat (2026-12-19, chief/bos-next23)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 296 lib + 26 bin passed;
+      crabby-office 269 lib + 3 bin passed; crabby-store
+      229 lib + 37 bin passed; crabby-agent catalog pin
+      826 measured (818 base a25d7295 + 8 Leap-38 verbs).
+      New tests run exactly once (bibliography 4 +
+      pdf_options 4 + office GUI 1, backup_set 4 +
+      backup GUI 1, compat 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      office-bibliography, office-pdf-options,
+      backup-backup-sets, store-compat trios (Glass
+      modals opaque, no overlap/truncation of controls;
+      Backup health dialog widened/tightened so the
+      backup-set line fits above its buttons);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2283 (Backup 93, Office 105, Store 87).
+      CLI smoke: office --bibliography report + cite
+      plan then --confirm (document unchanged),
+      token-locator refusal (exit 2), bibliography.txt
+      0600; --pdf-options plan then confirm path,
+      out-of-range and password-spec refusals (exit 2),
+      pdf-options.txt 0600; backup --backup-set add +
+      portable JSON export, import plan then
+      --set-confirm, duplicate-under-refuse and
+      secret-field JSON refusals (exit 2), rename
+      strategy plan, backup-sets.txt 0600; store
+      --compat-device/--compat-require records +
+      --compat-check compatible verdict and
+      3-blocker incompatible verdict, missing-app
+      refusal, compat.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      4 Leap-38 p1 BOS verbs are present on both sides
+      (office bibliography/pdf-options verbs are in the
+      main catalog)
+- [ ] Office bibliography + PDF options: OOXML/ODF
+      bibliography-field extraction/interop, tagged PDF
+      structure tree and embedded/subset fonts in the
+      exporter, real sources/options source in the GUI
+      (demo today); live-host bus grants for
+      writer_bibliography_* and writer_pdf_options_*;
+      real pointer/screen reader/high-DPI,
+      native-speaker review of es/fr/de
+- [ ] Backup sets: importing a set into real jobs
+      (editor/jobs-file write), daemon/service
+      enforcement and real targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for backup_set_import; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store compat: production Store
+      server/signing/checkout, real device probing and a
+      requirements source (recorded facts only today);
+      live-host bus grant/confirmation for
+      app_compat_record; real pointer/screen reader/
+      high-DPI, native review
+
+## Backup + Office + Store Leap-37 inspector/links/templates/detail (2026-12-19, chief/bos-next22)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 292 lib + 25 bin passed;
+      crabby-office 260 lib + 3 bin passed; crabby-store
+      225 lib + 36 bin passed; crabby-agent catalog pin
+      818 measured (810 base 81234f4a + 8 Leap-37 verbs).
+      New tests run exactly once (inspector 4 +
+      external_links 4 + office GUI 1, job_templates 4 +
+      backup GUI 1, detail_media 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      office-inspector, office-external-links,
+      backup-job-templates, store-app-detail trios (Glass
+      modals opaque, no overlap/truncation of controls);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2271 (Backup 90, Office 99, Store 84).
+      CLI smoke: office --inspector report + remove plan
+      then --confirm (source unchanged), bad-category
+      refusal (exit 2), document-inspector.txt 0600;
+      --external-links update plan (stale, not verified),
+      token-target refusal (exit 2), external-links.txt
+      0600; backup --template-clone +
+      --template-instantiate plan (creates nothing),
+      duplicate-template refusal (exit 2),
+      job-templates.txt 0600; store --detail-media/
+      --detail-permission/--detail-privacy records +
+      --detail-plan with gaps named, remote-media refusal,
+      app-detail.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      4 Leap-37 p1 BOS verbs are present on both sides
+      (office inspector/links verbs are in the main
+      catalog)
+- [ ] Office inspector + external links: OOXML/ODF
+      hidden-part and link-part extraction/interop,
+      source-file sanitisation and link rewriting, real
+      findings/links source in the GUI (demo today);
+      live-host bus grants for writer_inspector_* and
+      writer_external_link_*; real pointer/screen
+      reader/high-DPI, native-speaker review of es/fr/de
+- [ ] Backup job templates: instantiating a template
+      into a real job (editor/jobs-file write), sharing
+      templates across machines, daemon/service
+      enforcement and real targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for job_template_clone; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store app detail declarations: production Store
+      server/signing/checkout, declaration review and
+      runtime permission enforcement, real media assets;
+      live-host bus grant/confirmation for
+      app_detail_declare; real pointer/screen reader/
+      high-DPI, native review
+
+## Backup + Office + Store Leap-36 zone-tick/target/what-if/price (2026-12-19, chief/bos-next21)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 288 lib + 24 bin passed;
+      crabby-office 251 lib + 3 bin passed; crabby-store
+      221 lib + 35 bin passed; crabby-agent catalog pin
+      810 measured (802 base 21318f53 + 8 Leap-36 verbs).
+      New tests run exactly once (zone_tick 4 +
+      target_health 4 + backup GUI 1, what_if 5 + office
+      GUI 1, price_history 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      backup-zone-tick, backup-target-health,
+      office-what-if, store-price-history trios (service
+      dialog enlarged to fix last-line/button overlap,
+      target lines shortened, what-if card shortened,
+      all recaptured; Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2259
+      (Backup 87, Office 93, Store 81).
+      CLI smoke: backup add-job, --daemon-zone-plan
+      names exact job, --daemon-zone-once ran snapshot
+      then second tick NotDue skip, missing --tz and bad
+      zone refusals (exit 2); --target-record/--target-
+      check reachable + target-health.txt 0600, network
+      check refusal (nothing contacted), used-over-
+      capacity refusal; office --whatif scenarios/goal
+      seek/data table + what-if.txt 0600, missing-vars,
+      unbracketed-goal and unknown-variable refusals
+      (exit 2); store --price-record/--price-alert plan
+      then --confirm, observation at/below target
+      triggered locally, price-history.txt 0600, bad
+      currency and triggered-rearm refusals.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-36 p1 BOS verbs are present on both sides
+      (office what-if verbs are in the main catalog)
+- [ ] Backup zone tick + target health: installed OS
+      service enforcement (host-invoked today), transfer-
+      window throttling during runs, network target probe
+      backend, live capacity measurement; real backup
+      targets/restores on Windows/macOS/Linux; live-host
+      bus grant/confirmation for zone_tick_run/
+      target_health_check; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Office what-if: Excel/LibreOffice scenario, goal
+      seek and data-table interop, applying a scenario to
+      real sheet cells, real model source in the GUI
+      (demo Margin model today); live-host bus grants for
+      sheets_what_if_*; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store price history: production Store server/
+      signing/checkout, real price feed, account and
+      notification backend for sale alerts; live-host bus
+      grant/confirmation for price_alert_plan; real
+      pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-35 tracked/window/sharing/bundles (2026-12-19, chief/bos-next20)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 280 lib + 23 bin passed;
+      crabby-office 245 lib + 3 bin passed; crabby-store
+      217 lib + 34 bin passed; crabby-agent catalog pin
+      802 measured (794 base 69178b98 + 8 Leap-35 verbs).
+      Light/Dark/Glass renders visually read:
+      office-tracked-changes, backup-transfer-window,
+      store-sharing, store-bundles trios (duplicate demo
+      line in the window dialog fixed and recaptured;
+      Glass modals opaque, no overlap/truncation);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2247 (Backup 81, Office 90, Store 78).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-35 p1 BOS verbs are present on both sides
+      (office tracked changes are in the main catalog).
+      CLI smoke: office --tracked-changes redline +
+      all-accept final blocks + --save-sidecar 0600,
+      unknown chg-99 refusal (exit 2); backup add-job,
+      --transfer-window --window-record assessment at
+      12:00 paused/next-allow 22:00, transfer-window.txt
+      0600, metered-faster-than-normal refusal; store
+      --sharing-record/--sharing-plan two-step +
+      duplicate-member refusal, sharing.txt 0600;
+      --bundle-record/--bundle-quote (USD 10.00 complete,
+      USD 4.98 saving)/--bundle-plan --confirm,
+      above-parts bundle refusal, bundles.txt 0600
+- [ ] Office tracked changes: Word/LibreOffice revision
+      interop (w:ins/w:del, formatting runs, range
+      comments), real revision source in the GUI (demo
+      revision today); live-host bus grant/confirmation
+      for office.writer_tracked_changes_*; Excel/Word
+      interop generally; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [x] Backup transfer windows: daemon enforcement landed
+      2026-12-22 (chief lane 4): stated-zone tick hours/pause
+      gate (deferred, no backoff), run pacing of newly
+      ingested bytes, unknown metered/battery fails
+      closed/slow, corrupt/mismatched policy fails closed;
+      VM unit/integration tests only
+- [ ] Backup transfer windows remainder: OS metered/battery
+      detection (host probe feeding EnvState; until then
+      pause policies defer in the zone tick), pacing
+      timing on real backup targets/restores on Windows/
+      macOS/Linux, mid-file pacing for one huge file;
+      live-host bus grant/confirmation for
+      set_transfer_window; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store sharing + bundles: production Store server/
+      signing, family account backend for real grants,
+      checkout/payment for bundle completion; live-host
+      bus grant/confirmation for sharing_plan/bundle_plan;
+      real pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-34 mail-merge/kit/storage/gift (2026-12-19, chief/bos-next19)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 275 lib + 22 bin passed;
+      crabby-office 238 lib + 3 bin passed; crabby-store
+      209 lib + 33 bin passed (incl. fixing a pre-existing
+      duplicated #[test] on the Leap-32 wishlist GUI test
+      that ran it twice in parallel against one temp dir);
+      crabby-agent catalog pin 794 measured (787 base
+      b91299b5 + 7 Leap-34 verbs). Light/Dark/Glass renders
+      visually read: office-mail-merge,
+      backup-recovery-kit, store-storage-usage,
+      store-gift-redeem trios (recovery-steps truncation
+      fixed by wrapping and recaptured; Glass modals
+      opaque); gallery recount exact: header == refs ==
+      disk == TOC == 2235 (Backup 78, Office 87, Store 72).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-34 p1 BOS verbs are present on both sides
+      (office mail merge is in the main catalog).
+      CLI smoke: office --mail-merge preview/plan +
+      bad-mapping refusal; backup add-job,
+      --recovery-kit --kit-record + passphrase-shaped
+      fingerprint refusal, recovery-kit.txt 0600; store
+      --storage-record/--storage/--storage-clear-plan
+      --confirm + bad-category refusal,
+      storage-usage.txt 0600; --gift-validate ok +
+      bad-checksum refusal, --gift-plan recorded masked
+      only (full code absent from file),
+      gift-redeem-plans.txt 0600
+- [ ] Office mail merge: merged-document execution and
+      sending/printing, contacts/address-book backend,
+      Word MERGEFIELD / Excel/LibreOffice interop;
+      live-host bus grant for
+      office.writer_mail_merge_preview; real
+      pointer/screen reader/high-DPI, native-speaker
+      review of es/fr/de
+- [ ] Backup recovery kit: split-share generation, real
+      escrow/institution handoff, GUI first-recording
+      fingerprint entry, real backup targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for record verb; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store storage + gift: live per-app size measurement
+      and a verified clear-cache executor, production
+      Store server/signing and account/balance backend
+      for real gift redemption; live-host bus
+      grant/confirmation for clear-plan/redeem-plan; real
+      pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-33 chart/verify/reviews/queue (2026-12-19, chief/bos-next18)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 272 lib + 21 bin passed;
+      crabby-office 234 lib + 3 bin passed; crabby-store
+      203 lib + 33 bin passed; crabby-agent catalog pin
+      787 measured (778 base + 9 Leap-33 verbs).
+      Light/Dark/Glass renders visually read:
+      office-chart-analytics, backup-verify-schedule,
+      store-reviews, store-download-queue trios (chart QA
+      seed selection, schedule-button truncation and
+      store dialog sizing fixed and recaptured); gallery
+      recount exact: header == refs == disk == TOC ==
+      2223 (Backup 75, Office 84, Store 66).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      9 Leap-33 BOS verbs are present on both sides.
+      CLI smoke: office --chart + bad-spec refusal;
+      backup add/run job, --verify-set weekly,
+      --verify-record full-hash + manifest, unknown-job
+      refusal, verify-schedule.txt 0600; store
+      review submit/list/moderate + bad-stars refusal,
+      reviews.txt 0600; queue enqueue/start/progress/
+      pause/resume/verify-ok + verify-bad/retry +
+      illegal-progress refusal, download-queue.txt 0600
+- [ ] Office chart analytics: editable chart parts in
+      XLSX/ODS/PPTX, real Excel/LibreOffice interop of
+      trendlines/error bars/data labels, live-host bus
+      grant for office.sheets_chart; real pointer/screen
+      reader/high-DPI, native-speaker review of es/fr/de
+- [ ] Backup verification schedule/history: a real
+      scheduling host/daemon that runs due verifications,
+      signed attestation of history, real backup targets/
+      restores on Windows/macOS/Linux; live-host bus
+      grant/confirmation for set/record verbs; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store reviews + download queue: production Store
+      server/signing, review publication/moderation
+      backend and account identity if ever built, queue
+      fetcher wiring to the verified-manifest download
+      path with real artifacts; live-host bus
+      grant/confirmation for submit/moderate/apply; real
+      pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-32 batch/wishlist/local-due/pivot (2026-12-19, chief/bos-next17)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 270 lib + 20 bin passed;
+      crabby-office 230 lib + 3 bin passed; crabby-store
+      199 lib + 32 bin passed; crabby-agent catalog pin
+      778 measured (767 base + 11 Leap-32 verbs).
+      Light/Dark/Glass renders visually read: store-batch,
+      store-wishlist, backup-service-local-due,
+      office-pivot-materialise trios (wishlist/batch line
+      overlap and zone-button truncation fixed and
+      recaptured); gallery recount exact: header == refs
+      == disk == 2211 (Backup 72, Office 81, Store 60;
+      TOC lines for those three sections updated).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      11 Leap-32 BOS verbs are present on both sides
+- [ ] Store batch GUI/bus + wishlist: production signed
+      manifest/server and signing, real Downloads artifacts
+      and installed set on Windows/macOS, batch under
+      concurrent install/journal recovery on real
+      filesystems; live-host bus grant/confirmation for the
+      six batch verbs + wishlist_toggle; real pointer/
+      screen reader/high-DPI, native-speaker review of
+      es/fr/de strings
+- [ ] Backup local due + orchestrated tick bus: stated-zone
+      daemon tick (still UTC template), real jobs file and
+      backup targets/restores on Windows/macOS/Linux,
+      DST transitions on real hosts; live-host bus grant
+      for backup.local_due / run_orchestrated_tick; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Office pivot materialise: XLSX/ODS pivotTable parts,
+      real Excel/LibreOffice interop of materialised
+      values, live-host bus grant/confirmation; real
+      pointer/screen reader/high-DPI
+
+## Backup + Office + Store Leap-31 rules/service/library (2026-12-19, chief/bos-next16)
+- [x] Offline evidence (2026-12-19, cargo --offline -j1,
+      debuginfo=0): crabby-backup 269 lib + 20 bin passed;
+      crabby-office 229 lib + 3 bin passed; crabby-store
+      197 lib + 29 bin passed; crabby-agent
+      full_suite_catalog_count_is_pinned passed with catalog
+      pin 767 measured (755 base + 12 Leap-31 verbs).
+      Light/Dark/Glass renders visually read: office-rules,
+      backup-service, store-library-detail trios (office
+      seed recaptured with matching CF rule); gallery
+      recount exact: header == refs == disk == 2199
+      (Backup 69, Office 78, Store 54)
+- [ ] Office rules manager + CF/DV bus verbs: live-host bus
+      grant/confirmation for apply/clear, real pointer/
+      screen reader/high-DPI, native-speaker review of
+      es/de/fr strings, XLSX/ODS rule round-trip after
+      agent-applied rules in Excel/LibreOffice
+- [ ] Backup service plan + signing/rotation/next-runs bus
+      verbs: install generated systemd/launchd/Windows
+      task files on real hosts and prove tick cadence and
+      uninstall; live-host bus grant for the four sensitive
+      reads; real pointer/screen reader/high-DPI,
+      native-speaker review
+- [ ] Store library audit/reclaim verbs + detail modal:
+      production signed manifest and real installed set,
+      reclaim under concurrent install, symlink/race cases
+      on real filesystems; live-host bus grant/confirmation
+      for store.reclaim_library; GUI batch install/
+      uninstall dialogs and batch bus registration remain
+      owed (untouched in Leap-31)
+
+## Backup + Office + Store Leap-30 headers/fields/print/orchestration/updates (2026-12-19, chief/bos-next15)
+- [x] Offline evidence (2026-12-19, cargo --offline -j1,
+      debuginfo=0): crabby-backup 269 lib + 19 bin passed;
+      crabby-store 196 lib + 28 bin passed; crabby-office
+      227 lib + 3 bin passed (incl. repeated-header,
+      live-TOC/page-field and print/PDF model tests);
+      crabby-agent full_suite_catalog test passed with
+      catalog pin 755 measured (750 base + 5 Leap-30
+      verbs). CLI smoke: crabby-office --print-preview
+      (A4) and --export-pdf produced a %PDF-1.4 file.
+      Light/Dark/Glass renders visually read:
+      backup-orchestration, office-print, store-updates-plan
+      trios (button-overlap/truncation fixes recaptured);
+      gallery recount exact: header == refs == disk ==
+      TOC sum == 2190 (Backup 66, Office 75, Store 51)
+- [ ] Office print/PDF: open model PDFs in real viewers
+      (Acrobat/Preview/browser) and compare against
+      LibreOffice/Word pagination; embedded-font and
+      non-WinAnsi fidelity, real printer/spooler output,
+      headers/footers in the editing canvas, DOCX/ODT
+      field/repeat-header round-trip with Word/LibreOffice;
+      real pointer/screen reader/high-DPI, native-speaker
+      review of es/de/fr strings
+- [ ] Backup orchestration GUI: real multi-job tick from a
+      jobs file on Windows/macOS/Linux filesystems,
+      fingerprint-change refusal under concurrent edits,
+      failure-policy behaviour with real failing jobs;
+      live-host bus grant for backup.orchestration_simulate;
+      real pointer/screen reader/high-DPI, native-speaker
+      review
+- [ ] Store updates report: production signed manifest and
+      server, real installed set with delta artifacts,
+      CLI --updates-report against a production manifest;
+      live-host bus grant for store.updates_report; GUI
+      batch install/uninstall dialogs and batch bus
+      registration remain owed (untouched in Leap-30)
+
+## Backup + Office + Store Leap-29 compression/shared/pagination/host/artifact (2026-12-19, chief/bos-next14)
+- [x] Offline evidence (2026-12-19, cargo --offline):
+      crabby-backup 268 lib + 19 bin passed; crabby-office
+      221 lib + 3 bin passed; crabby-store 195 lib + 28 bin
+      passed (artifact-picker test re-run after the dialog
+      height fix); crabby-agent --lib 58/60 with catalog
+      pin 750 and the shared-store dispatch test passing —
+      the 2 failures are pre-existing/environmental on the
+      base (calculator u64-max string typo; undo-tokens
+      test needs nmcli/rfkill, absent on this VM).
+      crabby-store cross-checks pass for
+      x86_64-pc-windows-gnu and aarch64-apple-darwin
+      (compile only, no real-hardware proof).
+      Light/Dark/Glass renders visually read:
+      backup-shared, office-contents, store-artifact new
+      trios, store-host recaptured in place (honest
+      metered/user-active unknown lines on this VM);
+      gallery recount exact: header == refs == disk ==
+      TOC sum == 2181 (Backup 63, Office 72, Store 48)
+- [ ] Backup compression interop: read a Leap-29 compressed
+      chunk store with a pre-Leap-29 binary and prove it
+      fails closed without restoring wrong bytes; large
+      real-file corpus ratio/CPU/memory, sparse-file
+      allocation on real Windows/macOS/Linux filesystems,
+      interrupted ingest and bit-rot in compressed payloads
+- [ ] Backup shared store: real multi-job migration/GC on
+      Windows/macOS/Linux filesystems, retire after healthy
+      verify, changed-inventory refusal under concurrent
+      jobs, real pointer/screen reader/high-DPI, native
+      speaker review of es/de/fr dialog strings; live-host
+      bus grant/confirmation for the four shared verbs
+- [ ] Office pagination: compare model page breaks with
+      real font metrics and LibreOffice/Word print/PDF
+      output across styles, tables, lists, quotes and long
+      documents; repeated table headers and live TOC field
+      refresh were unimplemented at Leap-29 and landed in
+      Leap-30 (see above); real pointer/screen
+      reader/high-DPI and native-speaker proof
+- [ ] Store host legs: real Linux NetworkManager metered/
+      guessed-metered and logind idle/active sessions,
+      Windows last-input idle transitions, macOS HID idle;
+      Windows/macOS metered sources remain unwired and must
+      stay named unknown until a real source is proven
+- [ ] Store artifact picker: production signed manifest and
+      real Downloads folder on Linux/Windows/macOS, large
+      artifact verify/install interruption, symlink/race
+      cases on real filesystems, real pointer/screen
+      reader/high-DPI and native-speaker review; GUI batch
+      install/uninstall dialogs and batch bus registration
+      remain owed and were not part of Leap-29
+
+## Shell surfaces wiring (2026-12-18, chief/shell-next10)
+- [x] Offline unit tests: shell_surfaces Start/Tray/
+      Notification/Progress entry points (ghost gates, seeding,
+      persistence, DND schedule, snooze/search/toast verdicts,
+      progress seam roundtrip + stale expiry); agent surface
+      verbs gate/apply; stepper specs (native units/ranges,
+      overlay, replay step size); winget discovery safe-id +
+      protected-system refusal + executor argv (mock runner)
+- [x] Headless Light/Dark/Glass renders: Start pinned/folder/
+      Recommended, tray overflow + progress bar, notification
+      center snooze/grouping (visually verified)
+- [ ] Real-host proof: winget uninstall of a real portable
+      package on Windows (discovery is filesystem-proven only),
+      Flatpak uninstall unchanged, DND schedule suppressing a
+      real D-Bus toast, progress seam from a real suite app
+      reporter, tray overflow/Start folder under real pointer
+      input on Windows/macOS/Linux compositors
+
+## Shell surfaces next (2026-12-19, chief/shell-next11)
+- [x] Offline unit tests: shell_surfaces desktop dedup
+      sort/drop/persist, lock tighten-only, window honest
+      close legs, tray register/status-cluster/agenda,
+      zoneinfo escape refusal (10 shell_surfaces tests);
+      crabby-agent shell dispatch (9) + catalog pin 719 (1)
+- [x] Headless Light/Dark/Glass renders visually verified:
+      Start folder rename, letter-jump overlay, notification
+      history search, calendar agenda (12 shots, gallery
+      2163 to 2175 exact)
+- [x] CLI smoke in isolated data dir: desktop/lock/windows/
+      tray status reads, unconfirmed write refused, tray
+      register + lock preview applied, ghost window close
+      refused
+- [ ] Real-host proof: Start drag-to-group/reorder and
+      folder rename under real pointer/keyboard input on
+      Windows/macOS/Linux compositors; desktop icon drag,
+      auto-arrange and show/hide on a real desktop; tray
+      status readings from real battery/network/Bluetooth
+      hardware; agenda from a real synced Calendar account
+      store; lock policy enforced by crabby-lock/login in a
+      real session (idle/sleep/dynamic lock, preview
+      redaction); window focus/close/move against a real
+      compositor/EWMH (model-only close stays Partial until
+      then); DND schedule and tomorrow-morning snooze across
+      a real DST transition; screen-reader and native-speaker
+      i18n pass for the new Chrome strings; high-DPI renders
+
+## Shell shared-model (2026-12-19, chief/shell-next12)
+- [x] Offline unit tests (j1, debuginfo=0 after OOM/quota at
+      j2): crabby-auth lock_policy 2 passed; crabby-shell
+      shell_surfaces+chrome 14 passed; crabby-agent wm/shell
+      shared model, settings journal undo/redo, shell subset
+      no lock/login verb, catalog pin 721 (4 passed across
+      two runs; journal test uses a non-sensitive toggle
+      because sensitive changes are redacted and skipped)
+- [x] Headless Light/Dark/Glass renders visually verified:
+      Settings change-history panel (redacted entry shown as
+      value hidden) and lock-policy enforced preview
+      (notifications hidden, media hidden, 5-minute idle);
+      6 shots, gallery 2175 to 2181 exact. CLI smoke in
+      isolated data dir: desktop/lock/windows state reads,
+      unconfirmed desktop sort refused
+- [ ] Real-host proof: wm.* vs shell.window_* coherence in a
+      live shell session; desktop sort/reconcile on real
+      displays at several resolutions/scales; lock policy
+      enforced in a real session (idle/sleep wake, preview
+      redaction, media/widgets, lockout timing) with a real
+      authenticator; settings journal undo/redo against real
+      host backends (rfkill/mimeapps/autostart legs);
+      screen-reader/native-speaker pass for history Chrome
+      strings; high-DPI renders
+
+## Shell journal/taskbar/digest/search (2026-12-19, chief/shell-next13)
+- [x] Offline unit tests (j1, debuginfo=0, incremental=0;
+      disk-quota failures on two attempts were retried, not
+      counted): crabby-shell lib filtered
+      settings_change_history+shell_surfaces+
+      notification_digest+taskbar_pins+search_overlay_model
+      58 passed, 1 failed (federation tier order outranked
+      frecency); after making overlay score primary and
+      federation the score-tiebreak, the 2 affected search
+      tests passed. crabby-agent catalog 2 passed (pin 725
+      measured), shell+settings 11 passed (journal undo/redo
+      through registry, no lock/login verb, sensitive gate)
+- [x] CLI smoke in isolated data/config/settings dirs:
+      settings set unconfirmed refused, confirmed set
+      journaled, history can-undo, undo/redo --confirm
+      round-trip 60%<->55%; surfaces taskbar list/pin/move
+      (unconfirmed refused, legacy pins migrated, badges);
+      surfaces notifications digest state/on/schedule
+      07:30/release/off (unconfirmed refused). Stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 12 read; Glass panels opaque, no overlap):
+      Settings history Undo/Redo buttons (redacted entry
+      hidden), Notifications digest bar (on, 2 held,
+      releases, Turn off/Release now), taskbar jump menu
+      (jump recent, unpin, clear recents, move left/right),
+      search federation overlay (files: Apps+Settings
+      groups). Gallery 2181 to 2193 exact
+      (header == refs == disk == TOC == 2193)
+- [ ] Real-host proof: GUI Undo/Redo buttons + Ctrl+Z/Y
+      pointer/keyboard in a live session and against real
+      host backends; taskbar badges/jump recents/close-window
+      against a real compositor/EWMH; digest holding and
+      scheduled release across real time/DST with the real
+      notification server and DND; search private mode with
+      real recents/history; screen-reader and native-speaker
+      i18n pass for history/digest/taskbar strings;
+      high-DPI renders; Windows/macOS/Linux compositors
+
+## Shell layouts/session (2026-12-19, chief/shell-next14)
+- [x] Offline unit tests (j1, debuginfo=0, incremental=0;
+      one disk-quota failure retried after cleaning own
+      incremental artifacts, not counted): crabby-shell lib
+      filtered session_restore+shell_surfaces+agent::+core::+
+      search_overlay_model 95 passed; crabby-agent lib
+      filtered catalog+shell 13 passed (catalog pin 728
+      measured, session_state sensitive gate, no lock/login
+      verb); crabby-shell binary builds
+- [x] CLI smoke in isolated data/config dirs: layouts
+      list/preview/diff, unconfirmed capture refused,
+      restore Work applied (2 moved), rename + hotkey;
+      session state/preview/capture/restore (3 placed),
+      minimized toggle; stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 6 read; Glass cards opaque, no overlap/truncation):
+      Settings workspace-layouts card (Focus/Work, hotkey,
+      restore preview) and session-restore card (3-window
+      snapshot, health 100, full preview, policy toggles).
+      Gallery 2193 to 2199 exact
+      (header == refs == disk == TOC == 2199)
+- [ ] Real-host proof: layout capture/restore/hotkeys and
+      session capture/restore against real windows/monitors
+      and a real compositor/EWMH (moves are WM-model only;
+      missing-app launch waves are a host leg never executed
+      here); login-time session restore incl. crash-loop
+      quarantine with real crash history, monitor topology/
+      scale changes; GUI card pointer/keyboard (rename entry)
+      in a live session; screen-reader/native-speaker i18n
+      pass for layouts/session strings; high-DPI renders;
+      Windows/macOS/Linux compositors
+
+## Shell quick/switcher/idle/audit + taskbar close (2026-12-19, chief/shell-next15)
+- [x] Offline scoped tests: crabby-shell lib filtered
+      shell_surfaces/agent/policy_audit/core 75 passed;
+      crabby-agent lib filtered catalog/shell 13 passed
+      (catalog pin measured 736, schemas carry no authority
+      keys, no lock/login verb)
+- [x] CLI smoke isolated data/settings dirs: quick state,
+      unconfirmed write refused, show game-mode, night-light
+      toggle Partial stored-only, switcher grouping/state,
+      idle lock 900 + deadline/plan-refusal state, audit
+      state/prune; stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 15 read; Glass cards/menu opaque, no overlap):
+      Settings quick/switcher/idle/audit cards and taskbar
+      close-window menu. Gallery 2199 to 2214 exact
+      (header == refs == disk == TOC == 2214)
+- [ ] Real-host proof: Quick radio/volume/brightness
+      backends on real hardware; switcher live compositor
+      thumbnails/modifier-release/real windows; idle
+      actuators in live X11/Wayland/logind sessions
+      (display blank, suspend/hibernate, inhibitors);
+      policy audit concurrent writers/tamper-proof storage;
+      taskbar close against real compositor windows; GUI
+      pointer/keyboard, screen reader, native-speaker i18n,
+      high-DPI; Windows/macOS/Linux
+
+## Shell family/policy/search/plans (2026-12-19, chief/shell-next16)
+- [x] Offline scoped tests: crabby-shell lib filtered
+      shell_surfaces/agent/core/settings_applet_backends/
+      consumers 86 passed; crabby-shell bin layout 18 passed
+      (shortcut-row count formula updated for the surface
+      rows added since shell-next14); crabby-agent lib
+      filtered shell 11 passed + catalog pin measured 743.
+      Full crabby-agent lib: 59 passed, 2 failed pre-existing/
+      unrelated (calculator programmer decimal, live undo
+      Wi-Fi backend nmcli/rfkill absent on VM)
+- [x] CLI smoke isolated data/settings dirs: family
+      state/add-child (unconfirmed refused)/screen-time/
+      bedtime/block/decision, policy set/state, search-privacy
+      set-bool/set-number bounds refused/decide, plans
+      stored/optimize/pool system-member refused/remote
+      refused/dial refused; family/policy/settings stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 12 read; Glass cards opaque, no overlap, real
+      seeded state on first paint): Settings family/policy/
+      search-privacy/plans cards. Gallery 2214 to 2226 exact
+      (header == refs == disk == TOC == 2226; no new exact
+      duplicates among the 12)
+- [ ] Real-host proof: family enforcement in live
+      login/lock sessions (usage tracking, category/app
+      blocking, web filter backend); policy consumption by
+      every honoured backend on real sessions; search index/
+      web/semantic backends honouring prefs live; applet plan
+      execution backends (TRIM/defrag helper, pool creation,
+      colord assignment, remote host listener, modem dial,
+      speech synthesizer) - previews only here; GUI
+      pointer/keyboard, screen reader, native-speaker i18n,
+      high-DPI; Windows/macOS/Linux
+
+## Shell sound/power/focus/devices (2026-12-19, chief/shell-next17)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 88 passed; shell bin layout
+      18 passed; crabby-agent shell/catalog 13 passed
+      (catalog pin measured 751 = 743 + 8). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed
+      and out-of-bound refusals, mic/delivery decisions,
+      energy recommendations, pair/test-page preview
+      refusals; state files 0600. 12 screenshots
+      (sound-mic/power-battery/focus/devices x
+      Light/Dark/Glass, seeded state) read visually;
+      gallery exact 2238 (header == refs == disk == TOC);
+      3 pre-existing media-aac sha256 duplicate groups
+      noted, untouched. Pre-existing unrelated
+      crabby-agent lib failures (calculator programmer
+      decimal; live-undo Wi-Fi nmcli/rfkill absent) not
+      chased.
+- [ ] Real-host proof: PulseAudio/PipeWire volume/mute/device
+      apply and mic portal enforcement (capture indicator,
+      per-app grants) on a real audio stack; power-profiles-
+      daemon/logind profile, timeout, lid/power-button and
+      charge-limit apply on real battery hardware;
+      notification daemon delivery/focus/session enforcement
+      live; BlueZ pairing/discoverable, CUPS default printer
+      + test page, SANE scan, pen/camera backends on real
+      devices; GUI pointer/keyboard, screen reader,
+      native-speaker i18n, high-DPI; Windows/macOS/Linux
+      real-host equivalents for every leg above. Previews
+      and stored prefs here claim none of it.
+## Shell update/apps/display/accounts (2026-12-19, chief/shell-next18)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 90 passed; shell bin layout
+      36 passed; crabby-agent shell/catalog 12 passed
+      (catalog pin measured 759 = 751 + 8). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed,
+      out-of-bound, incapable-default and overlap refusals,
+      honest check-unavailable, reset/uninstall preview
+      refusals, sync-master refusal; state files 0600.
+      12 screenshots (update-recovery/apps-defaults/
+      display-graphics/accounts-signin x Light/Dark/Glass,
+      seeded state) read visually; gallery exact 2250
+      (header == refs == disk == TOC); 3 pre-existing
+      media-aac sha256 duplicate groups noted, untouched.
+      Pre-existing unrelated crabby-agent lib failures
+      (calculator programmer decimal; live-undo Wi-Fi
+      nmcli/rfkill absent) not chased.
+- [ ] Real-host proof: package-manager/update backend check,
+      download, install, pause/restart enforcement and
+      snapshot backend restore points/reset/go-back on a
+      real system; default-apps registry/xdg-mime apply,
+      startup-entry apply and uninstall/modify execution;
+      compositor display arrangement/mode/scale/night-light/
+      HDR/colour-profile apply on real multi-monitor
+      hardware; accountsservice/logind sign-in policy,
+      dynamic lock, guest and work/school connection;
+      GUI pointer/keyboard, screen reader, native-speaker
+      i18n, high-DPI; Windows/macOS/Linux real-host
+      equivalents for every leg above. Previews and stored
+      prefs here claim none of it.
+## Shell host next7-depth legs indexer-rank/D-Bus-variant/Wayland-input/WASM-global/IPP-finish/logind-schedule/a11y-collection/kiosk-allowlist (2026-12-19, chief/shell-next37)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 61 passed
+      (incl. 8 new shell_next37 tests: indexer rank
+      BM25/phrase/prefix/fuzzy + 0600; D-Bus variant
+      signature/match-rule/error; Wayland repeat/pointer/
+      lock/layer geometry; WASM i64=126/f64=3.75 globals,
+      memory.grow cap, table null, atomics/third-party
+      refusals, audit 0600; IPP finishing negotiation/
+      reasons + loopback Get-Printer-Attributes; logind
+      inhibit/schedule/cgroup + summary 0600; AT-SPI
+      collection/table/hypertext/value; kiosk allowlist/
+      URL/IME/OSK/audit 0600 + agent assess10 plan-only
+      with execute-shaped ops refused); shell bin 36
+      passed; crabby-agent shell 11 + catalog_pin 1 passed
+      (catalog pin 865 = 863 + 2); cargo check bin+agent
+      green; i18n parity 0 errors (40 pre-existing
+      unused-key warnings). Re-runs disclosed: lib
+      host_next7 first run 7 passed / 1 failed (test
+      asserted Some(..) where rows render Ok(..)), fixed
+      and re-run in the 61/61 host_next suite; one bin
+      test compile was OOM-killed (SIGKILL) under parallel
+      lane memory pressure, re-run with -j2 green; no code
+      change from the OOM. CLI smoke in an isolated HOME
+      only: indexer rank + rank-counts, dbus variant,
+      wayland input, wasm global, ipp finish, session
+      schedule, a11y collection, kiosk allowlist all exit
+      0 with executed rows; assess *-plan sampled exit 0,
+      assess ipp-cancel/poweroff exit 1, indexer bogus
+      exit 2 usage; summary/audit/registry/journal files
+      0600. What was really executed: everything above
+      inside isolated test HOME / explicitly scoped state
+      dirs and the 127.0.0.1 ephemeral fake IPP server;
+      what is modelled/fixture: see CORE_SUITE_GAPS
+      shell-next37 table (generated corpus labelled, no
+      session bus/compositor/CUPS/AT-SPI service on this
+      VM, no third-party code, no power/print/compositor/
+      session/kiosk execution). 24 screenshots (hostnext7
+      indexer-rank/dbus-variant/wayland-input/wasm-global/
+      ipp-finish/logind-schedule/a11y-collection/
+      kiosk-allowlist x Light/Dark/Glass, real executor
+      results from an isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually (samples across
+      themes incl. Glass; opaque Glass, no overlap/tofu
+      beyond the card renderer's standard row/button
+      ellipsis); gallery header == refs == disk == 2604
+      (2589 ### headings, 15 pre-existing grouped entries
+      untouched, no missing/unindexed/duplicate refs).
+      Pre-existing warnings documented, not chased: unused
+      items in shell lib, one bin unreachable-pattern
+      warning.
+- [ ] Real-host proof owed (shell-next37 legs): indexer
+      ranking/phrase/fuzzy over a real-home corpus with
+      live inotify wiring; live session-bus variant/match
+      -rule subscription and method calls; real compositor
+      keyboard repeat/relative-pointer/pointer-lock/
+      layer-shell; third-party WASM under sandbox
+      enforcement with cryptographic verification (atomics/
+      threads/full proposals unimplemented); real CUPS
+      finishing/state-reasons/printer attributes; real
+      logind inhibitor taking/scheduled shutdown/cgroup/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + OSK +
+      allowlist enforcement + exit gesture. No live
+      enforcement beyond scoped/generated/fixture/loopback
+      execution is claimed.
+
+## Shell host next6-depth legs indexer-scale/D-Bus-fd/Wayland-output/WASM-vector/IPP-progress/logind-users/a11y-action/kiosk-watchdog (2026-12-19, chief/shell-next36)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 53 passed
+      (incl. 8 new shell_next36 tests: indexer scale
+      5000/4750/250 compaction/GC/integrity + 0600; D-Bus
+      fd fixture/signature validator/correlation +
+      fake-bus multi-call roundtrip; Wayland output/
+      fractional-scale/presentation/touch +
+      fake-compositor roundtrip; WASM f32x4=7/i16x8=123/
+      v128-memory exact results, relaxed-simd/memory64/
+      third-party refusals, annotations, audit 0600; IPP
+      progress model/supplies/negotiation + loopback
+      polling to 100%; logind users/linger/seat/idle +
+      enumeration 0600; AT-SPI action/diff/boundaries/
+      magnifier; kiosk watchdog/IME-refusal/swipe/audit
+      0600 + agent assess9 plan-only with execute-shaped
+      ops refused); shell bin 36 passed; crabby-agent
+      shell 11 + catalog_pin 1 passed (catalog pin
+      measured 863 = 861 + 2 from the pin test failure
+      output left: 863, then updated and re-run green);
+      i18n parity 0 errors (40 pre-existing unused-key
+      warnings). Re-runs disclosed: lib host_next first
+      run 51 passed / 2 failed (test word count 7 vs
+      actual 8; i32.const 100 needed two-byte signed LEB),
+      fixed and re-run 53/53; catalog_pin first run failed
+      at the old 861 pin by design (measurement), re-run
+      1/1 after the pin update. CLI smoke in an isolated
+      HOME only: indexer scale + scale-counts, dbus fd,
+      wayland output, wasm vector, ipp progress, session
+      users, a11y action, kiosk watchdog all exit 0 with
+      executed rows; assess *-plan sampled exit 0, assess
+      ipp-cancel/poweroff exit 1, indexer bogus/kiosk exit
+      exit 2 usage; summary/audit/enumeration/registry/
+      session-audit/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, scoped
+      fake-bus/fake-compositor Unix sockets, and the
+      127.0.0.1 ephemeral fake IPP server; what is
+      modelled/fixture: see CORE_SUITE_GAPS shell-next36
+      table (generated corpus labelled, no session bus/
+      compositor/CUPS/AT-SPI service on this VM, no
+      SCM_RIGHTS, no third-party code, no power/print/
+      compositor/session/kiosk execution). 24 screenshots
+      (hostnext6 indexer-scale/dbus-fd/wayland-output/
+      wasm-vector/ipp-progress/logind-users/a11y-action/
+      kiosk-watchdog x Light/Dark/Glass, real executor
+      results from an isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually (8 samples
+      across themes incl. Glass; opaque Glass, no
+      overlap/tofu beyond the card renderer's standard
+      row/button ellipsis); gallery header == refs ==
+      disk == 2580 (2565 ### headings, 15 pre-existing
+      grouped entries untouched, no missing/unindexed/
+      duplicate refs). Pre-existing warnings documented,
+      not chased: unused variables in host_exec/host_next3,
+      one bin unreachable-pattern warning; calculator
+      failure pre-existing per bundle brief, not in scope.
+- [ ] Real-host proof owed (shell-next36 legs): indexer
+      scale/compaction/GC over a real-home corpus with
+      live inotify wiring and on-disk segment interop;
+      live session-bus SCM_RIGHTS fd passing and method
+      calls; real compositor wl_output modes/transforms,
+      fractional scale, presentation-time, tablet/touch;
+      third-party WASM under sandbox enforcement with
+      cryptographic verification (relaxed-simd/memory64/
+      full SIMD proposals unimplemented); real CUPS job
+      progress/supplies/subscription events; real logind
+      enumeration/linger/seat VT switching/idle actions/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + OSK +
+      watchdog process control + exit gesture. No live
+      enforcement beyond scoped/generated/fixture/
+      loopback/fake-socket execution is claimed.
+
+## Shell host next5-depth legs indexer-query/D-Bus-signal/Wayland-DnD/WASM-SIMD/IPP-template/logind-session/a11y-hyperlink/kiosk-multi (2026-12-19, chief/shell-next35)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 45 passed
+      (incl. 8 new shell_next35 tests: indexer phrase/
+      prefix/field/merge/watch + 0600; D-Bus signal encode/
+      Set refusal/nested variant/error mapping + fake-peer
+      roundtrip; Wayland drag/stacking/popup/repeat/axis +
+      fake-compositor roundtrip; WASM SIMD exact lane
+      results, tail-call, exceptions/atomics/GC/third-party
+      refusals, audit 0600; IPP template/negotiation/lease
+      + loopback typed-groups roundtrip; logind class/
+      runtime/redaction/schedule exact elapses; AT-SPI
+      hyperlink/value/focus/dedupe; kiosk multi-app/IME/
+      prediction/audit 0600 + agent assess8 plan-only with
+      execute-shaped ops refused); shell bin 36 passed;
+      crabby-agent shell 11 + catalog_pin 1 passed (catalog
+      pin measured 861 = 859 + 2 from the pin test failure
+      output left: 861, then updated and re-run green);
+      i18n parity 0 errors (40 pre-existing unused-key
+      warnings). Re-runs disclosed: catalog_pin first run
+      failed at the old 859 pin by design (measurement),
+      re-run 1/1 after the pin update; screenshot render
+      first attempt wrote nothing (tilde not expanded in
+      env assignment), re-run 24/24. CLI smoke in an
+      isolated HOME only: indexer query + query-counts,
+      dbus signal, wayland dnd, wasm simd, ipp template,
+      session class, a11y hyperlink, kiosk multi all exit 0
+      with executed rows; assess *-plan (8) exit 0, assess
+      ipp-print/poweroff exit 1, ipp print/kiosk exit/bogus
+      exit 2 usage; segment/audit/state/registry/journal
+      files 0600. What was really executed: everything
+      above inside isolated test HOME / explicitly scoped
+      state dirs, scoped fake-peer/fake-compositor Unix
+      sockets, and the 127.0.0.1 ephemeral fake IPP server;
+      what is modelled/fixture: see CORE_SUITE_GAPS
+      shell-next35 table (no session bus/compositor/CUPS/
+      AT-SPI service on this VM, no third-party code, no
+      power/print/compositor/session/kiosk execution).
+      24 screenshots (hostnext5 indexer-query/dbus-signal/
+      wayland-dnd/wasm-simd/ipp-template/logind-session/
+      a11y-hyperlink/kiosk-multi x Light/Dark/Glass, real
+      executor results from an isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually (samples across
+      themes incl. Glass; opaque Glass, no overlap/tofu
+      beyond the card renderer's standard row/button
+      ellipsis); gallery header == refs == disk == 2556
+      (2541 ### headings, 15 pre-existing grouped entries
+      untouched, no missing/unindexed/duplicate refs).
+      Pre-existing warnings documented, not chased: unused
+      imports/dead code in earlier host modules and shell
+      settings, one bin warning.
+- [ ] Real-host proof owed (shell-next35 legs): indexer
+      query/segment merge over a real-home corpus with live
+      inotify wiring; live session-bus signal delivery/
+      subscription; real compositor wl_data_device drag,
+      subsurfaces, xdg_popup and input repeat/axis;
+      third-party WASM under sandbox enforcement with
+      cryptographic verification (full SIMD/exceptions/GC/
+      threads proposals unimplemented); real CUPS job
+      template/subscription lifecycle; real logind
+      sessions/seats/runtime dirs/inhibitor fds/user-switch/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + OSK +
+      exit gesture. No live enforcement beyond scoped/
+      fixture/loopback/fake-socket execution is claimed.
+
+## Shell host next4-depth legs indexer-persist/D-Bus-introspect/Wayland-surface/WASM-bulk/IPP-jobs/logind-inhibit/a11y-component/kiosk-policy (2026-12-19, chief/shell-next34)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 37 passed
+      (incl. 10 new shell_next34 tests: persist format
+      v2/migrate/quarantine/compaction/ranked query +
+      rerun determinism; D-Bus validators/introspection/
+      error fixture/GetAll body + fake-bus roundtrip;
+      Wayland surface/configure/input models + fake-
+      compositor roundtrip; WASM multi-value/sign-ext/
+      trunc-sat/bulk/funcref exact results, bulk trap,
+      component + third-party refusals, audit 0600; IPP
+      job plan/send refusal/reasons/negotiation +
+      loopback roundtrip; logind inhibitor timing/hints/
+      seats/power plan; AT-SPI bounds/selection/table/
+      listeners; kiosk policy/IME paging/OSK/exit audit
+      0600 + agent assess7 plan-only with execute-shaped
+      ops refused); shell bin 36 passed; crabby-agent
+      shell 11 + catalog_pin 1 passed (catalog pin
+      measured 859 = 857 + 2 from the pin test, then
+      updated). Re-runs disclosed: shell_next34 first run
+      7 passed / 3 failed (SUN_LEN socket path in test
+      temp dirs, i32.const 111 LEB sign bit), fixed and
+      re-run 10/10. CLI smoke in an isolated HOME only:
+      indexer persist + persist-counts, dbus introspect,
+      wayland surface, wasm bulk, ipp jobs, session
+      inhibit-depth, a11y component, kiosk policy all
+      exit 0 with executed rows; assess *-plan exit 0,
+      assess ipp-print/poweroff exit 1, ipp print/kiosk
+      exit/bogus exit 2 usage; index/audit/state/
+      registry/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, scoped
+      fake-bus/fake-compositor Unix sockets, and the
+      127.0.0.1 ephemeral fake IPP server; what is
+      modelled/fixture: see CORE_SUITE_GAPS shell-next34
+      table (no session bus/compositor/CUPS/AT-SPI
+      service on this VM, no third-party code, no
+      power/print/compositor/session/kiosk execution).
+      24 screenshots (hostnext4 indexer-persist/
+      dbus-introspect/wayland-surface/wasm-bulk/ipp-jobs/
+      logind-inhibit/a11y-component/kiosk-policy x
+      Light/Dark/Glass, real executor results from an
+      isolated HOME via CRABBY_HOSTEXEC_CARD) read
+      visually (full-size samples across themes; opaque
+      Glass, no overlap/tofu beyond the card renderer's
+      standard row ellipsis); gallery header == refs ==
+      disk == 2532 (2517 ### headings, 15 pre-existing
+      grouped entries untouched). Pre-existing
+      warnings/failures documented, not chased: unused
+      imports in host_next2/calendar, dead-code warnings
+      in host_next3/host_exec, one bin warning.
+- [ ] Real-host proof owed (shell-next34 legs): indexer
+      persistence over a real-home corpus with live
+      inotify-to-index wiring; live session-bus
+      introspection/Properties.GetAll and signal
+      delivery; real compositor wl_surface/input/xdg
+      proof; third-party WASM under sandbox enforcement
+      with cryptographic verification; real CUPS
+      Validate-Job/Create-Job/Get-Job-Attributes; real
+      logind inhibitor fds/seat attach/user-switch/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + exit
+      gesture. No live enforcement beyond scoped/
+      fixture/loopback/fake-socket execution is claimed.
+
+## Shell host next3-depth legs recursive-inotify/D-Bus-live/Wayland-live/WASM-control/IPP-attrs/session-logind/a11y-registry/kiosk-IME (2026-12-19, chief/shell-next33)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6, host_next:: 8,
+      host_next2 9, host_next3 10) 141 passed (131 base +
+      10 new shell_next33 tests: recursive scan caps/
+      cookie pairing/coalescing + real scoped-tree kernel
+      events with new-dir watch add/rm_watch/rescan +
+      state 0600; D-Bus fake-bus AUTH/Hello/GetNameOwner
+      roundtrip with redacted name lengths, signal queue
+      backpressure/coalescing/priority, address parsing,
+      honest unavailable; Wayland fake-compositor
+      get_registry+sync roundtrip, shm pool/buffer
+      lifecycle/frame callback refusals, honest
+      unavailable; WASM i64/f32/f64 typed results,
+      block/loop/if/br sum, call_indirect type checks,
+      memory bounds, per-class fuel summing to total,
+      third-party refusal, audit 0600; IPP GPA/Get-Jobs
+      localhost roundtrip, mutating-op encoder refusals,
+      subscription lease/sequence, hold/release plan;
+      logind fixture redaction, inhibitor delay timing,
+      idle-hint propagation, switch plan; AT-SPI registry
+      tree/relations, editable-text lengths, announcement
+      queue; kiosk allowlist/launch plan, IME machine,
+      gesture verifier replay refusal; agent assess6
+      plan-only with every execute-shaped op refused);
+      shell bin 36 passed; crabby-agent shell_apps 11 +
+      catalog_pin 1 passed (catalog pin measured 857 =
+      855 + 2 from the pin test, then updated). CLI smoke
+      in an isolated HOME/scoped state dir only: indexer
+      recursive (17 real kernel events, new-dir watch
+      added, cookie paired, overflow rescan) +
+      recursive-counts, dbus live (fake-bus roundtrip
+      executed, live unavailable: no session bus on this
+      VM, queue coalesced/dropped counts), wayland live
+      (fake-compositor roundtrip, live unavailable: no
+      WAYLAND_DISPLAY, shm/buffer/frame models), wasm
+      control (typed/control/table/memory/fuel outcomes),
+      ipp attrs (127.0.0.1 ephemeral fake server GPA +
+      Get-Jobs, subscription/plan models), session logind
+      (fixture/inhibitor/idle/switch-plan models), a11y
+      registry (tree/text/announcement models), kiosk ime
+      (allowlist/launch-plan/IME/gesture), assess
+      wasm-control-plan and indexer-inotify-plan ok,
+      assess ipp-print/power-off/unlock/wasm-execute
+      exit 1, wasm execute/session switch/kiosk launch/
+      dbus connect/wayland bind exit 2 usage; state/audit/
+      registry/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, the real
+      recursive inotify syscall subset on the scoped
+      tree, scoped fake-bus/fake-compositor Unix sockets,
+      and the 127.0.0.1 ephemeral fake IPP server; what
+      is modelled/fixture: see CORE_SUITE_GAPS
+      shell-next33 table (no session bus/compositor/
+      CUPS/AT-SPI service on this VM, no third-party
+      code, no power/print/compositor/session/kiosk
+      execution). 24 screenshots (hostnext3 recursive/
+      dbus-live/wayland-live/wasm-control/ipp-attrs/
+      session-logind/a11y-registry/kiosk-ime x
+      Light/Dark/Glass, real executor results incl.
+      honest unavailable from isolated HOMEs via
+      CRABBY_HOSTEXEC_CARD) read visually (contact sheet
+      of all 24 + full-size samples; opaque Glass, no
+      overlap/tofu; rows shortened and the recursive trio
+      re-rendered after first reads showed row/button
+      truncation); gallery header == refs == disk ==
+      2508 (2493 ### headings, 15 pre-existing grouped
+      entries untouched, refs/disk sets identical, no
+      duplicate refs; settings TOC 402 -> 426).
+      Pre-existing warnings/failures documented, not
+      chased: dead-code warnings in settings.rs/
+      settings_control_applets.rs/shell_surfaces.rs/
+      host_exec.rs, one unreachable-pattern warning in
+      main.rs, calendar unused-import warnings, and the
+      pre-existing crabby-agent calculator
+      expected-value typo failure (not in the scoped
+      filter). Re-runs disclosed: host_next3 lib tests
+      after first compile (4 failures fixed: Unix socket
+      SUN_LEN path, WASM i32.const LEB bound, rename-pair
+      count assertion), filtered lib suite, bin suite,
+      catalog pin measured then updated, CLI smoke once
+      (shm pool size fixed after), renders in two rounds
+      as above.
+- [ ] Real-host proof: live D-Bus AUTH/Hello/GetNameOwner
+      and AddMatch signal subscription/delivery against a
+      real session bus/login1/a11y bus; Wayland
+      get_registry/sync, wl_shm buffers and frame
+      callbacks against a live compositor; IPP
+      Get-Printer-Attributes/Get-Jobs against a real CUPS
+      with printers/jobs; recursive inotify watch over a
+      real home directory at scale incl. watch-limit
+      handling; extension runtime executing third-party
+      code under sandbox enforcement with cryptographic
+      signature verification; real logind inhibitor fds,
+      seat attach, user switching and display-manager
+      lock/unlock; AT-SPI registry/text/announcements
+      with a real screen reader; kiosk assigned-access
+      lockdown, live IME engine and physical exit
+      gesture; GUI pointer/keyboard interaction with the
+      new card buttons; native-speaker i18n review;
+      high-DPI; Windows/macOS/Linux real-host runs. No
+      live enforcement beyond the scoped/fixture/
+      loopback/fake-socket execution is claimed until
+      then.
+## Shell host next2-depth legs inotify/D-Bus-signals/Wayland-xdg/WASM-interp/IPP-localhost/session-lockseat/a11y-events/kiosk-gate (2026-12-19, chief/shell-next32)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6, host_next:: 8,
+      host_next2 9) 131 passed (122 base + 9 new
+      shell_next32 tests: inotify synthetic parse/
+      overflow + real scoped-corpus kernel events +
+      fallback diff + state 0600; D-Bus match-rule
+      allowlist/hostile refusals, subscription model,
+      PropertiesChanged/NameOwnerChanged fixtures,
+      truncation prefixes, honest unavailable; Wayland
+      configure/ack machine + refusals, fractional
+      scale, clipboard offer caps; WASM interpreter
+      add=42, capability grant/deny, fuel trap vs
+      result=200, memory-cap/unreachable traps,
+      third-party not-first-party, audit 0600; IPP
+      localhost fake-server roundtrip HTTP 200/10
+      attrs, group counts, transition models; inhibitor
+      fd dup/close/delay expiry, idle stages, seat
+      attach/detach, lock machine; AT-SPI coalescing
+      8->5, text lengths model, action plan; kiosk
+      registry gate decisions, IME commit/cancel,
+      exit-gesture timing; agent assess5 plan-only with
+      every execute-shaped op refused); shell bin 36
+      passed; crabby-agent shell_apps 11 + catalog_pin 1
+      passed (catalog pin measured 855 = 853 + 2 from
+      the pin test failure output, then updated).
+      CLI smoke in an isolated HOME/scoped state dir
+      only: indexer inotify (13 real kernel events,
+      overflow rescan model, polling fallback diff) +
+      inotify-counts, dbus signals (5 modelled, 5/5
+      hostile refused, fixtures parsed, 254 prefixes,
+      live unavailable: no session bus on this VM),
+      wayland xdg (output/seat/ping-pong, configure/ack,
+      fractional scale, clipboard offer, live
+      unavailable), wasm interp (add 42, gate/fuel/trap
+      outcomes), ipp localhost (127.0.0.1 ephemeral fake
+      server, HTTP 200, 10 attrs, groups/transitions),
+      session lockseat (fd/idle/seat/lock models),
+      a11y events (coalescing/text/action models),
+      kiosk gate (registry decisions, IME commit,
+      exit gesture), assess wasm-interp-plan and
+      indexer-watch-plan ok, assess ipp-print/power-off/
+      unlock/wasm-run exit 1, wasm execute/session
+      unlock/kiosk exit exit 2 usage; state/audit/
+      registry/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, the real
+      inotify syscall subset on the scoped corpus, and
+      the 127.0.0.1 ephemeral fake IPP server; what is
+      modelled/fixture: see CORE_SUITE_GAPS
+      shell-next32 table (no session bus/compositor/
+      CUPS/AT-SPI service on this VM, no third-party
+      code, no power/print/compositor/session/kiosk
+      execution). 24 screenshots (hostnext2 inotify/
+      dbus-signals/wayland-xdg/wasm-interp/ipp-localhost/
+      session-lockseat/a11y-events/kiosk-gate x
+      Light/Dark/Glass, real executor results incl.
+      honest unavailable from isolated HOMEs via
+      CRABBY_HOSTEXEC_CARD) read visually (8+ full-size
+      + all 24 on a contact sheet; opaque Glass, no
+      overlap/tofu; rows shortened and affected trios
+      re-rendered after first reads showed ellipsis
+      truncation); gallery header == refs == disk ==
+      2484 (2469 ### headings, 15 pre-existing grouped
+      entries untouched, refs/disk sets identical, no
+      duplicate refs; settings TOC 378 -> 402).
+      Pre-existing warnings/failures documented, not
+      chased: dead-code warnings in settings.rs/
+      settings_control_applets.rs/shell_surfaces.rs/
+      host_exec.rs, one unreachable-pattern warning in
+      main.rs, calendar unused-import warnings, and the
+      pre-existing crabby-agent calculator
+      expected-value typo failure (not in the scoped
+      filter). Re-runs disclosed: host_next2 lib tests
+      after first compile (2 failures fixed: IPP attr
+      count, WASM LEB body size), filtered lib suite,
+      bin suite, catalog pin measured then updated,
+      CLI smoke once, renders in three rounds as above.
+- [ ] Real-host proof: live D-Bus AddMatch signal
+      subscription/delivery (PropertiesChanged,
+      NameOwnerChanged, PrepareForSleep) against a real
+      session bus/login1/a11y bus; Wayland configure/ack,
+      fractional scale and clipboard transfer against a
+      live compositor; IPP against a real CUPS with
+      printers/jobs; recursive inotify watch over a real
+      home directory at scale incl. watch-limit handling;
+      extension runtime executing third-party code under
+      sandbox enforcement with cryptographic signature
+      verification; real logind inhibitor fds, seat
+      attach and display-manager lock/unlock; AT-SPI
+      events/text/actions with a real screen reader;
+      kiosk assigned-access lockdown, live IME engine and
+      physical exit gesture; GUI pointer/keyboard
+      interaction with the new card buttons;
+      native-speaker i18n review; high-DPI;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement beyond the scoped/fixture/loopback
+      execution is claimed until then.
+## Shell host next-depth legs watch/D-Bus-props/Wayland/WASM/IPP-hardening/inhibitors/a11y-tree (2026-12-19, chief/shell-next31)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6, host_next 8) 122 passed
+      (114 base + 8 new shell_next31 tests: indexer watch
+      diff 1/1/1/1/2 + debounce + cache invalidation +
+      600-file scale + corruption recovery with
+      rename-aside and snapshot 0600; D-Bus Properties
+      Get ss encode + allowlist refusals, a{sv} fixture
+      parse, signal-rule allowlist, honest unavailable;
+      Wayland global round-trip, output model + refusals,
+      seat caps, handshake machine, X11 setup fixture;
+      WASM deep validation + 4 hostile-variant refusals,
+      audit log 0600, update/rollback + tamper refusal;
+      IPP deep parse states/reasons, every truncation
+      prefix refused, mutation sweep, HTTP framing;
+      inhibitor model decisions/release/refusals, idle
+      hint, property diff; AT-SPI tree walk caps,
+      announcement queue order/expiry/coalescing,
+      magnification clamp; agent assess4 plan-only with
+      every execute-shaped op refused); shell bin 36
+      passed; crabby-agent shell_apps 11 + catalog_pin 1
+      passed (catalog pin measured 853 = 851 + 2 from the
+      pin test failure output, then updated and re-run
+      green). CLI smoke in an isolated HOME/scoped state
+      dir only: indexer watch (1 added, 1 changed, 1
+      removed, 1 renamed, 2 same; 600-file scale measured
+      8 ms; corruption detected and rebuilt) +
+      watch-counts, dbus props (5 Get encoded, a{sv}
+      parsed, 200 prefixes/67 mutations, live
+      unavailable: no session bus on this VM), wayland
+      proto (6 globals, output/seat/handshake models,
+      X11 fixture, live unavailable), wasm deep (accepted
+      + 4/4 refusals, audit log, rollback restored
+      1.0.0), ipp hardened (states/reasons parsed, 318
+      prefixes/318 mutations, HTTP framing, live
+      unavailable on 127.0.0.1:631), session inhibit
+      (3 locks, idle hint, 3-key diff), a11y tree (13
+      nodes, queue order, viewport clamp), assess
+      wasm-deep-plan ok, assess ipp-print/power-off/
+      unlock exit 1, wasm run/session switch exit 2
+      usage; snapshot/audit/journal/locks files 0600.
+      What was really executed: everything above inside
+      isolated test HOME / explicitly scoped state dirs,
+      read-only socket stat and the localhost-only
+      connect probe; what is modelled/fixture: see
+      CORE_SUITE_GAPS shell-next31 table (no session
+      bus/CUPS/compositor/AT-SPI service on this VM, no
+      IPP sent live, no third-party code, no
+      power/print/compositor/session execution). 21
+      screenshots (hostnext watch/dbus-props/wayland/
+      wasm/ipp/session/a11y x Light/Dark/Glass, real
+      executor results incl. honest unavailable from
+      isolated HOMEs via CRABBY_HOSTEXEC_CARD) read
+      visually (8 full-size + all 21 on a contact sheet;
+      opaque Glass, no overlap/tofu; rows shortened and
+      re-rendered in three rounds after first reads
+      showed ellipsis truncation); gallery header ==
+      refs == disk == 2460 (2445 ### headings, 15
+      pre-existing grouped entries untouched, refs/disk
+      sets identical, no duplicate refs). Pre-existing
+      warnings/failures documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs/host_exec.rs, one unreachable-
+      pattern warning in main.rs, and the pre-existing
+      crabby-agent calculator expected-value typo failure
+      (not in the scoped filter). Re-runs disclosed:
+      host_next lib tests after first compile, filtered
+      lib suite, bin suite, catalog pin measured then
+      re-run, CLI smoke once, renders three rounds as
+      above, final filtered lib/bin/agent re-runs after
+      row shortening.
+- [ ] Real-host proof: D-Bus Properties Get/GetAll and
+      PropertiesChanged subscription against a live
+      session bus/login1/a11y bus; Wayland handshake/
+      registry/output/seat events against a live
+      compositor and X11 setup against a real X server;
+      IPP deep states/reasons against a real CUPS with
+      printers/jobs; inotify/fanotify indexer watch over
+      a real home directory at scale; extension runtime
+      executing third-party code under sandbox enforcement
+      with cryptographic signature verification; real
+      logind inhibitor locks, seat/session properties and
+      display-manager guest switching; AT-SPI tree/
+      announcements/magnification with a real screen
+      reader; GUI pointer/keyboard interaction with the
+      new card buttons; native-speaker i18n review;
+      high-DPI; Windows/macOS/Linux real-host runs. No
+      live enforcement beyond the scoped/fixture
+      execution is claimed until then.
+## Shell host-depth legs indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19, chief/shell-next30)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6) 114 passed (108 base + 6
+      new shell_next30 tests: indexer-deep
+      rename/tombstone/rank/verify/compact/rebuild with
+      index 0600 and pure merge/rank tables; D-Bus wire
+      encode/parse round-trip for Hello/ListNames/
+      GetNameOwner, fixture ListNames reply counts,
+      malformed refusal, no-bus honest unavailable, names
+      never surfaced; IPP encode allowlist + localhost-URI
+      refusals incl. Print-Job/Cancel-Job, fixture parse
+      counts/state, names never surfaced; WASM validation
+      incl. component-model refusal, gate decision table
+      (fuel/memory/revocation/credentials), full gate
+      sequence 1 allowed/6 denied; Wayland fixture
+      encode/parse, DRM mode counts over a scoped
+      sysfs-shaped fixture, window-sync diff + no-op
+      re-sync, logind/AT-SPI fixture counts, session/a11y
+      models; agent assess3 plan-only with every
+      execute-shaped op refused); shell bin 36 passed;
+      crabby-agent shell_apps 11 + catalog_pin 1 passed
+      (catalog pin measured 851 = 849 + 2 from the pin
+      test failure output, then updated and re-run
+      green). CLI smoke in an isolated HOME/scoped state
+      dir only: indexer deep (4 added, 1 renamed, 1
+      changed, 1 removed, 1 same; ranked 3 matches;
+      verify 0 mismatches) + deep-counts, dbus probe
+      (fixture ok, live unavailable: no session bus on
+      this VM), ipp probe (fixture parsed, live
+      unavailable: nothing on 127.0.0.1:631), ext-runtime
+      gate (1 allowed/6 denied), compositor deep
+      (Wayland/X11 unavailable, handshake fixture, DRM 0
+      connectors on this VM, window-sync executed),
+      session deep (fixture + live counts 0/0 + idle
+      model), a11y deep (fixture + bus unavailable +
+      queue/magnify models), assess dbus-plan ok, assess
+      ipp-print/power-off exit 1; index/gate/journal
+      files 0600. What was really executed: everything
+      above inside isolated test HOME / explicitly scoped
+      state dirs, read-only host probes and the
+      localhost-only connect probe; what is modelled/
+      fixture: see CORE_SUITE_GAPS shell-next30 table (no
+      session bus/CUPS/compositor/AT-SPI service on this
+      VM, no IPP sent live, no third-party code, no
+      power/print/compositor/session execution). 21
+      screenshots (hostdeep indexer/dbus/ipp/ext-runtime/
+      compositor/session/a11y x Light/Dark/Glass, real
+      executor results incl. honest unavailable from
+      isolated HOMEs via CRABBY_HOSTEXEC_CARD) read
+      visually (7 full-size + all 21 on contact sheets;
+      opaque Glass, no overlap/tofu; rows shortened and
+      re-rendered once after first reads, deterministic
+      re-seed fixed); gallery header == refs == disk ==
+      2439 (2424 ### headings, 15 pre-existing grouped
+      entries untouched, refs/disk sets identical, no
+      duplicate refs). Pre-existing warnings/failures
+      documented, not chased: dead-code/private-interface
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs/host_exec.rs and the pre-existing
+      crabby-agent calculator expected-value typo failure
+      (not in the scoped filter). Re-runs disclosed:
+      host_deep lib tests after first compile, catalog
+      pin measured then re-run, filtered lib/bin/agent
+      suites, host_deep re-run after row shortening (one
+      assertion-update round), CLI smoke once, renders
+      two rounds as above; one background catalog-pin run
+      was interrupted by a runtime restart with no
+      confirmed result and was re-run in the foreground.
+- [ ] Real-host proof: D-Bus read-only client against a
+      live session bus (Hello/ListNames/GetNameOwner
+      counts); IPP Get-Printer-Attributes/Get-Jobs
+      against a real CUPS with printers/jobs; indexer
+      watch/incremental over a real home directory at
+      scale; extension runtime executing third-party code
+      under sandbox enforcement with cryptographic
+      signature verification; compositor handshake/
+      registry and window sync against a live Wayland/X11
+      session with real monitors; logind properties and
+      display-manager guest/switching; AT-SPI registry/
+      tree and announcements with a real screen reader;
+      GUI pointer/keyboard interaction with the new card
+      buttons; native-speaker i18n review; high-DPI;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement beyond the scoped/fixture execution is
+      claimed until then.
+## Shell host legs session/CUPS/indexer/IME/compositor/kiosk/sandbox (2026-12-19, chief/shell-next29)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12) 108 passed (103 base + 5 new
+      shell_next29 tests: session/CUPS/compositor probes
+      honest-unavailable with empty session env, lpstat
+      printer/queue parsers counts-only, action plans
+      non-executing; indexer seed/build/query/incremental
+      with hidden+symlink skips, index 0600, agent
+      counts-only query, bad-term refusals, journal
+      counts-only; IME env/AT-SPI unavailable, candidate
+      model counts persisted, a11y conflict re-check finds
+      alt-shift-print x2, disabled shortcuts ignored;
+      kiosk launch-plan allowed/denied/unknown-app,
+      exit-gesture model, sandbox denied-before-grant /
+      panel-allowed-after-grant / network+credentials
+      denied, attempt log, credentials decision table;
+      agent assess2 plan-only with every execute-shaped
+      op refused); shell bin 36 passed; crabby-agent
+      shell_apps 11 + catalog_pin 1 passed (catalog pin
+      measured 849 = 847 + 2 from the pin test failure
+      output, then updated and re-run green). CLI smoke in
+      an isolated HOME/scoped state dir only: session
+      probe (3 available / 2 degraded loginctl-no-logind /
+      5 unavailable on this VM), cups probe (0/0/6, no
+      lpstat/CUPS), indexer seed-demo/build/build
+      (incremental unchanged)/query (2 matches)/counts,
+      ime probe (0/0/6 + candidate model + conflict
+      re-check), compositor probe (1/0/4, no session),
+      kiosk proof, extensions seed-demo + sandbox proof
+      (0 allowed / 7 denied), assess session-plan/
+      sandbox-plan ok, assess power-off/print exit 1,
+      unknown op exit 2; index/journal/candidate/kiosk/
+      attempt-log files 0600. What was really executed:
+      everything above inside isolated test HOME /
+      explicitly scoped state dirs and read-only host
+      probes; what is modelled: see CORE_SUITE_GAPS
+      shell-next29 table (no logind/CUPS/IME/compositor/
+      kiosk/accessibility service on this VM, no D-Bus
+      call, no power/print/compositor/kiosk/code
+      execution). 21 screenshots (hostexec session-power/
+      cups-print/indexer-search/ime-a11y/compositor/
+      kiosk/sandbox-proof x Light/Dark/Glass, real
+      executor results incl. honest unavailable/degraded
+      from the isolated HOME via CRABBY_HOSTEXEC_CARD)
+      read visually, all 21 final renders (opaque Glass,
+      no overlap/truncation/tofu; rows shortened and
+      re-rendered twice after first reads, session trio
+      re-rendered a third time for the 5-digit-micros
+      truncation); gallery header == refs == disk == 2418
+      (2403 ### headings, 15 pre-existing grouped entries
+      untouched, refs/disk sets identical, no duplicate
+      refs; settings TOC 357 to 378). Pre-existing
+      warnings/failures documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs, crabby-calendar/mail warnings,
+      the shell-next23 unreachable-pattern warning in
+      main.rs, and the pre-existing crabby-agent
+      calculator expected-value typo failure (not in the
+      scoped filter). Re-runs disclosed: shell_next29 lib
+      tests run after first compile, again after row
+      shortening (one compile-fix round for two unused
+      format args), filtered lib/bin/agent suites, then a
+      final full scoped re-run after docs/gallery
+      (108/36/12 passed, rustfmt check clean; catalog pin
+      re-run after the 849 update); CLI smoke
+      once with full log; renders three rounds as above.
+- [ ] Real-host proof: session/power probes and plans
+      against live logind and a display manager (guest
+      sessions, switching, wipe on sign-out); CUPS probes
+      and queue model against a real CUPS with printers
+      and queued jobs; indexer over a real home directory
+      at scale with watch updates; IME composition with a
+      real input method and AT-SPI registry/tree with a
+      screen reader; compositor probes and sync against a
+      live Wayland/X11 session with real monitors/EDID;
+      kiosk lockdown enforcement and admin exit in a real
+      session; extension runtime executing third-party
+      code under sandbox enforcement with cryptographic
+      signature verification; GUI pointer/keyboard
+      interaction with the new card buttons; native-speaker
+      i18n review; high-DPI; Windows/macOS/Linux real-host
+      runs. No live enforcement beyond the scoped
+      execution is claimed until then.
+## Shell host-leg executors (2026-12-19, chief/shell-next28)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels,
+      agent::, core::, settings_applet_backends, host_exec)
+      103 passed (96 base + 7 new host_exec tests: repair
+      scan ok/corrupt/migration/future counts, wrong-token
+      refusal, quarantine rename-aside + backup, migration
+      to canonical, future-schema untouched, token
+      single-plan, reset with backup, journal counts-only,
+      scoped-dir refusals; probe allowlist length, env/D-Bus
+      unavailable-never-healthy with empty session env, real
+      /proc kernel probe, fixed-argv command probes honest
+      status; layout export/diff counts-only/apply/rollback
+      with wrong-token refusals and tampered-bundle refusal;
+      measured perf rows/percentiles/budget-proxy, probe
+      file cleanup; extension verify checksum-verified/
+      mismatch/revoked/unsigned, credentials capability
+      refused, grant ledger token/undeclared/revoked
+      refusals; guest shared-device rules, isolation proof,
+      wipe token, primary untouched, symlinked guest state
+      refused; agent assess-only with every execute-shaped
+      op refused); shell bin 36 passed; crabby-agent
+      shell_apps 11 + catalog_pin 1 passed (catalog pin
+      measured 847 = 845 + 2). CLI smoke in an isolated
+      HOME/scoped state dir only: repair scan/execute/
+      reset-plan/reset incl. wrong-token exit 1, probes run
+      (6 available / 6 unavailable on this VM: no
+      Wayland/X11/D-Bus session, no lpstat; systemctl
+      --version real), layout export/diff/apply/rollback
+      incl. refusals, perf measure (real timings), extension
+      seed-demo/verify/grant (undeclared network refused)/
+      ledger, guest seed-demo/proof/wipe incl. refusal,
+      assess plan ok / assess execute-op exit 1 / unknown
+      op exit 2; journal/ledger/export/state files 0600.
+      What was really executed: everything above inside
+      isolated test HOME / explicitly scoped state dirs and
+      read-only host probes; what is modelled: see
+      CORE_SUITE_GAPS shell-next28 table (no compositor/
+      session/CUPS/IME/kiosk/accessibility leg, no D-Bus
+      call, no cryptographic signature, no sandbox
+      enforcement, no display-manager session). 18
+      screenshots (hostexec probes/state-repair/
+      perf-measured/extension-verify/layout-diff/
+      guest-isolation x Light/Dark/Glass, real executor
+      results from the isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually, all 18 final
+      renders (opaque Glass, no overlap/truncation/tofu;
+      long rows shortened and re-rendered after first
+      reads); gallery header == refs == disk == 2397
+      (2382 headings, 15 pre-existing grouped entries
+      untouched, refs/disk sets identical, no duplicate
+      refs; settings TOC 339 to 357). Pre-existing
+      warnings/failures documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs, crabby-calendar warnings, the
+      shell-next23 unreachable-pattern warning in main.rs,
+      and the pre-existing crabby-agent calculator
+      expected-value typo failure (not in the scoped
+      filter). Re-runs disclosed: host_exec lib tests run
+      once after two compile fixes; filtered lib/bin/agent
+      suites, then lib/bin/agent re-run after screenshot
+      row shortening (103/36/12 passed; two stale test
+      assertions updated for the shortened rows); CLI smoke twice (second run captured
+      full log); renders re-run after row shortening.
+- [ ] Real-host proof: repair/quarantine/migrate/reset
+      against a real user profile with the shell running;
+      probes and applies against a real compositor,
+      logind/session, CUPS, indexer, IME, kiosk and
+      accessibility bus incl. D-Bus name ownership;
+      layout apply visible in a live compositor; measured
+      startup/frame/memory on real hardware; extension
+      runtime with sandbox enforcement and cryptographic
+      signature verification against real packages; guest
+      sessions in a real display manager with wipe on
+      sign-out; GUI pointer/keyboard interaction with the
+      executor card buttons; screen-reader pass;
+      native-speaker i18n review; high-DPI; Windows/macOS/
+      Linux real-host runs. No live enforcement beyond the
+      scoped execution is claimed until then.
+## Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session (2026-12-19, chief/shell-next27)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9)
+      96 passed (7 new panel tests: extension host-off/
+      signed-only enable, network/filesystem/credential
+      defaults and credential capability always refused,
+      cap bound, clear refused, and agent enable/grant/
+      trust/signature/auto-update/sandbox tighten-only
+      with redacted labels and no execute/grant op in the
+      grammar; host-leg registry/probe-plan data, core-leg
+      remove and clear refused, and agent fake-health/
+      probe/weaken-fallback/journal/confirm tighten-only;
+      state-repair corrupt/migration counts, add, clear
+      refused, and agent fake-status/quarantine/reset/
+      auto-repair/backup/confirm tighten-only; consistency
+      findings count, auto-fix always refused, seam bounds,
+      and agent fake-severity/seams/scope tighten-only;
+      perf-budget over-count, labelled estimates, estimate
+      bounds, and agent fake-status/estimate, budget-raise
+      and animation-raise tighten-only; guest off-by-
+      default, enable-guest flow, guest isolation and
+      primary-remove/clear refused, and agent guest-enable/
+      isolation/wipe/network/shared tighten-only; 0600
+      persistence and corrupt refusal for all six state
+      files plus hand-edited sandbox-loosening, unsigned-
+      enabled and auto-fix refusals); shell bin 36 passed;
+      crabby-agent shell_apps 11 and catalog_pin 1 passed
+      (catalog pin measured 845 = 833 + 12 from the pin
+      test's own left/right output, then updated). CLI
+      smoke in an isolated HOME for all six panels incl.
+      state, six preview plans (probe plan shows exact
+      command/D-Bus data), sandbox/auto-fix/out-of-bounds/
+      guest-off refusals, unconfirmed refusal (exit 1),
+      execute/probe/delete op refusals (exit 2), adds,
+      move, remove, core-leg remove refusal; state files
+      0600. 18 screenshots (extension-host-depth/
+      host-leg-executor-depth/state-repair-depth/
+      consistency-audit-depth/perf-budget-depth/
+      guest-session-depth x Light/Dark/Glass, seeded
+      state) read visually (opaque Glass, no overlap/
+      truncation/tofu, seeded state and host-leg notes
+      visible; long extension/sandbox/privacy rows were
+      shortened and the perf trio re-rendered after first
+      read); gallery header == refs == disk == 2379 (2364
+      headings, 15 pre-existing grouped entries untouched,
+      refs/disk sets verified identical, no duplicate
+      refs; settings TOC count incremented 321 to 339,
+      pre-existing TOC/section count drift untouched).
+      Pre-existing warnings/failures documented, not
+      chased: dead-code warnings in settings.rs/
+      settings_control_applets.rs, crabby-calendar and
+      crabby-browser warnings, the shell-next23
+      unreachable-pattern warning for virtual desktops in
+      main.rs, and one pre-existing crabby-agent
+      calculator test failure
+      (programmer_64bit_value_is_exact_decimal_string,
+      expected-value typo in base, untouched by this
+      bundle; apps:: filter 18 passed, 1 failed).
+- [ ] Real-host proof: extension runtime with sandbox
+      enforcement, signature verification, capability
+      grants and install/enable/remove against real
+      third-party packages; executor legs probing and
+      applying against a real compositor, logind/session
+      and power, CUPS, indexer, IME, kiosk enforcement,
+      accessibility bus and layout state, with journal
+      outcomes; state repair quarantining/migrating/
+      resetting real corrupt state files with backups;
+      consistency audit run against the real surface/
+      verb/i18n/gallery inventory; measured performance
+      (memory/CPU/startup/frame) on real hardware against
+      the budgets; guest sessions in a real display
+      manager with isolation, wipe-on-sign-out,
+      shared-device rules and account switching; GUI
+      pointer/keyboard interaction with the six cards;
+      screen-reader pass; native-speaker i18n review
+      (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
+## Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts (2026-12-19, chief/shell-next26)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels,
+      agent::, core::, settings_applet_backends) 89
+      passed (8 new panel tests: session/power
+      visibility/add/clear-restore-only/lock-protected/
+      bounds and confirmation/sensitive-restore/restore
+      tighten-only with redacted user/restore labels and
+      no shutdown/sign-out op in the grammar, window
+      rules conflict detection/opacity-floor/add and
+      always-on-top/desktop tighten-only, input methods
+      enable/bounds/clear-refused and typed-content-
+      logging/keylogging always refused plus per-app/
+      prediction tighten-only, layout backup JSON export
+      plan/secrets-contents refused/clear-confirm-token
+      and auto-backup/replace/verify tighten-only with
+      counts-only agent rows, kiosk user enable/last-
+      allowed-app/clear-refused and agent enable/disable/
+      lockdown/exit/allow-app/USB tighten-only,
+      diagnostics paths/contents refused and counters/
+      fake-health/unredact tighten-only, accessibility
+      shortcuts conflict detection/rebind/bounds and
+      enable/rebind/high-contrast/conflict-check
+      tighten-only, 0600 persistence and corrupt refusal
+      for all seven state files plus hand-edited
+      keylogging refusal); shell bin 36 passed;
+      crabby-agent shell/catalog 13 passed (catalog pin
+      measured 833 = 819 + 14 from the pin test's own
+      left/right output, then updated). CLI smoke in an
+      isolated HOME for all seven panels incl.
+      unconfirmed refusal, out-of-bounds refusal,
+      keylogging/secrets/paths refusals, layout clear
+      confirm token, kiosk enable/clear refusal, adds,
+      binding set, shutdown-op refusal (exit 2) and
+      preview plans; state files 0600. 21 screenshots
+      (session-power-depth/window-rules-depth/
+      input-method-depth/layout-backup-depth/kiosk-depth/
+      shell-diagnostics-depth/accessibility-shortcuts-
+      depth x Light/Dark/Glass, seeded state) read
+      visually (opaque Glass, no overlap/truncation/tofu,
+      seeded state and host-leg notes visible; the
+      accessibility conflicts line was shortened and its
+      trio re-rendered after first read); gallery header
+      == refs == disk == 2361 (2346 headings, 15
+      pre-existing grouped entries untouched, refs/disk
+      sets verified identical, no duplicates).
+      Pre-existing warnings documented, not chased:
+      dead-code warnings in settings.rs/
+      settings_control_applets.rs, crabby-calendar
+      warnings, and the shell-next23 unreachable-pattern
+      warning for virtual desktops in main.rs (untouched,
+      not in touched code).
+- [ ] Real-host proof: display-manager/session leg with
+      live sign-out/switch-user/lock/sleep/restart/
+      shutdown confirmations, fast user switching and
+      session restore; compositor window leg applying
+      per-app desktop/always-on-top/opacity/focus/
+      position-size rules with conflict handling;
+      input-method leg with live candidate windows,
+      composition, per-app source memory and switching
+      shortcuts; layout export/import applied to a real
+      shell profile with diff/conflict resolution; kiosk
+      enforcement (single/multi-app lockdown, exit
+      gesture with admin auth, idle reset) on a real
+      session; diagnostics probes against real state
+      files and counters; accessibility leg binding
+      magnifier/narrator/contrast/sticky shortcuts with
+      Input conflict resolution; GUI pointer/keyboard
+      interaction with the seven cards; screen-reader
+      pass; native-speaker i18n review (en/es/fr/de/ar
+      chrome); high-DPI rendering; Windows/macOS/Linux
+      real-host runs. No live enforcement is claimed
+      until then.
+## Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth (2026-12-19, chief/shell-next25)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels,
+      agent::, core::, settings_applet_backends) 81
+      passed (5 new panel tests: recommendations
+      add/reason/layout/clear-history-confirm and
+      enable/history/websites/layout tighten-only with
+      redacted file names, tray visibility/badge/combine/
+      alignment/jump-clear and sensitive always-show
+      tighten-only, notification group priority/expand/
+      breakthrough/quiet-hours bounds and breakthrough/
+      previews/history tighten-only with contents never
+      stored, search provider web-gating/caps/order and
+      web/logging/safe-search tighten-only, no launch/
+      open-file/search op in the grammar, 0600 persistence
+      and corrupt refusal for all four state files plus
+      hand-edited query-logging refusal); shell bin 36
+      passed; crabby-agent shell/catalog 13 passed
+      (catalog pin measured 819 = 811 + 8 from the pin
+      test's own left/right output, then updated). CLI
+      smoke in an isolated HOME for all four panels incl.
+      unconfirmed refusal, out-of-bounds refusals,
+      clear-history confirm token, query-logging refusal
+      and preview plans; state files 0600. 12 screenshots
+      (start-recommendations-depth/taskbar-overflow-depth/
+      notification-grouping-depth/search-provider-depth x
+      Light/Dark/Glass, seeded state) read visually
+      (opaque Glass, no overlap/truncation/tofu, seeded
+      state and host-leg notes visible); gallery header
+      == refs == disk == 2340 (2325 headings, 15
+      pre-existing grouped entries untouched).
+      Pre-existing warnings documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs
+      and the shell-next23 unreachable-pattern warning for
+      virtual desktops in main.rs (untouched, not in touched
+      code).
+- [ ] Real-host proof: compositor Start with live recent/
+      most-used recommendations, pinned folders, per-type
+      privacy toggles and clear history against real usage;
+      compositor taskbar/tray with live overflow flyout,
+      always-show indicators, combine/labels/badges, jump
+      lists with real recent/pinned entries, alignment and
+      multi-monitor taskbars; notification daemon with live
+      per-app grouping, expand/collapse, priority ordering,
+      quiet hours/Focus, history retention, banner actions
+      and critical breakthrough; search/indexer leg with
+      live provider results in registry order, web provider
+      queries with safe search, indexing scope, highlights/
+      tips and result caps; GUI pointer/keyboard
+      interaction with the four cards; screen-reader pass;
+      native-speaker i18n review (en/es/fr/de/ar chrome);
+      high-DPI rendering; Windows/macOS/Linux real-host
+      runs. No live enforcement is claimed until then.
+## Shell print-queue/flyout/desktop-menu/OOBE depth (2026-12-19, chief/shell-next24)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels, agent::,
+      core::, settings_applet_backends) 76 passed (5 new
+      panel tests: print jobs add/status/copies/duplex/
+      reorder/clear-done-only and sharing/resume/copies
+      tighten-only with redacted titles, flyout devices/
+      levels/volume-cap bounds and discoverability/VPN/
+      spatial/raise tighten-only, desktop menu entries/
+      sort/group/spacing bounds and system-location
+      exposure tighten-only, OOBE privacy-never-skippable/
+      finish-gated/completion and diagnostics/location/
+      settle tighten-only, no print/cancel/unlock op in the
+      grammar, 0600 persistence and corrupt refusal for all
+      four state files plus hand-edited privacy-skip
+      refusal); shell bin 36 passed; crabby-agent
+      shell/catalog 13 passed (catalog pin measured 811 =
+      803 + 8 from the pin test's own left/right output,
+      then updated). CLI smoke in an isolated HOME for all
+      four panels incl. unconfirmed refusal, out-of-bounds
+      refusals, privacy-skip refusal and preview plans;
+      state files 0600. 12 screenshots
+      (print-queue-depth/flyout-depth/desktop-menu-depth/
+      oobe-depth x Light/Dark/Glass, seeded state) read
+      visually (opaque Glass, no overlap/truncation/tofu,
+      seeded state and host-leg notes visible); gallery
+      header == refs == disk == 2328 (2313 headings, 15
+      pre-existing grouped entries untouched).
+- [ ] Real-host proof: CUPS print queue with real
+      pause/resume/cancel/reorder, printer status and
+      toner/paper levels; compositor battery/network/volume
+      flyouts with live per-device levels, known-network
+      join, airplane/VPN toggles, output/input switching
+      and per-app mixer against Power/Network/Sound
+      backends; compositor desktop context menu with real
+      sort/group/auto-arrange, icon size/spacing, system
+      icons and new folder/file templates; installer/OOBE
+      session with real language/keyboard/network/account/
+      privacy/apps steps, resume after interruption and
+      existing-user non-blocking; GUI pointer/keyboard
+      interaction with the four cards; screen-reader pass;
+      native-speaker i18n review (en/es/fr/de/ar chrome);
+      high-DPI rendering; Windows/macOS/Linux real-host
+      runs. No live enforcement is claimed until then.
+## Shell task-view/quick-tile/share/greeter panels (2026-12-19, chief/shell-next23)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels, agent::,
+      core::, settings_applet_backends) 71 passed (5 new panel
+      tests: desktop create/rename/wallpaper/migration/
+      timeline bounds, tile catalogue add/state/reorder/
+      slider bounds, share auto-accept and encryption
+      refusals plus PIN/QR/discoverability tighten-only,
+      greeter last-admin protection and lock-exposure
+      tighten-only, redacted agent labels, no send/unlock/
+      power op in the grammar, 0600 persistence and corrupt
+      refusal for all four state files); shell bin 36 passed;
+      crabby-agent shell/catalog 13 passed (catalog pin
+      measured 803 = 795 + 8 from the pin test's own left/right
+      output, then updated). CLI smoke in an isolated HOME for
+      all four panels incl. unconfirmed refusal, out-of-bounds
+      refusals (timeline 999, brightness 101), auto-accept
+      refusal, last-admin removal refusal, desktop migration
+      and accept/sign-in preview plans, send/unlock usage
+      refusals; state files 0600. 12 screenshots
+      (task-view-overview/quick-tile-edit/share-sheet/
+      lock-greeter x Light/Dark/Glass, seeded state) read
+      visually (opaque Glass, no overlap/truncation/tofu,
+      seeded state and host-leg notes visible; two row-label
+      collisions found and fixed before final capture);
+      gallery header == refs == disk == 2316 (2301 headings,
+      15 pre-existing grouped entries untouched); 3
+      pre-existing media-aac sha256 duplicate groups noted,
+      untouched.
+- [ ] Real-host proof: compositor task-view overview with
+      live window thumbnails, desktop create/rename/close
+      window migration, timeline/activity integration and
+      per-desktop wallpaper; quick-settings tile grid edit
+      with live radio toggles and brightness/volume sliders
+      against Display/Sound backends; nearby-sharing radio
+      discovery, PIN/QR accept flow and encrypted transfer
+      between real devices; greeter/session sign-in with
+      password/PIN/biometric/smartcard presence, lock-screen
+      notification privacy, accessibility entry points and
+      power menu; print queue/CUPS depth; GUI
+      pointer/keyboard interaction with the four cards;
+      screen-reader pass; native-speaker i18n review
+      (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
+## Shell widgets/clipboard/emoji/snip panels (2026-12-19, chief/shell-next22)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels, agent::,
+      core::, settings_applet_backends) 66 passed (5 new panel
+      tests: board add/resize/refresh/reorder, precise-location
+      and telemetry refusals, clipboard masking/
+      password-manager refusal/caps/clear token, emoji
+      search/skin-tone/GIF plan, snip modes/delay bounds/
+      plans, 0600 persistence, corrupt and symlinked state
+      refusal, sensitive-preview-in-file refusal); shell bin
+      36 passed; crabby-agent shell/catalog 13 passed (catalog
+      pin measured 795 = 787 + 8 from the pin test's own
+      left/right output, then updated). CLI smoke in an
+      isolated HOME for all four panels incl. unconfirmed
+      refusal, precise-location refusal, out-of-bounds
+      refusals (widget refresh 9999, snip delay 99),
+      password-manager refusal, masked sensitive entry,
+      clear-all without token refusal, emoji search/insert
+      plan, capture op usage refusal; state files 0600.
+      12 screenshots (widgets-board/clipboard-history/
+      emoji-picker/snipping-tool x Light/Dark/Glass, seeded
+      state) read visually (opaque Glass, no
+      overlap/truncation/tofu, seeded state and host-leg
+      notes visible; emoji card shows names because the UI
+      font has no colour-emoji coverage); gallery exact 2304
+      (header == refs == disk == TOC); 3 pre-existing
+      media-aac sha256 duplicate groups noted, untouched.
+- [ ] Real-host proof: compositor widgets-board rendering,
+      hover-open and per-widget refresh with real data
+      providers (weather/news/traffic live sources);
+      clipboard portal capture/paste, cross-device sync,
+      password-manager flag interop and keyboard navigation
+      in a live session; input-method emoji/symbol insert
+      (type and paste modes) and colour-emoji rendering;
+      capture pipeline (rectangle/window/fullscreen/freeform,
+      delay, cursor), annotation editing, save/copy/share
+      execution and screen recording with/without audio;
+      nearby-sharing radio/PIN/QR accept flow; greeter/
+      session and lock-screen interaction; GUI
+      pointer/keyboard interaction with the four cards;
+      screen-reader pass; native-speaker i18n review
+      (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
+## Shell fonts/colour/speech/remote/storage/advanced (2026-12-19, chief/shell-next21)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 93 passed; shell bin 36
+      passed; crabby-agent shell/catalog 13 passed (catalog
+      pin measured 787 = 775 + 12 from the pin test's own
+      left/right output, then updated). New grouped-surface
+      test covers all six groups: tighten-only rules,
+      out-of-bounds wording, add-lines/remove-line list
+      entries, credential-shaped refusals, env/config/arg
+      redaction, 0600 state files, corrupt-state refusal
+      with the bad file preserved. CLI smoke in an isolated
+      HOME for all six surfaces incl. unconfirmed refusal,
+      out-of-bound refusals with friendly wording (cursor
+      size 999, low-space warn 999), credential-name refusal
+      (API_TOKEN), scheduler task add-lines, honest
+      calibration-plan refusal and cleanup-plan preview
+      (never deletes); state files 0600. 18 screenshots
+      (fonts-text/colour-effects/speech-typing/
+      remote-casting/storage-maintenance/advanced-system x
+      Light/Dark/Glass, seeded state) read visually (opaque
+      Glass, no overlap/truncation, seeded state and
+      host-leg notes visible); gallery exact 2292 (header
+      == refs == disk == TOC); 3 pre-existing media-aac
+      sha256 duplicate groups noted, untouched.
+      Pre-existing unrelated crabby-agent lib failures
+      (calculator programmer decimal; live-undo Wi-Fi
+      nmcli/rfkill absent) not chased.
+- [ ] Real-host proof: fontconfig install/remove and text
+      renderer fallback/smoothing/hinting on a real host;
+      colord profile apply and compositor transparency/
+      animation/cursor-theme legs; speech engine
+      recognition/dictation/voice commands, TTS voices and
+      calibration with real voices/microphone, and
+      recordings-never-retained proof end to end; remote
+      desktop/assistance host, casting/projection receiver,
+      phone-link/cross-device and modem legs; storage
+      cleanup/optimize/pool privileged-helper execution
+      (never from settings); environment/config/explorer/
+      scheduler (systemd)/troubleshooter/power-plan/
+      graphics-diagnostic host legs; GUI pointer/keyboard
+      interaction with the six cards; screen-reader pass;
+      native-speaker i18n review (en/es/fr/de/ar chrome);
+      high-DPI rendering; Windows/macOS/Linux real-host
+      runs. No live enforcement is claimed until then.
+## Shell gaming/accessibility/multitasking/input (2026-12-19, chief/shell-next20)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 92 passed; shell bin 36
+      passed; crabby-agent shell/catalog 13 passed (catalog
+      pin measured 775 = 767 + 8 from the pin test's own
+      left/right output, then updated). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed
+      refusal, out-of-bound refusals (overlay opacity, text
+      scale, pointer speed), shortcut-conflict refusal,
+      honest launch-plan (executed=false), contrast-preview
+      (21.00:1) and snap-plan previews; state files 0600.
+      12 screenshots (gaming-captures/accessibility-vision/
+      multitasking-windows/input-devices x Light/Dark/Glass,
+      seeded state) read visually (opaque Glass, no overlap/
+      truncation, seeded state and host-leg notes visible);
+      gallery exact 2274 (header == refs == disk == TOC);
+      3 pre-existing media-aac sha256 duplicate groups
+      noted, untouched. Pre-existing unrelated
+      crabby-agent lib failures (calculator programmer
+      decimal; live-undo Wi-Fi nmcli/rfkill absent) not
+      chased.
+- [ ] Real-host proof: compositor snap/tiling/virtual-
+      desktop create/rename/switch and Alt-Tab behaviour on
+      a real compositor; libinput pointer/touchpad/pen/touch
+      apply, gesture recognition and palm rejection on real
+      hardware; magnifier, colour-filter, narrator/screen-
+      reader (AT-SPI/UIA), caption and eye-control backends;
+      game-mode daemon, overlay renderer, capture encoder
+      (background/HDR/audio) and controller input pipeline;
+      GUI pointer/keyboard interaction with the four cards;
+      screen-reader pass over the cards; native-speaker i18n
+      review (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
+
+## Shell personalization/network/time-language/privacy (2026-12-19, chief/shell-next19)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 91 passed; shell bin layout
+      36 passed; crabby-agent shell/catalog 13 passed
+      (catalog pin measured 767 = 759 + 8). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed,
+      out-of-bound (slideshow), unknown-timezone and
+      connect/reset/set-time preview refusals, honest
+      known-network connect and permission-decide previews;
+      state files 0600. 12 screenshots
+      (personalization-theme/network-internet/
+      time-language-surface/privacy-security x
+      Light/Dark/Glass, seeded state) read visually;
+      gallery exact 2262 (header == refs == disk == TOC);
+      3 pre-existing media-aac sha256 duplicate groups
+      noted, untouched. Pre-existing unrelated
+      crabby-agent lib failures (calculator programmer
+      decimal; live-undo Wi-Fi nmcli/rfkill absent) not
+      chased.
+- [ ] Real-host proof: compositor theming/wallpaper/lock/
+      Start/taskbar apply on a real compositor;
+      NetworkManager/wpa_supplicant Wi-Fi scan/connect/
+      forget, VPN connect, hotspot broadcast, proxy/DNS/IP
+      apply and data-usage enforcement on real hardware;
+      timedate clock/timezone set, locale/language install,
+      keyboard layout/IME apply; privacy-portal permission
+      enforcement, find-my-device, disk-encryption and
+      firewall/antivirus status on a real system; GUI
+      pointer/keyboard, screen reader, native-speaker i18n,
+      high-DPI; Windows/macOS/Linux real-host equivalents
+      for every leg above. Previews and stored prefs here
+      claim none of it.
+
+## Files compare/duplicates naive-model bundle (2026-12-21, chief/1641-lane1, #826)
+- [x] Offline targeted tests: `cargo test -p crabby-core --offline
+      -- chief1641 folder_compare dup cleanup` — 110 passed,
+      0 failed (16 new chief1641 tests: 120 generated compare
+      tree pairs x 3 hash modes, 150 generated dup-candidate
+      sets, 25 generated finder trees, plus pinned symlink /
+      case-collision / hash-failure / non-UTF-8 / cap /
+      saturation cases). Permission-based fixtures (unreadable
+      file/folder) self-skip under a privileged runner.
+- [ ] Real-host proof still owed: case-insensitive volume
+      behavior (Windows/macOS default) for the new sync
+      conflicts, non-UTF-8 names on Windows, symlink mtime
+      granularity on real Windows/macOS, and large-tree
+      compare/duplicate scans on real hardware.
+## Task Manager canonical process-tree model (2026-12-21, chief lane 5)
+- [ ] Real Windows proof: critical-process refusal
+      (lsass/csrss/smss/System rows) in GUI + agent guard,
+      end-tree plan refusal, and whether the Windows sampler
+      can report process start times so reused-parent links
+      can be severed there too (today start_ticks=0 keeps
+      the link, documented)
+- [ ] Real macOS proof: parentless-row classification
+      (launchd/kernel_task shapes) does not protect ordinary
+      processes; start-time availability as above
+- [ ] GUI Light/Dark/Glass screenshot: protected-process
+      refusal status line (no UI layout change this bundle)
+
+## Browser installed-extension registry (2026-12-22, chief/0841-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_registry` -- 12 passed,
+      0 failed (consent/unsigned/identity refusals, static
+      evaluation + runtime queries, redirect host-access
+      suppression/grant/revoke, WithHostAccess-only and
+      no-permission inertness, cross-extension precedence +
+      modifyHeaders merge, atomic dynamic/session updates,
+      update preservation + downgrade refusal,
+      allowAllRequests frame lifecycle, feedback gating,
+      optional grants + disable/uninstall, persistence
+      round-trip + tamper/truncation/mutation refusal,
+      missing redirect-target warning).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      815 passed, 0 failed (803 base + 12 new);
+      `rustfmt` clean on the new module.
+- [ ] Light/Dark/Glass screenshots owed with the future
+      install/consent + management UI (no UI in this bundle).
+- [ ] Real-host proof still owed: extension runtime
+      executing third-party code under sandbox, registry
+      decisions wired into the live fetch path on
+      Windows/macOS/Linux, and Roshan's real-Windows Browser
+      TLS ROOT-store retest (not claimed by this bundle).

@@ -1493,13 +1493,13 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     (
         "checksum.none",
         [
-            "No checksum manifest (SHA256SUMS) found in this folder",
-            "No se encontró manifiesto (SHA256SUMS) en esta carpeta",
-            "Aucun manifeste (SHA256SUMS) dans ce dossier",
-            "Kein Prüfsummen-Manifest (SHA256SUMS) in diesem Ordner",
-            "Манифест (SHA256SUMS) в этой папке не найден",
-            "このフォルダーにマニフェスト (SHA256SUMS) がありません",
-            "لم يتم العثور على ملف مجاميع (SHA256SUMS) في هذا المجلد",
+            "No checksum manifest (SHA256SUMS, MD5SUMS, .sfv) found in this folder",
+            "No se encontró manifiesto (SHA256SUMS, MD5SUMS, .sfv) en esta carpeta",
+            "Aucun manifeste (SHA256SUMS, MD5SUMS, .sfv) dans ce dossier",
+            "Kein Prüfsummen-Manifest (SHA256SUMS, MD5SUMS, .sfv) in diesem Ordner",
+            "Манифест (SHA256SUMS, MD5SUMS, .sfv) в этой папке не найден",
+            "このフォルダーにマニフェスト (SHA256SUMS, MD5SUMS, .sfv) がありません",
+            "لم يتم العثور على ملف مجاميع (SHA256SUMS, MD5SUMS, .sfv) في هذا المجلد",
         ],
     ),
     (
@@ -1512,6 +1512,18 @@ const STRINGS: &[(&str, [&str; 7])] = &[
             "Контрольные суммы проверены: все {count} файлов в порядке",
             "チェックサム検証完了: {count} ファイルすべて OK",
             "تم التحقق من المجاميع: كل الملفات ({count}) سليمة",
+        ],
+    ),
+    (
+        "checksum.clean_weak",
+        [
+            "Checksums verified: all {count} files OK ({weak} via weak MD5/SHA-1/CRC-32; corruption check only, not authenticity)",
+            "Sumas verificadas: los {count} archivos están bien ({weak} con MD5/SHA-1/CRC-32 débil; solo detecta daños, no autenticidad)",
+            "Sommes vérifiées : les {count} fichiers sont OK ({weak} via MD5/SHA-1/CRC-32 faible ; détecte les dommages, pas l'authenticité)",
+            "Prüfsummen geprüft: alle {count} Dateien OK ({weak} über schwaches MD5/SHA-1/CRC-32; nur Schadensprüfung, keine Echtheit)",
+            "Контрольные суммы проверены: все {count} файлов в порядке ({weak} через слабый MD5/SHA-1/CRC-32; только проверка повреждений, не подлинности)",
+            "チェックサム検証完了: {count} ファイルすべて OK ({weak} 件は弱い MD5/SHA-1/CRC-32; 破損確認のみで真正性は保証されません)",
+            "تم التحقق من المجاميع: كل الملفات ({count}) سليمة ({weak} عبر MD5/SHA-1/CRC-32 الضعيف؛ فحص تلف فقط، لا أصالة)",
         ],
     ),
     (

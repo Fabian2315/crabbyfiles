@@ -453,6 +453,121 @@ impl AgentApi {
         Ok((self.store.notebooks.clone(), notes, truncated))
     }
 
+    /// Leap-34 library health dashboard (orphan/broken/
+    /// duplicate/stale/untagged/empty/unfiled + score).
+    pub fn note_health(&mut self, now: i64) -> Result<crate::leap34::NoteHealth, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "note_health",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::note_health(&self.store, now);
+        self.log(
+            now,
+            "note_health",
+            format!("{} (score {})", out.summary(), out.score()),
+            true,
+            "read only; trashed notes excluded",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 near-duplicate tag merge suggestions.
+    pub fn tag_taxonomy(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::TagMergeSuggestion>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "tag_taxonomy",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::tag_merge_suggestions(&self.store);
+        self.log(
+            now,
+            "tag_taxonomy",
+            format!("{} tag merge suggestion(s)", out.len()),
+            true,
+            "suggestions only; nothing retagged",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 confirmed tag merge (live notes only).
+    /// Always-confirm.
+    pub fn tag_merge_apply(
+        &mut self,
+        from_tag: &str,
+        to_tag: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("tag_merge_apply", confirmed, now)?;
+        let changed = crate::leap34::apply_tag_merge(&mut self.store, from_tag, to_tag)?;
+        self.log(
+            now,
+            "tag_merge_apply",
+            format!("#{from_tag} merged into #{to_tag} on {changed} note(s)"),
+            true,
+            "retag back to undo; trashed notes untouched",
+        );
+        Ok(changed)
+    }
+
+    /// Leap-34 hub notes by inbound+outbound wiki links.
+    pub fn hub_notes(
+        &mut self,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::HubNote>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "hub_notes",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::hub_notes(&self.store, limit);
+        self.log(
+            now,
+            "hub_notes",
+            format!("{} hub note(s)", out.len()),
+            true,
+            "read only",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 checklist + reminder rollup.
+    pub fn checklist_rollup(&mut self, now: i64) -> Result<crate::leap34::ChecklistRollup, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "checklist_rollup",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::checklist_rollup(&self.store, now);
+        self.log(now, "checklist_rollup", out.summary(), true, "read only");
+        Ok(out)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -727,6 +842,41 @@ impl AgentApi {
                 false,
                 false,
                 "not available to agents: trash only, permanent deletion is user-only".into(),
+            ),
+            info(
+                "note_health",
+                "Library health: orphan/broken-link/duplicate/stale/untagged/empty/unfiled counts with score; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "tag_taxonomy",
+                "Near-duplicate tag merge suggestions (plural/separator/typo variants); suggestions only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "tag_merge_apply",
+                "Merge one tag into another on live notes; always-confirm, trashed untouched",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "hub_notes",
+                "Most-linked notes by inbound+outbound wiki links; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "checklist_rollup",
+                "Checklist completion and reminder pending/overdue rollup; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "export_notes",
@@ -1986,6 +2136,48 @@ mod tests {
 
     fn demo_api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(demo_store(1_700_000_000), perms)
+    }
+
+    #[test]
+    fn leap34_verbs_gate_and_work() {
+        let now = 1_700_000_100;
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: true,
+        });
+        let health = api.note_health(now).unwrap();
+        assert!(health.live_notes > 0);
+        assert!((0..=100).contains(&health.score()));
+        let _ = api.tag_taxonomy(now).unwrap();
+        let _ = api.hub_notes(5, now).unwrap();
+        let rollup = api.checklist_rollup(now).unwrap();
+        assert!(rollup.items_done <= rollup.items_total);
+        // Tag merge gates on confirmation.
+        if let Some(note) = api.store.notes.iter_mut().find(|n| !n.trashed) {
+            note.tags = vec!["projects".into()];
+        }
+        assert!(api
+            .tag_merge_apply("projects", "project", false, now)
+            .is_err());
+        assert_eq!(
+            api.tag_merge_apply("projects", "project", true, now)
+                .unwrap(),
+            1
+        );
+        for name in [
+            "note_health",
+            "tag_taxonomy",
+            "tag_merge_apply",
+            "hub_notes",
+            "checklist_rollup",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 
     #[test]

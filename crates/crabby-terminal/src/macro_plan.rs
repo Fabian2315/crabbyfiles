@@ -360,8 +360,42 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                 }
             }
             MacroStep::Key(chord) => {
-                if chord.key == crate::keybindings::Key::Enter {
+                // Ctrl+M / Ctrl+J type CR/LF: they submit
+                // exactly like Enter (proof round 6).
+                let ctrl_submit = chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char('m' | 'M' | 'j' | 'J')
+                    );
+                if chord.key == crate::keybindings::Key::Enter || ctrl_submit {
                     submits_command = true;
+                }
+                // Shell-control chords interrupt/EOF/suspend/
+                // erase: a plan that sends them is not a
+                // benign staging macro (proof round 9).
+                if chord.modifiers.ctrl
+                    && matches!(
+                        chord.key,
+                        crate::keybindings::Key::Char(
+                            'c' | 'C'
+                                | 'd'
+                                | 'D'
+                                | 'z'
+                                | 'Z'
+                                | 'u'
+                                | 'U'
+                                | 'w'
+                                | 'W'
+                                | 'k'
+                                | 'K'
+                                | '\\'
+                        )
+                    )
+                {
+                    warnings.push(
+                        "macro sends a shell control key (interrupt/EOF/suspend/erase);                          confirmation is advised"
+                            .into(),
+                    );
                 }
             }
             MacroStep::DelayMs(ms) => {
@@ -372,9 +406,71 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
                     )));
                 }
             }
-            MacroStep::Action(_) => {}
+            MacroStep::Action(action) => {
+                // Actions with effects beyond staging text
+                // must be flagged like a submitting newline:
+                // paste can insert (and submit) clipboard
+                // text, close-tab/close-pane destroy state,
+                // splits/new tabs spawn shells (proof 9).
+                match action {
+                    Action::Paste => {
+                        submits_command = true;
+                        warnings.push(
+                            "macro pastes clipboard text, which may submit commands;                              confirmation is advised"
+                                .into(),
+                        );
+                    }
+                    Action::CloseTab | Action::ClosePane => {
+                        warnings.push(
+                            "macro performs a destructive action (closes a tab/pane);                              confirmation is advised"
+                                .into(),
+                        );
+                    }
+                    Action::NewTab
+                    | Action::DuplicateTab
+                    | Action::ReopenClosedTab
+                    | Action::SplitRight
+                    | Action::SplitDown
+                    | Action::ExportTranscript
+                    | Action::CopyLastCommandOutput
+                    | Action::Settings
+                    | Action::RenameTab => {
+                        warnings.push(format!(
+                            "macro runs the {} action; confirmation is advised",
+                            action.name()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
         }
         steps.push(step);
+    }
+    // A secret marker split across steps is still typed as
+    // one string — including character key steps between text
+    // steps (`text "API_"; key K; key E; key Y`) — so check
+    // the effective typed stream (proof round 9).
+    let mut typed = String::new();
+    for step in &steps {
+        match step {
+            MacroStep::Text(t) => typed.push_str(t),
+            MacroStep::Key(chord)
+                if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta =>
+            {
+                match chord.key {
+                    crate::keybindings::Key::Char(c) => typed.push(c),
+                    crate::keybindings::Key::Space => typed.push(' '),
+                    crate::keybindings::Key::Tab => typed.push('\t'),
+                    crate::keybindings::Key::Enter => typed.push('\n'),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if contains_secret_marker(&typed) {
+        return Err(err("macro text looks secret-bearing and was refused; \
+             macros must not store credentials"));
     }
     if total_delay_ms > 2_000 {
         warnings.push(format!(
@@ -449,13 +545,26 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             "<set exceeds {MAX_MACROS} macros>"
         )));
     }
+    // Only the first MAX_MACROS are examined: pairwise
+    // enumeration over an unbounded forged slice is
+    // quadratic in time *and* in the conflict list it
+    // builds (proof round 6). The cap conflict above
+    // already says the set is unusable.
+    let macros = &macros[..macros.len().min(MAX_MACROS)];
+    // One conflict per duplicated name / shared trigger, not
+    // one per pair: 128 same-name macros otherwise build
+    // ~8k identical conflicts.
+    let mut dup_names: Vec<&str> = Vec::new();
+    let mut dup_triggers: Vec<Chord> = Vec::new();
     for (i, a) in macros.iter().enumerate() {
         for b in &macros[i + 1..] {
-            if a.name == b.name {
+            if a.name == b.name && !dup_names.contains(&a.name.as_str()) {
+                dup_names.push(&a.name);
                 conflicts.push(MacroConflict::DuplicateName(a.name.clone()));
             }
             if let (Some(ca), Some(cb)) = (a.trigger, b.trigger) {
-                if ca == cb {
+                if ca == cb && !dup_triggers.contains(&ca) {
+                    dup_triggers.push(ca);
                     conflicts.push(MacroConflict::DuplicateTrigger {
                         chord: ca,
                         first: a.name.clone(),
@@ -484,6 +593,10 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
 pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
     let mut plans = Vec::new();
     let mut errors = Vec::new();
+    if text.len() > 256 * 1024 {
+        errors.push((0, "macro file too large".to_string()));
+        return (plans, errors);
+    }
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -497,6 +610,13 @@ pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
             Ok(plan) => plans.push(plan),
             Err(e) => errors.push((index + 1, e.0)),
         }
+    }
+    // Conflicting plans are not a clean file: duplicate
+    // names/triggers are reported here (shadowing existing
+    // keybindings remains `validate_set`'s job, as it needs
+    // the caller's bindings).
+    for conflict in validate_set(&plans, &[]) {
+        errors.push((0, conflict.describe()));
     }
     (plans, errors)
 }
