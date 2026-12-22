@@ -7128,6 +7128,16 @@ mod tests {
             odf_formula_to_crabby("of:=COM.MICROSOFT.REGEXEXTRACT([.A1];\"\\d+\";1)").as_deref(),
             Some("REGEXEXTRACT(A1,\"\\d+\",1)")
         );
+        // Securities/bond family imports bare from both
+        // formats.
+        assert_eq!(
+            normalize_xlsx_formula("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)").as_deref(),
+            Some("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COUPNUM([.A1];[.B1];2;1)").as_deref(),
+            Some("COUPNUM(A1,B1,2,1)")
+        );
         // GROUPBY/PIVOTBY/PERCENTOF strip back to live
         // functions from both spellings (Leap-50).
         assert_eq!(

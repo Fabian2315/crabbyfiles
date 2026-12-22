@@ -36,7 +36,21 @@ Known gaps / not proven:
   (`MailStore::run_local_vacation_trigger`, persistent Outbox
   queue entries, ledger-idempotent; no background daemon,
   dialog screenshots owed) — but there is still no real-server
-  (4190/STARTTLS socket) proof. PGP still absent.
+  (4190/STARTTLS socket) proof. The `date` extension
+  (RFC 5260) landed 2026-12-22: `date`/`currentdate` tests,
+  all 13 date parts, `:zone`/`:originalzone`, validated and
+  preview-evaluated; preview limits are honest — only the
+  stored `Date` instant is retained (other date headers such
+  as `Received` are named false in preview, not guessed),
+  `:originalzone` needs the caller-supplied original offset,
+  `currentdate` needs a caller-supplied clock, and a test
+  with neither zone argument previews in UTC (named in
+  diagnostics) because the crate has no local-timezone
+  database. The sibling `index` extension (`:index`/`:last`)
+  and the relational/variables/subaddress/duplicate/
+  editheader/ihave/mailbox/special-use/mime/foreverypart/
+  spamtest/virustest/include extensions remain recognised
+  but not implemented, named in validation. PGP still absent.
 - Sender authentication (Leap-8): SPF/DKIM/DMARC verdicts are
   read from the receiving server's `Authentication-Results`
   (topmost only) / `Received-SPF` headers at import, aligned
@@ -61,6 +75,17 @@ Known gaps / not proven:
   server Sent/Drafts exist for POP3). Still owed:
   real-server proof, setup-dialog screenshots
   (Light/Dark/Glass).
+- IMAP shared folders (2026-12-22): NAMESPACE (RFC 2342),
+  ACL (RFC 4314), and METADATA (RFC 5464) protocol support
+  in `src/imap_shared.rs` (discovery + classification,
+  rights model with vendor letters preserved,
+  GETACL/SETACL/DELETEACL/LISTRIGHTS/MYRIGHTS,
+  effective-rights computation, GET/SETMETADATA with
+  MAXSIZE/DEPTH and partial-answer response codes;
+  capability-gated, mock-stream tests). Still owed: a
+  shared-folder GUI/sharing dialog, namespace-scoped sync
+  listing, literal SETMETADATA values, and real
+  Cyrus/Dovecot proof.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see

@@ -43,9 +43,9 @@
 use crate::migration::{draw_button, draw_modal_frame, draw_segment, modal_rect};
 use crate::*;
 use crabby_core::opjournal::{
-    assess_step, execute_recovery, execute_redo, execute_undo, plan_recovery, plan_redo, plan_undo,
-    probe_existence, Journal, JournalStep, JournalStepKind, JournalStore, RecoveryDirection,
-    StepState, StepVerdict, TransactionState,
+    assess_step, execute_recovery_routed, execute_redo_routed, execute_undo_routed, plan_recovery,
+    plan_redo, plan_undo, probe_existence, Journal, JournalStep, JournalStepKind, JournalStore,
+    RecoveryDirection, StepState, StepVerdict, TransactionState,
 };
 
 /// Transactions retained on disk. Matches the in-memory undo
@@ -577,8 +577,7 @@ impl App {
     pub(crate) fn journal_undo(&mut self) -> Option<Result<String, String>> {
         let plan = plan_undo(&self.journal.journal, &probe_existence)?;
         let description = plan.description.clone();
-        let trash = ops::trash_dir();
-        match execute_undo(&mut self.journal.journal, &plan, Some(&trash)) {
+        match execute_undo_routed(&mut self.journal.journal, &plan) {
             Ok(report) => {
                 self.journal.save();
                 if report.succeeded() {
@@ -594,8 +593,7 @@ impl App {
     pub(crate) fn journal_redo(&mut self) -> Option<Result<String, String>> {
         let plan = plan_redo(&self.journal.journal, &probe_existence)?;
         let description = plan.description.clone();
-        let trash = ops::trash_dir();
-        match execute_redo(&mut self.journal.journal, &plan, Some(&trash)) {
+        match execute_redo_routed(&mut self.journal.journal, &plan) {
             Ok(report) => {
                 self.journal.save();
                 if report.succeeded() {
@@ -747,8 +745,7 @@ impl App {
                 } else {
                     RecoveryDirection::RollForward
                 };
-                let trash = ops::trash_dir();
-                match execute_recovery(&mut self.journal.journal, direction, Some(&trash)) {
+                match execute_recovery_routed(&mut self.journal.journal, direction) {
                     Ok((_plan, report)) => {
                         self.journal.save();
                         self.reload();

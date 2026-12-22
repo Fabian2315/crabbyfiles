@@ -2137,6 +2137,10 @@ struct Args {
     digest_threshold: Option<usize>,
     digest_max_age: Option<i64>,
     digest_opt: Option<(String, bool)>,
+    digest_daemon: bool,
+    digest_once: bool,
+    digest_poll_secs: Option<u64>,
+    digest_dry_run: bool,
     dump_a11y: bool,
     offset_min: Option<i32>,
     tz_name: Option<String>,
@@ -2172,6 +2176,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         digest_threshold: None,
         digest_max_age: None,
         digest_opt: None,
+        digest_daemon: false,
+        digest_once: false,
+        digest_poll_secs: None,
+        digest_dry_run: false,
         dump_a11y: false,
         offset_min: None,
         tz_name: None,
@@ -2335,6 +2343,39 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let v = value(&mut it, key.as_str(), false)?;
                 a.digest_opt = Some((v, key == "--digest-opt-in"));
             }
+            "--digest-daemon" => {
+                flag(&inline, "--digest-daemon")?;
+                dup(a.digest_daemon, "--digest-daemon")?;
+                a.digest_daemon = true;
+            }
+            "--digest-once" => {
+                flag(&inline, "--digest-once")?;
+                dup(a.digest_once, "--digest-once")?;
+                a.digest_once = true;
+            }
+            "--digest-dry-run" => {
+                flag(&inline, "--digest-dry-run")?;
+                dup(a.digest_dry_run, "--digest-dry-run")?;
+                a.digest_dry_run = true;
+            }
+            "--digest-poll-secs" => {
+                dup(a.digest_poll_secs.is_some(), "--digest-poll-secs")?;
+                let v = value(&mut it, "--digest-poll-secs", false)?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("--digest-poll-secs needs seconds, got {}", echo(&v)))?;
+                if !(crabby_notifications::MIN_DIGEST_POLL_SECS
+                    ..=crabby_notifications::MAX_DIGEST_POLL_SECS)
+                    .contains(&n)
+                {
+                    return Err(format!(
+                        "--digest-poll-secs out of range {}..={}, got {n}",
+                        crabby_notifications::MIN_DIGEST_POLL_SECS,
+                        crabby_notifications::MAX_DIGEST_POLL_SECS
+                    ));
+                }
+                a.digest_poll_secs = Some(n);
+            }
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme", false)?;
@@ -2466,6 +2507,29 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 .into(),
         );
     }
+    if (a.digest_daemon || a.digest_once)
+        && (digest_mode
+            || a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
+            || a.dump_a11y)
+    {
+        return Err(
+            "--digest-daemon/--digest-once cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+                .into(),
+        );
+    }
+    if a.digest_daemon && a.digest_once {
+        return Err("--digest-daemon and --digest-once cannot be combined".into());
+    }
+    if a.digest_dry_run && !a.digest_once {
+        return Err("--digest-dry-run needs --digest-once".into());
+    }
+    if a.digest_poll_secs.is_some() && !a.digest_daemon {
+        return Err("--digest-poll-secs needs --digest-daemon".into());
+    }
     if a.digest_opt.is_some() && (a.digest.is_some() || digest_policy_flags) {
         return Err(
             "--digest-opt-out/--digest-opt-in cannot be combined with other --digest flags".into(),
@@ -2585,6 +2649,17 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    digest (drops its queued entries)
   --digest-opt-in <app-id>
                    Include an app in the digest again
+  --digest-once    One headless digest tick (expire/wake, then
+                   deliver if due; never force-flushes) and
+                   exit; for cron/systemd timers. A missing
+                   store creates nothing. Combine with
+                   --digest-dry-run to report without writing
+  --digest-daemon  Headless digest daemon: tick on the poll
+                   interval (default 60s, --digest-poll-secs
+                   5..=3600), waking early for a due digest,
+                   so summaries deliver while the GUI is
+                   closed. Single-instance per store; Ctrl-C
+                   stops. Counts-only logging
   --dump-a11y      Print semantic accessibility tree and exit
   --locale <name>  Chrome locale en|fr|de|es (content untranslated)
   --tz <name>      Timezone for quiet hours/focus schedules,
@@ -2977,6 +3052,41 @@ fn main() {
             }
         }
     }
+    if args.digest_once {
+        let store = require_store(&shared_store);
+        match crabby_notifications::digest_tick_in_store(
+            &store,
+            crabby_notifications::now_unix(),
+            &clock,
+            args.digest_dry_run,
+        ) {
+            Ok(tick) => {
+                println!("{}", tick.line());
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.digest_daemon {
+        let store = require_store(&shared_store);
+        let offset_min = args.offset_min;
+        let tz_name = args.tz_name.clone();
+        let result = crabby_notifications::run_digest_daemon(
+            &store,
+            args.digest_poll_secs
+                .unwrap_or(crabby_notifications::DEFAULT_DIGEST_POLL_SECS),
+            || crabby_notifications::discover_local_clock(offset_min, tz_name.as_deref()),
+            |line| println!("{line}"),
+        );
+        if let Err(e) = result {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.dump_a11y {
         let shared_store = require_store(&shared_store);
         let center = match crabby_notifications::load(&shared_store) {
@@ -3291,6 +3401,9 @@ mod tests {
         assert!(p(&["--digest", "on", "--digest-interval", "1800"]).is_ok());
         assert!(p(&["--digest-threshold", "5"]).is_ok());
         assert!(p(&["--digest-opt-out", "mail"]).is_ok());
+        assert!(p(&["--digest-once"]).is_ok());
+        assert!(p(&["--digest-once", "--digest-dry-run"]).is_ok());
+        assert!(p(&["--digest-daemon", "--digest-poll-secs", "30"]).is_ok());
         for bad in [
             vec!["--digest", "later"],
             vec!["--digest", "status", "--digest-interval", "1800"],
@@ -3300,6 +3413,15 @@ mod tests {
             vec!["--digest-max-age", "60"],
             vec!["--digest-opt-out", "mail", "--digest", "off"],
             vec!["--digest", "on", "--digest", "off"],
+            vec!["--digest-daemon", "--digest-once"],
+            vec!["--digest-daemon", "--digest-dry-run"],
+            vec!["--digest-dry-run"],
+            vec!["--digest-poll-secs", "30"],
+            vec!["--digest-daemon", "--digest-poll-secs", "1"],
+            vec!["--digest-daemon", "--digest-poll-secs", "99999"],
+            vec!["--digest-once", "--digest", "flush"],
+            vec!["--digest-once", "--summary"],
+            vec!["--digest-daemon", "--digest-daemon"],
         ] {
             assert!(p(&bad).is_err(), "{bad:?}");
         }

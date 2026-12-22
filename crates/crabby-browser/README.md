@@ -421,7 +421,7 @@ Real today:
   validated from the package, `_locales` `__MSG_`
   resolution), with a contained unpack writer. Inspecting
   or unpacking grants and executes nothing: no extension
-  runtime or `chrome.*` API yet (see GAPS.md).
+  runtime executes code yet (see GAPS.md).
 - **Installed-extension registry**
   (`src/extension_registry.rs`): consent-gated
   install/update/uninstall over verified packages,
@@ -445,8 +445,9 @@ Real today:
   `getKeys` / `getBytesInUse`, managed read-only policy,
   session memory-only with trusted-context access levels,
   `storage`/`unlimitedStorage` gating, bounded persistence
-  re-validated on load. Model only: no `chrome.*` dispatch
-  yet and sync data stays local (see GAPS.md).
+  re-validated on load. Dispatched through the
+  `chrome.*` API core below; sync data stays local (see
+  GAPS.md).
 - **Extension update-check model**
   (`src/extension_update.rs`): manifest `update_url` check
   planning (single + batched Chrome `x=id...` request URLs;
@@ -490,6 +491,59 @@ Real today:
   backoff + quarantine, named skip reasons, and bounded
   persistence re-validated on load. Lifecycle model only: no
   extension script executes yet (see GAPS.md).
+  offer yet, and there is no store client;
+  `chrome.runtime.requestUpdateCheck` dispatch returns a
+  plan for this model (see GAPS.md).
+- **Extension API dispatch core**
+  (`src/extension_api.rs`): the `chrome.*`/`browser.*`
+  surface as a deterministic dispatch model -- a catalog of
+  120+ known methods/events gated by permission, manifest
+  version, and caller context (background / extension page /
+  popup / options / content script / devtools / external web
+  page, content scripts restricted to the Chrome subset,
+  external pages only to `externally_connectable` targets),
+  MV3 promise vs MV2 callback/`lastError` completion
+  shaping, and real dispatch into the models that exist:
+  `storage.*` (with `storage.onChanged` deliveries),
+  `declarativeNetRequest.*` dynamic/session/static-ruleset/
+  matched-rules, `permissions.*` contains/getAll/request
+  (consent plan the shell resolves)/remove with
+  onAdded/onRemoved, `runtime` identity/manifest/`getURL`/
+  platform info plus sendMessage/connect port routing with
+  sender validation and response completion, `alarms.*`
+  scheduling with due-firing/coalescing, `action.*` /
+  `browserAction.*` / `pageAction.*` per-tab badge/title/
+  popup/enable state with click planning (popup suppresses
+  `onClicked`, tab URL only with `tabs`/host access),
+  `i18n` predefined messages + UI language, and
+  `tabs.sendMessage`/`connect`/`getCurrent`. Namespaces
+  without a backing model (cookies, history, bookmarks,
+  downloads, notifications, scripting, tabs inventory, ...)
+  are catalogued and refuse by name after gating, never fake
+  success. Alarms + global action state persist bounded and
+  re-validated; listeners/ports/pending/per-tab state are
+  session-only. Dispatch/planning only: no extension script
+  executes and no JS facade is injected yet (see GAPS.md).
+- **Extension action/popup/options/side-panel UI model**
+  (`src/extension_action.rs`): per-extension toolbar state
+  over the manifest -- global vs per-tab overrides for
+  title/popup/icon/enabled/badge text and colors (explicit
+  popup clearing distinct from never-set), page-action
+  per-tab visibility, navigation reset of per-tab state,
+  click dispatch in Chrome's order (hidden/disabled,
+  `openPanelOnActionClick`, popup, queued `onClicked`),
+  one-popup sessions clamped to Chrome's 25x25..800x600
+  bounds, options-page embedded vs open-in-tab decisions
+  with focus-existing, `sidePanel`-gated default/per-tab
+  panel options and per-window panel sessions, and toolbar
+  pinning/order with bounded persistence re-validated on
+  load (runtime badge/title state is not persisted, as in
+  Chrome). The manifest model now retains
+  `options_ui.open_in_tab` and `side_panel.default_path`
+  (the package layer cross-checks the panel page exists).
+  Model only: no shell rendering, no popup/options/panel
+  page execution, and no `chrome.*` dispatch yet (see
+  GAPS.md).
 - **declarativeNetRequest ruleset model**
   (`src/declarative_net.rs`): static-ruleset parse/validate
   (collected diagnostics, invalid rules dropped + reported),
@@ -674,6 +728,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_storage.rs` -- per-extension
   `chrome.storage` model: local/sync/session/managed
   isolation, quotas, write-rate limits, persistence.
+- `src/extension_api.rs` -- `chrome.*`/`browser.*` API
+  dispatch core: gated catalog, storage/DNR/permissions/
+  runtime-messaging/alarms/action dispatch, event delivery
+  planning, persistence.
 - `src/extension_update.rs` -- extension update-check
   model: `update_url` planning, `gupdate` XML parsing,
   offer decisions, check scheduling/backoff, persistence.
@@ -682,6 +740,10 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_background.rs` -- background-host lifecycle:
   service-worker/event-page/persistent-page wake, idle,
   crash backoff/quarantine, persistence.
+- `src/extension_action.rs` -- extension action/popup/
+  options/side-panel UI state model: global vs per-tab
+  overrides, click dispatch, popup bounds, options
+  focus-existing, panel options/behavior, toolbar pinning.
 - `src/declarative_net.rs` -- declarativeNetRequest static
   ruleset parse/validate, compiled rule index, request
   evaluation model.

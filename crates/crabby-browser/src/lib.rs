@@ -93,8 +93,14 @@
 //! ID, Chrome quotas and sync write-rate limits, managed
 //! read-only policy, session access levels, bounded
 //! persistence re-validated on load). Inspecting/unpacking
-//! grants and executes nothing; there is still no extension
-//! runtime or `chrome.*` API (see GAPS.md).
+//! grants and executes nothing. [`extension_api`] adds the
+//! `chrome.*`/`browser.*` dispatch core above those layers:
+//! a permission/context/manifest-version-gated API catalog
+//! dispatching into the registry and storage models, with
+//! runtime messaging/port routing, alarms, action state,
+//! and event-listener delivery planning; namespaces without
+//! a backing model refuse by name, and there is still no
+//! extension runtime executing code (see GAPS.md).
 //! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
@@ -115,6 +121,12 @@
 //! one-off `executeScript`/`insertCSS` planning, and
 //! navigation lifecycle records. It plans and tracks; no
 //! script executes until an extension runtime hosts it.
+//! [`extension_action`] is the
+//! action/popup/options/side-panel UI state model above the
+//! manifest (global vs per-tab overrides, click dispatch
+//! order, popup session bounds, options focus-existing,
+//! side-panel options/behavior, toolbar pinning with bounded
+//! persistence); it renders and executes nothing.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -161,6 +173,8 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_background;
+pub mod extension_api;
+pub mod extension_action;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
@@ -286,6 +300,21 @@ pub use extension_background::{
     MAX_LISTENERS_PER_EXTENSION, MAX_QUEUED_DELIVERIES as MAX_QUEUED_BACKGROUND_DELIVERIES,
     QUARANTINE_FAILURES as BACKGROUND_QUARANTINE_FAILURES,
     START_TIMEOUT_MS as BACKGROUND_START_TIMEOUT_MS,
+};
+pub use extension_api::{
+    api_descriptor, ApiCall, ApiCaller, ApiCompletion, ApiContextKind, ApiDescriptor,
+    ApiEventDelivery, ApiOutcome, ApiPlan, ExtensionApiHost, MvSupport, API_CATALOG,
+    MAX_ALARMS_PER_EXTENSION, MAX_API_LISTENERS, MAX_API_PORTS, MAX_API_STATE_BYTES,
+    MAX_BADGE_TEXT_CHARS, MAX_MESSAGE_BYTES, MAX_PENDING_MESSAGES, MIN_ALARM_PERIOD_MS,
+};
+pub use extension_action::{
+    ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,
+    BadgeColor, ClickOutcome, ExtensionActionUi, IconSet, OptionsOutcome, PopupCloseReason,
+    PopupSession, SidePanelSession, SidePanelView, DEFAULT_BADGE_BACKGROUND,
+    DEFAULT_BADGE_TEXT_COLOR, MAX_ACTION_CHANGE_RECORDS, MAX_ACTION_EXTENSIONS,
+    MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
+    MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
+    POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,

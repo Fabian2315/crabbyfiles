@@ -21,9 +21,11 @@
 //! Honest limits: the D-Bus server center is not merged with
 //! the GUI center yet (`--serve-dbus` runs it headless), banners
 //! are drawn by this window rather than the OS, the digest
-//! (`digest`) delivers on the GUI tick / `--digest flush`
-//! (automatic delivery defers under focus, per-app opt-out
-//! on the permission row), and there is no sound engine, so
+//! (`digest`) delivers on the GUI tick, `--digest flush`, or
+//! headlessly via the digest daemon / one-shot tick
+//! (`digest_daemon`; automatic delivery defers under focus,
+//! per-app opt-out on the permission row), and there is no
+//! sound engine, so
 //! per-app sound preferences do not exist yet.
 
 pub mod a11y;
@@ -31,6 +33,7 @@ pub mod agent;
 pub mod banner;
 pub mod dbus_server;
 pub mod digest;
+pub mod digest_daemon;
 pub mod i18n;
 pub mod model;
 pub mod persist;
@@ -53,6 +56,11 @@ pub use dbus_server::{
 pub use digest::{
     merge_digest, DigestEntry, DigestGroup, DigestPolicy, DigestQueue, DigestStatus, DigestSummary,
     MAX_DIGEST_ENTRIES, MAX_DIGEST_PER_APP,
+};
+pub use digest_daemon::{
+    acquire_digest_daemon_lock, digest_backoff_secs, digest_daemon_lock_path,
+    digest_next_sleep_secs, digest_tick_in_store, run_digest_daemon, DigestDaemonLock, DigestTick,
+    DEFAULT_DIGEST_POLL_SECS, MAX_DIGEST_BACKOFF_SECS, MAX_DIGEST_POLL_SECS, MIN_DIGEST_POLL_SECS,
 };
 pub use i18n::Locale;
 pub use model::{

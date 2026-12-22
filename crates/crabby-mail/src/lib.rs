@@ -138,14 +138,15 @@ pub mod interop;
 pub mod regex;
 pub mod sieve;
 pub use sieve::{
-    evaluate_sieve, managesieve_authenticate_plain_command, managesieve_capability_command,
-    managesieve_checkscript_command, managesieve_deletescript_command,
-    managesieve_getscript_command, managesieve_listscripts_command, managesieve_logout_command,
-    managesieve_noop_command, managesieve_putscript_command, managesieve_renamescript_command,
-    managesieve_setactive_command, managesieve_starttls_command, parse_managesieve_capabilities,
-    parse_managesieve_listscripts, parse_managesieve_response, parse_sieve, plan_vacation_reply,
-    rules_to_sieve, run_vacation_trigger, sieve_matches, vacation_reply_draft,
-    validate_script_name, validate_sieve, AddressPart, BodyTransform, Comparator, GeneratedSieve,
+    date_part_value, evaluate_sieve, managesieve_authenticate_plain_command,
+    managesieve_capability_command, managesieve_checkscript_command,
+    managesieve_deletescript_command, managesieve_getscript_command,
+    managesieve_listscripts_command, managesieve_logout_command, managesieve_noop_command,
+    managesieve_putscript_command, managesieve_renamescript_command, managesieve_setactive_command,
+    managesieve_starttls_command, parse_managesieve_capabilities, parse_managesieve_listscripts,
+    parse_managesieve_response, parse_sieve, plan_vacation_reply, rules_to_sieve,
+    run_vacation_trigger, sieve_matches, vacation_reply_draft, validate_script_name,
+    validate_sieve, AddressPart, BodyTransform, Comparator, DatePart, GeneratedSieve,
     ManageSieveCaps, ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo,
     ManageSieveSession, ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext,
     SieveDiagnostic, SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest,
@@ -354,6 +355,14 @@ pub use quota::{
     validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
     QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
     QUOTA_STALE_AFTER_SECS,
+};
+pub mod imap_shared;
+pub use imap_shared::{
+    effective_rights, validate_metadata_entry, AclChange, AclEntry, AclIdKind, AclIdentifier,
+    AclPrincipal, AclRights, GetMetadataOptions, ListRights, MetadataDepth, MetadataEntry,
+    MetadataResult, Namespace, NamespaceKind, Namespaces, ACL_RIGHT_MEANINGS, MAX_ACL_ENTRIES,
+    MAX_ACL_IDENTIFIER_BYTES, MAX_LISTRIGHTS_GROUPS, MAX_METADATA_ENTRIES, MAX_METADATA_NAME_BYTES,
+    MAX_METADATA_VALUE_BYTES, MAX_NAMESPACES_PER_GROUP, MAX_NAMESPACE_EXTENSIONS,
 };
 pub mod itip_queue;
 pub use itip_queue::{

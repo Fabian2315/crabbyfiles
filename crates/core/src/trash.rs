@@ -105,6 +105,22 @@ impl Trash {
 
     /// Move `path` into the trash. Returns the resulting item.
     pub fn trash(&self, path: &Path) -> io::Result<TrashItem> {
+        let cancel = AtomicBool::new(false);
+        self.trash_with_progress(path, &cancel, &mut |_| {})
+    }
+
+    /// [`Self::trash`] with cancellation and progress for the
+    /// underlying move (a cross-volume trash is a copy+delete, so
+    /// the op queue's pause/cancel/progress must reach it). On
+    /// failure the `.trashinfo` claim is removed again, so a
+    /// cancelled or failed trash never leaves an orphan info
+    /// file pointing at a payload that never landed.
+    pub fn trash_with_progress(
+        &self,
+        path: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(&crate::ops::OpProgress),
+    ) -> io::Result<TrashItem> {
         let original = absolute(path)?;
         if original.parent().is_none() || original.file_name().is_none() {
             return Err(io::Error::new(
@@ -205,14 +221,20 @@ impl Trash {
             }
         };
         let dest = self.files_dir().join(&name);
-        let cancel = AtomicBool::new(false);
-        match move_path(&original, &dest, ConflictPolicy::Fail, &cancel, &mut |_| {}) {
+        match move_path(&original, &dest, ConflictPolicy::Fail, cancel, progress) {
             Ok(Some(_)) => {}
-            Ok(None) | Err(_) => {
+            Ok(None) => {
                 let _ = fs::remove_file(&info_path);
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     "could not move item to trash",
+                ));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&info_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("could not move item to trash: {e}"),
                 ));
             }
         }
@@ -225,6 +247,136 @@ impl Trash {
             deletion_date,
             is_dir,
         })
+    }
+
+    /// The `.trashinfo` path that belongs to a payload path of
+    /// the shape `<root>/files/<name>`, or `None` when the path
+    /// is not shaped like a freedesktop trash payload (flat
+    /// fallback trash, agent sandbox trash, anything else).
+    /// Undo/redo use this to keep info files consistent without
+    /// ever touching files outside a trash root.
+    pub(crate) fn info_path_for_payload(payload: &Path) -> Option<PathBuf> {
+        let name = payload.file_name()?.to_str()?;
+        Self::validate_name(name).ok()?;
+        let files = payload.parent()?;
+        if files.file_name()?.to_str()? != "files" {
+            return None;
+        }
+        let root = files.parent()?;
+        Some(root.join("info").join(format!("{name}.trashinfo")))
+    }
+
+    /// Remove the `.trashinfo` belonging to `payload` (undo of a
+    /// trash move: the payload is leaving, so its info must not
+    /// linger as an orphan). Only a plain file is removed; a
+    /// planted symlink is left for health reporting. Returns
+    /// whether a file was removed.
+    pub(crate) fn remove_info_for_payload(payload: &Path) -> io::Result<bool> {
+        let Some(info) = Self::info_path_for_payload(payload) else {
+            return Ok(false);
+        };
+        match fs::symlink_metadata(&info) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                fs::remove_file(&info)?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::remove_info_for_payload`] only when the info
+    /// file actually records `original` as the payload's
+    /// origin — journal recovery moves are generic, so a move
+    /// out of some unrelated `files/` folder must never delete
+    /// a stranger's `.trashinfo`.
+    pub(crate) fn remove_info_for_payload_if_original(
+        payload: &Path,
+        original: &Path,
+    ) -> io::Result<bool> {
+        let Some(info) = Self::info_path_for_payload(payload) else {
+            return Ok(false);
+        };
+        let Ok(meta) = fs::symlink_metadata(&info) else {
+            return Ok(false);
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        let Ok(mut file) = fs::File::open(&info) else {
+            return Ok(false);
+        };
+        if Read::by_ref(&mut file)
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > 64 * 1024
+        {
+            return Ok(false);
+        }
+        match parse_trashinfo(&bytes) {
+            Some((recorded, _)) if recorded == original => {
+                fs::remove_file(&info)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `payload` sits in a real freedesktop trash root
+    /// (`<root>/files/<name>` with a sibling `info/` directory),
+    /// as opposed to an unrelated folder that happens to be
+    /// named `files`.
+    pub(crate) fn payload_in_trash_root(payload: &Path) -> bool {
+        Self::info_path_for_payload(payload)
+            .and_then(|info| info.parent().map(|dir| dir.is_dir()))
+            .unwrap_or(false)
+    }
+
+    /// Recreate the `.trashinfo` for `payload` recording
+    /// `original` (redo of a trash move, whose undo removed the
+    /// info): without it the payload would be invisible to the
+    /// Trash browser. Exclusive create, owner-only on Unix; an
+    /// existing info file is left exactly as it is. Returns
+    /// whether a file was created.
+    pub(crate) fn ensure_info_for_payload(payload: &Path, original: &Path) -> io::Result<bool> {
+        let Some(info) = Self::info_path_for_payload(payload) else {
+            return Ok(false);
+        };
+        if let Some(dir) = info.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&info) {
+            Ok(mut file) => {
+                let written = file
+                    .write_all(
+                        format!(
+                            "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                            percent_encode_path(&absolute(original)?),
+                            deletion_date_now()
+                        )
+                        .as_bytes(),
+                    )
+                    .and_then(|()| file.sync_all());
+                if let Err(e) = written {
+                    drop(file);
+                    let _ = fs::remove_file(&info);
+                    return Err(e);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// All usable items currently in the trash: a well-formed

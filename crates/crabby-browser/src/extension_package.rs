@@ -1656,6 +1656,9 @@ fn check_referenced_files(
     if let Some(path) = &manifest.options_page {
         require_file(entries, path, "the options page", diags);
     }
+    if let Some(path) = &manifest.side_panel_default_path {
+        require_file(entries, path, "the side panel page", diags);
+    }
     if let Some(path) = &manifest.devtools_page {
         require_file(entries, path, "the devtools page", diags);
     }

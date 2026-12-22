@@ -1257,6 +1257,8 @@ fn na_tag_label(tag: &str) -> String {
         "empty-stem" => "na.tag_empty_stem",
         "component-too-long" => "na.tag_too_long",
         "path-too-long" => "na.tag_path_long",
+        "non-utf8-name" => "na.tag_non_utf8",
+        "normalization-collision" => "na.tag_normalization",
         _ => "na.tag_collision",
     })
 }
@@ -1431,10 +1433,19 @@ impl App {
                 continue;
             };
             let dest = parent.join(suggestion);
+            // Siblings stay raw: only the exact source name is
+            // exempt. A distinct non-UTF-8 sibling that merely
+            // lossy-decodes to the same display text as the row
+            // must not be exempted, and non-UTF-8 siblings take
+            // no part in the equivalence keys (the exact
+            // destination-exists check below covers them).
+            let source_name = row.path.file_name().map(|n| n.to_os_string());
             let siblings: Vec<String> = std::fs::read_dir(&parent)
                 .map(|rd| {
                     rd.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .map(|e| e.file_name())
+                        .filter(|name| Some(name) != source_name.as_ref())
+                        .filter_map(|name| name.to_str().map(str::to_string))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1443,7 +1454,7 @@ impl App {
             // even though the Windows key keeps it apart.
             let collides = siblings
                 .iter()
-                .any(|name| name != &row.name && crabby_core::names_collide(name, suggestion));
+                .any(|name| crabby_core::names_collide(name, suggestion));
             if row.path.symlink_metadata().is_err()
                 || dest.symlink_metadata().is_ok()
                 || collides

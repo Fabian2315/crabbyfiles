@@ -33,6 +33,7 @@ use crate::dup_detect::escape_display_text;
 use crate::duplicates::DuplicateGroup;
 use crate::sha256::{hash_file_capped, sha256, to_hex};
 use crate::trash::Trash;
+use crate::trash_service::TrashRouter;
 
 /// Which copy of each duplicate group a plan keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -539,16 +540,38 @@ impl ExecutionReport {
     }
 }
 
-/// Execute a plan into `trash`. Refuses (removing nothing) unless
+/// Execute a plan into one explicit trash root. Kept for
+/// callers that pin a root (tests, hosts); the app uses
+/// [`execute_plan_per_volume`] so copies on other volumes land
+/// in that volume's trash, not the home trash.
+pub fn execute_plan(
+    plan: &DuplicatePlan,
+    confirmation: &str,
+    trash: &Trash,
+) -> Result<ExecutionReport, String> {
+    execute_plan_routed(plan, confirmation, &mut TrashRouter::fixed(trash.clone()))
+}
+
+/// Execute a plan routing each copy to its own volume's trash
+/// (home trash on the home volume). This is the app path; all
+/// guards of [`execute_plan_routed`] apply unchanged.
+pub fn execute_plan_per_volume(
+    plan: &DuplicatePlan,
+    confirmation: &str,
+) -> Result<ExecutionReport, String> {
+    execute_plan_routed(plan, confirmation, &mut TrashRouter::per_volume())
+}
+
+/// Execute a plan, routing each copy through `router`. Refuses (removing nothing) unless
 /// `confirmation` equals the plan fingerprint — the caller must
 /// have shown this exact plan and received explicit confirmation.
 /// Each group re-verifies its keeper first; each candidate
 /// re-verifies immediately before its trash move. Failures are
 /// per-file and never abort the rest of the plan.
-pub fn execute_plan(
+pub fn execute_plan_routed(
     plan: &DuplicatePlan,
     confirmation: &str,
-    trash: &Trash,
+    router: &mut TrashRouter,
 ) -> Result<ExecutionReport, String> {
     if confirmation != plan.fingerprint() {
         return Err("confirmation does not match this plan; nothing was removed".to_string());
@@ -580,7 +603,7 @@ pub fn execute_plan(
                 outcomes.push(RemovalOutcome::SkippedChanged { path: path.clone() });
                 continue;
             }
-            match trash.trash(path) {
+            match router.route(path).trash(path) {
                 Ok(item) => {
                     reclaimed_bytes = reclaimed_bytes.saturating_add(group.size);
                     outcomes.push(RemovalOutcome::Trashed {
@@ -727,6 +750,56 @@ mod tests {
         );
         assert_eq!(plan.groups[0].keep, work);
         assert!(plan.removes(&stray));
+    }
+
+    #[test]
+    fn chief1341_dup_routed_per_volume() {
+        let dir = TempDir::new("chief1341-dup-route");
+        let keep = dir.write("keep/copy.txt", b"routed duplicate body");
+        let a = dir.write("volA/copy.txt", b"routed duplicate body");
+        let b = dir.write("volB/copy.txt", b"routed duplicate body");
+        let plan = build_plan(
+            &scanned(&dir),
+            &PlanOptions {
+                prefer_prefix: Some(dir.path().join("keep")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.groups[0].keep, keep);
+        assert_eq!(plan.files_to_remove(), 2);
+        let trash_a = dir.path().join("trashA");
+        let trash_b = dir.path().join("trashB");
+        let vol_b = dir.path().join("volB");
+        let (ta, tb) = (trash_a.clone(), trash_b.clone());
+        let mut router = TrashRouter::with_resolver(move |path| {
+            if path.starts_with(&vol_b) {
+                Trash::at(tb.clone())
+            } else {
+                Trash::at(ta.clone())
+            }
+        });
+        // Confirmation guard still applies to the routed path.
+        assert!(execute_plan_routed(&plan, "yes", &mut router).is_err());
+        assert!(a.exists() && b.exists());
+        let report = execute_plan_routed(&plan, &plan.fingerprint(), &mut router).unwrap();
+        assert_eq!(report.trashed_count(), 2);
+        assert!(keep.exists() && !a.exists() && !b.exists());
+        assert_eq!(Trash::at(&trash_a).list().unwrap().len(), 1);
+        assert_eq!(Trash::at(&trash_b).list().unwrap().len(), 1);
+        for outcome in &report.outcomes {
+            let RemovalOutcome::Trashed { path, trashed_to } = outcome else {
+                panic!("expected trashed, got {outcome:?}");
+            };
+            let expected = if path.starts_with(dir.path().join("volB")) {
+                &trash_b
+            } else {
+                &trash_a
+            };
+            assert!(
+                trashed_to.starts_with(expected.join("files")),
+                "{outcome:?}"
+            );
+        }
     }
 
     #[test]

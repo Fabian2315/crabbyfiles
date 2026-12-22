@@ -8,6 +8,70 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets securities/bond family (2026-12-22, chief lane 4)
+
+- Closed: `DAYS360`/`YEARFRAC`, `COUP*`, `ACCRINT`/
+  `ACCRINTM`, `PRICE`/`PRICEDISC`/`PRICEMAT`, `YIELD`/
+  `YIELDDISC`/`YIELDMAT`, `DURATION`/`MDURATION`, `DISC`/
+  `INTRATE`/`RECEIVED`, `TBILL*` and `AMORLINC` were absent
+  (zero occurrences). Now real evaluated functions
+  (`bond_funcs.rs`): day-count bases 0-4, maturity-anchored
+  coupon schedules, accrued interest, price/yield/duration,
+  discount and T-bill formulas, elementwise broadcast, bare
+  .xlsx/.ods spellings. VM tests only.
+- Still open: odd-coupon `ODDF*`/`ODDL*` and `AMORDEGRC`
+  absent, Excel/LibreOffice recalculation of edge semantics
+  unverified, no GUI function-picker entry, no
+## Notes reminders fire while closed (2026-12-22, chief lane 5)
+
+- Closed: reminders were in-app only; nothing fired while
+  Notes was closed. `reminder_daemon` + `--reminders-daemon`
+  / `--reminders-once` now deliver due occurrences on live
+  notes into the shared Crabby Notifications store (that
+  center's per-app permission, focus/DND and digest rules
+  decide banner/silent/suppressed; overdue stays Normal
+  urgency), exactly once per occurrence via a strict atomic
+  `<store>.reminder-ledger` sidecar (corrupt never
+  overwritten, unknown lines preserved; delivery failure
+  retries, suppression records; crash between delivery and
+  ledger save can refire once — at-least-once, coalesced by
+  group key). Catch-up window (default 7 days) records older
+  occurrences skipped-stale instead of banner-surprising;
+  per-tick cap oldest-first; title-only by default
+  (excerpt/generic-title opt-ins); single-instance lock;
+  dry-run. The daemon never edits the notes store or marks
+  reminders done; recurring occurrences fire per occurrence
+  after done advances them. VM tests only.
+- Still open: nothing installs/supervises the daemon (no
+  systemd unit / LaunchAgent / Windows service), delivery is
+  into the Crabby Notifications center rather than an
+  OS-native toast, reminder times are UTC (no local-DST
+  following), no GUI daemon status/start-stop surface, no
+  real-hardware proof.
+## Notifications digest daemon (2026-12-22, chief lane 5)
+
+- Closed: the digest no longer waits for a running GUI.
+  `crates/crabby-notifications/src/digest_daemon.rs` adds
+  `--digest-daemon` (single-instance advisory lock beside
+  the store, bounded poll 5..=3600s waking early for a due
+  digest, capped exponential error backoff, clock
+  re-resolved per tick for DST, counts-only logging) and
+  `--digest-once` (one tick for cron/systemd timers,
+  `--digest-dry-run` reports without writing). A tick runs
+  the GUI tick's exact order (expire, wake snoozes,
+  non-forced `deliver_due_digest`) under the shared store
+  lock with fingerprint re-check: focus/DND deferral,
+  per-app opt-outs, blocked digest app, disabled policy
+  and max-age pruning honoured; the store is rewritten
+  only when a tick changed it, a missing store creates
+  nothing, a corrupt store is refused untouched.
+- Still open: nothing installs/supervises the daemon (no
+  systemd unit / LaunchAgent / Windows service), delivery
+  is into the Crabby store not an OS-native toast, the
+  suite agent bus does not yet expose the facade digest
+  verbs, and the shell scheduled-digest planner is not
+  unified with this queue. No real-session proof yet
+  (backlogged).
 ## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
 
 - Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)
@@ -95,8 +159,8 @@ nothing here claims real-Windows/Mac proof.
   `<store>.prefs` sidecar (explicit CLI/env wins, vanished
   targets fall back, unknown lines preserved); move targets
   and tag rows page through everything. VM tests only.
-- Still open: reminders still do not fire while closed; no
-  real-hardware proof.
+- Still open: no real-hardware proof. (Reminders firing
+  while closed closed above, same day.)
 - Closed (2026-12-22, chief lane 5): window size and list
   scroll now persist in the same sidecar (strict canonical
   `window=WxH` / `list-scroll=N`, debounced geometry saves,
@@ -212,10 +276,28 @@ nothing here claims real-Windows/Mac proof.
   and fix-row destination checks avoid both equivalences.
   VM tests only.
 - Still open: neither key is the real NTFS upcase / APFS fold
-  table (ligature over-fold documented in `namecheck`);
-  non-UTF-8 names are still lossy in the tree walk. No real
+  table (ligature over-fold documented in `namecheck`). No real
   APFS/NTFS proof yet. (Folder-compare/sync normalization
   flagging closed below.)
+- Closed (2026-12-22, chief lane 1, same day): non-UTF-8 names
+  in the tree walk. `audit_tree` kept entry names raw instead
+  of lossy-converting them (which flagged nothing, since
+  U+FFFD is portable, and merged distinct byte names into one
+  sibling identity with wrong path attribution). A typed
+  `non-utf8-name` issue (invalid-sequence count, tag/label/
+  counts, Explorer dialog label in 7 locales, agent
+  `files.name_audit` counts with no catalog change) now flags
+  each such entry byte-exactly, keeps it out of the lossy
+  collision keys, names valid-part problems (reserved stem,
+  invalid char) alongside, and suggests a rename with each
+  invalid run replaced by `_`, both-equivalence checked
+  against UTF-8 siblings and earlier suggestions so distinct
+  byte names never suggest the same rename. Explorer fix-row
+  re-validation exempts only the exact source name, not a
+  lossy-equal sibling. VM tests only; Windows unpaired-
+  surrogate names use the documented lossy fallback, and
+  folder-compare still skips non-UTF-8 names as partial scans
+  (below).
 
 ## Files/Folder compare normalization collisions (2026-12-22, chief lane 1)
 
@@ -283,12 +365,32 @@ nothing here claims real-Windows/Mac proof.
   control/`..` injection, symlinked info, orphan info);
   trash-itself/ancestor refused; `empty()` sweeps orphans
   and reports failures honestly. VM tests only.
-- Still open: app delete paths (cleanup/duplicate execution,
-  op-queue trash) still target the home/fallback trash rather
-  than the file's per-volume root; Windows/macOS use the OS
-  bin (read-only `$I`/`.Trash` scans only); non-UTF-8 names
-  lossy in `.trashinfo`; `DeletionDate` written in UTC, not
-  local time. No real-hardware (removable volume) proof yet.
+- Still open: Windows/macOS use the OS bin (read-only
+  `$I`/`.Trash` scans only); non-UTF-8 names lossy in
+  `.trashinfo`; `DeletionDate` written in UTC, not local
+  time. No real-hardware (removable volume) proof yet.
+- Closed (2026-12-22, chief lane 1, same day): app delete
+  paths route per-volume. `Trash::for_path_current` had zero
+  production callers — op-queue trash went to the flat
+  `~/.crabby-trash` fallback (invisible to the Trash
+  browser), cleanup/duplicate execution were hard-wired to
+  `Trash::home()`. Now a bounded caching `TrashRouter`
+  (per canonical parent, 256 cap, injectable resolver)
+  routes cleanup (`execute_cleanup_per_volume`, outcomes
+  name `trashed_to`), duplicate execution
+  (`execute_plan_per_volume`, guards unchanged), op-queue
+  trash (one router per job, progress/cancel reaching the
+  move via `trash_with_progress`), and journal
+  undo/redo/recovery removals (`execute_*_routed`) to each
+  file's own volume trash. Explicit `CRABBY_TRASH_DIR`
+  keeps flat-directory semantics; the agent sandbox trash
+  stays deliberately isolated (security boundary). Undo/redo
+  (in-memory and journal) remove/recreate `.trashinfo` so
+  no orphans linger and re-trashed items list again;
+  journal moves only touch info that records the move's
+  destination. Legacy `~/.crabby-trash` items from before
+  this change are not migrated (still on disk, not listed).
+  VM tests only.
 - Closed (2026-12-22, chief lane 1, same day): Trash browser
   per-volume aggregation. Core `trash_service::MultiTrash`
   discovers home + per-volume `.Trash/<uid>`/`.Trash-<uid>`
