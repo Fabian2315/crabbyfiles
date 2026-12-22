@@ -109,7 +109,12 @@ fn num_ext(v: &V) -> Option<f64> {
 }
 fn uint(v: &V) -> Option<u64> {
     let n = v.as_f64()?;
-    (n >= 0.0 && n.fract() == 0.0 && n <= 9.0e15).then_some(n as u64)
+    // No magnitude cap (proof15): 1e16 is a perfectly good
+    // integer bound, and the saturating cast compares
+    // correctly against any real length/count. The old 9e15
+    // cap made huge maxLength "malformed" (false-invalid)
+    // and huge maxContains silently unbounded.
+    (n >= 0.0 && n.fract() == 0.0).then_some(n as u64)
 }
 fn strs(v: &V) -> Option<Vec<&str>> {
     as_arr(v)?.iter().map(|x| x.as_str()).collect()
@@ -516,7 +521,32 @@ impl<'a> Ctx<'a> {
                     if self.sch_ok(k, v) {
                         if let Some(items) = arr {
                             seq!(let count = items.iter().try_fold(0u64, |c, item| { Ok(c + u64::from(self.quiet(&[k], v, item)?)) })?;);
-                            seq!(let min = s.get("minContains").and_then(uint).unwrap_or(1); let max = s.get("maxContains").and_then(uint););
+                            // Malformed bounds fail the keyword
+                            // (proof15: "0"/-1/1.5 silently became
+                            // 1/unbounded and validated), matching
+                            // minLength and check_schema.
+                            let bound = |name: &str| match s.get(name) {
+                                None => (None, true),
+                                Some(raw) => match uint(raw) {
+                                    Some(n) => (Some(n), true),
+                                    None => (None, false),
+                                },
+                            };
+                            let (min_raw, min_ok) = bound("minContains");
+                            let (max, max_ok) = bound("maxContains");
+                            if !min_ok {
+                                ok &= self.fail(
+                                    "minContains",
+                                    "minContains must be a non-negative integer",
+                                );
+                            }
+                            if !max_ok {
+                                ok &= self.fail(
+                                    "maxContains",
+                                    "maxContains must be a non-negative integer",
+                                );
+                            }
+                            let min = min_raw.unwrap_or(1);
                             seq!(chk!(k, count >= min, format!("only {count} match, need {min}")); let pass = max.is_none_or(|max| count <= max););
                             chk!("maxContains", pass, format!("{count} match, too many"));
                         }

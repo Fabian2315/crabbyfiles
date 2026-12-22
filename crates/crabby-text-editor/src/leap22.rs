@@ -1130,17 +1130,123 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         out
     }
-    let out: Vec<String> = truncate_to(message, MAX_LOG_LINE_BYTES)
-        .split_whitespace()
-        .map(|t| {
-            if t.starts_with(['"', '\'']) {
-                "<str>".into()
-            } else {
-                map_token(t)
+    // Secret/email redaction (proof15): fingerprints are
+    // for grouping/sharing log lines, but `password=…`,
+    // `api_key=…`, `Authorization: Bearer …` and email
+    // addresses passed through verbatim (digit runs aside).
+    fn sensitive_key(key: &str) -> bool {
+        let norm: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        matches!(
+            norm.as_str(),
+            "password"
+                | "passwd"
+                | "pwd"
+                | "secret"
+                | "token"
+                | "apikey"
+                | "auth"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "privatekey"
+                | "cookie"
+                | "session"
+                | "bearer"
+                | "basic"
+        ) || [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "apikey",
+            "credential",
+            "credentials",
+            "privatekey",
+        ]
+        .iter()
+        .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
+    }
+    fn email_like(value: &str) -> bool {
+        let core = value.trim_matches(|c| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        match core.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && domain.contains('.')
+                    && domain
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
             }
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
+            None => false,
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    // Previous token was `key:` / `key=` with a sensitive
+    // key (or `Bearer`/`Basic`): this token is the secret.
+    let mut redact_next = false;
+    for t in truncate_to(message, MAX_LOG_LINE_BYTES).split_whitespace() {
+        if redact_next {
+            redact_next = false;
+            // `Authorization: Bearer <secret>`: the scheme
+            // word is not the secret; redact what follows.
+            let scheme = t
+                .trim_matches(|c| matches!(c, ',' | ';' | ':'))
+                .to_ascii_lowercase();
+            if scheme == "bearer" || scheme == "basic" {
+                out.push(scheme);
+                redact_next = true;
+            } else {
+                out.push("<redacted>".into());
+            }
+            continue;
+        }
+        if t.starts_with(['"', '\'']) {
+            out.push("<str>".into());
+            continue;
+        }
+        // `key=value` / `key:value` / bare `key:` forms.
+        let sep = t.find(['=', ':']);
+        if let Some(sep) = sep {
+            let (key, rest) = t.split_at(sep);
+            let value = &rest[1..];
+            let key_core = key.trim_matches(|c| matches!(c, ',' | ';' | '(' | '['));
+            if !key_core.is_empty()
+                && key_core
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                if sensitive_key(key_core) {
+                    if value.is_empty() {
+                        out.push(format!("{}{}", map_token(key), &rest[..1]));
+                        redact_next = true;
+                    } else {
+                        out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                    }
+                    continue;
+                }
+                if email_like(value) {
+                    out.push(format!("{}{}<email>", map_token(key), &rest[..1]));
+                    continue;
+                }
+            }
+        }
+        if email_like(t) {
+            out.push("<email>".into());
+            continue;
+        }
+        let mapped = map_token(t);
+        if mapped == "bearer" || mapped == "basic" {
+            redact_next = true;
+        }
+        if !mapped.is_empty() {
+            out.push(mapped);
+        }
+    }
     truncate_to(&out.join(" "), 1024).into()
 }
 pub fn top_fingerprints(rs: &[LogRecord], limit: usize, errors_only: bool) -> Vec<(String, usize)> {

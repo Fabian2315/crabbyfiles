@@ -58,6 +58,12 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
             return None;
         }
     }
+    // One separator family per tag (proof15): BCP-47 uses
+    // `-`, POSIX uses `_`; `fr_FR-FR` / `fr-FR_FR` are
+    // neither and were silently accepted as French.
+    if core.contains('-') && core.contains('_') {
+        return None;
+    }
     let mut parts = core.split(['-', '_']);
     let primary = parts.next().unwrap_or("");
     if primary.len() != 2 || !primary.chars().all(|c| c.is_ascii_alphabetic()) {
