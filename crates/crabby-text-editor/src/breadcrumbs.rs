@@ -61,7 +61,10 @@ pub fn breadcrumb_trail(items: &[OutlineItem], line: usize) -> Vec<Crumb> {
         let mut found = None;
         while at > 0 {
             at -= 1;
-            if items[at].depth < depth {
+            // An ancestor must govern this line: in an
+            // unsorted outline a preceding item can start
+            // after the caret and is not on its path.
+            if items[at].depth < depth && items[at].line <= line {
                 found = Some(at);
                 break;
             }
@@ -128,7 +131,12 @@ pub fn symbol_range(
         .find(|next| next.depth <= item.depth)
         .map(|next| next.line)
         .unwrap_or(total_lines);
-    Some((item.line, end.max(item.line)))
+    // Clamp to the document: a next symbol past EOF (stale
+    // outline) must not extend the range past total_lines.
+    Some((
+        item.line,
+        end.min(total_lines.max(item.line)).max(item.line),
+    ))
 }
 
 /// Direct children of a symbol: following items one depth
@@ -393,5 +401,23 @@ mod tests {
             })
             .collect();
         assert!(trail_label(&trail).chars().count() <= 200);
+    }
+    #[test]
+    fn proof12_trail_skips_future_ancestor() {
+        let items = vec![
+            item("mod", 0, 0),
+            item("fn later", 10, 1),
+            item("inner", 5, 2),
+        ];
+        let names: Vec<String> = breadcrumb_trail(&items, 6)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, vec!["mod".to_string(), "inner".to_string()]);
+    }
+    #[test]
+    fn proof12_symbol_range_clamped_to_total_lines() {
+        let items = vec![item("a", 0, 0), item("b", 100, 0)];
+        assert_eq!(symbol_range(&items, 0, 5), Some((0, 5)));
     }
 }

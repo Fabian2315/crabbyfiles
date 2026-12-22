@@ -17,7 +17,11 @@ pub fn visual_width(line: &str, char_col: usize) -> usize {
         if ch == '\t' {
             v += 4 - (v % 4);
         } else {
-            v += 1;
+            // Wide scalars take two columns, combining /
+            // invisible ones none (column::char_width is the
+            // canonical table); counting every char as 1
+            // wrapped CJK lines at half the visual width.
+            v += crate::column::char_width(ch);
         }
     }
     v
@@ -42,7 +46,7 @@ pub fn wrap_line(line: &str, width: usize) -> Vec<(usize, usize)> {
         if ch == '\t' {
             v += 4 - (v % 4);
         } else {
-            v += 1;
+            v += crate::column::char_width(ch);
         }
         vcol.push(v);
     }
@@ -137,7 +141,11 @@ pub fn col_at_goal(line: &str, segment: (usize, usize), goal_vcol: usize) -> usi
     let mut v = base;
     let mut col = start;
     for ch in line.chars().take(end).skip(start) {
-        let w = if ch == '\t' { 4 - (v % 4) } else { 1 };
+        let w = if ch == '\t' {
+            4 - (v % 4)
+        } else {
+            crate::column::char_width(ch)
+        };
         if v - base + w > goal_vcol {
             break;
         }
@@ -221,5 +229,11 @@ mod tests {
         let line = "word ".repeat(20_000);
         let segs = wrap_line(&line, 40);
         assert_eq!(segs.last().unwrap().1, line.chars().count());
+    }
+    #[test]
+    fn proof12_wide_and_combining_visual_width() {
+        assert_eq!(visual_width("你好x", 3), 5);
+        assert_eq!(visual_width("e\u{301}x", 3), 2);
+        assert_eq!(wrap_line("你好你好", 4), vec![(0, 2), (2, 4)]);
     }
 }

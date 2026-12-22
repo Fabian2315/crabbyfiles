@@ -177,7 +177,12 @@ pub fn plain_title(title: &str) -> String {
                 // Drop an HTML tag; a lone '<' stays. The
                 // last_gt guard keeps a '<' flood with no
                 // '>' anywhere after it linear.
-                match if last_gt.is_some_and(|gt| gt > i) {
+                // Only a tag-like opener drops: `< b >` and
+                // `<3 ... >` are prose, not HTML.
+                let tag_like = chars
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+                match if tag_like && last_gt.is_some_and(|gt| gt > i) {
                     chars[i..].iter().position(|&c| c == '>')
                 } else {
                     None
@@ -711,7 +716,8 @@ pub fn shift_section_level(
         .filter(|h| h.line >= start && h.line < end)
         .collect();
     for h in &in_section {
-        let new_level = h.level as isize + delta;
+        // Checked: a forged isize::MAX delta overflowed.
+        let new_level = (h.level as isize).checked_add(delta)?;
         if !(1..=6).contains(&new_level) {
             return None;
         }
@@ -803,6 +809,14 @@ pub fn renumber_headings(text: &str, max_level: usize) -> String {
         }
         let depth = h.level - base;
         counters.resize(depth + 1, 0);
+        // Missing ancestors (doc starts at H2, or H1 -> H3)
+        // count as the first of their level, not 0: the old
+        // numbering emitted 0.1 / 1.0.1.
+        for ancestor in counters[..depth].iter_mut() {
+            if *ancestor == 0 {
+                *ancestor = 1;
+            }
+        }
         counters[depth] += 1;
         let number = counters
             .iter()
@@ -905,14 +919,18 @@ pub fn heading_diagnostics(text: &str) -> Vec<HeadingDiagnostic> {
             }
             h1_seen = true;
         }
-        if h.title.trim().is_empty() {
+        let plain = plain_title(&h.title);
+        if !plain.chars().any(|c| c.is_alphanumeric()) {
+            // Punctuation-only titles have no plain title;
+            // keying duplicates on "" flagged !!! vs ??? as
+            // duplicates of each other.
             out.push(HeadingDiagnostic {
                 kind: HeadingDiagKind::EmptyTitle,
                 line: h.line,
                 message: "heading has no title".to_string(),
             });
         } else {
-            let key = plain_title(&h.title).to_lowercase();
+            let key = plain.to_lowercase();
             if titles.contains(&key) {
                 out.push(HeadingDiagnostic {
                     kind: HeadingDiagKind::DuplicateTitle,
@@ -1181,5 +1199,40 @@ mod tests {
         assert!(diags
             .iter()
             .all(|d| d.kind != HeadingDiagKind::DuplicateTitle));
+    }
+    #[test]
+    fn proof12_shift_level_extreme_delta_no_overflow() {
+        assert!(shift_section_level("# A\n", 0, isize::MAX).is_none());
+        assert!(shift_section_level("# A\n", 0, isize::MIN).is_none());
+    }
+    #[test]
+    fn proof12_renumber_missing_ancestors_not_zero() {
+        let out = renumber_headings("## Sub\n# Top\n## Sub2\n", 6);
+        assert_eq!(out, "## 1.1 Sub\n# 2. Top\n## 2.1 Sub2\n");
+        let out = renumber_headings("# A\n### Deep\n", 6);
+        assert_eq!(out, "# 1. A\n### 1.1.1 Deep\n");
+    }
+    #[test]
+    fn proof12_plain_title_angle_brackets_not_always_tags() {
+        assert_eq!(plain_title("a < b > c"), "a < b > c");
+        assert_eq!(plain_title("x <3 and y > z"), "x <3 and y > z");
+        assert_eq!(plain_title("x <b>bold</b>"), "x bold");
+    }
+    #[test]
+    fn proof12_punctuation_only_titles_not_duplicates() {
+        let diags = heading_diagnostics("# !!!\n# ???\n");
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.kind != HeadingDiagKind::DuplicateTitle),
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.kind == HeadingDiagKind::EmptyTitle)
+                .count(),
+            2
+        );
     }
 }

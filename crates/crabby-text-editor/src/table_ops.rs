@@ -872,8 +872,14 @@ pub fn format_number(v: f64) -> String {
     }
     let s = format!("{v:.10}");
     let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    if s == "-0" {
-        "0".to_string()
+    if s == "-0" || s == "0" {
+        // A nonzero value below the 10-decimal rendering
+        // must not silently become an exact zero cell.
+        if v != 0.0 {
+            format!("{v:e}")
+        } else {
+            "0".to_string()
+        }
     } else {
         s
     }
@@ -927,7 +933,9 @@ enum Tok {
 
 /// Parse an A1-style reference: returns (col, row) 0-based.
 pub fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
-    let s = s.trim().trim_start_matches('=');
+    // At most one leading '=': "==A1" is not a reference.
+    let s = s.trim();
+    let s = s.strip_prefix('=').unwrap_or(s);
     let mut col: usize = 0;
     let mut letters = 0usize;
     let mut chars = s.chars().peekable();
@@ -953,6 +961,10 @@ pub fn parse_cell_ref(s: &str) -> Option<(usize, usize)> {
     }
     let digits: String = chars.collect();
     if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Canonical row: no leading zeros ("A01" aliasing A1).
+    if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
     let row: usize = digits.parse().ok()?;
@@ -1152,9 +1164,11 @@ impl Parser<'_> {
         let row = if row_locked {
             row
         } else {
-            let shifted = row as i64 + self.target_row as i64 - self.base_row as i64;
-            if shifted < 0 {
-                return Err("reference shifts above the first row".to_string());
+            // i128: forged base/target rows near usize::MAX
+            // wrapped through i64 into a valid wrong row.
+            let shifted = row as i128 + self.target_row as i128 - self.base_row as i128;
+            if shifted < 0 || shifted > usize::MAX as i128 {
+                return Err("reference shifts outside the table".to_string());
             }
             shifted as usize
         };
@@ -1262,7 +1276,15 @@ impl Parser<'_> {
             }
             Some(Tok::Plus) => {
                 self.pos += 1;
-                self.unary()
+                // Same depth cap as unary minus: a run of '+'
+                // recursed once per token, uncapped.
+                self.depth += 1;
+                if self.depth > MAX_FORMULA_DEPTH {
+                    return Err("formula nested too deeply".to_string());
+                }
+                let v = self.unary()?;
+                self.depth -= 1;
+                Ok(v)
             }
             _ => self.atom(),
         }
@@ -1293,9 +1315,9 @@ impl Parser<'_> {
                     if locked {
                         Ok(r)
                     } else {
-                        let s = r as i64 + self.target_row as i64 - self.base_row as i64;
-                        if s < 0 {
-                            Err("reference shifts above the first row".to_string())
+                        let s = r as i128 + self.target_row as i128 - self.base_row as i128;
+                        if s < 0 || s > usize::MAX as i128 {
+                            Err("reference shifts outside the table".to_string())
                         } else {
                             Ok(s as usize)
                         }
@@ -1390,7 +1412,11 @@ impl Parser<'_> {
                         if values.is_empty() {
                             return Err("AVG of no numeric cells".to_string());
                         }
-                        values.iter().sum::<f64>() / values.len() as f64
+                        // Divide before summing: AVG(1e308,
+                        // 1e308) overflowed the sum and errored
+                        // though the mean is finite.
+                        let n = values.len() as f64;
+                        values.iter().map(|v| v / n).sum()
                     }
                     "MIN" => values.iter().copied().fold(f64::INFINITY, f64::min),
                     _ => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
@@ -1424,11 +1450,16 @@ impl Parser<'_> {
                     0.0
                 };
                 self.expect(&Tok::RParen)?;
-                if !(-9.0..=15.0).contains(&places) {
+                if !(-9.0..=15.0).contains(&places) || places.fract() != 0.0 {
+                    // Fractional places were silently truncated.
                     return Err("ROUND places out of range".to_string());
                 }
-                let scale = 10f64.powf(places.trunc());
-                Ok((v * scale).round() / scale)
+                let scale = 10f64.powf(places);
+                let out = (v * scale).round() / scale;
+                if !out.is_finite() {
+                    return Err("formula result is not finite".to_string());
+                }
+                Ok(out)
             }
             "IF" => {
                 let lhs = self.expr()?;
@@ -1504,7 +1535,7 @@ pub fn eval_formula(
     base_row: usize,
     target_row: usize,
 ) -> Result<f64, String> {
-    let formula = formula.trim().trim_start_matches('=');
+    let formula = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     if formula.chars().count() > MAX_FORMULA_CHARS {
         return Err(format!("formula exceeds {MAX_FORMULA_CHARS} chars"));
     }
@@ -1567,7 +1598,7 @@ pub fn computed_column(
     // Tokenise once and share the numeric-cell cache across
     // rows: re-tokenising and re-parsing a full range per row
     // was quadratic in table size.
-    let formula = formula.trim().trim_start_matches('=');
+    let formula = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     if formula.chars().count() > MAX_FORMULA_CHARS {
         return Err(format!("formula exceeds {MAX_FORMULA_CHARS} chars"));
     }
@@ -1905,5 +1936,41 @@ mod tests {
         let schema = infer_schema(&table, false);
         assert_eq!(schema.len(), 64);
         assert!(schema.iter().all(|c| c.distinct == 10_000));
+    }
+    #[test]
+    fn proof12_format_number_tiny_nonzero_not_zero() {
+        assert_ne!(format_number(1e-11), "0");
+        assert_ne!(format_number(-2.5e-12), "0");
+        let v: f64 = format_number(1e-11).parse().unwrap();
+        assert!((v - 1e-11).abs() < 1e-21);
+    }
+    #[test]
+    fn proof12_cell_ref_noncanonical_aliases_refused() {
+        assert_eq!(parse_cell_ref("==A1"), None);
+        assert_eq!(parse_cell_ref("A01"), None);
+        assert_eq!(parse_cell_ref("$A$01"), None);
+        assert!(eval_formula(&sample(), "=A01", 0, 0).is_err());
+    }
+    #[test]
+    fn proof12_formula_forged_row_shift_no_overflow() {
+        assert!(eval_formula(&sample(), "C3", 0, usize::MAX).is_err());
+        assert!(eval_formula(&sample(), "SUM(C3:C3)", 0, usize::MAX).is_err());
+    }
+    #[test]
+    fn proof12_round_fractional_places_and_overflow_refused() {
+        let t = sample();
+        assert!(eval_formula(&t, "ROUND(1.234, 1.9)", 0, 0).is_err());
+        assert!(eval_formula(&t, "IF(ROUND(1e308, 15) > 0, 1, 2)", 0, 0).is_err());
+    }
+    #[test]
+    fn proof12_avg_of_huge_values_is_finite() {
+        let t = sample();
+        assert_eq!(eval_formula(&t, "AVG(1e308, 1e308)", 0, 0).unwrap(), 1e308);
+        assert_eq!(eval_formula(&t, "AVG(-1e308, 1e308)", 0, 0).unwrap(), 0.0);
+    }
+    #[test]
+    fn proof12_unary_plus_depth_capped_like_minus() {
+        let f = format!("{}1", "+".repeat(200));
+        assert!(eval_formula(&sample(), &f, 0, 0).is_err());
     }
 }
