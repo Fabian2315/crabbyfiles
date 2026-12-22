@@ -25,6 +25,7 @@
 //! rather than CIE Lab, and dithering is the classic
 //! left-to-right Floyd–Steinberg (no serpentine scan).
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::{clamp_or, Canvas};
 
 /// Most colours a palette may hold (`.gpl` files in the wild
@@ -229,7 +230,7 @@ impl Palette {
 /// name can sit on one header line.
 pub fn sanitize_palette_name(name: &str) -> String {
     name.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
         .take(MAX_PALETTE_NAME_CHARS)
         .collect::<String>()
         .trim()

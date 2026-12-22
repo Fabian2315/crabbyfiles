@@ -16,6 +16,7 @@ use std::path::Path;
 use crate::access::{self, ContrastAudit};
 use crate::analyze::{self, PaperSize, PrintFit, PrintPlan};
 use crate::brush_engine::BrushPreset;
+use crate::canonical::is_format_control;
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::cmyk::{self, InkCoverage};
 use crate::color_mgmt::{self, GamutReport};
@@ -68,7 +69,13 @@ fn sanitize(text: &str, max_chars: usize) -> String {
     let mut out: String = text
         .chars()
         .take(max_chars)
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || is_format_control(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     if text.chars().count() > max_chars {
         out.push_str("...");
@@ -1538,7 +1545,11 @@ impl AgentApi {
             );
             return Err("export path too long".into());
         }
-        if path.to_string_lossy().chars().any(|c| c.is_control()) {
+        if path
+            .to_string_lossy()
+            .chars()
+            .any(|c| c.is_control() || is_format_control(c))
+        {
             self.log(
                 now,
                 "export",

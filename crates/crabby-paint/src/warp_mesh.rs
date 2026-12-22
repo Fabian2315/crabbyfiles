@@ -374,8 +374,12 @@ impl MeshWarp {
             return None;
         }
         let mut dims = lines.next()?.split_whitespace();
-        let cols: usize = dims.next()?.parse().ok()?;
-        let rows: usize = dims.next()?.parse().ok()?;
+        let cols: usize = crate::canonical::parse_canonical_u64(dims.next()?)?
+            .try_into()
+            .ok()?;
+        let rows: usize = crate::canonical::parse_canonical_u64(dims.next()?)?
+            .try_into()
+            .ok()?;
         if dims.next().is_some()
             || !(2..=MAX_MESH_POINTS).contains(&cols)
             || !(2..=MAX_MESH_POINTS).contains(&rows)
@@ -392,8 +396,8 @@ impl MeshWarp {
                 return None;
             }
             let mut parts = line.split_whitespace();
-            let dx: i64 = parts.next()?.parse().ok()?;
-            let dy: i64 = parts.next()?.parse().ok()?;
+            let dx: i64 = crate::canonical::parse_canonical_i64(parts.next()?)?;
+            let dy: i64 = crate::canonical::parse_canonical_i64(parts.next()?)?;
             if parts.next().is_some() {
                 return None;
             }

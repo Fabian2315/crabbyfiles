@@ -336,7 +336,13 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
         .ok_or("bad manifest header")?;
     let (dims, padding_part) = rest.split_once(" padding=").ok_or("bad manifest header")?;
     let (w, h) = dims.split_once('x').ok_or("bad manifest dimensions")?;
-    let parse_u32 = |s: &str| s.parse::<u32>().map_err(|_| format!("bad number {s:?}"));
+    // Canonical spelling only (proof round 9): `+64`,
+    // `064`, `-0` are not spellings manifest_text emits.
+    let parse_u32 = |s: &str| {
+        crate::canonical::parse_canonical_u64(s)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("bad number {s:?}"))
+    };
     let (width, height, padding) = (parse_u32(w)?, parse_u32(h)?, parse_u32(padding_part)?);
     if width == 0 || height == 0 || width > MAX_ATLAS_DIM || height > MAX_ATLAS_DIM {
         return Err("manifest sheet size out of range".into());
