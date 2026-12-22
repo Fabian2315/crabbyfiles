@@ -41,11 +41,13 @@ use std::path::Path;
 
 use crabby_core::archive::{ArchiveError, ExtractionBudget};
 
-use crate::analysis::{destination_key, subtree_suffix};
+use crate::analysis::{
+    destination_fold, destination_key, subtree_suffix, unsafe_entry_name, windows_hostile_name,
+};
 use crate::{
-    cap_problems, create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat,
-    ArchiveKind, CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result,
-    MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
+    bounded_problem_summary, cap_problems, create_archive, format_size, preflight_create,
+    ArchiveDoc, ArchiveFormat, ArchiveKind, CreateFormat, CreateItem, CreateSpec, Encryption,
+    PayloadCache, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
 };
 
 /// One editing operation against the opened archive.
@@ -120,15 +122,59 @@ impl EditPlan {
     pub fn is_ready(&self) -> bool {
         // A default/forged plan resolved nothing; a
         // delete-everything edit legitimately results empty.
-        // Internally inconsistent counts are not ready.
-        self.problems.is_empty()
-            && (!self.resulting.is_empty() || self.deleted > 0)
-            && self.resulting.len() == self.kept + self.added
-            && self.renamed <= self.kept
-            && self.replaced <= self.kept
-            && self.encrypted <= self.kept
-            && self.resulting.len() <= crate::MAX_CREATE_ITEMS
-            && self.total_unpacked <= crate::MAX_CREATE_BYTES
+        // Internally inconsistent counts are not ready,
+        // and neither is a resulting set the writer would
+        // refuse (unsafe/Windows-hostile/folder-shaped
+        // names, fold duplicates, data-carrying folders)
+        // or whose sizes do not sum to the quoted total.
+        if !self.problems.is_empty()
+            || (self.resulting.is_empty() && self.deleted == 0)
+            || self
+                .kept
+                .checked_add(self.added)
+                .is_none_or(|n| n != self.resulting.len())
+            || self.renamed > self.kept
+            || self.replaced > self.kept
+            || self.encrypted > self.kept
+            || self.resulting.len() > crate::MAX_CREATE_ITEMS
+            || self.total_unpacked > crate::MAX_CREATE_BYTES
+        {
+            return false;
+        }
+        let mut total: u64 = 0;
+        let mut folds: HashSet<String> = HashSet::new();
+        for (name, is_dir, size) in &self.resulting {
+            total = match total.checked_add(*size) {
+                Some(total) => total,
+                None => return false,
+            };
+            if *is_dir && *size > 0 {
+                return false;
+            }
+            let key = destination_key(name);
+            let root_dir = *is_dir && key.is_empty();
+            if !root_dir
+                && (key.is_empty()
+                    || name.contains('\\')
+                    || unsafe_entry_name(name)
+                    || windows_hostile_name(&key))
+            {
+                return false;
+            }
+            if !is_dir
+                && (name.ends_with(['/', '\\'])
+                    || name
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|last| last == "."))
+            {
+                return false;
+            }
+            if !folds.insert(destination_fold(name)) {
+                return false;
+            }
+        }
+        total == self.total_unpacked
     }
     pub fn summary(&self) -> String {
         if self.is_ready() {
@@ -152,14 +198,7 @@ impl EditPlan {
                 }
             )
         } else {
-            format!(
-                "Cannot edit: {}",
-                self.problems
-                    .iter()
-                    .map(|p| crate::sanitize_metadata_line(p))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
+            format!("Cannot edit: {}", bounded_problem_summary(&self.problems))
         }
     }
 }
