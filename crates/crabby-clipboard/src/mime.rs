@@ -164,6 +164,16 @@ pub fn canonicalize_mime(input: &str) -> Result<MimeType, String> {
         if !valid_token(&name) {
             return Err(format!("invalid MIME parameter name {name:?}"));
         }
+        // Parameter values are rendered back into headers:
+        // control characters (CRLF above all), spaces and
+        // separators are injection, not data.
+        if value.is_empty()
+            || value
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ' ' | ';' | ',' | '"' | '\\'))
+        {
+            return Err(format!("invalid MIME parameter value for {name:?}"));
+        }
         if params.iter().any(|(n, _)| *n == name) {
             return Err(format!("duplicate MIME parameter {name:?}"));
         }
@@ -257,11 +267,24 @@ pub fn parse_accept(header: &str) -> Result<Vec<AcceptEntry>, String> {
         // Split off q parameter before canonicalising.
         let mut range_part = String::new();
         let mut quality_milli = 1000u32;
+        let mut seen_q = false;
         for (i, seg) in part.split(';').enumerate() {
             let seg = seg.trim();
             if i == 0 {
                 range_part.push_str(seg);
-            } else if let Some(q) = seg.strip_prefix("q=") {
+            } else if seg
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+            {
+                // Parameter names are case-insensitive and
+                // may carry spaces (`Q=0`, `q =0`): q=0
+                // means "not acceptable" and must not be
+                // bypassed by spelling. Duplicates refuse.
+                if seen_q {
+                    return Err("duplicate q parameter".into());
+                }
+                seen_q = true;
+                let q = seg.split_once('=').map(|(_, v)| v).unwrap_or("");
                 let value: f64 = q
                     .trim()
                     .parse()

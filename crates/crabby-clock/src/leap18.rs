@@ -950,11 +950,15 @@ pub fn next_aztec_reading18(
     let first = anchor_days.checked_add(offset)?;
     // Advance by whole Calendar Rounds to reach `from`.
     let diff = from_days.checked_sub(first)?;
-    let rounds = if diff <= 0 {
-        diff.div_euclid(CALENDAR_ROUND_DAYS18)
-    } else {
-        (diff + CALENDAR_ROUND_DAYS18 - 1) / CALENDAR_ROUND_DAYS18
-    };
+    // Ceiling division for every sign: `first` may lie after
+    // `from` (rounds 0 or negative when a whole round fits
+    // before it), and an occurrence exactly at `from` must
+    // be chosen, not one round either side (proof round 7:
+    // the old `diff <= 0` branch returned a date 52 years
+    // before `from` for the day before the anchor).
+    let rounds = (diff as i128 + CALENDAR_ROUND_DAYS18 as i128 - 1)
+        .div_euclid(CALENDAR_ROUND_DAYS18 as i128);
+    let rounds = i64::try_from(rounds).ok()?;
     let target = first.checked_add(rounds.checked_mul(CALENDAR_ROUND_DAYS18)?)?;
     date_from_days18(target)
 }
@@ -1101,6 +1105,8 @@ impl Pawukon18 {
             || self.pancawara >= 5
             || self.wuku != (self.position / 7) as usize
             || self.saptawara != (self.position % 7) as usize
+            || self.pancawara != ((self.position + 1) % 5) as usize
+            || self.neptu != SAPTA_NEPTU18[self.saptawara] + PANCA_NEPTU18[self.pancawara]
         {
             return None;
         }
@@ -1349,11 +1355,20 @@ pub fn transits_between18(
     }
     let mut epoch = nearest_epoch18(eph, start_unix)?;
     // Step back while the previous transit is still inside.
-    while let Some(t) = transit_time18(eph, epoch - 1) {
-        if t >= start_unix {
-            epoch -= 1;
-        } else {
-            break;
+    // Bounded: with a period below the f64 spacing at t0,
+    // transit_time rounds to the same instant for ~1e9
+    // epochs and an unbounded scan is amplification.
+    let mut stepped = 0usize;
+    while let Some(prev) = epoch.checked_sub(1) {
+        match transit_time18(eph, prev) {
+            Some(t) if t >= start_unix => {
+                epoch = prev;
+                stepped += 1;
+                if stepped > MAX_TRANSITS18 {
+                    return None;
+                }
+            }
+            _ => break,
         }
     }
     let mut out = Vec::new();
@@ -1380,7 +1395,7 @@ pub fn transit_phase18(eph: &TransitEphemeris18, unix: f64) -> Option<f64> {
         return None;
     }
     let p = ((unix - eph.t0_unix) / eph.period_secs).rem_euclid(1.0);
-    Some(p)
+    (p.is_finite() && (0.0..1.0).contains(&p)).then_some(p)
 }
 
 /// Signed seconds from `unix` to the nearest mid-transit
@@ -1919,9 +1934,17 @@ pub fn false_alarm_prob18(power: f64, independent_freqs: f64) -> Option<f64> {
     if !finite_in18(power, 0.0, 1e9) || !positive18(independent_freqs, 1e12) {
         return None;
     }
-    let p_single = (-power).exp();
-    // 1 - (1-p)^M, computed stably for small p*M.
-    let fap = -((independent_freqs * (1.0 - p_single).ln()).exp_m1());
+    // 1 - (1-p)^M with p = exp(-power). ln(1-p) must not
+    // be formed as ln(1 - exp(-power)) directly: for tiny
+    // power exp(-power) rounds to 1 and the whole result
+    // vanishes (proof round 7). For large power the expm1
+    // form rounds the other way, so switch forms.
+    let ln_1mp = if power < 0.5 {
+        (-(-power).exp_m1()).ln()
+    } else {
+        (-(-power).exp()).ln_1p()
+    };
+    let fap = -((independent_freqs * ln_1mp).exp_m1());
     Some(fap.clamp(0.0, 1.0))
 }
 
@@ -2259,10 +2282,6 @@ fn valid_flow_jobs18(jobs: &[FlowJob18]) -> Option<usize> {
     Some(machines)
 }
 
-fn job_index18(jobs: &[FlowJob18], id: u32) -> Option<usize> {
-    jobs.iter().position(|j| j.id == id)
-}
-
 /// Completion-time matrix for a permutation order (job ids
 /// in sequence): `result[i][m]` is when the i-th job
 /// finishes on machine m. The order must be a permutation
@@ -2277,9 +2296,11 @@ pub fn flowshop_completion18(jobs: &[FlowJob18], order: &[u32]) -> Option<Vec<Ve
     if seen.windows(2).any(|w| w[0] == w[1]) {
         return None;
     }
+    let index_map: std::collections::HashMap<u32, usize> =
+        jobs.iter().enumerate().map(|(i, j)| (j.id, i)).collect();
     let mut rows: Vec<Vec<i64>> = Vec::with_capacity(order.len());
     for (i, &id) in order.iter().enumerate() {
-        let job = &jobs[job_index18(jobs, id)?];
+        let job = &jobs[*index_map.get(&id)?];
         let mut row = vec![0i64; machines];
         for m in 0..machines {
             let prev_job = if i == 0 { 0 } else { rows[i - 1][m] };
@@ -2306,11 +2327,25 @@ pub fn johnson_order18(jobs: &[FlowJob18]) -> Option<Vec<u32>> {
     if machines != 2 {
         return None;
     }
-    let mut front: Vec<&FlowJob18> = jobs.iter().filter(|j| j.times[0] <= j.times[1]).collect();
-    let mut back: Vec<&FlowJob18> = jobs.iter().filter(|j| j.times[0] > j.times[1]).collect();
-    front.sort_by(|a, b| a.times[0].cmp(&b.times[0]).then(a.id.cmp(&b.id)));
-    back.sort_by(|a, b| b.times[1].cmp(&a.times[1]).then(a.id.cmp(&b.id)));
-    Some(front.iter().chain(back.iter()).map(|j| j.id).collect())
+    let pairs: Vec<(u32, i128, i128)> = jobs
+        .iter()
+        .map(|j| (j.id, j.times[0] as i128, j.times[1] as i128))
+        .collect();
+    Some(johnson_order_pairs18(&pairs))
+}
+
+/// Johnson's rule on `(id, machine1, machine2)` triples.
+/// CDS virtual jobs aggregate several machines, so their
+/// times legitimately exceed the per-machine cap
+/// `valid_flow_jobs18` enforces on real jobs; revalidating
+/// them through `johnson_order18` refused valid inputs
+/// (proof round 7).
+fn johnson_order_pairs18(pairs: &[(u32, i128, i128)]) -> Vec<u32> {
+    let mut front: Vec<&(u32, i128, i128)> = pairs.iter().filter(|p| p.1 <= p.2).collect();
+    let mut back: Vec<&(u32, i128, i128)> = pairs.iter().filter(|p| p.1 > p.2).collect();
+    front.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    back.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    front.iter().chain(back.iter()).map(|p| p.0).collect()
 }
 
 /// NEH heuristic order for a general permutation flow
@@ -2368,14 +2403,17 @@ pub fn cds_order18(jobs: &[FlowJob18]) -> Option<(Vec<u32>, i64)> {
     }
     let mut best: Option<(Vec<u32>, i64)> = None;
     for k in 1..machines {
-        let virtual_jobs: Vec<FlowJob18> = jobs
+        let virtual_pairs: Vec<(u32, i128, i128)> = jobs
             .iter()
-            .map(|j| FlowJob18 {
-                id: j.id,
-                times: vec![j.times[..k].iter().sum(), j.times[k..].iter().sum()],
+            .map(|j| {
+                (
+                    j.id,
+                    j.times[..k].iter().map(|&t| t as i128).sum(),
+                    j.times[k..].iter().map(|&t| t as i128).sum(),
+                )
             })
             .collect();
-        let order = johnson_order18(&virtual_jobs)?;
+        let order = johnson_order_pairs18(&virtual_pairs);
         let makespan = flowshop_makespan18(jobs, &order)?;
         if best.as_ref().map_or(true, |(_, m)| makespan < *m) {
             best = Some((order, makespan));
@@ -2523,6 +2561,11 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
         if edges > MAX_PERT_EDGES18 {
             return None;
         }
+        let mut preds = t.predecessors.clone();
+        preds.sort_unstable();
+        if preds.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
         for &p in &t.predecessors {
             if p == t.id || ids.binary_search(&p).is_err() {
                 return None;
@@ -2530,7 +2573,12 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
         }
     }
     let n = tasks.len();
-    let index_of = |id: u32| tasks.iter().position(|t| t.id == id);
+    // Id -> index map: a linear position() per edge is
+    // quadratic on a hostile network (1024 tasks x 16384
+    // edges). Ids are already proven unique above.
+    let index_map: std::collections::HashMap<u32, usize> =
+        tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let index_of = |id: u32| index_map.get(&id).copied();
     // Kahn topological sort.
     let mut indegree: Vec<usize> = tasks.iter().map(|t| t.predecessors.len()).collect();
     let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];

@@ -652,7 +652,13 @@ pub fn report(text: &str) -> TokenReport {
     by_type.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     TokenReport {
         tokens: tokens.len(),
-        lines: text.lines().count().max(usize::from(!text.is_empty())),
+        // Over-cap text was not classified at all; do not
+        // rescan it whole just to count lines.
+        lines: if text.len() > MAX_TEXT_BYTES {
+            0
+        } else {
+            text.lines().count().max(usize::from(!text.is_empty()))
+        },
         by_type,
         declarations,
         truncated,
@@ -792,6 +798,9 @@ pub struct TokenDiff {
     pub only_b: usize,
     pub changed: usize,
     pub identical: usize,
+    /// Either input exceeded MAX_TOKENS and only its first
+    /// MAX_TOKENS tokens were compared.
+    pub truncated: bool,
 }
 
 impl TokenDiff {
@@ -805,6 +814,11 @@ impl TokenDiff {
 
 pub fn diff_tokens(a: &[SemanticToken], b: &[SemanticToken]) -> TokenDiff {
     use std::collections::BTreeMap;
+    // Cap forged inputs: uncapped slices built four maps
+    // over millions of tokens.
+    let truncated = a.len() > MAX_TOKENS || b.len() > MAX_TOKENS;
+    let a = &a[..a.len().min(MAX_TOKENS)];
+    let b = &b[..b.len().min(MAX_TOKENS)];
     // Multiset diff: duplicate tokens (same position/type)
     // count individually. Keying a map by position alone
     // collapsed duplicates and undercounted every bucket.
@@ -822,7 +836,10 @@ pub fn diff_tokens(a: &[SemanticToken], b: &[SemanticToken]) -> TokenDiff {
         *counts_b.entry(key(t)).or_default() += 1;
         *positions_b.entry(pos(t)).or_default() += 1;
     }
-    let mut d = TokenDiff::default();
+    let mut d = TokenDiff {
+        truncated,
+        ..TokenDiff::default()
+    };
     let mut identical_at: BTreeMap<_, usize> = BTreeMap::new();
     for (k, na) in &counts_a {
         let nb = counts_b.get(k).copied().unwrap_or(0);
@@ -1398,5 +1415,24 @@ mod proof_tests {
                 assert!(encode(&tokens).is_ok());
             }
         }
+    }
+    #[test]
+    fn proof7b_diff_cap_and_report_over_cap() {
+        let tok = SemanticToken {
+            line: 0,
+            col: 0,
+            len: 1,
+            token_type: 0,
+            modifiers: 0,
+            byte_start: 0,
+        };
+        let a = vec![tok; MAX_TOKENS + 5];
+        let d = diff_tokens(&a, &[tok]);
+        assert!(d.truncated);
+        assert_eq!(d.identical, 1);
+        let big = "x\n".repeat(MAX_TEXT_BYTES);
+        let report = report(&big);
+        assert!(report.truncated);
+        assert_eq!(report.lines, 0);
     }
 }

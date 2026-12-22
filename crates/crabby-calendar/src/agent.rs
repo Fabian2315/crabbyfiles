@@ -65,6 +65,8 @@ use crate::scheduling::{
     AttendeeAvailability, FbType, HoldBook, SchedulingRequest, SlotCandidate, TentativeHold,
 };
 use crate::series_split::{plan_series_split, split_series, SeriesSplit, SeriesSplitPlan};
+use crate::sharing::{write_freebusy, ShareGrant, ShareList, SharePermission};
+use crate::tasks::Task;
 use crate::transition_planner::{
     plan_transitions, transition_events_from_store, TransitionConfig, TransitionPlan,
 };
@@ -303,10 +305,38 @@ pub struct AgentApi {
     /// store does not carry them yet, so the facade owns the
     /// list explicitly rather than pretending they are events.
     pub journal: Vec<JournalEntry>,
+    /// Leap-26 VTODO tasks held by the host (the GUI
+    /// persists them in store meta as ICS; this facade owns
+    /// the list explicitly, like `journal`).
+    pub tasks: Vec<Task>,
     /// Presence profile (working location, out-of-office,
     /// focus windows) held by the host; the store file does
     /// not persist it yet, so the facade owns it explicitly.
     pub presence: PresenceProfile,
+    /// Leap-25 sharing/delegation grants held by the host
+    /// (the GUI persists them in store meta; this facade
+    /// owns the list explicitly, like `holds`). Local
+    /// grants only - no server ACL is claimed or changed.
+    pub shares: ShareList,
+    /// Leap-28 WebCal feed subscriptions held by the host
+    /// (the GUI persists them in store meta; this facade owns
+    /// the list explicitly, like `shares`). Fetching stays in
+    /// the GUI/transport layer; the facade manages records.
+    pub webcal_subscriptions: Vec<crate::webcal::WebCalSubscription>,
+    /// Leap-30 scheduling polls held by host (GUI persists in meta JSON).
+    pub polls: Vec<crate::leap30::SchedulingPoll>,
+    /// Leap-30 event templates held by host (GUI persists in meta JSON).
+    pub templates: Vec<crate::leap30::EventTemplate>,
+    /// Leap-31 category book + calendar sets held by host.
+    pub category_book: crate::leap31::CategoryBook,
+    /// Leap-31 per-calendar working hours held by host.
+    pub working_hours: crate::leap31::WorkingHoursBook,
+    /// Leap-32 resource directory + bookings held by host.
+    pub resources: crate::leap32::ResourceBook,
+    /// Leap-32 invitee/delegation book held by host.
+    pub sharing_book: crate::leap32::SharingBook,
+    /// Leap-33 attachments/filters/travel/escalations held by host.
+    pub leap33_state: crate::leap33::Leap33State,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -318,7 +348,17 @@ impl AgentApi {
             store,
             holds: HoldBook::new(),
             journal: Vec::new(),
+            tasks: Vec::new(),
             presence: PresenceProfile::default(),
+            shares: ShareList::new(),
+            webcal_subscriptions: Vec::new(),
+            polls: Vec::new(),
+            templates: Vec::new(),
+            category_book: crate::leap31::CategoryBook::builtins(),
+            working_hours: crate::leap31::WorkingHoursBook::default(),
+            resources: crate::leap32::ResourceBook::demo(),
+            sharing_book: crate::leap32::SharingBook::default(),
+            leap33_state: crate::leap33::Leap33State::default(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -1600,6 +1640,180 @@ impl AgentApi {
         }
     }
 
+    /// Leap-25: sharing/delegation grants (local model;
+    /// grantee addresses are details-grant data, audited).
+    pub fn list_shares(&mut self, now: i64) -> Result<Vec<ShareGrant>, String> {
+        if !self.permissions.can_read || !self.permissions.can_read_details {
+            let e = "permission denied: share grants need the details grant".to_string();
+            self.log(
+                now,
+                "list_shares",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let grants = self.shares.grants().to_vec();
+        self.log(
+            now,
+            "list_shares",
+            format!("{} share grant(s) listed", grants.len()),
+            true,
+            "read-only",
+        );
+        Ok(grants)
+    }
+
+    /// Leap-25: grant or update a share. Always confirms
+    /// (sharing exposes a calendar; delegation lets another
+    /// person edit). Owner is refused: ownership transfer
+    /// is a server/account operation, not a local grant.
+    /// Returns the previous grant for undo, if any. Local
+    /// only - no server ACL is changed or claimed.
+    pub fn grant_share(
+        &mut self,
+        calendar_id: &str,
+        grantee: &str,
+        permission: SharePermission,
+        expires_at_unix: Option<i64>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Option<ShareGrant>, String> {
+        self.gate_inner("grant_share", confirmed, now, true)?;
+        let refuse = |api: &mut Self, msg: String| {
+            api.log(
+                now,
+                "grant_share",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(self, format!("no calendar with id {calendar_id}")));
+        }
+        if permission == SharePermission::Owner {
+            return Err(refuse(
+                self,
+                "owner cannot be granted locally; ownership transfer is a server/account operation"
+                    .into(),
+            ));
+        }
+        let previous = self
+            .shares
+            .grants()
+            .iter()
+            .find(|g| {
+                g.calendar_id == calendar_id && g.grantee.eq_ignore_ascii_case(grantee.trim())
+            })
+            .cloned();
+        if !self
+            .shares
+            .grant(calendar_id, grantee, permission, now, expires_at_unix)
+        {
+            return Err(refuse(
+                self,
+                "grant refused: bad grantee address, past expiry, or grant list full".into(),
+            ));
+        }
+        self.log(
+            now,
+            "grant_share",
+            format!(
+                "{calendar_id} shared with {grantee} as {} (local grant; no server ACL changed)",
+                permission.name()
+            ),
+            true,
+            "revoke the grant, or restore the previous permission",
+        );
+        Ok(previous)
+    }
+
+    /// Leap-25: revoke a share. Always confirms. Returns
+    /// the revoked grant for undo.
+    pub fn revoke_share(
+        &mut self,
+        calendar_id: &str,
+        grantee: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ShareGrant, String> {
+        self.gate_inner("revoke_share", confirmed, now, true)?;
+        let existing = self
+            .shares
+            .grants()
+            .iter()
+            .find(|g| {
+                g.calendar_id == calendar_id && g.grantee.eq_ignore_ascii_case(grantee.trim())
+            })
+            .cloned();
+        let Some(existing) = existing else {
+            let msg = format!("no share grant for {grantee} on {calendar_id}");
+            self.log(
+                now,
+                "revoke_share",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        self.shares.revoke(calendar_id, grantee);
+        self.log(
+            now,
+            "revoke_share",
+            format!("share of {calendar_id} with {grantee} revoked (local grant)"),
+            true,
+            "re-grant the previous permission",
+        );
+        Ok(existing)
+    }
+
+    /// Leap-25: VFREEBUSY document for a window (busy spans
+    /// only, no titles - the free/busy-only sharee view).
+    /// Audited; window capped like `free_busy`.
+    pub fn export_freebusy(
+        &mut self,
+        owner_address: &str,
+        start: DateTime,
+        end: DateTime,
+        dtstamp: DateTime,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "export_freebusy",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if end < start || start.seconds_until(end) > MAX_WINDOW_DAYS * 86_400 {
+            let msg = format!("free/busy window invalid or wider than {MAX_WINDOW_DAYS} days");
+            self.log(
+                now,
+                "export_freebusy",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let doc = write_freebusy(&self.store, owner_address, start, end, dtstamp);
+        self.log(
+            now,
+            "export_freebusy",
+            format!("VFREEBUSY exported ({} bytes, busy spans only)", doc.len()),
+            true,
+            "read-only export",
+        );
+        Ok(doc)
+    }
+
     /// Day brief (presence): location, out-of-office state,
     /// event load, and planned focus for one date. Read-only.
     pub fn presence_day_brief(&mut self, date: Date, now: i64) -> Result<DayBrief, String> {
@@ -1710,6 +1924,1854 @@ impl AgentApi {
         Ok(next_up(&self.store, at))
     }
 
+    /// Presence publishing preview (Leap-27): plan against
+    /// a caller-supplied policy; returns exactly what the
+    /// named audience would see (redacted preview lines,
+    /// refusals, warnings). Read-only; nothing is sent or
+    /// exported. The GUI policy is persisted separately.
+    pub fn presence_publish_preview(
+        &mut self,
+        policy: &crate::presence_publish::PresencePublishPolicy,
+        today: Date,
+        owner_address: &str,
+        now: i64,
+    ) -> Result<crate::presence_publish::PresencePublishPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "presence_publish_preview",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = crate::presence_publish::plan_presence_publish(
+            &self.presence,
+            &self.store,
+            policy,
+            today,
+            now,
+            owner_address,
+        );
+        self.log(
+            now,
+            "presence_publish_preview",
+            format!(
+                "publish preview for audience {:?}: {}",
+                plan.audience,
+                if plan.publishable() {
+                    "publishable"
+                } else {
+                    "refused"
+                }
+            ),
+            true,
+            "read-only; nothing sent",
+        );
+        Ok(plan)
+    }
+
+    /// Presence publishing export (Leap-27): the gated ICS
+    /// payload for the named audience. Requires control
+    /// permission and explicit confirmation; the caller
+    /// shares the file themselves - nothing is sent and no
+    /// server publish is claimed.
+    pub fn presence_publish_export(
+        &mut self,
+        policy: &crate::presence_publish::PresencePublishPolicy,
+        today: Date,
+        owner_address: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate_inner("presence_publish_export", confirmed, now, true)?;
+        let plan = crate::presence_publish::plan_presence_publish(
+            &self.presence,
+            &self.store,
+            policy,
+            today,
+            now,
+            owner_address,
+        );
+        let payload =
+            crate::presence_publish::export_presence_payload(&plan, confirmed).map_err(|e| {
+                self.log(
+                    now,
+                    "presence_publish_export",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "presence_publish_export",
+            format!(
+                "presence payload exported for audience {:?} ({} bytes)",
+                plan.audience,
+                payload.len()
+            ),
+            true,
+            "export only; nothing sent",
+        );
+        Ok(payload)
+    }
+
+    /// Parse a CalDAV scheduling discovery reply (Leap-28,
+    /// RFC 6638) supplied by the caller: schedule inbox /
+    /// outbox / default calendar, user addresses, auto-
+    /// schedule capability. Cross-origin hrefs are refused.
+    /// Stateless; no server is contacted and no credential
+    /// is involved.
+    pub fn schedule_discovery_parse(
+        &mut self,
+        xml: &str,
+        base_url: &str,
+        dav_options: Option<&str>,
+        now: i64,
+    ) -> Result<crate::caldav_schedule::ScheduleDiscovery, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "schedule_discovery_parse",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let base = crate::caldav::ServerUrl::parse(base_url).map_err(|e| e.to_string())?;
+        let discovery = crate::caldav_schedule::parse_schedule_discovery(xml, &base, dav_options);
+        self.log(
+            now,
+            "schedule_discovery_parse",
+            discovery.summary(),
+            true,
+            "read-only; nothing contacted",
+        );
+        Ok(discovery)
+    }
+
+    /// Parse a schedule-response document (Leap-28) supplied
+    /// by the caller: per-recipient request-status and any
+    /// VFREEBUSY busy periods. Stateless.
+    pub fn schedule_response_parse(
+        &mut self,
+        xml: &str,
+        now: i64,
+    ) -> Result<crate::caldav_schedule::ScheduleResponse, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "schedule_response_parse",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let response = crate::caldav_schedule::parse_schedule_response(xml);
+        self.log(
+            now,
+            "schedule_response_parse",
+            response.summary(),
+            true,
+            "read-only; nothing contacted",
+        );
+        Ok(response)
+    }
+
+    /// Plan a free/busy query (Leap-28): build the VFREEBUSY
+    /// REQUEST object and name the outbox POST it would use.
+    /// Nothing is sent; live queries run in the GUI with the
+    /// session credential, which this facade never holds.
+    pub fn freebusy_query_plan(
+        &mut self,
+        organizer: &str,
+        attendees: &[String],
+        start_utc: DateTime,
+        end_utc: DateTime,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "freebusy_query_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let dtstamp = DateTime::from_epoch_seconds_utc(now);
+        let ics = crate::caldav_schedule::freebusy_query_ics(
+            organizer,
+            attendees,
+            start_utc,
+            end_utc,
+            dtstamp,
+            &format!("freebusy-{now}@crabby"),
+        )?;
+        self.log(
+            now,
+            "freebusy_query_plan",
+            format!(
+                "free/busy query planned for {} attendee(s); nothing sent",
+                attendees.len()
+            ),
+            true,
+            "read-only; nothing sent",
+        );
+        Ok(ics)
+    }
+
+    /// List WebCal subscriptions (Leap-28) with due state.
+    pub fn webcal_subscriptions(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::webcal::WebCalSubscription>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "webcal_subscriptions",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        self.log(
+            now,
+            "webcal_subscriptions",
+            format!("{} subscription(s) listed", self.webcal_subscriptions.len()),
+            true,
+            "read-only",
+        );
+        Ok(self.webcal_subscriptions.clone())
+    }
+
+    /// Add a WebCal subscription record (Leap-28). The URL
+    /// is validated (https/webcal, no credentials) and a
+    /// placeholder read-only calendar is created; fetching
+    /// happens in the GUI refresh path, not here.
+    pub fn add_webcal_subscription(
+        &mut self,
+        name: &str,
+        url: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::webcal::WebCalSubscription, String> {
+        self.gate_inner("add_webcal_subscription", confirmed, now, true)?;
+        if self.webcal_subscriptions.len() >= crate::webcal::MAX_WEBCAL_SUBSCRIPTIONS {
+            return Err("subscription count cap reached".into());
+        }
+        let normalized = crate::webcal::normalize_feed_url(url)?;
+        if self
+            .webcal_subscriptions
+            .iter()
+            .any(|s| s.url == normalized)
+        {
+            return Err("already subscribed to that feed URL".into());
+        }
+        let calendar_id = format!("webcal-{}", self.next_id);
+        self.next_id += 1;
+        let sub = crate::webcal::WebCalSubscription::new(&calendar_id, name, &normalized)?;
+        self.store.calendars.push(crate::model::Calendar::new(
+            calendar_id.clone(),
+            if name.trim().is_empty() {
+                "Subscribed calendar"
+            } else {
+                name.trim()
+            },
+            "#3366cc",
+        ));
+        self.webcal_subscriptions.push(sub.clone());
+        self.log(
+            now,
+            "add_webcal_subscription",
+            format!("subscribed to {} (fetch pending)", sub.url),
+            true,
+            "remove_webcal_subscription undoes",
+        );
+        Ok(sub)
+    }
+
+    /// Remove a WebCal subscription plus its calendar and
+    /// events (Leap-28). Always confirms (destructive).
+    pub fn remove_webcal_subscription(
+        &mut self,
+        calendar_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate_inner("remove_webcal_subscription", confirmed, now, true)?;
+        if !crate::webcal::remove_subscription(
+            &mut self.webcal_subscriptions,
+            &mut self.store,
+            calendar_id,
+        ) {
+            return Err(format!("no subscription for calendar {calendar_id:?}"));
+        }
+        self.log(
+            now,
+            "remove_webcal_subscription",
+            format!("subscription {calendar_id} and its events removed"),
+            true,
+            "re-subscribe to restore (events refetch from the feed)",
+        );
+        Ok(())
+    }
+
+    /// Timezone conversion (Leap-29): convert a UTC instant
+    /// to wall time in a named zone, or a wall time to UTC
+    /// under selectable DST gap/overlap policies (defaults:
+    /// gap shifts forward, overlap takes the earlier
+    /// instant). Embedded civil rules only; no tz-authority
+    /// fetch. Unknown zones are refused, never guessed.
+    pub fn timezone_convert(
+        &mut self,
+        zone_id: &str,
+        unix: i64,
+        direction: &str,
+        gap_policy: &str,
+        overlap_policy: &str,
+        now: i64,
+    ) -> Result<(DateTime, String), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "timezone_convert",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let instant = DateTime::from_epoch_seconds_utc(unix);
+        let result = match direction {
+            "utc_to_local" => crate::tz_generate::utc_to_local(zone_id, instant)
+                .map(|(wall, off)| {
+                    (
+                        wall,
+                        format!(
+                            "{} ({}, UTC{:+03}:{:02})",
+                            zone_id,
+                            off.abbr,
+                            off.minutes / 60,
+                            off.minutes.abs() % 60
+                        ),
+                    )
+                })
+                .ok_or_else(|| format!("unknown timezone {zone_id:?}")),
+            "local_to_utc" => {
+                let gap = match gap_policy {
+                    "" | "shift_forward" => crate::datetime::GapPolicy::ShiftForward,
+                    "shift_backward" => crate::datetime::GapPolicy::ShiftBackward,
+                    "reject" => crate::datetime::GapPolicy::Reject,
+                    other => return Err(format!("unknown gap_policy {other:?}")),
+                };
+                let overlap = match overlap_policy {
+                    "" | "earlier" => crate::datetime::OverlapPolicy::Earlier,
+                    "later" => crate::datetime::OverlapPolicy::Later,
+                    "reject" => crate::datetime::OverlapPolicy::Reject,
+                    other => return Err(format!("unknown overlap_policy {other:?}")),
+                };
+                crate::tz_generate::local_to_utc(zone_id, instant, gap, overlap)
+                    .map(|utc| (utc, crate::tz_generate::zone_label_at(zone_id, instant)))
+                    .ok_or_else(|| {
+                        format!(
+                            "wall time in {zone_id:?} is in a DST gap/overlap rejected by policy, or the zone is unknown"
+                        )
+                    })
+            }
+            other => Err(format!(
+                "unknown direction {other:?} (want utc_to_local|local_to_utc)"
+            )),
+        };
+        let converted = result.map_err(|e| {
+            self.log(
+                now,
+                "timezone_convert",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "timezone_convert",
+            format!("converted instant in {zone_id} ({direction})"),
+            true,
+            "read-only",
+        );
+        Ok(converted)
+    }
+
+    /// Generate a VTIMEZONE component (Leap-29) for a
+    /// built-in zone: STANDARD/DAYLIGHT observances with
+    /// yearly RRULE onsets (RDATE for fixed zones), encoding
+    /// current civil rules projected from 1970. Unknown
+    /// zones are refused.
+    pub fn vtimezone_generate(&mut self, zone_id: &str, now: i64) -> Result<String, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "vtimezone_generate",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let definition = crate::tz_generate::generate_vtimezone(zone_id).ok_or_else(|| {
+            let msg = format!("no built-in VTIMEZONE definition for {zone_id:?}");
+            self.log(
+                now,
+                "vtimezone_generate",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        })?;
+        let text = crate::ics::write_vtimezone(&definition);
+        self.log(
+            now,
+            "vtimezone_generate",
+            format!(
+                "VTIMEZONE generated for {zone_id} ({} observance(s))",
+                definition.observances.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(text)
+    }
+
+    /// Conflict assessment (Leap-29): assess a proposed
+    /// interval against the store (all-day and TRANSP rules
+    /// applied) and rank next-free-slot suggestions with
+    /// duration preserved. Assess/plan only: nothing is
+    /// created, moved, or sent.
+    pub fn conflict_assess(
+        &mut self,
+        calendar_id: &str,
+        title: &str,
+        start_unix: i64,
+        end_unix: i64,
+        all_day: bool,
+        busy: bool,
+        attendees: &[String],
+        now: i64,
+    ) -> Result<crate::editor_conflicts::ConflictAssessment, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "conflict_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let proposed = crate::editor_conflicts::ProposedEvent {
+            exclude_event_id: None,
+            calendar_id: calendar_id.to_string(),
+            title: title.to_string(),
+            start: DateTime::from_epoch_seconds_utc(start_unix),
+            end: DateTime::from_epoch_seconds_utc(end_unix),
+            all_day,
+            busy,
+            attendees: attendees.to_vec(),
+        };
+        let assessment = crate::editor_conflicts::assess_proposed(
+            &self.store,
+            &proposed,
+            &[],
+            &ConflictPlannerConfig::default(),
+        );
+        self.log(
+            now,
+            "conflict_assess",
+            format!(
+                "{} conflict(s), {} suggestion(s); nothing changed",
+                assessment.conflicts.len(),
+                assessment.suggestions.len()
+            ),
+            true,
+            "read-only assessment",
+        );
+        Ok(assessment)
+    }
+
+    /// ICS import classification (Leap-29): classify
+    /// caller-supplied ICS components against the store as
+    /// new / duplicate / updated / conflicting with safe
+    /// default choices. Classify only: applying an import
+    /// stays in the GUI preview dialog, so nothing is ever
+    /// silently overwritten through this verb.
+    pub fn import_classify(
+        &mut self,
+        ics_text: &str,
+        now: i64,
+    ) -> Result<crate::import_preview::ImportPreview, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "import_classify",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if ics_text.len() > crate::ics::MAX_ICS_BYTES {
+            let msg = "ICS text exceeds the import size cap".to_string();
+            self.log(
+                now,
+                "import_classify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let target = self
+            .store
+            .calendars
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "personal".into());
+        let parsed = parse_ics(ics_text, &target, "Imported", "#2563EB").map_err(|e| {
+            let msg = e.to_string();
+            self.log(
+                now,
+                "import_classify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        })?;
+        let preview = crate::import_preview::classify_import(&self.store, &parsed.events);
+        self.log(
+            now,
+            "import_classify",
+            preview.summary(),
+            true,
+            "read-only classification; nothing imported",
+        );
+        Ok(preview)
+    }
+
+    /// Leap-30: list scheduling polls (summaries only via bus).
+    pub fn poll_list(&mut self, now: i64) -> Result<Vec<crate::leap30::SchedulingPoll>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "poll_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.polls.clone();
+        self.log(
+            now,
+            "poll_list",
+            format!("{} poll(s)", out.len()),
+            true,
+            "read-only",
+        );
+        Ok(out)
+    }
+    /// Leap-30: assess one poll: tally ranking, best slot, reminder plan. Plan only.
+    pub fn poll_assess(
+        &mut self,
+        id: &str,
+        zone_id: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::leap30::SchedulingPoll,
+            Vec<crate::leap30::SlotTally>,
+            Vec<String>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "poll_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let poll = self
+            .polls
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no poll {id}"))?;
+        let tally = poll.tally();
+        let zone = if zone_id.is_empty() { "UTC" } else { zone_id };
+        let slots = poll
+            .slots
+            .iter()
+            .map(|s| crate::leap30::format_slot_for_zone(s, zone))
+            .collect();
+        let reminders = poll.reminder_plan(now);
+        self.log(
+            now,
+            "poll_assess",
+            poll.summary(),
+            true,
+            "read-only assessment; nothing sent",
+        );
+        Ok((poll, tally, slots, reminders))
+    }
+    /// Leap-30: finalize poll into real event. Always-confirm; invitations never sent.
+    pub fn poll_finalize(
+        &mut self,
+        id: &str,
+        slot_id: &str,
+        calendar_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Event, String> {
+        self.gate_inner("poll_finalize", confirmed, now, true)?;
+        let idx = self
+            .polls
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| format!("no poll {id}"))?;
+        let cal = if calendar_id.is_empty() {
+            self.store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "personal".into())
+        } else {
+            calendar_id.to_string()
+        };
+        let new_id = format!("poll-event-{}-{}", id, now);
+        // Split borrow: clone poll, finalize against store, write back on success.
+        let mut poll = self.polls[idx].clone();
+        let ev = poll
+            .finalize(&mut self.store, slot_id, &cal, &new_id)
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "poll_finalize",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.polls[idx] = poll;
+        self.log(
+            now,
+            "poll_finalize",
+            format!(
+                "finalized poll {id} into event {}; invitations not sent",
+                ev.id
+            ),
+            true,
+            "delete the created event and reopen poll manually to undo",
+        );
+        Ok(ev)
+    }
+    /// Leap-30: list event templates.
+    pub fn template_list(&mut self, now: i64) -> Result<Vec<crate::leap30::EventTemplate>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "template_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.templates.clone();
+        self.log(
+            now,
+            "template_list",
+            format!("{} template(s)", out.len()),
+            true,
+            "read-only",
+        );
+        Ok(out)
+    }
+    /// Leap-30: plan applying a template at start_unix. Plan only; nothing created.
+    pub fn template_apply_plan(
+        &mut self,
+        id: &str,
+        start_unix: i64,
+        now: i64,
+    ) -> Result<Event, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "template_apply_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let tpl = self
+            .templates
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no template {id}"))?;
+        let ev = tpl.apply(
+            "template-plan-preview",
+            DateTime::from_epoch_seconds_utc(start_unix),
+        )?;
+        self.log(
+            now,
+            "template_apply_plan",
+            tpl.summary(),
+            true,
+            "read-only plan; nothing created",
+        );
+        Ok(ev)
+    }
+    /// Leap-30: occurrence scope plan. Plan only; apply always-confirm in GUI, not exposed here.
+    pub fn occurrence_scope_plan(
+        &mut self,
+        series_id: &str,
+        occurrence_unix: i64,
+        scope: &str,
+        delete: bool,
+        now: i64,
+    ) -> Result<crate::leap30::OccurrenceScopePlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "occurrence_scope_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let sc = crate::leap30::EditScope::parse(scope).ok_or_else(|| {
+            format!(
+                "unknown scope {scope:?} (want this-occurrence|this-and-following|entire-series)"
+            )
+        })?;
+        let plan = crate::leap30::plan_occurrence_scope(
+            &self.store,
+            series_id,
+            DateTime::from_epoch_seconds_utc(occurrence_unix),
+            sc,
+            delete,
+            "scope-plan-preview",
+            &OccurrenceEdit::default(),
+        )?;
+        self.log(
+            now,
+            "occurrence_scope_plan",
+            plan.summary(),
+            true,
+            "read-only plan; apply always-confirm",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-31: category book + calendar sets. List/assess
+    /// only; assignment and set switching are GUI actions.
+    pub fn category_list(&mut self, now: i64) -> Result<crate::leap31::CategoryBook, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "category_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.category_book.clone();
+        self.log(now, "category_list", out.summary(), true, "read-only list");
+        Ok(out)
+    }
+
+    /// Leap-31: per-calendar working-hours assessment over
+    /// `[from_unix, to_unix)`. Assess only.
+    pub fn working_hours_assess(
+        &mut self,
+        from_unix: i64,
+        to_unix: i64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "working_hours_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let from = DateTime::from_epoch_seconds_utc(from_unix);
+        let to = DateTime::from_epoch_seconds_utc(to_unix.max(from_unix));
+        let outside = self.working_hours.outside_hours(&self.store, from, to);
+        self.log(
+            now,
+            "working_hours_assess",
+            format!("{} event(s) outside working hours", outside.len()),
+            true,
+            "read-only assessment",
+        );
+        Ok(outside)
+    }
+
+    /// Leap-31: out-of-office decline-new-meetings plan for
+    /// the first presence block (or `index`). Plan only;
+    /// nothing is declined or sent.
+    pub fn ooo_plan(
+        &mut self,
+        index: usize,
+        template: &str,
+        now: i64,
+    ) -> Result<crate::leap31::OooPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "ooo_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let block = self
+            .presence
+            .out_of_office
+            .get(index)
+            .cloned()
+            .ok_or_else(|| "no out-of-office block at that index".to_string())?;
+        let plan = crate::leap31::plan_out_of_office(&self.store, &block, template);
+        self.log(
+            now,
+            "ooo_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing declined or sent",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-31: travel-buffer conflict assessment. Buffers
+    /// widen events; nothing is moved. Assess only.
+    pub fn travel_assess(
+        &mut self,
+        before_minutes: i64,
+        after_minutes: i64,
+        from_unix: i64,
+        to_unix: i64,
+        now: i64,
+    ) -> Result<crate::leap31::TravelAssessment, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "travel_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let buffers: Vec<crate::leap31::TravelBuffer> = self
+            .store
+            .events
+            .iter()
+            .map(|e| crate::leap31::TravelBuffer {
+                event_id: e.id.clone(),
+                before_minutes,
+                after_minutes,
+            })
+            .collect();
+        let assessment = crate::leap31::assess_travel(
+            &self.store,
+            &buffers,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix.max(from_unix)),
+        );
+        self.log(
+            now,
+            "travel_assess",
+            assessment.summary(),
+            true,
+            "read-only assessment",
+        );
+        Ok(assessment)
+    }
+
+    /// Leap-31: printable agenda model over a range.
+    /// Assess only.
+    pub fn agenda_assess(
+        &mut self,
+        from_unix: i64,
+        days: i64,
+        now: i64,
+    ) -> Result<crate::leap31::Agenda, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "agenda_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let from = DateTime::midnight(DateTime::from_epoch_seconds_utc(from_unix).date);
+        let agenda = crate::leap31::build_agenda(
+            &self.store,
+            &self.category_book,
+            "Agenda",
+            "local wall time",
+            from,
+            from.add_days(days.clamp(1, 31)),
+        );
+        self.log(
+            now,
+            "agenda_assess",
+            agenda.summary(),
+            true,
+            "read-only assessment",
+        );
+        Ok(agenda)
+    }
+
+    /// Leap-31: agenda export plan (plain text + escaped
+    /// HTML byte counts and the text itself). Plan only;
+    /// real printing is an OS path, owed.
+    pub fn agenda_export_plan(
+        &mut self,
+        from_unix: i64,
+        days: i64,
+        format: &str,
+        now: i64,
+    ) -> Result<(String, usize, String), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "agenda_export_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let agenda = self.agenda_assess(from_unix, days, now)?;
+        let (kind, body) = if format == "html" {
+            ("html", crate::leap31::agenda_to_html(&agenda))
+        } else {
+            ("text", crate::leap31::agenda_to_text(&agenda))
+        };
+        self.log(
+            now,
+            "agenda_export_plan",
+            format!("agenda {kind} export {} bytes", body.len()),
+            true,
+            "plan only; nothing printed or written",
+        );
+        Ok((kind.to_string(), body.len(), body))
+    }
+
+    /// Leap-31: birthday/anniversary generation plan against
+    /// a cloned store (dedupe preview). Plan only; creating
+    /// events is a GUI confirm action.
+    pub fn birthday_plan(
+        &mut self,
+        contacts: &[crate::leap31::ContactDate],
+        calendar_id: &str,
+        from_unix: i64,
+        now: i64,
+    ) -> Result<crate::leap31::BirthdayPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "birthday_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let mut cloned = self.store.clone();
+        let from = DateTime::from_epoch_seconds_utc(from_unix).date;
+        let plan =
+            crate::leap31::generate_contact_date_events(&mut cloned, contacts, calendar_id, from);
+        self.log(
+            now,
+            "birthday_plan",
+            format!("{} (plan only; nothing created)", plan.summary()),
+            true,
+            "plan only; nothing created",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 resource directory list. Read only.
+    pub fn resource_list(&mut self, now: i64) -> Result<Vec<crate::leap32::Resource>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.resources.resources.clone();
+        self.log(
+            now,
+            "resource_list",
+            self.resources.summary(),
+            true,
+            "read-only list; local model",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 resource availability/conflict assessment
+    /// for a window. Assess only.
+    pub fn resource_assess(
+        &mut self,
+        resource_id: &str,
+        from_unix: i64,
+        to_unix: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::ResourceConflict>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.resources.resource(resource_id).is_none() {
+            return Err(format!("no resource {resource_id}"));
+        }
+        let conflicts = self.resources.conflicts_for(
+            resource_id,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix.max(from_unix)),
+            "",
+        );
+        self.log(
+            now,
+            "resource_assess",
+            format!("{resource_id}: {} conflict(s) in window", conflicts.len()),
+            true,
+            "assess only",
+        );
+        Ok(conflicts)
+    }
+
+    /// Leap-32 booking-request plan. Plan only; nothing sent.
+    pub fn resource_book_plan(
+        &mut self,
+        resource_id: &str,
+        event_id: &str,
+        from_unix: i64,
+        to_unix: i64,
+        attendees: u32,
+        now: i64,
+    ) -> Result<crate::leap32::BookingPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_book_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let title = self
+            .store
+            .event(event_id)
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| event_id.to_string());
+        let plan = self.resources.plan_booking(
+            resource_id,
+            event_id,
+            &title,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix),
+            attendees,
+        )?;
+        self.log(
+            now,
+            "resource_book_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing sent or booked",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 confirmed local resource booking.
+    /// Always-confirm; refuses on conflict unless forced.
+    pub fn resource_book_apply(
+        &mut self,
+        resource_id: &str,
+        event_id: &str,
+        from_unix: i64,
+        to_unix: i64,
+        force: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("resource_book_apply", confirmed, now)?;
+        let title = self
+            .store
+            .event(event_id)
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| event_id.to_string());
+        let id = self.resources.book(
+            resource_id,
+            event_id,
+            &title,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix),
+            force,
+        )?;
+        self.log(
+            now,
+            "resource_book_apply",
+            format!("booked {resource_id} for {event_id} as {id} (local)"),
+            true,
+            "cancel the booking to undo",
+        );
+        Ok(id)
+    }
+
+    /// Leap-32 sharing assessment: invitees, roles, status,
+    /// delegation, decision previews. Assess only.
+    pub fn sharing_assess(
+        &mut self,
+        calendar_id: &str,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::CalendarInvitee>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sharing_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let cal = if calendar_id.trim().is_empty() {
+            self.store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .ok_or("no calendar")?
+        } else {
+            calendar_id.to_string()
+        };
+        let out: Vec<crate::leap32::CalendarInvitee> = self
+            .sharing_book
+            .invitees_for(&cal)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "sharing_assess",
+            self.sharing_book.summary(&cal),
+            true,
+            "assess only; local model, no server sync",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 sharing change plan (grant/revoke decision
+    /// preview). Plan only.
+    pub fn sharing_plan(
+        &mut self,
+        calendar_id: &str,
+        address: &str,
+        role: &str,
+        now: i64,
+    ) -> Result<crate::leap32::SharingPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sharing_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let new_role = if role.trim().is_empty() || role == "revoke" {
+            None
+        } else {
+            Some(
+                crate::sharing::SharePermission::parse(role)
+                    .ok_or_else(|| format!("unknown role {role:?}"))?,
+            )
+        };
+        let plan = self
+            .sharing_book
+            .plan_change(calendar_id, address, new_role);
+        self.log(
+            now,
+            "sharing_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing granted, revoked, or sent",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 apply a sharing role change/revoke.
+    /// Always-confirm; local record only.
+    pub fn sharing_apply(
+        &mut self,
+        calendar_id: &str,
+        address: &str,
+        role: &str,
+        act_on_behalf: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("sharing_apply", confirmed, now)?;
+        let new_role = if role.trim().is_empty() || role == "revoke" {
+            None
+        } else {
+            Some(
+                crate::sharing::SharePermission::parse(role)
+                    .ok_or_else(|| format!("unknown role {role:?}"))?,
+            )
+        };
+        // Split borrow: sharing_book + shares are distinct fields.
+        let mut shares = std::mem::take(&mut self.shares);
+        let result = self.sharing_book.apply_change(
+            &mut shares,
+            calendar_id,
+            address,
+            new_role,
+            act_on_behalf,
+            now,
+        );
+        self.shares = shares;
+        let out = result?;
+        self.log(
+            now,
+            "sharing_apply",
+            out.clone(),
+            true,
+            "revoke or re-grant to undo (local record)",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 year activity heatmap assessment. Assess only.
+    pub fn year_heatmap_assess(
+        &mut self,
+        year: i32,
+        category: &str,
+        now: i64,
+    ) -> Result<crate::leap32::YearHeatmap, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "year_heatmap_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let today = DateTime::from_epoch_seconds_utc(now).date;
+        let year = if year == 0 { today.year } else { year };
+        let filter = if category.trim().is_empty() {
+            None
+        } else {
+            Some(category)
+        };
+        let heat = crate::leap32::year_heatmap(&self.store, year, today, filter);
+        self.log(
+            now,
+            "year_heatmap_assess",
+            heat.summary(),
+            true,
+            "assess only",
+        );
+        Ok(heat)
+    }
+
+    /// Leap-33 booking-picker plan: event + resource with
+    /// conflict check. Plan only.
+    pub fn booking_picker_plan(
+        &mut self,
+        event_id: &str,
+        resource_id: &str,
+        now: i64,
+    ) -> Result<crate::leap32::BookingPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "booking_picker_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = crate::leap33::plan_picker_booking(
+            &self.resources,
+            &self.store,
+            event_id,
+            resource_id,
+            None,
+        )?;
+        self.log(
+            now,
+            "booking_picker_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing booked or sent",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-33 create a new sharing invitee (validated,
+    /// owner excluded). Always-confirm; local record only.
+    pub fn invitee_create(
+        &mut self,
+        calendar_id: &str,
+        address: &str,
+        role: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("invitee_create", confirmed, now)?;
+        let cal = if calendar_id.trim().is_empty() {
+            self.store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .ok_or("no calendar")?
+        } else {
+            calendar_id.to_string()
+        };
+        let role = crate::sharing::SharePermission::parse(role)
+            .ok_or_else(|| format!("unknown role {role:?}"))?;
+        let out = crate::leap33::create_invitee(
+            &mut self.sharing_book,
+            &cal,
+            address,
+            role,
+            role == crate::sharing::SharePermission::Editor,
+        )?;
+        self.log(
+            now,
+            "invitee_create",
+            out.clone(),
+            true,
+            "revoke the invitee to undo (local record)",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 list event attachments (scan state honest).
+    pub fn event_attachment_list(
+        &mut self,
+        event_id: &str,
+        now: i64,
+    ) -> Result<Vec<crate::leap33::EventAttachment>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "event_attachment_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out: Vec<_> = self
+            .leap33_state
+            .attachments
+            .for_event(event_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "event_attachment_list",
+            self.leap33_state.attachments.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 attach a file reference to an event.
+    /// Always-confirm; reference only, no file read/write.
+    pub fn event_attachment_add(
+        &mut self,
+        event_id: &str,
+        name: &str,
+        reference: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("event_attachment_add", confirmed, now)?;
+        if self.store.event(event_id).is_none() {
+            return Err(format!("no event {event_id}"));
+        }
+        self.leap33_state
+            .attachments
+            .add(crate::leap33::EventAttachment {
+                event_id: event_id.into(),
+                name: name.into(),
+                media_type: "application/octet-stream".into(),
+                reference: Some(reference.into()),
+                inline: Vec::new(),
+                size_bytes: 0,
+                scan_state: crate::leap33::ScanState::Unknown,
+            })?;
+        let out = format!("attached {name} by reference to {event_id}; scan state unknown");
+        self.log(
+            now,
+            "event_attachment_add",
+            out.clone(),
+            true,
+            "remove the attachment to undo",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 advanced event search/filter. Sensitive read.
+    pub fn event_search_filter(
+        &mut self,
+        text: &str,
+        attendee: &str,
+        location: &str,
+        category: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "event_search_filter",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let filter = crate::leap33::EventFilter {
+            text: text.into(),
+            attendee: attendee.into(),
+            location: location.into(),
+            category: category.into(),
+            ..crate::leap33::EventFilter::default()
+        };
+        let hits = crate::leap33::search_events_filtered(&self.store, &filter, 50);
+        let out: Vec<String> = hits
+            .iter()
+            .map(|e| format!("{} {} {}", e.id, e.start.iso(), e.title))
+            .collect();
+        self.log(
+            now,
+            "event_search_filter",
+            format!("{}: {} hit(s)", filter.summary(), out.len()),
+            true,
+            "read-only search",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 planner move/resize plan with conflict
+    /// re-check. Plan only.
+    pub fn planner_move_plan(
+        &mut self,
+        event_id: &str,
+        minutes: i64,
+        now: i64,
+    ) -> Result<crate::leap33::PlannerPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "planner_move_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = crate::leap33::plan_planner_move(
+            &self.store,
+            event_id,
+            crate::leap33::PlannerMove::MoveByMinutes(minutes),
+        )?;
+        self.log(
+            now,
+            "planner_move_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing moved",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-33 confirmed planner move. Always-confirm;
+    /// conflicts refuse unless forced.
+    pub fn planner_move_apply(
+        &mut self,
+        event_id: &str,
+        minutes: i64,
+        force: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("planner_move_apply", confirmed, now)?;
+        let plan = crate::leap33::plan_planner_move(
+            &self.store,
+            event_id,
+            crate::leap33::PlannerMove::MoveByMinutes(minutes),
+        )?;
+        let out = crate::leap33::apply_planner_move(&mut self.store, &plan, true, force)?;
+        self.log(
+            now,
+            "planner_move_apply",
+            out.clone(),
+            true,
+            "move it back to undo",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 dual-zone travel time for an event. Read only.
+    pub fn travel_dual_zone(
+        &mut self,
+        event_id: &str,
+        home_zone: &str,
+        travel_zone: &str,
+        now: i64,
+    ) -> Result<crate::leap33::DualZoneTime, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "travel_dual_zone",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let event = self
+            .store
+            .event(event_id)
+            .ok_or_else(|| format!("no event {event_id}"))?;
+        let mode = crate::leap33::TravelMode {
+            home_zone: if home_zone.trim().is_empty() {
+                "America/New_York".into()
+            } else {
+                home_zone.into()
+            },
+            travel_zone: if travel_zone.trim().is_empty() {
+                "Europe/London".into()
+            } else {
+                travel_zone.into()
+            },
+            enabled: true,
+        };
+        let problems = mode.validate();
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        let out = crate::leap33::dual_zone_time(event, &mode);
+        self.log(
+            now,
+            "travel_dual_zone",
+            out.summary(),
+            true,
+            "read-only conversion",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 reminder escalation list (snooze/dismiss/
+    /// overdue). Sensitive read.
+    pub fn reminder_escalation_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap33::ReminderEscalation>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "reminder_escalation_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let at = DateTime::from_epoch_seconds_utc(now);
+        let out = crate::leap33::reminder_escalations(
+            &self.store,
+            at,
+            14,
+            &self.leap33_state.escalations,
+        );
+        self.log(
+            now,
+            "reminder_escalation_list",
+            format!("{} escalation row(s)", out.len()),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 snooze/dismiss a reminder escalation.
+    /// Always-confirm.
+    pub fn reminder_escalation_apply(
+        &mut self,
+        event_id: &str,
+        minutes_before: i64,
+        action: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("reminder_escalation_apply", confirmed, now)?;
+        let at = DateTime::from_epoch_seconds_utc(now);
+        let out = match action {
+            "dismiss" => self
+                .leap33_state
+                .escalations
+                .dismiss(event_id, minutes_before),
+            _ => self.leap33_state.escalations.snooze(
+                event_id,
+                minutes_before,
+                at.add_days(1),
+                at,
+            )?,
+        };
+        self.log(
+            now,
+            "reminder_escalation_apply",
+            out.clone(),
+            true,
+            "dismiss/snooze again to change state",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 meeting-load analytics over visible
+    /// calendars. Sensitive read.
+    pub fn meeting_load(
+        &mut self,
+        days: i64,
+        now: i64,
+    ) -> Result<crate::leap34::MeetingLoad, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "meeting_load",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::meeting_load(
+            &self.store,
+            DateTime::from_epoch_seconds_utc(now),
+            days,
+            9,
+            17,
+        );
+        self.log(
+            now,
+            "meeting_load",
+            out.summary(),
+            true,
+            "read only; visible calendars, wall-clock",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 focus-block finder (free work-hour blocks).
+    pub fn focus_blocks(
+        &mut self,
+        days: i64,
+        min_minutes: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::FreeBlock>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "focus_blocks",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::focus_blocks(
+            &self.store,
+            DateTime::from_epoch_seconds_utc(now),
+            days,
+            min_minutes,
+            9,
+            17,
+            false,
+        );
+        self.log(
+            now,
+            "focus_blocks",
+            format!("{} focus block(s)", out.len()),
+            true,
+            "read only; nothing booked",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 book a focus block (slot re-checked free).
+    /// Always-confirm.
+    pub fn focus_block_apply(
+        &mut self,
+        calendar_id: &str,
+        start_unix: i64,
+        minutes: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("focus_block_apply", confirmed, now)?;
+        let id = crate::leap34::book_focus_block(
+            &mut self.store,
+            calendar_id,
+            DateTime::from_epoch_seconds_utc(start_unix),
+            minutes,
+            "Focus time",
+        )?;
+        self.log(
+            now,
+            "focus_block_apply",
+            format!("focus event {id} booked"),
+            true,
+            "delete the focus event to undo",
+        );
+        Ok(id)
+    }
+
+    /// Leap-34 RSVP tracker from stored PARTSTATs.
+    pub fn rsvp_tracker(
+        &mut self,
+        days: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::RsvpRow>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "rsvp_tracker",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out =
+            crate::leap34::rsvp_tracker(&self.store, DateTime::from_epoch_seconds_utc(now), days);
+        self.log(
+            now,
+            "rsvp_tracker",
+            format!("{} RSVP row(s)", out.len()),
+            true,
+            "read only; stored PARTSTAT, no reminder sent",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 alternative free slots near a desired time.
+    pub fn conflict_alternatives(
+        &mut self,
+        desired_unix: i64,
+        duration_minutes: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::AlternativeSlot>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "conflict_alternatives",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::conflict_alternatives(
+            &self.store,
+            DateTime::from_epoch_seconds_utc(desired_unix),
+            duration_minutes,
+            9,
+            17,
+            5,
+        );
+        self.log(
+            now,
+            "conflict_alternatives",
+            format!("{} alternative slot(s)", out.len()),
+            true,
+            "suggestions only; nothing moved or booked",
+        );
+        Ok(out)
+    }
+
+    /// Leap-34 recurring-series structural health.
+    pub fn series_health(&mut self, now: i64) -> Result<crate::leap34::SeriesHealth, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "series_health",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap34::series_health(&self.store, DateTime::from_epoch_seconds_utc(now));
+        self.log(
+            now,
+            "series_health",
+            out.summary(),
+            true,
+            "read only; structural facts from stored data",
+        );
+        Ok(out)
+    }
+
     /// Preview VAVAILABILITY documents from ICS text
     /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
     /// periods (RRULE/EXDATE/RDATE) to merged free spans in
@@ -1771,6 +3833,487 @@ impl AgentApi {
             "read-only preview",
         );
         Ok(out)
+    }
+
+    // ---------- Leap-26 tasks / journal / presence mutations ----------
+
+    /// List persisted VTODO tasks (Leap-26), sorted with
+    /// overdue first. Titles are schedule metadata: read-gated
+    /// and audited with counts only. Descriptions are withheld
+    /// unless the details grant is held.
+    pub fn list_tasks(&mut self, at: DateTime, now: i64) -> Result<Vec<Task>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "list_tasks",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let details = self.permissions.can_read_details;
+        let out: Vec<Task> = crate::tasks::sorted_tasks(&self.tasks, at)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|t| {
+                let mut task = t.clone();
+                if !details {
+                    task.description.clear();
+                }
+                task
+            })
+            .collect();
+        self.log(
+            now,
+            "list_tasks",
+            format!("{} task(s) listed", out.len()),
+            true,
+            "read-only",
+        );
+        Ok(out)
+    }
+
+    /// Add a VTODO task (control-gated). The uid is allocated
+    /// here and never overwrites. Returns the stored task so
+    /// the host can undo by deleting it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_task(
+        &mut self,
+        calendar_id: &str,
+        summary: &str,
+        description: &str,
+        due: Option<DateTime>,
+        priority: u8,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Task, String> {
+        self.gate("add_task", confirmed, now)?;
+        let refuse = |api: &mut Self, msg: String| {
+            api.log(
+                now,
+                "add_task",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(self, format!("no calendar with id {calendar_id}")));
+        }
+        if summary.trim().is_empty() || summary.chars().count() > MAX_EVENT_TITLE_CHARS {
+            return Err(refuse(self, "task summary is empty or too long".into()));
+        }
+        if description.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
+            return Err(refuse(self, "task description too long".into()));
+        }
+        if priority > 9 {
+            return Err(refuse(self, "task priority must be 0..=9".into()));
+        }
+        self.next_id += 1;
+        let uid = format!("task-{}@crabby-calendar", self.next_id);
+        let mut task = Task::new(uid, calendar_id, summary.trim());
+        task.description = description.to_string();
+        task.due = due;
+        task.due_all_day = due.is_some();
+        task.priority = priority;
+        let problems = task.validate();
+        if !problems.is_empty() {
+            return Err(refuse(self, problems.join("; ")));
+        }
+        self.tasks.push(task.clone());
+        self.log(
+            now,
+            "add_task",
+            format!("task {} added to {calendar_id}", task.uid),
+            true,
+            "delete the task to undo",
+        );
+        Ok(task)
+    }
+
+    /// Complete (or reopen) a task. Completing a recurring
+    /// task advances it to its next occurrence. Returns the
+    /// previous task for undo.
+    pub fn complete_task(
+        &mut self,
+        uid: &str,
+        completed: bool,
+        at: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Task, String> {
+        self.gate("complete_task", confirmed, now)?;
+        let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
+            let msg = format!("no task with uid {uid}");
+            self.log(
+                now,
+                "complete_task",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let previous = self.tasks[index].clone();
+        if completed {
+            if self.tasks[index].recurrence.is_some() {
+                if let Some(next) = self.tasks[index].complete_recurring(at) {
+                    self.tasks[index] = next;
+                } else {
+                    self.tasks[index].complete(at);
+                }
+            } else {
+                self.tasks[index].complete(at);
+            }
+        } else {
+            self.tasks[index].reopen();
+        }
+        self.log(
+            now,
+            "complete_task",
+            format!(
+                "task {uid} {}",
+                if completed { "completed" } else { "reopened" }
+            ),
+            true,
+            "restore the previous task state to undo",
+        );
+        Ok(previous)
+    }
+
+    /// Delete a task. Always confirms. Returns the deleted
+    /// task for undo.
+    pub fn delete_task(&mut self, uid: &str, confirmed: bool, now: i64) -> Result<Task, String> {
+        self.gate_inner("delete_task", confirmed, now, true)?;
+        let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
+            let msg = format!("no task with uid {uid}");
+            self.log(
+                now,
+                "delete_task",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let deleted = self.tasks.remove(index);
+        self.log(
+            now,
+            "delete_task",
+            format!("task {uid} deleted"),
+            true,
+            "re-add the returned task to undo",
+        );
+        Ok(deleted)
+    }
+
+    /// Add a VJOURNAL entry as a draft (control-gated).
+    /// Returns the stored entry for undo-by-delete.
+    pub fn add_journal_entry(
+        &mut self,
+        calendar_id: &str,
+        summary: &str,
+        body: &str,
+        starts: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<JournalEntry, String> {
+        self.gate("add_journal_entry", confirmed, now)?;
+        let refuse = |api: &mut Self, msg: String| {
+            api.log(
+                now,
+                "add_journal_entry",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(self, format!("no calendar with id {calendar_id}")));
+        }
+        if summary.trim().is_empty() || summary.chars().count() > MAX_EVENT_TITLE_CHARS {
+            return Err(refuse(self, "journal summary is empty or too long".into()));
+        }
+        if body.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
+            return Err(refuse(self, "journal body too long".into()));
+        }
+        self.next_id += 1;
+        let uid = format!("journal-{}@crabby-calendar", self.next_id);
+        let mut entry = JournalEntry::new(uid, calendar_id, summary.trim(), starts);
+        entry.created = Some(starts);
+        if !body.trim().is_empty() {
+            entry.add_description(body);
+        }
+        let problems = entry.validate();
+        if !problems.is_empty() {
+            return Err(refuse(self, problems.join("; ")));
+        }
+        self.journal.push(entry.clone());
+        self.log(
+            now,
+            "add_journal_entry",
+            format!("journal entry {} added as draft", entry.uid),
+            true,
+            "delete the entry to undo",
+        );
+        Ok(entry)
+    }
+
+    /// Publish a journal draft (status FINAL). Returns the
+    /// previous entry for undo.
+    pub fn publish_journal_entry(
+        &mut self,
+        uid: &str,
+        at: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<JournalEntry, String> {
+        self.gate("publish_journal_entry", confirmed, now)?;
+        let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
+            let msg = format!("no journal entry with uid {uid}");
+            self.log(
+                now,
+                "publish_journal_entry",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let previous = self.journal[index].clone();
+        self.journal[index].publish(at);
+        self.log(
+            now,
+            "publish_journal_entry",
+            format!("journal entry {uid} published"),
+            true,
+            "restore the previous entry to undo",
+        );
+        Ok(previous)
+    }
+
+    /// Delete a journal entry. Always confirms. Returns the
+    /// deleted entry for undo.
+    pub fn delete_journal_entry(
+        &mut self,
+        uid: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<JournalEntry, String> {
+        self.gate_inner("delete_journal_entry", confirmed, now, true)?;
+        let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
+            let msg = format!("no journal entry with uid {uid}");
+            self.log(
+                now,
+                "delete_journal_entry",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let deleted = self.journal.remove(index);
+        self.log(
+            now,
+            "delete_journal_entry",
+            format!("journal entry {uid} deleted"),
+            true,
+            "re-add the returned entry to undo",
+        );
+        Ok(deleted)
+    }
+
+    /// Set the working-location override for one date
+    /// (control-gated). Returns the previous location.
+    /// Local presence only: nothing is published anywhere.
+    pub fn presence_set_location(
+        &mut self,
+        date: Date,
+        location: crate::presence::WorkingLocation,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::presence::WorkingLocation, String> {
+        self.gate("presence_set_location", confirmed, now)?;
+        let previous = self.presence.locations.location_on(date);
+        if !self.presence.locations.set_override(date, location.clone()) {
+            let msg = "working-location override list is full".to_string();
+            self.log(
+                now,
+                "presence_set_location",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        self.log(
+            now,
+            "presence_set_location",
+            format!(
+                "{} working location set to {}",
+                date.iso(),
+                location.label()
+            ),
+            true,
+            "set the previous location to undo",
+        );
+        Ok(previous)
+    }
+
+    /// Add an out-of-office block (control-gated). Planning
+    /// only: nothing is declined and no auto-reply is sent.
+    /// Returns overlapping existing meeting lines.
+    pub fn presence_add_ooo(
+        &mut self,
+        block: crate::presence::OutOfOffice,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("presence_add_ooo", confirmed, now)?;
+        if let Err(e) = block.validate() {
+            self.log(
+                now,
+                "presence_add_ooo",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.presence.out_of_office.len() >= crate::presence::MAX_OOO_BLOCKS {
+            let msg = "out-of-office list is full".to_string();
+            self.log(
+                now,
+                "presence_add_ooo",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let conflicts: Vec<String> = ooo_conflicts(&self.store, std::slice::from_ref(&block))
+            .iter()
+            .map(|(occ, _)| format!("{} {}", occ.start.iso(), occ.title))
+            .collect();
+        self.presence.out_of_office.push(block);
+        self.presence.out_of_office.sort_by_key(|b| b.start);
+        self.log(
+            now,
+            "presence_add_ooo",
+            format!(
+                "out-of-office block added; {} existing meeting(s) overlap (nothing declined or sent)",
+                conflicts.len()
+            ),
+            true,
+            "remove the block to undo",
+        );
+        Ok(conflicts)
+    }
+
+    /// Remove an out-of-office block by index (as listed in
+    /// the profile). Always confirms. Returns the removed
+    /// block for undo.
+    pub fn presence_remove_ooo(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::presence::OutOfOffice, String> {
+        self.gate_inner("presence_remove_ooo", confirmed, now, true)?;
+        if index >= self.presence.out_of_office.len() {
+            let msg = format!("no out-of-office block at index {index}");
+            self.log(
+                now,
+                "presence_remove_ooo",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let removed = self.presence.out_of_office.remove(index);
+        self.log(
+            now,
+            "presence_remove_ooo",
+            "out-of-office block removed".into(),
+            true,
+            "re-add the returned block to undo",
+        );
+        Ok(removed)
+    }
+
+    /// Add a weekly focus window (control-gated).
+    pub fn presence_add_focus(
+        &mut self,
+        window: crate::presence::FocusWindow,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("presence_add_focus", confirmed, now)?;
+        if let Err(e) = window.validate() {
+            self.log(
+                now,
+                "presence_add_focus",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.presence.focus.len() >= crate::presence::MAX_FOCUS_WINDOWS {
+            let msg = "focus window list is full".to_string();
+            self.log(
+                now,
+                "presence_add_focus",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        self.presence.focus.push(window);
+        self.log(
+            now,
+            "presence_add_focus",
+            "focus window added".into(),
+            true,
+            "remove the window to undo",
+        );
+        Ok(())
+    }
+
+    /// Remove a focus window by index. Always confirms.
+    /// Returns the removed window for undo.
+    pub fn presence_remove_focus(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::presence::FocusWindow, String> {
+        self.gate_inner("presence_remove_focus", confirmed, now, true)?;
+        if index >= self.presence.focus.len() {
+            let msg = format!("no focus window at index {index}");
+            self.log(
+                now,
+                "presence_remove_focus",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let removed = self.presence.focus.remove(index);
+        self.log(
+            now,
+            "presence_remove_focus",
+            "focus window removed".into(),
+            true,
+            "re-add the returned window to undo",
+        );
+        Ok(removed)
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -1995,6 +4538,34 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             info(
+                "list_shares",
+                "List calendar sharing/delegation grants (grantee addresses; details grant, audited; local grants, no server ACL claimed)",
+                p.can_read && p.can_read_details,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "grant_share",
+                "Grant/update a calendar share (freebusy/viewer/editor-delegate; owner refused locally; always confirms; local grant only)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "revoke_share",
+                "Revoke a calendar share grant (always confirms; local grant only)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "export_freebusy",
+                "Export a VFREEBUSY document for a window (busy spans only, no titles; audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "update_event",
                 "Change title/location/description/start/end of an event",
                 p.can_control,
@@ -2057,6 +4628,211 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "presence_publish_preview",
+                "Preview gated presence publishing for a named audience (redacted; nothing sent or exported)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "presence_publish_export",
+                "Export the gated presence ICS payload for a named audience (always confirms; nothing sent)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "schedule_discovery_parse",
+                "Parse a caller-supplied CalDAV scheduling discovery reply (inbox/outbox/addresses; cross-origin hrefs refused; nothing contacted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "schedule_response_parse",
+                "Parse a caller-supplied schedule-response document (per-recipient status and VFREEBUSY periods; nothing contacted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "freebusy_query_plan",
+                "Plan a CalDAV free/busy query VFREEBUSY object (nothing sent; live query needs the GUI session)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "webcal_subscriptions",
+                "List WebCal feed subscriptions with refresh due state (credential-free URLs only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "add_webcal_subscription",
+                "Subscribe to a webcal/https calendar feed (always confirms; creates a read-only calendar, fetch runs in the GUI)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "remove_webcal_subscription",
+                "Remove a WebCal subscription with its calendar and events (always confirms)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "timezone_convert",
+                "Convert between UTC and a named zone's wall time with selectable DST gap/overlap policies (embedded rules; unknown zones refused)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "vtimezone_generate",
+                "Generate a VTIMEZONE component (STANDARD/DAYLIGHT observances, RRULE/RDATE onsets) for a built-in zone",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "conflict_assess",
+                "Assess a proposed interval for conflicts (all-day/TRANSP aware) with ranked next-free-slot suggestions; plan only, nothing changed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "import_classify",
+                "Classify caller-supplied ICS as new/duplicate/updated/conflicting with safe default choices; classify only, applying stays in the GUI preview",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info("poll_list","List Leap-30 scheduling polls (local model; nothing sent)",p.can_read,false,read_reason.clone()),
+            info("poll_assess","Assess a scheduling poll: tally ranking, best slot, timezone display, deadline/reminder plan; plan only",p.can_read,false,read_reason.clone()),
+            info("poll_finalize","Finalize a scheduling poll into a real event and close it (always confirms; invitations never sent automatically)",p.can_control,true,control_reason.clone()),
+            info("template_list","List Leap-30 event templates",p.can_read,false,read_reason.clone()),
+            info("template_apply_plan","Plan applying an event template at a start time; plan only, nothing created",p.can_read,false,read_reason.clone()),
+            info("occurrence_scope_plan","Plan a recurring-occurrence edit/delete scope (this occurrence / this and following / entire series; EXDATE, RECURRENCE-ID, split); plan only, apply always-confirm",p.can_read,false,read_reason.clone()),
+            info("category_list","List Leap-31 categories (contrast-checked colours) and calendar sets; list/assess only",p.can_read,false,read_reason.clone()),
+            info("working_hours_assess","Assess events outside per-calendar working hours over a range; assess only",p.can_read,false,read_reason.clone()),
+            info("ooo_plan","Plan out-of-office decline-new-meetings with message template and conflicts; plan only, nothing declined or sent",p.can_read,false,read_reason.clone()),
+            info("travel_assess","Assess travel-time buffer conflicts and departure reminders; assess only, nothing moved",p.can_read,false,read_reason.clone()),
+            info("agenda_assess","Assess printable agenda model grouped by day, all-day first; assess only",p.can_read,false,read_reason.clone()),
+            info("agenda_export_plan","Plan agenda plain-text/escaped-HTML export; plan only, real printing owed",p.can_read,false,read_reason.clone()),
+            info("birthday_plan","Plan birthday/anniversary generation from contact dates with dedupe; plan only, nothing created",p.can_read,false,read_reason.clone()),
+            info("resource_list","List rooms/equipment resources with capacity, location, features; read only, local model",p.can_read,false,read_reason.clone()),
+            info("resource_assess","Assess resource booking conflicts/availability in a window; assess only",p.can_read,false,read_reason.clone()),
+            info("resource_book_plan","Plan a resource booking request with conflicts and capacity check; plan only, nothing sent",p.can_read,false,read_reason.clone()),
+            info("resource_book_apply","Book a resource locally for an event; always-confirm, conflicts refuse unless forced",p.can_control,true,control_reason.clone()),
+            info("sharing_assess","Assess shared-calendar invitees, roles, status and delegation; assess only, no server sync",p.can_read,false,read_reason.clone()),
+            info("sharing_plan","Plan a sharing grant/revoke with permission decision preview (free-busy hides details); plan only",p.can_read,false,read_reason.clone()),
+            info("sharing_apply","Apply a sharing role change or revoke locally; always-confirm, no invite sent",p.can_control,true,control_reason.clone()),
+            info("year_heatmap_assess","Assess year activity heatmap: per-day intensity, busiest day, streaks, category filter; assess only",p.can_read,false,read_reason.clone()),
+            info("booking_picker_plan","Plan booking a resource for a chosen event with conflict check; plan only, nothing sent",p.can_read,false,read_reason.clone()),
+            info("invitee_create","Create a new sharing invitee (validated, owner excluded); always-confirm, local record only",p.can_control,true,control_reason.clone()),
+            info("event_attachment_list","List event attachments with honest scan state; read only",p.can_read,false,read_reason.clone()),
+            info("event_attachment_add","Attach a file reference to an event; always-confirm, no file read or write",p.can_control,true,control_reason.clone()),
+            info("event_search_filter","Advanced event search by text/attendee/location/category; sensitive read",p.can_read,false,read_reason.clone()),
+            info("planner_move_plan","Plan a planner move/resize with conflict re-check; plan only",p.can_read,false,read_reason.clone()),
+            info("planner_move_apply","Apply a planner move; always-confirm, conflicts refuse unless forced",p.can_control,true,control_reason.clone()),
+            info("travel_dual_zone","Show an event in home and travel zones (all-day/floating labelled); read only",p.can_read,false,read_reason.clone()),
+            info("reminder_escalation_list","List reminder escalations with snooze/dismiss/overdue states; sensitive read",p.can_read,false,read_reason.clone()),
+            info("reminder_escalation_apply","Snooze or dismiss a reminder escalation; always-confirm",p.can_control,true,control_reason.clone()),
+            info("meeting_load","Meeting-load analytics: hours, back-to-back, gaps, work share; sensitive read",p.can_read,false,read_reason.clone()),
+            info("focus_blocks","Free focus blocks inside work hours, longest first; read only",p.can_read,false,read_reason.clone()),
+            info("focus_block_apply","Book a focus-time event after re-checking the slot is free; always-confirm",p.can_control,true,control_reason.clone()),
+            info("rsvp_tracker","Attendee response tracker from stored PARTSTATs with stale flags; sensitive read",p.can_read,false,read_reason.clone()),
+            info("conflict_alternatives","Alternative free slots near a desired time; suggestions only",p.can_read,false,read_reason.clone()),
+            info("series_health","Recurring-series health: orphan overrides, exceptions, ending soon; read only",p.can_read,false,read_reason.clone()),
+            info(
+                "list_tasks",
+                "List persisted VTODO tasks, overdue first (descriptions only with details grant; audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "add_task",
+                "Add a VTODO task to a calendar (uid allocated here, never overwrites)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "complete_task",
+                "Complete or reopen a task (recurring tasks advance to the next occurrence; previous state returned)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_task",
+                "Delete a task (always confirms; deleted task returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "add_journal_entry",
+                "Add a VJOURNAL entry as a draft",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "publish_journal_entry",
+                "Publish a journal draft (status FINAL; previous entry returned)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_journal_entry",
+                "Delete a journal entry (always confirms; deleted entry returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_set_location",
+                "Set the working-location override for one date (local presence only, nothing published)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_add_ooo",
+                "Add an out-of-office block (planning only: nothing declined, no auto-reply sent; overlaps returned)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_remove_ooo",
+                "Remove an out-of-office block by index (always confirms; block returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_add_focus",
+                "Add a weekly focus window",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_remove_focus",
+                "Remove a focus window by index (always confirms; window returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
             ),
             info(
                 "send_invitation",
@@ -3160,7 +5936,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 38); // +Leap-22 JSCalendar import/export // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4), +Leap-15 preview_availability + iTIP apply/build
+        assert_eq!(actions.len(), 103); // +Leap-34 load/focus/RSVP/alternatives/series (6); +Leap-33 picker/attach/search/planner/travel/escalation (10); +Leap-32 resources/sharing/year (8); +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]
@@ -3916,5 +6692,460 @@ mod tests {
             .unwrap();
         assert_eq!(split.plan.new_count, Some(2));
         assert_eq!(api.store.events.len(), 2);
+    }
+
+    #[test]
+    fn leap25_sharing_and_freebusy_verbs_are_gated() {
+        let now = 1_797_595_200;
+        let mut api = demo_api(AgentPermissions::default());
+        // Details grant required to list grantee addresses.
+        assert!(api.list_shares(now).is_err());
+        // Control + confirmation required to grant/revoke.
+        assert!(api
+            .grant_share(
+                "personal",
+                "maya@example.com",
+                SharePermission::Viewer,
+                None,
+                true,
+                now
+            )
+            .is_err());
+
+        let mut api = demo_api(AgentPermissions {
+            can_read_details: true,
+            can_control: true,
+            ..AgentPermissions::default()
+        });
+        let calendar_id = api.store.calendars[0].id.clone();
+        assert!(api
+            .grant_share(
+                &calendar_id,
+                "maya@example.com",
+                SharePermission::Editor,
+                None,
+                false,
+                now
+            )
+            .is_err());
+        assert!(api
+            .grant_share(
+                &calendar_id,
+                "maya@example.com",
+                SharePermission::Owner,
+                None,
+                true,
+                now
+            )
+            .is_err());
+        let previous = api
+            .grant_share(
+                &calendar_id,
+                "maya@example.com",
+                SharePermission::Editor,
+                None,
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(previous.is_none());
+        assert_eq!(api.list_shares(now).unwrap().len(), 1);
+        let revoked = api
+            .revoke_share(&calendar_id, "maya@example.com", true, now)
+            .unwrap();
+        assert_eq!(revoked.permission, SharePermission::Editor);
+        assert!(api.list_shares(now).unwrap().is_empty());
+
+        let doc = api
+            .export_freebusy(
+                "me@example.com",
+                at(2026, 12, 15, 0, 0),
+                at(2026, 12, 22, 0, 0),
+                at(2026, 12, 15, 0, 0),
+                now,
+            )
+            .unwrap();
+        assert!(doc.contains("BEGIN:VFREEBUSY"));
+        assert!(!doc.contains("SUMMARY"));
+        for name in [
+            "list_shares",
+            "grant_share",
+            "revoke_share",
+            "export_freebusy",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap26_tasks_journal_presence_verbs() {
+        use crate::presence::{FocusWindow, OooDeclinePolicy, OutOfOffice, WorkingLocation};
+        let now = 1_700_000_100i64;
+        let at_dt = at(2026, 12, 15, 9, 0);
+        // Default grant: list allowed, mutations refused.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api.list_tasks(at_dt, now).unwrap().is_empty());
+        let cal = api.store.calendars[0].id.clone();
+        assert!(api
+            .add_task(&cal, "Review", "", None, 1, true, now)
+            .is_err());
+
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let cal = api.store.calendars[0].id.clone();
+        assert!(api
+            .add_task(&cal, "Review", "", None, 1, false, now)
+            .is_err());
+        let task = api
+            .add_task(
+                &cal,
+                "Review screenshots",
+                "secret notes",
+                Some(at_dt),
+                1,
+                true,
+                now,
+            )
+            .unwrap();
+        // Description withheld without details grant.
+        let listed = api.list_tasks(at_dt, now).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].description.is_empty());
+        let previous = api
+            .complete_task(&task.uid, true, at_dt, true, now)
+            .unwrap();
+        assert_eq!(previous.status, crate::tasks::TaskStatus::NeedsAction);
+        assert_eq!(api.tasks[0].status, crate::tasks::TaskStatus::Completed);
+        assert!(api.delete_task(&task.uid, false, now).is_err());
+        assert_eq!(api.delete_task(&task.uid, true, now).unwrap().uid, task.uid);
+        // Journal draft -> publish -> delete.
+        let entry = api
+            .add_journal_entry(&cal, "Notes", "body text", at_dt, true, now)
+            .unwrap();
+        assert_eq!(entry.status, JournalStatus::Draft);
+        api.publish_journal_entry(&entry.uid, at_dt, true, now)
+            .unwrap();
+        assert_eq!(api.journal[0].status, JournalStatus::Final);
+        assert!(api.delete_journal_entry(&entry.uid, false, now).is_err());
+        api.delete_journal_entry(&entry.uid, true, now).unwrap();
+        assert!(api.journal.is_empty());
+        // Presence mutations.
+        let date = Date::new(2026, 12, 16).unwrap();
+        let prev = api
+            .presence_set_location(date, WorkingLocation::Home, true, now)
+            .unwrap();
+        assert_eq!(
+            api.presence.locations.location_on(date),
+            WorkingLocation::Home
+        );
+        let _ = prev;
+        let block = OutOfOffice {
+            start: at(2026, 12, 24, 0, 0),
+            end: at(2026, 12, 31, 0, 0),
+            message: "Away".into(),
+            delegate: None,
+            policy: OooDeclinePolicy::NotifyOnly,
+        };
+        api.presence_add_ooo(block, true, now).unwrap();
+        assert_eq!(api.presence.out_of_office.len(), 1);
+        assert!(api.presence_remove_ooo(0, false, now).is_err());
+        api.presence_remove_ooo(0, true, now).unwrap();
+        api.presence_add_focus(
+            FocusWindow {
+                weekdays: [true, true, true, true, true, false, false],
+                start_minute: 540,
+                end_minute: 660,
+                label: "Deep work".into(),
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        assert!(api.presence_remove_focus(0, false, now).is_err());
+        api.presence_remove_focus(0, true, now).unwrap();
+        for name in [
+            "list_tasks",
+            "add_task",
+            "complete_task",
+            "delete_task",
+            "add_journal_entry",
+            "publish_journal_entry",
+            "delete_journal_entry",
+            "presence_set_location",
+            "presence_add_ooo",
+            "presence_remove_ooo",
+            "presence_add_focus",
+            "presence_remove_focus",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap31_verbs_assess_and_plan() {
+        let now = 1_797_422_400;
+        let mut api = demo_api(AgentPermissions::default());
+        let book = api.category_list(now).unwrap();
+        assert_eq!(book.categories.len(), 6);
+        let from = DateTime::midnight(Date::new(2026, 12, 15).unwrap());
+        let outside = api
+            .working_hours_assess(
+                from.epoch_seconds_as_utc(),
+                from.add_days(7).epoch_seconds_as_utc(),
+                now,
+            )
+            .unwrap();
+        assert!(outside.is_empty(), "no entries configured: {outside:?}");
+        assert!(api.ooo_plan(0, "", now).is_err());
+        api.presence
+            .out_of_office
+            .push(crate::presence::OutOfOffice {
+                start: from.add_days(2),
+                end: from.add_days(4),
+                message: String::new(),
+                delegate: Some("maya@example.com".into()),
+                policy: crate::presence::OooDeclinePolicy::DeclineNew,
+            });
+        let plan = api.ooo_plan(0, "Away {start} to {end}", now).unwrap();
+        assert!(plan.decline_new_meetings);
+        let travel = api
+            .travel_assess(
+                30,
+                30,
+                from.epoch_seconds_as_utc(),
+                from.add_days(7).epoch_seconds_as_utc(),
+                now,
+            )
+            .unwrap();
+        assert!(travel.summary().contains("travel"));
+        let agenda = api
+            .agenda_assess(from.epoch_seconds_as_utc(), 7, now)
+            .unwrap();
+        assert!(agenda.total_items > 0);
+        let (kind, bytes, body) = api
+            .agenda_export_plan(from.epoch_seconds_as_utc(), 7, "html", now)
+            .unwrap();
+        assert_eq!(kind, "html");
+        assert_eq!(bytes, body.len());
+        let cal = api.store.calendars[0].id.clone();
+        let contacts = vec![crate::leap31::ContactDate {
+            name: "Maya Chen".into(),
+            kind: crate::leap31::ContactDateKind::Birthday,
+            month: 12,
+            day: 25,
+            year: Some(1990),
+        }];
+        let before = api.store.events.len();
+        let plan = api
+            .birthday_plan(&contacts, &cal, from.epoch_seconds_as_utc(), now)
+            .unwrap();
+        assert_eq!(plan.created.len(), 1);
+        assert_eq!(api.store.events.len(), before, "plan only");
+        for name in [
+            "category_list",
+            "working_hours_assess",
+            "ooo_plan",
+            "travel_assess",
+            "agenda_assess",
+            "agenda_export_plan",
+            "birthday_plan",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap32_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        assert_eq!(api.resource_list(now).unwrap().len(), 3);
+        let from = DateTime::at(Date::new(2026, 12, 21).unwrap(), 10, 0);
+        let to = DateTime::at(Date::new(2026, 12, 21).unwrap(), 11, 0);
+        let event_id = api.store.events[0].id.clone();
+        let plan = api
+            .resource_book_plan(
+                "room-board",
+                &event_id,
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                4,
+                now,
+            )
+            .unwrap();
+        assert!(plan.conflicts.is_empty());
+        assert!(api
+            .resource_book_apply(
+                "room-board",
+                &event_id,
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                false,
+                false,
+                now
+            )
+            .is_err());
+        api.resource_book_apply(
+            "room-board",
+            &event_id,
+            from.epoch_seconds_as_utc(),
+            to.epoch_seconds_as_utc(),
+            false,
+            true,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            api.resource_assess(
+                "room-board",
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                now
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        let cal = api.store.calendars[0].id.clone();
+        let plan = api
+            .sharing_plan(&cal, "maya@example.com", "freebusy", now)
+            .unwrap();
+        assert!(plan.preview.hidden.contains(&"titles"));
+        assert!(api
+            .sharing_apply(&cal, "maya@example.com", "editor", true, false, now)
+            .is_err());
+        api.sharing_apply(&cal, "maya@example.com", "editor", true, true, now)
+            .unwrap();
+        assert_eq!(api.sharing_assess(&cal, now).unwrap().len(), 1);
+        let heat = api.year_heatmap_assess(2026, "", now).unwrap();
+        assert_eq!(heat.days.len(), 365);
+        for name in [
+            "resource_list",
+            "resource_assess",
+            "resource_book_plan",
+            "resource_book_apply",
+            "sharing_assess",
+            "sharing_plan",
+            "sharing_apply",
+            "year_heatmap_assess",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap34_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let load = api.meeting_load(7, now).unwrap();
+        assert_eq!(load.days.len(), 7);
+        let blocks = api.focus_blocks(7, 60, now).unwrap();
+        let cal = api.store.calendars[0].id.clone();
+        if let Some(block) = blocks.first() {
+            let start = block.start.epoch_seconds_as_utc();
+            assert!(api.focus_block_apply(&cal, start, 60, false, now).is_err());
+            assert!(api.focus_block_apply(&cal, start, 60, true, now).is_ok());
+        }
+        let _ = api.rsvp_tracker(14, now).unwrap();
+        let _ = api.conflict_alternatives(now, 60, now).unwrap();
+        let health = api.series_health(now).unwrap();
+        assert!(health.series >= 1);
+        for name in [
+            "meeting_load",
+            "focus_blocks",
+            "focus_block_apply",
+            "rsvp_tracker",
+            "conflict_alternatives",
+            "series_health",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap33_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let event_id = api.store.events[0].id.clone();
+        let plan = api
+            .booking_picker_plan(&event_id, "room-board", now)
+            .unwrap();
+        assert!(plan.summary().contains("conflict"));
+        let cal = api.store.calendars[0].id.clone();
+        assert!(api
+            .invitee_create(&cal, "new@example.com", "viewer", false, now)
+            .is_err());
+        api.invitee_create(&cal, "new@example.com", "viewer", true, now)
+            .unwrap();
+        assert!(api
+            .invitee_create(&cal, "owner2@example.com", "owner", true, now)
+            .is_err());
+        assert!(api
+            .event_attachment_add(&event_id, "a.pdf", "https://example.com/a.pdf", false, now)
+            .is_err());
+        api.event_attachment_add(&event_id, "a.pdf", "https://example.com/a.pdf", true, now)
+            .unwrap();
+        assert_eq!(api.event_attachment_list(&event_id, now).unwrap().len(), 1);
+        assert!(!api
+            .event_search_filter("", "", "", "", now)
+            .unwrap()
+            .is_empty());
+        let _plan = api.planner_move_plan(&event_id, 15, now).unwrap();
+        assert!(api
+            .planner_move_apply(&event_id, 15, true, false, now)
+            .is_err());
+        api.planner_move_apply(&event_id, 15, true, true, now)
+            .unwrap();
+        assert!(api.travel_dual_zone(&event_id, "", "", now).is_ok());
+        let _rows = api.reminder_escalation_list(now).unwrap();
+        assert!(api
+            .reminder_escalation_apply(&event_id, 15, "dismiss", false, now)
+            .is_err());
+        api.reminder_escalation_apply(&event_id, 15, "dismiss", true, now)
+            .unwrap();
+        for name in [
+            "booking_picker_plan",
+            "invitee_create",
+            "event_attachment_list",
+            "event_attachment_add",
+            "event_search_filter",
+            "planner_move_plan",
+            "planner_move_apply",
+            "travel_dual_zone",
+            "reminder_escalation_list",
+            "reminder_escalation_apply",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 }

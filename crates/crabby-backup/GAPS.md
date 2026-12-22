@@ -20,16 +20,28 @@ Leap-5 as read-only audited verbs `file_history` /
 `storage_forecast`, bounded to 1,000 rows, and completed in
 Leap-6 with `churn` / `chain_health` (exact totals, bounded
 lists) / `point_in_time` / `restore_to_time_plan` (plan only,
-bounded actions, exact counts); GUI wiring still owed,
-bus registration landed Leap-7..11; Leap-7 added the
-read-only
+bounded actions, exact counts); bus registration landed
+Leap-7..11; Leap-27 (chief/bos-next12) wires the GUI Timeline
+dialog (read-only report lines — chain/growth/churn/
+most-changed/deleted — plus typed file-history path,
+en/es/de/fr, Light/Dark/Glass; nothing restores from it);
+Leap-28 (chief/bos-next13) replaces the typed-only path
+with a file picker (candidates from every snapshot incl.
+deleted/recoverable, most-changed first, type-to-filter,
+click or Up/Down, exact-path history only, en/es/de/fr)
+and wires agent/bus `backup.timeline_report` (sensitive
+read, bounded lines + exact total, audited) plus the
+previously facade-only `backup.daemon_status` /
+`orchestration_plan` (runs nothing) / `plan_repair`
+(stateful) / `execute_repair` (confirmation, plan-bound);
+Leap-7 added the read-only
 `--timeline <id>` CLI report — chain health, growth, churn,
 most-changed, deleted/recoverable, optional `--timeline-file`
 history, `--timeline-at` point-in-time + restore-to-time plan
 vs latest, `--timeline-quota` forecast, bounded rows), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (195 labels),
+editor, progress/cancel, en/es/fr/de chrome (233 labels),
 strict `--locale`, `--version`, diff detail with moved-file/
 kind-change detection plus the `KeepNewer` conflict policy and
 restore dry-run report (Leap-9: `--diff`, `--restore-plan
@@ -120,16 +132,83 @@ tick destructive with approver plan naming the wave
 fingerprint). Leap-26 also wires the GUI:
 Manage dialog Orchestration tab (plan waves dry-run,
 two-step confirm-run bound to the reviewed plan
-fingerprint, ran/failed/deferred outcome). The plain tick
+fingerprint, ran/failed/deferred outcome).
+Leap-30 wires the GUI further: an
+Orchestration modal over all loaded jobs with wave lines,
+critical path, deferred/blocker reasons, a parallel
+stepper (1-8), failure-policy toggle, what-if simulation
+for the selected job, and a two-step fingerprint-bound
+Run tick that executes only for real jobs (demo jobs are
+honestly refused); plus facade/bus
+`orchestration_simulate` (sensitive read). Demo jobs carry
+a labelled orchestration shape (exclusive backup-drive
+group, Projects after Documents). The plain tick
 still runs due jobs sequentially in jobs-file order.
+
+Leap-31 also wires the OS service plan into the GUI and
+bus: a Service plan modal (systemd/launchd/Windows kind
+and tick-interval cycling, generated files and install/
+uninstall steps for the current executable and jobs file,
+plan only — nothing written, installed or run,
+en/es/de/fr, Light/Dark/Glass) plus sensitive bus reads
+`backup.service_plan` (absolute exe/jobs paths required)
+and `backup.local_next_runs` (stated-zone evaluation).
+Leap-32 adds local-time due assessment
+(`assess_job_local`: exact mirror of the UTC due
+assessment over stated-zone local occurrences, DST gap
+shift included; CLI `--tz-due <jobs-file> --tz <zone>`,
+agent/bus `backup.local_due` sensitive read, service
+dialog zone cycling with local due lines en/es/de/fr)
+and bus registration for `backup.run_orchestrated_tick`
+(destructive, confirmation-gated, approver plan names
+due jobs/waves/fingerprint, optional
+expected_fingerprint binding refuses a changed plan) —
+the last facade verb without a bus row. The daemon tick
+itself still assesses on the UTC template; a stated-zone
+daemon tick remains open.
+Leap-33 adds a verification schedule + integrity report
+history (`src/verify_schedule.rs`): per-job schedule
+(daily/weekly/monthly/off/every:<days>d[:tier]
+[@HH:MM+<mins>m]; manifest tier only proves the manifest
+parses and is labelled as never re-hashing file bytes,
+full-hash re-hashes every file) with due/overdue
+assessment and append-only integrity records (strict
+atomic 0600 `verify-schedule.txt` in the job directory,
+symlink/corrupt/oversized refused, a full 256-record
+history refuses rather than dropping evidence, no paths
+or secrets stored). GUI Verify... dialog (schedule
+cycling, two-step verify-latest-and-record, demo fixture
+refuses and persists nothing, en/es/fr/de), CLI
+`--verify-schedule/--verify-set/--verify-record/
+--verify-tier/--verify-snapshot`, bus
+`backup.verification_schedule` (sensitive read) +
+`backup.set_verification_schedule` +
+`backup.record_verification` (confirmation-gated,
+approver plan names job/schedule/snapshot/tier).
+Assessment only: no background daemon verifies anything
+on the schedule, and the history is unsigned local
+evidence, not a signed attestation.
 
 Honest limits / not yet:
 
-- **Local only.** No hosted/cloud backup service, no network
-  destinations, no compression. A snapshot folder alone is not
-  self-contained: move the whole `<job-id>/` folder including
-  `chunks/`, or export a `.crabbundle` (one snapshot, not
-  encrypted/compressed; signed when the snapshot carries a
+- **Local only.** No hosted/cloud backup service and no
+  network destinations. Leap-29 adds chunk-store compression:
+  chunk identity and manifests still name the SHA-256 and
+  length of the plain bytes, while a compressible chunk of at
+  least 1 KiB may be stored as a strictly smaller `CRABCK1`
+  container carrying an own pure-Rust LZ77 stream. Plain,
+  incompressible and sparse all-zero chunks stay plain; every
+  decode is length-bounded and hash-verified, and completion
+  output reports stored bytes and compression saving. Bundle
+  chunk records remain plain bytes (export decodes, import
+  re-compresses), so the bundle format did not change. A
+  pre-Leap-29 reader is expected to fail closed on a
+  compressed store chunk rather than restore wrong bytes;
+  that old-reader interop is still owed proof. A snapshot
+  folder alone is not self-contained: move the whole
+  `<job-id>/` folder including `chunks/`, or export a
+  `.crabbundle` (one snapshot, not encrypted and its chunk
+  records are not compressed; signed when the snapshot carries a
   Leap-23 sidecar, Leap-24 below; parent chain link stays a
   digest reference). Leap-25 wired the bundle GUI: a
   Bundle dialog (path field, Export latest snapshot /
@@ -150,7 +229,9 @@ Honest limits / not yet:
   file. Jobs-file schedule times remain UTC; local-time
   evaluation is a stated-zone rule engine (fixed/US/EU
   DST), not a tz database and not host-zone detection, and
-  due assessment still runs on the UTC template.
+  due assessment in the daemon tick still runs on the
+  UTC template (Leap-32 local due assessment is
+  evaluation only, above).
 - **Signed manifests (Leap-23; auto-sign Leap-25).** Ed25519
   `manifest.sig` sidecars (`src/signing.rs`, CLI
   `--sign-manifest <job>:<snapshot>` / `--sign-all-manifests
@@ -255,17 +336,26 @@ Honest limits / not yet:
   Manage dialog Shared store tab (plan migration/GC
   dry-runs with fingerprints + blockers, confirm bound to
   path/fingerprint/retire choice, retire toggle clears a
-  reviewed plan). Bus registration landed in Leap-26
-  (`plan_shared_store`/`plan_shared_gc` stateful plans,
-  `execute_shared_store`/`execute_shared_gc`
-  confirmation-gated, approver plan names jobs/store/
-  fingerprint/retire);
-  legacy unchunked bytes stay per-snapshot and never count
-  toward the saving. Chunk existence is trusted
-  by size at ingest; Verify re-hashes every chunk, which is
-  where store bit-rot is caught. Per-job GC execute is
-  CLI/GUI only, deliberately not an agent verb; shared GC
-  execute is CLI + agent (prune grant).
+  reviewed plan). Leap-29 wires the GUI and bus further:
+  a modal Shared chunk store dialog over every loaded job
+  (demo mode seeds two temp jobs) with two-step Plan/Confirm
+  migration, optional retire, and two-step Plan/Confirm GC;
+  changing the path or retire choice voids an armed
+  confirm, Enter only plans, and the dialog is opaque in
+  Light/Dark/Glass with en/es/de/fr chrome. Bus registration
+  landed in Leap-26 and again on the bos-next branch in
+  Leap-29 (`backup.plan_shared_store` / `execute_shared_store`
+  / `plan_shared_gc` / `execute_shared_gc`; plans sensitive
+  and stateful, executes destructive, confirmation-gated and
+  bound in approver text to jobs, store, fingerprint and
+  retire choice; catalog 746 -> 750 on that branch). Legacy
+  unchunked bytes stay per-snapshot and never count toward
+  the saving. Chunk presence at ingest is trusted by plain
+  size or by a well-formed compressed-container header;
+  Verify decodes and re-hashes every chunk, which is where
+  store bit-rot is caught. Per-job GC execute is CLI/GUI
+  only, deliberately not an agent verb; shared GC execute
+  is CLI + GUI + agent (prune grant on the agent path).
 - **Metadata limits.** Ownership and xattrs are not recorded;
   directory mtimes are not applied on Windows; hard-link
   detection is Unix-only; non-UTF-8 link targets and special
@@ -304,7 +394,9 @@ Honest limits / not yet:
   catalog verb plus `list_snapshots`/`history`/
   `service_plan`/`local_next_runs`/`verify_signatures`
   extras is registered in crabby-agent with real dispatch
-  (catalog pin test counts them).
+  (catalog pin test counts them); the bos-next branch
+  registers the four shared-store verbs above in Leap-29.
+  Live-host grant/confirmation proof for them is still owed.
 - **Case collisions (Leap-2).** Paths differing only by case,
   Windows reserved device names, and trailing-dot/space
   components are refused at scan and manifest parse, so a
@@ -316,3 +408,118 @@ Honest limits / not yet:
   (`apps/backup/`), accent and `.crabenc` association are
   proposals pending owner confirmation, signing/store steps
   need Roshan's approval. No outreach/distribution.
+
+- Leap-34 recovery kit is a plan/printable summary only:
+  it identifies a backup by key fingerprint and records
+  an escrow choice, but no escrow service is contacted,
+  split-share generation is not implemented, and the GUI
+  cannot do first recording (fingerprint entry is
+  CLI/agent so secret-shaped input stays out of the
+  window). Passphrase/key material is never handled here.
+
+- Leap-35 transfer windows record and assess a per-job
+  bandwidth/schedule policy (throttle, allowed hours,
+  metered/battery), but the daemon does not yet enforce
+  throttling or windows during a run, and metered/battery
+  state is caller-supplied, not detected from the OS.
+
+- Leap-36 stated-zone tick executes due jobs on local
+  wall-clock schedules (fixed/US/EU DST), but it is still
+  invoked by a host (CLI/GUI/agent), not an installed OS
+  service, and the zone must be stated by the caller —
+  the host zone is never guessed. Transfer-window
+  throttling is still not enforced during a run.
+- Leap-36 target health records and warns (stale,
+  capacity, reachability), but only local/removable
+  paths can be probed (metadata only); network targets
+  refuse checks because no probe backend exists, and
+  capacity/used figures are recorded values, not live
+  filesystem measurements.
+- Leap-37 job cloning/templates record reusable job
+  shapes (sources, destination, schedule, retention,
+  exclusion count, 0600) with clone/instantiate plans,
+  but instantiating is a plan only: it creates no job,
+  writes no jobs file and runs no backup. Templates are
+  recorded beside one job, not shared across machines.
+- Leap-38 backup set export/import records portable JSON
+  job definitions (0600 book) with strict validation and
+  a refuse/skip/rename conflict plan, but importing
+  records the set only: it creates no job, writes no jobs
+  file and runs no backup. Sets are recorded beside one
+  job; cross-machine transfer is the exported JSON text
+  itself (secrets excluded, secret fields refuse).
+
+- Leap-39 alternate-location restore remap and job
+  dependency/order graph are recorded plans (0600 books
+  beside one job): a remap plan restores, copies and
+  overwrites nothing and never probes the alternate
+  location, and the dependency graph is not enforced by
+  the daemon/service yet (order/critical-path are plans
+  over recorded estimates). Real restore execution and
+  scheduler enforcement remain owed.
+
+- Leap-40 job hooks and media rotation are recorded
+  plans (0600 books beside one job): hooks record
+  pre/post/on-failure program labels with env names only
+  (shell metacharacters and secret-shaped material
+  refuse) but nothing executes them and the daemon does
+  not run hooks yet; media rotation records pool facts
+  (capacity/state/last-used) and a next-media plan but
+  probes no drive and mounts/writes/ejects nothing.
+  Hook execution and media handling remain owed.
+
+- Leap-41 encryption audit is a recorded posture book
+  (0600 beside one job): algorithm/key-age/coverage/
+  verification facts with findings, score and a
+  remediation plan. No key material is accepted or
+  stored, no target is probed and nothing is
+  re-encrypted or rotated; enforcement and real
+  rotation remain owed daemon/service work.
+
+- Leap-42 restore-point tagging/pinning and job
+  priority/queue are recorded books (0600 beside one
+  job): tags/pins with a retention plan and priorities/
+  weights/queue states with a run-order plan. No
+  snapshot is pinned, expired or deleted and no
+  scheduler is touched; backend pinning/expiry and
+  queue execution remain owed daemon/service work.
+
+Leap-44 closed: job health scoring from recorded
+facts (success/failure days, 30-day outcomes,
+verify/drill age, target free space) with band,
+findings and worst-first attention plan in the health
+dialog, `--job-health` CLI and
+`backup.job_health_plan` + `backup.job_health_record`.
+Real outcome/verify/drill data sources remain owed;
+no job is run, verified or repaired by scoring.
+
+Leap-45 closed: restore-point comparison depth as a
+recorded comparison model over the existing snapshot
+diff and restore tags/pins (health-dialog section,
+CLI, agent verbs, 0600 sidecar). Counts are recorded
+facts; no snapshot is read, restored or deleted, and
+deriving the counts automatically from real manifests
+in the GUI remains open.
+
+Leap-46 closed: notification rules as a recorded
+per-job rule model (health-dialog section, CLI,
+agent verbs, 0600 sidecar). Channels are labels
+only; daemon dispatch/enforcement and real
+desktop/email/webhook delivery remain open and
+nothing is sent.
+
+Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). Refresh now derives match counts from real manifests (chief/1541-lane4): `--catalog-search <job-dir> --catalog-refresh` and agent `catalog_search_record` with spec `refresh` recompute every query against the job's snapshot manifests (files = matching file/symlink/empty-dir entries in the latest snapshot; snapshots = snapshots holding a match; jobs = this job's id/name; substring patterns, anchored glob when `*`/`?` present; snapshot/state updated, stale cleared, atomic, malformed manifest refuses). Manifests only: no file bytes are read and nothing is restored. GUI refresh button and cross-job catalog search remain open.
+
+Leap-48 retention/restore-point integrity (chief lane 4,
+2026-12-21): GFS/simple retention future-snapshot and
+duplicate/empty-id keep-wins fixes with seeded naive-model
+tests, schedule next_after fail-closed on invalid values,
+partial-snapshot list/discard (lock-held, explicit only --
+no daemon auto-discard, mtime age gate is forgeable) and
+catalog-consistency reporting, prune executor duplicate-id/
+mismatch refusal, restore non-empty-target conflict naming,
+KeepBoth reserved-destination renames, and chunk/legacy
+hash-verified restore preflight (corrupt/missing refuses
+before any write). GUI/CLI/agent surfaces for the partial
+and catalog reports are not wired yet; real Windows/macOS
+proof remains owed.

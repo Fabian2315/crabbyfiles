@@ -9,7 +9,7 @@ external dependencies, no telemetry):
   bullet/numbered lists with restart numbering, tables
   (header row, column weights), find/replace, undo/redo,
   plain-text and Markdown-subset import/export, and the own
-  line format `CRABDOC 1` (`.crabdoc`).
+  sealed line format `CRABDOC 2` (`.crabdoc`; legacy `CRABDOC 1` still read).
 - **Sheets**: sparse cells, formula lexer/parser/evaluator
   (refs, `$` refs, ranges, `+ - * / ^ % &`, comparisons,
   parentheses), functions SUM, AVERAGE/AVG, MIN, MAX, COUNT,
@@ -96,7 +96,7 @@ external dependencies, no telemetry):
   each), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
-  own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
+  sealed own format `CRABSHEET 2` (`.crabsheet`; legacy `CRABSHEET 1` still read), frozen panes +
   AutoFilter (Leap-16 model, Leap-17 completion: per-column
   checkbox values + include-blanks *or* comparison/custom
   criteria (`>100`, `>=20 and <30`, contains/begins/ends/
@@ -143,7 +143,7 @@ external dependencies, no telemetry):
   (text box, rect, rounded rect, ellipse, triangle, line,
   arrow, bar chart with data), z-order reorder, duplicate/
   move/delete slides, speaker notes, outline export, undo/
-  redo, own format `CRABDECK 1` (`.crabdeck`).
+  redo, sealed own format `CRABDECK 2` (`.crabdeck`; legacy `CRABDECK 1` still read).
 - **UI**: one window, app switcher + ribbon (File/Home/
   Insert/… tabs with grouped tools), Writer ruler + navigation
   + style gallery + computed page count/thumbnails/scrollbar
@@ -379,7 +379,9 @@ external dependencies, no telemetry):
   returns the target rectangle + empty/non-empty verdict and
   writes nothing, `confirm:true` materialises values into an
   existing sheet, overwrite refused whole; it is not a live
-  pivotTable). Still owed: XLSX/ODS pivotTable parts;
+  pivotTable; the same verb landed as Leap-32 on the
+  bos-next branch, below). Still owed: XLSX/ODS pivotTable
+  parts;
   calculated fields are a
   single value field (no extra calculated columns beside a
   plain aggregate, no calculated items), and date grouping
@@ -440,14 +442,54 @@ external dependencies, no telemetry):
   FLOOR.MATH/ISFORMULA/FORMULATEXT/CONCAT carry `_xlfn.` in
   .xlsx and strip back on import; MOD now takes the divisor's
   sign as in Excel). Writer gained table-of-contents
-  generation/insertion (no page numbers — no true pagination)
-  and document statistics (words/chars/sentences/reading and
+  generation/insertion and document statistics (words/chars/sentences/reading and
   speaking minutes). Slides gained deck-wide find/replace
   (shape text + notes, one undo step) and a presenter timing
   plan from notes word counts. Chunk-4 wired the GUI (Writer
   Contents/Stats ribbon, Slides Find/Replace prompts + Timing)
   and agent verbs writer.toc/stats/insert_toc,
-  slides.find/replace_all/timing; bus registration still owed;
+  slides.find/replace_all/timing. Leap-27 wires the GUI
+  further:
+  Writer Insert > Contents (one undo step, honest no-heading
+  no-op) and Review > Stats panel, Slides Show/Review >
+  Timing panel, and deck-wide Find/Replace prompts cycling
+  shape-text/notes hits. Leap-28 (chief/bos-next13) wires
+  agent/bus verbs for them: `office.writer_contents` /
+  `writer_insert_contents` (write, confirmation) /
+  `writer_stats` / `slides_timing` / `slides_replace_all`
+  (write, confirmation) plus the previously facade-only
+  `office.sheets_pivot`; reads are sensitive, writes are
+  confirmation-gated and audited, catalog pin measured on
+  the bos-next12 base (730 measured on base, stale 691 pin corrected, + 16 BOS verbs = 746).
+  Leap-29 adds deterministic model pagination for Writer:
+  US Letter, 1-inch margins, documented glyph-class width
+  estimates, greedy wrap, heading space/keep-with-next,
+  widow/orphan control and row-wise table splits. TOC
+  entries and navigation headings carry model page numbers;
+  inserted TOC lines use dot leaders and iterate to a fixed
+  point because the TOC itself shifts later headings. This
+  is explicitly not print/PDF pagination: real font metrics
+  and printer output are not modelled, and the inserted
+  TOC remains ordinary text refreshed by re-running
+  Contents. Leap-30 adds repeated table headers (a
+  splitting table reserves its header height on every
+  continuation page and never strands the header alone;
+  `repeat_header` persists in CRABDOC and imported header
+  rows repeat by default), live fields (Contents heading +
+  TOC field paragraph, page-number and page-count fields;
+  cached rendering in the runs, fixed-point refresh in
+  place via Insert > Live contents / Review > Refresh
+  fields, persisted field kind in CRABDOC), and a
+  print/PDF model (`src/print.rs`): Letter/A4/Legal page
+  setup with orientation/margins/header-footer templates,
+  a preview honesty surface (Review > Print/PDF modal,
+  paper cycling, Export PDF; CLI `--print-preview` /
+  `--export-pdf` for .crabdoc/.md/.txt) and a pure-Rust
+  PDF 1.4 writer (core Helvetica, no embedded fonts,
+  WinAnsi replacements counted before writing, repeated
+  headers drawn, fields print their cache). It is still
+  not print fidelity: no printer/spooler, no embedded
+  fonts, model line breaks.
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
@@ -468,8 +510,8 @@ external dependencies, no telemetry):
   colour scales/data bars/icon sets/time-period rules are
   reported as warnings, not approximated), and lint findings
   for low-contrast rule styles and rules matching nothing.
-  ODS conditional formatting landed in Leap-24 (below);
-  agent/bus verbs are still owed.
+  ODS conditional formatting landed in Leap-24 (below).
+  Leap-31 wires agent/bus CF/DV rules verbs (below).
 - **Leap-21 visual/time conditional formatting**: 2/3-stop
   colour scales (min/max/num/percent/percentile/formula
   CFVO thresholds, interpolated fill in priority cascade),
@@ -490,7 +532,7 @@ external dependencies, no telemetry):
   Data > Re-anchor, which now re-anchors them with dynamic
   filters; lint names unanchored rules). ODS visual rules
   landed in Leap-24 (below); icon glyphs are bucket
-  shapes, not Excel's artwork; agent/bus verbs still owed.
+  shapes, not Excel's artwork; agent/bus verbs landed in Leap-31 (below).
 
 - **Leap-23 data validation**: whole/decimal/date/time/
   text-length comparison rules (formula operands relative
@@ -518,8 +560,17 @@ external dependencies, no telemetry):
   fixed order / live range values, blanks skipped,
   case-insensitive dedup, bounded — and `dv_apply_choice`,
   exact listed spelling only, Stop rules honoured, one undo
-  step); the in-window picker rendering is still owed, as
-  are agent/bus verbs.
+  step). Leap-27 (chief/bos-next12) wires the in-window
+  picker: Data > Pick opens a modal list (current value
+  highlighted, Up/Down + Enter or click applies through
+  `dv_apply_choice`, Esc closes unchanged, honest refusal
+  with no list rule or an empty list, en/es/de/fr chrome,
+  Light/Dark/Glass). Leap-28 wires agent/bus
+  `office.sheets_dv_choices` (sensitive read, current value
+  + bounded choices, honest no-rule/empty refusal) and
+  `office.sheets_dv_apply_choice` (write + confirmation,
+  exact listed spelling only, Stop rules honoured, audited)
+  and localises the picker (current) marker en/es/de/fr.
 
 - **Leap-24 ODS conditional formatting + data validation**:
   `.ods` export writes standard `style:map` conditions
@@ -551,7 +602,7 @@ external dependencies, no telemetry):
   LibreOffice conversion dropped them, and CF/DV ranges
   past the materialisation cap keep their calcext/
   validation definition without per-cell references.
-  Agent/bus verbs still owed.
+  Agent/bus verbs landed in Leap-31 (below).
 
 - **Swoop-D regression + matrix family** (`src/regress.rs`):
   `LINEST` (multi-variable, `const`/`stats` five-row block:
@@ -681,6 +732,52 @@ external dependencies, no telemetry):
   reference support. Verification is unit tests only; not
   opened in real Excel/LibreOffice for this leap.
 
+- **Leap-31 CF/DV rules manager + agent/bus verbs**: Data >
+  Rules opens a modal manager over every conditional-
+  formatting and data-validation rule on the active sheet
+  (CF match counts, DV error style/blank policy and invalid
+  total, Up/Down + click selection, two-step Delete with
+  the exact rule named, one undo step, honest empty state,
+  en/es/de/fr, Light/Dark/Glass opaque modal). Agent/bus
+  verbs `office.sheets_cf_list` / `sheets_cf_apply` /
+  `sheets_cf_clear` / `sheets_dv_list` / `sheets_dv_apply`
+  / `sheets_dv_clear` use the same prompt spellings as the
+  GUI (reads sensitive, writes confirmation-gated and
+  audited, bounded rows with exact totals, clear-by-range
+  or whole sheet with honest 0). Bare `time:<period>` CF
+  specs refuse on the agent surface (no clock there; an
+  explicit `@YYYY-MM-DD` anchor is required), and DV apply
+  counts existing invalid cells without fixing them.
+
+- **Leap-32 pivot materialise agent/bus verb**:
+  `office.sheets_pivot_materialise` (write,
+  confirmation-gated, audited) builds the pivot with the
+  same range/spec spellings as the `sheets.pivot` read
+  verb and writes its values into an empty target
+  rectangle (`target_sheet` + `anchor`; the agent models
+  are a fixed sheet slice, so no new tab is created on
+  this surface — the GUI builder still opens a fresh
+  Pivot tab). A non-empty or source-overlapping target
+  refuses whole, the source sheet is never modified, the
+  range is capped at 1M cells, and the result is
+  materialised values, not a live pivotTable part
+  (XLSX/ODS pivotTable parts remain owed).
+
+- **Leap-33 chart analytics** (`src/chart.rs`):
+  trendlines (linear/log/exp/power/poly2/moving-average),
+  forecast, error bars (fixed/percent/std-dev/std-err)
+  and data labels over a sheet range from one shared
+  model behind the Sheets Data > Chart modal (drawn
+  bars/trendline/error caps, preset cycling, en/es/fr/de,
+  sheet never edited), CLI `--chart <file.csv|.crabsheet>
+  --range A1:B7 --spec '...'`, and bus
+  `office.sheets_chart` (sensitive read). Bounds refuse,
+  never clamp; non-numeric/empty value cells refuse with
+  the cell named. Analytics only: no editable chart part
+  is written to .xlsx/.ods/.pptx and no chart object is
+  stored in the sheet model; Excel/LibreOffice chart
+  interop remains owed.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the
@@ -743,9 +840,12 @@ What does **not** exist — no compatibility is claimed:
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
   check, no images, no headers/footers beyond the drawn hints,
-  no true pagination engine (page count/thumbnails are computed
-  from laid-out block heights, but pages do not break the text
-  flow), no print/PDF export, no track changes or comments.
+  no print-fidelity pagination (Leap-29 page count,
+  current page, thumbnails, navigation and TOC page
+  numbers come from the model pagination engine above,
+  Leap-30 adds the model print/PDF path described there,
+  while the editing canvas remains a scrolling block flow),
+  no track changes or comments.
   Find and Replace are wired (Ctrl+F / Ctrl+H, two-field
   replace-all prompt with match count, one undo step).
 - Sheets cross-sheet formulas landed in Leap-23 (below);
@@ -782,3 +882,131 @@ What does **not** exist — no compatibility is claimed:
 - Verification is VM/CI only: unit tests plus headless
   screenshot renders. Nothing here has been run on real
   Windows or macOS hardware.
+
+- Leap-34 mail merge is preview/plan only: no merged
+  documents are written, sent or printed, and there is no
+  address-book/contacts backend (CSV file or sheet rows
+  are the sources). Saved merge jobs store mapping +
+  labels only, never record values. Excel/Word mail-merge
+  interop (MERGEFIELD parts) is not implemented.
+
+- Leap-35 tracked changes are a local redline model:
+  accept/reject one/all/by author over insert/delete/
+  replace/format changes with a 0600 sidecar, but
+  Word/LibreOffice revision interop (w:ins/w:del,
+  tracked formatting runs, comments anchored to ranges)
+  is not implemented, and the GUI reviews a labelled
+  demo revision (real revisions arrive via CLI/agent).
+
+- Leap-36 what-if analysis is a local formula model
+  (scenarios, goal seek by bisection, data tables,
+  0600 sidecar): Excel/LibreOffice scenario, goal-seek
+  and data-table interop is not implemented, applying a
+  scenario writes model variable values only (not sheet
+  cells), and the GUI panel seeds a labelled demo model
+  (real models arrive via CLI/agent).
+
+- Leap-37 document inspector and external links manager
+  are recorded models (0600 sidecars): the importer does
+  not yet extract hidden metadata/comments/revisions or
+  link parts from OOXML/ODF packages, removing findings
+  or breaking/retargeting a link does not rewrite a
+  source file, and nothing is fetched to verify a link
+  target (updated links are stale). Excel/Word
+  inspector and link-part interop is not implemented;
+  the GUI panels seed labelled demo data (real findings
+  and links arrive via CLI/agent).
+
+- Leap-38 bibliography/citations and PDF export options
+  are recorded models (0600 sidecars): the importer does
+  not yet extract bibliography fields from OOXML/ODF
+  packages, citing rewrites no document file, and the
+  model PDF exporter writes core Helvetica only, so
+  tagged structure and embedded fonts are labelled plans,
+  never claimed as written. Password protection refuses
+  (no secret accepted). The GUI panels seed labelled demo
+  data (real sources/options arrive via CLI/agent).
+
+- Leap-39 table of figures + index and autocorrect/
+  autotext are recorded models (0600 sidecars): the
+  importer does not yet extract caption/index fields or
+  autocorrect entries from OOXML/ODF packages, inserting
+  records the plan in the model only (source file
+  unchanged, nothing scanned or paginated), and the
+  autocorrect preview edits no document and learns
+  nothing automatically. The GUI panels seed labelled
+  demo data (real captions/entries arrive via CLI/agent).
+
+- Leap-40 readability + writing goals and subtotals +
+  outline groups are recorded models (0600 sidecars):
+  readability analyses supplied text only (counts-only
+  snapshots, syllables are a labelled vowel-group
+  estimate, no document is scanned or edited, no
+  OOXML/ODF extraction) and subtotals compute over
+  recorded rows (no sheet cells are read, inserted,
+  hidden or rewritten; outline collapse is a model plan).
+  The GUI panels seed labelled demo data (real
+  text/rows arrive via CLI/agent).
+
+- Leap-41 defined-names manager, data consolidation and
+  slide handouts are recorded models (0600 sidecars):
+  the manager audits recorded names over the existing
+  sheet name model but rewrites no cells/formulas,
+  consolidation combines recorded rows and writes no
+  target cells, and handouts are a layout/page-plan
+  preview (nothing rendered, printed or exported; no
+  OOXML/ODF extraction for any of the three). The GUI
+  panels seed labelled demo data (real entries/rows/
+  slides arrive via CLI/agent). Slide master editing and
+  print titles remain open.
+
+- Leap-43 theme variants, conditional-format manager,
+  cross-references/bookmarks and slide animation/
+  triggers are recorded models (0600 sidecars): variants
+  audit missing slots/contrast over the existing styles
+  but render/export nothing, the CF manager orders and
+  previews recorded rules over supplied values but reads
+  or formats no cells, cross-references plan exact
+  insert text but leave the source unchanged, and
+  animation plans a preview timeline but plays/exports
+  nothing. The GUI panels seed labelled demo data (real
+  entries arrive via CLI/agent). OOXML/ODF interop for
+  all four remains open.
+
+- Leap-42 slide master editor and print titles are
+  recorded models (0600 sidecars): the master editor
+  audits recorded layouts/placeholders/theme over the
+  existing fixed export master but renders/changes/
+  exports nothing, and print titles record repeat
+  rows/columns, print area and page setup with a preview
+  page plan (nothing printed; per-page counts are a
+  stated estimate). The GUI panels seed labelled demo
+  data (real layouts/setup arrive via CLI/agent). OOXML/
+  ODF master and print-title interop remain open.
+
+Leap-44 closed: slide transitions, writer
+sections/headers-footers, footnote/endnote manager
+and document properties/custom fields as recorded
+editor models (GUI panels, CLI, agent verbs, 0600
+sidecars). Real OOXML/ODF interop for transitions,
+sections, notes and properties remains open; nothing
+is played, exported or written into files yet.
+
+Leap-45 closed: sheets DV manager depth, sheets
+external data connections and slides presenter view
+as recorded editor models over the Leap-22 DV rules,
+Writer external links and presenter drawing/timing
+estimate (GUI panels, CLI, agent verbs, 0600
+sidecars). Real workbook/deck interop remains open:
+no cell is read or changed, nothing is fetched or
+contacted, and nothing is played.
+
+Leap-46 closed: writer master document, slides
+custom shows and sheets sparklines manager as
+recorded editor models (fresh audit: all three were
+absent) with GUI panels, CLI, agent verbs and 0600
+sidecars. Real OOXML/ODF interop remains open: no
+subdocument is read/merged/expanded, nothing is
+played, and no cell is read or sparkline drawn.
+
+Leap-47 closed: sheets solver, writer text boxes, equations and sheets array formulas as recorded editor models (GUI panels, CLI, agent verbs, 0600 sidecars). Real interop remains open: nothing is solved, placed, typeset or evaluated.

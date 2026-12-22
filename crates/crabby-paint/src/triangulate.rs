@@ -57,10 +57,29 @@ pub struct Triangulation {
 }
 
 impl Triangulation {
+    /// Triangles a hand-built struct may smuggle in with
+    /// out-of-range or repeated indices are ignored by every
+    /// query below, never indexed blindly.
+    fn valid_triangles(&self) -> impl Iterator<Item = &Triangle> {
+        let n = self.points.len();
+        let points = &self.points;
+        self.triangles.iter().filter(move |t| {
+            t.a < n
+                && t.b < n
+                && t.c < n
+                && t.a != t.b
+                && t.b != t.c
+                && t.a != t.c
+                && [points[t.a], points[t.b], points[t.c]]
+                    .iter()
+                    .all(|p| p.0.is_finite() && p.1.is_finite())
+        })
+    }
+
     /// Unique undirected edges, sorted.
     pub fn edges(&self) -> Vec<(usize, usize)> {
         let mut edges: Vec<(usize, usize)> = Vec::new();
-        for t in &self.triangles {
+        for t in self.valid_triangles() {
             for (a, b) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
                 edges.push((a.min(b), a.max(b)));
             }
@@ -74,7 +93,7 @@ impl Triangulation {
     /// one triangle.
     pub fn hull_edges(&self) -> Vec<(usize, usize)> {
         let mut all: Vec<(usize, usize)> = Vec::new();
-        for t in &self.triangles {
+        for t in self.valid_triangles() {
             for (a, b) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
                 all.push((a.min(b), a.max(b)));
             }
@@ -116,7 +135,7 @@ impl Triangulation {
     /// `None` when there are no triangles.
     pub fn min_angle_degrees(&self) -> Option<f32> {
         let mut min = f32::INFINITY;
-        for t in &self.triangles {
+        for t in self.valid_triangles() {
             let pts = [self.points[t.a], self.points[t.b], self.points[t.c]];
             for i in 0..3 {
                 let p = pts[i];
@@ -139,8 +158,7 @@ impl Triangulation {
     /// Total area covered by the triangles (the convex hull
     /// area, for a valid triangulation).
     pub fn total_area(&self) -> f32 {
-        self.triangles
-            .iter()
+        self.valid_triangles()
             .map(|t| {
                 let (ax, ay) = self.points[t.a];
                 let (bx, by) = self.points[t.b];
@@ -306,20 +324,44 @@ pub fn voronoi_cells(tri: &Triangulation, bounds: (f32, f32, f32, f32)) -> Vec<V
     {
         return Vec::new();
     }
+    if tri.points.len() > MAX_TRIANGULATION_POINTS {
+        return Vec::new();
+    }
+    // Build adjacency once: neighbours(site) rebuilt and
+    // sorted the full edge list per site (billions of
+    // comparisons at the point cap, proof round 7).
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); tri.points.len()];
+    for (a, b) in tri.edges() {
+        adjacency[a].push(b);
+        adjacency[b].push(a);
+    }
     let mut cells = Vec::with_capacity(tri.points.len());
     for (site, &sp) in tri.points.iter().enumerate() {
+        if !sp.0.is_finite() || !sp.1.is_finite() {
+            cells.push(VoronoiCell {
+                site,
+                polygon: Vec::new(),
+                area: 0.0,
+            });
+            continue;
+        }
         let mut polygon = vec![
             (min_x, min_y),
             (max_x, min_y),
             (max_x, max_y),
             (min_x, max_y),
         ];
-        let mut rivals = tri.neighbours(site);
+        let mut rivals = adjacency[site].clone();
         if rivals.is_empty() {
             rivals = (0..tri.points.len()).filter(|&i| i != site).collect();
         }
         for rival in rivals {
-            let rp = tri.points[rival];
+            let Some(&rp) = tri.points.get(rival) else {
+                continue;
+            };
+            if !rp.0.is_finite() || !rp.1.is_finite() {
+                continue;
+            }
             // Keep the half-plane of points closer to sp than
             // rp: (p - midpoint) . (rp - sp) <= 0.
             let mid = ((sp.0 + rp.0) / 2.0, (sp.1 + rp.1) / 2.0);
@@ -379,10 +421,11 @@ pub fn sample_barycentric(tri: &Triangulation, values: &[f32], p: (f32, f32)) ->
     if values.len() != tri.points.len() {
         return None;
     }
-    for t in &tri.triangles {
+    for t in tri.valid_triangles() {
         if let Some(w) = barycentric(p, tri.points[t.a], tri.points[t.b], tri.points[t.c]) {
             if w.iter().all(|v| *v >= -1e-6) {
-                return Some(w[0] * values[t.a] + w[1] * values[t.b] + w[2] * values[t.c]);
+                let v = w[0] * values[t.a] + w[1] * values[t.b] + w[2] * values[t.c];
+                return if v.is_finite() { Some(v) } else { None };
             }
         }
     }
@@ -469,6 +512,8 @@ pub fn render_gradient_mesh(
         return None;
     }
     let channels = |px: u32| -> [f32; 4] {
+        // Alpha-0 stored RGB must not bleed into the mesh.
+        let px = if px >> 24 == 0 { 0 } else { px };
         [
             ((px >> 24) & 0xff) as f32,
             ((px >> 16) & 0xff) as f32,

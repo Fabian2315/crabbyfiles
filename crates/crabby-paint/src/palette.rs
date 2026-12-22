@@ -39,6 +39,19 @@ pub const MAX_PALETTE_NAME_CHARS: usize = 128;
 /// canvases are stride-sampled deterministically.
 const MAX_EXTRACT_SAMPLES: usize = 262_144;
 
+/// A palette swatch is opaque RGB. A fully transparent
+/// input has no colour to keep (its stored RGB is not a
+/// colour), so it canonicalises to opaque black instead
+/// of leaking hidden RGB as a swatch; semi-transparent
+/// inputs keep their RGB and become opaque.
+fn opaque_swatch(color: u32) -> u32 {
+    if color >> 24 == 0 {
+        0xff00_0000
+    } else {
+        color | 0xff00_0000
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub name: String,
@@ -48,7 +61,7 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(name: impl Into<String>, colors: Vec<u32>) -> Self {
-        let mut colors = colors;
+        let mut colors: Vec<u32> = colors.into_iter().map(opaque_swatch).collect();
         colors.truncate(MAX_PALETTE_COLORS);
         Self {
             name: sanitize_palette_name(&name.into()),
@@ -59,10 +72,11 @@ impl Palette {
     /// Nearest palette colour to `color` by redmean distance
     /// (alpha ignored), or `None` for an empty palette.
     pub fn nearest(&self, color: u32) -> Option<u32> {
+        let probe = opaque_swatch(color);
         self.colors
             .iter()
-            .min_by_key(|&&c| color_distance(color, c))
-            .copied()
+            .map(|&c| opaque_swatch(c))
+            .min_by_key(|&c| color_distance(probe, c))
     }
 
     /// Serialize as a GIMP palette. The name is sanitised
@@ -78,7 +92,10 @@ impl Palette {
             if name.is_empty() { "Untitled" } else { &name }
         ));
         out.push_str("Columns: 8\n#\n");
-        for &c in self.colors.iter().take(MAX_PALETTE_COLORS) {
+        for &raw in self.colors.iter().take(MAX_PALETTE_COLORS) {
+            // Hand-built palettes may bypass `new`; never
+            // export a transparent pixel's hidden RGB.
+            let c = opaque_swatch(raw);
             out.push_str(&format!(
                 "{:3} {:3} {:3}\t#{:02X}{:02X}{:02X}\n",
                 (c >> 16) & 0xff,
@@ -108,12 +125,15 @@ impl Palette {
                 text.len()
             ));
         }
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = text.lines().enumerate();
         let (_, first) = lines.next().ok_or("empty palette file")?;
         if first.trim() != "GIMP Palette" {
             return Err("not a GIMP palette (missing 'GIMP Palette' header)".to_string());
         }
         let mut name = String::new();
+        let mut seen_name = false;
+        let mut seen_columns = false;
         let mut colors: Vec<u32> = Vec::new();
         let mut seen_color = false;
         for (idx, raw) in lines {
@@ -124,10 +144,29 @@ impl Palette {
             }
             if !seen_color {
                 if let Some(rest) = line.strip_prefix("Name:") {
+                    if seen_name {
+                        return Err(format!("line {line_no}: duplicate Name header"));
+                    }
+                    seen_name = true;
                     name = sanitize_palette_name(rest.trim());
                     continue;
                 }
-                if line.starts_with("Columns:") {
+                if let Some(rest) = line.strip_prefix("Columns:") {
+                    if seen_columns {
+                        return Err(format!("line {line_no}: duplicate Columns header"));
+                    }
+                    seen_columns = true;
+                    // Columns is a count other tools lay out
+                    // by; a non-numeric/zero value is corrupt,
+                    // not a header to wave through.
+                    match rest.trim().parse::<u32>() {
+                        Ok(n) if (1..=1024).contains(&n) => {}
+                        _ => {
+                            return Err(format!(
+                                "line {line_no}: Columns is not a count in 1..=1024"
+                            ))
+                        }
+                    }
                     continue;
                 }
                 // Unknown header (e.g. from another editor):
@@ -357,7 +396,9 @@ pub fn extract_palette(canvas: &Canvas, max_colors: usize) -> Palette {
 impl Canvas {
     /// Reduce every pixel to its nearest palette colour,
     /// preserving each pixel's alpha; fully transparent
-    /// pixels are left exactly as they are. With `dither`,
+    /// pixels are canonicalised to `0` (their stored RGB
+    /// is not a colour and must not survive quantizing).
+    /// With `dither`,
     /// Floyd–Steinberg error diffusion spreads the
     /// quantization error to neighbours (in RGB; error is
     /// not diffused into or out of transparent pixels), so
@@ -381,6 +422,10 @@ impl Canvas {
                 let px = self.pixels[i];
                 let a = (px >> 24) & 0xff;
                 if a == 0 {
+                    if px != 0 {
+                        self.pixels[i] = 0;
+                        changed += 1;
+                    }
                     continue;
                 }
                 let mut rgb = [0f32; 3];
@@ -552,8 +597,8 @@ mod tests {
         let changed = q.quantize_to_palette(&bw, false);
         assert_eq!(q.pixels[0], BLACK);
         assert_eq!(q.pixels[1], 0x80ff_ffff, "alpha preserved");
-        assert_eq!(q.pixels[2], 0x00ff_0000, "transparent untouched");
-        assert_eq!(changed, 2);
+        assert_eq!(q.pixels[2], 0, "transparent canonicalised");
+        assert_eq!(changed, 3);
         // Empty palette is a no-op.
         let mut q2 = Canvas::new(2, 2, RED);
         assert_eq!(q2.quantize_to_palette(&Palette::new("e", vec![]), true), 0);

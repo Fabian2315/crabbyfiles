@@ -1011,7 +1011,7 @@ pub fn first_order_step22(tau_secs: f64, t_secs: f64) -> Option<f64> {
     if !positive22b(tau_secs, 1.0e12) || !nonnegative22b(t_secs, 1.0e12) {
         return None;
     }
-    ok22b(1.0 - (-t_secs / tau_secs).exp())
+    ok22b(-(-t_secs / tau_secs).exp_m1())
 }
 
 /// Time for a first-order step to reach a fraction of final
@@ -1264,11 +1264,16 @@ pub fn second_order_bandwidth_rad_s22(zeta: f64, wn_rad_s: f64) -> Option<f64> {
         return None;
     }
     let z2 = zeta * zeta;
-    let inner = 1.0 - 2.0 * z2 + (4.0 * z2 * z2 - 4.0 * z2 + 2.0).sqrt();
-    if inner < 0.0 {
+    // Rationalised: (sqrt(4z^4-4z^2+2) + 1 - 2z^2) times
+    // (sqrt(4z^4-4z^2+2) + 2z^2 - 1) equals 1, so the
+    // inner term is the reciprocal of the second factor.
+    // The direct form cancels to exactly 0 for large zeta
+    // (proof round 7: zeta=1e6 reported zero bandwidth).
+    let denom = (4.0 * z2 * z2 - 4.0 * z2 + 2.0).sqrt() + 2.0 * z2 - 1.0;
+    if !(denom > 0.0) {
         return None;
     }
-    ok22b(wn_rad_s * inner.sqrt())
+    ok22b(wn_rad_s / denom.sqrt())
 }
 
 /// Delay margin: extra pure delay a loop tolerates before

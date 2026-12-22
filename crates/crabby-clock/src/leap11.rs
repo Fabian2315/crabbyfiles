@@ -891,9 +891,13 @@ pub fn fairness_metrics(burdens: &[u64]) -> Option<FairnessMetrics> {
         return None;
     }
     let n = burdens.len() as f64;
+    // `total` saturates at u64::MAX (its field type), but
+    // mean/gini/jain are computed from the f64 sum so an
+    // equal huge distribution still reads as perfectly fair.
     let total: u64 = burdens.iter().fold(0u64, |a, b| a.saturating_add(*b));
-    let mean = total as f64 / n;
-    let (gini, jain) = if total == 0 {
+    let sum_f: f64 = burdens.iter().map(|b| *b as f64).sum();
+    let mean = sum_f / n;
+    let (gini, jain) = if sum_f == 0.0 {
         (0.0, 1.0)
     } else {
         let mut diff_sum = 0f64;
@@ -904,7 +908,7 @@ pub fn fairness_metrics(burdens: &[u64]) -> Option<FairnessMetrics> {
         }
         let gini = diff_sum / (2.0 * n * n * mean);
         let sq_sum: f64 = burdens.iter().map(|b| (*b as f64).powi(2)).sum();
-        let jain = (total as f64).powi(2) / (n * sq_sum);
+        let jain = sum_f.powi(2) / (n * sq_sum);
         (gini.clamp(0.0, 1.0), jain.clamp(0.0, 1.0))
     };
     Some(FairnessMetrics {
@@ -1058,7 +1062,12 @@ pub fn handoff_windows(
     for p in participants {
         // Local work start in UTC minutes, unwrapped.
         let start_utc = p.work_start_min as i64 - p.offset_min as i64;
-        let day_shift = start_utc.div_euclid(1440);
+        // The returned window starts at the wrapped UTC
+        // minute on `utc_weekday`; the local weekday there
+        // is shifted by the offset applied to that wrapped
+        // start (UTC+14 Monday 19:00 is Tuesday local).
+        let wrapped = start_utc.rem_euclid(1440);
+        let day_shift = (wrapped + p.offset_min as i64).div_euclid(1440);
         let local_weekday = (utc_weekday as i64 + day_shift).rem_euclid(7) as usize;
         if p.weekend[local_weekday] {
             out.push(None);
@@ -1629,8 +1638,11 @@ impl FocusProtocol {
     /// breaks and the closing long break.
     pub fn set_wall_min(&self) -> u32 {
         self.set_focus_min()
-            + self.short_break_min * self.cycles_before_long.saturating_sub(1)
-            + self.long_break_min
+            .saturating_add(
+                self.short_break_min
+                    .saturating_mul(self.cycles_before_long.saturating_sub(1)),
+            )
+            .saturating_add(self.long_break_min)
     }
 }
 
@@ -2488,10 +2500,18 @@ pub fn temporal_hours(sunrise_min: f64, sunset_min: f64) -> Option<TemporalHours
 }
 
 impl TemporalHours {
+    fn is_valid(&self) -> bool {
+        finite_in(self.sunrise_min, 0.0, 1440.0)
+            && finite_in(self.sunset_min, 0.0, 2880.0)
+            && finite_in(self.day_hour_min, f64::MIN_POSITIVE, 1440.0)
+            && finite_in(self.night_hour_min, f64::MIN_POSITIVE, 1440.0)
+            && (self.day_hour_min * 12.0 + self.night_hour_min * 12.0 - 1440.0).abs() <= 1e-6
+    }
+
     /// Which temporal hour a minute of day falls in:
     /// `(is_day, hour 1..=12, fraction through the hour)`.
     pub fn hour_at(&self, minute_of_day: f64) -> Option<(bool, u32, f64)> {
-        if !finite_in(minute_of_day, 0.0, 1440.0) {
+        if !self.is_valid() || !finite_in(minute_of_day, 0.0, 1440.0) {
             return None;
         }
         // Minutes since sunrise, unwrapped.
@@ -2518,7 +2538,7 @@ impl TemporalHours {
     /// hour: day hours 1..=12 from sunrise, night hours
     /// 1..=12 from sunset.
     pub fn hour_start(&self, is_day: bool, hour: u32) -> Option<f64> {
-        if !(1..=12).contains(&hour) {
+        if !self.is_valid() || !(1..=12).contains(&hour) {
             return None;
         }
         Some(if is_day {
@@ -2604,6 +2624,9 @@ pub fn planetary_ruler_at(
     sunset_min: f64,
     minute_of_day: f64,
 ) -> Option<&'static str> {
+    if weekday > 6 {
+        return None;
+    }
     let temporal = temporal_hours(sunrise_min, sunset_min)?;
     let (is_day, hour, _) = temporal.hour_at(minute_of_day)?;
     // Before sunrise, the night hours belong to the

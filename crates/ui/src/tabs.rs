@@ -11,7 +11,7 @@ fn clean_title(title: impl Into<String>) -> String {
     let raw = title.into();
     let mut out: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
         .take(MAX_TAB_TITLE_CHARS)
         .collect();
     if out.trim().is_empty() {
@@ -82,8 +82,10 @@ impl TabBar {
             title: clean_title(title),
             pinned: false,
         };
+        // New tabs are unpinned: never insert inside the pinned
+        // group even when the active tab is pinned.
         let insert = match self.active_index() {
-            Some(i) => i + 1,
+            Some(i) => (i + 1).max(self.pinned_count()),
             None => self.tabs.len(),
         };
         self.tabs.insert(insert, tab);
@@ -389,5 +391,36 @@ mod tests {
             b.open("t");
         }
         assert_eq!(b.len(), MAX_TABS);
+    }
+    #[test]
+    fn proof62_open_after_pinned_keeps_pinned_first_and_format_chars_stripped() {
+        let mut b = TabBar::new();
+        let a = b.open("A");
+        let c = b.open("C");
+        b.set_pinned(a, true);
+        b.activate(a);
+        let d = b.open("Safe\u{202e}evil\u{200b}");
+        // New unpinned tab must not land inside/before unpinned group boundary:
+        // pinned group is exactly the leading pinned tabs, D after pinned zone.
+        assert_eq!(b.tabs()[0].id, a);
+        assert!(b.tabs()[1..].iter().all(|t| !t.pinned));
+        assert_eq!(
+            b.tabs().iter().find(|t| t.id == d).unwrap().title,
+            "Safeevil"
+        );
+        let _ = c;
+    }
+    #[test]
+    fn proof85_open_after_pinned_keeps_pinned_group_first() {
+        let mut bar = TabBar::new();
+        let a = bar.open("A");
+        let b = bar.open("B");
+        assert!(bar.set_pinned(a, true));
+        assert!(bar.set_pinned(b, true));
+        assert!(bar.activate(a));
+        let c = bar.open("C");
+        assert_eq!(bar.pinned_count(), 2);
+        assert_eq!(bar.tabs()[2].id, c);
+        assert!(!bar.tabs()[2].pinned);
     }
 }

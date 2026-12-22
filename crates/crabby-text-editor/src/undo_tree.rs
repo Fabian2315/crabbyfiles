@@ -74,6 +74,29 @@ pub struct UndoTree {
     current: NodeId,
     root_text: String,
     current_text: String,
+    /// Escaped stored-delta accounting, capped at
+    /// MAX_SERIALIZED_BYTES so a legitimately built tree
+    /// always round-trips through serialize/deserialize and
+    /// aggregate memory stays bounded (per-node caps alone
+    /// allowed ~800 GB of retained deltas).
+    stored_bytes: usize,
+}
+
+fn escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| {
+            if matches!(b, b'\\' | b'\t' | b'\n' | b'\r') {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn node_cost(label: &str, removed: &str, inserted: &str) -> usize {
+    // 64 covers the serialised line's fixed fields/numbers.
+    64 + escaped_len(label) + escaped_len(removed) + escaped_len(inserted)
 }
 
 impl UndoTree {
@@ -95,9 +118,20 @@ impl UndoTree {
                 depth: 0,
             }],
             current: ROOT,
+            stored_bytes: 64 + escaped_len(initial_text) + node_cost("initial", "", ""),
             root_text: initial_text.to_string(),
             current_text: initial_text.to_string(),
         })
+    }
+
+    fn recompute_stored(&mut self) {
+        self.stored_bytes = 64
+            + escaped_len(&self.root_text)
+            + self
+                .nodes
+                .iter()
+                .map(|n| node_cost(&n.label, &n.removed, &n.inserted))
+                .sum::<usize>();
     }
 
     pub fn current(&self) -> NodeId {
@@ -156,6 +190,11 @@ impl UndoTree {
         if new_len > MAX_TEXT_BYTES {
             return Err("resulting text exceeds cap".to_string());
         }
+        let label: String = label.chars().take(MAX_LABEL_CHARS).collect();
+        let cost = node_cost(&label, removed, inserted);
+        if self.stored_bytes.saturating_add(cost) > MAX_SERIALIZED_BYTES {
+            return Err("history stored-delta cap reached; prune or squash first".to_string());
+        }
         let id = self.nodes.len();
         let depth = self.nodes[self.current].depth.saturating_add(1);
         self.nodes.push(HistoryNode {
@@ -163,13 +202,14 @@ impl UndoTree {
             parent: Some(self.current),
             children: Vec::new(),
             preferred_child: None,
-            label: label.chars().take(MAX_LABEL_CHARS).collect(),
+            label,
             timestamp: now,
             pos,
             removed: removed.to_string(),
             inserted: inserted.to_string(),
             depth,
         });
+        self.stored_bytes += cost;
         let parent = self.current;
         self.nodes[parent].children.push(id);
         self.nodes[parent].preferred_child = Some(id);
@@ -535,6 +575,7 @@ impl UndoTree {
         let removed_count = self.nodes.len() - new_nodes.len();
         self.current = remap[self.current];
         self.nodes = new_nodes;
+        self.recompute_stored();
         // Preferred child along the current branch.
         let branch = self.current_branch();
         for w in branch.windows(2) {
@@ -626,6 +667,7 @@ impl UndoTree {
         let count = self.nodes.len() - new_nodes.len();
         self.current = remap[self.current];
         self.nodes = new_nodes;
+        self.recompute_stored();
         Ok(count)
     }
 
@@ -782,7 +824,9 @@ impl UndoTree {
             current: ROOT,
             root_text,
             current_text: String::new(),
+            stored_bytes: 0,
         };
+        tree.recompute_stored();
         tree.current_text = tree.text_at(ROOT)?;
         tree.goto(current)?;
         Ok(tree)
@@ -1194,5 +1238,30 @@ mod tests {
             assert!(t.redo().unwrap());
         }
         assert_eq!(t.text(), expected);
+    }
+    #[test]
+    fn proof4_aggregate_delta_cap_round_trips() {
+        // Alternating full-text commits must hit an aggregate
+        // stored-delta cap (refused whole), and whatever tree
+        // was built must serialise within the deserialize cap.
+        let big_a = "a".repeat(MAX_TEXT_BYTES);
+        let big_b = "b".repeat(MAX_TEXT_BYTES);
+        let mut t = UndoTree::new(&big_a, 0).unwrap();
+        let mut refused = false;
+        for i in 0..10 {
+            let (from, to) = if i % 2 == 0 {
+                (&big_a, &big_b)
+            } else {
+                (&big_b, &big_a)
+            };
+            if t.commit(0, from, to, "swap", i).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "aggregate delta cap never refused");
+        let data = t.serialize();
+        assert!(data.len() <= MAX_SERIALIZED_BYTES, "{}", data.len());
+        assert!(UndoTree::deserialize(&data).is_ok());
     }
 }

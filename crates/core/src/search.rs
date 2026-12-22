@@ -231,12 +231,12 @@ pub struct Query {
 
 fn parse_size_value(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
-    let (digits, mult): (&str, u64) = if let Some(d) = s.strip_suffix("tb") {
-        (d, 1024u64.pow(4))
+    let (digits, mult): (&str, u128) = if let Some(d) = s.strip_suffix("tb") {
+        (d, 1024u128.pow(4))
     } else if let Some(d) = s.strip_suffix("gb") {
-        (d, 1024u64.pow(3))
+        (d, 1024u128.pow(3))
     } else if let Some(d) = s.strip_suffix("mb") {
-        (d, 1024u64.pow(2))
+        (d, 1024u128.pow(2))
     } else if let Some(d) = s.strip_suffix("kb") {
         (d, 1024)
     } else if let Some(d) = s.strip_suffix('b') {
@@ -244,11 +244,31 @@ fn parse_size_value(s: &str) -> Option<u64> {
     } else {
         (s.as_str(), 1)
     };
-    let value: f64 = digits.parse().ok()?;
-    if value < 0.0 {
+    // Documented decimal form only. A float parse accepts
+    // "inf"/"nan"/scientific notation and the `as u64` cast then
+    // saturates them to u64::MAX / 0 — an invalid operator must
+    // match nothing, never silently become an extreme bound.
+    let (int_part, frac_part) = match digits.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (digits, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.len() > 18
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || (digits.contains('.') && frac_part.is_empty())
+    {
         return None;
     }
-    Some((value * mult as f64) as u64)
+    let int_value: u128 = int_part.parse().ok()?;
+    let mut bytes = int_value.checked_mul(mult)?;
+    if !frac_part.is_empty() {
+        let frac_value: u128 = frac_part.parse().ok()?;
+        let denom = 10u128.pow(frac_part.len() as u32);
+        // Truncate the fractional byte, as the old float cast did.
+        bytes = bytes.checked_add(frac_value * mult / denom)?;
+    }
+    u64::try_from(bytes).ok()
 }
 
 fn parse_size_filter(s: &str) -> Option<SizeFilter> {
@@ -274,10 +294,10 @@ fn parse_size_filter(s: &str) -> Option<SizeFilter> {
 }
 
 fn is_date(s: &str) -> bool {
-    s.len() == 10
-        && s.as_bytes().get(4) == Some(&b'-')
-        && s.as_bytes().get(7) == Some(&b'-')
-        && s.chars().all(|c| c.is_ascii_digit() || c == '-')
+    // A real calendar date, not just the YYYY-MM-DD shape:
+    // 2026-02-30 / 2026-99-99 must not become lexicographic
+    // bounds that quietly match the wrong window.
+    crate::grouping::parse_date(s).is_some()
 }
 
 fn parse_date_filter(s: &str) -> Option<DateFilter> {
@@ -311,11 +331,19 @@ fn parse_date_filter(s: &str) -> Option<DateFilter> {
     }
     // `7d` = within 7 days, `>30d` = older than 30 days,
     // `<7d` = within 7 days (same as bare `7d`).
-    if let Some(days) = s
-        .strip_suffix('d')
-        .and_then(|v| v.trim_start_matches(['>', '<']).parse::<i64>().ok())
-        .filter(|d| (0..=36_500).contains(d))
-    {
+    let relative_days = s.strip_suffix('d').and_then(|v| {
+        // At most one leading '>' or '<', then canonical digits:
+        // ">>7d" / "><7d" / "+7d" are malformed, not 7 days.
+        let digits = v.strip_prefix(['>', '<']).unwrap_or(v);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits
+            .parse::<i64>()
+            .ok()
+            .filter(|d| (0..=36_500).contains(d))
+    });
+    if let Some(days) = relative_days {
         let cutoff = format_date_utc(now_unix() - days * 86_400);
         return Some(if s.starts_with('>') {
             DateFilter::Before(cutoff)
@@ -385,17 +413,22 @@ fn parse_term(raw: &str) -> Option<Term> {
         ));
     }
     if let Some(size) = lower.strip_prefix("size:") {
-        if let Some(filter) = parse_size_filter(size) {
-            return Some(Term::Size(filter));
-        }
+        // Recognised operator, invalid value: match nothing
+        // rather than falling back to a substring search for the
+        // raw token (which widens the query silently).
+        return Some(match parse_size_filter(size) {
+            Some(filter) => Term::Size(filter),
+            None => Term::Never,
+        });
     }
     if let Some(dm) = lower
         .strip_prefix("dm:")
         .or_else(|| lower.strip_prefix("modified:"))
     {
-        if let Some(filter) = parse_date_filter(dm) {
-            return Some(Term::Modified(filter));
-        }
+        return Some(match parse_date_filter(dm) {
+            Some(filter) => Term::Modified(filter),
+            None => Term::Never,
+        });
     }
     if let Some(path) = lower.strip_prefix("path:") {
         let path = path.trim_matches('"').replace('\\', "/");
@@ -1329,6 +1362,38 @@ mod tests {
             "needle in a haystack"
         );
         assert!(make_snippet("nothing here", &query.content_phrases()).is_none());
+    }
+
+    #[test]
+    fn proof68_search_operator_hostile() {
+        // Non-finite / overflowing sizes are invalid operators
+        // (match nothing), never 0 or u64::MAX.
+        assert_eq!(parse_size_value("inf"), None);
+        assert_eq!(parse_size_value("nan"), None);
+        assert_eq!(parse_size_value("1e999kb"), None);
+        assert_eq!(parse_size_value("99999999999999999999tb"), None);
+        assert_eq!(parse_size_value("+5kb"), None);
+        assert_eq!(parse_size_value("1e3kb"), None);
+        // Impossible calendar dates are not date filters.
+        assert_eq!(parse_date_filter("2026-02-30"), None);
+        assert_eq!(parse_date_filter("2026-99-99"), None);
+        assert_eq!(parse_date_filter("0000-00-00"), None);
+        assert_eq!(parse_date_filter(">>7d"), None);
+        assert_eq!(parse_date_filter("><7d"), None);
+        assert_eq!(parse_date_filter("+7d"), None);
+        // Recognised operator with invalid value matches nothing
+        // (Term::Never), not a substring search for the raw token.
+        let entry = IndexEntry {
+            name: "size:garbage dm:2026-99-99".into(),
+            path: PathBuf::from("/tmp/size:garbage"),
+            is_dir: false,
+            size: 0,
+            modified_unix: now_unix(),
+            extension: String::new(),
+        };
+        assert!(!parse_query("size:garbage").matches(&entry));
+        assert!(!parse_query("size:nan").matches(&entry));
+        assert!(!parse_query("dm:2026-99-99").matches(&entry));
     }
 
     #[test]

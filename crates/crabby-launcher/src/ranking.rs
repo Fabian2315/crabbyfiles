@@ -94,10 +94,10 @@ pub fn fuzzy_subsequence_score(token: &str, text: &str) -> Option<i32> {
 /// ("Task Manager" -> "tm", "Disk Management" -> "dm"). Hyphens and
 /// other separators split words too.
 pub fn acronym(name: &str) -> String {
-    name.split(|c: char| !c.is_alphanumeric())
+    name.split(|c: char| !c.is_alphanumeric() || crate::is_format_spoof(c))
         .filter(|w| !w.is_empty())
         .filter_map(|w| w.chars().next())
-        .map(|c| c.to_ascii_lowercase())
+        .flat_map(|c| c.to_lowercase())
         .collect()
 }
 
@@ -243,5 +243,16 @@ mod tests {
         assert!(!within_one_edit("cl", "clock")); // too short to correct
         assert!(!within_one_edit("banana", "clock"));
         assert!(!within_one_edit("clocksx", "clock")); // two edits
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_acronym_unicode_lowercase() {
+        assert_eq!(acronym("Éditeur Photo"), "ép");
+        assert_eq!(acronym("Ärger Übung"), "äü");
     }
 }

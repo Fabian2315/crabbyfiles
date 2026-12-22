@@ -158,6 +158,12 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -1282,8 +1288,14 @@ impl GaussianMixture {
         max + terms.iter().sum::<f64>().ln()
     }
 
-    /// Most likely component index for a colour.
-    pub fn assign(&self, colour: [f64; 3]) -> usize {
+    /// Most likely component index for a colour, or
+    /// `None` for an empty mixture / non-finite colour
+    /// (returning 0 was indistinguishable from a real
+    /// assignment to component 0).
+    pub fn assign(&self, colour: [f64; 3]) -> Option<usize> {
+        if self.components.is_empty() || colour.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
         let mut best = 0usize;
         let mut best_ll = f64::NEG_INFINITY;
         for (i, c) in self.components.iter().enumerate() {
@@ -1293,7 +1305,11 @@ impl GaussianMixture {
                 best = i;
             }
         }
-        best
+        if best_ll.is_finite() {
+            Some(best)
+        } else {
+            None
+        }
     }
 }
 
@@ -1622,7 +1638,11 @@ impl GrabCutResult {
             .pixels
             .iter()
             .zip(self.foreground.iter())
-            .map(|(&p, &fg)| if fg { p | 0xFF00_0000 } else { p & 0x00FF_FFFF })
+            // Foreground keeps its own alpha (forcing
+            // opaque manufactured colour from alpha-0
+            // stored RGB); background is canonical
+            // transparent, not stored RGB under alpha 0.
+            .map(|(&p, &fg)| if fg && p >> 24 != 0 { p } else { 0 })
             .collect();
         Canvas::from_pixels(self.width, self.height, pixels)
     }
@@ -2473,10 +2493,18 @@ pub fn reprojection_error(h: &HomographyMatrix, pairs: &[((f64, f64), (f64, f64)
     }
     let mut sum = 0.0;
     for &(src, dst) in pairs {
+        if ![src.0, src.1, dst.0, dst.1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let (u, v) = h.apply(src.0, src.1)?;
         sum += ((u - dst.0).powi(2) + (v - dst.1).powi(2)).sqrt();
     }
-    Some(sum / pairs.len() as f64)
+    let mean = sum / pairs.len() as f64;
+    if mean.is_finite() {
+        Some(mean)
+    } else {
+        None
+    }
 }
 
 /// RANSAC homography result.
@@ -3686,8 +3714,8 @@ mod tests {
         }
         let gmm = fit_gmm(&colours, 2, 30).unwrap();
         assert_eq!(gmm.components.len(), 2);
-        let red = gmm.assign([0.9, 0.1, 0.1]);
-        let blue = gmm.assign([0.1, 0.1, 0.9]);
+        let red = gmm.assign([0.9, 0.1, 0.1]).unwrap();
+        let blue = gmm.assign([0.1, 0.1, 0.9]).unwrap();
         assert_ne!(red, blue);
         assert!(gmm.log_probability([0.9, 0.1, 0.1]) > gmm.log_probability([0.5, 0.5, 0.5]));
         assert!(fit_gmm(&[], 2, 10).is_none());

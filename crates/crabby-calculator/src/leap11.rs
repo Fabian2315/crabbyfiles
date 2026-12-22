@@ -641,7 +641,11 @@ pub fn availability(mtbf: f64, mttr: f64) -> Option<f64> {
     if positive(mtbf).is_none() || !mttr.is_finite() || mttr < 0.0 {
         return None;
     }
-    prob(mtbf / (mtbf + mttr))
+    // Divide through by the larger term first: mtbf + mttr
+    // overflows for equal huge values (availability read 0
+    // instead of 1/2).
+    let scale = mtbf.max(mttr);
+    prob((mtbf / scale) / (mtbf / scale + mttr / scale))
 }
 
 /// Constant failure rate implied by an MTBF: 1/MTBF.
@@ -1020,6 +1024,12 @@ pub fn in_core(values: &[f64], players: usize, allocation: &[f64]) -> Option<boo
         return None;
     }
     let total: f64 = allocation.iter().sum();
+    // An overflowed total is not efficient: with total = inf
+    // the tolerance below also overflowed and `inf > inf`
+    // certified any huge allocation as in-core.
+    if !total.is_finite() {
+        return Some(false);
+    }
     if (total - values[(1usize << players) - 1]).abs() > 1e-9 * (1.0 + total.abs()) {
         return Some(false);
     }
@@ -1035,11 +1045,25 @@ pub fn in_core(values: &[f64], players: usize, allocation: &[f64]) -> Option<boo
     Some(true)
 }
 
+/// Coalition values divided by their max magnitude (the
+/// convexity/superadditivity comparisons are homogeneous).
+fn scaled_coalition_values(values: &[f64]) -> Vec<f64> {
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return values.to_vec();
+    }
+    values.iter().map(|v| v / scale).collect()
+}
+
 /// Whether a TU game is convex (supermodular): marginal
 /// contributions grow with the coalition. Convex games have
 /// non-empty cores containing the Shapley value.
 pub fn is_convex_game(values: &[f64], players: usize) -> Option<bool> {
     check_coalition_values(values, players)?;
+    // Scale first: lhs and the tolerance both overflowed to
+    // inf at 1e308 values, and inf > inf is false, certifying
+    // a non-convex game as convex.
+    let values = &scaled_coalition_values(values);
     for s in 0..(1usize << players) {
         for t in 0..(1usize << players) {
             let lhs = values[s] + values[t];
@@ -1056,6 +1080,7 @@ pub fn is_convex_game(values: &[f64], players: usize) -> Option<bool> {
 /// do at least as well merged.
 pub fn is_superadditive_game(values: &[f64], players: usize) -> Option<bool> {
     check_coalition_values(values, players)?;
+    let values = &scaled_coalition_values(values);
     for s in 0..(1usize << players) {
         for t in 0..(1usize << players) {
             if s & t == 0 {
@@ -1383,7 +1408,12 @@ pub fn is_spd(a: &[Vec<f64>]) -> Option<bool> {
     }
     for i in 0..rows {
         for j in i + 1..cols {
-            if (a[i][j] - a[j][i]).abs() > 1e-10 * (1.0 + a[i][j].abs() + a[j][i].abs()) {
+            // Scale before comparing: at extreme magnitudes
+            // both the diff and the tolerance overflowed to
+            // inf and gross asymmetry certified as SPD.
+            let (x, y) = (a[i][j], a[j][i]);
+            let s = x.abs().max(y.abs()).max(1.0);
+            if (x / s - y / s).abs() > 1e-10 * (1.0 / s + x.abs() / s + y.abs() / s) {
                 return Some(false);
             }
         }
@@ -1768,12 +1798,44 @@ impl CsrMatrix {
         self.values.len()
     }
 
+    /// Structural validity, re-checked by every accessor:
+    /// fields are pub, so a struct literal (or mutation) can
+    /// bypass `new`'s invariants and must not panic indexers.
+    fn is_valid(&self) -> bool {
+        if self.rows == 0
+            || self.cols == 0
+            || self.rows > MAX_ITER_DIM * 16
+            || self.cols > MAX_ITER_DIM * 16
+            || self.row_ptr.len() != self.rows + 1
+            || self.col_idx.len() != self.values.len()
+            || self.values.len() > MAX_SOLVER_WORK as usize
+            || self.row_ptr[0] != 0
+            || self.row_ptr[self.rows] != self.values.len()
+        {
+            return false;
+        }
+        (0..self.rows).all(|i| {
+            self.row_ptr[i] <= self.row_ptr[i + 1]
+                && (self.row_ptr[i]..self.row_ptr[i + 1]).all(|k| {
+                    self.col_idx[k] < self.cols
+                        && self.values[k].is_finite()
+                        && (k == self.row_ptr[i] || self.col_idx[k - 1] < self.col_idx[k])
+                })
+        })
+    }
+
     /// Sparsity density nnz / (rows·cols) in [0, 1].
     pub fn density(&self) -> f64 {
+        if !self.is_valid() {
+            return 0.0;
+        }
         self.values.len() as f64 / (self.rows as f64 * self.cols as f64)
     }
 
     pub fn to_dense(&self) -> Vec<Vec<f64>> {
+        if !self.is_valid() {
+            return Vec::new();
+        }
         let mut out = vec![vec![0.0; self.cols]; self.rows];
         for i in 0..self.rows {
             for k in self.row_ptr[i]..self.row_ptr[i + 1] {
@@ -1784,7 +1846,7 @@ impl CsrMatrix {
     }
 
     pub fn matvec(&self, x: &[f64]) -> Option<Vec<f64>> {
-        if x.len() != self.cols || x.iter().any(|v| !v.is_finite()) {
+        if !self.is_valid() || x.len() != self.cols || x.iter().any(|v| !v.is_finite()) {
             return None;
         }
         let mut out = Vec::with_capacity(self.rows);
@@ -1800,6 +1862,9 @@ impl CsrMatrix {
 
     /// Transpose, via counting sort on column indices.
     pub fn transpose(&self) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
         let mut row_ptr = vec![0usize; self.cols + 1];
         for &j in &self.col_idx {
             row_ptr[j + 1] += 1;
@@ -1825,7 +1890,7 @@ impl CsrMatrix {
     /// Diagonal entries (0 where structurally absent); square
     /// matrices only.
     pub fn diagonal(&self) -> Option<Vec<f64>> {
-        if self.rows != self.cols {
+        if !self.is_valid() || self.rows != self.cols {
             return None;
         }
         let mut out = vec![0.0; self.rows];
@@ -1841,7 +1906,7 @@ impl CsrMatrix {
 
     /// Entry lookup (binary search within the row).
     pub fn get(&self, i: usize, j: usize) -> Option<f64> {
-        if i >= self.rows || j >= self.cols {
+        if !self.is_valid() || i >= self.rows || j >= self.cols {
             return None;
         }
         let (lo, hi) = (self.row_ptr[i], self.row_ptr[i + 1]);
@@ -2137,7 +2202,9 @@ impl TransferFunction {
         if self.system_type() != 1 {
             return None;
         }
-        let d = self.den[self.den.len() - 2];
+        // den = [0] (struct literal) is type 1 with no s
+        // coefficient; len - 2 underflowed.
+        let d = *self.den.get(self.den.len().checked_sub(2)?)?;
         if d == 0.0 {
             return None;
         }
@@ -2504,7 +2571,17 @@ impl PidController {
     /// One control step toward `setpoint` given the measured
     /// `process_value`; returns the clamped output.
     pub fn step(&mut self, setpoint: f64, process_value: f64) -> Option<f64> {
-        if !setpoint.is_finite() || !process_value.is_finite() {
+        // Fields are pub and may have been mutated past the
+        // constructor's invariants (inverted limits panicked
+        // in clamp, dt = 0 divided by zero).
+        if !setpoint.is_finite()
+            || !process_value.is_finite()
+            || [self.kp, self.ki, self.kd].iter().any(|v| !v.is_finite())
+            || positive(self.dt).is_none()
+            || !self.out_min.is_finite()
+            || !self.out_max.is_finite()
+            || self.out_min > self.out_max
+        {
             return None;
         }
         let error = fin(setpoint - process_value)?;

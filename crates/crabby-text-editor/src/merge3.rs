@@ -477,7 +477,11 @@ pub fn merge3(
     };
     stats.output_lines = out.len();
     let mut text = out.join("\n");
-    if trailing && !text.is_empty() {
+    // Key on out, not text: a single empty line joins to ""
+    // but its trailing newline is the whole content — gating
+    // on !text.is_empty() silently dropped that blank line
+    // while still reporting a clean merge.
+    if trailing && !out.is_empty() {
         text.push('\n');
     }
     Ok(MergeOutcome {
@@ -713,5 +717,16 @@ mod tests {
         assert!(r.clean);
         assert_eq!(r.clean_regions, 2);
         assert_eq!(r.output_lines, 2);
+    }
+    #[test]
+    fn proof3_single_blank_line_not_lost() {
+        // One empty line: out=[""], join is "", but the trailing
+        // newline is the content and must survive a clean merge.
+        let m = merge("", "\n", "");
+        assert_eq!(m.text, "\n");
+        assert!(m.is_clean());
+        assert_eq!(merge("", "\n", "\n").text, "\n");
+        assert_eq!(merge("", "", "\n").text, "\n");
+        assert_eq!(merge("\n", "", "").text, "");
     }
 }
