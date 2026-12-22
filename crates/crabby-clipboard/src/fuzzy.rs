@@ -355,7 +355,10 @@ fn query_terms(query: &str) -> Result<Vec<String>, String> {
 /// the mean term weight with a small pin/copy boost.
 pub fn fuzzy_search(history: &History, query: &str, limit: usize) -> Result<FuzzyReport, String> {
     let terms = query_terms(query)?;
-    let limit = limit.clamp(1, MAX_FUZZY_HITS);
+    if limit == 0 {
+        return Err("limit must be at least 1".into());
+    }
+    let limit = limit.min(MAX_FUZZY_HITS);
     let mut report = FuzzyReport::default();
     let mut term_matched = vec![false; terms.len()];
     let mut term_matched_strong = vec![false; terms.len()];
@@ -728,8 +731,8 @@ mod tests {
         let history = history_with(&["invoice"]);
         assert!(fuzzy_search(&history, "", 10).is_err());
         assert!(fuzzy_search(&history, &"x".repeat(MAX_FUZZY_QUERY_BYTES + 1), 10).is_err());
-        let report = fuzzy_search(&history, "invoice", 0).unwrap();
-        assert_eq!(report.hits.len(), 1); // limit clamped, not zero
+        // Round 15: limit 0 is refused, not clamped to 1.
+        assert!(fuzzy_search(&history, "invoice", 0).is_err());
         assert!(damerau_levenshtein(&"a".repeat(500), &"b".repeat(500), 3).is_none());
     }
 }

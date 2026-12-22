@@ -510,6 +510,52 @@ fn percent_encode_path(path: &str) -> String {
 }
 
 fn parse_one_uri(raw: &str) -> ParsedUri {
+    // Malformed percent escapes (`%zz`, trailing `%`) and
+    // escapes decoding to control characters (`%00`) are
+    // withheld whole: a local path must never be invented
+    // from a non-canonical encoding.
+    {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut bad = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    bad = true;
+                    break;
+                }
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
+                let decoded = u8::from_str_radix(hex, 16).unwrap_or(0);
+                if decoded.is_ascii_control() {
+                    bad = true;
+                    break;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        if bad {
+            let scheme = raw.split(':').next().unwrap_or("").to_ascii_lowercase();
+            let kind = match scheme.as_str() {
+                "file" => UriKind::LocalFile,
+                "http" | "https" | "ftp" => UriKind::WebUrl,
+                "mailto" => UriKind::Mailto,
+                _ => UriKind::Other,
+            };
+            return ParsedUri {
+                kind,
+                scheme,
+                display: None,
+                local_path: None,
+                had_userinfo: false,
+                withheld: true,
+            };
+        }
+    }
     let scheme = raw.split(':').next().unwrap_or("").to_ascii_lowercase();
     let kind = match scheme.as_str() {
         "file" => UriKind::LocalFile,
@@ -1218,6 +1264,11 @@ fn inspect_gif(
     }
     if frames > 1 {
         push_flag(flags, "animated");
+    }
+    if frames == 0 {
+        // Header + trailer with no image descriptor is
+        // not a clean container.
+        problems.push("GIF has no image".into());
     }
     if !saw_trailer {
         problems.push("GIF has no trailer".into());

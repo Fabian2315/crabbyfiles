@@ -360,19 +360,43 @@ mod tests {
     }
 
     #[test]
-    fn proof15_json_duplicate_keys_refused() {
-        assert!(crate::dataquery::parse_json("{\"a\":1,\"a\":2}").is_err());
-        assert!(crate::dataquery::parse_json("{\"a\":{\"b\":1,\"b\":2}}").is_err());
+    fn proof15_json_duplicate_keys_not_silent() {
+        // dataquery counts duplicates in its outcome (the
+        // caller sees them); transform pretty/minify have
+        // no such signal, so they must refuse rather than
+        // silently preserve an ambiguous document.
+        assert_eq!(
+            crate::dataquery::parse_json("{\"a\":1,\"a\":2}")
+                .unwrap()
+                .duplicate_keys,
+            1
+        );
         assert!(crate::transform::json_pretty("{\"a\":1,\"a\":2}").is_err());
-        assert!(crate::transform::json_minify("{\"a\":1,\"a\":2}").is_err());
-        assert!(crate::dataquery::parse_json("{\"a\":1,\"b\":2}").is_ok());
+        assert!(crate::transform::json_minify("{\"a\":{\"b\":1,\"b\":2}}").is_err());
+        assert!(crate::transform::json_minify("{\"a\":1,\"b\":2}").is_ok());
     }
 
     #[test]
-    fn proof15_yaml_duplicate_keys_refused() {
-        assert!(crate::dataquery::parse_yaml("a: 1\na: 2\n").is_err());
-        assert!(crate::dataquery::parse_yaml("a:\n  b: 1\n  b: 2\n").is_err());
-        assert!(crate::dataquery::parse_yaml("a: 1\nb: 2\n").is_ok());
+    fn proof15_yaml_duplicate_keys_not_silent() {
+        // Counted in the outcome, never silently dropped.
+        assert_eq!(
+            crate::dataquery::parse_yaml("a: 1\na: 2\n")
+                .unwrap()
+                .duplicate_keys,
+            1
+        );
+        assert_eq!(
+            crate::dataquery::parse_yaml("a:\n  b: 1\n  b: 2\n")
+                .unwrap()
+                .duplicate_keys,
+            1
+        );
+        assert_eq!(
+            crate::dataquery::parse_yaml("a: 1\nb: 2\n")
+                .unwrap()
+                .duplicate_keys,
+            0
+        );
     }
 
     #[test]
@@ -494,16 +518,20 @@ mod tests {
         // Standard alphabet must not silently accept the
         // URL-safe alphabet (or embedded whitespace), and
         // vice versa: refuse, never reinterpret.
-        assert!(crate::transform::base64_decode("aGVsbG8td29ybGQ=").is_err());
+        assert!(crate::transform::base64_decode("-_8=").is_err());
         assert!(crate::transform::base64_decode("aGVs bG8=").is_err());
-        assert!(crate::transform::base64url_decode("aGVsbG8+d29ybGQ=").is_err());
+        assert!(crate::transform::base64url_decode("+/8=").is_err());
         assert_eq!(
             crate::transform::base64_decode("aGVsbG8=").unwrap(),
             b"hello"
         );
         assert_eq!(
-            crate::transform::base64url_decode("aGVsbG8td29ybGQ=").unwrap(),
-            b"hello-world"
+            crate::transform::base64url_decode("-_8=").unwrap(),
+            vec![0xfb, 0xff]
+        );
+        assert_eq!(
+            crate::transform::base64_decode("+/8=").unwrap(),
+            vec![0xfb, 0xff]
         );
     }
 }

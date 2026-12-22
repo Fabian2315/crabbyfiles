@@ -50,6 +50,16 @@ pub fn normalize_tag(raw: &str) -> Result<String, String> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("tag contains control characters".into());
     }
+    // Tags may be hierarchical (`work/project`) but never
+    // path traversal or absolute paths: a tag must not
+    // become a filesystem path segment downstream.
+    if trimmed.starts_with('/')
+        || trimmed
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+    {
+        return Err("tag must not contain path traversal".into());
+    }
     let mut out = String::new();
     let mut last_dash = false;
     for c in trimmed.chars() {

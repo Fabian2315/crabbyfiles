@@ -584,6 +584,126 @@ fn remote_exec(text: &str) -> bool {
 /// looking text is blocked (empty suggestion), never planned
 /// around: the safe answer for a secret is "do not paste it
 /// here", not a reshaped secret.
+/// Destructive terminal commands that must never paste
+/// silently: recursive force-delete of a system/root path,
+/// writing/formatting a block device, recursive world-
+/// writable chmod, and the classic fork bomb. Ordinary
+/// file operations (`rm file.txt`, `dd` between image
+/// files, `chmod 644`) stay quiet.
+fn destructive_command(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains(":(){") || lower.contains(":|:&") {
+        return true;
+    }
+    // Redirect onto a block device (`> /dev/sda`), never
+    // /dev/null and friends.
+    for marker in ["> /dev/", ">/dev/", ">> /dev/", ">>/dev/"] {
+        for (pos, _) in lower.match_indices(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let device: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if device.starts_with("sd")
+                || device.starts_with("hd")
+                || device.starts_with("nvme")
+                || device.starts_with("vd")
+                || device.starts_with("xvd")
+                || device.starts_with("mmcblk")
+                || device.starts_with("disk")
+            {
+                return true;
+            }
+        }
+    }
+    for segment in lower.split([';', '&', '|', '\n']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        // Peel wrappers so `sudo rm -rf /` still counts.
+        let start = words
+            .iter()
+            .position(|w| !matches!(*w, "sudo" | "command" | "env" | "nohup" | "exec"))
+            .unwrap_or(words.len());
+        let words = &words[start..];
+        let Some((&cmd, args)) = words.split_first() else {
+            continue;
+        };
+        let cmd = cmd.rsplit('/').next().unwrap_or(cmd);
+        let has_flag = |short: char, long: &str| {
+            args.iter().any(|a| {
+                *a == long
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().any(|c| c == short))
+            })
+        };
+        match cmd {
+            "rm" => {
+                if has_flag('r', "--recursive") && has_flag('f', "--force") {
+                    let system_target = args.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "/" | "/*"
+                                | "~"
+                                | "~/"
+                                | "$home"
+                                | "."
+                                | "./"
+                                | "/etc"
+                                | "/usr"
+                                | "/var"
+                                | "/home"
+                                | "/boot"
+                                | "/bin"
+                                | "/sbin"
+                                | "/lib"
+                                | "/lib64"
+                                | "/opt"
+                                | "/root"
+                                | "/sys"
+                                | "/proc"
+                                | "/dev"
+                        ) || a.starts_with("/etc/")
+                            || a.starts_with("/usr/")
+                            || a.starts_with("/var/")
+                            || a.starts_with("/home/")
+                            || a.starts_with("/boot/")
+                    });
+                    if system_target {
+                        return true;
+                    }
+                }
+            }
+            "dd" => {
+                if args.iter().any(|a| {
+                    a.strip_prefix("of=/dev/").is_some_and(|device| {
+                        !matches!(device, "null" | "zero" | "full" | "stdout" | "stderr")
+                    })
+                }) {
+                    return true;
+                }
+            }
+            "mkfs" | "wipefs" | "blkdiscard" | "shred" | "fdisk" | "sfdisk" | "parted"
+            | "cryptsetup" => {
+                if cmd.starts_with("mkfs") || args.iter().any(|a| a.starts_with("/dev/")) {
+                    return true;
+                }
+            }
+            "chmod" => {
+                if has_flag('r', "--recursive")
+                    && args
+                        .iter()
+                        .any(|a| matches!(*a, "777" | "0777" | "a+rwx" | "ugo+rwx"))
+                {
+                    return true;
+                }
+            }
+            _ if cmd.starts_with("mkfs.") || cmd.starts_with("mkfs-") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, String> {
     if text.len() > MAX_PASTE_BYTES {
         return Err(format!(
@@ -732,6 +852,14 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                 plan.warn(
                     "pipe-to-shell",
                     "pasted text pipes into a shell; check the source before running".into(),
+                    PasteRisk::High,
+                );
+            }
+            if destructive_command(&work) {
+                plan.warn(
+                    "destructive-command",
+                    "pasted text contains a destructive command (recursive force-delete of a system path, disk overwrite/format, or fork bomb); check it before running"
+                        .into(),
                     PasteRisk::High,
                 );
             }

@@ -315,11 +315,16 @@ pub(crate) fn formula_guard(field: &str) -> String {
                 .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
             && body.parse::<f64>().is_ok()
     };
+    // `|` starts a formula in some spreadsheet imports,
+    // and fullwidth ＝＋－＠ are normalised to their ASCII
+    // forms by others: guard them all.
     let dangerous = !plain_number
-        && trimmed
-            .chars()
-            .next()
-            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+        && trimmed.chars().next().is_some_and(|c| {
+            matches!(
+                c,
+                '=' | '+' | '-' | '@' | '|' | '\u{ff1d}' | '\u{ff0b}' | '\u{ff0d}' | '\u{ff20}'
+            )
+        });
     // Also guard an already-guarded cell so a second export
     // does not strip the protection by ambiguity.
     let already = field.starts_with('\'')
@@ -327,7 +332,12 @@ pub(crate) fn formula_guard(field: &str) -> String {
             .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}'])
             .chars()
             .next()
-            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+            .is_some_and(|c| {
+                matches!(
+                    c,
+                    '=' | '+' | '-' | '@' | '|' | '\u{ff1d}' | '\u{ff0b}' | '\u{ff0d}' | '\u{ff20}'
+                )
+            });
     if dangerous || already {
         format!("'{field}")
     } else {

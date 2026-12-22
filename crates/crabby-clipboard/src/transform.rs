@@ -1486,6 +1486,61 @@ fn json_peek(bytes: &[u8], pos: usize) -> Result<u8, String> {
         .ok_or_else(|| "unexpected end of JSON input".to_string())
 }
 
+/// Decode a raw JSON string token (including quotes) for
+/// duplicate-key comparison. Invalid escapes were already
+/// refused by `json_string`; undecodable units compare as
+/// their raw spelling.
+fn decode_json_key(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let unit = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                if (0xd800..0xdc00).contains(&unit) {
+                    // High surrogate: try to pair.
+                    let rest: String = chars.by_ref().take(6).collect();
+                    if let Some(low_hex) = rest.strip_prefix("\\u") {
+                        let low = u32::from_str_radix(low_hex, 16).unwrap_or(0);
+                        if (0xdc00..0xe000).contains(&low) {
+                            let cp = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            continue;
+                        }
+                    }
+                    out.push('\u{fffd}');
+                    out.push_str(&rest);
+                } else {
+                    out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> Result<(), String> {
     if depth > JSON_MAX_DEPTH {
         return Err(format!("JSON nested deeper than {JSON_MAX_DEPTH} levels"));
@@ -1500,12 +1555,23 @@ fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> 
                 out.push('}');
                 return Ok(());
             }
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 json_skip_ws(bytes, pos);
                 if json_peek(bytes, *pos)? != b'"' {
                     return Err("object key must be a string".into());
                 }
+                // Duplicate keys are refused: pretty/minify
+                // have no duplicate-count signal, so keeping
+                // both (or either) would silently preserve
+                // an ambiguous document. Keys compare
+                // decoded (`"a"` vs `"\u0061"`).
+                let key_start = out.len();
                 json_string(bytes, pos, out)?;
+                let raw_key = out[key_start..].to_string();
+                if !seen_keys.insert(decode_json_key(&raw_key)) {
+                    return Err("duplicate object key in JSON".into());
+                }
                 json_skip_ws(bytes, pos);
                 if json_peek(bytes, *pos)? != b':' {
                     return Err("expected ':' after object key".into());
@@ -1779,7 +1845,13 @@ fn b64_val(b: u8, url_safe: bool) -> Result<u32, String> {
 /// (canonical encoding), so "Zg=a", "=Zg=" and "Zh==" are
 /// refused instead of silently reinterpreted.
 fn base64_decode_inner(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    // Strict: embedded whitespace is refused, not
+    // filtered (hex_decode refuses "12 34" the same way);
+    // callers trim outer whitespace before decoding.
+    if text.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("base64 input contains whitespace".into());
+    }
+    let clean: Vec<u8> = text.bytes().collect();
     if clean.is_empty() {
         // Empty input is an error, not an empty success
         // (hex_decode already refuses it; agree with it).

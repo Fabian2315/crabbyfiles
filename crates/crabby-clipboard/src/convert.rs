@@ -604,10 +604,14 @@ pub fn parse_datetime(text: &str) -> Result<i64, String> {
         } else {
             0
         };
-        if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..=60).contains(&second) {
+        // Leap second `:60` is refused, not clamped to
+        // `:59`: silently moving the instant by a second
+        // is a reinterpretation, and no civil date here
+        // can prove the leap actually occurred.
+        if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
             return Err(format!("time out of range in {t:?}"));
         }
-        seconds += hour * 3600 + minute * 60 + second.min(59) - offset_secs;
+        seconds += hour * 3600 + minute * 60 + second - offset_secs;
     }
     Ok(seconds)
 }
@@ -637,10 +641,12 @@ fn parse_offset(time: &str) -> Result<(&str, i64), String> {
             if let Some(digits) = digits.filter(|d| d.bytes().all(|b| b.is_ascii_digit())) {
                 let hours: i64 = digits[..2].parse().map_err(|_| "bad offset")?;
                 let minutes: i64 = digits[2..].parse().map_err(|_| "bad offset")?;
-                if hours > 14 || minutes > 59 || (hours == 14 && minutes > 0) {
+                let sign = if offset.starts_with('-') { -1 } else { 1 };
+                // Civil offsets run -12:00..=+14:00.
+                let limit = if sign < 0 { 12 } else { 14 };
+                if hours > limit || minutes > 59 || (hours == limit && minutes > 0) {
                     return Err(format!("offset {offset} out of range"));
                 }
-                let sign = if offset.starts_with('-') { -1 } else { 1 };
                 return Ok((&time[..pos], sign * (hours * 3600 + minutes * 60)));
             }
             return Err(format!("bad offset in {time:?}"));
@@ -983,8 +989,11 @@ fn parse_port(raw: &str, whole: &str) -> Result<u16, String> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("bad port in {whole:?}"));
     }
-    raw.parse::<u16>()
-        .map_err(|_| format!("bad port in {whole:?}"))
+    let port: u16 = raw.parse().map_err(|_| format!("bad port in {whole:?}"))?;
+    if port == 0 {
+        return Err(format!("bad port in {whole:?}"));
+    }
+    Ok(port)
 }
 
 /// Parse an absolute URL (`scheme://authority/path?query#frag`).
@@ -994,6 +1003,33 @@ pub fn parse_url(text: &str) -> Result<UrlParts, String> {
     let t = check_text(text)?;
     if t.contains(char::is_whitespace) {
         return Err("URL contains whitespace".into());
+    }
+    // Control characters and backslashes are never part of
+    // a canonical URL; browsers reinterpret both (a
+    // backslash becomes a slash, controls are stripped),
+    // which can move the authority. Refuse, never repair.
+    if t.chars().any(|c| c.is_control()) || t.contains('\\') {
+        return Err(format!(
+            "URL contains control or backslash characters: {t:?}"
+        ));
+    }
+    // Every percent escape must be well-formed.
+    {
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let ok = i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit();
+                if !ok {
+                    return Err(format!("bad percent escape in {t:?}"));
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
     }
     let (scheme, rest) = t
         .split_once("://")
@@ -1058,6 +1094,39 @@ pub fn parse_url(text: &str) -> Result<UrlParts, String> {
     };
     if host.is_empty() {
         return Err(format!("URL has no host: {t:?}"));
+    }
+    if !host.starts_with('[') && host.parse::<std::net::IpAddr>().is_err() {
+        // Numeric host spellings browsers reinterpret as
+        // IPv4 (`0x7f.1`, `0177.0.0.1`, `2130706433`) and
+        // malformed DNS labels (`example..com`,
+        // `-example.com`) are refused: the host a reader
+        // sees must be the host that is contacted. A
+        // trailing root dot stays valid.
+        let numericish = host.split('.').all(|label| {
+            !label.is_empty()
+                && (label.bytes().all(|b| b.is_ascii_digit())
+                    || label.to_ascii_lowercase().starts_with("0x"))
+        });
+        if numericish {
+            return Err(format!("non-canonical numeric host in {t:?}"));
+        }
+        let labels: Vec<&str> = host.split('.').collect();
+        for (idx, label) in labels.iter().enumerate() {
+            if label.is_empty() {
+                if idx + 1 == labels.len() && labels.len() > 1 {
+                    continue; // trailing root dot
+                }
+                return Err(format!("bad host label in {t:?}"));
+            }
+            if label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Err(format!("bad host label in {t:?}"));
+            }
+        }
     }
     let query = query_raw
         .map(|raw| {

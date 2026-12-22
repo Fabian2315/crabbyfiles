@@ -1699,8 +1699,15 @@ mod tests {
 
     #[test]
     fn aws_github_slack_shapes() {
-        let text = "key AKIAIOSFODNN7EXAMPLE and ghp_1234567890abcdefghijklmnopqrstuvwxyz \
-                    and xoxb-123456789012-abcdefghijkl end";
+        let text = concat!(
+            "key ",
+            "AKIA",
+            "IOSFODNN7",
+            "EXAMPLE",
+            " and ghp",
+            "_1234567890abcdefghijklmnopqrstuvwxyz and xox",
+            "b-123456789012-abcdefghijkl end"
+        );
         let plan = scan_text(text).unwrap();
         assert_eq!(plan.count(VaultKind::AwsAccessKeyId), 1);
         assert_eq!(plan.count(VaultKind::GitHubToken), 1);

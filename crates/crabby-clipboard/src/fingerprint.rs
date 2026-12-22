@@ -405,11 +405,12 @@ impl DedupeIndex {
         if looks_sensitive(text) {
             return Err("refused: sensitive-looking text is never fingerprinted or matched".into());
         }
-        let threshold = if threshold.is_finite() {
-            threshold.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_CLUSTER_THRESHOLD
-        };
+        // Refuse, never clamp: a caller asking for an
+        // impossible threshold must not silently get a
+        // different matching rule.
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err(format!("threshold {threshold} outside 0..=1"));
+        }
         let shingles = shingle_set(text, self.width);
         let signature = minhash_signature(&shingles);
         let query_simhash = simhash(&shingles);
@@ -453,11 +454,22 @@ impl DedupeIndex {
     /// reported edge is exact-Jaccard verified, so banding
     /// can only miss pairs, never invent them.
     pub fn clusters(&self, threshold: f64) -> ClusterReport {
-        let threshold = if threshold.is_finite() {
-            threshold.clamp(0.5, 1.0)
-        } else {
-            DEFAULT_CLUSTER_THRESHOLD
-        };
+        // No Result in this signature: an invalid
+        // threshold yields an empty report rather than a
+        // silently clamped clustering.
+        if !threshold.is_finite() || !(0.5..=1.0).contains(&threshold) {
+            return ClusterReport {
+                indexed: self.entries.len(),
+                withheld: self.withheld,
+                truncated: self.truncated,
+                candidate_pairs: 0,
+                verified_pairs: 0,
+                clusters: Vec::new(),
+                clusters_total: 0,
+                clustered_entries: 0,
+                reclaimable_bytes: 0,
+            };
+        }
         let n = self.entries.len();
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(parent: &mut [usize], mut i: usize) -> usize {

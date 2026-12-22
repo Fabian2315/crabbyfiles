@@ -145,7 +145,10 @@ impl VectorClock {
                 return Err(format!("duplicate device {device} in vector clock"));
             }
             if *count == 0 {
-                continue;
+                // Non-canonical: a zero counter renders
+                // back as absence, so two spellings of one
+                // clock would disagree. Refuse it.
+                return Err(format!("zero counter for device {device} in vector clock"));
             }
             clock.counters.insert(device.to_string(), *count);
         }

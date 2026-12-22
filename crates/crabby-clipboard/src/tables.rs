@@ -1060,6 +1060,19 @@ pub fn list_to_markdown(items: &[ListItem]) -> Result<String, String> {
             "- ".to_string()
         };
         let text = item.text.replace('\n', " ");
+        // A list item starting with a formula marker must
+        // not render bare: downstream spreadsheet/markdown
+        // consumers may evaluate it. Backslash-escape the
+        // leading marker so it renders as literal text.
+        let text = if text
+            .trim_start()
+            .starts_with(['=', '+', '-', '@', '|', '\u{ff1d}'])
+        {
+            let lead = text.len() - text.trim_start().len();
+            format!("{}\\{}", &text[..lead], &text[lead..])
+        } else {
+            text
+        };
         out.push_str(&format!("{indent}{marker}{text}\n"));
     }
     Ok(out)
