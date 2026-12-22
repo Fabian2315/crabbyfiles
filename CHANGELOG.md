@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: checksum create excludes sibling manifests (2026-12-22)
+- **Creating a checksum manifest no longer hashes sibling
+  manifests** (AI-assisted, Roshan-directed; chief lane 1):
+  root-level conventional whole-folder manifests of other
+  algorithms (and alternate spellings of the one being
+  created -- `SHA512SUMS`, `md5sums.txt`, `B2SUMS.txt`,
+  `checksums.sfv`, `sha256sums.txt`, ...) are left out and
+  named in the create report, instead of making the pair
+  circular (regenerating either manifest invalidated the
+  other's entry for it). Nested folders' manifests, per-file
+  sidecars (`release.iso.sha256`), bare `*.sfv` files, and
+  lookalikes (`SHA256SUMS.bak`) are still hashed as content.
+  Explorer counts them in the existing skipped status; agent
+  `files.checksum_create` reports them under
+  `skipped_by_tag` as `checksum-manifest`. VM tests only.
+
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
