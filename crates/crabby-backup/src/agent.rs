@@ -1145,6 +1145,11 @@ impl AgentApi {
                 pinned: pinned_ids.iter().any(|p| p == &s.id),
                 locked: false,
                 verified: None,
+                // list_snapshots only lists snapshots with a
+                // whole, parseable manifest; partial runs are
+                // the retention_integrity discard path, never
+                // listed here.
+                complete: true,
                 parent_id: s.manifest.parent_id.clone(),
             })
             .collect();
