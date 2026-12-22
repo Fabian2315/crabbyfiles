@@ -2898,7 +2898,18 @@ impl SemanticApp for CalculatorApp {
                 let s = self
                     .api
                     .stats(arg_str(args, "dataset")?, now)
-                    .map_err(classify)?;
+                    .map_err(|e| {
+                        // The calculator facade refuses non-finite
+                        // summaries itself (naming the fields); that
+                        // is a property of the caller's dataset, so
+                        // it is invalid_input on the bus, not a
+                        // generic failure.
+                        if e.contains("statistics overflow") {
+                            BusError::InvalidInput { reason: e }
+                        } else {
+                            classify(e)
+                        }
+                    })?;
                 // JSON has no infinity/NaN: a non-finite field
                 // would serialize as a silent null, indistinct
                 // from a legitimately absent sample statistic.

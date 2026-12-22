@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Calculator: stats-overflow error names fields, bus code invalid_input (2026-12-22)
+- **Integrator verdict on a pre-existing main failure**
+  (AI-assisted, Roshan-directed): the calculator facade's
+  non-finite-summary guard (proof round 4) refused overflow
+  datasets before the bus adapter's own guard could run, with
+  a generic message that named no fields and classified as
+  `failed` instead of `invalid_input`, breaking
+  `stats_overflow_is_refused_not_null` on main. The facade
+  error now names the overflowed fields (`sum`,
+  `variance_population`, …) and the bus maps stats overflow
+  to `invalid_input`. Both guards stay (defense in depth);
+  VM tests only.
+
 ### Files: multi-algorithm checksum manifests (2026-12-22)
 - **Checksum verify is no longer SHA-256-only.** Real downloads
   still ship `MD5SUMS`, `SHA1SUMS`, `SHA512SUMS`, `*.sfv`, and
