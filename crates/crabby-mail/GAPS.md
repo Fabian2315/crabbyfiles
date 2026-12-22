@@ -114,3 +114,20 @@ domain literals (`a@[127.0.0.1]`) are refused as invalid;
 duplicate singleton headers read first-wins rather than being
 rejected; a multipart with no/invalid boundary is preserved as
 raw body text, not reconstructed.
+
+Sync reconciliation notes (2026-12-21): UIDVALIDITY changes
+relabel pending-move copies filed in other folders by
+Message-ID and start a fresh modseq epoch; flag records are
+modseq-ordered; duplicate local copies of one UID reconcile
+together; IDLE events require a label naming that folder and
+validity; vanished mailboxes are reported with local mail
+kept. Still owed/honest: UID reuse inside one validity is
+only detected on batched-header cycles (CONDSTORE/QRESYNC
+records carry no Message-ID, so a reused UID there keeps the
+old body until a header cycle); a pending move whose message
+falls outside the sync window on a validity change loses its
+stale label and becomes local-only until the server copy
+re-enters the window; a move that landed on the server but
+whose local label rewrite was lost (crash between MOVE and
+persist) can still duplicate on the next destination sync;
+real-server proof for all of the above is still owed.
