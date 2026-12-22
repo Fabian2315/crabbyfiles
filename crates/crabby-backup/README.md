@@ -183,7 +183,15 @@ temp directories:
   `--envelope-migrate` (v1 to v2), credentials only from
   `--password-env`/`--password-file` (and `--new-password-*` /
   `--recovery-key-*`), never argv; generated recovery keys
-  print exactly once; outputs refuse to overwrite. The agent
+  print exactly once; outputs refuse to overwrite.
+  Split shares (Leap-34 completion, `src/shamir.rs`):
+  `--recovery-shares-split <t>of<n>` splits the recovery
+  key (env/file only) into printable Shamir GF(256)
+  threshold shares with split-id + checksum binding;
+  `--recovery-shares-combine <file>` reconstructs from
+  any t (duplicate/mixed/insufficient/typo shares refuse
+  by name); `--recovery-share-inspect <file>` prints
+  non-secret share facts only. The agent
   facade reads headers via `envelope_inspect` (no credential
   through the facade); a GUI envelope dialog and bus
   registration remain owed. PBKDF2 is not memory-hard (Argon2

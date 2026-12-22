@@ -417,6 +417,48 @@ pub fn generate_recovery_key() -> Result<String> {
     Ok(encoded)
 }
 
+/// Split a recovery key into `count` printable threshold
+/// shares (Leap-34; see `crate::shamir`). The key text is
+/// parsed strictly first, so a typo refuses before any share
+/// exists. Shares are secret material: print once, give each
+/// to a different holder, never store them together.
+pub fn split_recovery_key(text: &str, threshold: u8, count: u8) -> Result<Vec<String>> {
+    let mut key = parse_recovery_key(text)?;
+    let shares = crate::shamir::split_secret(&key, threshold, count);
+    key.fill(0);
+    Ok(shares?.iter().map(|s| s.encode()).collect())
+}
+
+/// Reconstruct a recovery key from share texts of one split.
+/// The result is re-encoded canonically (checksum included),
+/// so a reconstruction that is not a valid recovery key —
+/// wrong shares that somehow passed — refuses instead of
+/// printing a plausible-looking wrong key.
+pub fn combine_recovery_shares(texts: &[String]) -> Result<String> {
+    let mut shares = Vec::with_capacity(texts.len());
+    for text in texts {
+        shares.push(crate::shamir::Share::decode(text)?);
+    }
+    let mut secret = crate::shamir::combine_shares(&shares)?;
+    if secret.len() != 32 {
+        secret.fill(0);
+        return invalid("shares reconstruct a non-recovery-key secret; refusing");
+    }
+    let key: [u8; 32] = secret.as_slice().try_into().unwrap();
+    secret.fill(0);
+    if key == [0u8; 32] {
+        return invalid("shares reconstruct an all-zero key; refusing");
+    }
+    Ok(encode_recovery_key(&key))
+}
+
+/// Non-secret facts about one share text, for checking a
+/// holder's share belongs to the expected split without
+/// printing secret material.
+pub fn inspect_recovery_share(text: &str) -> Result<crate::shamir::ShareInfo> {
+    Ok(crate::shamir::Share::decode(text)?.info())
+}
+
 /// Short fingerprint safe to print in a recovery kit: identifies
 /// which recovery key a kit refers to without revealing it.
 pub fn recovery_key_fingerprint(text: &str) -> Result<String> {

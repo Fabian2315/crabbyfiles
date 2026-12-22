@@ -36,8 +36,9 @@ pub enum EscrowChoice {
     TrustedPerson,
     /// Bank safe-deposit / lawyer.
     Institution,
-    /// Split shares among several holders (plan only;
-    /// share generation is not implemented and says so).
+    /// Split shares among several holders (real threshold
+    /// shares via `--recovery-shares-split`; the kit itself
+    /// still records only the choice + fingerprint).
     SplitShares,
 }
 
@@ -67,7 +68,7 @@ impl EscrowChoice {
             EscrowChoice::TrustedPerson => "sealed copy with a trusted person",
             EscrowChoice::Institution => "bank safe-deposit or lawyer",
             EscrowChoice::SplitShares => {
-                "split shares among holders (plan only; share generation not implemented)"
+                "split shares among holders (threshold shares; any t of n reconstruct)"
             }
         }
     }

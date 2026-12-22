@@ -285,6 +285,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   still use plain `UID SEARCH` and local sort/thread, no
   PARTIAL (RFC 9394) / FUZZY (RFC 6203), no real-server
   proof yet.
+### Backup: recovery-kit split shares (2026-12-22)
+- **Threshold split-share generation is real** (AI-assisted,
+  Roshan-directed; chief lane 4), closing the Leap-34
+  "split-share generation is not implemented" gap: own
+  pure-Rust Shamir sharing over GF(256) in
+  `crates/crabby-backup/src/shamir.rs` (no new deps),
+  printable `CRABSHARE1-<t>of<n>-<index>-...` shares with
+  random split-id binding and checksum, combine from any
+  threshold subset with duplicate/mixed/insufficient/typo
+  refusals and extra-share polynomial verification, CLI
+  `--recovery-shares-split/combine` and
+  `--recovery-share-inspect` with the key only from
+  `--recovery-key-env`/`--recovery-key-file` (never argv,
+  never logged; shares/recovered key print exactly once).
+  Recovery-kit escrow label updated. Honest limits: no GUI
+  ceremony, no agent share verb by design, offline tests
+  only, no real-holder proof.
 
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**

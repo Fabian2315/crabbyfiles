@@ -4175,7 +4175,9 @@ app, the testing still owed before the app can be called done.
       office.writer_mail_merge_preview; real
       pointer/screen reader/high-DPI, native-speaker
       review of es/fr/de
-- [ ] Backup recovery kit: split-share generation, real
+- [ ] Backup recovery kit: split-share GUI ceremony /
+      real-holder printing proof (core + CLI landed
+      2026-12-22, offline tests only), real
       escrow/institution handoff, GUI first-recording
       fingerprint entry, real backup targets/restores on
       Windows/macOS/Linux; live-host bus

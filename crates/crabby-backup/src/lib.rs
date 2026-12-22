@@ -191,10 +191,13 @@ pub mod envelope;
 pub use envelope::{
     add_or_replace_recovery_slot, generate_recovery_key, inspect_envelope, is_envelope_file,
     open_envelope_file, open_snapshot_envelope, recovery_key_fingerprint, remove_recovery_slot,
-    reseal_envelope, rotate_envelope_password, seal_file_envelope, seal_snapshot_envelope,
+    combine_recovery_shares, inspect_recovery_share, reseal_envelope, rotate_envelope_password,
+    seal_file_envelope, seal_snapshot_envelope, split_recovery_key,
     verify_envelope_credential, Credential, EnvelopeInfo, EnvelopeMetadata, PayloadKind,
     SealReport, SnapshotOpenReport, SnapshotSealReport, ENVELOPE_MAGIC,
 };
+pub mod shamir;
+pub use shamir::{combine_shares, split_secret, Share, ShareInfo};
 pub mod envelope_cli;
 pub use envelope_cli::{envelope_command_requested, envelope_inspect_lines, run_envelope_cli};
 pub mod compare;
@@ -6770,6 +6773,16 @@ pub struct Args {
     pub new_password_file: Option<String>,
     pub recovery_key_env: Option<String>,
     pub recovery_key_file: Option<String>,
+    /// `--recovery-shares-split <t>of<n>`: split the recovery
+    /// key (env/file source only) into n printable threshold
+    /// shares; shares print exactly once, never stored.
+    pub recovery_shares_split: Option<String>,
+    /// `--recovery-shares-combine <shares-file>`: one share
+    /// per line; the recovered key prints exactly once.
+    pub recovery_shares_combine: Option<String>,
+    /// `--recovery-share-inspect <shares-file>`: non-secret
+    /// share facts only (threshold/count/index/split id).
+    pub recovery_share_inspect: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -7291,7 +7304,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--new-password-env"
             | "--new-password-file"
             | "--recovery-key-env"
-            | "--recovery-key-file" => {
+            | "--recovery-key-file"
+            | "--recovery-shares-split"
+            | "--recovery-shares-combine"
+            | "--recovery-share-inspect" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -7378,6 +7394,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--new-password-file" => a.new_password_file = Some(v),
                     "--recovery-key-env" => a.recovery_key_env = Some(v),
                     "--recovery-key-file" => a.recovery_key_file = Some(v),
+                    "--recovery-shares-split" => a.recovery_shares_split = Some(v),
+                    "--recovery-shares-combine" => a.recovery_shares_combine = Some(v),
+                    "--recovery-share-inspect" => a.recovery_share_inspect = Some(v),
                     "--catalog-limit" => {
                         a.catalog_limit = Some(parse_canonical_u64(&v).ok_or_else(|| {
                             BackupError::Invalid(format!(
@@ -7829,7 +7848,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         || a.new_password_file.is_some()
         || a.recovery_key_env.is_some()
         || a.recovery_key_file.is_some();
+    let shares_cmds = [
+        a.recovery_shares_split.is_some(),
+        a.recovery_shares_combine.is_some(),
+        a.recovery_share_inspect.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
     if envelope_cmds == 0
+        && shares_cmds == 0
         && (a.envelope_out.is_some()
             || a.envelope_label.is_some()
             || a.envelope_recovery
@@ -7991,6 +8019,49 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         {
             return invalid(
                 "--trusted-key/--trusted-key-file/--require-signed/--require-trusted need a bundle or signature command",
+            );
+        }
+    }
+    // Recovery split shares (Leap-34 completion): one shares
+    // command, never combined with an envelope command; the
+    // key to split comes only from the recovery-key env/file
+    // source, combine/inspect take no credential at all.
+    if shares_cmds > 1 {
+        return invalid("recovery share commands cannot be combined; run one at a time");
+    }
+    if shares_cmds == 1 && envelope_cmds == 1 {
+        return invalid("recovery share commands cannot combine with an --envelope-* command");
+    }
+    if shares_cmds == 1 {
+        if a.password_env.is_some()
+            || a.password_file.is_some()
+            || a.new_password_env.is_some()
+            || a.new_password_file.is_some()
+            || a.envelope_out.is_some()
+            || a.envelope_label.is_some()
+            || a.envelope_recovery
+            || a.envelope_keep_recovery
+        {
+            return invalid(
+                "recovery share commands take no password or envelope companion flags",
+            );
+        }
+        if a.recovery_key_env.is_some() && a.recovery_key_file.is_some() {
+            return invalid("give the recovery key by environment variable or by file, not both");
+        }
+        if a.recovery_shares_split.is_some()
+            && a.recovery_key_env.is_none()
+            && a.recovery_key_file.is_none()
+        {
+            return invalid(
+                "--recovery-shares-split needs --recovery-key-env <VAR> or --recovery-key-file <path> (credentials are never taken from the command line)",
+            );
+        }
+        if a.recovery_shares_split.is_none()
+            && (a.recovery_key_env.is_some() || a.recovery_key_file.is_some())
+        {
+            return invalid(
+                "--recovery-key-env/--recovery-key-file are only for --recovery-shares-split here; combine/inspect read shares from their file",
             );
         }
     }
@@ -8305,6 +8376,22 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   history): --password-env <VAR> | --password-file <path>,
   --new-password-env <VAR> | --new-password-file <path>,
   --recovery-key-env <VAR> | --recovery-key-file <path>
+  --recovery-shares-split <t>of<n>
+                   Split the recovery key (env/file source
+                   above, never argv) into n printable
+                   threshold shares (2<=t<=n<=16); any t
+                   reconstruct it, fewer reveal nothing.
+                   Shares print exactly once; store each
+                   with a different holder, never together
+  --recovery-shares-combine <shares-file>
+                   One share per line; prints the recovered
+                   recovery key exactly once with its
+                   fingerprint. Mixed/duplicate/insufficient
+                   shares refuse
+  --recovery-share-inspect <shares-file>
+                   Non-secret share facts only (threshold,
+                   count, index, split id); nothing secret
+                   is printed
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
