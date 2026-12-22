@@ -231,3 +231,15 @@ proof (advertisement variants, server refusal codes for
 over-limit holds/deadlines, REQUIRETLS behaviour across a
 real relay chain), and the MT-PRIORITY message header is not
 added for the caller (envelope parameter only).
+
+IMAP search-extension notes (2026-12-22): ESEARCH (RFC 4731),
+ESORT (RFC 5267), SEARCHRES (RFC 5182), SORT/THREAD
+(RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957) are implemented at
+the protocol layer in `src/imap_esearch.rs` + `ImapClient`
+methods (capability-gated by name, bounded parsers,
+mock-server tests). Still owed/honest: sync/GUI wiring (plain
+`UID SEARCH` + local sort/thread remain the live path),
+PARTIAL (RFC 9394) and FUZZY (RFC 6203), and real-server
+(Cyrus/Dovecot/Gmail) proof of advertisement spellings,
+ESORT ALL ordering, and saved-result lifetime across
+SELECT/EXPUNGE.

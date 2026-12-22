@@ -152,6 +152,26 @@ client (implicit TLS and STARTTLS; no downgrade path):
   logged or persisted. All command/header interpolation is
   injection-checked; response sizes are capped.
 
+## IMAP search extensions: ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
+
+`src/imap_esearch.rs` + `ImapClient` methods in
+`src/protocol.rs`: ESEARCH `RETURN (MIN MAX ALL COUNT)`
+(RFC 4731 — aggregates without transferring the full UID
+list; ALL kept in wire order as ranges, expansion capped
+and refused rather than truncated, COUNT/MIN/MAX
+disagreements reported as warnings), ESORT (RFC 5267) and
+SORT (RFC 5256; ARRIVAL/CC/DATE/FROM/SIZE/SUBJECT/TO plus
+DISPLAYFROM/DISPLAYTO from RFC 5957, REVERSE per key),
+THREAD REFERENCES/ORDEREDSUBJECT (RFC 5256; bounded
+nested-tree parsing, dummy roots for missing parents),
+and SEARCHRES (RFC 5182) `SAVE` with `UID FETCH/STORE/
+COPY/MOVE $` on the saved result. Every command is
+capability-gated by name — an unadvertised extension is
+refused locally, nothing sent. Honest limits: protocol
+layer only, sync/GUI still use plain `UID SEARCH` and
+local sort/thread; no PARTIAL (RFC 9394) / FUZZY
+(RFC 6203); no real-server proof yet.
+
 ## Live wiring (account setup -> sync -> outbox)
 
 `src/wiring.rs` connects the pieces into one GUI state machine:

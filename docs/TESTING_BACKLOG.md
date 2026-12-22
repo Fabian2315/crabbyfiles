@@ -6255,3 +6255,12 @@ app, the testing still owed before the app can be called done.
       runtime executing installed code under sandbox on
       Windows/macOS/Linux, and Roshan's real-Windows Browser
       TLS ROOT-store retest (not claimed by this bundle).
+## Mail IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22, chief lane 3)
+- [ ] Real-server proof owed: Cyrus/Dovecot/Gmail
+      advertisement spellings (ESEARCH/ESORT/SORT/
+      THREAD=/SEARCHRES), ESORT ALL wire ordering vs
+      compacted ranges, THREAD dummy-root shapes from a
+      real mailbox, and SEARCHRES `$` lifetime across
+      SELECT/EXPUNGE/other-client changes. Mock-server and
+      parser tests only so far; sync/GUI wiring owed
+      separately (plain UID SEARCH remains the live path).
