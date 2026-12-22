@@ -115,6 +115,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   serial 60; TEXT gains weekday/month names, minute-before-
   seconds, A/P, elapsed [h]/[m]/[s], scientific notation,
   trailing-comma scaling, conditional sections and General.
+### Notes: Markdown round-trip + hostile link/escaping (2026-12-21)
+- Canonical `blocks_to_markdown` serializer for the notes
+  Markdown subset: parse -> serialize -> parse is stable and
+  serialize is idempotent, pinned by a 40-case corpus plus a
+  seeded fragment corpus and a truncation sweep (issue #849).
+- Dangerous link/image schemes (`javascript:`, `data:`,
+  `vbscript:`, `file:`, entity/control-obfuscated spellings)
+  are neutralised to inert label text in inline, reference,
+  autolink, inline-image and standalone-image forms; raw HTML
+  stays literal. Reference links (`[a][ref]`, `[a][]`, `[a]`)
+  resolve against capped definition lines; code spans and
+  fences are run-length aware; escaped/nested link labels,
+  huge titles, deep nesting and table-escaped pipes are
+  bounded and round-trip. AI disclosure: LLM-only agent work
+  (Chief lane 5).
 
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
