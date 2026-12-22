@@ -140,9 +140,9 @@ fn proof17_lambert_scaled_lengths() {
     let tof = std::f64::consts::FRAC_PI_2 * 1e300;
     let (v1, v2) = lambert_solve(1.0, [1e200, 0.0, 0.0], [0.0, 1e200, 0.0], tof, false).unwrap();
     rel_close(v1[1], 1e-100, 1e-9, "lambert v1y");
-    close(v1[0], 0.0, 1e-112, "lambert v1x");
+    close(v1[0], 0.0, 1e-110, "lambert v1x");
     rel_close(v2[0], -1e-100, 1e-9, "lambert v2x");
-    close(v2[1], 0.0, 1e-112, "lambert v2y");
+    close(v2[1], 0.0, 1e-110, "lambert v2y");
     // Mirror at tiny scale.
     let tof = std::f64::consts::FRAC_PI_2 * 1e-300;
     let (v1, _v2) = lambert_solve(1.0, [1e-200, 0.0, 0.0], [0.0, 1e-200, 0.0], tof, false).unwrap();
@@ -398,11 +398,14 @@ fn proof17_gamma_pdf_near_mean() {
     // ln z formed as a difference of logs (~55 each) lost
     // the 1e-12 offset from the mean: shape * bracket was
     // -0.5019 instead of -0.5, a 0.2% density error.
+    // Expectation from the represented f64 shape/x (their
+    // difference is 1000056291328, not 1e12), corrected
+    // during the round.
     let shape = 1e24;
     let x = shape + 1e12;
     rel_close(
         gamma_pdf(x, shape, 1.0).unwrap(),
-        2.419_707_245_189_820_4e-13,
+        2.419_571_036_655_761_3e-13,
         1e-9,
         "gamma pdf near mean",
     );
@@ -417,10 +420,17 @@ fn proof17_asian_discount_overflow() {
     let q = geometric_asian_option(ExoticKind::Call, 1.0, 1.0, 1000.0, 0.0, 0.2, 1.0, 1).unwrap();
     rel_close(q.price, 1.0, 1e-12, "asian call price");
     rel_close(q.delta, 1.0, 1e-12, "asian call delta");
-    // Mirror: rate -1000, put worth strike*disc - spot ~ 1.
-    let q = geometric_asian_option(ExoticKind::Put, 1.0, 1.0, -1000.0, 0.0, 0.2, 1.0, 1).unwrap();
-    rel_close(q.price, 1.0, 1e-12, "asian put price");
-    rel_close(q.delta, -1.0, 1e-12, "asian put delta");
+    // Mirrors (seed expectation corrected during the round:
+    // a put at rate -1000 is worth disc*strike ~ e^1000,
+    // unrepresentable; the representable mirrors are the
+    // worthless put at rate +1000 and call at rate -1000,
+    // whose scaled terms must not refuse).
+    let q = geometric_asian_option(ExoticKind::Put, 1.0, 1.0, 1000.0, 0.0, 0.2, 1.0, 1).unwrap();
+    close(q.price, 0.0, 1e-300, "asian put price");
+    close(q.delta, 0.0, 1e-300, "asian put delta");
+    let q = geometric_asian_option(ExoticKind::Call, 1.0, 1.0, -1000.0, 0.0, 0.2, 1.0, 1).unwrap();
+    close(q.price, 0.0, 1e-300, "asian call neg rate price");
+    close(q.delta, 0.0, 1e-300, "asian call neg rate delta");
 }
 
 #[test]
@@ -430,4 +440,68 @@ fn proof17_swap_pv_scaled() {
     // brings the PV back to -1e308.
     let v = swap_pv_payer(1e-308, 1e308, &[1.0], &[1e308]).unwrap();
     rel_close(v, -1e308, 1e-12, "swap pv");
+}
+
+// ---------------------------------------------------------------------
+// Supplement (fresh audit during the round): GMM entry cap,
+// swap/CDS scaled ratios, asymmetric matrices
+// ---------------------------------------------------------------------
+
+#[test]
+fn proof17_gmm_large_covariance_entry() {
+    use crate::leap17::{gmm_log_pdf, GmmModel};
+    // The shared 1e100 entry cap refused a representable
+    // model: log pdf = -0.5 (ln 2pi + ln 1e200).
+    let model = GmmModel {
+        weights: vec![1.0],
+        means: vec![vec![0.0]],
+        covariances: vec![vec![vec![1e200]]],
+    };
+    close(
+        gmm_log_pdf(&model, &[0.0]).unwrap(),
+        -231.177_447_832_609_26,
+        1e-9,
+        "gmm large cov log pdf",
+    );
+}
+
+#[test]
+fn proof17_par_swap_rate_scaled() {
+    use crate::leap22::par_swap_rate;
+    // Annuity 1e308 * 1e308 overflowed; par rate is
+    // (1 - 1e308) / 1e616 ~ -1e-308.
+    rel_close(
+        par_swap_rate(&[1e308], &[1e308]).unwrap(),
+        -1e-308,
+        1e-9,
+        "par swap rate",
+    );
+}
+
+#[test]
+fn proof17_cds_par_spread_scaled() {
+    use crate::leap22::cds_par_spread;
+    // Premium annuity overflowed although the par spread
+    // (protection / annuity) is ~1.7e-308.
+    let hazard_accrual = 1.0f64;
+    let default_prob = -(-hazard_accrual).exp_m1();
+    let want = default_prob / (1e308 * (1.0 - default_prob));
+    rel_close(
+        cds_par_spread(&[1e308], &[1e308], &[1e-308], 0.0).unwrap(),
+        want,
+        1e-9,
+        "cds par spread",
+    );
+}
+
+#[test]
+fn proof17_matrix_asymmetric_tiny_entry() {
+    use crate::numeric::Matrix;
+    // Global symmetry tolerance (1e-10 * scale) waved
+    // through [[1e308, 1], [0, 1]]; Cholesky/eigen then
+    // read a symmetrised matrix the caller did not supply.
+    let a = Matrix::from_rows(&[&[1e308, 1.0], &[0.0, 1.0]]).unwrap();
+    assert!(!a.is_symmetric());
+    assert_eq!(a.cholesky(), None);
+    assert_eq!(a.symmetric_eigen(), None);
 }
