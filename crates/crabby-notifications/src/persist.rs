@@ -43,6 +43,11 @@ pub const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
 /// every other capped field) is well under this; longer lines
 /// are skipped without splitting/allocating their fields.
 pub const MAX_STORE_LINE_BYTES: usize = 16 * 1024;
+use crate::digest::{
+    merge_digest, DigestEntry, DigestPolicy, DigestQueue, MAX_DIGEST_ENTRIES,
+    MAX_DIGEST_INTERVAL_SECS, MAX_DIGEST_MAX_AGE_SECS, MAX_DIGEST_THRESHOLD,
+    MIN_DIGEST_INTERVAL_SECS, MIN_DIGEST_MAX_AGE_SECS,
+};
 use crate::schedule::{days_tag, parse_days, FocusSchedule, ScheduleSet};
 
 const HEADER: &str = "crabby-notifications 1";
@@ -264,6 +269,29 @@ pub fn serialize(center: &Center) -> String {
             u8::from(s.enabled)
         ));
     }
+    // Digest policy + queue: `digestcfg`/`digest` lines.
+    // Older binaries skip the unknown kinds; older stores
+    // have none and load with the default policy, empty queue.
+    // Title-only entries, capped like the loader accepts.
+    let policy = center.digest.policy;
+    out.push_str(&format!(
+        "digestcfg\t{}\t{}\t{}\t{}\n",
+        u8::from(policy.enabled),
+        policy.effective_interval_secs(),
+        policy.effective_threshold(),
+        policy.effective_max_age_secs()
+    ));
+    for e in center.digest.entries().iter().take(MAX_DIGEST_ENTRIES) {
+        out.push_str(&format!(
+            "digest\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            e.notification_id,
+            esc(&sanitize_text(&e.app_id, 128, false)),
+            esc(&sanitize_text(&e.app_name, 60, false)),
+            esc(&sanitize_text(&e.title, MAX_TITLE_CHARS, false)),
+            e.urgency.dbus_byte(),
+            clamp_timestamp(e.queued_unix)
+        ));
+    }
     for p in center.permissions.iter().take(MAX_PERMISSIONS) {
         out.push_str(&format!(
             "app\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -359,6 +387,9 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut quiet = QuietHours::default();
     let mut schedules = ScheduleSet::new();
     let mut seen_focus = false;
+    let mut digest_policy = DigestPolicy::default();
+    let mut seen_digestcfg = false;
+    let mut digest_entries: Vec<DigestEntry> = Vec::new();
     for line in lines {
         if line.len() > MAX_STORE_LINE_BYTES {
             continue; // hostile/corrupt line: skip, never split it
@@ -422,6 +453,66 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 })();
                 if let Some(schedule) = parsed {
                     let _ = schedules.add(schedule);
+                }
+            }
+            Some("digestcfg") if f.len() == 5 && !seen_digestcfg => {
+                // First valid row wins (a later duplicate must
+                // not re-enable a disabled digest); values must
+                // be canonical and already inside the policy
+                // ranges the writer emits, never clamped into
+                // a policy nobody configured.
+                let parsed = (|| {
+                    let enabled = parse_bool(f[1])?;
+                    let interval: i64 = parse_canon(f[2])?;
+                    let threshold: usize = parse_canon(f[3])?;
+                    let max_age: i64 = parse_canon(f[4])?;
+                    ((MIN_DIGEST_INTERVAL_SECS..=MAX_DIGEST_INTERVAL_SECS).contains(&interval)
+                        && (1..=MAX_DIGEST_THRESHOLD).contains(&threshold)
+                        && (MIN_DIGEST_MAX_AGE_SECS..=MAX_DIGEST_MAX_AGE_SECS).contains(&max_age))
+                    .then_some(DigestPolicy {
+                        enabled,
+                        interval_secs: interval,
+                        flush_threshold: threshold,
+                        max_age_secs: max_age,
+                    })
+                })();
+                if let Some(policy) = parsed {
+                    seen_digestcfg = true;
+                    digest_policy = policy;
+                }
+            }
+            Some("digest") if f.len() == 7 && digest_entries.len() < MAX_DIGEST_ENTRIES => {
+                let parsed = (|| {
+                    let id: u64 = parse_canon(f[1])?;
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || digest_entries
+                            .iter()
+                            .any(|e: &DigestEntry| e.notification_id == id)
+                    {
+                        return None;
+                    }
+                    let urgency_byte: u8 = parse_canon(f[5])?;
+                    if urgency_byte > 2 {
+                        return None;
+                    }
+                    let app_id = clean_exact(f[2], 512, 128)?;
+                    let app_name = clean_exact(f[3], 256, 60)?;
+                    let title = clean(f[4], 1024, MAX_TITLE_CHARS, false)?;
+                    if app_id.is_empty() || app_name.is_empty() || title.is_empty() {
+                        return None;
+                    }
+                    Some(DigestEntry {
+                        notification_id: id,
+                        app_id,
+                        app_name,
+                        title,
+                        urgency: Urgency::from_dbus_byte(urgency_byte),
+                        queued_unix: parse_ts(f[6])?,
+                    })
+                })();
+                if let Some(entry) = parsed {
+                    digest_entries.push(entry);
                 }
             }
             Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
@@ -614,6 +705,16 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut center = Center::default();
     center.restore(items, history, permissions, focus, quiet);
     center.schedules = schedules;
+    center.digest = DigestQueue::new(digest_policy);
+    // "Now" for the future-pin is the newest queued time
+    // itself: loading must not move entries, only sanitize.
+    let digest_now = digest_entries
+        .iter()
+        .map(|e| e.queued_unix)
+        .max()
+        .unwrap_or(0);
+    center.digest.restore(digest_entries, digest_now);
+    center.prune_digest_to_live();
     Ok(center)
 }
 
@@ -1294,6 +1395,8 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         let _ = set.add(schedule);
     }
     merged.schedules = set;
+    merged.digest = merge_digest(&base.digest, &local.digest, &disk.digest);
+    merged.prune_digest_to_live();
     merged
 }
 
@@ -2065,5 +2168,59 @@ mod proof141_tests {
                 format!("{HEADER}\nitem\t1\t{app}\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n");
             assert!(deserialize(&text).unwrap().items().is_empty(), "{app:?}");
         }
+    }
+
+    #[test]
+    fn digest_roundtrip_and_hostile_rows() {
+        use crate::model::{FocusMode, NewNotification};
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.digest.policy.interval_secs = 1800;
+        c.post(NewNotification::new("mail", "Mail", "Invoice", "body"), NOW)
+            .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        let back = deserialize(&serialize(&c)).unwrap();
+        assert_eq!(back.digest.len(), 1);
+        assert_eq!(back.digest.entries()[0].title, "Invoice");
+        assert_eq!(back.digest.policy.interval_secs, 1800);
+        // Duplicate digestcfg cannot re-enable; out-of-range
+        // policy and duplicate/orphan digest rows are skipped.
+        let text = format!(
+            "{HEADER}\n\
+             digestcfg\t0\t3600\t20\t604800\n\
+             digestcfg\t1\t60\t1\t3600\n\
+             digestcfg\t1\t99999999\t20\t604800\n\
+             item\t1\tmail\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
+             digest\t1\tmail\tMail\tHi\t1\t{NOW}\n\
+             digest\t1\tevil\tEvil\tRelabel\t2\t{NOW}\n\
+             digest\t99\tmail\tMail\tOrphan\t1\t{NOW}\n\
+             digest\t2\tmail\tMail\tBad urgency\t9\t{NOW}\n"
+        );
+        let back = deserialize(&text).unwrap();
+        assert!(!back.digest.policy.enabled, "first digestcfg wins");
+        assert_eq!(back.digest.len(), 1);
+        assert_eq!(back.digest.entries()[0].app_id, "mail");
+        // Pre-digest store loads with default policy, empty queue.
+        let old = format!("{HEADER}\nfocus\toff\t1320\t420\t0\n");
+        let back = deserialize(&old).unwrap();
+        assert!(back.digest.is_empty());
+        assert!(back.digest.policy.enabled);
+    }
+
+    #[test]
+    fn merge_digest_flush_on_disk_not_resurrected() {
+        use crate::model::{FocusMode, NewNotification};
+        let mut base = Center::default();
+        base.focus = FocusMode::DoNotDisturb;
+        base.post(NewNotification::new("mail", "Mail", "Invoice", ""), NOW)
+            .unwrap();
+        let local = base.clone();
+        let mut disk = base.clone();
+        assert!(disk.take_due_digest(NOW, true).is_some());
+        disk.post(NewNotification::new("chat", "Chat", "Ping", ""), NOW + 10)
+            .unwrap();
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.digest.len(), 1);
+        assert_eq!(merged.digest.entries()[0].app_id, "chat");
     }
 }

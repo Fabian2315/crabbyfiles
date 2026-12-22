@@ -16,6 +16,7 @@
 //! never auto-expire (freedesktop convention); other urgencies
 //! expire at their deadline or a default TTL.
 
+use crate::digest::{DigestEntry, DigestQueue, DigestSummary};
 use crate::schedule::{weekday_minute_from_unix, ScheduleSet};
 
 pub const MAX_TITLE_CHARS: usize = 120;
@@ -601,6 +602,10 @@ pub struct Center {
     /// ...). Combined with manual mode and quiet hours by
     /// [`Center::effective_focus_at`].
     pub schedules: ScheduleSet,
+    /// Silenced notifications awaiting a grouped digest
+    /// summary (see `crate::digest`). Fed by `post` whenever
+    /// delivery is silent; drained by `take_due_digest`.
+    pub digest: DigestQueue,
     /// Local minute-of-day used for quiet-hours/schedule
     /// decisions; the GUI updates it each tick (see
     /// [`Center::set_clock_from_unix`]), tests set it directly.
@@ -626,6 +631,7 @@ impl Default for Center {
             focus: FocusMode::Off,
             quiet_hours: QuietHours::default(),
             schedules: ScheduleSet::new(),
+            digest: DigestQueue::default(),
             minute_of_day: 12 * 60,
             weekday: 0,
             next_id: 1,
@@ -937,6 +943,7 @@ impl Center {
                 existing.snoozed_until_unix = None;
                 existing.source = new.source;
                 existing.transient = new.transient;
+                self.sync_digest(rid, &delivery, new.transient, now_unix);
                 return Ok(PostOutcome {
                     id: Some(rid),
                     delivery,
@@ -967,6 +974,7 @@ impl Center {
             match idx {
                 Some(idx) => {
                     let dropped = self.items.remove(idx);
+                    self.digest.remove(dropped.id);
                     self.record_closed(dropped, now_unix, CloseReason::Expired);
                 }
                 None => {
@@ -1016,11 +1024,67 @@ impl Center {
             },
         );
         self.enforce_cap(now_unix);
+        self.sync_digest(id, &delivery, new.transient, now_unix);
         Ok(PostOutcome {
             id: Some(id),
             delivery,
             replaced: false,
         })
+    }
+
+    /// Keep the digest in step with a live item's delivery:
+    /// silenced items queue for the summary, bannered items
+    /// (including a replacement that escalates out of silence)
+    /// leave it. Transient items never queue: their content
+    /// must not linger anywhere, digest included.
+    fn sync_digest(&mut self, id: u64, delivery: &Delivery, transient: bool, now_unix: i64) {
+        if transient || delivery.is_banner() {
+            self.digest.remove(id);
+            return;
+        }
+        if let Some(n) = self.items.iter().find(|n| n.id == id) {
+            let entry = DigestEntry {
+                notification_id: id,
+                app_id: n.app_id.clone(),
+                app_name: n.app_name.clone(),
+                title: n.title.clone(),
+                urgency: n.urgency,
+                queued_unix: now_unix,
+            };
+            self.digest.enqueue(entry, now_unix);
+        }
+    }
+
+    /// Drain the digest into a grouped summary when due (or
+    /// immediately with `force`). The caller banners/posts
+    /// the summary; posting it back through `post` under the
+    /// same focus mode would silence it again, so the center
+    /// deliberately does not self-post.
+    pub fn take_due_digest(&mut self, now_unix: i64, force: bool) -> Option<DigestSummary> {
+        self.digest.take_due(now_unix, force)
+    }
+
+    /// Drop digest entries whose live item is gone (restore /
+    /// merge): summarizing a notification the inbox no longer
+    /// holds would send the user looking for nothing.
+    pub(crate) fn prune_digest_to_live(&mut self) {
+        let live: std::collections::HashSet<u64> = self.items.iter().map(|n| n.id).collect();
+        let kept: Vec<DigestEntry> = self
+            .digest
+            .entries()
+            .iter()
+            .filter(|e| live.contains(&e.notification_id))
+            .cloned()
+            .collect();
+        if kept.len() != self.digest.len() {
+            let policy = self.digest.policy;
+            self.digest = DigestQueue::new(policy);
+            // Entries were already sanitized when queued;
+            // restore with their own queued time as "now" so
+            // the future-pin does not move them.
+            let now = kept.iter().map(|e| e.queued_unix).max().unwrap_or(0);
+            self.digest.restore(kept, now);
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1062,6 +1126,7 @@ impl Center {
                 })
                 .unwrap_or_else(|| self.items.len().saturating_sub(1));
             let dropped = self.items.remove(idx);
+            self.digest.remove(dropped.id);
             self.record_closed(dropped, now_unix, CloseReason::Expired);
         }
     }
@@ -1101,6 +1166,7 @@ impl Center {
     fn close(&mut self, id: u64, now_unix: i64, reason: CloseReason) -> bool {
         if let Some(idx) = self.items.iter().position(|n| n.id == id) {
             let n = self.items.remove(idx);
+            self.digest.remove(id);
             self.record_closed(n, now_unix, reason);
             true
         } else {
@@ -1151,6 +1217,7 @@ impl Center {
         while i < self.items.len() {
             if include_critical || self.items[i].urgency != Urgency::Critical {
                 let n = self.items.remove(i);
+                self.digest.remove(n.id);
                 self.record_closed(n, now_unix, CloseReason::Cleared);
                 cleared += 1;
             } else {
@@ -1234,6 +1301,7 @@ impl Center {
     pub fn mark_read(&mut self, id: u64) -> bool {
         if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
             n.read = true;
+            self.digest.remove(id);
             true
         } else {
             false
@@ -1248,6 +1316,9 @@ impl Center {
                 n += 1;
             }
         }
+        // Everything was just seen in the inbox; nothing is
+        // still "missed" for the digest to summarize.
+        self.digest.clear();
         n
     }
 
@@ -1415,6 +1486,7 @@ impl Center {
             .unwrap_or(0)
             .saturating_add(1);
         self.items = items;
+        self.prune_digest_to_live();
         self.history = history;
         self.permissions = deduped;
         self.focus = focus;
