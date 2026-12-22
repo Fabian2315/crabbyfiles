@@ -2056,3 +2056,280 @@ mod proof160_tests {
         assert!(parsed.skipped_lines >= 1, "{parsed:?}");
     }
 }
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+    use crate::track::Track;
+
+    #[cfg(not(windows))]
+    fn test_base() -> &'static Path {
+        Path::new("/music/lists")
+    }
+    #[cfg(windows)]
+    fn test_base() -> &'static Path {
+        Path::new(r"C:\music\lists")
+    }
+
+    #[test]
+    fn m3u_relative_round_trip_unicode_corpus() {
+        let base = test_base();
+        let entries: &[(&str, Option<f64>, &str)] = &[
+            ("Café au lait", Some(61.0), "rock/cafe.mp3"),
+            ("北京欢迎你", Some(123.0), "pop/beijing.mp3"),
+            ("🎵🎸 Emoji Band", None, "emoji/song.mp3"),
+            ("مرحبا بالعالم", Some(45.0), "arabic/hello.mp3"),
+            ("Title, with comma", Some(30.0), "comma-track.mp3"),
+            ("Plain track", Some(180.0), "rock/plain.mp3"),
+            ("Unknown duration", None, "pop/unknown.mp3"),
+            ("Zero seconds", Some(0.0), "electronic/zero.mp3"),
+            ("Cyrillic Песня", Some(240.0), "russian/pesnya.mp3"),
+            ("Greek Μουσική", Some(90.0), "greek/mousiki.mp3"),
+            ("Hindi संगीत", Some(75.0), "hindi/sangeet.mp3"),
+            ("Japanese 音楽", Some(150.0), "japanese/ongaku.mp3"),
+            ("Korean 음악", Some(200.0), "korean/eumak.mp3"),
+            ("Thai ดนตรี", Some(110.0), "thai/don-tri.mp3"),
+            ("Emoji 🎧🎶 only", Some(55.0), "emoji2/only.mp3"),
+            ("RTL שלום עולם", Some(330.0), "rtl/shalom.mp3"),
+            ("Combined é 中 🎵", Some(99.0), "mixed/combined.mp3"),
+            ("Accents naïve résumé", Some(17.0), "latin/accents.mp3"),
+            ("CJK 日文한글", Some(88.0), "cjk/mixed.mp3"),
+            ("Symbolic © ® ™ ♫", Some(12.0), "symbols/sym.mp3"),
+            ("Leading hash #title", Some(41.0), "hash/hash.mp3"),
+            ("Quote 'title' \"double\"", Some(5.0), "quote/q.mp3"),
+        ];
+        assert!(entries.len() >= 20, "corpus must have at least 20 entries");
+
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        let mut abs_paths = Vec::new();
+        for (title, duration, rel) in entries {
+            let path = base.join(rel);
+            let mut t = Track::from_path(0, path.clone(), 1).unwrap();
+            t.artist = "".into();
+            t.title = title.to_string();
+            t.duration_secs = *duration;
+            abs_paths.push(path.display().to_string());
+            ids.push(lib.insert(t));
+        }
+
+        let mut playlist = Playlist::new("Unicode Mix");
+        playlist.track_ids = ids.clone();
+
+        let m3u = export_m3u(&playlist, &lib, Some(base));
+        assert_eq!(m3u.written, entries.len(), "{}", m3u.text);
+        assert_eq!(m3u.skipped_dangling, 0);
+        assert_eq!(m3u.text.lines().nth(1), Some("#PLAYLIST:Unicode Mix"));
+
+        let parsed = parse_m3u(&m3u.text);
+        assert_eq!(parsed.name.as_deref(), Some("Unicode Mix"));
+        assert_eq!(parsed.entries.len(), entries.len());
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.skipped_lines, 0);
+
+        let report = resolve_import(&parsed, base, &lib);
+        assert_eq!(report.track_ids, ids, "round-trip order must survive");
+        assert!(
+            report.missing_paths.is_empty(),
+            "{:?}",
+            report.missing_paths
+        );
+        assert!(report.remote_locations.is_empty());
+
+        for (i, entry) in parsed.entries.iter().enumerate() {
+            let (title, duration, _rel) = entries[i];
+            assert_eq!(entry.title.as_deref(), Some(title), "entry {i} title");
+            assert_eq!(entry.duration_secs, duration, "entry {i} duration");
+            assert_eq!(
+                entry.local_path(base),
+                Some(normalize_path(Path::new(&abs_paths[i]))),
+                "entry {i} location"
+            );
+        }
+    }
+
+    #[test]
+    fn pls_absolute_round_trip_unicode_corpus() {
+        let base = test_base();
+        let entries: &[(&str, Option<f64>, &str)] = &[
+            ("Café au lait", Some(61.0), "rock/cafe.mp3"),
+            ("北京欢迎你", Some(123.0), "pop/beijing.mp3"),
+            ("🎵🎸 Emoji Band", None, "emoji/song.mp3"),
+            ("مرحبا بالعالم", Some(45.0), "arabic/hello.mp3"),
+            ("Title, with comma", Some(30.0), "comma-track.mp3"),
+            ("Plain track", Some(180.0), "rock/plain.mp3"),
+            ("Unknown duration", None, "pop/unknown.mp3"),
+            ("Zero seconds", Some(0.0), "electronic/zero.mp3"),
+            ("Cyrillic Песня", Some(240.0), "russian/pesnya.mp3"),
+            ("Greek Μουσική", Some(90.0), "greek/mousiki.mp3"),
+            ("Hindi संगीत", Some(75.0), "hindi/sangeet.mp3"),
+            ("Japanese 音楽", Some(150.0), "japanese/ongaku.mp3"),
+            ("Korean 음악", Some(200.0), "korean/eumak.mp3"),
+            ("Thai ดนตรี", Some(110.0), "thai/don-tri.mp3"),
+            ("Emoji 🎧🎶 only", Some(55.0), "emoji2/only.mp3"),
+            ("RTL שלום עולם", Some(330.0), "rtl/shalom.mp3"),
+            ("Combined é 中 🎵", Some(99.0), "mixed/combined.mp3"),
+            ("Accents naïve résumé", Some(17.0), "latin/accents.mp3"),
+            ("CJK 日文한글", Some(88.0), "cjk/mixed.mp3"),
+            ("Symbolic © ® ™ ♫", Some(12.0), "symbols/sym.mp3"),
+            ("Leading hash #title", Some(41.0), "hash/hash.mp3"),
+            ("Quote 'title' \"double\"", Some(5.0), "quote/q.mp3"),
+        ];
+        assert!(entries.len() >= 20, "corpus must have at least 20 entries");
+
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        let mut abs_paths = Vec::new();
+        for (title, duration, rel) in entries {
+            let path = base.join(rel);
+            let mut t = Track::from_path(0, path.clone(), 1).unwrap();
+            t.artist = "".into();
+            t.title = title.to_string();
+            t.duration_secs = *duration;
+            abs_paths.push(path.display().to_string());
+            ids.push(lib.insert(t));
+        }
+
+        let mut playlist = Playlist::new("Unicode Mix");
+        playlist.track_ids = ids.clone();
+
+        let pls = export_pls(&playlist, &lib, None);
+        assert_eq!(pls.written, entries.len(), "{}", pls.text);
+        assert!(pls
+            .text
+            .contains(&format!("NumberOfEntries={}", entries.len())));
+
+        let parsed = parse_pls(&pls.text);
+        assert_eq!(parsed.entries.len(), entries.len());
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.skipped_lines, 0);
+
+        // PLS orders by index N; assert order, title, duration, absolute location.
+        for (i, entry) in parsed.entries.iter().enumerate() {
+            let (title, duration, _rel) = entries[i];
+            assert_eq!(entry.title.as_deref(), Some(title), "entry {i} title");
+            assert_eq!(entry.duration_secs, duration, "entry {i} duration");
+            assert_eq!(entry.location, abs_paths[i], "entry {i} absolute location");
+        }
+
+        let report = resolve_import(&parsed, base, &lib);
+        assert_eq!(report.track_ids, ids, "round-trip order must survive");
+        assert!(report.missing_paths.is_empty());
+    }
+
+    #[test]
+    fn ten_thousand_entry_cap_imports_exact_count_no_drop() {
+        let text = {
+            let mut s = String::from("#EXTM3U\n");
+            for i in 0..10_000 {
+                s.push_str(&format!("#EXTINF:{},Track {}\ntrack{}.mp3\n", i, i, i));
+            }
+            s
+        };
+        let parsed = parse_m3u(&text);
+        assert_eq!(parsed.entries.len(), 10_000, "all 10,000 entries imported");
+        assert_eq!(parsed.skipped_lines, 0, "no lines dropped below cap");
+        assert!(!parsed.truncated, "10,000 is under the 50,000 entry cap");
+        // The exact dropped count the code reports is zero.
+        assert_eq!(parsed.skipped_lines, 0);
+    }
+
+    #[test]
+    fn m3u_truncation_sweep_never_panics() {
+        let text = "#EXTM3U\n#PLAYLIST:Mix\n#EXTINF:61,Song One\nsong one.mp3\n#EXTINF:123,Song Two\nsong two.mp3\n#EXTINF:-1,\n";
+        let mut n = 0;
+        while n <= text.len() {
+            if text.is_char_boundary(n) {
+                let _ = parse_m3u(&text[..n]);
+            }
+            n += 1;
+        }
+        let pls = "[playlist]\nFile1=song one.mp3\nTitle1=Song One\nLength1=61\nFile2=song two.mp3\nNumberOfEntries=2\n";
+        let mut n = 0;
+        while n <= pls.len() {
+            if pls.is_char_boundary(n) {
+                let _ = parse_pls(&pls[..n]);
+            }
+            n += 1;
+        }
+        let xspf = "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList>\
+         <track><location>song one.mp3</location><title>Song One</title><duration>61000</duration></track>\
+         <track><location>song two.mp3</location></track>\
+         </trackList></playlist>";
+        let mut n = 0;
+        while n <= xspf.len() {
+            if xspf.is_char_boundary(n) {
+                let _ = parse_xspf(&xspf[..n]);
+            }
+            n += 1;
+        }
+    }
+
+    #[test]
+    fn hostile_imports_bounded_without_panic() {
+        // Empty file.
+        let _ = parse_m3u("");
+        let _ = parse_pls("");
+        let _ = parse_xspf("");
+        // BOM + CRLF mix.
+        let _ = parse_m3u("\u{feff}#EXTM3U\r\n#EXTINF:1,T\r\nsong.mp3\r\n");
+        // NUL bytes inside lines are refused, not panicking.
+        let _ = parse_m3u(&format!("#EXTM3U\nsong\0.mp3\nok.mp3\n"));
+        // ../ traversal and absolute entries are kept by the parser (policy pinned below).
+        let parsed = parse_m3u("#EXTM3U\n../up.mp3\n/abs/x.mp3\n");
+        assert_eq!(parsed.entries.len(), 2);
+        // Duplicate PLS keys + gaps: first wins, counted.
+        let parsed = parse_pls(
+            "[playlist]\nFile1=a.mp3\nFile1=b.mp3\nTitle1=First\nNumberOfEntries=1\nFile3=c.mp3\n",
+        );
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].location, "a.mp3");
+        assert_eq!(parsed.entries[0].title.as_deref(), Some("First"));
+        assert!(parsed.skipped_lines >= 1);
+        // Huge single line refused (over MAX_ENTRY_CHARS).
+        let long = "x".repeat(MAX_ENTRY_CHARS + 1);
+        let parsed = parse_m3u(&format!("#EXTM3U\n{long}\nok.mp3\n"));
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.skipped_lines, 1);
+        // 10,000 plain entries bounded, no panic, no truncation.
+        let mut many = String::from("#EXTM3U\n");
+        for i in 0..10_000 {
+            many.push_str(&format!("track{}.mp3\n", i));
+        }
+        let parsed = parse_m3u(&many);
+        assert_eq!(parsed.entries.len(), 10_000);
+        assert!(!parsed.truncated);
+    }
+
+    #[test]
+    fn traversal_and_absolute_path_policy_pinned() {
+        let base = test_base();
+        // ../ is resolved lexically against base_dir and kept, never rejected.
+        let parsed = parse_m3u("#EXTM3U\n../up.mp3\n");
+        assert_eq!(parsed.entries.len(), 1);
+        let lp = parsed.entries[0].local_path(base).unwrap();
+        #[cfg(not(windows))]
+        assert_eq!(lp, Path::new("/music/up.mp3"));
+        #[cfg(windows)]
+        assert_eq!(lp, Path::new(r"C:\music\up.mp3"));
+        // Absolute path kept as-is on Unix; on Windows a drive-rooted absolute path is kept.
+        #[cfg(not(windows))]
+        {
+            let parsed = parse_m3u("#EXTM3U\n/abs/x.mp3\n");
+            assert_eq!(
+                parsed.entries[0].local_path(base),
+                Some(PathBuf::from("/abs/x.mp3"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            let parsed = parse_m3u("#EXTM3U\nC:\\abs\\x.mp3\n");
+            assert_eq!(parsed.entries.len(), 1);
+            assert!(parsed.entries[0].local_path(base).is_some());
+        }
+        // Remote URL preserved by name, never converted to a local path or fetched.
+        let parsed = parse_m3u("#EXTM3U\nhttps://example.invalid/live.mp3\n");
+        assert!(parsed.entries[0].is_remote());
+        assert_eq!(parsed.entries[0].local_path(base), None);
+    }
+}
