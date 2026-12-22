@@ -86,6 +86,35 @@ version (currently 0.2.0, pre-release; packaging prep on
   pinned to the configured origin), MD5 only where the server
   mandates it, no OAuth flow, and no real-server proof yet —
   RFC 7616 worked example plus mock-stream tests only.
+### Office: XLSX/ODS formula spellings — AVG alias, MODE.MULT/UNICHAR/UNICODE (2026-12-22, Chief lane 4)
+- **#771 audit note:** Backup restore-fidelity tree-diff
+  already landed 2026-12-21 (test
+  `issue771_restore_fidelity_tree_diff_on_clean_tree`,
+  TESTING_BACKLOG checked); the issue is closable by the
+  integrator. This lane took the next Office fidelity gap.
+- **`AVG` no longer exports as `#NAME?` in Excel.** The
+  Crabby-only alias was written verbatim into XLSX `<f>`
+  (ODS already converted it); `xlsx_formula_text` now
+  writes `AVERAGE`, covering cell, conditional-formatting
+  and data-validation formulas. String literals, longer
+  identifiers (`MYAVG`) and a bare defined-name reference
+  named `AVG` are untouched. Reimport returns `=AVERAGE(...)`
+  as a live formula.
+- **`MODE.MULT`, `UNICHAR`, `UNICODE` join the `_xlfn.`
+  table both ways.** They were implemented in the evaluator
+  but missing from the spelling tables: export wrote them
+  bare (Excel expects `_xlfn.MODE.MULT` etc.) and the XLSX
+  importer refused Excel's prefixed spelling, keeping only
+  the cached value. ODS export now writes
+  `COM.MICROSOFT.MODE.MULT` (like `MODE.SNGL`) and the ODS
+  importer maps `COM.MICROSOFT.MODE.MULT/UNICHAR/UNICODE`
+  back to live formulas.
+- Honest limits: spelling tables are still hand-maintained
+  per function family (a future function needs its row in
+  export + import); LibreOffice recalculation of
+  `COM.MICROSOFT.MODE.MULT` is unverified headless, as with
+  the rest of the 2010 family; no real Excel/Word proof.
+  AI-assisted (Muse) under Roshan's direction.
 
 ### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
 - **Per-volume trash actually resolves now.** `Trash::for_path`
