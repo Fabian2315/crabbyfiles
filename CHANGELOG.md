@@ -61,6 +61,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   (no compiled index), labeled caps (30,000 rules, 16 MiB file,
   filter/URL match lengths). Evaluating a ruleset blocks or rewrites
   nothing by itself. See `crates/crabby-browser/GAPS.md`.
+### Mail+Calendar: CardDAV Digest authentication (2026-12-22)
+- **CardDAV can now sign in to Digest-only servers.**
+  `crates/crabby-mail/src/dav_digest.rs` adds bounded RFC 7235
+  `WWW-Authenticate` challenge parsing (duplicate known params
+  refused, never first-wins) and an RFC 7616 Digest responder:
+  MD5/MD5-sess/SHA-256/SHA-256-sess (SHA-256 preferred),
+  `qop=auth` with `auth-int` accepted and other qop values
+  refused by name, RFC 2069 no-qop form, bounded `stale=true`
+  retries with no wrong-password retry loop, `charset=UTF-8`
+  `username*`, `userhash=true`, nonce-count that increments
+  per request and never wraps. Wired into the CardDAV
+  transport: `DavAuth::Digest` never sends the password, the
+  GUI's Basic session upgrades to Digest when a 401 offers it
+  (Radicale/DAViCal/Baikal-style servers), a Bearer token is
+  never downgraded into a Digest password hash, redirects
+  recompute the Digest `uri`, and the session reports the
+  scheme the server accepted.
+- Calendar's CalDAV Digest responder gained the same
+  `userhash` handling, and its `Debug` now redacts the
+  password (it previously derived `Debug` over the secret).
+- Honest limits: no SHA-512-256 (named refusal), no
+  `auth-conf`, challenge `domain` ignored (credentials stay
+  pinned to the configured origin), MD5 only where the server
+  mandates it, no OAuth flow, and no real-server proof yet —
+  RFC 7616 worked example plus mock-stream tests only.
 
 ### Files: per-volume trash resolution + strict .trashinfo (2026-12-22)
 - **Per-volume trash actually resolves now.** `Trash::for_path`
