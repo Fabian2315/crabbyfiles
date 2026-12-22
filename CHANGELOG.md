@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office: text/date formula corpus and fixes (2026-12-21)
+- Issue #848 corpus: 120+ pinned cases across
+  LEFT/RIGHT/MID/LEN/UPPER/LOWER/PROPER/TRIM/SUBSTITUTE/
+  REPLACE/REPT/FIND/SEARCH/VALUE/CHAR/CODE/UNICHAR/UNICODE,
+  DATEVALUE/TIMEVALUE/EDATE/EOMONTH/DATEDIF and TEXT format
+  codes, with exact error values and Unicode scalar
+  length/index semantics documented (LEN of an astral
+  character is 1, where Excel's UTF-16 count is 2).
+- Fixes the corpus exposed: REPLACE and UNICHAR/UNICODE
+  were missing; TRIM now collapses internal ASCII spaces
+  only; LEFT/RIGHT/MID/FIND/SEARCH negative or past-the-end
+  positions are #VALUE!; SEARCH wildcards match Unicode
+  case-insensitively with an iterative matcher (hostile
+  patterns cannot backtrack exponentially); SUBSTITUTE
+  refuses over-cap expansions before allocating; VALUE
+  reads currency/date/time text; DATEVALUE validates the
+  calendar (no silent normalisation), uses the 1930-2029
+  two-digit-year window and ignores a trailing time;
+  TIMEVALUE accepts fractional seconds and a leading date;
+  EDATE/EOMONTH before 1900 are #NUM! and Feb 1900 ends at
+  serial 60; TEXT gains weekday/month names, minute-before-
+  seconds, A/P, elapsed [h]/[m]/[s], scientific notation,
+  trailing-comma scaling, conditional sections and General.
+
 ### Contributor docs: app-table drift check (2026-12-21)
 - Removed 18 closed seed-issue links from
   `docs/GOOD_FIRST_ISSUES.md` and tightened the offline
