@@ -66,6 +66,33 @@ version (currently 0.2.0, pre-release; packaging prep on
   registry), `revert-layer` still approximates as `inherit`,
   and layers declared inside a false `@supports` do not
   register their order.
+### Mail: local filter/rules engine depth (2026-12-21)
+- Case-insensitive matching is Unicode case folding (`ß`/`ss`,
+  final sigma, ligatures) across contains/is/starts/ends/glob
+  and tag identity; filter regex folds per character (Sieve
+  keeps `i;ascii-casemap`). Glob gains `\*`/`\?`/`\\`
+  escapes for literal metacharacters.
+- Stop-processing action truncates the rest of its own rule
+  (validation warns the tail is unreachable); recipient
+  conditions see To/Cc/Bcc; body conditions scan safe text
+  from HTML-only bodies; `AttachmentSizeAtLeast(0)` requires
+  an attachment; sender-domain matching rejects no-`@`/empty-
+  local/empty-label addresses and accepts a trailing root dot.
+- Dry-run/apply consistency: moves to Sent/Outbox are refused
+  in both, tagging at the 64-label cap reports failure instead
+  of fake success, an over-limit (>256) rule set runs nothing,
+  and only later duplicates of a rule id are skipped.
+- Conflict analysis covers any priority (later rule wins,
+  named), folded duplicates, boolean/auth/attachment/negation
+  contradictions, and reachability that ignores invalid or
+  disabled stop rules and recognises Any-mode always-true
+  conditions. JSON import refuses wrong-typed fields instead
+  of silent defaults and round-trips extreme integers.
+  Explanation details are sanitised/bounded against bidi and
+  control-character spoofing in attachment names and labels.
+- Honest limits: header conditions still see only stored
+  headers; regex folding cannot expand `ß` to `ss`; conflict
+  overlap is a labelled heuristic, not a proof.
 
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
