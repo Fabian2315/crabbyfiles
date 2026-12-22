@@ -182,12 +182,25 @@ pub fn prev_section_page(rows: &[OutlineRow], page: usize) -> Option<usize> {
 /// Case-insensitive substring search over outline titles; returns
 /// rows with their full path so same-named sections stay distinct.
 pub fn search_outline<'a>(rows: &'a [OutlineRow], query: &str) -> Vec<&'a OutlineRow> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    // Same case folding as document search (ß -> ss,
+    // ligatures, final sigma): "strasse" must find a
+    // "Straße" section, not only in page text.
+    let query = query.trim();
+    if query.is_empty() {
         return Vec::new();
     }
+    let options = crate::search::SearchOptions::default();
+    let (needle, _) = crate::search::normalize_mapped(query, options);
     rows.iter()
-        .filter(|r| r.title.to_lowercase().contains(&q))
+        .filter(|r| {
+            let (hay, _) = crate::search::normalize_mapped(&r.title, options);
+            let mut found = false;
+            crate::search::for_each_match(&hay, &needle, &mut |_| {
+                found = true;
+                false
+            });
+            found
+        })
         .collect()
 }
 
@@ -211,7 +224,7 @@ pub fn visible_rows<'a>(
                 if n > 0 {
                     key.push('\u{1f}');
                 }
-                key.push_str(title);
+                push_escaped_title(&mut key, title);
                 if collapsed.contains(&key) {
                     return false;
                 }
@@ -221,8 +234,28 @@ pub fn visible_rows<'a>(
         .collect()
 }
 
+/// Escape the separator (and the escape char) inside a
+/// title so a title containing `\u{1f}` cannot forge the
+/// collapse key of a deeper ancestor path.
+fn push_escaped_title(key: &mut String, title: &str) {
+    for c in title.chars() {
+        match c {
+            '\\' => key.push_str("\\\\"),
+            '\u{1f}' => key.push_str("\\u{1f}"),
+            _ => key.push(c),
+        }
+    }
+}
+
 pub fn collapse_key(row: &OutlineRow) -> String {
-    row.path.join("\u{1f}")
+    let mut key = String::new();
+    for (n, title) in row.path.iter().enumerate() {
+        if n > 0 {
+            key.push('\u{1f}');
+        }
+        push_escaped_title(&mut key, title);
+    }
+    key
 }
 
 /// Search hits grouped by page for the results panel, pages in
@@ -264,32 +297,21 @@ pub fn highlight_segments(
     if query.is_empty() {
         return (snippet.to_string(), String::new(), String::new());
     }
-    // Normalise both sides char by char (lowercase can
-    // expand a char: İ -> i + combining dot) and KMP-scan
-    // the normalised sequence, mapping the match back to
-    // whole original chars. This matches find_all's
-    // semantics (query "i" matches inside İ) and stays
-    // linear where the old per-position rescan was
-    // quadratic on a cap-length query over its snippet.
+    // Normalise both sides with document search's exact
+    // folding (lowercase expansion İ -> i + combining dot,
+    // ß/ẞ -> ss, ligatures, final sigma) and KMP-scan the
+    // normalised sequence, mapping the match back to whole
+    // original chars. Highlighting with plain lowercase
+    // reported no match for hits search itself found
+    // ("strasse" in "Straße"). Linear, where a per-position
+    // rescan was quadratic on a cap-length query.
     let orig: Vec<char> = snippet.chars().collect();
-    let mut hay: Vec<char> = Vec::new();
-    let mut map: Vec<usize> = Vec::new();
-    for (i, c) in orig.iter().enumerate() {
-        if case_sensitive {
-            hay.push(*c);
-            map.push(i);
-        } else {
-            for lc in c.to_lowercase() {
-                hay.push(lc);
-                map.push(i);
-            }
-        }
-    }
-    let needle: Vec<char> = if case_sensitive {
-        query.chars().collect()
-    } else {
-        query.chars().flat_map(char::to_lowercase).collect()
+    let options = crate::search::SearchOptions {
+        case_sensitive,
+        whole_word: false,
     };
+    let (hay, map) = crate::search::normalize_mapped(snippet, options);
+    let (needle, _) = crate::search::normalize_mapped(query, options);
     if needle.is_empty() || needle.len() > hay.len() {
         return (snippet.to_string(), String::new(), String::new());
     }
@@ -562,5 +584,78 @@ mod proof17_tests {
         );
         let (_, matched, _) = highlight_segments("xİy", "i\u{307}", false);
         assert_eq!(matched, "İ");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    fn row(path: &[&str]) -> OutlineRow {
+        OutlineRow {
+            title: path.last().unwrap().to_string(),
+            page: Some(0),
+            depth: path.len() - 1,
+            path: path.iter().map(|s| s.to_string()).collect(),
+            has_children: false,
+            end_page: None,
+        }
+    }
+    #[test]
+    fn proof21_collapse_key_separator_in_title_cannot_forge_ancestor() {
+        // A title containing the \u{1f} join separator forged
+        // the collapse key of a two-level ancestor path, so
+        // collapsing A>B also hid an unrelated section.
+        let parent = row(&["A", "B"]);
+        let child = row(&["A", "B", "C"]);
+        let forged = row(&["A\u{1f}B", "X"]);
+        let rows = vec![parent.clone(), child, forged];
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(collapse_key(&parent));
+        let visible: Vec<&str> = visible_rows(&rows, &collapsed)
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(visible, vec!["B", "X"]);
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_highlight_folds_sharp_s_like_search() {
+        // Owed from proof21: search finds "strasse" in
+        // "Straße" (ß folds to ss); the snippet highlight
+        // must segment the same match, not report none.
+        let (before, matched, after) = highlight_segments("Die Straße ist lang", "strasse", false);
+        assert_eq!(
+            (before.as_str(), matched.as_str(), after.as_str()),
+            ("Die ", "Straße", " ist lang")
+        );
+        // And the reverse: query ß against an ss snippet.
+        let (_, matched, _) = highlight_segments("Die Strasse", "straße", false);
+        assert_eq!(matched, "Strasse");
+        // Ligatures and final sigma fold the same way.
+        let (_, matched, _) = highlight_segments("a ﬁle", "file", false);
+        assert_eq!(matched, "ﬁle");
+        let (_, matched, _) = highlight_segments("Σίσυφος", "σίσυφοσ", false);
+        assert_eq!(matched, "Σίσυφος");
+        // Case-sensitive search does not fold.
+        let (_, matched, _) = highlight_segments("Die Straße", "strasse", true);
+        assert!(matched.is_empty());
+    }
+    #[test]
+    fn proof24_outline_search_folds_sharp_s() {
+        let rows = outline_rows(
+            &[OutlineItem {
+                title: "Die Straße".into(),
+                page: Some(0),
+                depth: 0,
+                children: Vec::new(),
+            }],
+            1,
+        );
+        assert_eq!(search_outline(&rows, "strasse").len(), 1);
+        assert_eq!(search_outline(&rows, "STRASSE").len(), 1);
     }
 }

@@ -9,7 +9,7 @@ external dependencies, no telemetry):
   bullet/numbered lists with restart numbering, tables
   (header row, column weights), find/replace, undo/redo,
   plain-text and Markdown-subset import/export, and the own
-  line format `CRABDOC 1` (`.crabdoc`).
+  sealed line format `CRABDOC 2` (`.crabdoc`; legacy `CRABDOC 1` still read).
 - **Sheets**: sparse cells, formula lexer/parser/evaluator
   (refs, `$` refs, ranges, `+ - * / ^ % &`, comparisons,
   parentheses), functions SUM, AVERAGE/AVG, MIN, MAX, COUNT,
@@ -65,7 +65,12 @@ external dependencies, no telemetry):
   XLOOKUP; Leap-25 adds whole-row/column spill return),
   TEXTJOIN/IFS/IFNA (lazy branches, `_xlfn.` in .xlsx),
   ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/FLOOR/GCD/LCM,
-  SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/VALUE,
+  SUBSTITUTE/REPLACE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/
+  UNICHAR/UNICODE/VALUE (VALUE also reads currency, date and
+  time text; string indexing counts Unicode scalar values,
+  so LEN of an astral character is 1 where Excel's UTF-16
+  count is 2 — deliberate, a scalar never splits a surrogate
+  pair; combining marks count separately in both),
   COUNTBLANK/ISBLANK/ISNUMBER/ISTEXT/ISERROR/ISNA/ISLOGICAL
   and DATE/YEAR/MONTH/DAY/WEEKDAY on Excel 1900 serials
   (overflow normalisation, fictitious 1900-02-29 = serial 60;
@@ -73,8 +78,17 @@ external dependencies, no telemetry):
   clamping), DAYS, NETWORKDAYS/WORKDAY and their .INTL forms
   (weekend codes and 7-char masks, holiday ranges, negative
   ranges), WEEKNUM (types 1/2/21), ISOWEEKNUM, DATEDIF
-  (Y/M/D/YM/YD/MD), DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY,
-  Mon DD YYYY) and TIMEVALUE (HH:MM[:SS], AM/PM) (Leap-4;
+  (Y/M/D/YM/YD/MD, month-end clamping like EDATE),
+  DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY, Mon DD YYYY;
+  strict calendar validation, two-digit years in the
+  1930-2029 window, trailing time ignored, locale pinned
+  month-first) and TIMEVALUE (HH:MM[:SS[.fraction]], AM/PM,
+  leading date ignored) (Leap-4; TEXT format codes cover
+  sections, conditionals, colour codes ignored, scientific,
+  trailing-comma scaling, weekday/month names, elapsed
+  [h]/[m]/[s] — fraction formats, `?`/`_` digit-pad codes
+  and the fourth text section are refused as #VALUE!
+  rather than rendered wrong; issue #848 corpus pins this),
   ISOWEEKNUM/DAYS/.INTL forms carry the `_xlfn.` prefix in
   .xlsx; no NOW/TODAY — the model has no clock, and ODS
   writing passes the new names through unconverted, so
@@ -96,7 +110,7 @@ external dependencies, no telemetry):
   each), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
-  own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
+  sealed own format `CRABSHEET 2` (`.crabsheet`; legacy `CRABSHEET 1` still read), frozen panes +
   AutoFilter (Leap-16 model, Leap-17 completion: per-column
   checkbox values + include-blanks *or* comparison/custom
   criteria (`>100`, `>=20 and <30`, contains/begins/ends/
@@ -143,7 +157,7 @@ external dependencies, no telemetry):
   (text box, rect, rounded rect, ellipse, triangle, line,
   arrow, bar chart with data), z-order reorder, duplicate/
   move/delete slides, speaker notes, outline export, undo/
-  redo, own format `CRABDECK 1` (`.crabdeck`).
+  redo, sealed own format `CRABDECK 2` (`.crabdeck`; legacy `CRABDECK 1` still read).
 - **UI**: one window, app switcher + ribbon (File/Home/
   Insert/… tabs with grouped tools), Writer ruler + navigation
   + style gallery + computed page count/thumbnails/scrollbar
@@ -802,9 +816,14 @@ What does **not** exist — no compatibility is claimed:
   through paragraph-less wrapper items that LibreOffice
   shows as empty bullets; heading/title runs export at the
   paragraph style's size/boldness, as the Writer surface
-  renders them. XLSX formula text is written as typed, so
-  Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
-  (ODS formulas are converted to OpenFormula instead); cells
+  renders them. XLSX formula text is translated to Excel's
+  file spellings (Crabby-only `AVG` becomes `AVERAGE`;
+  post-2007 functions including `MODE.MULT`/`UNICHAR`/
+  `UNICODE` carry `_xlfn.`, and the importer strips it back
+  to a live formula; ODS uses OpenFormula with
+  `COM.MICROSOFT.` for the 2010 family incl. `MODE.MULT`);
+  other Crabby-only spellings, if added, would still show
+  `#NAME?` in Excel until mapped. Cells
   past the grid are dropped and XML-1.0-illegal characters
   stripped. The OOXML packages open and recalculate in
   LibreOffice (headless conversion checked 2026-12-16) and
@@ -1010,3 +1029,182 @@ subdocument is read/merged/expanded, nothing is
 played, and no cell is read or sparkline drawn.
 
 Leap-47 closed: sheets solver, writer text boxes, equations and sheets array formulas as recorded editor models (GUI panels, CLI, agent verbs, 0600 sidecars). Real interop remains open: nothing is solved, placed, typeset or evaluated.
+
+Leap-48 closed (chief lane 4, 2026-12-22): Sheets
+`TEXTBEFORE`/`TEXTAFTER` and `VALUETOTEXT`/`ARRAYTOTEXT`
+as real evaluated functions (previously absent). Delimiter
+may be a scalar, range or array constant (a delimiter list;
+longest wins at one position, occurrences never overlap,
+negative instance scans from the end so overlapping
+delimiters segment in reverse), `instance_num` (0 or beyond
+text length is `#VALUE!`, beyond occurrences `#N/A`),
+`match_mode` case folding (Unicode lowercase), `match_end`
+virtual end occurrence, lazy `if_not_found` of any type,
+empty delimiter matches immediately and empty text returns
+empty, per Microsoft's documented semantics. An array text
+broadcasts/spills while an array delimiter stays a list.
+`VALUETOTEXT` concise/strict (strict quotes text, doubling
+embedded quotes; blanks coerce to `0`; an error value
+becomes its code as text, a cycle still propagates) and
+broadcasts elementwise; `ARRAYTOTEXT` concise is the
+row-major `, `-joined list, strict the `{a,b;c,d}`
+array-constant spelling, both capped at 32,767 chars with
+`#VALUE!`. All four carry `_xlfn.` in .xlsx and
+`COM.MICROSOFT.*` in .ods and strip back on import;
+Excel/LibreOffice recalculation of those spellings is
+unverified (testing backlog), and no GUI function-picker
+entry was added (formulas type and evaluate as written).
+
+Leap-49 closed (chief lane 4, 2026-12-22): Sheets
+`REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` as real evaluated
+functions (previously absent: no evaluation and no
+`_xlfn.`/`COM.MICROSOFT.*` spellings, so Excel regex formulas
+imported as dead names). Own bounded backtracking engine in
+`src/regex_funcs.rs` (classes/POSIX, `\d\w\s`, anchors/`\b`,
+named groups, greedy/lazy `{n,m}`, backreferences, lookahead,
+inline flags, `\Q...\E`; step budget makes catastrophic
+patterns `#VALUE!`, never a hang). `REGEXEXTRACT` return_mode
+0 first match (broadcasts over array text/pattern), 1 all
+matches as a spill column, 2 capture groups as a spill row
+(non-participating group `#N/A`, no groups `#VALUE!`);
+`REGEXREPLACE` occurrence 0/n/-n with `$1`/`$&`/`$$`/`${name}`
+refs; `case_sensitivity` 0/1 on all three. Still open:
+lookbehind refused as `#VALUE!`, atomic groups parse as plain
+groups, possessive quantifiers as greedy, forward named
+backreferences refused, Excel/LibreOffice recalculation of
+the spellings and edge semantics unverified (testing
+backlog), no GUI function-picker entry.
+
+Leap-50 closed (chief lane 4, 2026-12-22): Sheets
+`GROUPBY`/`PIVOTBY` as real evaluated spill functions
+(previously absent: no evaluation and no
+`_xlfn.`/`COM.MICROSOFT.*` spellings, so Excel grouping
+formulas imported as dead names), plus standalone
+`PERCENTOF`. New `src/groupby.rs`: multi-level row/column
+fields, eta aggregators (`SUM`/`AVERAGE`/`COUNT`/`COUNTA`/
+`MAX`/`MIN`/`PRODUCT`/`MEDIAN`/`MODE.SNGL`/`STDEV.S`/
+`STDEV.P`/`VAR.S`/`VAR.P`/`PERCENTOF`, single or
+`HSTACK(...)` of several), `field_headers` 0/1/2/3 plus
+automatic detection, `total_depth` grand/subtotals with
+negative totals-first placement, scalar and vector
+`sort_order`, `filter_array`, GROUPBY `field_relationship`
+(hierarchy/table), PIVOTBY omitted `col_fields` and
+`relative_to` 0-4 PERCENTOF bases. Totals aggregate the
+underlying records, empty PIVOTBY intersections are blank,
+blank group keys count as `0`, text keys compare
+case-insensitively. Still open: a `LAMBDA(...)` or
+`VSTACK(...)` aggregator is refused `#VALUE!` (LAMBDA
+aggregators not wired into GROUPBY/PIVOTBY yet, never a
+silent wrong result);
+exact Excel header-row layout for multi-aggregation
+PIVOTBY, automatic-mode corner cases and eta-name storage
+in XLSX/ODS are unverified against real Excel/LibreOffice
+(testing backlog); no GUI function-picker entry.
+`LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/`BYROW`/`BYCOL`/
+`MAKEARRAY`/`ISOMITTED` as real evaluated functions
+(previously absent: no evaluation, no spill registration,
+no `_xlfn.`/`COM.MICROSOFT.*` spellings, so modern Excel
+LET/LAMBDA formulas imported as dead names). Closure by
+substitution: LET binds sequentially (scalar/array/LAMBDA
+values, shadowing of outer bindings and defined names,
+error values bound so `IFERROR` catches them and an
+unused error binding does not poison the result, 126-pair
+cap); LAMBDA invocation is postfix (`LAMBDA(x,x+1)(5)`,
+bound-variable `f(5)`), with captured bindings, optional
+`[x]` parameters + `ISOMITTED`, currying, branch-selected
+lambdas, and recursive LET-bound lambdas (self-reference
+marker substituted per invocation) under nested-depth
+96 / total-call 2,000,000 caps refusing `#NUM!`. MAP
+takes several same-shape arrays, BYROW/BYCOL pass
+row/column slices, MAKEARRAY passes 1-based row/column,
+REDUCE folds row-major with scalar/array/LAMBDA
+accumulators (omitted initial seeds from the first
+element), SCAN spills the running accumulator in the
+array's shape; element errors are error cells in landed
+spills. Uncalled LAMBDA is `#CALC!`; wrong arity, shape
+mismatch, duplicate/cell-reference parameters and
+non-LAMBDA callables are `#VALUE!`. All nine carry
+`_xlfn.` in `.xlsx` and `COM.MICROSOFT.*` in `.ods` and
+strip back on import. Still open: defined-name (Name
+Manager) LAMBDAs cannot be stored (defined names are
+ranges here), bare eta function names (`MAP(a,SUM)`) are
+not callables, optional-parameter ODS spelling and
+Excel/LibreOffice recalculation of all spellings/edge
+semantics unverified (testing backlog), no GUI
+function-picker entry.
+Complex-number family closed (chief lane 4, 2026-12-22):
+Sheets `COMPLEX` and all 25 `IM*` functions
+(`IMABS`/`IMAGINARY`/`IMARGUMENT`/`IMCONJUGATE`/`IMCOS`/
+`IMCOSH`/`IMCOT`/`IMCSC`/`IMCSCH`/`IMDIV`/`IMEXP`/`IMLN`/
+`IMLOG10`/`IMLOG2`/`IMPOWER`/`IMPRODUCT`/`IMREAL`/`IMSEC`/
+`IMSECH`/`IMSIN`/`IMSINH`/`IMSQRT`/`IMSUB`/`IMSUM`/`IMTAN`)
+as real evaluated functions (previously entirely absent,
+so engineering workbooks imported them as dead names).
+Excel `a+bi`/`a+bj` text parse/format in
+`src/complex_funcs.rs` (pure-real/pure-imaginary spellings,
+scientific coefficients, suffix preserved, mixed suffixes
+`#VALUE!`), principal-branch roots/logs/powers, poles and
+overflow `#NUM!`, `IMARGUMENT(0)` `#DIV/0!`, logicals
+refused, elementwise array broadcast/spill. Pre-2007
+built-in names, so bare spelling in both .xlsx and .ods,
+round-tripped on import/export. Still open: lowercase
+`i`/`j` suffixes only, interior spaces refused,
+coefficients print at 15 significant digits (last-bit
+round-trip loss), `IMABS` via `hypot` can return finite
+where Excel might overflow at ~1e308 components,
+Excel/LibreOffice recalculation unverified (testing
+backlog), no GUI function-picker entry.
+Engineering base-conversion + CONVERT family closed
+(chief lane 4 NEXT, 2026-12-22): Sheets `BIN2DEC`/
+`BIN2HEX`/`BIN2OCT`, `DEC2BIN`/`DEC2HEX`/`DEC2OCT`,
+`HEX2BIN`/`HEX2DEC`/`HEX2OCT`, `OCT2BIN`/`OCT2DEC`/
+`OCT2HEX` and `CONVERT` as real evaluated functions
+(previously entirely absent, so engineering workbooks
+imported them as dead names). Excel fixed-width model in
+`src/convert_funcs.rs`: 10-character spellings with the
+sign bit at 10/30/40 bits, two's-complement negatives,
+result constrained to the destination signed range
+(`HEX2BIN` only -512..=511), `places` padding 1..=10
+ignored for negatives, invalid digits/over-long
+spellings `#NUM!`, decimal input truncated toward zero.
+`CONVERT` covers the Excel unit table (mass, distance,
+time with a 365.25-day year, pressure, force, energy,
+power, magnetism, temperature incl. Rankine/Reaumur
+with below-absolute-zero `#NUM!`, volume, area,
+information, speed), case-sensitive codes with aliases,
+SI prefixes on metric units (squared/cubed for
+`m2`/`m3`), binary prefixes on `bit`/`byte`, unknown or
+cross-category units `#N/A`, elementwise broadcast.
+Pre-2007 built-ins, bare spelling in both .xlsx and
+.ods. Still open: Excel/LibreOffice recalculation of
+edge semantics unverified (places error precedence,
+exact prefixable-unit set, mmHg factor, `ms`-style
+prefix readings), no GUI function-picker entry, no
+real Windows/macOS proof.
+
+Securities/bond family closed (chief lane 4, 2026-12-22):
+`DAYS360`, `YEARFRAC`, `COUPDAYBS`/`COUPDAYS`/`COUPDAYSNC`/
+`COUPNCD`/`COUPNUM`/`COUPPCD`, `ACCRINT`/`ACCRINTM`,
+`PRICE`/`PRICEDISC`/`PRICEMAT`, `YIELD`/`YIELDDISC`/
+`YIELDMAT`, `DURATION`/`MDURATION`, `DISC`/`INTRATE`/
+`RECEIVED`, `TBILLEQ`/`TBILLPRICE`/`TBILLYIELD` and
+`AMORLINC` as real evaluated functions (previously absent:
+zero occurrences, so fixed-income workbooks imported them
+as dead names). New `src/bond_funcs.rs`: day-count bases
+0-4 (US/European 30/360 with their distinct month-end and
+February rules, actual/360, actual/365, ISDA actual/actual
+split by calendar year), coupon schedules anchored on
+maturity at frequency 1/2/4 with month-end anchoring,
+quasi-coupon accrued interest incl. calc_method, clean
+price with Excel's one-coupon-period special formula,
+yield by bisection inversion, Macaulay/modified duration,
+discount-security and T-bill formulas (TBILLEQ
+semiannual form beyond 182 days), linear depreciation
+prorated over the first period, elementwise broadcast,
+bare .xlsx/.ods spelling round-trip. Still open:
+`ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/`ODDLYIELD` and
+`AMORDEGRC` absent; Excel/LibreOffice recalculation of
+edge semantics (basis-1 denominators, TBILLEQ beyond 182
+days, February 30/360 corners, ACCRINT calc-method
+corners, YEARFRAC reversed dates) unverified (testing
+backlog); no GUI function-picker entry.

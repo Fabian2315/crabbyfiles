@@ -6,11 +6,26 @@
 //! This module is the honest, offline-testable core:
 //!
 //! - a bounded lexer/parser for the RFC 5228 core plus the
-//!   `fileinto`, `reject`, `imap4flags`, `copy`, `vacation`, and
-//!   `body` extensions (`require`/`if`/`elsif`/`else`/`stop`,
+//!   `fileinto`, `reject`/`ereject` (kept distinct), `imap4flags`,
+//!   `copy`, `vacation` (RFC 5230 `:from`/`:handle`/`:addresses`/
+//!   `:mime` retained in the AST, never dropped), and `body`
+//!   (RFC 5173 `:raw`/`:text` transform retained; `:content`
+//!   refused by name) extensions (`require`/`if`/`elsif`/`else`/`stop`,
 //!   `keep`/`discard`/`fileinto`/`redirect`/`reject`/flag actions,
 //!   `header`/`address`/`envelope`/`exists`/`size`/`body` tests
 //!   with `:contains`/`:is`/`:matches`, `allof`/`anyof`/`not`);
+//! - the `encoded-character` extension (RFC 5228 2.4.2.4):
+//!   `${hex:...}` / `${unicode:...}` sequences decode only when
+//!   required, malformed sequences stay verbatim, well-formed
+//!   out-of-range unicode is an error;
+//! - the `date` extension (RFC 5260): `date`/`currentdate`
+//!   tests with all 13 date parts, `:zone` offsets and
+//!   `:originalzone`; the local preview evaluates the stored
+//!   `Date` instant and caller-supplied clock/zone facts from
+//!   [`SieveContext`], never guessing them (missing facts are
+//!   a named diagnostic plus false). The sibling `index`
+//!   extension (`:index`/`:last`) is recognised but not
+//!   implemented and is named as such in validation;
 //! - a validator that reports missing `require`s, unknown
 //!   capabilities, and unsupported constructs; `:regex` is
 //!   implemented locally since Leap-5 ([`crate::regex`]:
@@ -101,11 +116,81 @@ impl Default for Comparator {
     }
 }
 
+/// RFC 5173 body transform. Default is `:text` (extracted
+/// text); `:raw` searches the undecoded body octets, which
+/// this client's extracted-text preview cannot reproduce
+/// exactly, so evaluation says so in its diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyTransform {
+    #[default]
+    Text,
+    Raw,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressPart {
     All,
     LocalPart,
     Domain,
+}
+
+/// RFC 5260 section 4.2 date-part values. Every part renders
+/// as a fixed-format string the match type/comparator then
+/// compare (`julian` is the Modified Julian Day: days since
+/// 00:00 UTC on 1858-11-17; `weekday` is 0=Sunday..6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatePart {
+    Year,
+    Month,
+    Day,
+    Date,
+    Julian,
+    Hour,
+    Minute,
+    Second,
+    Time,
+    Iso8601,
+    Std11,
+    Zone,
+    Weekday,
+}
+
+impl DatePart {
+    pub fn parse(name: &str) -> Option<DatePart> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "year" => DatePart::Year,
+            "month" => DatePart::Month,
+            "day" => DatePart::Day,
+            "date" => DatePart::Date,
+            "julian" => DatePart::Julian,
+            "hour" => DatePart::Hour,
+            "minute" => DatePart::Minute,
+            "second" => DatePart::Second,
+            "time" => DatePart::Time,
+            "iso8601" => DatePart::Iso8601,
+            "std11" => DatePart::Std11,
+            "zone" => DatePart::Zone,
+            "weekday" => DatePart::Weekday,
+            _ => return None,
+        })
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DatePart::Year => "year",
+            DatePart::Month => "month",
+            DatePart::Day => "day",
+            DatePart::Date => "date",
+            DatePart::Julian => "julian",
+            DatePart::Hour => "hour",
+            DatePart::Minute => "minute",
+            DatePart::Second => "second",
+            DatePart::Time => "time",
+            DatePart::Iso8601 => "iso8601",
+            DatePart::Std11 => "std11",
+            DatePart::Zone => "zone",
+            DatePart::Weekday => "weekday",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +229,21 @@ pub enum SieveTest {
         keys: Vec<String>,
         match_type: MatchType,
         comparator: Comparator,
+        transform: BodyTransform,
+    },
+    /// RFC 5260 `date` (header named) / `currentdate`
+    /// (`header: None`) test. `zone_offset_minutes` is the
+    /// `:zone` argument already decoded from `+hhmm`/`-hhmm`;
+    /// `original_zone` is `:originalzone` (date test only;
+    /// specifying both is a parse error, RFC 5260 4.1).
+    Date {
+        header: Option<String>,
+        part: DatePart,
+        keys: Vec<String>,
+        match_type: MatchType,
+        comparator: Comparator,
+        zone_offset_minutes: Option<i32>,
+        original_zone: bool,
     },
 }
 
@@ -164,6 +264,9 @@ pub enum SieveAction {
     },
     Reject {
         reason: String,
+        /// `ereject` (RFC 5429) vs `reject`: kept distinct;
+        /// each needs its own `require` capability.
+        enhanced: bool,
     },
     SetFlag(Vec<String>),
     AddFlag(Vec<String>),
@@ -173,6 +276,14 @@ pub enum SieveAction {
         days: Option<u32>,
         subject: Option<String>,
         message: String,
+        /// RFC 5230 tags, retained (previously parsed and
+        /// silently dropped): reply `From`, suppression
+        /// `:handle`, own `:addresses`, and `:mime` (the
+        /// message is a MIME entity, not plain text).
+        from: Option<String>,
+        handle: Option<String>,
+        addresses: Vec<String>,
+        mime: bool,
     },
 }
 
@@ -205,12 +316,34 @@ impl SieveAction {
                     if *copy { " (copy)" } else { "" }
                 )
             }
-            SieveAction::Reject { reason } => format!("reject: {reason}"),
+            SieveAction::Reject { reason, enhanced } => {
+                format!("{}: {reason}", if *enhanced { "ereject" } else { "reject" })
+            }
             SieveAction::SetFlag(f) => format!("set flags {}", f.join(" ")),
             SieveAction::AddFlag(f) => format!("add flags {}", f.join(" ")),
             SieveAction::RemoveFlag(f) => format!("remove flags {}", f.join(" ")),
-            SieveAction::Vacation { days, .. } => {
-                format!("vacation reply (every {} days)", days.unwrap_or(7))
+            SieveAction::Vacation {
+                days,
+                from,
+                handle,
+                addresses,
+                mime,
+                ..
+            } => {
+                let mut out = format!("vacation reply (every {} days)", days.unwrap_or(7));
+                if let Some(from) = from {
+                    out.push_str(&format!(" from {from}"));
+                }
+                if let Some(handle) = handle {
+                    out.push_str(&format!(" handle {handle:?}"));
+                }
+                if !addresses.is_empty() {
+                    out.push_str(&format!(" for {}", addresses.join(", ")));
+                }
+                if *mime {
+                    out.push_str(" (mime)");
+                }
+                out
             }
         }
     }
@@ -261,6 +394,9 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
     if input.len() > MAX_SIEVE_SCRIPT_BYTES {
         return Err(err(1, "script exceeds 256 KiB bound"));
     }
+    // A single leading UTF-8 BOM (common editor output) is
+    // skipped; a BOM anywhere else is an unexpected character.
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -352,19 +488,29 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
                             break;
                         }
                         b'\\' if i + 1 < bytes.len() => {
-                            // RFC 5228: only \" and \\ are escapes;
-                            // anything else keeps the escaped char
-                            // verbatim (e.g. "\Seen" flag names).
-                            let n = bytes[i + 1] as char;
-                            if n == '"' || n == '\\' {
-                                s.push(n);
-                            } else {
-                                s.push('\\');
-                                s.push(n);
+                            // RFC 5228 2.4.2: only \" and \\ are
+                            // escapes; an undefined escape is
+                            // interpreted as if there were no
+                            // backslash ("\a" is "a"), so flag
+                            // names must be written "\\Seen".
+                            let rest = &input[i + 1..];
+                            let n = rest.chars().next().unwrap_or('\\');
+                            if n == '\n' {
+                                line += 1;
                             }
-                            i += 2;
+                            if n == '\0' {
+                                return Err(err(start, "unencoded NUL in string"));
+                            }
+                            s.push(n);
+                            i += 1 + n.len_utf8();
                         }
-                        b'\n' => return Err(err(start, "newline in quoted string")),
+                        b'\0' => return Err(err(start, "unencoded NUL in string")),
+                        // Quoted strings may span multiple lines.
+                        b'\n' => {
+                            line += 1;
+                            s.push('\n');
+                            i += 1;
+                        }
                         _ => {
                             let ch_len = utf8_len(bytes[i]);
                             let end = (i + ch_len).min(bytes.len());
@@ -427,6 +573,18 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
                     && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
                 {
                     let start = line;
+                    // Only whitespace or a hash comment may follow
+                    // `text:` on its line (RFC 5228 2.4.2).
+                    let mut j = i + 5;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'#' {
+                        return Err(err(
+                            start,
+                            "only whitespace or a # comment may follow text:",
+                        ));
+                    }
                     // Skip to end of the `text:` line.
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
@@ -443,6 +601,9 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
                             i += 1;
                         }
                         let raw = input[line_start..i].trim_end_matches('\r');
+                        if raw.contains('\0') {
+                            return Err(err(start, "unencoded NUL in string"));
+                        }
                         if i < bytes.len() {
                             i += 1;
                             line += 1;
@@ -583,12 +744,28 @@ impl Parser {
             None => Err(err(self.line(), "expected string, found end of script")),
         }
     }
+    /// Exactly one bare string. A bracketed string-list is a
+    /// different grammar production (RFC 5228 2.4.2): accepting
+    /// `fileinto ["Folder"]` would silently bless a script a
+    /// server refuses, so it is an explicit error here.
     fn one_string(&mut self, what: &str) -> Result<String, SieveError> {
-        let mut list = self.string_list()?;
-        if list.len() != 1 {
-            return Err(err(self.line(), format!("{what} takes exactly one string")));
+        match self.next() {
+            Some(Lexed {
+                tok: Tok::Str(s), ..
+            }) => Ok(s),
+            Some(Lexed {
+                tok: Tok::LBracket,
+                line,
+            }) => Err(err(
+                line,
+                format!("{what} takes one string, not a string list"),
+            )),
+            Some(t) => Err(err(t.line, format!("{what} takes exactly one string"))),
+            None => Err(err(
+                self.line(),
+                format!("{what} takes exactly one string, found end of script"),
+            )),
         }
-        Ok(list.remove(0))
     }
 }
 
@@ -596,17 +773,60 @@ struct TestArgs {
     match_type: MatchType,
     comparator: Comparator,
     part: AddressPart,
+    transform: BodyTransform,
+    zone_offset_minutes: Option<i32>,
+    original_zone: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestKind {
+    Header,
+    Address,
+    Body,
+    /// RFC 5260 `date`: `:zone` and `:originalzone` allowed.
+    Date,
+    /// RFC 5260 `currentdate`: `:zone` only.
+    CurrentDate,
+}
+
+/// Decode an RFC 5260 `:zone` value: sign plus exactly four
+/// digits `hhmm`, hours 00..=23 and minutes 00..=59. Anything
+/// else is refused by name, never clamped or guessed.
+fn parse_zone_offset(value: &str) -> Option<i32> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || !matches!(bytes[0], b'+' | b'-') {
+        return None;
+    }
+    if !bytes[1..].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = value[1..3].parse().ok()?;
+    let minutes: i32 = value[3..5].parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let total = hours * 60 + minutes;
+    Some(if bytes[0] == b'-' { -total } else { total })
 }
 
 /// Consume leading `:tag` arguments shared by string tests.
 /// Returns remaining positional handling to the caller; unknown
-/// tags are a parse error (never silently ignored).
-fn parse_test_tags(p: &mut Parser) -> Result<TestArgs, SieveError> {
+/// tags are a parse error (never silently ignored). Conflicting
+/// or repeated tagged arguments are an error (RFC 5228 2.6),
+/// as are address-part tags on header/body tests and body
+/// transforms on non-body tests.
+fn parse_test_tags(p: &mut Parser, kind: TestKind) -> Result<TestArgs, SieveError> {
     let mut args = TestArgs {
         match_type: MatchType::Is,
         comparator: Comparator::default(),
         part: AddressPart::All,
+        transform: BodyTransform::default(),
+        zone_offset_minutes: None,
+        original_zone: false,
     };
+    let (mut seen_match, mut seen_comparator, mut seen_part, mut seen_transform) =
+        (false, false, false, false);
+    let mut seen_zone = false;
     loop {
         let Some(Lexed {
             tok: Tok::Tag(tag),
@@ -617,11 +837,23 @@ fn parse_test_tags(p: &mut Parser) -> Result<TestArgs, SieveError> {
         };
         p.next();
         match tag.as_str() {
-            "contains" => args.match_type = MatchType::Contains,
-            "is" => args.match_type = MatchType::Is,
-            "matches" => args.match_type = MatchType::Matches,
-            "regex" => args.match_type = MatchType::Regex,
+            "contains" | "is" | "matches" | "regex" => {
+                if seen_match {
+                    return Err(err(line, "more than one match type given"));
+                }
+                seen_match = true;
+                args.match_type = match tag.as_str() {
+                    "contains" => MatchType::Contains,
+                    "is" => MatchType::Is,
+                    "matches" => MatchType::Matches,
+                    _ => MatchType::Regex,
+                };
+            }
             "comparator" => {
+                if seen_comparator {
+                    return Err(err(line, "more than one :comparator given"));
+                }
+                seen_comparator = true;
                 let name = p.one_string(":comparator")?;
                 args.comparator = match name.to_ascii_lowercase().as_str() {
                     "i;ascii-casemap" => Comparator::AsciiCasemap,
@@ -629,12 +861,94 @@ fn parse_test_tags(p: &mut Parser) -> Result<TestArgs, SieveError> {
                     other => Comparator::Unknown(other.to_string()),
                 };
             }
-            "all" => args.part = AddressPart::All,
-            "localpart" => args.part = AddressPart::LocalPart,
-            "domain" => args.part = AddressPart::Domain,
-            // body extension transforms: accepted, modelled as raw
-            // text search (our body is already extracted text).
-            "raw" | "text" => {}
+            "all" | "localpart" | "domain" => {
+                if kind != TestKind::Address {
+                    return Err(err(
+                        line,
+                        format!(":{tag} address-part is only valid on address/envelope tests"),
+                    ));
+                }
+                if seen_part {
+                    return Err(err(line, "more than one address-part given"));
+                }
+                seen_part = true;
+                args.part = match tag.as_str() {
+                    "all" => AddressPart::All,
+                    "localpart" => AddressPart::LocalPart,
+                    _ => AddressPart::Domain,
+                };
+            }
+            // RFC 5173 body transforms: retained in the AST.
+            // `:content` (media-type part selection) is not
+            // implemented and is refused by name, never ignored.
+            "raw" | "text" => {
+                if kind != TestKind::Body {
+                    return Err(err(
+                        line,
+                        format!(":{tag} body transform is only valid on the body test"),
+                    ));
+                }
+                if seen_transform {
+                    return Err(err(line, "more than one body transform given"));
+                }
+                seen_transform = true;
+                args.transform = if tag == "raw" {
+                    BodyTransform::Raw
+                } else {
+                    BodyTransform::Text
+                };
+            }
+            "content" => {
+                return Err(err(
+                    line,
+                    "body :content transform is not implemented (refused, not ignored)",
+                ));
+            }
+            // RFC 5260 4.1 zone arguments, in any tag order
+            // (the RFC examples put :originalzone after the
+            // match type). Both together is an error.
+            "zone" | "originalzone" => {
+                if !matches!(kind, TestKind::Date | TestKind::CurrentDate) {
+                    return Err(err(
+                        line,
+                        format!(":{tag} is only valid on date/currentdate tests"),
+                    ));
+                }
+                if tag == "originalzone" && kind == TestKind::CurrentDate {
+                    return Err(err(
+                        line,
+                        ":originalzone is only valid on the date test, not currentdate",
+                    ));
+                }
+                if seen_zone {
+                    return Err(err(
+                        line,
+                        "more than one of :zone/:originalzone given (RFC 5260 4.1)",
+                    ));
+                }
+                seen_zone = true;
+                if tag == "zone" {
+                    let raw = p.one_string(":zone")?;
+                    args.zone_offset_minutes = Some(parse_zone_offset(&raw).ok_or_else(|| {
+                        err(
+                            line,
+                            format!(
+                                ":zone {raw:?} is not a valid time-zone offset (sign plus hhmm, hours 00..=23, minutes 00..=59)"
+                            ),
+                        )
+                    })?);
+                } else {
+                    args.original_zone = true;
+                }
+            }
+            // RFC 5260 index extension: recognised, refused by
+            // name rather than silently matching every field.
+            "index" | "last" => {
+                return Err(err(
+                    line,
+                    format!(":{tag} (index extension) is not implemented (refused, not ignored)"),
+                ));
+            }
             other => return Err(err(line, format!("unknown test tag :{other}"))),
         }
     }
@@ -676,7 +990,7 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
         }
         "not" => Ok(SieveTest::Not(Box::new(parse_test(p, depth + 1)?))),
         "header" => {
-            let a = parse_test_tags(p)?;
+            let a = parse_test_tags(p, TestKind::Header)?;
             let names = p.string_list()?;
             let keys = p.string_list()?;
             Ok(SieveTest::Header {
@@ -687,7 +1001,7 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
             })
         }
         "address" | "envelope" => {
-            let a = parse_test_tags(p)?;
+            let a = parse_test_tags(p, TestKind::Address)?;
             let names = p.string_list()?;
             let keys = p.string_list()?;
             if name == "address" {
@@ -732,17 +1046,52 @@ fn parse_test(p: &mut Parser, depth: usize) -> Result<SieveTest, SieveError> {
             }
         }
         "body" => {
-            let a = parse_test_tags(p)?;
+            let a = parse_test_tags(p, TestKind::Body)?;
             let keys = p.string_list()?;
             Ok(SieveTest::Body {
                 keys,
                 match_type: a.match_type,
                 comparator: a.comparator,
+                transform: a.transform,
+            })
+        }
+        "date" | "currentdate" => {
+            let a = parse_test_tags(
+                p,
+                if name == "date" {
+                    TestKind::Date
+                } else {
+                    TestKind::CurrentDate
+                },
+            )?;
+            let header = if name == "date" {
+                Some(p.one_string("date header-name")?)
+            } else {
+                None
+            };
+            let part_raw = p.one_string("date-part")?;
+            let part = DatePart::parse(&part_raw).ok_or_else(|| {
+                err(
+                    line,
+                    format!(
+                        "unknown date-part {part_raw:?} (year/month/day/date/julian/hour/minute/second/time/iso8601/std11/zone/weekday)"
+                    ),
+                )
+            })?;
+            let keys = p.string_list()?;
+            Ok(SieveTest::Date {
+                header,
+                part,
+                keys,
+                match_type: a.match_type,
+                comparator: a.comparator,
+                zone_offset_minutes: a.zone_offset_minutes,
+                original_zone: a.original_zone,
             })
         }
         other => Err(err(
             line,
-            format!("unknown or unsupported test {other:?} (supported: header/address/envelope/exists/size/body/allof/anyof/not/true/false)"),
+            format!("unknown or unsupported test {other:?} (supported: header/address/envelope/exists/size/body/date/currentdate/allof/anyof/not/true/false)"),
         )),
     }
 }
@@ -769,10 +1118,18 @@ fn parse_block(p: &mut Parser, depth: usize) -> Result<Vec<SieveCommand>, SieveE
 }
 
 /// Optional `:flags "..."` / `:copy` tags before an action's
-/// positional argument. Returns (flags, copy).
-fn parse_action_tags(p: &mut Parser) -> Result<(Vec<String>, bool), SieveError> {
+/// positional argument. Returns (flags, copy). Tags the action
+/// does not take, and repeated tags, are parse errors rather
+/// than silently dropped (RFC 5228 2.6).
+fn parse_action_tags(
+    p: &mut Parser,
+    action: &str,
+    allow_flags: bool,
+    allow_copy: bool,
+) -> Result<(Vec<String>, bool), SieveError> {
     let mut flags = Vec::new();
     let mut copy = false;
+    let (mut seen_flags, mut seen_copy) = (false, false);
     loop {
         let Some(Lexed {
             tok: Tok::Tag(tag),
@@ -783,11 +1140,24 @@ fn parse_action_tags(p: &mut Parser) -> Result<(Vec<String>, bool), SieveError> 
         };
         p.next();
         match tag.as_str() {
-            "flags" => {
+            "flags" if allow_flags => {
+                if seen_flags {
+                    return Err(err(line, "more than one :flags given"));
+                }
+                seen_flags = true;
                 let raw = p.one_string(":flags")?;
                 flags = raw.split_whitespace().map(|s| s.to_string()).collect();
             }
-            "copy" => copy = true,
+            "copy" if allow_copy => {
+                if seen_copy {
+                    return Err(err(line, "more than one :copy given"));
+                }
+                seen_copy = true;
+                copy = true;
+            }
+            "flags" | "copy" => {
+                return Err(err(line, format!(":{tag} is not valid on {action}")));
+            }
             other => return Err(err(line, format!("unknown action tag :{other}"))),
         }
     }
@@ -802,6 +1172,12 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
     let (name, line) = p.ident()?;
     match name.as_str() {
         "require" => {
+            if depth > 0 {
+                return Err(err(
+                    line,
+                    "require is only allowed at the top of the script",
+                ));
+            }
             let caps = p.string_list()?;
             p.expect(&Tok::Semicolon, "';'")?;
             Ok(SieveCommand::Require(caps))
@@ -845,7 +1221,7 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
             Ok(SieveCommand::Stop)
         }
         "keep" => {
-            let (flags, _) = parse_action_tags(p)?;
+            let (flags, _) = parse_action_tags(p, "keep", true, false)?;
             p.expect(&Tok::Semicolon, "';'")?;
             Ok(SieveCommand::Action(SieveAction::Keep { flags }))
         }
@@ -854,7 +1230,7 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
             Ok(SieveCommand::Action(SieveAction::Discard))
         }
         "fileinto" => {
-            let (flags, copy) = parse_action_tags(p)?;
+            let (flags, copy) = parse_action_tags(p, "fileinto", true, true)?;
             let folder = p.one_string("fileinto")?;
             p.expect(&Tok::Semicolon, "';'")?;
             Ok(SieveCommand::Action(SieveAction::FileInto {
@@ -864,7 +1240,7 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
             }))
         }
         "redirect" => {
-            let (_, copy) = parse_action_tags(p)?;
+            let (_, copy) = parse_action_tags(p, "redirect", false, true)?;
             let address = p.one_string("redirect")?;
             p.expect(&Tok::Semicolon, "';'")?;
             Ok(SieveCommand::Action(SieveAction::Redirect {
@@ -873,14 +1249,30 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
             }))
         }
         "reject" | "ereject" => {
-            let reason = p.one_string("reject")?;
+            let reason = p.one_string(&name)?;
             p.expect(&Tok::Semicolon, "';'")?;
-            Ok(SieveCommand::Action(SieveAction::Reject { reason }))
+            Ok(SieveCommand::Action(SieveAction::Reject {
+                reason,
+                enhanced: name == "ereject",
+            }))
         }
         "setflag" | "addflag" | "removeflag" => {
-            // Optional variable-name string (variables extension)
-            // is not modelled; a single string is the flag list.
+            // The two-string form names a variables-extension
+            // variable; that is refused by name below, never
+            // read as the flag list with the flags dropped.
             let raw = p.one_string(&name)?;
+            if matches!(
+                p.peek(),
+                Some(Lexed {
+                    tok: Tok::Str(_),
+                    ..
+                })
+            ) {
+                return Err(err(
+                    line,
+                    format!("{name} with a variable name needs the variables extension, which is not implemented"),
+                ));
+            }
             p.expect(&Tok::Semicolon, "';'")?;
             let flags: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
             Ok(SieveCommand::Action(match name.as_str() {
@@ -892,6 +1284,11 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
         "vacation" => {
             let mut days = None;
             let mut subject = None;
+            let mut from = None;
+            let mut handle = None;
+            let mut addresses: Vec<String> = Vec::new();
+            let mut mime = false;
+            let mut seen_tags: Vec<String> = Vec::new();
             loop {
                 let Some(Lexed {
                     tok: Tok::Tag(tag),
@@ -901,21 +1298,37 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
                     break;
                 };
                 p.next();
+                if seen_tags.contains(&tag) {
+                    return Err(err(l, format!("more than one :{tag} given")));
+                }
+                seen_tags.push(tag.clone());
                 match tag.as_str() {
                     "days" => match p.next() {
                         Some(Lexed {
                             tok: Tok::Number(n),
                             ..
-                        }) => days = Some(n.min(u32::MAX as u64) as u32),
+                        }) => {
+                            days = Some(
+                                u32::try_from(n)
+                                    .map_err(|_| err(l, "vacation :days out of range"))?,
+                            );
+                        }
                         Some(t) => return Err(err(t.line, ":days takes a number")),
                         None => return Err(err(l, ":days takes a number")),
                     },
                     "subject" => subject = Some(p.one_string(":subject")?),
-                    "from" | "addresses" | "mime" | "handle" => {
-                        // Accepted for compatibility, not modelled.
-                        if tag != "mime" {
-                            let _ = p.string_list()?;
-                        }
+                    // RFC 5230 tags are retained in the AST;
+                    // dropping them would change suppression /
+                    // reply semantics silently.
+                    "from" => from = Some(p.one_string(":from")?),
+                    "handle" => handle = Some(p.one_string(":handle")?),
+                    "addresses" => addresses = p.string_list()?,
+                    "mime" => mime = true,
+                    "seconds" => {
+                        return Err(err(
+                            l,
+                            "vacation :seconds (RFC 6131) is not implemented (refused, not ignored)",
+                        ));
                     }
                     other => return Err(err(l, format!("unknown vacation tag :{other}"))),
                 }
@@ -926,6 +1339,10 @@ fn parse_command(p: &mut Parser, depth: usize) -> Result<SieveCommand, SieveErro
                 days,
                 subject,
                 message,
+                from,
+                handle,
+                addresses,
+                mime,
             }))
         }
         other => Err(err(
@@ -956,7 +1373,202 @@ pub fn parse_sieve(input: &str) -> Result<SieveScript, SieveError> {
         }
         script.commands.push(cmd);
     }
+    if script.requires.iter().any(|r| r == "encoded-character") {
+        for cmd in &mut script.commands {
+            decode_encoded_in_command(cmd)?;
+        }
+    }
     Ok(script)
+}
+
+/// RFC 5228 2.4.2.4 `encoded-character` decoding, applied only
+/// when the extension is required. Malformed sequences stay
+/// verbatim (including the RFC's nested example, where the
+/// inner sequence still decodes); a well-formed unicode value
+/// outside 0..=D7FF / E000..=10FFFF is an error. Hex octets
+/// that do not form UTF-8 cannot be represented in this
+/// client's strings and are an error, never lossy-replaced.
+fn decode_encoded_character(input: &str) -> Result<String, SieveError> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            match parse_encoded_sequence(&input[i..])? {
+                Some((decoded, consumed)) => {
+                    out.extend_from_slice(&decoded);
+                    i += consumed;
+                    continue;
+                }
+                None => {
+                    out.push(b'$');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| {
+        err(
+            1,
+            "encoded-character hex produces non-UTF-8 octets this client cannot represent",
+        )
+    })
+}
+
+/// Parse one `${hex:...}` / `${unicode:...}` at the start of
+/// `s`. `Ok(None)` = malformed, stays verbatim.
+fn parse_encoded_sequence(s: &str) -> Result<Option<(Vec<u8>, usize)>, SieveError> {
+    let rest = &s[2..];
+    let lower = rest.to_ascii_lowercase();
+    let (is_hex, after) = if let Some(a) = lower.strip_prefix("hex:") {
+        (true, rest.len() - a.len())
+    } else if let Some(a) = lower.strip_prefix("unicode:") {
+        (false, rest.len() - a.len())
+    } else {
+        return Ok(None);
+    };
+    let body_start = 2 + after;
+    let Some(close) = s[body_start..].find('}') else {
+        return Ok(None);
+    };
+    let body = &s[body_start..body_start + close];
+    // Grammar: *blank item *(1*blank item) *blank, blank = WSP/CRLF.
+    let items: Vec<&str> = body
+        .split(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if items.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ' ' | '\t' | '\r' | '\n'))
+    {
+        return Ok(None);
+    }
+    let mut decoded = Vec::new();
+    for item in items {
+        if is_hex {
+            if item.len() > 2 {
+                return Ok(None);
+            }
+            decoded.push(u8::from_str_radix(item, 16).map_err(|_| err(1, "hex"))?);
+        } else {
+            // Well-formed hex, possibly huge: cap while parsing.
+            let mut value: u64 = 0;
+            for c in item.chars() {
+                value = value
+                    .saturating_mul(16)
+                    .saturating_add(c.to_digit(16).unwrap_or(0) as u64);
+                if value > 0x10_ffff {
+                    return Err(err(1, "encoded-character unicode value out of range"));
+                }
+            }
+            let ch = char::from_u32(value as u32)
+                .ok_or_else(|| err(1, "encoded-character unicode value out of range"))?;
+            let mut buf = [0u8; 4];
+            decoded.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    Ok(Some((decoded, body_start + close + 1)))
+}
+
+fn decode_encoded_in_strings(strings: &mut [String]) -> Result<(), SieveError> {
+    for s in strings {
+        *s = decode_encoded_character(s)?;
+    }
+    Ok(())
+}
+
+fn decode_encoded_in_test(test: &mut SieveTest) -> Result<(), SieveError> {
+    match test {
+        SieveTest::AllOf(ts) | SieveTest::AnyOf(ts) => {
+            for t in ts {
+                decode_encoded_in_test(t)?;
+            }
+        }
+        SieveTest::Not(t) => decode_encoded_in_test(t)?,
+        SieveTest::Header { names, keys, .. }
+        | SieveTest::Address { names, keys, .. }
+        | SieveTest::Envelope { names, keys, .. } => {
+            decode_encoded_in_strings(names)?;
+            decode_encoded_in_strings(keys)?;
+        }
+        SieveTest::Exists(names) => decode_encoded_in_strings(names)?,
+        SieveTest::Body { keys, .. } => decode_encoded_in_strings(keys)?,
+        SieveTest::Date { header, keys, .. } => {
+            if let Some(header) = header {
+                *header = decode_encoded_character(header)?;
+            }
+            decode_encoded_in_strings(keys)?;
+        }
+        SieveTest::True | SieveTest::False | SieveTest::Size { .. } => {}
+    }
+    Ok(())
+}
+
+fn decode_encoded_in_command(cmd: &mut SieveCommand) -> Result<(), SieveError> {
+    match cmd {
+        SieveCommand::Require(_) | SieveCommand::Stop => Ok(()),
+        SieveCommand::If {
+            branches,
+            else_block,
+        } => {
+            for (test, block) in branches {
+                decode_encoded_in_test(test)?;
+                for c in block {
+                    decode_encoded_in_command(c)?;
+                }
+            }
+            if let Some(block) = else_block {
+                for c in block {
+                    decode_encoded_in_command(c)?;
+                }
+            }
+            Ok(())
+        }
+        SieveCommand::Action(action) => match action {
+            SieveAction::Keep { flags } => decode_encoded_in_strings(flags),
+            SieveAction::Discard => Ok(()),
+            SieveAction::FileInto { folder, flags, .. } => {
+                *folder = decode_encoded_character(folder)?;
+                decode_encoded_in_strings(flags)
+            }
+            SieveAction::Redirect { address, .. } => {
+                *address = decode_encoded_character(address)?;
+                Ok(())
+            }
+            SieveAction::Reject { reason, .. } => {
+                *reason = decode_encoded_character(reason)?;
+                Ok(())
+            }
+            SieveAction::SetFlag(f) | SieveAction::AddFlag(f) | SieveAction::RemoveFlag(f) => {
+                decode_encoded_in_strings(f)
+            }
+            SieveAction::Vacation {
+                subject,
+                message,
+                from,
+                handle,
+                addresses,
+                ..
+            } => {
+                if let Some(subject) = subject {
+                    *subject = decode_encoded_character(subject)?;
+                }
+                if let Some(from) = from {
+                    *from = decode_encoded_character(from)?;
+                }
+                if let Some(handle) = handle {
+                    *handle = decode_encoded_character(handle)?;
+                }
+                decode_encoded_in_strings(addresses)?;
+                *message = decode_encoded_character(message)?;
+                Ok(())
+            }
+        },
+    }
 }
 
 // ---------------- validation ----------------
@@ -974,6 +1586,7 @@ pub struct SieveDiagnostic {
 }
 
 const KNOWN_CAPABILITIES: &[&str] = &[
+    "encoded-character",
     "fileinto",
     "reject",
     "ereject",
@@ -999,6 +1612,27 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "ihave",
     "mime",
     "foreverypart",
+    "index",
+];
+
+/// Capabilities this client recognises but does not implement;
+/// requiring one is named in validation instead of silently
+/// previewing as if the script were fully understood.
+const UNSUPPORTED_CAPABILITIES: &[&str] = &[
+    "variables",
+    "relational",
+    "index",
+    "subaddress",
+    "spamtest",
+    "virustest",
+    "include",
+    "mailbox",
+    "special-use",
+    "duplicate",
+    "editheader",
+    "ihave",
+    "mime",
+    "foreverypart",
 ];
 
 fn diag(severity: SieveSeverity, message: impl Into<String>) -> SieveDiagnostic {
@@ -1006,6 +1640,14 @@ fn diag(severity: SieveSeverity, message: impl Into<String>) -> SieveDiagnostic 
         severity,
         message: message.into(),
     }
+}
+
+/// RFC 5322 field-name: printable ASCII except ':' (ftext).
+fn is_header_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| (33..=57).contains(&b) || (59..=126).contains(&b))
 }
 
 /// Static checks a server would apply at `PUTSCRIPT` time, plus
@@ -1018,6 +1660,13 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
             out.push(diag(
                 SieveSeverity::Warning,
                 format!("unknown capability {cap:?} in require; server may refuse the script"),
+            ));
+        } else if UNSUPPORTED_CAPABILITIES.contains(&cap.as_str()) {
+            out.push(diag(
+                SieveSeverity::Warning,
+                format!(
+                    "capability {cap:?} is not implemented locally;                      the local preview cannot evaluate it (a server may still accept it)"
+                ),
             ));
         }
     }
@@ -1059,8 +1708,21 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 keys,
                 names,
                 ..
+            } => {
+                check_match(out, script, *match_type, comparator, keys);
+                if names.is_empty() || keys.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "test with empty name/key list"));
+                }
+                for name in names {
+                    if !is_header_field_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("{name:?} is not a valid header field name"),
+                        ));
+                    }
+                }
             }
-            | SieveTest::Envelope {
+            SieveTest::Envelope {
                 match_type,
                 comparator,
                 keys,
@@ -1071,11 +1733,25 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 if names.is_empty() || keys.is_empty() {
                     out.push(diag(SieveSeverity::Error, "test with empty name/key list"));
                 }
+                // RFC 5228 5.4: envelope parts are "from"/"to"
+                // only; anything else must not preview as a
+                // silent never-match.
+                for name in names {
+                    if !name.eq_ignore_ascii_case("from") && !name.eq_ignore_ascii_case("to") {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!(
+                                "envelope part {name:?} is not valid (only \"from\" and \"to\")"
+                            ),
+                        ));
+                    }
+                }
             }
             SieveTest::Body {
                 match_type,
                 comparator,
                 keys,
+                ..
             } => {
                 need(out, script, "body", "body test");
                 check_match(out, script, *match_type, comparator, keys);
@@ -1083,9 +1759,69 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                     out.push(diag(SieveSeverity::Error, "body test with no keys"));
                 }
             }
+            SieveTest::Date {
+                header,
+                keys,
+                match_type,
+                comparator,
+                zone_offset_minutes,
+                original_zone,
+                ..
+            } => {
+                need(
+                    out,
+                    script,
+                    "date",
+                    if header.is_some() {
+                        "date test"
+                    } else {
+                        "currentdate test"
+                    },
+                );
+                check_match(out, script, *match_type, comparator, keys);
+                if keys.is_empty() {
+                    out.push(diag(SieveSeverity::Error, "date test with no keys"));
+                }
+                if let Some(name) = header {
+                    if !is_header_field_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("{name:?} is not a valid header field name"),
+                        ));
+                    }
+                }
+                if *original_zone && header.is_none() {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        ":originalzone is only valid on the date test, not currentdate",
+                    ));
+                }
+                if *original_zone && zone_offset_minutes.is_some() {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        ":zone and :originalzone together are an error (RFC 5260 4.1)",
+                    ));
+                }
+                if let Some(offset) = zone_offset_minutes {
+                    if !(-(23 * 60 + 59)..=(23 * 60 + 59)).contains(offset) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!(":zone offset {offset} minutes is out of range"),
+                        ));
+                    }
+                }
+            }
             SieveTest::Exists(names) => {
                 if names.is_empty() {
                     out.push(diag(SieveSeverity::Error, "exists with no header names"));
+                }
+                for name in names {
+                    if !is_header_field_name(name) {
+                        out.push(diag(
+                            SieveSeverity::Error,
+                            format!("{name:?} is not a valid header field name"),
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -1115,6 +1851,16 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
             }
         }
         if let Comparator::Unknown(name) = comparator {
+            // RFC 5228 2.7.3: comparators other than i;octet /
+            // i;ascii-casemap must be declared with require, and
+            // an unknown declared comparator is still an error.
+            let cap = format!("comparator-{name}");
+            if !script.requires.iter().any(|r| r == &cap) {
+                out.push(diag(
+                    SieveSeverity::Error,
+                    format!("comparator {name:?} needs require {cap:?}"),
+                ));
+            }
             out.push(diag(
                 SieveSeverity::Error,
                 format!("unsupported comparator {name:?} (i;ascii-casemap and i;octet only)"),
@@ -1171,16 +1917,14 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                             ));
                         }
                     }
-                    SieveAction::Reject { .. } => {
-                        if !script
-                            .requires
-                            .iter()
-                            .any(|r| r == "reject" || r == "ereject")
-                        {
-                            out.push(diag(
-                                SieveSeverity::Error,
-                                "reject needs require \"reject\"",
-                            ));
+                    SieveAction::Reject { enhanced, .. } => {
+                        // reject and ereject are distinct
+                        // capabilities (RFC 5429); one does not
+                        // satisfy the other.
+                        if *enhanced {
+                            need(out, script, "ereject", "ereject");
+                        } else {
+                            need(out, script, "reject", "reject");
                         }
                     }
                     SieveAction::SetFlag(_)
@@ -1188,7 +1932,14 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                     | SieveAction::RemoveFlag(_) => {
                         need(out, script, "imap4flags", "flag actions");
                     }
-                    SieveAction::Vacation { days, message, .. } => {
+                    SieveAction::Vacation {
+                        days,
+                        message,
+                        from,
+                        handle,
+                        addresses,
+                        ..
+                    } => {
                         need(out, script, "vacation", "vacation");
                         if let Some(d) = days {
                             if *d == 0 || *d > 365 {
@@ -1200,6 +1951,32 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                         }
                         if message.trim().is_empty() {
                             out.push(diag(SieveSeverity::Error, "vacation with empty message"));
+                        }
+                        if let Some(from) = from {
+                            if !crate::is_valid_email(from) {
+                                out.push(diag(
+                                    SieveSeverity::Error,
+                                    format!("vacation :from {from:?} is not a valid email"),
+                                ));
+                            }
+                        }
+                        if let Some(handle) = handle {
+                            if handle.trim().is_empty() {
+                                out.push(diag(
+                                    SieveSeverity::Error,
+                                    "vacation :handle must not be empty",
+                                ));
+                            }
+                        }
+                        for address in addresses {
+                            if !crate::is_valid_email(address) {
+                                out.push(diag(
+                                    SieveSeverity::Error,
+                                    format!(
+                                        "vacation :addresses entry {address:?} is not a valid email"
+                                    ),
+                                ));
+                            }
                         }
                     }
                 },
@@ -1221,6 +1998,24 @@ pub struct SieveContext {
     /// Raw message size for the `size` test; `None` estimates
     /// from subject + body + attachment metadata.
     pub size_bytes: Option<u64>,
+    /// Clock for RFC 5260 `currentdate`; `None` makes the
+    /// test false with a named diagnostic (the preview never
+    /// reads a wall clock on its own, so a preview is
+    /// reproducible and every currentdate in one evaluation
+    /// sees the same instant, RFC 5260 section 5).
+    pub now_unix: Option<i64>,
+    /// Local zone offset (minutes east of UTC) for `date` /
+    /// `currentdate` tests with neither `:zone` nor
+    /// `:originalzone` (RFC 5260 4.1: the local time zone).
+    /// `None` previews in UTC and says so in diagnostics;
+    /// this crate carries no local-timezone database.
+    pub local_zone_offset_minutes: Option<i32>,
+    /// The zone offset the message's `Date` header originally
+    /// carried, for `:originalzone`. The store keeps only the
+    /// instant, so the caller supplies it; `None` makes an
+    /// `:originalzone` test false with a named diagnostic
+    /// rather than silently previewing in UTC.
+    pub original_zone_offset_minutes: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1250,28 +2045,33 @@ fn fold(s: &str, comparator: &Comparator) -> String {
     }
 }
 
-/// Sieve `:matches` glob: `*` any run, `?` one char, `\` escapes.
+/// Sieve `:matches` glob: `*` any run, `?` one octet (the
+/// i;octet / i;ascii-casemap character definition, RFC 5228
+/// 2.7.1), and backslash escapes the next octet (the RFC
+/// names `\*`, `\?`, `\\`; other escaped octets match
+/// themselves, as deployed servers treat them).
 pub fn sieve_matches(pattern: &str, value: &str, comparator: &Comparator) -> bool {
-    let pat: Vec<char> = fold(pattern, comparator).chars().collect();
-    let val: Vec<char> = fold(value, comparator).chars().collect();
+    let pat = fold(pattern, comparator);
+    let val = fold(value, comparator);
+    let (pat, val) = (pat.as_bytes(), val.as_bytes());
     // Iterative glob with backtracking on the last '*'.
     let (mut p, mut v) = (0usize, 0usize);
     let (mut star, mut star_v): (Option<usize>, usize) = (None, 0);
     while v < val.len() {
         if p < pat.len() {
             match pat[p] {
-                '*' => {
+                b'*' => {
                     star = Some(p);
                     star_v = v;
                     p += 1;
                     continue;
                 }
-                '?' => {
+                b'?' => {
                     p += 1;
                     v += 1;
                     continue;
                 }
-                '\\' if p + 1 < pat.len() => {
+                b'\\' if p + 1 < pat.len() => {
                     if pat[p + 1] == val[v] {
                         p += 2;
                         v += 1;
@@ -1295,7 +2095,7 @@ pub fn sieve_matches(pattern: &str, value: &str, comparator: &Comparator) -> boo
             None => return false,
         }
     }
-    while p < pat.len() && pat[p] == '*' {
+    while p < pat.len() && pat[p] == b'*' {
         p += 1;
     }
     p == pat.len()
@@ -1354,6 +2154,17 @@ fn header_values(msg: &Message, name: &str) -> Vec<String> {
     };
     match name.to_ascii_lowercase().as_str() {
         "subject" => vec![msg.subject.clone()],
+        // The store keeps the Date instant, not the raw
+        // header; render it back as an RFC 5322 date-time in
+        // UTC so exists/header/date agree. Unknown (0) is
+        // honestly absent, never epoch-rendered.
+        "date" => {
+            if msg.date_unix == 0 {
+                Vec::new()
+            } else {
+                vec![date_part_value(msg.date_unix, 0, DatePart::Std11)]
+            }
+        }
         "from" => vec![addr(&msg.from)],
         "to" => msg.to.iter().map(addr).collect(),
         "cc" => msg.cc.iter().map(addr).collect(),
@@ -1384,12 +2195,112 @@ fn address_values(msg: &Message, name: &str, part: AddressPart) -> Vec<String> {
     };
     emails
         .iter()
-        .map(|e| match part {
-            AddressPart::All => e.clone(),
-            AddressPart::LocalPart => e.split('@').next().unwrap_or("").to_string(),
-            AddressPart::Domain => e.rsplit('@').next().unwrap_or("").to_string(),
-        })
+        .filter_map(|e| address_part_value(e, part))
         .collect()
+}
+
+/// The `:all` / `:localpart` / `:domain` value of one address.
+/// RFC 5228 2.7.4: a syntactically invalid address is not
+/// matched by `:localpart`/`:domain` tests at all (it does not
+/// produce an empty-string value). A quoted localpart may
+/// contain `@`, so the split is at the last `@`.
+fn address_part_value(email: &str, part: AddressPart) -> Option<String> {
+    if part == AddressPart::All {
+        return Some(email.to_string());
+    }
+    let (local, domain) = email.rsplit_once('@')?;
+    // A mailbox the shared parser accepts (quoted local part,
+    // domain literal) always has address parts; the split at
+    // the last '@' is exact because neither a named domain
+    // nor a literal may contain '@'.
+    if crate::mailbox::is_valid_mailbox(email) {
+        return Some(match part {
+            AddressPart::LocalPart => local.to_string(),
+            AddressPart::Domain => domain.to_string(),
+            AddressPart::All => unreachable!(),
+        });
+    }
+    let domain_ok = !domain.is_empty()
+        && domain.len() <= 253
+        && !domain.starts_with(['.', '-'])
+        && !domain.ends_with(['.', '-'])
+        && !domain.contains("..")
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    let local_ok = if local.len() >= 2 && local.starts_with('"') && local.ends_with('"') {
+        !local[1..local.len() - 1]
+            .chars()
+            .any(|c| c.is_control() || c == '"')
+    } else {
+        crate::is_valid_email(email)
+    };
+    if !domain_ok || !local_ok {
+        return None;
+    }
+    Some(match part {
+        AddressPart::LocalPart => local.to_string(),
+        AddressPart::Domain => domain.to_string(),
+        AddressPart::All => unreachable!(),
+    })
+}
+
+/// Render one RFC 5260 date-part of `unix` shifted into the
+/// zone `offset_minutes` east of UTC. Pure arithmetic on the
+/// civil calendar (no timezone database: offsets only).
+pub fn date_part_value(unix: i64, offset_minutes: i32, part: DatePart) -> String {
+    let shifted = unix.saturating_add(i64::from(offset_minutes) * 60);
+    let days = shifted.div_euclid(86_400);
+    let secs = shifted.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let zone = {
+        let sign = if offset_minutes < 0 { '-' } else { '+' };
+        let abs = offset_minutes.unsigned_abs();
+        format!("{sign}{:02}{:02}", abs / 60, abs % 60)
+    };
+    match part {
+        DatePart::Year => format!("{year:04}"),
+        DatePart::Month => format!("{month:02}"),
+        DatePart::Day => format!("{day:02}"),
+        DatePart::Date => format!("{year:04}-{month:02}-{day:02}"),
+        // Modified Julian Day: 1970-01-01 is MJD 40587.
+        DatePart::Julian => format!("{}", days + 40_587),
+        DatePart::Hour => format!("{hour:02}"),
+        DatePart::Minute => format!("{minute:02}"),
+        DatePart::Second => format!("{second:02}"),
+        DatePart::Time => format!("{hour:02}:{minute:02}:{second:02}"),
+        DatePart::Iso8601 => {
+            // RFC 5260 4.2 restricted form: uppercase T, and a
+            // zero offset is "Z", never "+00:00".
+            if offset_minutes == 0 {
+                format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+            } else {
+                let sign = if offset_minutes < 0 { '-' } else { '+' };
+                let abs = offset_minutes.unsigned_abs();
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{:02}:{:02}",
+                    abs / 60,
+                    abs % 60
+                )
+            }
+        }
+        DatePart::Std11 => {
+            const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            // 1970-01-01 was a Thursday (weekday 4, Sunday=0).
+            let weekday = (days + 4).rem_euclid(7) as usize;
+            format!(
+                "{}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} {zone}",
+                WEEKDAYS[weekday],
+                MONTHS[(month - 1) as usize]
+            )
+        }
+        DatePart::Zone => zone,
+        DatePart::Weekday => format!("{}", (days + 4).rem_euclid(7)),
+    }
 }
 
 fn eval_test(
@@ -1447,11 +2358,7 @@ fn eval_test(
             };
             let values: Vec<String> = raw
                 .iter()
-                .map(|e| match part {
-                    AddressPart::All => e.clone(),
-                    AddressPart::LocalPart => e.split('@').next().unwrap_or("").to_string(),
-                    AddressPart::Domain => e.rsplit('@').next().unwrap_or("").to_string(),
-                })
+                .filter_map(|e| address_part_value(e, *part))
                 .collect();
             key_matches(&values, keys, *match_type, comparator, diagnostics)
         }),
@@ -1476,13 +2383,95 @@ fn eval_test(
             keys,
             match_type,
             comparator,
-        } => key_matches(
-            &[msg.body_text.clone()],
+            transform,
+        } => {
+            if *transform == BodyTransform::Raw {
+                diagnostics
+                    .push("body :raw preview searches extracted text, not raw body octets".into());
+            }
+            key_matches(
+                &[msg.body_text.clone()],
+                keys,
+                *match_type,
+                comparator,
+                diagnostics,
+            )
+        }
+        SieveTest::Date {
+            header,
+            part,
             keys,
-            *match_type,
+            match_type,
             comparator,
-            diagnostics,
-        ),
+            zone_offset_minutes,
+            original_zone,
+        } => {
+            // Instant: the stored Date header instant, or the
+            // caller-supplied clock for currentdate. Anything
+            // the model does not carry is false plus a named
+            // diagnostic, never a guessed value (RFC 5260
+            // section 4: missing/invalid header date is false).
+            let instant = match header {
+                Some(name) if name.eq_ignore_ascii_case("date") => {
+                    if msg.date_unix == 0 {
+                        diagnostics.push(
+                            "date test: message Date is unknown locally; test is false".into(),
+                        );
+                        return false;
+                    }
+                    msg.date_unix
+                }
+                Some(name) => {
+                    diagnostics.push(format!(
+                        "date test on {name:?}: only the Date header instant is retained locally; test is false in preview"
+                    ));
+                    return false;
+                }
+                None => match ctx.now_unix {
+                    Some(now) => now,
+                    None => {
+                        diagnostics.push(
+                            "currentdate test: no clock supplied to the preview; test is false"
+                                .into(),
+                        );
+                        return false;
+                    }
+                },
+            };
+            let offset = if let Some(offset) = zone_offset_minutes {
+                *offset
+            } else if *original_zone {
+                match ctx.original_zone_offset_minutes {
+                    Some(offset) => offset,
+                    None => {
+                        diagnostics.push(
+                            "date :originalzone: original Date zone is not retained locally and none was supplied; test is false in preview"
+                                .into(),
+                        );
+                        return false;
+                    }
+                }
+            } else {
+                match ctx.local_zone_offset_minutes {
+                    Some(offset) => offset,
+                    None => {
+                        diagnostics.push(
+                            "date/currentdate preview has no local time zone; UTC used (RFC 5260 4.1 local zone on a server may differ)"
+                                .into(),
+                        );
+                        0
+                    }
+                }
+            };
+            if !(-(23 * 60 + 59)..=(23 * 60 + 59)).contains(&offset) {
+                diagnostics.push(format!(
+                    "date test zone offset {offset} minutes is out of range; test is false"
+                ));
+                return false;
+            }
+            let value = date_part_value(instant, offset, *part);
+            key_matches(&[value], keys, *match_type, comparator, diagnostics)
+        }
     }
 }
 
@@ -2020,6 +3009,175 @@ impl VacationConfig {
             }
         }
         cfg
+    }
+}
+
+/// Editable form model for the local vacation reply (the GUI
+/// surface Leap-7 left owed). Dates are whole UTC days typed
+/// as `YYYY-MM-DD` (empty = unbounded); saving rewrites the
+/// window to UTC midnights, which the dialog notice states.
+/// `days` is the RFC 5230 `:days` suppression window as text;
+/// `addresses` is the `:addresses` list as comma/semicolon/
+/// newline-separated text. Conversion is strict: impossible
+/// calendar dates (2026-02-29), out-of-range days, and
+/// unusable addresses are refused by name, never clamped.
+/// A disabled form may save with an empty message (a draft
+/// for later); an enabled one must pass
+/// [`VacationConfig::validate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VacationForm {
+    pub enabled: bool,
+    pub subject: String,
+    pub message: String,
+    pub from_date: String,
+    pub until_date: String,
+    pub days: String,
+    pub addresses: String,
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), the
+/// inverse of [`civil_from_days`]. Pure arithmetic, no deps.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// `YYYY-MM-DD` (UTC) for a unix time, `""` for 0 (unbounded).
+fn vacation_date_text(unix: i64) -> String {
+    if unix == 0 {
+        return String::new();
+    }
+    let (year, month, day) = civil_from_days(unix.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Strict `YYYY-MM-DD` to unix midnight UTC; empty is 0.
+/// Real-calendar check via round-trip, so 2026-02-29 and
+/// 2026-04-31 are refused rather than rolled over.
+fn vacation_date_unix(value: &str, label: &str) -> Result<i64, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    let shape_ok = parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    if !shape_ok {
+        return Err(format!(
+            "vacation {label} date {value:?} must be YYYY-MM-DD"
+        ));
+    }
+    let year: i64 = parts[0].parse().unwrap_or(0);
+    let month: u32 = parts[1].parse().unwrap_or(0);
+    let day: u32 = parts[2].parse().unwrap_or(0);
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!(
+            "vacation {label} date {value:?} is not a real calendar date"
+        ));
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return Err(format!(
+            "vacation {label} date {value:?} is not a real calendar date"
+        ));
+    }
+    Ok(days * 86_400)
+}
+
+impl VacationForm {
+    pub fn from_config(config: &VacationConfig) -> VacationForm {
+        VacationForm {
+            enabled: config.enabled,
+            subject: config.subject.clone().unwrap_or_default(),
+            message: config.message.clone(),
+            from_date: vacation_date_text(config.from_unix),
+            until_date: vacation_date_text(config.until_unix),
+            days: config.days.clamp(1, 365).to_string(),
+            addresses: config.addresses.join(", "),
+        }
+    }
+
+    pub fn to_config(&self) -> Result<VacationConfig, String> {
+        let days_text = self.days.trim();
+        let days: u32 = days_text.parse().map_err(|_| {
+            format!("vacation repeat window {days_text:?} must be a whole number of days")
+        })?;
+        if !(1..=365).contains(&days) {
+            return Err(format!(
+                "vacation repeat window {days} days is outside 1..=365"
+            ));
+        }
+        let mut addresses: Vec<String> = Vec::new();
+        for raw in self.addresses.split([',', ';', '\n']) {
+            let address = raw.trim().to_string();
+            if address.is_empty() {
+                continue;
+            }
+            if !addresses
+                .iter()
+                .any(|a: &String| a.eq_ignore_ascii_case(&address))
+            {
+                addresses.push(address);
+            }
+        }
+        let subject = self.subject.trim().to_string();
+        let config = VacationConfig {
+            enabled: self.enabled,
+            days,
+            subject: (!subject.is_empty()).then_some(subject),
+            message: self.message.clone(),
+            from_unix: vacation_date_unix(&self.from_date, "from")?,
+            until_unix: vacation_date_unix(&self.until_date, "until")?,
+            addresses,
+        };
+        // An enabled reply must be fireable as-is; a disabled
+        // draft may still be missing its message, but every
+        // other shape problem is refused now, not at fire time.
+        let problems: Vec<String> = config
+            .validate()
+            .into_iter()
+            .filter(|p| self.enabled || p != "vacation message is empty")
+            .collect();
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// One-line status for the dialog/status bar at `now_unix`.
+    pub fn summary(&self, now_unix: i64) -> String {
+        match self.to_config() {
+            Err(problem) => format!("Local vacation reply cannot be saved: {problem}"),
+            Ok(config) => match config.inactive_reason(now_unix) {
+                Some(reason) => format!("Local vacation reply saved; {reason}"),
+                None => format!(
+                    "Local vacation reply on: replies queue to the Outbox, at most once per sender every {} day(s)",
+                    config.days
+                ),
+            },
+        }
     }
 }
 
@@ -3104,6 +4262,7 @@ mod tests {
             envelope_from: Some("bounce@b.com".into()),
             envelope_to: vec!["me@example.com".into()],
             size_bytes: Some(500),
+            ..Default::default()
         };
         let out = evaluate_sieve(&parsed, &msg("a@b.com", "news"), &ctx);
         assert_eq!(out.actions.len(), 1);
@@ -3159,7 +4318,7 @@ mod tests {
         let parsed = parse_sieve(script).unwrap();
         let out = evaluate_sieve(&parsed, &msg("a@b.com", "hi"), &SieveContext::default());
         match &out.actions[0] {
-            SieveAction::Reject { reason } => {
+            SieveAction::Reject { reason, .. } => {
                 assert!(reason.contains("No thanks."));
                 assert!(reason.contains(".dot line"));
             }
@@ -3722,5 +4881,794 @@ mod tests {
             VacationConfig::deserialize("enabled\tyes\ndays\t99999\naddress\tnope\n\x00\t\x01");
         assert!(!junk.enabled && junk.days == 365 && junk.addresses.is_empty());
         assert!(!VacationConfig::default().validate().is_empty());
+    }
+
+    #[test]
+    fn vacation_form_round_trip_and_strict_refusals() {
+        // Whole-day UTC window round-trips through the form.
+        let cfg = VacationConfig {
+            enabled: true,
+            days: 14,
+            subject: Some("Away".into()),
+            message: "Back on Monday.".into(),
+            from_unix: vacation_date_unix("2026-12-24", "from").unwrap(),
+            until_unix: vacation_date_unix("2027-01-03", "until").unwrap(),
+            addresses: vec!["me@example.com".into(), "work@example.com".into()],
+        };
+        let form = VacationForm::from_config(&cfg);
+        assert_eq!(form.from_date, "2026-12-24");
+        assert_eq!(form.until_date, "2027-01-03");
+        assert_eq!(form.days, "14");
+        assert_eq!(form.to_config().unwrap(), cfg);
+        // Unbounded stays empty; leap day is real in 2028 only.
+        let mut open = VacationForm::from_config(&VacationConfig::default());
+        assert_eq!(open.from_date, "");
+        assert_eq!(open.until_date, "");
+        open.from_date = "2028-02-29".into();
+        assert!(open.to_config().is_ok(), "disabled draft saves");
+        open.from_date = "2026-02-29".into();
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("not a real calendar date"));
+        open.from_date = "2026-04-31".into();
+        assert!(open.to_config().is_err());
+        open.from_date = "24-12-2026".into();
+        assert!(open.to_config().unwrap_err().contains("YYYY-MM-DD"));
+        // Days refused by name, never clamped.
+        open.from_date.clear();
+        for bad in ["", "0", "366", "seven", "-3", "7.5"] {
+            open.days = bad.into();
+            assert!(open.to_config().is_err(), "days {bad:?} refused");
+        }
+        open.days = " 30 ".into();
+        assert_eq!(open.to_config().unwrap().days, 30);
+        // Addresses split, trim, dedupe case-insensitively.
+        open.addresses = "Me@Example.com, work@example.com; me@example.com\n".into();
+        assert_eq!(
+            open.to_config().unwrap().addresses,
+            vec!["Me@Example.com".to_string(), "work@example.com".into()]
+        );
+        open.addresses = "not-an-address".into();
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("not a usable address"));
+        // Enabled with an empty message is refused; the same
+        // form disabled saves as a draft, and summary says so.
+        open.addresses.clear();
+        open.enabled = true;
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("vacation message is empty"));
+        open.enabled = false;
+        assert!(open.to_config().is_ok());
+        assert!(open.summary(1_700_000_000).contains("disabled"));
+        // Window ending before it starts is refused enabled or not.
+        open.from_date = "2027-01-03".into();
+        open.until_date = "2026-12-24".into();
+        assert!(open
+            .to_config()
+            .unwrap_err()
+            .contains("window ends before it starts"));
+    }
+
+    // ---- chief-1541 seeded depth: exact RFC 5228 grammar ----
+    #[test]
+    fn chief1541_encoded_character_extension() {
+        let m = msg("a@b.com", "$$$");
+        let out = eval(
+            "require \"encoded-character\";\nif header :contains \"Subject\" \"$${hex:24 24}\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions.len(), 1, "hex decoding: {out:?}");
+        // Without the require, the sequence stays literal.
+        let out = eval(
+            "if header :contains \"Subject\" \"$${hex:24 24}\" { discard; }",
+            &m,
+        );
+        assert!(out.actions.is_empty(), "no require, no decoding");
+        // Malformed sequences stay verbatim (RFC 5228 examples).
+        let m2 = msg("a@b.com", "${hex:400}");
+        let out = eval(
+            "require \"encoded-character\";\nif header :is \"Subject\" \"${hex:400}\" { discard; }",
+            &m2,
+        );
+        assert_eq!(out.actions.len(), 1, "invalid hex verbatim");
+        let m3 = msg("a@b.com", "@");
+        let out = eval(
+            "require \"encoded-character\";\nif header :is \"Subject\" \"${UNICODE:40}\" { discard; }",
+            &m3,
+        );
+        assert_eq!(out.actions.len(), 1, "unicode decoding");
+        // Well-formed but out-of-range unicode is an error.
+        assert!(parse_sieve(
+            "require \"encoded-character\";\nif header :is \"Subject\" \"${unicode:200000}\" { discard; }"
+        )
+        .is_err());
+        assert!(parse_sieve(
+            "require \"encoded-character\";\nif header :is \"Subject\" \"${unicode:DF01}\" { discard; }"
+        )
+        .is_err());
+        // Capability is known to the validator (no unknown warning).
+        let parsed = parse_sieve("require \"encoded-character\"; keep;").unwrap();
+        assert!(
+            validate_sieve(&parsed).is_empty(),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+    }
+
+    #[test]
+    fn chief1541_quoted_string_exactness() {
+        // Undefined escape: backslash dropped (RFC 5228 2.4.2).
+        let out = eval(
+            "if header :is \"Subject\" \"a\\bc\" { discard; }",
+            &msg("a@b.com", "abc"),
+        );
+        assert_eq!(out.actions.len(), 1, "undefined escape drops backslash");
+        // Quoted strings may span lines.
+        let out = eval(
+            "if header :is \"Subject\" \"line1\nline2\" { discard; }",
+            &msg("a@b.com", "line1\nline2"),
+        );
+        assert_eq!(out.actions.len(), 1, "multiline quoted string");
+        // Unencoded NUL is not allowed in a string.
+        assert!(parse_sieve("if header :is \"Subject\" \"a\u{0}b\" { discard; }").is_err());
+        // text: line may carry only whitespace / a hash comment.
+        assert!(parse_sieve("reject text: junk\nhello\n.\n;").is_err());
+        assert!(parse_sieve("reject text: # comment\nhello\n.\n;").is_ok());
+    }
+
+    #[test]
+    fn chief1541_conflicting_and_misplaced_tags_refused() {
+        for script in [
+            "if header :contains :is \"Subject\" \"x\" { discard; }",
+            "if header :comparator \"i;octet\" :comparator \"i;ascii-casemap\" \"Subject\" \"x\" { discard; }",
+            "if header :domain \"From\" \"x\" { discard; }",
+            "if body :localpart \"x\" { discard; }",
+            "if body :raw :text \"x\" { discard; }",
+            "if address :domain :all \"From\" \"x\" { discard; }",
+            "keep :copy;",
+            "redirect :flags \"\\\\Seen\" \"a@b.com\";",
+            "fileinto :copy :copy \"X\";",
+            "keep :flags \"\\\\Seen\" :flags \"\\\\Flagged\";",
+            "vacation :days 1 :days 2 \"away\";",
+            "vacation :days 9999999999 \"away\";",
+            "if true { require \"fileinto\"; }",
+        ] {
+            assert!(parse_sieve(script).is_err(), "must refuse: {script}");
+        }
+    }
+
+    #[test]
+    fn chief1541_matches_octet_and_glob_escapes() {
+        // i;ascii-casemap / i;octet: "?" is one octet, not one char.
+        assert!(!sieve_matches("?", "\u{e9}", &Comparator::AsciiCasemap));
+        assert!(sieve_matches("??", "\u{e9}", &Comparator::AsciiCasemap));
+        assert!(sieve_matches("?", "a", &Comparator::Octet));
+        // Backslash escapes the next octet.
+        assert!(sieve_matches("\\a", "a", &Comparator::AsciiCasemap));
+        assert!(!sieve_matches("\\a", "\\a", &Comparator::AsciiCasemap));
+        assert!(sieve_matches("\\*", "*", &Comparator::AsciiCasemap));
+        assert!(sieve_matches("\\\\", "\\", &Comparator::AsciiCasemap));
+    }
+
+    #[test]
+    fn chief1541_address_parts_invalid_and_quoted() {
+        // Invalid address: :localpart/:domain never match, not even "".
+        let m = msg("not-an-address", "hi");
+        for script in [
+            "if address :domain :is \"From\" \"\" { discard; }",
+            "if address :localpart :is \"From\" \"not-an-address\" { discard; }",
+        ] {
+            assert!(eval(script, &m).actions.is_empty(), "{script}");
+        }
+        // Quoted localpart containing @ splits at the last @.
+        let m = msg("\"a@b\"@example.com", "hi");
+        let out = eval(
+            "if address :domain :is \"From\" \"example.com\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions.len(), 1, "quoted localpart domain");
+        let out = eval(
+            "if address :localpart :is \"From\" \"\\\"a@b\\\"\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions.len(), 1, "quoted localpart value");
+    }
+
+    #[test]
+    fn chief1541_validator_comparator_and_unsupported_capability() {
+        // Comparators other than i;octet/i;ascii-casemap must be
+        // declared with require (RFC 5228 2.7.3); i;octet need not.
+        let parsed = parse_sieve(
+            "if header :comparator \"i;ascii-numeric\" :is \"Subject\" \"x\" { discard; }",
+        )
+        .unwrap();
+        assert!(
+            validate_sieve(&parsed)
+                .iter()
+                .any(|d| d.severity == SieveSeverity::Error
+                    && d.message.contains("comparator-i;ascii-numeric")),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+        let parsed = parse_sieve(
+            "require \"comparator-i;octet\";\nif header :comparator \"i;octet\" :is \"Subject\" \"x\" { discard; }",
+        )
+        .unwrap();
+        assert!(
+            validate_sieve(&parsed).is_empty(),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+        // Known-but-unimplemented capability is named, not silent
+        // ("date" itself is implemented since RFC 5260 landed).
+        let parsed = parse_sieve("require \"variables\"; keep;").unwrap();
+        assert!(
+            validate_sieve(&parsed)
+                .iter()
+                .any(|d| d.message.contains("variables") && d.message.contains("not implemented")),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+    }
+
+    #[test]
+    fn rfc5228_example_scripts_parse_to_pinned_shapes() {
+        // Issue #820 corpus: scripts in the shape of the RFC 5228
+        // examples (section cited per script), each pinned to its
+        // AST/action shape and clean under validate_sieve.
+        let cases: &[(&str, &str)] = &[
+            // RFC 5228 4.1 keep / 3.2 require.
+            ("keep;", "keep"),
+            // RFC 5228 4.2 fileinto.
+            (
+                "require \"fileinto\";\nif header :contains \"Subject\" \"invoice\" { fileinto \"Billing\"; }",
+                "file into \"Billing\"",
+            ),
+            // RFC 5228 4.3 redirect.
+            ("redirect \"other@example.com\";", "redirect to other@example.com"),
+            // RFC 5228 4.4 discard.
+            ("if header :contains \"Subject\" \"spam\" { discard; }", "discard"),
+            // RFC 5228 5.1 address test with :domain part.
+            (
+                "if address :domain :is \"From\" \"example.com\" { keep; }",
+                "keep",
+            ),
+            // RFC 5228 5.2 allof / 5.8 not.
+            (
+                "if allof (header :contains \"Subject\" \"report\", not header :contains \"From\" \"boss\") { keep; }",
+                "keep",
+            ),
+            // RFC 5228 5.3 anyof.
+            (
+                "if anyof (header :contains \"Subject\" \"urgent\", header :contains \"Subject\" \"asap\") { keep; }",
+                "keep",
+            ),
+            // RFC 5228 5.5 exists.
+            ("if not exists \"List-Id\" { keep; }", "keep"),
+            // RFC 5228 5.7 header, string lists both sides.
+            (
+                "if header :is [\"Subject\", \"X-Tag\"] [\"one\", \"two\"] { discard; }",
+                "discard",
+            ),
+            // RFC 5228 5.9 size with K quantifier (2.4.1 numbers).
+            ("if size :over 100K { discard; }", "discard"),
+            // RFC 5228 5.10 true / 3.3 stop.
+            ("if true { keep; stop; }", "keep"),
+            // RFC 5228 2.7.1 :matches glob.
+            (
+                "if header :matches \"Subject\" \"invoice #*\" { keep; }",
+                "keep",
+            ),
+            // RFC 5228 3.1 if/elsif/else chain.
+            (
+                "require \"fileinto\";\nif header :contains \"Subject\" \"a\" { fileinto \"A\"; } elsif header :contains \"Subject\" \"b\" { fileinto \"B\"; } else { keep; }",
+                "file into \"A\"",
+            ),
+            // RFC 5228 2.4.2 text: multi-line literal (reject is
+            // RFC 5429, modelled here as an action shape only).
+            (
+                "require \"reject\";\nif header :contains \"Subject\" \"junk\" { reject text:\nGo away.\n.\n; }",
+                "reject: Go away.\n",
+            ),
+        ];
+        assert!(cases.len() >= 10);
+        for (script, first_action) in cases {
+            let parsed = parse_sieve(script).unwrap_or_else(|e| panic!("{script}: {e}"));
+            let diags = validate_sieve(&parsed);
+            assert!(
+                diags.iter().all(|d| d.severity != SieveSeverity::Error),
+                "{script}: {diags:?}"
+            );
+            fn first(cmds: &[SieveCommand]) -> Option<String> {
+                for cmd in cmds {
+                    match cmd {
+                        SieveCommand::Action(a) => return Some(a.describe()),
+                        SieveCommand::If { branches, .. } => {
+                            if let Some(found) = branches.first().and_then(|(_, b)| first(b)) {
+                                return Some(found);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            assert_eq!(
+                first(&parsed.commands).as_deref(),
+                Some(*first_action),
+                "{script}"
+            );
+        }
+        // Pinned AST details: size quantifier and match types.
+        let parsed = parse_sieve("if size :over 2M { discard; }").unwrap();
+        match &parsed.commands[0] {
+            SieveCommand::If { branches, .. } => assert_eq!(
+                branches[0].0,
+                SieveTest::Size {
+                    over: true,
+                    bytes: 2 * 1024 * 1024
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn sieve_truncation_and_mutation_sweep_never_panics() {
+        // Issue #820: every-prefix truncation plus a seeded
+        // byte-flip sweep; output stays bounded by the parser caps.
+        let seed = "require [\"fileinto\", \"vacation\"];\nif allof (header :contains \"Subject\" \"invoice\", size :under 1M) { fileinto \"Billing\"; } elsif address :domain :is \"From\" \"example.com\" { vacation :days 3 \"away\"; } else { keep; }\n";
+        for end in 0..=seed.len() {
+            if seed.is_char_boundary(end) {
+                if let Ok(parsed) = parse_sieve(&seed[..end]) {
+                    assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
+                }
+            }
+        }
+        let mut state: u64 = 0x8200_2026_1221;
+        let bytes = seed.as_bytes();
+        for _ in 0..1500 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pos = (state >> 33) as usize % bytes.len();
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = b"{}()[];,:\"#/*0123456789KMG"[((state >> 40) as usize) % 26];
+            if let Ok(s) = std::str::from_utf8(&mutated) {
+                if let Ok(parsed) = parse_sieve(s) {
+                    assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
+                    let _ = validate_sieve(&parsed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sieve_bombs_and_unsupported_extensions_fail_explicitly() {
+        // Nesting bombs: test nesting and block nesting.
+        let deep_test = format!("if {}true {{ keep; }}", "not ".repeat(64));
+        assert!(parse_sieve(&deep_test).is_err(), "test nesting bound");
+        let deep_allof = format!(
+            "if {}true{} {{ keep; }}",
+            "allof (".repeat(64),
+            ")".repeat(64)
+        );
+        assert!(parse_sieve(&deep_allof).is_err(), "allof nesting bound");
+        let deep_block = format!("{}keep;{}", "if true { ".repeat(64), "}".repeat(64));
+        assert!(parse_sieve(&deep_block).is_err(), "block nesting bound");
+        // String-length bomb and script-size bomb.
+        let long_string = format!("redirect \"{}@example.com\";", "a".repeat(MAX_SIEVE_STRING));
+        assert!(parse_sieve(&long_string).is_err(), "string bound");
+        assert!(parse_sieve(&"keep;".repeat(MAX_SIEVE_SCRIPT_BYTES)).is_err());
+        // Unsupported extension command/test/tag: explicit error,
+        // never silently ignored.
+        assert!(parse_sieve("require \"editheader\"; addheader \"X\" \"y\";").is_err());
+        assert!(parse_sieve("if date :is \"day\" \"1\" { keep; }").is_err());
+        assert!(parse_sieve("keep :frobnicate;").is_err());
+        assert!(parse_sieve("vacation :frobnicate \"away\";").is_err());
+        // Unknown capability: parse succeeds, validation names it.
+        let parsed = parse_sieve("require \"made-up-cap\"; keep;").unwrap();
+        assert!(validate_sieve(&parsed)
+            .iter()
+            .any(|d| d.message.contains("made-up-cap")));
+    }
+    #[test]
+    fn sieve_no_silent_drops_vacation_ereject_body_transform() {
+        // Issue #820 remainder: constructs that were parsed and
+        // silently dropped/downgraded are now retained or
+        // refused by name.
+        // RFC 5230 vacation tags pinned in the AST.
+        let parsed = parse_sieve(
+            "require \"vacation\"; vacation :days 5 :subject \"Away\" :from \"me@example.com\" :handle \"trip-1\" :addresses [\"me@example.com\", \"alias@example.com\"] :mime \"Content-Type: text/plain\\r\\n\\r\\nAway.\";",
+        )
+        .unwrap();
+        assert!(validate_sieve(&parsed)
+            .iter()
+            .all(|d| d.severity != SieveSeverity::Error));
+        match &parsed.commands[1] {
+            SieveCommand::Action(SieveAction::Vacation {
+                days,
+                from,
+                handle,
+                addresses,
+                mime,
+                ..
+            }) => {
+                assert_eq!(*days, Some(5));
+                assert_eq!(from.as_deref(), Some("me@example.com"));
+                assert_eq!(handle.as_deref(), Some("trip-1"));
+                assert_eq!(addresses.len(), 2);
+                assert!(*mime);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Invalid retained values are validation errors.
+        for script in [
+            "require \"vacation\"; vacation :from \"not-an-email\" \"away\";",
+            "require \"vacation\"; vacation :addresses [\"nope\"] \"away\";",
+            "require \"vacation\"; vacation :handle \"  \" \"away\";",
+        ] {
+            let parsed = parse_sieve(script).unwrap();
+            assert!(
+                validate_sieve(&parsed)
+                    .iter()
+                    .any(|d| d.severity == SieveSeverity::Error),
+                "{script}"
+            );
+        }
+        // RFC 6131 :seconds refused by name.
+        let e = parse_sieve("require \"vacation\"; vacation :seconds 60 \"away\";").unwrap_err();
+        assert!(e.message.contains(":seconds"), "{e}");
+        // ereject is distinct and needs its own capability.
+        let parsed = parse_sieve("require \"reject\"; ereject \"no\";").unwrap();
+        assert!(validate_sieve(&parsed)
+            .iter()
+            .any(|d| d.message.contains("ereject")));
+        let parsed = parse_sieve("require \"ereject\"; ereject \"no\";").unwrap();
+        assert!(validate_sieve(&parsed)
+            .iter()
+            .all(|d| d.severity != SieveSeverity::Error));
+        match &parsed.commands[1] {
+            SieveCommand::Action(a) => assert_eq!(a.describe(), "ereject: no"),
+            other => panic!("{other:?}"),
+        }
+        // RFC 5173 transform retained; default :text; :content
+        // refused by name; :raw preview is honest in diagnostics.
+        let parsed =
+            parse_sieve("require \"body\"; if body :raw :contains \"x\" { keep; }").unwrap();
+        match &parsed.commands[1] {
+            SieveCommand::If { branches, .. } => assert!(matches!(
+                branches[0].0,
+                SieveTest::Body {
+                    transform: BodyTransform::Raw,
+                    ..
+                }
+            )),
+            other => panic!("{other:?}"),
+        }
+        let e = parse_sieve(
+            "require \"body\"; if body :content \"text/html\" :contains \"x\" { keep; }",
+        )
+        .unwrap_err();
+        assert!(e.message.contains(":content"), "{e}");
+        let out = eval(
+            "require \"body\"; if body :raw :contains \"hello\" { keep; }",
+            &msg("a@b.com", "hi"),
+        );
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains(":raw")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Variables two-string flag form refused by name.
+        let e = parse_sieve("require \"imap4flags\"; setflag \"myvar\" \"\\\\Seen\";").unwrap_err();
+        assert!(e.message.contains("variables"), "{e}");
+    }
+
+    #[test]
+    fn sieve_grammar_laxness_and_name_validation() {
+        // Bracketed single string is not a string (RFC 5228
+        // 2.4.2): refused, not silently unwrapped.
+        for script in [
+            "require \"fileinto\"; fileinto [\"Folder\"];",
+            "redirect [\"a@example.com\"];",
+            "require \"reject\"; reject [\"no\"];",
+            "if header :comparator [\"i;octet\"] :is \"Subject\" \"x\" { keep; }",
+            "require \"vacation\"; vacation [\"away\"];",
+        ] {
+            assert!(parse_sieve(script).is_err(), "{script}");
+        }
+        // Envelope parts other than from/to (RFC 5228 5.4) and
+        // invalid header field names are validation errors,
+        // never silent never-matches.
+        for script in [
+            "if envelope :is \"subject\" \"x\" { keep; }",
+            "if header :is \"Sub ject\" \"x\" { keep; }",
+            "if header :is \"\" \"x\" { keep; }",
+            "if exists \"Bad:Name\" { keep; }",
+            "if address :is \"From: x\" \"a@example.com\" { keep; }",
+        ] {
+            let parsed = parse_sieve(script).unwrap();
+            assert!(
+                validate_sieve(&parsed)
+                    .iter()
+                    .any(|d| d.severity == SieveSeverity::Error),
+                "{script}: {:?}",
+                validate_sieve(&parsed)
+            );
+        }
+        // A single leading BOM is accepted; a mid-script BOM is not.
+        assert!(parse_sieve("\u{feff}keep;").is_ok());
+        assert!(parse_sieve("keep; \u{feff}discard;").is_err());
+        // Hostile sweep over the new surfaces: every prefix of a
+        // vacation/ereject/body script, plus seeded mutations,
+        // never panics and stays bounded through validate+eval.
+        let seed = "require [\"vacation\", \"ereject\", \"body\"]; if body :raw :contains \"invoice\" { vacation :days 3 :handle \"h\" :addresses [\"me@example.com\"] \"away\"; } elsif envelope :domain :is \"from\" \"example.com\" { ereject \"no\"; } else { keep; }\n";
+        let m = msg("a@example.com", "invoice");
+        for end in 0..=seed.len() {
+            if seed.is_char_boundary(end) {
+                if let Ok(parsed) = parse_sieve(&seed[..end]) {
+                    assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
+                    let _ = validate_sieve(&parsed);
+                    let _ = evaluate_sieve(&parsed, &m, &SieveContext::default());
+                }
+            }
+        }
+        let mut state: u64 = 0x8200_2026_1222;
+        let bytes = seed.as_bytes();
+        for _ in 0..1500 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pos = (state >> 33) as usize % bytes.len();
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = b"{}()[];,:\"#/*0123456789"[((state >> 40) as usize) % 23];
+            if let Ok(text) = std::str::from_utf8(&mutated) {
+                if let Ok(parsed) = parse_sieve(text) {
+                    assert!(parsed.commands.len() <= MAX_SIEVE_COMMANDS);
+                    let _ = validate_sieve(&parsed);
+                    let _ = evaluate_sieve(&parsed, &m, &SieveContext::default());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn date_extension_all_parts_zones_and_honest_preview() {
+        // msg() date_unix 1_700_000_000 = Tue 2023-11-14
+        // 22:13:20 UTC. Every RFC 5260 4.2 part, exact format.
+        let utc = |part| date_part_value(1_700_000_000, 0, part);
+        assert_eq!(utc(DatePart::Year), "2023");
+        assert_eq!(utc(DatePart::Month), "11");
+        assert_eq!(utc(DatePart::Day), "14");
+        assert_eq!(utc(DatePart::Date), "2023-11-14");
+        assert_eq!(utc(DatePart::Julian), "60262"); // Modified Julian Day
+        assert_eq!(utc(DatePart::Hour), "22");
+        assert_eq!(utc(DatePart::Minute), "13");
+        assert_eq!(utc(DatePart::Second), "20");
+        assert_eq!(utc(DatePart::Time), "22:13:20");
+        assert_eq!(utc(DatePart::Iso8601), "2023-11-14T22:13:20Z");
+        assert_eq!(utc(DatePart::Std11), "Tue, 14 Nov 2023 22:13:20 +0000");
+        assert_eq!(utc(DatePart::Zone), "+0000");
+        assert_eq!(utc(DatePart::Weekday), "2");
+        // :zone shifts across midnight; zero offset zone part
+        // always renders with a positive sign (RFC 5260 4.2).
+        assert_eq!(
+            date_part_value(1_700_000_000, 330, DatePart::Iso8601),
+            "2023-11-15T03:43:20+05:30"
+        );
+        assert_eq!(date_part_value(1_700_000_000, 330, DatePart::Weekday), "3");
+        assert_eq!(
+            date_part_value(1_700_000_000, -300, DatePart::Time),
+            "17:13:20"
+        );
+        assert_eq!(date_part_value(0, 0, DatePart::Julian), "40587");
+        assert_eq!(date_part_value(0, 0, DatePart::Weekday), "4"); // Thu epoch
+
+        let m = msg("a@b.com", "x");
+        // Weekend-style script in a named zone; tag order after
+        // the match type (RFC 5260 examples) also parses.
+        let out = eval(
+            "require [\"date\", \"fileinto\"]; if date :is :zone \"+0530\" \"date\" \"weekday\" \"3\" { fileinto \"Wed\"; }",
+            &m,
+        );
+        assert_eq!(out.actions.len(), 1, "{:?}", out.diagnostics);
+        // Default zone previews in UTC and says so.
+        let out = eval(
+            "require \"date\"; if date :is \"date\" \"hour\" \"22\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("UTC used")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Caller-supplied local zone suppresses that diagnostic.
+        let parsed =
+            parse_sieve("require \"date\"; if date :is \"date\" \"hour\" \"17\" { discard; }")
+                .unwrap();
+        let ctx = SieveContext {
+            local_zone_offset_minutes: Some(-300),
+            ..Default::default()
+        };
+        let out = evaluate_sieve(&parsed, &m, &ctx);
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        // :originalzone needs the caller-supplied original
+        // offset; without it the test is false, never UTC.
+        let parsed = parse_sieve(
+            "require \"date\"; if date :originalzone :is \"date\" \"zone\" \"+0530\" { discard; }",
+        )
+        .unwrap();
+        let out = evaluate_sieve(&parsed, &m, &SieveContext::default());
+        assert!(out.actions.is_empty() && out.implicit_keep);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains(":originalzone")),
+            "{:?}",
+            out.diagnostics
+        );
+        let ctx = SieveContext {
+            original_zone_offset_minutes: Some(330),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_sieve(&parsed, &m, &ctx).actions,
+            vec![SieveAction::Discard]
+        );
+        // exists/header now agree with the stored Date instant;
+        // unknown date (0) is absent and date tests are false.
+        let out = eval("if exists \"Date\" { discard; }", &m);
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+        let mut unknown = msg("a@b.com", "x");
+        unknown.date_unix = 0;
+        let out = eval(
+            "require \"date\"; if anyof(exists \"Date\", date :zone \"+0000\" :is \"date\" \"year\" \"1970\") { discard; }",
+            &unknown,
+        );
+        assert!(out.actions.is_empty() && out.implicit_keep);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("unknown")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Non-Date date headers are not retained: named false.
+        let out = eval(
+            "require \"date\"; if date :zone \"+0000\" :is \"received\" \"weekday\" \"2\" { discard; }",
+            &m,
+        );
+        assert!(out.actions.is_empty());
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("received")),
+            "{:?}",
+            out.diagnostics
+        );
+        // :matches/:contains/comparator path is shared.
+        let out = eval(
+            "require \"date\"; if date :zone \"+0000\" :matches \"date\" \"iso8601\" \"2023-11-14T*Z\" { discard; }",
+            &m,
+        );
+        assert_eq!(out.actions, vec![SieveAction::Discard]);
+    }
+
+    #[test]
+    fn currentdate_clock_and_date_validation() {
+        let m = msg("a@b.com", "x");
+        let parsed = parse_sieve(
+            "require [\"date\", \"fileinto\"]; if currentdate :zone \"-0500\" :is \"weekday\" [\"0\", \"6\"] { fileinto \"Weekend\"; }",
+        )
+        .unwrap();
+        assert!(
+            validate_sieve(&parsed).is_empty(),
+            "{:?}",
+            validate_sieve(&parsed)
+        );
+        // Sat 2023-11-18 11:00 UTC = 06:00 at -0500.
+        let ctx = SieveContext {
+            now_unix: Some(1_700_305_200),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_sieve(&parsed, &m, &ctx).actions.len(), 1);
+        // No supplied clock: false plus named diagnostic.
+        let out = evaluate_sieve(&parsed, &m, &SieveContext::default());
+        assert!(out.actions.is_empty() && out.implicit_keep);
+        assert!(
+            out.diagnostics.iter().any(|d| d.contains("no clock")),
+            "{:?}",
+            out.diagnostics
+        );
+        // Missing require is an error; "date" is no longer an
+        // unsupported-capability warning, "index" still is.
+        let parsed = parse_sieve("if currentdate :is \"year\" \"2023\" { keep; }").unwrap();
+        assert!(validate_sieve(&parsed).iter().any(|d| {
+            d.severity == SieveSeverity::Error && d.message.contains("needs require \"date\"")
+        }));
+        let parsed = parse_sieve("require [\"date\", \"index\"]; keep;").unwrap();
+        let diags = validate_sieve(&parsed);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("\"index\" is not implemented"));
+        // Parse refusals, each by name.
+        for script in [
+            "require \"date\"; if date :zone \"+0000\" :originalzone \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if currentdate :originalzone \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"+2460\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"+05:30\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"0530\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date :zone \"+0000\" :zone \"-0500\" \"date\" \"hour\" \"22\" { keep; }",
+            "require \"date\"; if date \"date\" \"century\" \"21\" { keep; }",
+            "require [\"date\", \"index\"]; if date :index 2 \"received\" \"hour\" \"22\" { keep; }",
+            "if header :zone \"+0000\" :is \"Subject\" \"x\" { keep; }",
+            "require \"date\"; if date [\"date\"] \"hour\" \"22\" { keep; }",
+        ] {
+            assert!(parse_sieve(script).is_err(), "{script}");
+        }
+        // Manually built ASTs are validated too (bad header
+        // name, empty keys, out-of-range zone, both zone tags).
+        let script = SieveScript {
+            requires: vec!["date".into()],
+            commands: vec![SieveCommand::If {
+                branches: vec![(
+                    SieveTest::Date {
+                        header: Some("Bad:Name".into()),
+                        part: DatePart::Hour,
+                        keys: vec![],
+                        match_type: MatchType::Is,
+                        comparator: Comparator::AsciiCasemap,
+                        zone_offset_minutes: Some(99_999),
+                        original_zone: true,
+                    },
+                    vec![SieveCommand::Action(SieveAction::Discard)],
+                )],
+                else_block: None,
+            }],
+        };
+        let errors = validate_sieve(&script)
+            .iter()
+            .filter(|d| d.severity == SieveSeverity::Error)
+            .count();
+        assert!(errors >= 4, "{:?}", validate_sieve(&script));
+        // Evaluation of that hostile AST never panics/matches.
+        let out = evaluate_sieve(&script, &m, &SieveContext::default());
+        assert!(out.actions.is_empty());
+    }
+
+    #[test]
+    fn date_script_hostile_sweep_never_panics() {
+        let seed = "require [\"date\", \"fileinto\"]; if allof(date :zone \"+0530\" :matches \"date\" \"iso8601\" \"2023-*\", currentdate :is \"weekday\" [\"0\", \"6\"]) { fileinto \"W\"; } elsif date :originalzone :contains \"date\" \"std11\" \"Nov\" { discard; } else { keep; }\n";
+        let m = msg("a@example.com", "x");
+        let ctx = SieveContext {
+            now_unix: Some(1_700_000_000),
+            original_zone_offset_minutes: Some(330),
+            ..Default::default()
+        };
+        for end in 0..=seed.len() {
+            if seed.is_char_boundary(end) {
+                if let Ok(parsed) = parse_sieve(&seed[..end]) {
+                    let _ = validate_sieve(&parsed);
+                    let _ = evaluate_sieve(&parsed, &m, &ctx);
+                }
+            }
+        }
+        let mut state: u64 = 0x5260_2026_1222;
+        let bytes = seed.as_bytes();
+        for _ in 0..800 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pos = (state >> 33) as usize % bytes.len();
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = b"{}()[];,:\"#/*0123456789+-"[(state >> 40) as usize % 25];
+            if let Ok(text) = std::str::from_utf8(&mutated) {
+                if let Ok(parsed) = parse_sieve(text) {
+                    let _ = validate_sieve(&parsed);
+                    let _ = evaluate_sieve(&parsed, &m, &ctx);
+                }
+            }
+        }
     }
 }

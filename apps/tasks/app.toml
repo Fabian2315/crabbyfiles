@@ -26,7 +26,7 @@ default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
 targets = ["windows", "linux", "macos"]
-status = "not-yet-standalone-released"
+status = "released-prerelease-unsigned"
 
 [listing]
 short_description = "CPU, memory and process management in one small pure-Rust task manager."
@@ -53,7 +53,7 @@ tag_prefix = "tasks-v"
 honest_limits = [
   "Crate/package id is crabby-task-manager today; crabby-tasks is the target id.",
   "Not yet released as a standalone download.",
-  "Windows sampler/startup implemented and compile-checked with synthetic-buffer parser tests; not yet verified on real Windows hardware. Registry Run keys and StartupApproved are not read; .lnk targets are not resolved.",
+  "Windows sampler/startup implemented and compile-checked with synthetic-buffer parser tests; not yet verified on real Windows hardware. Registry Run keys and StartupApproved are not read; .lnk targets are resolved for display only.",
   "macOS sampler/startup compile-checked only; not yet verified on a real Mac.",
   "UI labels, actions, confirmations, headers and search prompts are translated En/Fr/De/Es; longer status sentences and OS error text remain English.",
   "Insights findings are snapshot heuristics at user thresholds, not a diagnosis; pressure-stall findings need Linux PSI, and health cannot be assessed when the sampler is unavailable (reported as such, never as healthy).",

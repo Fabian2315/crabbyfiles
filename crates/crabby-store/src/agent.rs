@@ -72,10 +72,39 @@ use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, Range
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, execute_install_batch, execute_uninstall_batch, generated_at_epoch,
-    load_signed_manifest_file, load_state, merge_remote_catalog, recover_install_batch,
-    recover_uninstalls, rollout_bucket, verify_artifact, Catalog, InstallBatchReport, InstallState,
-    Manifest, ManifestFreshness, Store, StoreEvent, UninstallExecReport, UpdateOffer,
+    is_format_char, load_signed_manifest_file, load_state, merge_remote_catalog,
+    recover_install_batch, recover_uninstalls, rollout_bucket, verify_artifact, Catalog,
+    InstallBatchReport, InstallState, Manifest, ManifestFreshness, Store, StoreEvent,
+    UninstallExecReport, UpdateOffer,
 };
+
+/// Typed caller-supplied app id gate for the plan verbs: the
+/// same refusal the CLI spec parsers apply (proof102/107), so a
+/// format-spoofed id (zero-width, bidi, variation selector,
+/// control) cannot plan or render as the app it imitates.
+fn typed_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
+}
+
+/// Single-id list verbs: empty id is the documented
+/// list-all spelling; anything else must be a clean typed
+/// id. A whitespace-only or format-spoofed id is refused,
+/// never read as list-all or as an empty result (proof151).
+fn optional_typed_id_ok(id: &str) -> bool {
+    id.is_empty() || typed_id_ok(id)
+}
+
+fn relations_typed_ids_ok(relations: &[AppRelations]) -> bool {
+    relations.iter().all(|r| {
+        typed_id_ok(&r.app_id)
+            && r.depends_on.iter().all(|d| typed_id_ok(&d.app_id))
+            && r.conflicts_with.iter().all(|c| typed_id_ok(c))
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -541,6 +570,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("reviews_list", now)?;
         let reviews = crate::reviews::load_reviews(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -678,10 +710,10 @@ impl AgentApi {
         Ok(summary)
     }
 
-    /// Storage usage + clear-cache plan (Leap-34):
-    /// recorded sizes by category; only cache/logs are
-    /// ever planned for clearing, and planning deletes
-    /// nothing (no executor yet).
+    /// Storage usage + clear-cache plan (Leap-34) with
+    /// live measurement + safe executor: recorded sizes
+    /// by category; only cache/logs are ever planned or
+    /// cleared, and planning deletes nothing.
     pub fn storage_usage_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
         if !self.permissions.can_read {
             self.log(
@@ -692,6 +724,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
         }
         let (home, _) = self.library_state("storage_usage_list", now)?;
         let usage = crate::storage_usage::load_usage(&home)
@@ -720,6 +755,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         self.gate("storage_clear_cache_plan", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let (home, _) = self.library_state("storage_clear_cache_plan", now)?;
         let usage = crate::storage_usage::load_usage(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -736,7 +774,100 @@ impl AgentApi {
             "storage_clear_cache_plan",
             plan.summary(),
             true,
-            "plan only; nothing deleted, no executor yet",
+            "plan only; nothing deleted (execution is storage_clear_cache)",
+        );
+        Ok(lines)
+    }
+
+    /// Live per-app storage measurement: walks the
+    /// canonical roots under the store home (bounded,
+    /// symlinks never followed) and records the present
+    /// categories into the usage snapshot.
+    pub fn storage_measure(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_measure", confirmed, now)?;
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_measure", now)?;
+        let mut usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let (recorded, measured) =
+            crate::storage_usage::measure_and_record(&mut usage, &home, app_id, now.max(0) as u64)
+                .map_err(|e| format!("refused: {e}"))?;
+        crate::storage_usage::save_usage(&home, &usage)
+            .map_err(|e| format!("could not save storage usage: {e}"))?;
+        let mut lines = vec![format!("measured live: {}", recorded.label())];
+        lines.extend(measured.iter().map(|m| m.line(app_id)));
+        self.log(
+            now,
+            "storage_measure",
+            recorded.label(),
+            true,
+            "snapshot updated; nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Safe clear-cache/logs executor: confirmed only,
+    /// preflighted, cache/logs contents only under the
+    /// canonical roots; symlinks/escapes refuse with
+    /// nothing deleted. Afterwards affected snapshot
+    /// entries are re-measured so recorded sizes stay
+    /// truthful.
+    pub fn storage_clear_cache(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_clear_cache", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
+        let (home, _) = self.library_state("storage_clear_cache", now)?;
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let report = crate::storage_usage::execute_clear_cache(&home, filter, confirmed)
+            .map_err(|e| format!("refused: {e}"))?;
+        // Refresh recorded sizes for cleared apps.
+        if let Ok(Some(mut usage)) = crate::storage_usage::load_usage(&home) {
+            let mut apps: Vec<String> = report.cleared.iter().map(|c| c.app_id.clone()).collect();
+            apps.sort();
+            apps.dedup();
+            let mut changed = false;
+            for app in apps {
+                if usage.entries.iter().any(|e| e.app_id == app)
+                    && crate::storage_usage::measure_and_record(
+                        &mut usage,
+                        &home,
+                        &app,
+                        now.max(0) as u64,
+                    )
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = crate::storage_usage::save_usage(&home, &usage);
+            }
+        }
+        let lines = report.lines();
+        self.log(
+            now,
+            "storage_clear_cache",
+            report.summary(),
+            true,
+            "cache/logs only; re-measure to verify, cleared bytes are not recoverable",
         );
         Ok(lines)
     }
@@ -989,11 +1120,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("app_compat_check", now)?;
         let book = crate::compat::load_compat(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.check_plan(app_id)?
@@ -1051,11 +1185,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(collection_id) {
+            return Err(format!("refused: malformed id {collection_id:?}"));
+        }
         let (home, _) = self.library_state("editorial_list", now)?;
         let book = crate::editorial::load_editorial(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if collection_id.trim().is_empty() {
+        let lines = if collection_id.is_empty() {
             book.lines(50)
         } else {
             book.publish_plan(collection_id)?
@@ -1111,9 +1248,12 @@ impl AgentApi {
         let book = crate::parental::load_parental(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if profile.trim().is_empty() && app_id.trim().is_empty() {
+        if !optional_typed_id_ok(profile) || !optional_typed_id_ok(app_id) {
+            return Err("refused: malformed profile or app id".into());
+        }
+        let lines = if profile.is_empty() && app_id.is_empty() {
             book.lines(50)
-        } else if profile.trim().is_empty() || app_id.trim().is_empty() {
+        } else if profile.is_empty() || app_id.is_empty() {
             return Err("refused: parental check needs both profile and app_id".into());
         } else {
             book.check(profile, app_id)?
@@ -1171,11 +1311,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("preorder_list", now)?;
         let book = crate::preorder::load_preorder(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.release_plan(app_id, today)?
@@ -1222,11 +1365,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("addons_list", now)?;
         let book = crate::addons::load_addons(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.collection_quote(app_id)?
@@ -2064,8 +2210,8 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
-        if app_id.chars().count() > 256 {
-            return Err("app_id too long (max 256 chars)".into());
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let entry = self
             .catalog
@@ -2309,11 +2455,8 @@ impl AgentApi {
                 "utc offset {utc_offset_minutes} minutes out of range"
             ));
         }
-        if pending
-            .iter()
-            .any(|u| u.app_id.is_empty() || u.app_id.chars().count() > 128)
-        {
-            return Err("pending update with empty or overlong app id".into());
+        if pending.iter().any(|u| !typed_id_ok(&u.app_id)) {
+            return Err("pending update with empty, overlong or format-spoofed app id".into());
         }
         let plan = policy.plan_queue(
             pending,
@@ -2408,6 +2551,22 @@ impl AgentApi {
                 crate::deps::MAX_RESOLVE_APPS,
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+            || !policy.opt_in.iter().all(|id| typed_id_ok(id))
+        {
+            self.log(
+                now,
+                "resolve_plan",
+                "refused: format-spoofed app id in typed input".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in resolution input".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -2513,6 +2672,16 @@ impl AgentApi {
                 "too many relation rows (max {})",
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !relations_typed_ids_ok(caller_relations) {
+            self.log(
+                now,
+                "update_plan",
+                "refused: format-spoofed app id in typed relations".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in update relations".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -2680,6 +2849,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -2754,6 +2926,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -2811,6 +2986,14 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(&input.app_id)
+            || (!input.install_id.is_empty() && !typed_id_ok(&input.install_id))
+        {
+            return Err(format!(
+                "refused: malformed app/install id {:?}",
+                input.app_id
+            ));
+        }
         let mut input = input.clone();
         if input.install_id.is_empty() {
             input.install_id = self.device_id.clone();
@@ -2864,6 +3047,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let plan = plan_rollout(
             app_id,
@@ -2977,6 +3163,17 @@ impl AgentApi {
             || relations.len() > crate::deps::MAX_RELATIONS
         {
             let e = "requested/relation rows over cap".to_string();
+            self.log(
+                now,
+                "offline_bundle_plan",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !requested.iter().all(|id| typed_id_ok(id)) || !relations_typed_ids_ok(relations) {
+            let e = "format-spoofed app id in bundle input".to_string();
             self.log(
                 now,
                 "offline_bundle_plan",
@@ -3401,6 +3598,20 @@ impl AgentApi {
             mk(
                 "storage_clear_cache_plan",
                 "Two-step clear-cache plan naming exact cache/log targets and bytes; plan only, deletes nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_measure",
+                "Live-measure one app's storage roots under the store home (bounded, symlinks never followed) and record present categories into the usage snapshot (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_clear_cache",
+                "Execute confirmed clear of cache/logs contents only under canonical per-app roots; preflighted, symlinks/escapes/out-of-bounds refuse with nothing deleted; app data, documents, downloads and binaries never touched (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),
@@ -4491,6 +4702,14 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+        {
+            return Err("refused: malformed app id in uninstall plan".into());
         }
         let (relations, ranged) = self.uninstall_relations(relations, ranged);
         let plan = plan_uninstall(
@@ -6485,6 +6704,61 @@ mod tests {
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         assert!(names.contains(&"library_audit"));
         assert!(names.contains(&"reclaim_library"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_measure_and_clear_cache_verbs_gate_and_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-storage-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("app-storage/com.crabbyfiles.notes/cache");
+        let data = dir.join("app-storage/com.crabbyfiles.notes/data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(cache.join("a.bin"), vec![b'x'; 64]).unwrap();
+        std::fs::write(data.join("state.txt"), b"keep").unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        // Unconfirmed measure/clear refuse, nothing changes.
+        assert!(api
+            .storage_measure("com.crabbyfiles.notes", false, 10)
+            .is_err());
+        assert!(api
+            .storage_clear_cache("com.crabbyfiles.notes", false, 11)
+            .is_err());
+        assert!(cache.join("a.bin").exists());
+        let lines = api
+            .storage_measure("com.crabbyfiles.notes", true, 12)
+            .unwrap();
+        assert!(lines[0].contains("measured live"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("cache: 64 B")), "{lines:?}");
+        let plan = api
+            .storage_clear_cache_plan("com.crabbyfiles.notes", true, 13)
+            .unwrap();
+        assert!(plan.iter().any(|l| l.contains("64 B")), "{plan:?}");
+        assert!(cache.join("a.bin").exists(), "planning deletes nothing");
+        let cleared = api
+            .storage_clear_cache("com.crabbyfiles.notes", true, 14)
+            .unwrap();
+        assert!(cleared[0].contains("64 B removed"), "{cleared:?}");
+        assert!(!cache.join("a.bin").exists());
+        assert_eq!(std::fs::read(data.join("state.txt")).unwrap(), b"keep");
+        // Snapshot re-measured: cache now recorded as 0.
+        let listed = api.storage_usage_list("com.crabbyfiles.notes", 15).unwrap();
+        assert!(
+            listed.iter().any(|l| l.contains("cache: 0 B")),
+            "{listed:?}"
+        );
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"storage_measure"));
+        assert!(names.contains(&"storage_clear_cache"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

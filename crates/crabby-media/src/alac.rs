@@ -800,7 +800,14 @@ pub(crate) fn decode_packet(
                 }
                 let mut count = reader.read(4)? as usize;
                 if count == 15 {
-                    count += reader.read(8)? as usize - 1;
+                    // Extension byte 0 would underflow the
+                    // `15 + ext - 1` arithmetic (and encodes a
+                    // non-canonical 14 that fits the nibble).
+                    let ext = reader.read(8)? as usize;
+                    if ext == 0 {
+                        return Err("alac: FIL extension count 0".to_string());
+                    }
+                    count += ext - 1;
                 }
                 reader.skip(count * 8)?;
             }
@@ -1694,5 +1701,19 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_fil_zero_extension_rejected_not_underflow() {
+        let config = AlacConfig::parse_magic_cookie(&test_fixtures::alac_config_bytes(
+            4096, 16, 1, 0, 0, 44100,
+        ))
+        .unwrap();
+        // FIL tag 110, count 1111, extension byte 0x00.
+        assert!(decode_packet(&config, &[0xDE, 0x00], None).is_err());
     }
 }

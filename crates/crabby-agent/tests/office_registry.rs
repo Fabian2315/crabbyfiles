@@ -30,11 +30,11 @@ fn office_verbs_registered_and_deny_by_default() {
         .into_iter()
         .filter(|(d, _, _)| d.app == "office")
         .collect();
-    assert_eq!(office.len(), 17); // +lint_plan (Leap-14), +sheets_pivot/materialise (Leap-26)
+    assert_eq!(office.len(), 104); // Leap-35 office depth verbs included
     assert_eq!(
         office.iter().filter(|(d, _, _)| d.mutates).count(),
-        6,
-        "six write verbs, all confirmation-gated"
+        48,
+        "48 write verbs (Leap-35 depth included), all confirmation-gated"
     );
     assert!(office
         .iter()
@@ -42,8 +42,8 @@ fn office_verbs_registered_and_deny_by_default() {
         .all(|(d, _, _)| d.requires_confirmation));
     assert_eq!(
         office.iter().filter(|(d, _, _)| d.sensitive).count(),
-        11,
-        "eleven content reads are sensitive, excluded from readonly"
+        88,
+        "88 content verbs are sensitive, excluded from readonly"
     );
 
     let err = reg

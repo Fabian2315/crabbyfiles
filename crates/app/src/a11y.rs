@@ -1282,6 +1282,11 @@ impl App {
                         dlg.tag_preserve_modified = !dlg.tag_preserve_modified;
                     }
                 }
+                "cust-restore" => {
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.cust_restore_defaults();
+                    }
+                }
                 _ => {
                     if let Some(tab) = id
                         .strip_prefix("tab:")
@@ -1300,6 +1305,16 @@ impl App {
                             if field < 8 {
                                 dlg.tab = 4;
                                 dlg.tag_focus = field;
+                            }
+                        }
+                    } else if let Some(field) = id
+                        .strip_prefix("cust:")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        if let Some(dlg) = &mut self.properties {
+                            if field < crate::properties::PROP_CUST_FIELDS.len() {
+                                dlg.tab = 5;
+                                dlg.cust_focus = field;
                             }
                         }
                     } else {
@@ -1729,21 +1744,39 @@ impl App {
                         self.content_right(w) - self.content_left(w),
                         self.row_h(),
                     );
-                    b.node(Role::ListItem, row.name.clone(), r)
-                        .action_id(format!("archive-row:{}", row.full))
-                        .value(value)
-                        .state(A11yState {
-                            selected: session.selected.contains(&row.full),
-                            ..Default::default()
-                        })
+                    b.node(
+                        Role::ListItem,
+                        if session.search.is_some() {
+                            row.full.clone()
+                        } else {
+                            row.name.clone()
+                        },
+                        r,
+                    )
+                    .action_id(format!("archive-row:{}", row.full))
+                    .value(value)
+                    .state(A11yState {
+                        selected: session.selected.contains(&row.full),
+                        ..Default::default()
+                    })
                 })
                 .collect();
             (
                 children,
-                i18n::tf(
-                    "a11y.files_in_archive",
-                    &[("name", &session.display), ("dir", &session.dir)],
-                ),
+                match &session.search {
+                    Some(search) => i18n::tf(
+                        "archive.search_header",
+                        &[
+                            ("name", &session.display),
+                            ("query", &search.query),
+                            ("count", &i18n::fmt_int(search.total as i64)),
+                        ],
+                    ),
+                    None => i18n::tf(
+                        "a11y.files_in_archive",
+                        &[("name", &session.display), ("dir", &session.dir)],
+                    ),
+                },
             )
         } else {
             (
@@ -2163,6 +2196,36 @@ impl App {
                         checked: dlg.tag_strip_confirm,
                         ..Default::default()
                     }),
+                );
+            }
+            if dlg.tab == 5 && dlg.cust_editable() {
+                for (i, label) in crate::properties::PROP_CUST_FIELDS.iter().enumerate() {
+                    let value = dlg
+                        .cust_fields
+                        .get(i)
+                        .map(|f| f.text().to_string())
+                        .unwrap_or_default();
+                    prop_children.push(
+                        b.node(
+                            Role::TextField,
+                            i18n::t(label),
+                            crate::properties::prop_cust_rect(r, i),
+                        )
+                        .value(value)
+                        .action_id(format!("prop:cust:{i}"))
+                        .state(A11yState {
+                            focused: dlg.cust_focus == i,
+                            ..Default::default()
+                        }),
+                    );
+                }
+                prop_children.push(
+                    b.node(
+                        Role::Button,
+                        i18n::t("prop.cust_restore"),
+                        crate::properties::prop_cust_restore_rect(r),
+                    )
+                    .action_id("prop:cust-restore"),
                 );
             }
             prop_children.push(

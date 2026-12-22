@@ -501,9 +501,11 @@ pub fn flatten_scalars(cfg: &Config) -> (BTreeMap<String, String>, Vec<String>) 
     let mut out = BTreeMap::new();
     let mut skipped = Vec::new();
     for (key, value) in cfg.flatten() {
-        match value {
+        // Borrow: ConfigValue implements Drop (iterative
+        // deep-drop in foundation), so fields cannot move out.
+        match &value {
             ConfigValue::String(v) => {
-                out.insert(key, v);
+                out.insert(key, v.clone());
             }
             ConfigValue::Bool(v) => {
                 out.insert(key, v.to_string());

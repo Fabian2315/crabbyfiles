@@ -139,10 +139,15 @@ impl QuickfixItem {
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
+    // Take max+1 chars to decide truncation: counting every
+    // char first made each rejected colon-form candidate
+    // rescan its whole (possibly huge) prefix.
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_none() {
+        head
     } else {
-        s.chars().take(max).collect()
+        head
     }
 }
 
@@ -256,22 +261,24 @@ impl QuickfixList {
     /// Remove exact duplicates (same path/line/col/severity/
     /// message), keeping the first. Returns how many went.
     pub fn dedupe(&mut self) -> usize {
+        // Hash-indexed: a linear seen-scan is quadratic at
+        // MAX_ITEMS, and long common-prefix paths make each
+        // comparison long too.
         let before = self.items.len();
-        let mut seen: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
-        self.items.retain(|item| {
-            if seen.iter().any(|s| {
-                s.path == item.path
-                    && s.line == item.line
-                    && s.col == item.col
-                    && s.severity == item.severity
-                    && s.message == item.message
-            }) {
-                false
-            } else {
-                seen.push(item.clone());
-                true
-            }
-        });
+        let mut seen: std::collections::HashSet<(&str, usize, usize, Severity, &str)> =
+            std::collections::HashSet::with_capacity(self.items.len());
+        let mut keep: Vec<bool> = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            keep.push(seen.insert((
+                item.path.as_str(),
+                item.line,
+                item.col,
+                item.severity,
+                item.message.as_str(),
+            )));
+        }
+        let mut keep = keep.into_iter();
+        self.items.retain(|_| keep.next().unwrap_or(false));
         if let Some(cur) = self.current {
             if cur >= self.items.len() {
                 self.current = if self.items.is_empty() {
@@ -289,7 +296,7 @@ impl QuickfixList {
             total: self.items.len(),
             ..Default::default()
         };
-        let mut files: Vec<&str> = Vec::new();
+        let mut files: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in &self.items {
             match item.severity {
                 Severity::Error => counts.errors += 1,
@@ -298,9 +305,7 @@ impl QuickfixList {
                 Severity::Hint => counts.hints += 1,
                 Severity::Note => counts.notes += 1,
             }
-            if !files.contains(&item.path.as_str()) {
-                files.push(&item.path);
-            }
+            files.insert(item.path.as_str());
         }
         counts.files = files.len();
         counts
@@ -337,11 +342,18 @@ impl QuickfixList {
     /// `(path, count)` groups in first-appearance order, for
     /// the problems panel's file headers.
     pub fn group_by_path(&self) -> Vec<(String, usize)> {
+        // Hash index into the first-appearance-ordered
+        // groups; a linear find per item is quadratic at
+        // MAX_ITEMS with long common-prefix paths.
         let mut groups: Vec<(String, usize)> = Vec::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for item in &self.items {
-            match groups.iter_mut().find(|(p, _)| *p == item.path) {
-                Some((_, n)) => *n += 1,
-                None => groups.push((item.path.clone(), 1)),
+            match index.get(item.path.as_str()) {
+                Some(&i) => groups[i].1 += 1,
+                None => {
+                    index.insert(item.path.as_str(), groups.len());
+                    groups.push((item.path.clone(), 1));
+                }
             }
         }
         groups
@@ -404,7 +416,16 @@ impl QuickfixList {
         inserted: usize,
     ) -> usize {
         let end = start_line.saturating_add(removed);
-        let delta = inserted as isize - removed as isize;
+        // Saturating shift in usize: casting hostile counts
+        // through isize wraps (inserted = usize::MAX moved
+        // items backwards instead of saturating).
+        let shift = |line: usize| {
+            if inserted >= removed {
+                line.saturating_add(inserted - removed)
+            } else {
+                line.saturating_sub(removed - inserted)
+            }
+        };
         let before = self.items.len();
         self.items.retain_mut(|item| {
             if item.path != path {
@@ -414,10 +435,10 @@ impl QuickfixList {
                 return false;
             }
             if item.line >= end {
-                item.line = (item.line as isize + delta).max(0) as usize;
+                item.line = shift(item.line);
                 if let Some(end_line) = item.end_line {
                     if end_line >= end {
-                        item.end_line = Some((end_line as isize + delta).max(0) as usize);
+                        item.end_line = Some(shift(end_line));
                     }
                 }
             }
@@ -534,9 +555,17 @@ pub fn parse_output(text: &str) -> ParseReport {
         // `ValueError: bad input` at column 0 after frames.
         if !py_frames.is_empty() && !line.starts_with([' ', '\t']) {
             if let Some((exc, msg)) = split_exception(trimmed) {
+                // Truncate once, then clone the bounded
+                // message per frame: formatting the full
+                // exception text per frame amplified a huge
+                // message by the frame count.
+                let message = truncate_chars(
+                    &format!("{exc}: {}", truncate_chars(msg, MAX_MESSAGE_CHARS)),
+                    MAX_MESSAGE_CHARS,
+                );
                 for &idx in &py_frames {
                     if let Some(item) = report.items.get_mut(idx) {
-                        item.message = truncate_chars(&format!("{exc}: {msg}"), MAX_MESSAGE_CHARS);
+                        item.message = message.clone();
                     }
                 }
                 py_frames.clear();
@@ -1058,5 +1087,56 @@ ValueError: bad
         assert_eq!(Severity::from_name("bogus"), None);
         assert!(Severity::Error.at_least(Severity::Warning));
         assert!(!Severity::Hint.at_least(Severity::Warning));
+    }
+
+    #[test]
+    fn proof5_apply_edit_extreme_counts_saturate() {
+        let mut list = QuickfixList::new("t");
+        list.push(QuickfixItem::new("a.rs", 10, 0, Severity::Error, "m"));
+        // inserted = usize::MAX used to wrap through isize and
+        // move the item backwards instead of saturating.
+        list.apply_edit("a.rs", 0, 0, usize::MAX);
+        assert_eq!(list.items()[0].line, usize::MAX);
+        let mut list = QuickfixList::new("t");
+        let mut it = QuickfixItem::new("a.rs", usize::MAX, 0, Severity::Error, "m");
+        it.end_line = Some(usize::MAX);
+        list.push(it);
+        list.apply_edit("a.rs", 0, 5, 0);
+        assert_eq!(list.items()[0].line, usize::MAX - 5);
+        assert_eq!(list.items()[0].end_line, Some(usize::MAX - 5));
+    }
+
+    #[test]
+    fn proof5_dedupe_counts_group_stay_correct_at_cap() {
+        // Distinct long-common-prefix paths: quadratic scans
+        // made this ~50M long string compares.
+        let mut list = QuickfixList::new("t");
+        for i in 0..MAX_ITEMS {
+            list.push(QuickfixItem::new(
+                format!("{}/f{i}.rs", "p".repeat(900)),
+                i,
+                0,
+                Severity::Warning,
+                "m",
+            ));
+        }
+        assert_eq!(list.counts().files, MAX_ITEMS);
+        assert_eq!(list.group_by_path().len(), MAX_ITEMS);
+        assert_eq!(list.dedupe(), 0);
+        assert_eq!(list.len(), MAX_ITEMS);
+    }
+    #[test]
+    fn proof8_parse_output_colon_and_exception_floods() {
+        // Every ": " candidate counted chars over the whole
+        // ~700KB prefix before rejection; the Python exception
+        // message was formatted+counted per frame.
+        let report = parse_output(&"x x:1:1: error ".repeat(200_000));
+        assert!(report.items.is_empty(), "{:?}", report.items.first());
+        let mut s = "File \"a.py\", line 1, in f\n".repeat(10_000);
+        s.push_str("ValueError: ");
+        s.push_str(&"x".repeat(700_000));
+        let report = parse_output(&s);
+        assert!(!report.items.is_empty());
+        assert!(report.items[0].message.chars().count() <= MAX_MESSAGE_CHARS);
     }
 }

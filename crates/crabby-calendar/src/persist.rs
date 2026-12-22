@@ -498,13 +498,21 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
         if let Some(rid) = event.recurrence_id {
+            // A THISANDFUTURE tail appends a seventh field;
+            // plain overrides keep the original v1 shape.
+            let range_suffix = if event.recurrence_id_range_future {
+                "\tTHISANDFUTURE"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "recurrence-id\t{}\t{}\t{}\t{}\t{}\n",
+                "recurrence-id\t{}\t{}\t{}\t{}\t{}{}\n",
                 escape(&event.id),
                 rid.epoch_seconds_as_utc(),
                 tz_kind_name(event.recurrence_id_timezone.kind),
                 event.recurrence_id_timezone.offset_minutes,
                 escape(&event.recurrence_id_timezone.id),
+                range_suffix,
             ));
         }
         if !event.organizer.is_empty() {
@@ -536,6 +544,13 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 "sequence\t{}\t{}\n",
                 escape(&event.id),
                 event.sequence
+            ));
+        }
+        if let Some(dtstamp) = event.dtstamp {
+            out.push_str(&format!(
+                "dtstamp\t{}\t{}\n",
+                escape(&event.id),
+                dtstamp.epoch_seconds_as_utc()
             ));
         }
         if let Some(rule) = &event.recurrence {
@@ -966,11 +981,13 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     uid: id.clone(),
                     recurrence_id: None,
                     recurrence_id_timezone: TimeZone::floating(),
+                    recurrence_id_range_future: false,
                     organizer: String::new(),
                     categories: Vec::new(),
                     url: String::new(),
                     busy: true,
                     sequence: 0,
+                    dtstamp: None,
                 });
             }
             "uid" | "organizer" | "category" | "url" if fields.len() == 3 => {
@@ -984,7 +1001,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     _ => event.url = value,
                 }
             }
-            "recurrence-id" if fields.len() == 6 => {
+            "recurrence-id" if fields.len() == 6 || fields.len() == 7 => {
                 let id = event_mut(&mut store, fields[1])?;
                 let when = parse_wall(fields[2], "recurrence-id").map_err(&at)?;
                 let kind = match fields[3] {
@@ -1014,9 +1031,17 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     &definitions,
                 )
                 .map_err(&at)?;
+                let range_future = match fields.get(6) {
+                    None => false,
+                    Some(&"THISANDFUTURE") => true,
+                    Some(other) => {
+                        return Err(at(fmt_err(format!("bad recurrence-id range {other:?}"))))
+                    }
+                };
                 let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
                 event.recurrence_id = Some(when);
                 event.recurrence_id_timezone = zone;
+                event.recurrence_id_range_future = range_future;
             }
             "transp" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;
@@ -1038,6 +1063,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .find(|e| e.id == id)
                     .unwrap()
                     .sequence = n;
+            }
+            "dtstamp" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], "dtstamp").map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.dtstamp.is_some() {
+                    return Err(at(fmt_err(format!("duplicate dtstamp for event {id:?}"))));
+                }
+                event.dtstamp = Some(when);
             }
             "rrule" if fields.len() == 3 => {
                 let id = event_mut(&mut store, fields[1])?;
@@ -1984,5 +2018,38 @@ mod tests {
             .join("\n");
         let err = deserialize_store(&orphaned).unwrap_err();
         assert!(err.to_string().contains("no vtimezone record"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod range_future_persist_tests {
+    use super::*;
+    use crate::datetime::Date;
+    use crate::model::{Calendar, Event};
+
+    #[test]
+    fn thisandfuture_flag_round_trips_and_bad_range_is_rejected() {
+        let at = |day: u32, h: u32| DateTime::at(Date::new(2026, 12, day).unwrap(), h, 0);
+        let mut store = CalendarStore::new();
+        store
+            .calendars
+            .push(Calendar::new("cal", "Work", "#3366cc"));
+        let mut tail = Event::new("s1#future", "cal", "Tail", at(21, 11), at(21, 12));
+        tail.uid = "s1".into();
+        tail.recurrence_id = Some(at(21, 9));
+        tail.recurrence_id_range_future = true;
+        store.events.push(tail);
+        let text = serialize_store(&store);
+        assert!(text.contains("THISANDFUTURE"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert!(back.events[0].recurrence_id_range_future);
+        assert_eq!(back.events[0].recurrence_id, Some(at(21, 9)));
+        let bad = text.replace("THISANDFUTURE", "THISANDPRIOR");
+        assert!(deserialize_store(&bad).is_err());
+        // Plain override keeps the six-field v1 shape.
+        store.events[0].recurrence_id_range_future = false;
+        let plain = serialize_store(&store);
+        assert!(!plain.contains("THISANDFUTURE"));
+        assert!(!deserialize_store(&plain).unwrap().events[0].recurrence_id_range_future);
     }
 }

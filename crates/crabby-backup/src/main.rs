@@ -55,6 +55,18 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+
+/// Canonical GUI action index (chief0025): action ids are
+/// generated as `job:<n>` with plain decimal, so `job:+1` /
+/// `job:01` are second spellings of one action and refuse,
+/// matching the canonical numerics everywhere else.
+fn parse_action_index(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
 const GREEN: Color = Color::rgb(0x1e, 0x9e, 0x63);
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -441,6 +453,16 @@ struct BackupTask {
 
 /// Status suffix naming the auto-sign key (Leap-25), empty
 /// when the job does not auto-sign.
+fn resumed_suffix(report: &RunReport) -> String {
+    match &report.resumed_from_snapshot_id {
+        Some(id) => format!(
+            "; resumed interrupted backup {id}: {} file(s) ({} bytes) reused from checkpoint",
+            report.resumed_files, report.resumed_bytes
+        ),
+        None => String::new(),
+    }
+}
+
 fn signed_suffix(report: &RunReport) -> String {
     match &report.signed_key_id {
         Some(id) => format!("; manifest signed (key {id})"),
@@ -2595,7 +2617,7 @@ impl App {
                 self.pending_focus = Some("timeline-open".into());
             }
             _ if id.starts_with("timeline-pick:") => {
-                if let Ok(i) = id["timeline-pick:".len()..].parse::<usize>() {
+                if let Some(i) = parse_action_index(&id["timeline-pick:".len()..]) {
                     let (candidates, _) = self.timeline_candidates();
                     if let Some(path) = candidates.get(i) {
                         self.timeline_file = path.clone();
@@ -2699,7 +2721,7 @@ impl App {
                     };
                     self.pal = palette_from(self.a11y.palette(kind), kind);
                 } else if let Some(n) = id.strip_prefix("job:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.select_job(i);
                     }
                 } else if let Some(tab) = id.strip_prefix("manage-tab:") {
@@ -2715,11 +2737,11 @@ impl App {
                         self.pending_focus = Some("manage-path".into());
                     }
                 } else if let Some(n) = id.strip_prefix("manage-action:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         self.manage_action(i);
                     }
                 } else if let Some(n) = id.strip_prefix("policy:") {
-                    if let Ok(i) = n.parse::<usize>() {
+                    if let Some(i) = parse_action_index(n) {
                         if let Some(policy) = POLICIES.get(i) {
                             self.policy = *policy;
                         }
@@ -2747,7 +2769,7 @@ impl App {
         self.a11y
             .focused_id()
             .and_then(|id| id.strip_prefix("job:"))
-            .and_then(|n| n.parse().ok())
+            .and_then(parse_action_index)
     }
 
     /// Keyboard routing. Returns true when consumed; Escape with
@@ -4835,7 +4857,12 @@ impl App {
                 return;
             }
         };
-        let destination = job.destination.display().to_string();
+        // Canonical forward-slash form: a Windows destination
+        // recorded verbatim would never prefix-match its own
+        // recorded sources in the plan.
+        let destination =
+            restore_remap_normalise_path(&job.destination.display().to_string(), "destination")
+                .unwrap_or_else(|_| job.destination.display().to_string());
         let plan = RestoreRemapPlan {
             name: format!("{} alternate", job.name),
             snapshot: "latest recorded".into(),
@@ -4848,7 +4875,8 @@ impl App {
                 .sources
                 .iter()
                 .map(|s| RestoreFile {
-                    path: s.display().to_string(),
+                    path: restore_remap_normalise_path(&s.display().to_string(), "source")
+                        .unwrap_or_else(|_| s.display().to_string()),
                     bytes: 0,
                 })
                 .collect(),
@@ -10423,6 +10451,24 @@ fn main() {
         }
         return;
     }
+    if envelope_command_requested(&args) {
+        // Leap-49 encrypted exports: credentials come from
+        // the named environment variables or files only,
+        // never argv; report lines may carry a generated
+        // recovery key exactly once.
+        match run_envelope_cli(&args, &|name| std::env::var(name).ok()) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.exclude_check {
         // Pattern check only: no jobs file, no disk access.
         // Exit 1 when a checked path is excluded or a pattern
@@ -10526,12 +10572,13 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}{}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
                 report.diff.summary(),
+                resumed_suffix(&report),
                 signed_suffix(&report),
                 compression_suffix_en(&report)
             ),
@@ -12276,6 +12323,38 @@ fn main() {
         return;
     }
 
+    if let Some(pattern) = &args.catalog_search_all {
+        let Some(jobs_path) = args
+            .jobs
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(default_jobs_path)
+        else {
+            eprintln!("crabby-backup: no jobs file known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(&jobs_path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let limit = usize::try_from(args.catalog_limit.unwrap_or(100)).unwrap_or(usize::MAX);
+        match search_across_jobs(&jobs, pattern, limit) {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if let Some(dir) = &args.catalog_search {
         let dir = std::path::Path::new(dir);
         let mut book = match load_catalog_search(dir) {
@@ -12285,6 +12364,26 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        if args.catalog_refresh {
+            match book.refresh_from_job_dir(dir) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("refreshed catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(spec) = &args.catalog_add {
             match book.apply_record(spec) {
                 Ok(lines) => {
@@ -12764,7 +12863,7 @@ fn main() {
         // three, e.g. CRABBY_BACKUP_RENDER_JOB=4 with 7 jobs.
         if let Some(index) = std::env::var("CRABBY_BACKUP_RENDER_JOB")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| parse_action_index(&v))
         {
             if !app.jobs.is_empty() {
                 app.selected = index.min(app.jobs.len() - 1);
@@ -14471,5 +14570,22 @@ mod gui_wiring_tests {
             parse_render_state("recovery-kit"),
             Some(RenderState::RecoveryKit)
         );
+    }
+    #[test]
+    fn chief0025_action_id_numerics_canonical_only() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        assert!(app.jobs.len() > 1, "demo jobs {}", app.jobs.len());
+        for bad in ["job:+1", "job:01", "job: 1", "job:1 ", "job:1_0"] {
+            app.selected = 0;
+            app.activate(bad);
+            assert_eq!(app.selected, 0, "{bad}");
+        }
+        app.activate("job:1");
+        assert_eq!(app.selected, 1);
+        let before = app.policy;
+        app.activate("policy:+1");
+        assert_eq!(app.policy, before);
+        app.activate("policy:01");
+        assert_eq!(app.policy, before);
     }
 }

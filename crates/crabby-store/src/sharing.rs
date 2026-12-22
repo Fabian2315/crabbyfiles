@@ -81,7 +81,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "sharing {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("sharing {what} holds control characters"));
     }
     Ok(())
@@ -122,7 +125,11 @@ pub struct Sharing {
 
 impl Sharing {
     pub fn get(&self, app_id: &str) -> Option<&ShareEntry> {
-        self.entries.iter().find(|e| e.app_id == app_id)
+        // App identity is case-insensitive (ids become
+        // directory names); a case variant is the same app.
+        self.entries
+            .iter()
+            .find(|e| e.app_id.eq_ignore_ascii_case(app_id))
     }
 
     /// Record/replace the state of one app. Members are
@@ -137,6 +144,9 @@ impl Sharing {
         now: u64,
     ) -> Result<String, String> {
         valid_label(app_id, "app id")?;
+        if !crate::state::valid_app_id(app_id) {
+            return Err(format!("sharing app id {app_id:?} is not a valid app id"));
+        }
         valid_label(owner_label, "owner label")?;
         if state != ShareState::SharedOut && !members.is_empty() {
             return Err(format!(
@@ -152,11 +162,20 @@ impl Sharing {
         }
         for member in &members {
             valid_label(member, "member label")?;
-            if members.iter().filter(|m| *m == member).count() > 1 {
+            if members
+                .iter()
+                .filter(|m| m.eq_ignore_ascii_case(member))
+                .count()
+                > 1
+            {
                 return Err(format!("duplicate family member {member:?}; refusing"));
             }
         }
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.app_id == app_id) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.app_id.eq_ignore_ascii_case(app_id))
+        {
             if existing.state != state && !existing.state.can_move_to(state) {
                 return Err(format!(
                     "sharing {} cannot move {} -> {}; refusing",
@@ -165,7 +184,15 @@ impl Sharing {
                     state.token()
                 ));
             }
-            existing.owner_label = owner_label.to_string();
+            // The owner is who the licence belongs to; a state
+            // transition must not silently relabel it. There is
+            // no transfer operation in this model.
+            if !existing.owner_label.eq_ignore_ascii_case(owner_label) {
+                return Err(format!(
+                    "sharing {app_id} owner is {:?}, not {owner_label:?}; refusing to relabel the owner",
+                    existing.owner_label
+                ));
+            }
             existing.state = state;
             existing.members = members;
             existing.updated_unix = now;
@@ -207,7 +234,7 @@ impl Sharing {
                 ))
             }
         }
-        if entry.members.iter().any(|m| m == member) {
+        if entry.members.iter().any(|m| m.eq_ignore_ascii_case(member)) {
             return Err(format!(
                 "{member:?} already has access to {app_id}; refusing"
             ));
@@ -340,14 +367,18 @@ impl Sharing {
             if sharing.get(&app_id).is_some() {
                 return Err(format!("sharing file repeats {app_id:?}; refusing"));
             }
+            let updated_unix: u64 = parts[4]
+                .parse()
+                .map_err(|_| format!("sharing record {line:?} has a bad time"))?;
+            if updated_unix.to_string() != parts[4] {
+                return Err(format!("sharing record {line:?} has a bad time"));
+            }
             sharing.record(
                 &app_id,
                 &unesc(parts[1])?,
                 ShareState::parse(parts[2])?,
                 members,
-                parts[4]
-                    .parse()
-                    .map_err(|_| format!("sharing record {line:?} has a bad time"))?,
+                updated_unix,
             )?;
         }
         Ok(sharing)
@@ -363,27 +394,7 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of sharing file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in sharing file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in sharing file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "sharing file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 
 pub fn sharing_path(home: &Path) -> PathBuf {
@@ -417,6 +428,12 @@ pub fn load_sharing(home: &Path) -> Result<Option<Sharing>, String> {
 }
 
 pub fn save_sharing(home: &Path, sharing: &Sharing) -> Result<PathBuf, String> {
+    let encoded = sharing.encode();
+    match Sharing::decode(&encoded) {
+        Ok(round_trip) if round_trip == *sharing => {}
+        Ok(_) => return Err("sharing does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("sharing is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = sharing_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -443,8 +460,7 @@ pub fn save_sharing(home: &Path, sharing: &Sharing) -> Result<PathBuf, String> {
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(sharing.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -509,6 +525,50 @@ mod tests {
             .is_err());
         assert!(s
             .record("com.x", "You", ShareState::Owned, vec!["Ada".into()], 1)
+            .is_err());
+    }
+
+    #[test]
+    fn proof51_owner_cannot_be_relabelled_and_identity_is_canonical() {
+        let mut s = Sharing::default();
+        s.record("com.example.app", "You", ShareState::Owned, Vec::new(), 10)
+            .unwrap();
+        // A legal transition must not silently transfer the
+        // recorded owner to someone else.
+        assert!(s
+            .record(
+                "com.example.app",
+                "Eve",
+                ShareState::SharedOut,
+                vec!["Eve".into()],
+                11
+            )
+            .is_err());
+        assert_eq!(s.get("com.example.app").unwrap().owner_label, "You");
+        // Case-variant app id is the same app, not a second
+        // entry with a different owner/state.
+        assert!(s
+            .record("COM.EXAMPLE.APP", "Eve", ShareState::Owned, Vec::new(), 12)
+            .is_err());
+        // Members differing only by case or a format char are
+        // one member, not two family slots.
+        assert!(s
+            .record(
+                "com.example.app",
+                "You",
+                ShareState::SharedOut,
+                vec!["Ada".into(), "ada".into()],
+                13
+            )
+            .is_err());
+        assert!(s
+            .record(
+                "com.example.app",
+                "You",
+                ShareState::SharedOut,
+                vec!["Ada\u{200b}".into()],
+                13
+            )
             .is_err());
     }
 
