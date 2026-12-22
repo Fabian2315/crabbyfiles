@@ -4,7 +4,10 @@
 //! OOXML/ODF import lives in `crate::import`; `.docx`/`.odt`
 //! writing lives in `crate::export` (see crate `GAPS.md`).
 
-use crate::{esc, split_fields};
+use crate::{
+    esc, own_color, own_count, own_decimal, own_flag, own_line_ok, own_seal, own_unseal,
+    split_fields,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharStyle {
@@ -1657,7 +1660,7 @@ impl Document {
     }
     /// Own format `CRABDOC 1` (line-oriented, escaped fields).
     pub fn to_own_format(&self) -> String {
-        let mut out = format!("CRABDOC 1\ntitle|{}\n", esc(&self.title));
+        let mut out = format!("CRABDOC 2\ntitle|{}\n", esc(&self.title));
         for block in &self.blocks {
             match block {
                 Block::Para(p) => {
@@ -1710,75 +1713,177 @@ impl Document {
                 }
             }
         }
-        out
+        own_seal(out)
     }
+    /// Strict `CRABDOC 2` reader (legacy unsealed `CRABDOC 1` still read): the grammar is exactly what
+    /// [`Document::to_own_format`] emits (plus the older table
+    /// record without a repeat column). A missing/duplicated
+    /// title, unknown or blank record, wrong field count,
+    /// unknown style/align/list/field code, non-canonical or
+    /// out-of-range number, bad boolean, orphan run/row, or a
+    /// table whose rows do not match its declared shape is
+    /// refused whole — never defaulted, dropped, or spliced
+    /// into a different document than the file spells.
     pub fn from_own_format(s: &str) -> Result<Self, String> {
-        let mut lines = s.lines();
-        if lines.next() != Some("CRABDOC 1") {
-            return Err("not a CRABDOC 1 document".into());
+        fn bad(what: &str) -> String {
+            format!("malformed CRABDOC document: {what}")
         }
+        // Raw CR is never canonical (the writer escapes it and
+        // terminates records with LF only).
+        if s.contains('\r') {
+            return Err(bad("raw carriage return"));
+        }
+        let (s, _sealed) =
+            own_unseal(s, "CRABDOC 1", "CRABDOC 2").map_err(|e| e.replace("file", "document"))?;
+        let mut lines = s.lines();
+        lines.next(); // header, validated by own_unseal
         let mut doc = Self::new("Untitled");
         doc.blocks.clear();
+        let mut seen_title = false;
+        // Declared (rows, cols) of the table still collecting
+        // its `row` records; any other record (or EOF) before
+        // they all arrive is a shape mismatch.
+        let mut pending_table: Option<(usize, usize)> = None;
         for line in lines {
+            if !own_line_ok(line) {
+                return Err(bad("bad escape or raw control character"));
+            }
             let f = split_fields(line);
-            match f.first().map(|s| s.as_str()) {
-                Some("title") => doc.title = f.get(1).cloned().unwrap_or_default(),
-                Some("para") => {
+            let record = f.first().map(|s| s.as_str()).unwrap_or("");
+            if record != "row" && pending_table.is_some_and(|(rows, _)| rows > 0) {
+                return Err(bad("table rows missing"));
+            }
+            match record {
+                "title" => {
+                    if seen_title || !doc.blocks.is_empty() || f.len() != 2 {
+                        return Err(bad("title must be the single first record"));
+                    }
+                    seen_title = true;
+                    doc.title = f[1].clone();
+                }
+                "para" => {
+                    if !seen_title || f.len() != 7 {
+                        return Err(bad("para record"));
+                    }
+                    // Canonical style names only: the writer
+                    // emits `Heading 1`, never the `Heading1`
+                    // alias `from_name` also accepts elsewhere.
+                    let style = ParaStyle::ALL
+                        .iter()
+                        .find(|st| st.name() == f[1])
+                        .copied()
+                        .ok_or_else(|| bad("unknown paragraph style"))?;
+                    let align = match f[2].as_str() {
+                        "Left" => Align::Left,
+                        "Center" => Align::Center,
+                        "Right" => Align::Right,
+                        "Justify" => Align::Justify,
+                        _ => return Err(bad("unknown alignment")),
+                    };
+                    let list = match f[3].as_str() {
+                        "none" => ListKind::None,
+                        "bullet" => ListKind::Bullet,
+                        "numbered" => ListKind::Numbered,
+                        _ => return Err(bad("unknown list kind")),
+                    };
+                    let level =
+                        own_count(&f[4], 4).ok_or_else(|| bad("list level out of 0..=4"))? as u8;
+                    let space_after_pt = own_decimal(&f[5], 0.0, 1_000.0)
+                        .ok_or_else(|| bad("space-after not a plain decimal in range"))?
+                        as f32;
+                    let field = if f[6].is_empty() {
+                        None
+                    } else {
+                        // The code must round-trip exactly, so
+                        // aliases like `toc:01` are refused.
+                        match FieldKind::from_code(&f[6]) {
+                            Some(kind) if kind.code() == f[6] => Some(kind),
+                            _ => return Err(bad("unknown field code")),
+                        }
+                    };
                     let mut p = Paragraph::new("");
                     p.runs.clear();
-                    p.style = f
-                        .get(1)
-                        .and_then(|s| ParaStyle::from_name(s))
-                        .unwrap_or(ParaStyle::Normal);
-                    p.align = match f.get(2).map(|s| s.as_str()) {
-                        Some("Center") => Align::Center,
-                        Some("Right") => Align::Right,
-                        Some("Justify") => Align::Justify,
-                        _ => Align::Left,
-                    };
-                    p.list = match f.get(3).map(|s| s.as_str()) {
-                        Some("bullet") => ListKind::Bullet,
-                        Some("numbered") => ListKind::Numbered,
-                        _ => ListKind::None,
-                    };
-                    p.level = f.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    p.space_after_pt = f.get(5).and_then(|s| s.parse().ok()).unwrap_or(6.0);
-                    p.field = f.get(6).and_then(|s| FieldKind::from_code(s));
+                    p.style = style;
+                    p.align = align;
+                    p.list = list;
+                    p.level = level;
+                    p.space_after_pt = space_after_pt;
+                    p.field = field;
                     doc.blocks.push(Block::Para(p));
                 }
-                Some("run") => {
+                "run" => {
+                    if f.len() != 9 {
+                        return Err(bad("run record"));
+                    }
+                    let flag = |i: usize| own_flag(&f[i]).ok_or_else(|| bad("run flag not 0/1"));
+                    // Field 5 is reserved and always written 0.
+                    if f[5] != "0" {
+                        return Err(bad("run reserved field not 0"));
+                    }
                     let style = CharStyle {
-                        bold: f.get(1).map(|s| s == "1").unwrap_or(false),
-                        italic: f.get(2).map(|s| s == "1").unwrap_or(false),
-                        underline: f.get(3).map(|s| s == "1").unwrap_or(false),
-                        strike: f.get(4).map(|s| s == "1").unwrap_or(false),
-                        size_pt: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(11.0),
-                        color: f.get(7).and_then(|s| u32::from_str_radix(s, 16).ok()),
+                        bold: flag(1)?,
+                        italic: flag(2)?,
+                        underline: flag(3)?,
+                        strike: flag(4)?,
+                        size_pt: own_decimal(&f[6], f64::MIN_POSITIVE, 512.0)
+                            .ok_or_else(|| bad("run size not a plain decimal in range"))?
+                            as f32,
+                        color: own_color(&f[7]).ok_or_else(|| bad("run colour not RRGGBB"))?,
                     };
-                    let text = f.get(8).cloned().unwrap_or_default();
-                    if let Some(Block::Para(p)) = doc.blocks.last_mut() {
-                        p.runs.push(Run::styled(text, style));
+                    match doc.blocks.last_mut() {
+                        Some(Block::Para(p)) => p.runs.push(Run::styled(f[8].clone(), style)),
+                        _ => return Err(bad("run without a paragraph")),
                     }
                 }
-                Some("table") => {
-                    let cols: usize = f.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
-                    let header_row = f.get(3).map(|s| s == "1").unwrap_or(true);
+                "table" => {
+                    // 5 fields today; older files have no
+                    // repeat column (a header row repeats).
+                    if !seen_title || !(4..=5).contains(&f.len()) {
+                        return Err(bad("table record"));
+                    }
+                    let rows = own_count(&f[1], 10_000)
+                        .filter(|v| *v >= 1)
+                        .ok_or_else(|| bad("table row count"))?;
+                    let cols = own_count(&f[2], 1_000)
+                        .filter(|v| *v >= 1)
+                        .ok_or_else(|| bad("table column count"))?;
+                    if rows.checked_mul(cols).is_none_or(|n| n > 1_000_000) {
+                        return Err(bad("table shape too large"));
+                    }
+                    let header_row = own_flag(&f[3]).ok_or_else(|| bad("table header flag"))?;
+                    let repeat_header = match f.get(4) {
+                        Some(v) => own_flag(v).ok_or_else(|| bad("table repeat flag"))?,
+                        None => header_row,
+                    };
                     doc.blocks.push(Block::Table(Table {
                         cells: Vec::new(),
                         header_row,
-                        // Older files have no repeat column:
-                        // a header row repeats by default.
-                        repeat_header: f.get(4).map(|s| s == "1").unwrap_or(header_row),
-                        col_weights: vec![1.0; cols.max(1)],
+                        repeat_header,
+                        col_weights: vec![1.0; cols],
                     }));
+                    pending_table = Some((rows, cols));
                 }
-                Some("row") => {
-                    if let Some(Block::Table(t)) = doc.blocks.last_mut() {
-                        t.cells.push(f[1..].to_vec());
+                "row" => {
+                    let Some((rows_left, cols)) = pending_table else {
+                        return Err(bad("row without a table"));
+                    };
+                    if rows_left == 0 || f.len() != cols + 1 {
+                        return Err(bad("row does not match declared table shape"));
                     }
+                    match doc.blocks.last_mut() {
+                        Some(Block::Table(t)) => t.cells.push(f[1..].to_vec()),
+                        _ => return Err(bad("row without a table")),
+                    }
+                    pending_table = Some((rows_left - 1, cols));
                 }
-                _ => {}
+                _ => return Err(bad("unknown or blank record")),
             }
+        }
+        if !seen_title {
+            return Err(bad("missing title record"));
+        }
+        if pending_table.is_some_and(|(rows, _)| rows > 0) {
+            return Err(bad("table rows missing at end of file"));
         }
         for block in &mut doc.blocks {
             if let Block::Para(p) = block {
@@ -2085,6 +2190,70 @@ mod tests {
         assert_eq!(back.blocks.len(), doc.blocks.len());
         assert_eq!(back.plain_text(), doc.plain_text());
         assert!(Document::from_own_format("nope").is_err());
+    }
+
+    #[test]
+    fn chief0107_crabdoc_hostile_records_fail_closed() {
+        // A present-but-malformed CRABDOC record must not be
+        // defaulted, dropped, or spliced into a different
+        // document than the file spells.
+        let para = "para|Normal|Left|none|0|6.0|\nrun|0|0|0|0|0|11.0||hello\n";
+        let good = format!("CRABDOC 1\ntitle|Doc\n{para}");
+        assert!(Document::from_own_format(&good).is_ok());
+        // Older table records have no repeat column.
+        let old_table = "CRABDOC 1\ntitle|Doc\ntable|1|2|1\nrow|a|b\n";
+        assert!(Document::from_own_format(old_table).is_ok());
+        let bad: Vec<String> = vec![
+            // Title: missing, duplicated/spliced, extra field,
+            // unknown escape alias, raw control.
+            format!("CRABDOC 1\n{para}"),
+            format!("CRABDOC 1\ntitle|Doc\ntitle|Evil\n{para}"),
+            format!("CRABDOC 1\ntitle|Doc|extra\n{para}"),
+            format!("CRABDOC 1\ntitle|Do\\qc\n{para}"),
+            format!("CRABDOC 1\ntitle|Do\u{1}c\n{para}"),
+            // Unknown / blank records are not skipped.
+            format!("CRABDOC 1\ntitle|Doc\nmacro|run-me\n{para}"),
+            format!("CRABDOC 1\ntitle|Doc\n\n{para}"),
+            // Paragraph grammar: unknown style/align/list,
+            // level out of the documented 0..=4 or non-canonical,
+            // non-finite/negative spacing, bogus field code.
+            "CRABDOC 1\ntitle|D\npara|Banana|Left|none|0|6.0|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Sideways|none|0|6.0|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|checked|0|6.0|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|5|6.0|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|01|6.0|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|0|NaN|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|0|-1.0|\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|0|6.0|toc:01\n".into(),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|0|6.0|page|extra\n".into(),
+            // Runs: orphan (dropped today), bad booleans,
+            // nonzero reserved field, non-finite/huge size,
+            // colour wider than RRGGBB, missing text field.
+            "CRABDOC 1\ntitle|D\nrun|0|0|0|0|0|11.0||orphan\n".into(),
+            format!("CRABDOC 1\ntitle|D\n{para}").replace("run|0|", "run|2|"),
+            format!("CRABDOC 1\ntitle|D\n{para}").replace("|0|11.0|", "|1|11.0|"),
+            format!("CRABDOC 1\ntitle|D\n{para}").replace("11.0", "inf"),
+            format!("CRABDOC 1\ntitle|D\n{para}").replace("11.0", "99999.0"),
+            format!("CRABDOC 1\ntitle|D\n{para}").replace("11.0||", "11.0|1ff0000|"),
+            "CRABDOC 1\ntitle|D\npara|Normal|Left|none|0|6.0|\nrun|0|0|0|0|0|11.0|\n".into(),
+            // Tables: declared shape is binding. Row/cell count
+            // mismatch, orphan/extra rows, bad booleans, and a
+            // column count that amplifies into a huge allocation.
+            "CRABDOC 1\ntitle|D\ntable|2|2|1|1\nrow|a|b\n".into(),
+            "CRABDOC 1\ntitle|D\ntable|1|2|1|1\nrow|a\n".into(),
+            "CRABDOC 1\ntitle|D\ntable|1|1|1|1\nrow|a\nrow|b\n".into(),
+            "CRABDOC 1\ntitle|D\nrow|a\n".into(),
+            "CRABDOC 1\ntitle|D\ntable|1|1|yes|1\nrow|a\n".into(),
+            "CRABDOC 1\ntitle|D\ntable|1|100000|1|1\nrow|a\n".into(),
+            "CRABDOC 1\ntitle|D\ntable|0|1|1|1\n".into(),
+            "CRABDOC 1\ntitle|D\ntable|01|1|1|1\nrow|a\n".into(),
+        ];
+        for (i, s) in bad.iter().enumerate() {
+            assert!(
+                Document::from_own_format(s).is_err(),
+                "crabdoc case {i}: {s:?}"
+            );
+        }
     }
 
     #[test]

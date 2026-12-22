@@ -87,7 +87,7 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
             return Err(AcpiError::BadChecksum);
         }
         let xsdt = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if xsdt == 0 || xsdt % 4 != 0 || xsdt == rsdt_addr as u64 {
+        if xsdt == 0 || xsdt % 4 != 0 || xsdt >= (1 << 52) || xsdt == rsdt_addr as u64 {
             // RSDT and XSDT are different tables (4- vs 8-byte
             // entries); one address cannot be both.
             return Err(AcpiError::BadLength);
@@ -220,7 +220,9 @@ fn sdt_entry(bytes: &[u8], signature: &[u8; 4], entry_size: usize, i: usize) -> 
         8 => u64::from_le_bytes(bytes.get(off..end)?.try_into().unwrap()),
         _ => u32::from_le_bytes(bytes.get(off..end)?.try_into().unwrap()) as u64,
     };
-    if addr == 0 || addr % 4 != 0 {
+    if addr == 0 || addr % 4 != 0 || addr >= (1 << 52) {
+        // Past the 52-bit physical limit there is no table
+        // the paging code can map.
         return None;
     }
     // A table listed twice is not two tables: the second
@@ -301,8 +303,11 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
             && e.end_bus >= e.start_bus
             && e.base != 0
             && e.base.is_multiple_of(1 << 20)
-            // Window must not wrap the address space.
-            && e.base.checked_add(e.window_bytes()).is_some()
+            // Window must not wrap the address space or end
+            // past the 52-bit physical limit.
+            && e.base
+                .checked_add(e.window_bytes())
+                .is_some_and(|end| end <= (1 << 52))
     };
     let overlaps = |a: &McfgEntry, b: &McfgEntry| {
         (a.segment == b.segment && a.start_bus <= b.end_bus && b.start_bus <= a.end_bus)
@@ -397,7 +402,13 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
         access_size: bytes[3],
         address: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
     };
-    if gas.access_size > 4
+    // Defined address spaces are 0x00..=0x0A, 0x7F (functional
+    // fixed hardware) and 0x80..=0xBF (OEM-defined); the rest
+    // are reserved encodings, not registers a caller may drive.
+    if !(gas.address_space <= 0x0A
+        || gas.address_space == 0x7F
+        || (0x80..=0xBF).contains(&gas.address_space))
+        || gas.access_size > 4
         || gas.bit_width == 0
         || gas.bit_width > 64
         || gas.bit_offset >= 64
@@ -416,8 +427,17 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
     // System I/O addresses are port numbers (64K space); a
     // system-memory access must be naturally aligned for its
     // encoded width.
-    if gas.address_space == 1 && gas.address > 0xFFFF {
-        return None;
+    if gas.address_space == 1 {
+        // The whole access must fit the 64K port space: a word
+        // access at 0xFFFF wraps to port 0.
+        let access_bytes = if access_bits == 0 {
+            1
+        } else {
+            (access_bits / 8) as u64
+        };
+        if gas.address > 0xFFFF || gas.address + access_bytes > 0x1_0000 {
+            return None;
+        }
     }
     if gas.address_space == 0 && access_bits >= 8 {
         let access_bytes = (access_bits / 8) as u64;
@@ -775,9 +795,24 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
             let raw = &bytes[off..off + 12];
             let address = u64::from_le_bytes(raw[4..12].try_into().unwrap());
             let end = address.checked_add(block_len as u64);
+            // Same GAS shape rules gas_at/decode_gas enforce
+            // for the PM1a/PM1b/TMR forms: a real bit width
+            // (also past 8-byte blocks, where the width is not
+            // pinned to the length), an access no wider than
+            // the block, and natural alignment for a
+            // system-memory access.
+            let access_bits = [0u16, 8, 16, 32, 64]
+                .get(raw[3] as usize)
+                .copied()
+                .unwrap_or(u16::MAX);
             if raw[0] > 1
+                || raw[1] == 0
+                || raw[1] > 64
+                || raw[1] % 8 != 0
                 || raw[2] != 0
                 || raw[3] > 4
+                || access_bits > block_len as u16 * 8
+                || (raw[0] == 0 && access_bits >= 8 && address % (access_bits / 8) as u64 != 0)
                 || address == 0
                 || block_len == 0
                 || (block_len <= 8 && raw[1] != block_len * 8)
@@ -797,6 +832,37 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     resolved[5] = pm_tmr.map(|g| (g.address_space, g.address, pm_timer_len));
     resolved[6] = x_block(220, bytes[92], u32_at(80))?;
     resolved[7] = x_block(232, bytes[93], u32_at(84))?;
+    // Declared block lengths must satisfy the same per-block
+    // shape rules whether the legacy port, the X_ GAS, or
+    // both describe the block: the legacy walk above only
+    // sees lengths for present legacy ports, so an X_-only
+    // block with a 1-byte PM1 event length (no status/enable
+    // halves) parsed as a described register.
+    let block_lens = [
+        pm1_event_len,
+        pm1_event_len,
+        pm1_control_len,
+        pm1_control_len,
+        bytes[90],
+        pm_timer_len,
+        bytes[92],
+        bytes[93],
+    ];
+    for (i, (block, &block_len)) in resolved.iter().zip(&block_lens).enumerate() {
+        if block.is_none() {
+            continue;
+        }
+        let len_ok = match i {
+            0 | 1 => (4..=8).contains(&block_len) && block_len % 2 == 0,
+            2 | 3 => (2..=8).contains(&block_len),
+            4 => (1..=8).contains(&block_len),
+            5 => (3..=4).contains(&block_len),
+            _ => block_len >= 2 && block_len % 2 == 0,
+        };
+        if !len_ok {
+            return Err(AcpiError::BadLength);
+        }
+    }
     // Sleep control/status registers are byte registers.
     let mut sleep_regs: [Option<(u8, u64, u8)>; 2] = [None; 2];
     for (i, off) in [244usize, 256].into_iter().enumerate() {
@@ -2450,5 +2516,216 @@ mod proof15_tests {
                 "HPET caps vendor {vendor:#x}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+
+    fn fix_checksum(b: &mut [u8]) {
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+    }
+
+    fn make_fadt() -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&276u32.to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        b[45] = 1;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[109..111].copy_from_slice(&0x0003u16.to_le_bytes());
+        b[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        b[116] = 1;
+        b[117] = 8;
+        b[119] = 1;
+        b[120..128].copy_from_slice(&0xCF9u64.to_le_bytes());
+        b[128] = 0x06;
+        b[132..140].copy_from_slice(&0x1_7FFF_0000u64.to_le_bytes());
+        b[140..148].copy_from_slice(&0x1_7FFE_0000u64.to_le_bytes());
+        fix_checksum(&mut b);
+        b
+    }
+
+    fn set_gas(b: &mut [u8; 276], off: usize, space: u8, width: u8, access: u8, addr: u64) {
+        b[off] = space;
+        b[off + 1] = width;
+        b[off + 2] = 0;
+        b[off + 3] = access;
+        b[off + 4..off + 12].copy_from_slice(&addr.to_le_bytes());
+        fix_checksum(b);
+    }
+
+    #[test]
+    fn x_block_gas_access_wider_than_block_rejected() {
+        // X_PM1b_EVT (160): 4-byte block, qword access would
+        // touch the adjacent registers; gas_at refuses this
+        // shape for PM1a, x_block must too.
+        let mut b = make_fadt();
+        set_gas(&mut b, 160, 1, 32, 4, 0x610);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        // Sane word access to the same block parses.
+        let mut b = make_fadt();
+        set_gas(&mut b, 160, 1, 32, 2, 0x610);
+        assert!(parse_fadt(&b).is_ok());
+        // X_PM2_CNT (196): 1-byte block at an odd system-memory
+        // address with word access (wider than the block and
+        // misaligned for the access width).
+        let mut b = make_fadt();
+        b[90] = 1;
+        set_gas(&mut b, 196, 0, 8, 2, 0xFED1_0001);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+    }
+
+    #[test]
+    fn x_block_gpe_gas_width_must_be_real() {
+        // X_GPE0 (220) with a 16-byte block: the width check
+        // was skipped past 8 bytes, so width 0 / 72 (no such
+        // register) parsed as a described GPE block.
+        for width in [0u8, 72] {
+            let mut b = make_fadt();
+            b[92] = 16;
+            b[94] = 128; // GPE1 base past GPE0 events; no GPE1 block
+            set_gas(&mut b, 220, 0, width, 0, 0xFED1_0000);
+            // GPE1 absent requires base 0; keep that rule out
+            // of this case by using base 0 (checked separately).
+            b[94] = 0;
+            fix_checksum(&mut b);
+            assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength), "width {width}");
+        }
+        let mut b = make_fadt();
+        b[92] = 16;
+        set_gas(&mut b, 220, 0, 64, 0, 0xFED1_0000);
+        assert!(parse_fadt(&b).is_ok());
+    }
+
+    #[test]
+    fn x_only_block_lengths_validated_like_legacy() {
+        // No legacy PM1a event port, X_ form present, but the
+        // declared event-block length is 1: PM1 event blocks
+        // split into status/enable halves (even, >= 4). The
+        // length rule only ran for legacy ports.
+        let mut b = make_fadt();
+        b[56..60].copy_from_slice(&0u32.to_le_bytes());
+        b[88] = 1;
+        set_gas(&mut b, 148, 1, 8, 1, 0x600);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        // Odd GPE0 length with only the X_ form present.
+        let mut b = make_fadt();
+        b[92] = 3;
+        set_gas(&mut b, 220, 1, 24, 1, 0x620);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength));
+        // Sane X-only PM1a event block still parses.
+        let mut b = make_fadt();
+        b[56..60].copy_from_slice(&0u32.to_le_bytes());
+        set_gas(&mut b, 148, 1, 32, 2, 0x600);
+        assert!(parse_fadt(&b).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn gas(space: u8, width: u8, access: u8, addr: u64) -> [u8; 12] {
+        let mut g = [0u8; 12];
+        g[0] = space;
+        g[1] = width;
+        g[3] = access;
+        g[4..12].copy_from_slice(&addr.to_le_bytes());
+        g
+    }
+
+    #[test]
+    fn proof28_gas_reserved_address_spaces_rejected() {
+        // Defined GAS spaces are 0x00..=0x0A, 0x7F (FFH) and
+        // 0x80..=0xBF (OEM); the rest are reserved encodings a
+        // caller must not treat as a register it can drive.
+        for space in [0x0Bu8, 0x40, 0x7E, 0xC0, 0xFF] {
+            assert_eq!(
+                decode_gas(&gas(space, 8, 1, 0x1000)),
+                None,
+                "space {space:#x}"
+            );
+        }
+        for space in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x7F, 0x80, 0xBF] {
+            assert!(
+                decode_gas(&gas(space, 8, 1, 0x1000)).is_some(),
+                "space {space:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof28_gas_io_access_must_fit_port_space() {
+        // A word access at the last port wraps the 64K I/O space.
+        assert_eq!(decode_gas(&gas(1, 16, 2, 0xFFFF)), None);
+        assert!(decode_gas(&gas(1, 16, 2, 0xFFFE)).is_some());
+        assert!(decode_gas(&gas(1, 8, 1, 0xFFFF)).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn fix(b: &mut [u8]) {
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+    }
+    #[test]
+    fn proof89_table_addresses_beyond_physical_limit_refused() {
+        // Table/ECAM addresses at/past 2^52 name no physical
+        // memory the paging code can map (paging::ADDR_MASK).
+        let mut xsdt = [0u8; 44];
+        xsdt[0..4].copy_from_slice(b"XSDT");
+        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        xsdt[8] = 1;
+        xsdt[10..16].copy_from_slice(b"CRABBY");
+        xsdt[36..44].copy_from_slice(&(1u64 << 52).to_le_bytes());
+        fix(&mut xsdt);
+        assert_eq!(xsdt_entry(&xsdt, 0), None);
+
+        let mut mcfg = [0u8; 60];
+        mcfg[0..4].copy_from_slice(b"MCFG");
+        mcfg[4..8].copy_from_slice(&60u32.to_le_bytes());
+        mcfg[8] = 1;
+        mcfg[10..16].copy_from_slice(b"CRABBY");
+        mcfg[44..52].copy_from_slice(&(1u64 << 52).to_le_bytes());
+        fix(&mut mcfg);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 1];
+        assert_eq!(parse_mcfg(&mcfg, &mut out), Ok((0, 0)));
+
+        let mut rsdp = [0u8; 36];
+        rsdp[0..8].copy_from_slice(b"RSD PTR ");
+        rsdp[9..15].copy_from_slice(b"CRABBY");
+        rsdp[15] = 2;
+        rsdp[16..20].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&(1u64 << 52).to_le_bytes());
+        let sum: u8 = rsdp[..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        rsdp[8] = 0u8.wrapping_sub(sum);
+        let sum: u8 = rsdp.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        rsdp[32] = 0u8.wrapping_sub(sum);
+        assert!(parse_rsdp(&rsdp).is_err());
     }
 }

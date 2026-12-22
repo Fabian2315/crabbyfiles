@@ -347,7 +347,14 @@ pub fn spectrogram(
     let floor_db = -80.0f32;
     // max_frames 0 means the default cap, never unbounded:
     // hop 1 over a long track is an FFT per sample.
-    let max_frames = if max_frames == 0 { 1024 } else { max_frames };
+    // Absolute cap too: a forged usize::MAX with hop 1
+    // allocated a frame per sample despite the bounded
+    // contract. 4096 frames x 128 bands is the ceiling.
+    let max_frames = if max_frames == 0 {
+        1024
+    } else {
+        max_frames.min(4096)
+    };
     let mut hop = if hop == 0 { fft_size / 2 } else { hop };
     if pcm.len() > fft_size {
         let needed = (pcm.len() - fft_size) / max_frames.max(1) + 1;
@@ -586,5 +593,15 @@ mod proof15_tests {
             vec![0.0, 0.5, 0.0]
         );
         assert_eq!(downmix(&[f32::NAN, 0.5], 0), vec![0.0, 0.5]);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_spectrogram_frame_cap_is_absolute() {
+        let spec = spectrogram(&vec![0.0; 20_000], 48_000, 256, 1, 8, usize::MAX);
+        assert!(spec.frames.len() <= 4096, "{} frames", spec.frames.len());
     }
 }

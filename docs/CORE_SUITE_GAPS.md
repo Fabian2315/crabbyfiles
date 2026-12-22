@@ -8,6 +8,166 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets regex functions (2026-12-22, chief lane 4)
+
+- Closed: `REGEXTEST`/`REGEXEXTRACT`/`REGEXREPLACE` were
+  absent (no evaluation, no `_xlfn.`/`COM.MICROSOFT.*`
+  spellings). Now real evaluated functions over a bounded
+  pure-Rust backtracking engine (`regex_funcs.rs`): spill
+  modes for all-matches and capture groups, occurrence and
+  replacement-reference semantics, step budget instead of
+  catastrophic hangs. VM tests only.
+- Still open: lookbehind refused, atomic/possessive parsed
+  as plain/greedy, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry, no real-hardware
+  proof.
+
+## Notes preferences / Organize reach (2026-12-22, chief lane 5)
+
+- Closed: sort order and panel state were session-only, and
+  Organize move covered Unfiled + first three notebooks (tag
+  rows busiest three). Theme/sort/panel/view/locale/selection
+  now persist in a strict, atomic, corrupt-never-overwritten
+  `<store>.prefs` sidecar (explicit CLI/env wins, vanished
+  targets fall back, unknown lines preserved); move targets
+  and tag rows page through everything. VM tests only.
+- Still open: window size/position and list scroll not
+  persisted; reminders still do not fire while closed; no
+  real-hardware proof.
+## Files/PDF info dictionary (2026-12-22, chief lane 1)
+
+- Closed: PDF metadata was read-only in Properties (documented
+  honest gap in `docs/EXPLORER_PROPERTIES.md`). Core `properties`
+  now reads/edits/strips the document-information dictionary
+  (Title/Author/Subject/Keywords/CreationDate) via an appended
+  incremental update — original bytes untouched, unknown keys
+  preserved, info created when absent, classic-xref and
+  xref-stream trailers, PDFDocEncoding/UTF-16BE strings, XMP
+  catalog reference removed on strip — through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags`/`strip_metadata`
+  dispatch, so the Properties dialog and agent
+  `files.properties` gain it with no catalog change. VM tests
+  only.
+- Still open: encrypted/signed PDFs refused; Album/Track/
+  Composer have no info equivalent; XMP packet contents not
+  edited and earlier revisions retain stripped values until a
+  rewrite; one Ghostscript-produced PDF verified via poppler
+  `pdfinfo`, broader producer corpus still owed.
+
+## Files/Checksum manifests (2026-12-22, chief lane 1)
+
+- Closed: checksum create/verify was SHA-256-only, so the
+  `MD5SUMS`/`SHA1SUMS`/`SHA512SUMS`/`*.sfv`/sidecar manifests
+  real downloads ship failed to parse or were not recognized.
+  Core `checksum` now carries per-entry `ChecksumAlg`
+  (SHA-256/512/384 + legacy SHA-1/MD5/CRC-32), parses GNU by
+  digest length, BSD tags, SFV, mixed manifests, and
+  bare-digest sidecars by file name; lookup is strongest-first;
+  weak cleans are labelled weak in Explorer status (7 locales)
+  and counted in the agent `weak_ok` field. VM tests only.
+- Closed (2026-12-22, chief lane 1, same day): SHA-224 and
+  BLAKE2 manifests. `ChecksumAlg` gains Sha224 (unique 56-hex),
+  Blake2b512 and Blake2s256; the BLAKE2 digest lengths collide
+  with SHA-512/SHA-256, so GNU lines are disambiguated by
+  manifest name (`B2SUMS`/`BLAKE2SUMS`/`*.b2`/`*.b2s` hint,
+  length-checked per line, unnamed defaults to the SHA-2
+  reading) and BSD tags (`BLAKE2B512`/`BLAKE2S256`), never by
+  guessing from the digest. Candidates/sidecars cover
+  `SHA224SUMS`/`B2SUMS`/`*.sha224`/`*.b2`/`*.b2s`; lookup stays
+  strongest-first (SHA256SUMS over B2SUMS over legacy). Hashing
+  via foundation `Sha224` (existing `sha2`) and
+  `Blake2b512`/`Blake2s256` (`blake2 =0.11.0` promoted from the
+  argon2 backend, no new package). Explorer/agent verify gain
+  it through the existing named-parse path; weak accounting
+  unchanged (none of the three is weak). VM tests only.
+- Still open: create UI still offers SHA-256 only (core can
+  build the others, BLAKE2 create round-trips only under a
+  BLAKE2 manifest name, like GNU `b2sum -c`); no verification
+  against a real-download manifest corpus (Debian/Ubuntu
+  release files, a GNU `b2sum` producer file) yet.
+## Files/Folder customization (2026-12-22, chief lane 1)
+
+- Closed: `desktop.ini` / `.directory` folder customization
+  was unreadable. Core `folder_custom` now parses both
+  (bounded, hostile-input diagnostics, UTF-16/UTF-8/legacy
+  decoding), classifies icon references without loading
+  them, merges desktop.ini over .directory, refuses symlinked
+  customization files, and writes desktop.ini
+  merge-preservingly and atomically. Read-only agent verb
+  `files.folder_customization` (catalog 1293). VM tests only.
+- Still open: GUI wiring (listing display names/icons,
+  Properties > Customize tab) not done; `@module,-id`
+  resource strings reported, not resolved; icons classified,
+  not decoded/rendered; Windows hidden/system attributes +
+  folder read-only bit not set on non-Windows hosts; no
+  real-Windows/Dolphin proof yet.
+## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
+- Closed: the filename portability audit compared siblings
+  only under Windows equivalence, so NFC/NFD pairs (one name
+  on APFS/HFS+) audited clean and safe-rename suggestions
+  could collide by normalization alone. `namecheck` now also
+  checks canonical equivalence and reports a distinct
+  `normalization-collision` issue through the existing
+  `files.name_audit` verb and Explorer dialog; suggestions
+  and fix-row destination checks avoid both equivalences.
+  VM tests only.
+- Still open: neither key is the real NTFS upcase / APFS fold
+  table (ligature over-fold documented in `namecheck`);
+  folder-compare's relative-path equivalence key is still
+  Windows-only, so compare/sync does not yet flag a pair
+  differing only by normalization; non-UTF-8 names are still
+  lossy in the tree walk. No real APFS/NTFS proof yet.
+
+## Files/Archive browsing (2026-12-22, chief lane 1)
+
+- Closed: archive-as-folder rows were rebuilt per navigation
+  in O(entries x rows) and misreported hostile listings
+  (duplicate entries size-summed onto the last copy,
+  file/folder conflicts order-dependent, Windows/macOS-
+  equivalent siblings unflagged, unchecked size sums).
+  Core `archive_browse::ArchiveTree` now indexes once,
+  session caches it, duplicates/conflicts/equivalent
+  siblings/overflow are flagged, unsafe names (incl.
+  control characters) carry named reasons, depth/node
+  budgets bound hostile listings. VM tests only.
+- Still open: whole archive still read into memory to
+  browse; conflict row's file entry not separately openable
+  (extraction selection reaches it); no search UI over the
+  core `search` yet; equivalence is canonical fold, not
+  NTFS upcase tables. No real-Windows proof yet.
+
+## Files/Trash (2026-12-22, chief lane 1)
+
+- Closed: per-volume trash resolution was a stub
+  (`Trash::for_path` always returned home trash). It now
+  resolves mount point + sticky-`.Trash`/`.Trash-<uid>`
+  candidates with planted-symlink refusal; `.trashinfo`
+  parsing is strict (duplicate keys, bad percent/UTF-8,
+  control/`..` injection, symlinked info, orphan info);
+  trash-itself/ancestor refused; `empty()` sweeps orphans
+  and reports failures honestly. VM tests only.
+- Still open: Trash browser + app delete paths are
+  home-trash only (per-volume items not yet listed in UI);
+  Windows/macOS use the OS bin (read-only `$I`/`.Trash`
+  scans only); non-UTF-8 names lossy in `.trashinfo`;
+  `DeletionDate` written in UTC, not local time. No
+  real-hardware (removable volume) proof yet.
+## Closed 2026-12-22 (Store resolver vs brute-force model, #823)
+- 400 seeded generated catalogs check `resolve_install_full`
+  against brute-force enumeration (satisfiable/unsatisfiable
+  agreement, chosen set satisfies every minimum/range,
+  dependencies-first order), now including revoked installed
+  builds, self-dependencies/self-conflicts, and an empty
+  range. Conflict output names the clashing pair even when a
+  required app cannot be included at all; validation of
+  unrelated catalog rows no longer blocks a request; cycle
+  reporting is one named cycle (bounded output asserted on a
+  dense cyclic graph and 600-app chain/ring). Still open:
+  recommended/optional inclusion is hand-tested, not
+  brute-force-modelled; multi-version catalogs do not exist
+  in the manifest shape; real-store/hardware proof remains
+  in TESTING_BACKLOG.
+
 ## Closed 2026-12-19 (Mail/Calendar/Notes Leap-34, chief)
 
 - Mail: focused-inbox explainable triage queue + confirmed
@@ -438,10 +598,10 @@ whole wired surfaces and were NOT rebuilt:
 | Sheets array formulas manager | Partial base (import.rs array-formula handling, spill.rs); no manager — remains unaudited depth, not built |
 | Writer TOC manager | Wired in part (contents/live-contents actions, export TOC); no recorded TOC manager — remains unaudited depth, not built |
 | Slides handout master | Wired (handouts.rs Leap-41 layout/page plan) |
-| Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
+| Backup bandwidth schedule execution | Enforced 2026-12-22 (transfer_enforce.rs: stated-zone tick hours/pause gate + run pacing; OS metered/battery probe still owed, unknown fails closed/slow) |
 | Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
 | Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
-| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate) |
+| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate; #851 brute-force-model proof, failed/incomplete exclusion, zoned local-calendar buckets — host surface does not pass a zone yet, agent dry-run reports manifests complete/unverified) |
 | Backup job cloning | Wired (job_templates.rs Leap-37 clone/instantiate plans) |
 | Backup notification rules | ABSENT (hooks exist, no notification-rule hits) — BUILT |
 | Store wishlists depth | Wired (wishlist.rs Leap-32 collections) |
@@ -2893,6 +3053,24 @@ execution above is claimed.
   Artifact picker, real screen
   reader/Windows/Mac/high-DPI proof still owed.
 
+- Explorer: atomic Replace + exact undo/redo (2026-12-22,
+  chief/0111-lane1). Copy/move Replace stages the replaced
+  item (folder merge: each overwritten child) in a sibling
+  `.crabby-replaced-*` stash before overwriting, in both the
+  sequential and parallel queue paths; incomplete replaces
+  (failed/partial/cancelled/verify-failed) roll the
+  destination back, merge undo removes only added entries
+  and restores overwritten children leaving pre-existing
+  extras untouched, and undo/redo swap the replaced item
+  exactly. Previously replace undo destroyed the replaced
+  original (and, for merges, the whole destination tree).
+  Limits: stash retained while undoable with no GC yet,
+  merge folder mode/mtime not restored, replace/merge
+  actions not journaled (restart = manual stash restore),
+  no per-file prompts inside a merge, Linux-tested only
+  (Windows/macOS case-insensitive and cross-volume proof
+  owed in docs/TESTING_BACKLOG.md).
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -3000,7 +3178,10 @@ execution above is claimed.
    sampler, the Windows Startup-folder backend (landed
    whole-app run: user/common Startup folders, user-only
    toggle via `Disabled` subfolder; Run keys and
-   `StartupApproved` not read, `.lnk` targets unresolved)
+   `StartupApproved` not read live — a pure Run-record
+   parser/dedupe model landed for #853, `.lnk` targets
+   unresolved, startup commands parsed for display only and
+   never executed)
    and the round-4 Windows network/disk I/O
    counter source (GetIfTable2 + IOCTL_DISK_PERFORMANCE;
    both landed, compile-checked windows-gnu, parsers

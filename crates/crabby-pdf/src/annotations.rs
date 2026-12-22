@@ -30,6 +30,32 @@ pub const MAX_ANNOTATION_AUTHOR_CHARS: usize = 512;
 /// and the scanned-page cap respectively.
 pub const MAX_ANNOTATION_ID: u64 = (1 << 53) - 1;
 pub const MAX_ANNOTATION_PAGE: usize = 1_000_000;
+/// Largest unix timestamp that round-trips exactly through
+/// f64 JSON (same bound as ids): past it the sidecar reloads
+/// a rounded, fabricated time.
+pub const MAX_ANNOTATION_UNIX: u64 = MAX_ANNOTATION_ID;
+
+/// A timestamp past the exact-JSON bound reads as unknown
+/// (0), never as a rounded neighbour.
+fn canonical_unix(v: u64) -> u64 {
+    if v <= MAX_ANNOTATION_UNIX {
+        v
+    } else {
+        0
+    }
+}
+
+/// True when a coordinate survives `sanitize_coord` (and,
+/// for sizes, the abs in `PageRect::sanitized`) unchanged.
+fn coord_canonical(v: f32) -> bool {
+    v.is_finite() && (-10_000.0..=100_000.0).contains(&v)
+}
+fn size_canonical(v: f32) -> bool {
+    v.is_finite() && (0.0..=100_000.0).contains(&v)
+}
+fn rect_canonical(r: &PageRect) -> bool {
+    coord_canonical(r.x) && coord_canonical(r.y) && size_canonical(r.w) && size_canonical(r.h)
+}
 
 pub(crate) fn cap_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
@@ -379,7 +405,8 @@ impl Annotation {
                 _ => return None,
             }
         }
-        let created_unix = v.get("created_unix").and_then(|n| n.as_u64()).unwrap_or(0);
+        let created_unix =
+            canonical_unix(v.get("created_unix").and_then(|n| n.as_u64()).unwrap_or(0));
         let quote = v
             .get("quote")
             .and_then(|q| q.as_str())
@@ -449,13 +476,15 @@ impl Annotation {
             id,
             page,
             kind: kind.sanitized(),
-            created_unix,
+            created_unix: canonical_unix(created_unix),
             quote,
             author: v
                 .get("author")
                 .and_then(|a| a.as_str())
                 .map(|s| cap_chars(s, MAX_ANNOTATION_AUTHOR_CHARS)),
-            modified_unix: v.get("modified_unix").and_then(|n| n.as_u64()).unwrap_or(0),
+            modified_unix: canonical_unix(
+                v.get("modified_unix").and_then(|n| n.as_u64()).unwrap_or(0),
+            ),
             resolved: v.get("resolved").and_then(|b| b.as_bool()).unwrap_or(false),
         })
     }
@@ -510,10 +539,10 @@ impl AnnotationStore {
             id,
             page,
             kind: AnnotationKind::Highlight { rects, color }.sanitized(),
-            created_unix,
+            created_unix: canonical_unix(created_unix),
             quote: quote.map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS)),
             author: None,
-            modified_unix: created_unix,
+            modified_unix: canonical_unix(created_unix),
             resolved: false,
         });
         id
@@ -533,10 +562,10 @@ impl AnnotationStore {
             id,
             page,
             kind: AnnotationKind::Note { at, text }.sanitized(),
-            created_unix,
+            created_unix: canonical_unix(created_unix),
             quote: None,
             author: None,
-            modified_unix: created_unix,
+            modified_unix: canonical_unix(created_unix),
             resolved: false,
         });
         id
@@ -556,10 +585,10 @@ impl AnnotationStore {
             id,
             page,
             kind: kind.sanitized(),
-            created_unix,
+            created_unix: canonical_unix(created_unix),
             quote: quote.map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS)),
             author: None,
-            modified_unix: created_unix,
+            modified_unix: canonical_unix(created_unix),
             resolved: false,
         });
         id
@@ -585,7 +614,7 @@ impl AnnotationStore {
         match self.items.iter_mut().find(|a| a.id == id) {
             Some(item) => {
                 item.resolved = resolved;
-                item.modified_unix = now_unix;
+                item.modified_unix = canonical_unix(now_unix);
                 true
             }
             None => false,
@@ -722,6 +751,8 @@ impl AnnotationStore {
             })
             .take(MAX_ANNOTATIONS)
             .map(|mut a| {
+                a.created_unix = canonical_unix(a.created_unix);
+                a.modified_unix = canonical_unix(a.modified_unix);
                 a.kind = a.kind.sanitized();
                 a.quote = a.quote.map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS));
                 a.author = a.author.map(|x| cap_chars(&x, MAX_ANNOTATION_AUTHOR_CHARS));
@@ -807,6 +838,8 @@ impl AnnotationStore {
         let unloadable = self.items.iter().any(|a| {
             a.id == 0
                 || a.id > MAX_ANNOTATION_ID
+                || a.created_unix > MAX_ANNOTATION_UNIX
+                || a.modified_unix > MAX_ANNOTATION_UNIX
                 || !seen.insert(a.id)
                 || a.page > MAX_ANNOTATION_PAGE
                 || a.quote
@@ -820,20 +853,15 @@ impl AnnotationStore {
                     | AnnotationKind::Underline { rects, .. }
                     | AnnotationKind::Strikeout { rects, .. } => {
                         rects.len() > MAX_RECTS_PER_ANNOTATION
-                            || rects
-                                .iter()
-                                .any(|r| ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()))
+                            || rects.iter().any(|r| !rect_canonical(r))
                     }
                     AnnotationKind::FreeText { rect, text, .. } => {
-                        text.chars().count() > MAX_ANNOTATION_TEXT_CHARS
-                            || ![rect.x, rect.y, rect.w, rect.h]
-                                .iter()
-                                .all(|v| v.is_finite())
+                        text.chars().count() > MAX_ANNOTATION_TEXT_CHARS || !rect_canonical(rect)
                     }
                     AnnotationKind::Note { at, text } => {
                         text.chars().count() > MAX_ANNOTATION_TEXT_CHARS
-                            || !at.0.is_finite()
-                            || !at.1.is_finite()
+                            || !coord_canonical(at.0)
+                            || !coord_canonical(at.1)
                     }
                 }
         });
@@ -967,7 +995,7 @@ impl AnnotationStore {
     pub fn duplicate(&mut self, id: u64, created_unix: u64) -> Option<u64> {
         let mut copy = self.items.iter().find(|a| a.id == id)?.clone();
         copy.id = self.alloc_id()?;
-        copy.created_unix = created_unix;
+        copy.created_unix = canonical_unix(created_unix);
         match &mut copy.kind {
             AnnotationKind::Note { at, .. } => {
                 at.0 += 12.0;
@@ -1006,8 +1034,22 @@ impl AnnotationStore {
 /// skipped data. Refusing here routes the file through the
 /// corrupt-sidecar backup path instead, byte-for-byte.
 fn validate_sidecar_json(v: &Json) -> Result<(), String> {
-    if !matches!(v, Json::Obj(_)) {
+    let Json::Obj(top) = v else {
         return Err("annotations sidecar is not a JSON object".into());
+    };
+    // Unknown fields would be dropped by the load and
+    // destroyed by the next save: refuse the file whole
+    // (corrupt-sidecar backup path) instead.
+    if top
+        .keys()
+        .any(|k| !matches!(k.as_str(), "app" | "version" | "document" | "annotations"))
+    {
+        return Err("annotations sidecar has unknown top-level fields".into());
+    }
+    if let Some(document) = v.get("document") {
+        if document.as_str().is_none() {
+            return Err("annotations sidecar has an unreadable document name".into());
+        }
     }
     if let Some(app) = v.get("app") {
         if app.as_str() != Some("crabby-pdf") {
@@ -1052,9 +1094,121 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
                 annotation.id
             ));
         }
+        // `from_json` is lenient (caps text, clamps coords,
+        // defaults wrong-typed optionals, rounds imprecise
+        // timestamps); any of those would alter the entry
+        // and the next save would cement the alteration.
+        let altered = |what: &str| {
+            format!(
+                "annotations sidecar entry {index} has {what}; \
+                 refusing to load an altered store"
+            )
+        };
+        // Unknown or kind-irrelevant fields are dropped by
+        // `from_json`; missing kind fields are defaulted
+        // (yellow, empty text). Either alters the entry.
+        let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        let (extra, required): (&[&str], &[&str]) = match kind {
+            "highlight" | "underline" | "strikeout" => (&["color", "rects"], &["color", "rects"]),
+            "freetext" => (&["color", "rect", "text"], &["color", "rect", "text"]),
+            "note" => (&["x", "y", "text"], &["x", "y", "text"]),
+            _ => (&[], &[]),
+        };
+        if let Json::Obj(fields) = item {
+            let common = [
+                "id",
+                "page",
+                "created_unix",
+                "quote",
+                "author",
+                "modified_unix",
+                "resolved",
+                "kind",
+            ];
+            if fields
+                .keys()
+                .any(|k| !common.contains(&k.as_str()) && !extra.contains(&k.as_str()))
+            {
+                return Err(altered("unknown or kind-irrelevant fields"));
+            }
+        }
+        if required.iter().any(|k| item.get(k).is_none()) {
+            return Err(altered("missing kind fields"));
+        }
+        for (key, cap) in [
+            ("quote", MAX_ANNOTATION_QUOTE_CHARS),
+            ("author", MAX_ANNOTATION_AUTHOR_CHARS),
+            ("text", MAX_ANNOTATION_TEXT_CHARS),
+        ] {
+            if let Some(v) = item.get(key) {
+                match v.as_str() {
+                    Some(s) if s.chars().count() <= cap => {}
+                    _ => return Err(altered(&format!("an unreadable or overlong {key}"))),
+                }
+            }
+        }
+        if let Some(v) = item.get("resolved") {
+            if v.as_bool().is_none() {
+                return Err(altered("a non-boolean resolved flag"));
+            }
+        }
+        for key in ["created_unix", "modified_unix"] {
+            if let Some(v) = item.get(key) {
+                match v.as_u64() {
+                    Some(n) if n <= MAX_ANNOTATION_UNIX => {}
+                    _ => return Err(altered(&format!("an unreadable {key}"))),
+                }
+            }
+        }
+        let rect_json_canonical = |r: &Json| {
+            // Exact f32 round-trip: a coordinate the store
+            // would round is altered data, not a rect.
+            let get = |k: &str| {
+                r.get(k)
+                    .and_then(|n| n.as_f64())
+                    .filter(|n| *n == (*n as f32) as f64)
+                    .map(|n| n as f32)
+            };
+            let keys_ok = match r {
+                Json::Obj(fields) => fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "x" | "y" | "w" | "h")),
+                _ => false,
+            };
+            match (get("x"), get("y"), get("w"), get("h")) {
+                (Some(x), Some(y), Some(w), Some(h)) => {
+                    keys_ok
+                        && coord_canonical(x)
+                        && coord_canonical(y)
+                        && size_canonical(w)
+                        && size_canonical(h)
+                }
+                _ => false,
+            }
+        };
+        if let Some(rect) = item.get("rect") {
+            if !rect_json_canonical(rect) {
+                return Err(altered("an out-of-range rect"));
+            }
+        }
+        if item.get("kind").and_then(|k| k.as_str()) == Some("note") {
+            let get = |k: &str| {
+                item.get(k)
+                    .and_then(|n| n.as_f64())
+                    .filter(|n| *n == (*n as f32) as f64)
+                    .map(|n| n as f32)
+            };
+            match (get("x"), get("y")) {
+                (Some(x), Some(y)) if coord_canonical(x) && coord_canonical(y) => {}
+                _ => return Err(altered("an out-of-range note position")),
+            }
+        }
         // `from_json` drops unreadable rects and truncates
         // past the cap; either would lose markup on save.
         if let Some(rects) = item.get("rects").and_then(|r| r.as_arr()) {
+            if rects.is_empty() {
+                return Err(altered("an empty rect list (invisible markup)"));
+            }
             if rects.len() > MAX_RECTS_PER_ANNOTATION {
                 return Err(format!(
                     "annotations sidecar entry {index} has {} rects, over the \
@@ -1062,7 +1216,10 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
                     rects.len()
                 ));
             }
-            if rects.iter().any(|r| PageRect::from_json(r).is_none()) {
+            if rects
+                .iter()
+                .any(|r| PageRect::from_json(r).is_none() || !rect_json_canonical(r))
+            {
                 return Err(format!(
                     "annotations sidecar entry {index} has an unreadable rect"
                 ));
@@ -1904,5 +2061,143 @@ mod proof19_tests {
             resolved: false,
         }]);
         assert!(store.is_full(), "id-exhausted store reported not full");
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    fn note_json(extra: &str) -> String {
+        format!(
+            "{{\"annotations\":[{{\"id\":1,\"page\":0,\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"hi\"{extra}}}]}}"
+        )
+    }
+
+    #[test]
+    fn proof27_sidecar_load_refuses_entries_it_would_alter() {
+        // validate_sidecar_json exists so a partial/altered
+        // load cannot be cemented by the next save. Overlong
+        // text/quote/author, out-of-clamp coordinates and
+        // wrong-typed optional fields all load altered today.
+        let long_text = "x".repeat(MAX_ANNOTATION_TEXT_CHARS + 1);
+        let long_quote = "q".repeat(MAX_ANNOTATION_QUOTE_CHARS + 1);
+        let long_author = "a".repeat(MAX_ANNOTATION_AUTHOR_CHARS + 1);
+        let cases = [
+            format!(
+                "{{\"annotations\":[{{\"id\":1,\"page\":0,\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"{long_text}\"}}]}}"
+            ),
+            note_json(&format!(",\"quote\":\"{long_quote}\"")),
+            note_json(&format!(",\"author\":\"{long_author}\"")),
+            // Note x past the sanitize clamp reloads clamped.
+            "{\"annotations\":[{\"id\":1,\"page\":0,\"kind\":\"note\",\"x\":200000,\"y\":2,\"text\":\"hi\"}]}"
+                .to_string(),
+            // Negative rect width reloads as its absolute value.
+            "{\"annotations\":[{\"id\":1,\"page\":0,\"kind\":\"highlight\",\"rects\":[{\"x\":0,\"y\":0,\"w\":-10,\"h\":10}]}]}"
+                .to_string(),
+            // Wrong-typed optionals are dropped/defaulted.
+            note_json(",\"quote\":123"),
+            note_json(",\"author\":false"),
+            note_json(",\"resolved\":\"yes\""),
+            note_json(",\"created_unix\":\"yesterday\""),
+            // Past f64 integer precision: reloads rounded.
+            note_json(",\"created_unix\":9007199254740993"),
+            note_json(",\"modified_unix\":9007199254740993"),
+        ];
+        let dir = std::env::temp_dir().join(format!("crabby-proof27-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        for bad in &cases {
+            std::fs::write(&sidecar, bad).unwrap();
+            assert!(
+                AnnotationStore::load_if_present(&sidecar).is_err(),
+                "altered-on-load sidecar accepted: {}",
+                &bad[..bad.len().min(120)]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof27_forged_store_save_refuses_what_load_would_alter() {
+        // check_saveable parity: out-of-clamp rects and
+        // imprecise timestamps save Ok today, then reload
+        // as different values.
+        let dir = std::env::temp_dir().join(format!("crabby-proof27b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let mut store = AnnotationStore::new();
+        store.items.push(Annotation {
+            id: 1,
+            page: 0,
+            kind: AnnotationKind::Highlight {
+                rects: vec![PageRect {
+                    x: 200_000.0,
+                    y: 0.0,
+                    w: -10.0,
+                    h: 10.0,
+                }],
+                color: HighlightColor::Yellow,
+            },
+            quote: None,
+            author: None,
+            created_unix: (1 << 53) + 1,
+            modified_unix: 0,
+            resolved: false,
+        });
+        assert!(store.save(&sidecar, "doc.pdf").is_err());
+        assert!(!sidecar.exists(), "refused save writes nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    fn validate(text: &str) -> Result<(), String> {
+        validate_sidecar_json(&Json::parse(text).unwrap())
+    }
+
+    #[test]
+    fn proof174_sidecar_unknown_or_altered_fields_refused() {
+        // The load validator exists so a partial/altered
+        // store is never cemented by the next save, yet
+        // unknown or kind-irrelevant fields were dropped,
+        // missing kind fields defaulted (yellow / empty
+        // text), an empty rect list minted an invisible
+        // highlight, and f64 coordinates that do not survive
+        // the f32 store were silently rounded.
+        for bad in [
+            // Unknown top-level / entry / rect keys.
+            r#"{"app":"crabby-pdf","version":1,"future":true,"annotations":[]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi","future":1}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","rects":[{"x":0,"y":0,"w":1,"h":1,"z":9}]}]}"#,
+            // Kind-irrelevant fields.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi","color":"pink"}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","text":"hi","rects":[{"x":0,"y":0,"w":1,"h":1}]}]}"#,
+            // Missing kind fields defaulted by from_json.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","rects":[{"x":0,"y":0,"w":1,"h":1}]}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"freetext","color":"yellow","rect":{"x":0,"y":0,"w":1,"h":1}}]}"#,
+            // Invisible markup.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","rects":[]}]}"#,
+            // Coordinates rounded by the f32 store.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":0.1234567890123,"y":2,"text":"hi"}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","rects":[{"x":0.1234567890123,"y":0,"w":1,"h":1}]}]}"#,
+            // Wrong-typed document identity.
+            r#"{"document":42,"annotations":[]}"#,
+        ] {
+            assert!(validate(bad).is_err(), "accepted {bad}");
+        }
+        // The writer's own shape still validates.
+        assert!(validate(
+            r#"{"app":"crabby-pdf","version":1,"document":"a.pdf","annotations":[{"id":1,"page":0,"created_unix":5,"kind":"highlight","color":"yellow","rects":[{"x":0,"y":0,"w":1,"h":1}]}]}"#
+        )
+        .is_ok());
+        assert!(validate(
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi"}]}"#
+        )
+        .is_ok());
     }
 }

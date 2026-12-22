@@ -33,6 +33,9 @@
 //! - Credentials in a URL authority are stripped by the URL
 //!   parser and counted in the report; they never reach the
 //!   plan's stored URL.
+//! - Differing duplicate JSON keys refuse the whole file
+//!   (readers disagree first- vs last-wins); strict JSON
+//!   number grammar; fractional dates/counts never truncate.
 //! - Control and bidi-format characters anywhere in a URL
 //!   (other than the tab/newline the WHATWG preprocessor
 //!   removes) reject the item: a URL that needs invisible
@@ -40,6 +43,12 @@
 //! - Titles and folder segments go through the display-text
 //!   cleaner (control/bidi stripped, length capped); folder
 //!   depth, segment length and total path length are bounded.
+//!
+//! Plan rows are capped, but actionable add/update rows are
+//! never evicted by reject/skip rows, so the report's counts
+//! are what apply can actually do; apply likewise counts
+//! only rows it verifiably stored. Folder paths are capped
+//! at the bookmark store's joined-folder limit.
 //!
 //! Dedupe is by canonical URL: scheme/host lowercased, default
 //! ports and host trailing dots removed, dot segments
@@ -72,8 +81,12 @@ pub const MAX_IMPORT_FOLDERS: usize = 2_000;
 pub const MAX_FOLDER_DEPTH: usize = 16;
 /// Per-segment folder name cap, in chars.
 pub const MAX_FOLDER_SEGMENT_CHARS: usize = 128;
-/// Whole joined folder path cap, in chars.
-pub const MAX_FOLDER_PATH_CHARS: usize = 512;
+/// Whole joined folder path cap, in chars. Matches the
+/// bookmark store's folder cap (`library` cleans the joined
+/// folder to 128 chars): a longer planned path would be
+/// stored silently truncated to a different folder than the
+/// dry-run report showed.
+pub const MAX_FOLDER_PATH_CHARS: usize = 128;
 /// JSON nesting cap for the import reader.
 pub const MAX_JSON_DEPTH: usize = 64;
 /// JSON value-node cap for the import reader.
@@ -335,9 +348,20 @@ pub struct CanonicalUrl {
 }
 
 fn is_bidi_format(c: char) -> bool {
+    // Same invisible-format set the display-text cleaner
+    // strips (`library::clean_display_text`): a URL needing
+    // any of these to spell itself is hostile, not storable.
     matches!(
         c,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
             | '\u{feff}'
     )
 }
@@ -449,7 +473,11 @@ pub fn canonical_import_url(
     let parsed = crate::url::parse_absolute(&cleaned).ok_or(UrlReject::Malformed)?;
     // Credentials live in the authority, before the first
     // path/query/fragment delimiter after `://`.
-    let authority = cleaned
+    // Backslash spellings (`https:\\user@host`) parse with
+    // the same authority (WHATWG), so detect credentials in
+    // the normalized spelling too.
+    let normalized = cleaned.replace('\\', "/");
+    let authority = normalized
         .split_once("://")
         .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
         .unwrap_or("");
@@ -533,8 +561,21 @@ impl Json {
     }
     fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Num(n) if n.is_finite() && *n >= 0.0 && *n <= u64::MAX as f64 => Some(*n as u64),
-            Json::Str(s) => s.trim().parse::<u64>().ok(),
+            // Whole numbers only: a fractional date/count is
+            // corrupt, never truncated into a plausible one.
+            Json::Num(n)
+                if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 =>
+            {
+                Some(*n as u64)
+            }
+            // Plain digit spellings only (Chrome string dates);
+            // signed/padded forms are not epoch spellings.
+            Json::Str(s) => {
+                let t = s.trim();
+                (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| t.parse::<u64>().ok())
+                    .flatten()
+            }
             _ => None,
         }
     }
@@ -596,7 +637,18 @@ impl<'a> JsonParser<'a> {
                     }
                     self.pos += 1;
                     let value = self.value(depth + 1)?;
-                    fields.push((key, value));
+                    // A differing duplicate key is ambiguous
+                    // (readers disagree first- vs last-wins, so
+                    // a hostile file could show one URL and
+                    // plant another): refuse the whole file.
+                    // Same-value duplicates are harmless.
+                    if let Some((_, prior)) = fields.iter().find(|(k, _)| *k == key) {
+                        if *prior != value {
+                            return Err("duplicate JSON key with differing values".into());
+                        }
+                    } else {
+                        fields.push((key, value));
+                    }
                     self.ws();
                     match self.bytes.get(self.pos) {
                         Some(b',') => self.pos += 1,
@@ -648,17 +700,43 @@ impl<'a> JsonParser<'a> {
     }
 
     fn number(&mut self) -> Result<Json, String> {
+        // Strict JSON number grammar:
+        // -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        // Lenient spellings (01, 1., -.5) are refused, not
+        // guessed into dates/counts.
         let start = self.pos;
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("bad JSON number".into()),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
             self.pos += 1;
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return Err("bad JSON number".into());
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return Err("bad JSON number".into());
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "bad JSON number".to_string())?;
@@ -876,13 +954,21 @@ fn json_tree(node: &Json, folder: &[String], out: &mut Vec<Candidate>, depth: us
         return;
     }
     let node_type = node.get("type").and_then(Json::as_str).unwrap_or("");
-    let is_folder = node_type == "folder"
-        || node_type.contains("container")
-        || (node.get("children").is_some()
-            && node.get("url").is_none()
-            && node.get("uri").is_none());
+    let children = node.get("children").and_then(Json::as_arr);
+    let has_url = node.get("url").is_some() || node.get("uri").is_some();
+    // A folder-typed node whose children are not an array is
+    // not a folder; if it carries a URL it is that bookmark,
+    // not silently dropped. A node with both a URL and real
+    // children contributes both.
+    let is_folder = children.is_some()
+        && (node_type == "folder" || node_type.contains("container") || !has_url);
+    if has_url && is_folder {
+        if let Some(item) = json_item(node, LibraryItemKind::Bookmark, folder) {
+            out.push(item);
+        }
+    }
     if is_folder {
-        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+        if let Some(children) = children {
             let name = node
                 .get("name")
                 .or_else(|| node.get("title"))
@@ -925,9 +1011,12 @@ fn json_candidates(root: &Json) -> Vec<Candidate> {
         }
         Json::Obj(_) => {
             let mut handled = false;
-            if let Some(roots) = root.get("roots") {
-                // Chrome Bookmarks file.
-                handled = true;
+            if let Some(roots) = root.get("roots").filter(|r| matches!(r, Json::Obj(_))) {
+                // Chrome Bookmarks file. A junk "roots" value
+                // must not suppress the generic shapes below.
+                handled = ["bookmark_bar", "other", "synced"]
+                    .iter()
+                    .any(|key| roots.get(key).is_some());
                 for key in ["bookmark_bar", "other", "synced"] {
                     if let Some(node) = roots.get(key) {
                         let folder: &[String] = match key {
@@ -1238,35 +1327,38 @@ pub fn plan_import(
     report.total_candidates = candidates.len();
 
     // Existing indexes by canonical dedupe key.
-    let existing_bookmarks: BTreeMap<String, &Bookmark> = bookmarks
-        .items()
-        .iter()
-        .filter_map(|b| {
-            canonical_import_url(&b.url, LibraryItemKind::Bookmark, &policy)
-                .ok()
-                .map(|c| (c.dedupe_key, b))
-        })
-        .collect();
-    let existing_history: BTreeMap<String, &HistoryEntry> = history
-        .entries()
-        .iter()
-        .filter_map(|e| {
-            canonical_import_url(&e.url, LibraryItemKind::History, &policy)
-                .ok()
-                .map(|c| (c.dedupe_key, e))
-        })
-        .collect();
+    // First stored entry wins a canonical-key collision
+    // (query-order/fragment spellings of one URL can coexist
+    // in the store): deterministic, never last-wins.
+    let mut existing_bookmarks: BTreeMap<String, &Bookmark> = BTreeMap::new();
+    for b in bookmarks.items() {
+        if let Ok(c) = canonical_import_url(&b.url, LibraryItemKind::Bookmark, &policy) {
+            existing_bookmarks.entry(c.dedupe_key).or_insert(b);
+        }
+    }
+    let mut existing_history: BTreeMap<String, &HistoryEntry> = BTreeMap::new();
+    for e in history.entries() {
+        if let Ok(c) = canonical_import_url(&e.url, LibraryItemKind::History, &policy) {
+            existing_history.entry(c.dedupe_key).or_insert(e);
+        }
+    }
     let existing_folders = existing_folder_map(bookmarks);
     let mut first_seen_folders: BTreeMap<String, String> = BTreeMap::new();
 
     let mut items: Vec<PlannedImport> = Vec::new();
-    let mut push_row = |report: &mut ImportReport, row: PlannedImport| {
-        if items.len() < MAX_IMPORT_PLAN_ITEMS {
-            items.push(row);
-        } else {
-            report.rows_truncated = true;
-        }
-    };
+    // Non-actionable rows (rejects, gated bookmarklets, skips)
+    // are deferred behind actionable ones: a hostile file
+    // front-loading the row cap with rejects must not evict
+    // the adds/updates the report promises apply will do.
+    let mut deferred: Vec<PlannedImport> = Vec::new();
+    let mut push_row =
+        |items: &mut Vec<PlannedImport>, deferred: &mut Vec<PlannedImport>, row: PlannedImport| {
+            if matches!(row.action, ImportAction::Add | ImportAction::Update) {
+                items.push(row);
+            } else {
+                deferred.push(row);
+            }
+        };
 
     // Pass 1: sanitize, dedupe within the file.
     struct Unique {
@@ -1296,7 +1388,8 @@ pub fn plan_import(
                     report.rejected_unsafe_scheme += 1;
                 }
                 push_row(
-                    &mut report,
+                    &mut items,
+                    &mut deferred,
                     PlannedImport {
                         kind: candidate.kind,
                         action: ImportAction::Reject,
@@ -1320,7 +1413,8 @@ pub fn plan_import(
         if canonical.is_bookmarklet {
             report.gated_bookmarklets += 1;
             push_row(
-                &mut report,
+                &mut items,
+                &mut deferred,
                 PlannedImport {
                     kind: candidate.kind,
                     action: ImportAction::GatedBookmarklet,
@@ -1550,7 +1644,14 @@ pub fn plan_import(
                 }
             }
         }
-        push_row(&mut report, row);
+        push_row(&mut items, &mut deferred, row);
+    }
+    for row in deferred {
+        if items.len() < MAX_IMPORT_PLAN_ITEMS {
+            items.push(row);
+        } else {
+            report.rows_truncated = true;
+        }
     }
     folders_to_create.sort();
     report.folders_to_create = folders_to_create.len();
@@ -1585,6 +1686,10 @@ pub fn apply_import_plan(
     now: u64,
 ) -> ImportApplyReport {
     let mut report = ImportApplyReport::default();
+    // Absurd future dates in a hand-built/tampered plan are
+    // refused, not stored (the planner already caps imported
+    // dates; apply must not be the weaker gate).
+    let date_cap = MAX_IMPORT_DATE.max(now);
     let mut history_rows: Vec<&PlannedImport> = Vec::new();
     for row in &plan.items {
         match row.action {
@@ -1604,8 +1709,17 @@ pub fn apply_import_plan(
                     report.rejected_on_apply += 1;
                     continue;
                 };
+                if row.added.is_some_and(|added| added > date_cap) {
+                    report.rejected_on_apply += 1;
+                    continue;
+                }
+                // Re-canonicalize the folder so apply stores
+                // exactly the path the plan/report named.
+                let folder = canonical_folder_path(&row.folder_path, MAX_FOLDER_DEPTH)
+                    .0
+                    .join("/");
                 if row.action == ImportAction::Add {
-                    if bookmarks.add(&row.title, &url, &row.folder(), row.added.unwrap_or(now)) {
+                    if bookmarks.add(&row.title, &url, &folder, row.added.unwrap_or(now)) {
                         report.bookmarks_added += 1;
                     } else if bookmarks.contains(&url) {
                         report.bookmarks_updated += 1;
@@ -1625,11 +1739,17 @@ pub fn apply_import_plan(
                         });
                     match id {
                         Some(id) => {
-                            if !row.title.trim().is_empty() {
-                                bookmarks.rename(id, &row.title);
+                            // A title that cleans to nothing
+                            // (format characters only) refuses
+                            // the row whole: folder untouched,
+                            // never counted as updated.
+                            if !row.title.trim().is_empty() && !bookmarks.rename(id, &row.title) {
+                                report.rejected_on_apply += 1;
+                            } else if bookmarks.set_folder(id, &folder) {
+                                report.bookmarks_updated += 1;
+                            } else {
+                                report.rejected_on_apply += 1;
                             }
-                            bookmarks.set_folder(id, &row.folder());
-                            report.bookmarks_updated += 1;
                         }
                         None => report.rejected_on_apply += 1,
                     }
@@ -1639,28 +1759,52 @@ pub fn apply_import_plan(
         }
     }
     if !history_rows.is_empty() {
-        let mut merged: Vec<HistoryEntry> = history.entries().to_vec();
+        // Dedupe tampered-plan rows by stored URL (last wins)
+        // and refuse absurd dates before merging.
+        let mut by_url: BTreeMap<String, HistoryEntry> = BTreeMap::new();
         for row in history_rows {
             let Some(url) = storable_url(&row.url, false) else {
                 report.rejected_on_apply += 1;
                 continue;
             };
-            let entry = HistoryEntry {
-                url: url.clone(),
-                title: clean_display_text(&row.title, MAX_TITLE_CHARS),
-                last_visited: row.last_visited.unwrap_or(now),
-                visit_count: row.visit_count.clamp(1, MAX_VISIT_COUNT),
-            };
-            if let Some(existing) = merged.iter_mut().find(|e| e.url == url) {
-                *existing = entry;
-                report.history_updated += 1;
-            } else {
-                merged.push(entry);
-                report.history_added += 1;
+            if row.last_visited.is_some_and(|visited| visited > date_cap) {
+                report.rejected_on_apply += 1;
+                continue;
             }
+            by_url.insert(
+                url.clone(),
+                HistoryEntry {
+                    url,
+                    title: clean_display_text(&row.title, MAX_TITLE_CHARS),
+                    last_visited: row.last_visited.unwrap_or(now),
+                    visit_count: row.visit_count.clamp(1, MAX_VISIT_COUNT),
+                },
+            );
         }
+        let before: std::collections::BTreeSet<String> =
+            history.entries().iter().map(|e| e.url.clone()).collect();
+        let mut merged: Vec<HistoryEntry> = history
+            .entries()
+            .iter()
+            .filter(|e| !by_url.contains_key(&e.url))
+            .cloned()
+            .collect();
+        merged.extend(by_url.values().cloned());
         merged.sort_by(|a, b| b.last_visited.cmp(&a.last_visited).then(a.url.cmp(&b.url)));
         history.restore(merged);
+        // Count only rows still present after the store cap:
+        // a row truncated out by restore was not added.
+        for url in by_url.keys() {
+            if history.entries().iter().any(|e| &e.url == url) {
+                if before.contains(url) {
+                    report.history_updated += 1;
+                } else {
+                    report.history_added += 1;
+                }
+            } else {
+                report.rejected_on_apply += 1;
+            }
+        }
     }
     report
 }
@@ -1777,22 +1921,44 @@ fn export_url(
         return None;
     }
     let mut url = canonical.url;
-    if policy.strip_fragment {
-        if let Some(hash) = url.find('#') {
+    // Split the fragment first: a '?' inside it is not a
+    // query, and stripping the query must keep the fragment
+    // unless that is stripped too.
+    let (mut base, fragment) = match url.find('#') {
+        Some(hash) => {
+            let fragment = url[hash..].to_string();
             url.truncate(hash);
+            (url, fragment)
         }
-    }
+        None => (url, String::new()),
+    };
     if policy.strip_query {
-        if let Some(q) = url.find('?') {
-            let fragment = url[q..]
-                .find('#')
-                .map(|h| url[q + h..].to_string())
-                .unwrap_or_default();
-            url.truncate(q);
-            url.push_str(&fragment);
+        if let Some(q) = base.find('?') {
+            base.truncate(q);
         }
     }
-    Some((url, canonical.dedupe_key, canonical.credentials_stripped))
+    if !policy.strip_fragment {
+        base.push_str(&fragment);
+    }
+    let url = base;
+    // Dedupe on what will actually be written: two URLs
+    // differing only by a stripped query/fragment are one
+    // exported row, not duplicates in the file.
+    let dedupe_key = if policy.strip_query || policy.strip_fragment {
+        // Canonical key excludes the fragment; a kept fragment
+        // still distinguishes exported rows.
+        canonical_import_url(&url, kind, &import_policy)
+            .map(|c| match url.split_once('#') {
+                Some((_, fragment)) if !policy.strip_fragment => {
+                    format!("{}#{fragment}", c.dedupe_key)
+                }
+                _ => c.dedupe_key,
+            })
+            .unwrap_or_else(|_| url.clone())
+    } else {
+        canonical.dedupe_key
+    };
+    Some((url, dedupe_key, canonical.credentials_stripped))
 }
 
 /// Plan (and render) an export. Stored URLs are re-sanitized:
@@ -1812,15 +1978,20 @@ pub fn plan_export(
     };
     let mut items: Vec<ExportItem> = Vec::new();
     let mut seen: BTreeMap<(LibraryItemKind, String), ()> = BTreeMap::new();
-    let folder_prefix = policy.folder_prefix.as_ref().map(|prefix| {
-        canonical_folder_path(
-            &prefix.split('/').map(str::to_string).collect::<Vec<_>>(),
-            MAX_FOLDER_DEPTH,
-        )
-        .0
-        .join("/")
-        .to_ascii_lowercase()
-    });
+    let folder_prefix = policy
+        .folder_prefix
+        .as_ref()
+        .map(|prefix| {
+            canonical_folder_path(
+                &prefix.split('/').map(str::to_string).collect::<Vec<_>>(),
+                MAX_FOLDER_DEPTH,
+            )
+            .0
+            .join("/")
+            .to_ascii_lowercase()
+        })
+        // An empty prefix is no filter, not root-only.
+        .filter(|prefix| !prefix.is_empty());
 
     if policy.include_bookmarks {
         let mut sorted: Vec<&Bookmark> = bookmarks.items().iter().collect();
@@ -2738,5 +2909,334 @@ mod tests {
         };
         let plan = plan_import(json, None, &bookmarks, &history, &policy, NOW);
         assert_eq!(plan.items[0].folder(), "");
+    }
+
+    #[test]
+    fn chief0741_reject_rows_do_not_evict_actionable_rows() {
+        // A hostile file front-loads the row cap with rejects;
+        // the one valid item the report promises to add must
+        // still be in the plan apply receives.
+        let mut json = String::from("[");
+        for i in 0..MAX_IMPORT_PLAN_ITEMS {
+            json.push_str(&format!(
+                "{{\"url\":\"javascript:alert({i})\",\"title\":\"x\"}},"
+            ));
+        }
+        json.push_str(r#"{"url":"https://good.example/","title":"Good"}]"#);
+        let (mut bookmarks, mut history) = empty();
+        let plan = plan_import(
+            &json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.report.add_bookmarks, 1);
+        assert!(plan.report.rows_truncated);
+        assert!(
+            plan.items
+                .iter()
+                .any(|i| i.action == ImportAction::Add && i.url == "https://good.example/"),
+            "actionable row evicted by reject rows"
+        );
+        let applied = apply_import_plan(&plan, &mut bookmarks, &mut history, NOW);
+        assert_eq!(applied.bookmarks_added, 1);
+        assert!(bookmarks.contains("https://good.example/"));
+    }
+
+    #[test]
+    fn chief0741_folder_path_fits_store_limit() {
+        // The bookmark store caps the whole joined folder at
+        // 128 chars; a planned path longer than that is stored
+        // silently truncated to a different folder than the
+        // dry-run report showed.
+        let seg = "a".repeat(60);
+        let (path, truncated) =
+            canonical_folder_path(&[seg.clone(), seg.clone(), seg], MAX_FOLDER_DEPTH);
+        assert!(truncated);
+        assert!(path.join("/").chars().count() <= 128, "{path:?}");
+        let json = format!(
+            r#"[{{"url":"https://e.example/","title":"E","folder":"{}/{}/{}"}}]"#,
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
+        let (mut bookmarks, mut history) = empty();
+        let plan = plan_import(
+            &json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        let planned = plan.items[0].folder();
+        apply_import_plan(&plan, &mut bookmarks, &mut history, NOW);
+        assert_eq!(bookmarks.items()[0].folder, planned);
+    }
+
+    #[test]
+    fn chief0741_invisible_format_chars_reject_url() {
+        // The display-text cleaner strips these; the import URL
+        // gate must refuse them too, not store a spoofed URL.
+        for c in ['\u{ad}', '\u{180e}', '\u{200b}', '\u{2060}', '\u{2064}'] {
+            let raw = format!("https://example.com/a{c}b");
+            assert_eq!(
+                canonical_import_url(&raw, LibraryItemKind::Bookmark, &ImportPolicy::default()),
+                Err(UrlReject::ControlOrBidi),
+                "U+{:04X} accepted",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn chief0741_duplicate_differing_json_keys_refuse_whole() {
+        // Last-wins would silently pick whichever URL the file
+        // puts second; a differing duplicate is ambiguous and
+        // the whole import is refused. Same-value duplicates
+        // stay harmless.
+        let (bookmarks, history) = empty();
+        let json = r#"{"bookmarks":[{"url":"https://safe.example/","url":"https://evil.example/","title":"x"}]}"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert!(plan.report.parse_error.is_some(), "{:?}", plan.report);
+        assert!(plan.items.is_empty());
+        let json = r#"[{"url":"https://e.example/","url":"https://e.example/","title":"E"}]"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.report.add_bookmarks, 1);
+    }
+
+    #[test]
+    fn chief0741_strict_json_numbers_and_dates() {
+        let (bookmarks, history) = empty();
+        // Leading-zero numbers are not JSON; refuse, do not guess.
+        let json = r#"[{"url":"https://e.example/","title":"E","added":01}]"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert!(plan.report.parse_error.is_some(), "{:?}", plan.report);
+        // Fractional visit counts are not counts; never truncate.
+        let json = r#"{"history":[{"url":"https://e.example/","title":"E","visit_count":2.9,"last_visited":1700000000}]}"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.items[0].visit_count, 1);
+        // Signed string dates are not epoch spellings.
+        let json = r#"[{"url":"https://e.example/","title":"E","added":"+1600000000"}]"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.items[0].added, Some(NOW));
+    }
+
+    #[test]
+    fn chief0741_apply_counts_only_what_it_did() {
+        // Tampered/hand-built plans: an update whose title
+        // cleans to nothing is refused whole (folder untouched,
+        // not counted updated); history rows the store cap
+        // truncates out, duplicate rows, and absurd future
+        // dates are not counted as added.
+        let (mut bookmarks, mut history) = empty();
+        bookmarks.add("Old", "https://e.example/", "Keep", NOW);
+        let id = bookmarks.items()[0].id;
+        let row = |kind, action, url: &str| PlannedImport {
+            kind,
+            action,
+            title: "T".into(),
+            url: url.into(),
+            folder_path: Vec::new(),
+            added: Some(NOW),
+            last_visited: Some(NOW),
+            visit_count: 1,
+            existing_id: None,
+            credentials_stripped: false,
+            reject: None,
+        };
+        let mut update = row(
+            LibraryItemKind::Bookmark,
+            ImportAction::Update,
+            "https://e.example/",
+        );
+        update.title = "\u{200b}\u{2060}".into();
+        update.folder_path = vec!["New".into()];
+        update.existing_id = Some(id);
+        let plan = ImportPlan {
+            report: ImportReport::default(),
+            items: vec![update],
+            folders_to_create: Vec::new(),
+        };
+        let applied = apply_import_plan(&plan, &mut bookmarks, &mut history, NOW);
+        assert_eq!(applied.bookmarks_updated, 0);
+        assert_eq!(applied.rejected_on_apply, 1);
+        assert_eq!(bookmarks.items()[0].folder, "Keep");
+
+        history.max_entries = 2;
+        history.restore(vec![
+            HistoryEntry {
+                url: "https://a.example/".into(),
+                title: "A".into(),
+                last_visited: NOW,
+                visit_count: 1,
+            },
+            HistoryEntry {
+                url: "https://b.example/".into(),
+                title: "B".into(),
+                last_visited: NOW - 1,
+                visit_count: 1,
+            },
+        ]);
+        let mut old = row(
+            LibraryItemKind::History,
+            ImportAction::Add,
+            "https://old.example/",
+        );
+        old.last_visited = Some(NOW - 100_000);
+        let mut dup = row(
+            LibraryItemKind::History,
+            ImportAction::Add,
+            "https://a.example/",
+        );
+        dup.last_visited = Some(NOW);
+        let mut future = row(
+            LibraryItemKind::History,
+            ImportAction::Add,
+            "https://future.example/",
+        );
+        future.last_visited = Some(u64::MAX);
+        let plan = ImportPlan {
+            report: ImportReport::default(),
+            items: vec![old, dup.clone(), dup, future],
+            folders_to_create: Vec::new(),
+        };
+        let applied = apply_import_plan(&plan, &mut bookmarks, &mut history, NOW);
+        assert_eq!(applied.history_added, 0, "{applied:?}");
+        assert_eq!(applied.history_updated, 1, "{applied:?}");
+        assert_eq!(applied.rejected_on_apply, 2, "{applied:?}");
+        assert_eq!(history.len(), 2);
+    }
+
+    #[test]
+    fn chief0741_export_strip_and_prefix_edges() {
+        let (mut bookmarks, history) = empty();
+        bookmarks.add("A", "https://a.example/p#frag?x=1", "Work", NOW);
+        bookmarks.add("B", "https://a.example/p?token=1", "Work", NOW);
+        bookmarks.add("C", "https://a.example/p?token=2", "Work", NOW);
+        // '?' inside the fragment is not a query: stripping the
+        // query must keep the fragment. B/C differ only by the
+        // stripped query, so the export must not emit both.
+        let policy = ExportPolicy {
+            format: ExportFormat::Json,
+            strip_query: true,
+            strip_fragment: false,
+            ..ExportPolicy::default()
+        };
+        let export = plan_export(&bookmarks, &history, &policy, NOW);
+        assert!(export.content.contains("#frag?x=1"), "{}", export.content);
+        assert_eq!(export.report.bookmarks_included, 2, "{:?}", export.report);
+        assert_eq!(export.report.duplicates_excluded, 1);
+        // An empty folder prefix is no filter, not root-only.
+        let policy = ExportPolicy {
+            folder_prefix: Some(String::new()),
+            ..ExportPolicy::default()
+        };
+        let export = plan_export(&bookmarks, &history, &policy, NOW);
+        assert_eq!(export.report.bookmarks_included, 3, "{:?}", export.report);
+    }
+
+    #[test]
+    fn chief0741_backslash_credentials_counted_stripped() {
+        let canonical = canonical_import_url(
+            r"https:\\user:pass@example.com/",
+            LibraryItemKind::Bookmark,
+            &ImportPolicy::default(),
+        )
+        .expect("backslash authority parses");
+        assert!(canonical.credentials_stripped);
+        assert!(!canonical.url.contains("pass"), "{}", canonical.url);
+    }
+
+    #[test]
+    fn chief0741_malformed_tree_shapes_not_silently_empty() {
+        let (bookmarks, history) = empty();
+        // Folder-typed node whose children are not an array but
+        // which carries a URL is still that bookmark.
+        let json =
+            r#"[{"type":"folder","url":"https://e.example/","title":"E","children":"nope"}]"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.report.add_bookmarks, 1, "{:?}", plan.report);
+        // A non-object "roots" must not suppress the generic
+        // single-item shape.
+        let json = r#"{"roots":"junk","url":"https://e.example/","title":"E"}"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.report.add_bookmarks, 1, "{:?}", plan.report);
+    }
+
+    #[test]
+    fn chief0741_existing_canonical_collision_first_wins() {
+        // Two stored spellings share one canonical key; the
+        // update target is the first stored entry, deterministically.
+        let (mut bookmarks, history) = empty();
+        bookmarks.add("First", "https://e.example/?b=1&c=2", "", NOW);
+        bookmarks.add("Second", "https://e.example/?c=2&b=1", "", NOW);
+        let first_id = bookmarks.items()[0].id;
+        let json = r#"[{"url":"https://e.example/?c=2&b=1","title":"First","folder":"F"}]"#;
+        let plan = plan_import(
+            json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        let update = plan
+            .items
+            .iter()
+            .find(|i| i.action == ImportAction::Update)
+            .expect("folder fill updates");
+        assert_eq!(update.existing_id, Some(first_id));
     }
 }

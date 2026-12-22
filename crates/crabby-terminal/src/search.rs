@@ -239,6 +239,9 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
     if matches.is_empty() {
         return None;
     }
+    // A forged/stale `current` past the end wraps from the
+    // clamped position instead of overflowing (proof 9).
+    let current = current.map(|i| i.min(matches.len() - 1));
     Some(match (current, forward) {
         (None, true) => 0,
         (None, false) => matches.len() - 1,

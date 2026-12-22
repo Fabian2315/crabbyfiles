@@ -47,15 +47,32 @@ pub fn default_path_from(
         if text.is_empty() {
             return false;
         }
+        if text
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            return false;
+        }
         if os == "windows" {
+            // Drive-absolute only: a UNC base would put greeter
+            // prefs on a network share another host controls.
             let b = text.as_bytes();
-            (b.len() >= 3
+            b.len() > 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/')
+                && !text[3..]
+                    .split(['\\', '/'])
+                    .any(|part| part.is_empty() || part == "." || part == "..")
         } else {
-            text.starts_with('/')
+            // Clean absolute only: root, `//`, trailing slash
+            // and `.`/`..` detours are not a home/config base.
+            text.len() > 1
+                && text.starts_with('/')
+                && text
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
         }
     };
     let dir = match os {
@@ -252,27 +269,16 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// format characters (bidi overrides, zero-width, word joiner
 /// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
-    let value = unesc(raw);
-    let hostile = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{061C}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{180B}'..='\u{180E}'
-                    | '\u{034F}' | '\u{17B4}' | '\u{17B5}'
-                    | '\u{FE00}'..='\u{FE0F}'
-                    | '\u{FFF9}'..='\u{FFFB}'
-                    | '\u{1BCA0}'..='\u{1BCA3}'
-                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
-                    | '\u{00AD}'
-                    | '\u{FEFF}'
-            )
-    };
-    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
+    let value = unesc(raw)?;
+    // Same spoof set as the credential/identity surfaces:
+    // a narrower local list remembered invisibles (braille
+    // blank, Khmer inherent, Hangul filler, NBSP) as identity.
+    let hostile = |c: char| c.is_control() || crabby_auth::is_format_spoof(c);
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().count() > MAX_VALUE_CHARS
+        || value.chars().any(hostile)
+    {
         None
     } else {
         Some(value)
@@ -297,10 +303,26 @@ fn esc(s: &str) -> String {
         .replace('\t', "%09")
         .replace('\n', "%0A")
 }
-fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n")
-        .replace("%09", "\t")
-        .replace("%25", "%")
+/// Strict inverse of [`esc`]: only `%25`/`%09`/`%0A` decode.
+/// `%2F`, lowercase `%0a`, `%zz`, or a stray `%` is not a
+/// value this writer produced; preserving/decoding it would
+/// remember a user/session identity nobody signed in with.
+fn unesc(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('9')) => out.push('\t'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 fn flag(b: bool) -> &'static str {
     if b {
@@ -318,11 +340,21 @@ impl GreeterPrefs {
         // control-laden value must not produce an oversize or
         // line-injecting file: only values that would survive
         // `deserialize` are written at all.
+        // Locale/keyboard are only written when the picker can
+        // select them, matching what `deserialize` accepts.
+        let locale = self
+            .locale_code
+            .clone()
+            .filter(|c| LOCALES.iter().any(|l| l.code == c));
+        let keyboard = self
+            .keyboard_code
+            .clone()
+            .filter(|c| KEYBOARDS.iter().any(|k| k.code == c));
         for (key, value) in [
             ("user", &self.last_user),
             ("session", &self.last_session),
-            ("locale", &self.locale_code),
-            ("keyboard", &self.keyboard_code),
+            ("locale", &locale),
+            ("keyboard", &keyboard),
         ] {
             if let Some(v) = value.as_deref().and_then(|v| clean_value(&esc(v))) {
                 out.push_str(&format!("{key}\t{}\n", esc(&v)));
@@ -341,62 +373,75 @@ impl GreeterPrefs {
         out
     }
 
-    /// Tolerant parse: foreign header = defaults, garbled
-    /// lines skipped. First value wins per key (an appended
-    /// forged line cannot override), values are bounded and
-    /// control-free, and the a11y row must be strict 0/1 flags
-    /// or the defaults are kept whole.
+    /// Exact writer grammar: header, the optional
+    /// user/session/locale/keyboard rows in writer order (each
+    /// at most once), then the a11y row, every row
+    /// LF-terminated and nothing after. Locale/keyboard must
+    /// be codes the picker can actually select. Any deviation
+    /// — partial, CRLF, duplicated, reordered, padded or
+    /// junk-tailed — loads defaults whole, so a forged file
+    /// cannot preselect a user/session piecemeal.
     pub fn deserialize(text: &str) -> GreeterPrefs {
-        let mut prefs = GreeterPrefs::default();
-        if text.len() as u64 > MAX_PREFS_BYTES {
+        let prefs = GreeterPrefs::default();
+        if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
             return prefs;
         }
-        let mut lines = text.lines();
-        match lines.next() {
-            Some("crabby-greeter\t1") => {}
-            _ => return prefs,
+        let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+        if lines.len() < 2 || lines.len() > 6 || lines[0] != "crabby-greeter\t1" {
+            return prefs;
         }
-        // First value wins per key even when that value is
-        // invalid: an appended line must not become the
-        // remembered choice just because the first line for
-        // the key was oversize or garbled.
-        let mut seen: Vec<&str> = Vec::new();
-        for line in lines {
-            let parts: Vec<&str> = line.split('\t').collect();
-            let Some(key) = parts.first().copied() else {
-                continue;
+        let mut prefs = GreeterPrefs::default();
+        // Optional rows in writer order; `next` is the earliest
+        // optional key still allowed, so duplicates and
+        // reorderings refuse whole.
+        let keys = ["user", "session", "locale", "keyboard"];
+        let mut next = 0usize;
+        for line in &lines[1..lines.len() - 1] {
+            let Some((key, raw)) = line.split_once('\t') else {
+                return GreeterPrefs::default();
             };
-            if seen.contains(&key) {
-                continue;
+            if raw.contains('\t') {
+                return GreeterPrefs::default();
             }
-            // Only known keys claim a slot: a junk prefix must
-            // not crowd out (or quadratically slow) real rows
-            // in the byte-bounded file.
-            if matches!(key, "user" | "session" | "locale" | "keyboard" | "a11y") {
-                seen.push(key);
+            let Some(pos) = keys.iter().position(|k| *k == key) else {
+                return GreeterPrefs::default();
+            };
+            if pos < next {
+                return GreeterPrefs::default();
             }
+            next = pos + 1;
+            let Some(value) = clean_value(raw).filter(|v| esc(v) == raw) else {
+                return GreeterPrefs::default();
+            };
             match key {
-                "user" if parts.len() == 2 => prefs.last_user = clean_value(parts[1]),
-                "session" if parts.len() == 2 => prefs.last_session = clean_value(parts[1]),
-                "locale" if parts.len() == 2 => prefs.locale_code = clean_value(parts[1]),
-                "keyboard" if parts.len() == 2 => prefs.keyboard_code = clean_value(parts[1]),
-                "a11y" if parts.len() == 8 => {
-                    if parts[1..].iter().all(|p| matches!(*p, "0" | "1")) {
-                        let b = |i: usize| parts[i] == "1";
-                        prefs.accessibility = AccessibilitySettings {
-                            large_text: b(1),
-                            high_contrast: b(2),
-                            reduce_motion: b(3),
-                            announcements: b(4),
-                            screen_reader: b(5),
-                            on_screen_keyboard: b(6),
-                            magnifier: b(7),
-                        };
-                    }
+                "user" => prefs.last_user = Some(value),
+                "session" => prefs.last_session = Some(value),
+                "locale" if LOCALES.iter().any(|l| l.code == value) => {
+                    prefs.locale_code = Some(value)
                 }
-                _ => continue,
+                "keyboard" if KEYBOARDS.iter().any(|k| k.code == value) => {
+                    prefs.keyboard_code = Some(value)
+                }
+                _ => return GreeterPrefs::default(),
             }
         }
+        let a11y: Vec<&str> = lines[lines.len() - 1].split('\t').collect();
+        if a11y.len() != 8
+            || a11y[0] != "a11y"
+            || a11y[1..].iter().any(|f| !matches!(*f, "0" | "1"))
+        {
+            return GreeterPrefs::default();
+        }
+        let b = |i: usize| a11y[i] == "1";
+        prefs.accessibility = AccessibilitySettings {
+            large_text: b(1),
+            high_contrast: b(2),
+            reduce_motion: b(3),
+            announcements: b(4),
+            screen_reader: b(5),
+            on_screen_keyboard: b(6),
+            magnifier: b(7),
+        };
         prefs
     }
 
@@ -525,12 +570,20 @@ mod tests {
         let users = sample_users();
         let sessions = sample_sessions();
         let prefs = GreeterPrefs::deserialize(
-            "crabby-greeter\t1\nuser\tghost\nsession\tno-such\nlocale\txx_YY\nkeyboard\tzz\n",
+            "crabby-greeter\t1\nuser\tghost\nsession\tno-such\nlocale\tde_DE.UTF-8\nkeyboard\tde\na11y\t0\t0\t0\t1\t0\t0\t0\n",
         );
         assert_eq!(prefs.user_index(&users), 0);
         assert!(prefs.remembered_user_missing(&users));
         assert!(prefs.remembered_session_missing(&sessions));
-        assert_eq!(prefs.locale_picker(), LocalePicker::default());
+        assert_eq!(prefs.locale_picker().locale().code, "de_DE.UTF-8");
+        // Unknown locale/keyboard codes are not writer grammar:
+        // defaults whole, nothing preselected (proof154).
+        assert_eq!(
+            GreeterPrefs::deserialize(
+                "crabby-greeter\t1\nuser\tghost\nlocale\txx_YY\na11y\t0\t0\t0\t1\t0\t0\t0\n"
+            ),
+            GreeterPrefs::default()
+        );
         assert_eq!(GreeterPrefs::deserialize("junk"), GreeterPrefs::default());
     }
 }
@@ -541,12 +594,12 @@ mod hostile_tests {
 
     #[test]
     fn forged_prefs_first_wins_and_values_are_bounded() {
+        // Duplicated keys apply nothing: exact writer grammar
+        // or defaults whole (proof154).
         let prefs = GreeterPrefs::deserialize(
             "crabby-greeter\t1\nuser\troshan\nuser\tghost\nsession\tbad%0Aname\nlocale\tde_DE.UTF-8\n",
         );
-        assert_eq!(prefs.last_user.as_deref(), Some("roshan"));
-        assert_eq!(prefs.last_session, None, "control chars rejected");
-        assert_eq!(prefs.locale_code.as_deref(), Some("de_DE.UTF-8"));
+        assert_eq!(prefs, GreeterPrefs::default());
         let long = format!("crabby-greeter\t1\nuser\t{}\n", "x".repeat(500));
         assert_eq!(GreeterPrefs::deserialize(&long).last_user, None);
         // Garbage a11y flags keep defaults whole (announcements on).
@@ -625,8 +678,8 @@ mod hostile_tests {
             assert_eq!(GreeterPrefs::load_from(&fifo), GreeterPrefs::default());
         }
         // An oversized prefs file loads as defaults whole,
-        // never truncated into a parseable prefix; exactly at
-        // the cap still loads.
+        // never truncated into a parseable prefix; padding to
+        // exactly the cap is not writer grammar either.
         let big = base.join("big-prefs.txt");
         let mut text = marked.serialize();
         text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
@@ -634,13 +687,14 @@ mod hostile_tests {
         assert_eq!(GreeterPrefs::load_from(&big), GreeterPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
-        // Owner-only like save writes: group-writable prefs
-        // now load as defaults (proof4), whatever the umask.
+        // Owner-only like save writes (0600): a group-writable
+        // prefs file loads as defaults, so pin the fixture mode.
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        assert_eq!(GreeterPrefs::load_from(&big), marked);
+        assert_eq!(GreeterPrefs::load_from(&big), GreeterPrefs::default());
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
         prefs.save_to(&plain).unwrap();
@@ -729,6 +783,99 @@ mod hostile_tests {
         assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn proof32_noncanonical_percent_escapes_rejected() {
+        for raw in ["bad%2Fname", "bad%0aname", "bad%zzname", "trail%", "bad%2"] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{raw}\n"));
+            assert_eq!(prefs.last_user, None, "{raw}");
+        }
+        // Canonical %25 still decodes in a writer-shaped file.
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\t100%25sure\na11y\t0\t0\t0\t1\t0\t0\t0\n",
+        );
+        assert_eq!(prefs.last_user.as_deref(), Some("100%sure"));
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_format_chars_and_edge_space_refused() {
+        for bad in [
+            "ro\u{206a}shan",
+            "ro\u{034f}shan",
+            "ro\u{061c}shan",
+            " roshan",
+            "roshan ",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_format_set_path_shape_and_group_writable() {
+        for bad in [
+            "ro\u{2800}shan",
+            "ro\u{17b4}shan",
+            "ro\u{ffa0}shan",
+            "ro\u{a0}shan",
+            "ro\u{115f}shan",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
+        for bad in [
+            "/",
+            "//etc",
+            "/tmp/../etc",
+            "/home/\u{202e}evil",
+            "/home/u/",
+        ] {
+            assert_eq!(
+                default_path_from(
+                    Some(PathBuf::from(bad)),
+                    Some(PathBuf::from("/home/u")),
+                    None,
+                    "linux"
+                ),
+                Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt")),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            default_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"\\server\share")),
+                "windows"
+            ),
+            None
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-login-prefs-proof70-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("prefs.txt");
+            let prefs = GreeterPrefs {
+                last_user: Some("mallory".into()),
+                ..Default::default()
+            };
+            prefs.save_to(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+            assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -775,9 +922,58 @@ mod proof10_tests {
             text.push_str(&format!("junk{i}\tx\n"));
         }
         text.push_str("user\talice\n");
+        // Exact writer grammar: a junk prefix cannot crowd out
+        // or preselect the remembered user; the file refuses
+        // whole to defaults.
+        assert_eq!(GreeterPrefs::deserialize(&text), GreeterPrefs::default());
+        // The writer-shaped file still remembers alice.
+        let good = "crabby-greeter\t1\nuser\talice\na11y\t0\t0\t0\t0\t0\t0\t0\n";
         assert_eq!(
-            GreeterPrefs::deserialize(&text).last_user.as_deref(),
+            GreeterPrefs::deserialize(good).last_user.as_deref(),
             Some("alice")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    fn remembered() -> String {
+        "crabby-greeter\t1\nuser\troshan\nsession\tcrabby-shell\nlocale\tde_DE.UTF-8\nkeyboard\tde\na11y\t1\t0\t0\t1\t0\t0\t0\n".into()
+    }
+
+    #[test]
+    fn proof154_greeter_prefs_exact_writer_grammar() {
+        let prefs = GreeterPrefs::deserialize(&remembered());
+        assert_eq!(prefs.last_user.as_deref(), Some("roshan"));
+        assert_eq!(prefs.locale_code.as_deref(), Some("de_DE.UTF-8"));
+        // Header + a11y alone is the writer's empty form.
+        let empty = GreeterPrefs::deserialize("crabby-greeter\t1\na11y\t0\t0\t0\t1\t0\t0\t0\n");
+        assert_eq!(empty.last_user, None);
+        assert!(empty.accessibility.announcements);
+        let good = remembered();
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end_matches('\n').to_string(),
+            format!("{good}user\tghost\n"),
+            format!("{good}junk\n"),
+            good.replace("user\troshan\n", "user\troshan\nuser\tghost\n"),
+            good.replace(
+                "user\troshan\nsession\tcrabby-shell\n",
+                "session\tcrabby-shell\nuser\troshan\n",
+            ),
+            good.replace("a11y\t1\t0\t0\t1\t0\t0\t0\n", ""),
+            good.replace("locale\tde_DE.UTF-8", "locale\txx_YY.UTF-8"),
+            good.replace("keyboard\tde", "keyboard\tzz"),
+            good.replace("user\troshan", "user\t roshan"),
+            "crabby-greeter\t1\nuser\troshan\n".into(),
+        ] {
+            assert_eq!(
+                GreeterPrefs::deserialize(&bad),
+                GreeterPrefs::default(),
+                "{bad:?}"
+            );
+        }
     }
 }

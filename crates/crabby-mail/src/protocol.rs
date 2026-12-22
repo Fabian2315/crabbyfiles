@@ -156,10 +156,11 @@ use crate::quota::{
     validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
 };
 use crate::{
-    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_imap_label_identity,
-    parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
-    MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig, SyncState,
-    TlsMode, MAX_STORED_ATTACHMENT_BYTES,
+    apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, encode_quoted_printable,
+    mime_filename_param, parse_imap_label_identity, parse_mime_message,
+    text_body_needs_quoted_printable, valid_mime_section, Address, Attachment, ComposeDraft, Flags,
+    FolderKind, MailStore, Message, ParsedMessage, PendingExpunge, PendingFlagChange, ServerConfig,
+    SyncState, TlsMode, MAX_STORED_ATTACHMENT_BYTES,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -650,7 +651,13 @@ impl<T: Transport> Conn<T> {
 }
 
 fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
-    if value.chars().any(|c| c.is_control()) {
+    // U+2028/U+2029 are line breaks to some parsers even
+    // though they are not Cc controls: refuse, never emit a
+    // header another reader could split differently.
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return invalid(format!("{what} contains control characters"));
     }
     Ok(())
@@ -1095,7 +1102,9 @@ pub fn flags_to_imap(flags: &Flags) -> String {
 
 pub fn parse_imap_flags(list: &str) -> Flags {
     let mut flags = Flags::default();
-    for token in list.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+    // IMAP separates flags with SP only; NBSP/tab-glued
+    // tokens are not flags another reader would agree on.
+    for token in list.split([' ', '(', ')']) {
         match token.to_ascii_lowercase().as_str() {
             "\\seen" => flags.read = true,
             "\\flagged" => flags.flagged = true,
@@ -3350,13 +3359,80 @@ fn nth_number(text: &str) -> Option<u64> {
     text.split_whitespace().find_map(|w| w.parse::<u64>().ok())
 }
 
+/// Exact IMAP nz-number: digits, no sign, no leading zero,
+/// non-zero, within `max`. No trim-repair of glued junk.
+fn exact_nz_number(raw: &str, max: u64) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|n| *n > 0 && *n <= max)
+}
+
+/// The `UID <nz>` item of a FETCH record, exactly. Outer
+/// `None` is a malformed/duplicate UID item (refuse the
+/// record); inner `None` is a record with no UID item.
+fn fetch_uid(text: &str) -> Option<Option<u64>> {
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut found: Option<u64> = None;
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case("UID") || pair[0].eq_ignore_ascii_case("(UID") {
+            if found.is_some() {
+                return None;
+            }
+            let raw = pair[1].strip_suffix(')').unwrap_or(pair[1]);
+            found = Some(exact_nz_number(raw, u64::from(u32::MAX))?);
+        }
+    }
+    Some(found)
+}
+
 fn bracket_number(text: &str, key: &str) -> Option<u64> {
+    // Exact key boundary and value terminator: a lookalike
+    // key (`UIDVALIDITYX`), a value glued to junk
+    // (`10abc`), or a later stray number after a non-numeric
+    // value vouches for nothing. UIDVALIDITY/UIDNEXT are
+    // nz-numbers; MODSEQ in a FETCH record is parenthesized;
+    // RFC822.SIZE alone may be zero.
     let upper = text.to_ascii_uppercase();
-    let i = upper.find(key)? + key.len();
-    text[i..]
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
+    let mut from = 0;
+    loop {
+        let i = upper[from..].find(key)? + from;
+        let before_ok = i == 0 || matches!(text.as_bytes()[i - 1], b'[' | b'(' | b' ');
+        let after = &text[i + key.len()..];
+        if !before_ok || !after.starts_with(' ') {
+            from = i + key.len();
+            continue;
+        }
+        let rest = &after[1..];
+        let (digits, tail) = if key == "MODSEQ" {
+            let inner = rest.strip_prefix('(')?;
+            let close = inner.find(')')?;
+            (&inner[..close], &inner[close + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        };
+        if digits.is_empty()
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || !(tail.is_empty() || tail.starts_with([' ', ']', ')']))
+        {
+            return None;
+        }
+        let n: u64 = digits.parse().ok()?;
+        let max = match key {
+            "UIDVALIDITY" | "UIDNEXT" => u64::from(u32::MAX),
+            _ => u64::MAX,
+        };
+        if n > max || (n == 0 && key != "RFC822.SIZE") {
+            return None;
+        }
+        return Some(n);
+    }
 }
 
 fn folder_kind(name: &str, attributes: &[String]) -> FolderKind {
@@ -3508,19 +3584,7 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
     let seq = nth_number(&line.text)
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
         .unwrap_or(0);
-    let uid = {
-        let mut found = None;
-        let words: Vec<&str> = line.text.split_whitespace().collect();
-        for pair in words.windows(2) {
-            if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
-                found = pair[1]
-                    .trim_matches(|c: char| !c.is_ascii_digit())
-                    .parse::<u64>()
-                    .ok();
-            }
-        }
-        found
-    };
+    let uid = fetch_uid(&line.text)?;
     let flags = match (upper.find("FLAGS ("), line.text.find(')')) {
         (Some(i), _) => {
             let rest = &line.text[i + 7..];
@@ -3601,13 +3665,12 @@ fn validate_uid_set(uid_set: &str) -> MailResult<()> {
 /// `None`, never a panic.
 pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
     let upper = text.to_ascii_uppercase();
-    if upper.starts_with("* BYE") {
+    if upper == "* BYE" || upper.starts_with("* BYE ") {
         return Some(MailboxEvent::Bye(scrub(text, None)));
     }
-    if let Some(rest) = upper.strip_prefix("* VANISHED") {
-        let rest = rest.trim_start();
-        let (earlier, set) = match rest.strip_prefix("(EARLIER)") {
-            Some(r) => (true, r.trim()),
+    if let Some(rest) = upper.strip_prefix("* VANISHED ") {
+        let (earlier, set) = match rest.strip_prefix("(EARLIER) ") {
+            Some(r) => (true, r),
             None => (false, rest),
         };
         if validate_uid_set(set).is_ok() {
@@ -3618,40 +3681,51 @@ pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
         }
         return None;
     }
-    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...)
+    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...) with exact
+    // SP separation and an exact sequence number.
     let mut words = text.splitn(4, ' ');
     if words.next()? != "*" {
         return None;
     }
-    let seq: u32 = words.next()?.parse().ok()?;
-    match words.next()?.to_ascii_uppercase().as_str() {
-        "EXISTS" => Some(MailboxEvent::Exists { count: seq }),
-        "RECENT" => Some(MailboxEvent::Recent { count: seq }),
-        "EXPUNGE" => Some(MailboxEvent::Expunge { seq }),
-        "FETCH" => {
+    let seq_raw = words.next()?;
+    if seq_raw.is_empty()
+        || !seq_raw.bytes().all(|b| b.is_ascii_digit())
+        || (seq_raw.len() > 1 && seq_raw.starts_with('0'))
+    {
+        return None;
+    }
+    let seq: u32 = seq_raw.parse().ok()?;
+    let verb = words.next()?.to_ascii_uppercase();
+    let tail = words.next();
+    match verb.as_str() {
+        "EXISTS" if tail.is_none() => Some(MailboxEvent::Exists { count: seq }),
+        "RECENT" if tail.is_none() => Some(MailboxEvent::Recent { count: seq }),
+        "EXPUNGE" if tail.is_none() && seq > 0 => Some(MailboxEvent::Expunge { seq }),
+        "FETCH" if seq > 0 => {
             // Body/header fetches are command results, not flag
             // events; only flag-only FETCH records count here.
             if upper.contains("BODY[") || upper.contains("BODY.PEEK[") {
                 return None;
             }
-            let flags_at = upper.find("FLAGS (")?;
+            let flags_at = upper
+                .find(" FLAGS (")
+                .map(|i| i + 1)
+                .or_else(|| upper.find("(FLAGS (").map(|i| i + 1))?;
             let rest = &text[flags_at + 7..];
             let end = rest.find(')')?;
+            if rest[..end].contains('(') {
+                return None;
+            }
             let flags = parse_imap_flags(&rest[..end]);
-            let uid = {
-                let mut found = None;
-                let parts: Vec<&str> = text.split_whitespace().collect();
-                for pair in parts.windows(2) {
-                    if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
-                        found = pair[1]
-                            .trim_matches(|c: char| !c.is_ascii_digit())
-                            .parse::<u64>()
-                            .ok();
-                    }
-                }
-                found
+            let uid = fetch_uid(text)?;
+            // A malformed/duplicate MODSEQ item vouches for no
+            // modseq, but does not discard an otherwise exact
+            // UID/FLAGS update (some servers send it bare).
+            let modseq = if upper.matches("MODSEQ").count() == 1 {
+                bracket_number(text, "MODSEQ")
+            } else {
+                None
             };
-            let modseq = bracket_number(text, "MODSEQ");
             Some(MailboxEvent::FlagsChanged {
                 seq,
                 uid,
@@ -3702,17 +3776,26 @@ fn use_non_synchronizing_literal(capabilities: &[String], len: usize) -> bool {
 /// `[APPENDUID <uidvalidity> <uid>]` from a tagged APPEND OK.
 fn parse_appenduid(text: &str) -> AppendResult {
     let upper = text.to_ascii_uppercase();
-    let Some(i) = upper.find("[APPENDUID") else {
+    let Some(i) = upper.find("[APPENDUID ") else {
         return AppendResult::default();
     };
-    let rest = &text[i + 10..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let mut nums = rest[..end]
-        .split_whitespace()
-        .filter_map(|n| n.parse::<u64>().ok());
+    let rest = &text[i + 11..];
+    let Some(end) = rest.find(']') else {
+        return AppendResult::default();
+    };
+    let fields: Vec<&str> = rest[..end].split(' ').collect();
+    if fields.len() != 2 {
+        return AppendResult::default();
+    }
+    let (Some(validity), Some(uid)) = (
+        exact_nz_number(fields[0], u64::from(u32::MAX)),
+        exact_nz_number(fields[1], u64::from(u32::MAX)),
+    ) else {
+        return AppendResult::default();
+    };
     AppendResult {
-        uid_validity: nums.next(),
-        uid: nums.next(),
+        uid_validity: Some(validity),
+        uid: Some(uid),
     }
 }
 
@@ -3722,19 +3805,21 @@ fn parse_appenduid(text: &str) -> AppendResult {
 /// rather than a partial mapping a caller might trust.
 fn parse_copyuid(text: &str) -> MoveResult {
     let upper = text.to_ascii_uppercase();
-    let Some(i) = upper.find("[COPYUID") else {
+    let Some(i) = upper.find("[COPYUID ") else {
         return MoveResult::default();
     };
-    let rest = &text[i + 8..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    let mut parts = rest[..end].split_whitespace();
-    let (Some(validity), Some(source), Some(dest)) = (parts.next(), parts.next(), parts.next())
-    else {
+    let rest = &text[i + 9..];
+    let Some(end) = rest.find(']') else {
         return MoveResult::default();
     };
-    let Ok(validity) = validity.parse::<u64>() else {
+    let fields: Vec<&str> = rest[..end].split(' ').collect();
+    if fields.len() != 3 {
+        return MoveResult::default();
+    }
+    let Some(validity) = exact_nz_number(fields[0], u64::from(u32::MAX)) else {
         return MoveResult::default();
     };
+    let (source, dest) = (fields[1], fields[2]);
     if validate_uid_set(source).is_err()
         || validate_uid_set(dest).is_err()
         || source.contains('*')
@@ -3782,23 +3867,28 @@ pub fn format_imap_internal_date(unix: i64) -> String {
 pub fn parse_uid_set(set: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for part in set.split(',') {
-        let part = part.trim();
+        if out.len() >= 100_000 {
+            break;
+        }
         if let Some((a, b)) = part.split_once(':') {
-            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+            // Exact nz-number endpoints only: `0`, `01`, `+1`
+            // and space-padded members expand to nothing.
+            // A `*` endpoint stays unexpanded (see above).
+            if let (Some(a), Some(b)) = (exact_nz_number(a, u64::MAX), exact_nz_number(b, u64::MAX))
+            {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 // Expand up to the cap, never past it and never
                 // silently drop the whole range: callers treat
                 // the result as a resync hint, and a truncated
                 // prefix is more honest than an empty set.
+                // Offset iteration keeps u64::MAX itself in
+                // the set instead of saturating it away.
                 let room = 100_000usize.saturating_sub(out.len()) as u64;
                 let take = (hi - lo).saturating_add(1).min(room);
-                out.extend(lo..lo.saturating_add(take));
+                out.extend((0..take).map(|offset| lo + offset));
             }
-        } else if let Ok(n) = part.parse::<u64>() {
+        } else if let Some(n) = exact_nz_number(part, u64::MAX) {
             out.push(n);
-        }
-        if out.len() > 100_000 {
-            break;
         }
     }
     out
@@ -3821,16 +3911,112 @@ pub struct EventApplyReport {
     pub needs_resync: bool,
 }
 
-/// Local UID from a sync label (`imap:<validity>:<uid>` for
-/// Inbox, `imap:<folder>:<validity>:<uid>` elsewhere).
-fn label_uid(labels: &[String]) -> Option<u64> {
-    labels.iter().find_map(|l| {
-        l.strip_prefix("imap:")?
-            .rsplit(':')
-            .next()?
-            .parse::<u64>()
-            .ok()
-    })
+/// Apply one server flag record to a local message, honouring
+/// CONDSTORE modseq order (RFC 7162): a record whose modseq is
+/// older than the one already stored is a stale, duplicated or
+/// out-of-order delivery and must not roll flags (or the stored
+/// modseq, which drives `UNCHANGEDSINCE` conflict detection)
+/// backwards. An equal modseq with different flags is likewise
+/// inconsistent -- a real flag change bumps the modseq -- so the
+/// first record wins. A record without a modseq carries no
+/// ordering information (plain FETCH snapshot) and applies as
+/// before, keeping any stored modseq. Returns true when the
+/// visible flags changed.
+fn apply_server_flags(msg: &mut Message, flags: Flags, modseq: Option<u64>) -> bool {
+    if let (Some(incoming), Some(stored)) = (modseq, msg.modseq) {
+        if incoming <= stored {
+            return false;
+        }
+    }
+    let changed = msg.flags != flags;
+    msg.flags = flags;
+    if modseq.is_some() {
+        msg.modseq = modseq;
+    }
+    changed
+}
+
+/// UID a sync label claims for the folder `folder_id`, or `None`
+/// when the label names a different (or unidentifiable) remote
+/// folder. A bare UID is only unique inside one mailbox under
+/// one UIDVALIDITY: a message filed locally into Trash still
+/// carries its `imap:` Inbox label, and a VANISHED/flag event
+/// for Trash UID 42 must never delete or reflag the Inbox
+/// message that happens to share UID 42. The label folder is
+/// accepted when it matches the local folder's name/kind (or
+/// INBOX), or a synced remote folder that maps to this local
+/// folder; a label validity contradicting the synced validity
+/// for that folder is rejected too. Anything else is ambiguous
+/// and the caller asks for a re-sync instead of acting.
+fn event_label_uid(
+    store: &MailStore,
+    account_id: &str,
+    folder_id: &str,
+    labels: &[String],
+) -> Option<u64> {
+    let folder = store.folder(folder_id)?;
+    for label in labels {
+        let Some((label_folder, label_validity, uid)) = parse_imap_label_identity(label) else {
+            continue;
+        };
+        let name_matches = label_folder.eq_ignore_ascii_case(&folder.name)
+            || (folder.kind == FolderKind::Inbox && label_folder.eq_ignore_ascii_case("INBOX"))
+            || (folder.kind != FolderKind::Custom
+                && label_folder.eq_ignore_ascii_case(folder.kind.label()));
+        // Synced remote folders mapping to this local folder
+        // (system kinds by conventional name, custom by name),
+        // e.g. `[Gmail]/Trash` for the local Trash folder.
+        let synced = store.folder_sync.iter().find(|f| {
+            f.account_id == account_id && f.remote_folder.eq_ignore_ascii_case(&label_folder)
+        });
+        // A synced remote name maps to this local folder when
+        // its final component names the same system kind
+        // (`[Gmail]/Trash`, `Deleted Items` -> Trash) or, for
+        // custom folders, the same name. Any other synced
+        // folder is a different mailbox, however similar.
+        let synced_matches = synced.is_some_and(|f| {
+            if folder.kind == FolderKind::Custom {
+                return f.remote_folder.eq_ignore_ascii_case(&folder.name);
+            }
+            let leaf = f
+                .remote_folder
+                .rsplit(['/', '.'])
+                .next()
+                .unwrap_or(&f.remote_folder)
+                .to_ascii_lowercase();
+            let inferred = match leaf.as_str() {
+                "inbox" => Some(FolderKind::Inbox),
+                "sent" | "sent items" | "sent mail" => Some(FolderKind::Sent),
+                "drafts" => Some(FolderKind::Drafts),
+                "trash" | "deleted items" | "deleted" | "bin" => Some(FolderKind::Trash),
+                "spam" | "junk" | "junk e-mail" => Some(FolderKind::Spam),
+                "archive" | "all mail" => Some(FolderKind::Archive),
+                _ => None,
+            };
+            inferred == Some(folder.kind)
+        });
+        if !name_matches && !synced_matches {
+            continue;
+        }
+        if let (Some(expected), Some(actual)) =
+            (synced.and_then(|f| f.uid_validity), label_validity)
+        {
+            if expected != actual {
+                continue;
+            }
+        }
+        return Some(uid);
+    }
+    None
+}
+
+/// True when any label is an `imap:` identity at all (used to
+/// tell "event for mail we hold under another folder/validity"
+/// apart from purely local mail).
+fn has_imap_label(labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|l| parse_imap_label_identity(l).is_some())
 }
 
 /// Apply IDLE/command events for one folder to the local store:
@@ -3860,18 +4046,27 @@ pub fn apply_mailbox_events(
                 modseq,
                 ..
             } => {
+                // Resolve identities first (immutable store),
+                // then apply: only labels naming this folder
+                // under its synced validity may match.
+                let ids: Vec<String> = store
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.account_id == account_id
+                            && m.folder_id == folder_id
+                            && event_label_uid(store, account_id, folder_id, &m.labels)
+                                == Some(*uid)
+                    })
+                    .map(|m| m.id.clone())
+                    .collect();
                 let mut matched = false;
-                for msg in store.messages.iter_mut() {
-                    if msg.account_id == account_id
-                        && msg.folder_id == folder_id
-                        && label_uid(&msg.labels) == Some(*uid)
-                    {
-                        msg.flags = *flags;
-                        if modseq.is_some() {
-                            msg.modseq = *modseq;
-                        }
-                        matched = true;
-                    }
+                for msg in store.messages.iter_mut().filter(|m| ids.contains(&m.id)) {
+                    // Stale/duplicate records (modseq not newer)
+                    // still count as matched -- the message is
+                    // known -- but change nothing.
+                    apply_server_flags(msg, *flags, *modseq);
+                    matched = true;
                 }
                 if matched {
                     report.flags_updated += 1;
@@ -3886,12 +4081,30 @@ pub fn apply_mailbox_events(
             }
             MailboxEvent::Vanished { uid_set, .. } => {
                 let uids = parse_uid_set(uid_set);
-                let before = store.messages.len();
-                store.messages.retain(|m| {
-                    !(m.account_id == account_id
+                let gone: Vec<String> = store
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.account_id == account_id
+                            && m.folder_id == folder_id
+                            && event_label_uid(store, account_id, folder_id, &m.labels)
+                                .is_some_and(|u| uids.contains(&u))
+                    })
+                    .map(|m| m.id.clone())
+                    .collect();
+                // A held message whose label names another
+                // folder/validity but shares a vanished UID is
+                // ambiguous, never deleted on UID alone.
+                if store.messages.iter().any(|m| {
+                    m.account_id == account_id
                         && m.folder_id == folder_id
-                        && label_uid(&m.labels).is_some_and(|u| uids.contains(&u)))
-                });
+                        && has_imap_label(&m.labels)
+                        && event_label_uid(store, account_id, folder_id, &m.labels).is_none()
+                }) {
+                    report.needs_resync = true;
+                }
+                let before = store.messages.len();
+                store.messages.retain(|m| !gone.contains(&m.id));
                 report.removed += before - store.messages.len();
             }
         }
@@ -3941,7 +4154,10 @@ pub struct OutgoingMessage {
 }
 
 fn encode_header_text(value: &str) -> String {
-    if value.is_ascii() && !value.contains("=?") {
+    // A single ASCII token too long to fold (>70) is encoded
+    // too: left raw it would force a header line past the
+    // RFC 5322 998-octet limit.
+    if value.is_ascii() && !value.contains("=?") && value.split(' ').all(|w| w.len() <= 70) {
         value.to_string()
     } else {
         // RFC 2047 encoded-words are at most 75 chars; chunk the
@@ -3993,9 +4209,18 @@ fn fold_header(line: &str) -> String {
 }
 
 fn valid_message_id(value: &str) -> Option<String> {
-    let inner = value.trim().trim_start_matches('<').trim_end_matches('>');
+    // Exactly one optional angle pair: `<<a@x>>` or
+    // `a@x> <b@x` is not an id we may re-emit as `<...>`
+    // another reader would parse as a different id. The cap
+    // leaves room for `Message-ID: <>` within 998 octets.
+    let value = value.trim();
+    let inner = match (value.strip_prefix('<'), value.strip_suffix('>')) {
+        (Some(_), Some(_)) if value.len() >= 2 => &value[1..value.len() - 1],
+        (None, None) => value,
+        _ => return None,
+    };
     if inner.is_empty()
-        || inner.len() > 998
+        || inner.len() > 985
         || inner
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
@@ -4003,27 +4228,6 @@ fn valid_message_id(value: &str) -> Option<String> {
         None
     } else {
         Some(inner.to_string())
-    }
-}
-
-/// RFC 2231 parameter value for a possibly non-ASCII filename:
-/// ASCII stays a quoted string, non-ASCII becomes
-/// `filename*=utf-8''percent-encoded` (never raw UTF-8 in a
-/// parameter, which strict parsers mangle).
-fn filename_param(name: &str, filename: &str) -> String {
-    if filename.is_ascii() {
-        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{name}=\"{escaped}\"")
-    } else {
-        let mut encoded = String::new();
-        for b in filename.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                encoded.push(b as char);
-            } else {
-                encoded.push_str(&format!("%{b:02X}"));
-            }
-        }
-        format!("{name}*=utf-8''{encoded}")
     }
 }
 
@@ -4059,7 +4263,19 @@ fn format_address_header(addr: &Address) -> MailResult<String> {
             // A purely ASCII address keeps the encoded-word
             // form, so existing messages are byte-identical.
             let display = if addr.email.is_ascii() {
-                encode_header_text(name)
+                // ASCII specials must be quoted or the comma in
+                // `Doe, John <...>` splits the address list for
+                // every other reader. Encoded-word lookalikes
+                // and unfoldable tokens still encode instead.
+                if name.is_ascii()
+                    && !name.contains("=?")
+                    && name.split(' ').all(|w| w.len() <= 70)
+                    && name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c))
+                {
+                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    encode_header_text(name)
+                }
             } else if name.chars().any(|c| "\"(),:;<>@[\\]".contains(c)) {
                 format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
@@ -4234,6 +4450,21 @@ impl OutgoingMessage {
             "mime-version",
             "autocrypt",
             "autocrypt-gossip",
+            // Trace/auth headers a draft must not spoof: they
+            // are added by relays/receivers, never the author.
+            "received",
+            "return-path",
+            "authentication-results",
+            "dkim-signature",
+            "arc-seal",
+            "arc-message-signature",
+            "arc-authentication-results",
+            "resent-from",
+            "resent-to",
+            "resent-cc",
+            "resent-date",
+            "resent-message-id",
+            "resent-sender",
         ];
         for (name, value) in &self.extra_headers {
             let lower = name.to_ascii_lowercase();
@@ -4249,7 +4480,14 @@ impl OutgoingMessage {
             if value.chars().count() > 998 {
                 return invalid("extra header value too long");
             }
-            out.push_str(&fold_header(&format!("{name}: {}", value.trim())));
+            // Non-ASCII / encoded-word-lookalike values encode
+            // like a subject: raw UTF-8 here is only legal
+            // under SMTPUTF8, and a literal `=?...?=` would be
+            // reinterpreted by the receiver.
+            out.push_str(&fold_header(&format!(
+                "{name}: {}",
+                encode_header_text(value.trim())
+            )));
             out.push_str("\r\n");
         }
         // Leap-16 Autocrypt: our own key header, folded
@@ -4272,7 +4510,15 @@ impl OutgoingMessage {
                         col += rest.len();
                         break;
                     }
-                    let take = room.max(1);
+                    // Never slice mid-char: the addr part may
+                    // carry UTF-8 (SMTPUTF8) at a fold point.
+                    let mut take = room.max(1).min(rest.len());
+                    while take > 0 && !rest.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    if take == 0 {
+                        take = rest.chars().next().map_or(0, |c| c.len_utf8());
+                    }
                     out.push_str(&rest[..take]);
                     out.push_str("\r\n ");
                     col = 1;
@@ -4332,15 +4578,32 @@ impl OutgoingMessage {
             out.push_str(&body.replace('\n', "\r\n"));
         } else if self.attachments.is_empty() {
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n");
-            out.push_str("\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                // Over-long lines / trailing WSP / controls:
+                // quoted-printable keeps every line legal and
+                // the bytes exact (and pure ASCII, so no
+                // 8BITMIME dependence).
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n");
+                out.push_str("\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
         } else {
             // Deterministic boundary that cannot occur in the
-            // base64 payloads; the body is checked too.
-            let boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
-            if body.contains(&boundary) {
-                return invalid("message body collides with the MIME boundary");
+            // base64 payloads. It is predictable, so a body
+            // quoting it (forwarding our own mail) lengthens
+            // it until the body/filenames cannot spoof a
+            // delimiter, instead of refusing to send.
+            let mut boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
+            while body.contains(&boundary)
+                || self
+                    .attachments
+                    .iter()
+                    .any(|a| a.filename.contains(&boundary))
+            {
+                boundary.push_str("-x");
             }
             out.push_str(&format!(
                 "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n"
@@ -4348,8 +4611,13 @@ impl OutgoingMessage {
             out.push_str("\r\n");
             out.push_str(&format!("--{boundary}\r\n"));
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-            out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-            out.push_str(&body.replace('\n', "\r\n"));
+            if text_body_needs_quoted_printable(&body) {
+                out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                out.push_str(&encode_quoted_printable(&body));
+            } else {
+                out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+                out.push_str(&body.replace('\n', "\r\n"));
+            }
             if !out.ends_with("\r\n") {
                 out.push_str("\r\n");
             }
@@ -4372,13 +4640,13 @@ impl OutgoingMessage {
                 out.push_str(&fold_header(&format!(
                     "Content-Type: {}; {}",
                     att.content_type,
-                    filename_param("name", &filename)
+                    mime_filename_param("name", &filename)
                 )));
                 out.push_str("\r\n");
                 out.push_str("Content-Transfer-Encoding: base64\r\n");
                 out.push_str(&fold_header(&format!(
                     "Content-Disposition: attachment; {}",
-                    filename_param("filename", &filename)
+                    mime_filename_param("filename", &filename)
                 )));
                 out.push_str("\r\n\r\n");
                 let encoded = base64_encode(&att.data);
@@ -4571,8 +4839,13 @@ pub fn xtext_encode(value: &str) -> String {
 /// stricter than the UI's `is_valid_email` on ASCII shape
 /// (dot rules, label rules, length caps) because this value
 /// goes on the wire inside `MAIL FROM:`/`RCPT TO:`.
-/// Quoted-string local-parts are not supported.
+/// Quoted-string local parts and domain literals are
+/// accepted via the shared `mailbox` parser (RFC 5321
+/// `Mailbox`); the UTF-8 dot-atom path below is unchanged.
 pub fn is_valid_smtp_address(address: &str) -> bool {
+    if crate::mailbox::is_valid_mailbox(address) {
+        return true;
+    }
     if address.is_empty()
         || address.len() > 254
         || address.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -4647,17 +4920,29 @@ pub struct SmtpReceipt {
 /// reply code's class so a queue id like `2.0.0abc` or a
 /// version string is not mistaken for one.
 pub fn parse_enhanced_code(reply_code: u16, text: &str) -> Option<String> {
-    let first = text.split_whitespace().next()?;
+    // SP is the only separator and each part is exact digits
+    // with no sign and no leading zero: `+2.0.0`, `02.0.0`
+    // and a NBSP-glued queue id are not enhanced codes.
+    let first = text.split(' ').next()?;
     let mut parts = first.split('.');
-    let class: u16 = parts.next()?.parse().ok()?;
-    let subject: u16 = parts.next()?.parse().ok()?;
-    let detail: u16 = parts.next()?.parse().ok()?;
+    let mut nums = [0u16; 3];
+    for slot in &mut nums {
+        let part = parts.next()?;
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    let [class, subject, detail] = nums;
     if parts.next().is_some()
         || !(2..=5).contains(&class)
         || class != reply_code / 100
         || subject > 999
         || detail > 999
-        || first.len() > 11
     {
         return None;
     }
@@ -5835,6 +6120,13 @@ pub struct SyncReport {
     /// Folders whose UIDVALIDITY changed since the last sync
     /// (labels stripped, messages re-matched by Message-ID).
     pub validity_changed_folders: usize,
+    /// Previously synced remote folders absent from this
+    /// cycle's LIST (deleted/renamed on the server, or a
+    /// partial/hostile listing). Local folders, messages and
+    /// sync state are kept -- a listing alone never deletes
+    /// local mail -- and the names are reported so the
+    /// disappearance is visible instead of silent.
+    pub vanished_folders: Vec<String>,
     /// Folders resynchronised with QRESYNC (RFC 7162) instead
     /// of CONDSTORE/plain SELECT on this cycle.
     pub qresync_folders: usize,
@@ -6028,6 +6320,18 @@ fn sync_with_client_auth_view<T: Transport>(
     let result = (|| -> MailResult<()> {
         auth.authenticate_imap(client, &config.username)?;
         let mut remote_folders = client.list_folders()?;
+        // Duplicate LIST entries (hostile or buggy server) must
+        // not sync one mailbox twice in a cycle.
+        let mut seen_names: Vec<String> = Vec::new();
+        remote_folders.retain(|f| {
+            let key = f.name.to_ascii_lowercase();
+            if seen_names.contains(&key) {
+                false
+            } else {
+                seen_names.push(key);
+                true
+            }
+        });
         report.folders_seen = remote_folders.len();
         for remote in &remote_folders {
             let exists = store
@@ -6077,6 +6381,23 @@ fn sync_with_client_auth_view<T: Transport>(
         }
         // Inbox first so a partial failure still lands new mail.
         remote_folders.sort_by_key(|f| if f.kind == FolderKind::Inbox { 0 } else { 1 });
+        // Vanishing mailboxes: a previously synced folder the
+        // server no longer lists. Keep every local copy and
+        // the sync state (a partial/hostile LIST must not wipe
+        // mail); report the names. Pending operations naming
+        // such a folder keep failing honestly as pending, and
+        // a later LIST that lists it again resumes sync.
+        report.vanished_folders = store
+            .folder_sync
+            .iter()
+            .filter(|f| f.account_id == account_id)
+            .filter(|f| {
+                !remote_folders
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&f.remote_folder))
+            })
+            .map(|f| f.remote_folder.clone())
+            .collect();
         // Push pending local moves/trash before importing, so
         // the server copy leaves its old folder first and the
         // import below cannot resurrect it there as a
@@ -6767,9 +7088,13 @@ pub fn push_pending_server_changes_with_client<T: Transport>(
                             if let Some(entry) = chunk.iter().find(|e| e.uid == *uid) {
                                 if let Some(msg) = store.message_mut(&entry.change.message_id) {
                                     if modified.contains(uid) {
-                                        msg.flags = *flags;
-                                    }
-                                    if new_modseq.is_some() {
+                                        // Adopt server state, but
+                                        // never roll modseq/flags
+                                        // back on a stale record.
+                                        apply_server_flags(msg, *flags, *new_modseq);
+                                    } else if new_modseq
+                                        .is_some_and(|new| msg.modseq.is_none_or(|old| new > old))
+                                    {
                                         msg.modseq = *new_modseq;
                                     }
                                 }
@@ -7050,12 +7375,25 @@ fn sync_one_folder<T: Transport>(
     // UIDVALIDITY changed since the labels were written (or a
     // legacy store has labels from another validity): strip the
     // stale labels so UIDs are never trusted across validities.
+    // This covers copies filed into other local folders too
+    // (a pending offline move): leaving their stale label in
+    // place would make the move push fail on validity mismatch
+    // forever and the import guard block the server copy
+    // forever. Stripped copies are re-matched by Message-ID in
+    // the import below and re-labelled under the new validity,
+    // so the pending move can then proceed against the new
+    // UID. Their per-message modseq belongs to the old validity
+    // epoch and is cleared with the label.
+    let validity_changed = matches!(
+        (prior.as_ref().and_then(|f| f.uid_validity), info.uid_validity),
+        (Some(before), Some(now)) if before != now
+    );
+    let mut stripped_ids: Vec<String> = Vec::new();
     if !validity.is_empty() {
-        let mut stripped = false;
         for msg in store
             .messages
             .iter_mut()
-            .filter(|m| m.account_id == account_id && m.folder_id == local_id)
+            .filter(|m| m.account_id == account_id)
         {
             let before = msg.labels.len();
             msg.labels
@@ -7063,9 +7401,12 @@ fn sync_one_folder<T: Transport>(
                     Some((label_validity, _)) => label_validity == validity,
                     None => true,
                 });
-            stripped |= msg.labels.len() != before;
+            if msg.labels.len() != before {
+                msg.modseq = None;
+                stripped_ids.push(msg.id.clone());
+            }
         }
-        if stripped {
+        if validity_changed || !stripped_ids.is_empty() {
             report.validity_changed_folders += 1;
         }
     }
@@ -7082,6 +7423,9 @@ fn sync_one_folder<T: Transport>(
         }
     }
     let mut uids = client.search(&ImapSearch::default())?;
+    // UID 0 is never a real message (RFC 3501 nz-number); a
+    // hostile/buggy SEARCH must not create a label for it.
+    uids.retain(|uid| *uid > 0);
     uids.sort_unstable();
     uids.dedup();
     let server_uids: std::collections::HashSet<u64> = uids.iter().copied().collect();
@@ -7089,17 +7433,33 @@ fn sync_one_folder<T: Transport>(
     let window: Vec<u64> = uids[take_from..].to_vec();
 
     // Known local copies by UID (labels for this folder only).
-    let mut known: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-    for (pos, msg) in store.messages.iter().enumerate() {
-        if msg.account_id != account_id || msg.folder_id != local_id {
-            continue;
-        }
-        for label in &msg.labels {
-            if let Some((_, uid)) = parse_imap_label(label, remote) {
-                known.insert(uid, pos);
+    // Duplicate local copies of one UID (duplicate delivery,
+    // a restored backup) are all tracked: expunge/flag
+    // reconciliation that only saw one copy would leave the
+    // other resurrecting deleted mail forever.
+    fn build_known(
+        store: &MailStore,
+        account_id: &str,
+        local_id: &str,
+        remote: &RemoteFolder,
+    ) -> std::collections::HashMap<u64, Vec<usize>> {
+        let mut known: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (pos, msg) in store.messages.iter().enumerate() {
+            if msg.account_id != account_id || msg.folder_id != local_id {
+                continue;
+            }
+            for label in &msg.labels {
+                if let Some((_, uid)) = parse_imap_label(label, remote) {
+                    if uid > 0 {
+                        known.entry(uid).or_default().push(pos);
+                    }
+                }
             }
         }
+        known
     }
+    let mut known = build_known(store, account_id, local_id, remote);
 
     // QRESYNC VANISHED (EARLIER): remove those local copies by
     // stable UID now; the SEARCH reconciliation below then
@@ -7111,34 +7471,25 @@ fn sync_one_folder<T: Transport>(
                 .vanished_earlier
                 .iter()
                 .filter_map(|uid| known.get(uid))
+                .flatten()
                 .map(|pos| store.messages[*pos].id.clone())
                 .collect();
             if !gone.is_empty() {
                 let before = store.messages.len();
                 store.messages.retain(|m| !gone.contains(&m.id));
                 report.removed += before - store.messages.len();
-                known.clear();
-                for (pos, msg) in store.messages.iter().enumerate() {
-                    if msg.account_id != account_id || msg.folder_id != local_id {
-                        continue;
-                    }
-                    for label in &msg.labels {
-                        if let Some((_, uid)) = parse_imap_label(label, remote) {
-                            known.insert(uid, pos);
-                        }
-                    }
-                }
+                known = build_known(store, account_id, local_id, remote);
             }
         }
         // QRESYNC flag FETCH records are the flag refresh for
         // this cycle (see the skip below).
         for (uid, flags, modseq) in &selected.flag_changes {
-            if let Some(pos) = known.get(uid) {
-                if modseq.is_some() {
-                    store.messages[*pos].modseq = *modseq;
+            if let Some(positions) = known.get(uid) {
+                let mut changed = false;
+                for pos in positions {
+                    changed |= apply_server_flags(&mut store.messages[*pos], *flags, *modseq);
                 }
-                if store.messages[*pos].flags != *flags {
-                    store.messages[*pos].flags = *flags;
+                if changed {
                     report.flags_refreshed += 1;
                 }
             }
@@ -7151,24 +7502,14 @@ fn sync_one_folder<T: Transport>(
     let vanished: std::collections::HashSet<String> = known
         .iter()
         .filter(|(uid, _)| !server_uids.contains(uid))
-        .map(|(_, pos)| store.messages[*pos].id.clone())
+        .flat_map(|(_, positions)| positions.iter())
+        .map(|pos| store.messages[*pos].id.clone())
         .collect();
     if !vanished.is_empty() {
         let before = store.messages.len();
         store.messages.retain(|m| !vanished.contains(&m.id));
         report.removed += before - store.messages.len();
-        // Rebuild the index map after removal.
-        known.clear();
-        for (pos, msg) in store.messages.iter().enumerate() {
-            if msg.account_id != account_id || msg.folder_id != local_id {
-                continue;
-            }
-            for label in &msg.labels {
-                if let Some((_, uid)) = parse_imap_label(label, remote) {
-                    known.insert(uid, pos);
-                }
-            }
-        }
+        known = build_known(store, account_id, local_id, remote);
     }
 
     let existing_window: Vec<u64> = window
@@ -7195,12 +7536,16 @@ fn sync_one_folder<T: Transport>(
                 match client.fetch_changed_since(&uid_set, modseq) {
                     Ok(changed) => {
                         for (uid, flags, modseq) in changed {
-                            if let Some(pos) = known.get(&uid) {
-                                if modseq.is_some() {
-                                    store.messages[*pos].modseq = modseq;
+                            if let Some(positions) = known.get(&uid) {
+                                let mut any = false;
+                                for pos in positions {
+                                    any |= apply_server_flags(
+                                        &mut store.messages[*pos],
+                                        flags,
+                                        modseq,
+                                    );
                                 }
-                                if store.messages[*pos].flags != flags {
-                                    store.messages[*pos].flags = flags;
+                                if any {
                                     report.flags_refreshed += 1;
                                 }
                             }
@@ -7215,6 +7560,17 @@ fn sync_one_folder<T: Transport>(
             _ => false,
         };
         if !condstore_done {
+            // UID reuse inside one validity (hostile/buggy
+            // server reassigning a UID to a different message):
+            // the header Message-ID no longer matches the local
+            // copy, so that copy is gone from the server in
+            // every sense that matters. Remove it and let the
+            // import below fetch the message now holding the
+            // UID, instead of showing the old body forever.
+            // (The CONDSTORE/QRESYNC paths carry no Message-ID,
+            // so reuse there is only caught on a header cycle;
+            // see GAPS.md.)
+            let mut reused: Vec<u64> = Vec::new();
             for chunk in existing_window.chunks(50) {
                 let uid_set = chunk
                     .iter()
@@ -7224,18 +7580,47 @@ fn sync_one_folder<T: Transport>(
                 if let Ok(headers) = client.fetch_headers(&uid_set) {
                     for header in headers {
                         if let Some(uid) = header.uid {
-                            if let Some(pos) = known.get(&uid) {
-                                if header.modseq.is_some() {
-                                    store.messages[*pos].modseq = header.modseq;
+                            if let Some(positions) = known.get(&uid) {
+                                let mismatch =
+                                    header.parsed.message_id.as_deref().is_some_and(|mid| {
+                                        positions.iter().all(|pos| {
+                                            store.messages[*pos]
+                                                .message_id_header
+                                                .as_deref()
+                                                .is_some_and(|held| held != mid)
+                                        })
+                                    });
+                                if mismatch {
+                                    reused.push(uid);
+                                    continue;
                                 }
-                                if store.messages[*pos].flags != header.flags {
-                                    store.messages[*pos].flags = header.flags;
+                                let mut any = false;
+                                for pos in positions {
+                                    any |= apply_server_flags(
+                                        &mut store.messages[*pos],
+                                        header.flags,
+                                        header.modseq,
+                                    );
+                                }
+                                if any {
                                     report.flags_refreshed += 1;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !reused.is_empty() {
+                let gone: std::collections::HashSet<String> = reused
+                    .iter()
+                    .filter_map(|uid| known.get(uid))
+                    .flatten()
+                    .map(|pos| store.messages[*pos].id.clone())
+                    .collect();
+                let before = store.messages.len();
+                store.messages.retain(|m| !gone.contains(&m.id));
+                report.removed += before - store.messages.len();
+                known = build_known(store, account_id, local_id, remote);
             }
         }
     }
@@ -7279,9 +7664,27 @@ fn sync_one_folder<T: Transport>(
                 if !store.messages[pos].labels.contains(&label) {
                     store.messages[pos].labels.push(label);
                 }
-                store.messages[pos].flags = flags;
-                if message.modseq.is_some() {
-                    store.messages[pos].modseq = message.modseq;
+                apply_server_flags(&mut store.messages[pos], flags, message.modseq);
+                report.already_present += 1;
+                continue;
+            }
+            // Cross-folder re-match after a UIDVALIDITY change:
+            // the copy was filed locally (pending offline move)
+            // and its stale label was stripped above. Attach
+            // the new-validity label to that filed copy instead
+            // of importing a duplicate here; the move push next
+            // cycle then acts on the new UID. Only copies
+            // stripped this cycle qualify, so a legitimately
+            // separate copy of the same Message-ID in another
+            // folder is never stolen.
+            if let Some(pos) = store.messages.iter().position(|m| {
+                m.account_id == account_id
+                    && m.folder_id != local_id
+                    && stripped_ids.contains(&m.id)
+                    && m.message_id_header.as_deref() == Some(mid.as_str())
+            }) {
+                if !store.messages[pos].labels.contains(&label) {
+                    store.messages[pos].labels.push(label);
                 }
                 report.already_present += 1;
                 continue;
@@ -7326,13 +7729,28 @@ fn sync_one_folder<T: Transport>(
             .or(prior.as_ref().and_then(|p| p.uid_validity)),
         // [NOMODSEQ] clears any stale stored modseq: keeping it
         // would send a meaningless CHANGEDSINCE/QRESYNC token
-        // next cycle. A plain SELECT that reported nothing
-        // keeps the prior value.
+        // next cycle. A UIDVALIDITY change starts a new modseq
+        // epoch: the prior value must not be carried into it
+        // (QRESYNC with the new validity and an old-epoch
+        // modseq could skip real changes), so only a value the
+        // server reported this cycle is stored. Within one
+        // validity the stored value never regresses: a lower
+        // HIGHESTMODSEQ is stale/hostile, and keeping the
+        // higher value only ever asks for fewer changes than
+        // the server already confirmed. A plain SELECT that
+        // reported nothing keeps the prior value.
         highest_modseq: if info.nomodseq {
             None
-        } else {
+        } else if validity_changed {
             info.highest_modseq
-                .or(prior.as_ref().and_then(|p| p.highest_modseq))
+        } else {
+            match (
+                info.highest_modseq,
+                prior.as_ref().and_then(|p| p.highest_modseq),
+            ) {
+                (Some(now), Some(before)) => Some(now.max(before)),
+                (now, before) => now.or(before),
+            }
         },
         last_uid: uids.last().copied().unwrap_or(0),
     };
@@ -10407,13 +10825,22 @@ mod tests {
                     }
                     send(w, &format!("{tag} OK fetch done\r\n"));
                 } else if upper.contains("UID FETCH") && upper.contains("HEADER.FIELDS") {
-                    // Batched header fetch: report flags per UID.
+                    // Batched header fetch: report flags per UID,
+                    // with the Message-ID that UID was imported
+                    // under (a real server does not change it).
                     for uid in &snapshot.uids {
                         let flags = if snapshot.seen_uid == Some(*uid) {
                             "(\\Seen)"
                         } else {
                             "()"
                         };
+                        let header = format!(
+                            "From: Maya Chen <maya@example.com>\r\n\
+                             To: demo@crabby.local\r\n\
+                             Subject: Message {uid}\r\n\
+                             Date: Tue, 15 Dec 2026 10:00:00 +0000\r\n\
+                             Message-ID: <msg-{uid}@example.com>\r\n"
+                        );
                         send(
                             w,
                             &format!(
@@ -10421,10 +10848,10 @@ mod tests {
                                  BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID \
                                  IN-REPLY-TO REFERENCES)] {{{}}}\r\n",
                                 FULL_MSG.len(),
-                                HEADER_BLOCK.len()
+                                header.len()
                             ),
                         );
-                        send(w, HEADER_BLOCK);
+                        send(w, &header);
                         send(w, ")\r\n");
                     }
                     send(w, &format!("{tag} OK fetch done\r\n"));
@@ -10728,6 +11155,329 @@ mod tests {
         assert!(msgs
             .iter()
             .all(|m| !m.labels.iter().any(|l| l.starts_with("imap:777:"))));
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mailbox_events_never_act_on_another_folders_uid_or_stale_modseq() {
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&account, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let trash = store
+            .system_folder(&account, FolderKind::Trash)
+            .unwrap()
+            .id
+            .clone();
+        // Filed locally into Trash, still carrying its Inbox
+        // sync label (pending offline move), UID 42.
+        let filed_id = {
+            let msg = store
+                .messages
+                .iter_mut()
+                .find(|m| m.folder_id == inbox)
+                .unwrap();
+            msg.folder_id = trash.clone();
+            msg.labels = vec!["imap:777:42".into()];
+            msg.modseq = Some(901);
+            msg.flags = Flags {
+                read: true,
+                ..Flags::default()
+            };
+            msg.id.clone()
+        };
+        // Trash events for UID 42 (a different mailbox's UID 42)
+        // must neither reflag nor delete the filed copy.
+        let report = apply_mailbox_events(
+            &mut store,
+            &account,
+            &trash,
+            &[
+                MailboxEvent::FlagsChanged {
+                    seq: 1,
+                    uid: Some(42),
+                    flags: Flags::default(),
+                    modseq: Some(999),
+                },
+                MailboxEvent::Vanished {
+                    uid_set: "42".into(),
+                    earlier: false,
+                },
+            ],
+        );
+        assert_eq!(report.flags_updated, 0);
+        assert_eq!(report.removed, 0);
+        assert!(report.needs_resync, "ambiguous identity asks for resync");
+        let kept = store.message(&filed_id).unwrap();
+        assert!(kept.flags.read, "flags untouched by another folder");
+        assert_eq!(kept.modseq, Some(901));
+
+        // In its own folder, a stale (lower modseq) and an
+        // equal-modseq conflicting record are both ignored; a
+        // newer record applies.
+        store.message_mut(&filed_id).unwrap().folder_id = inbox.clone();
+        for (modseq, read) in [(900, false), (901, false)] {
+            apply_mailbox_events(
+                &mut store,
+                &account,
+                &inbox,
+                &[MailboxEvent::FlagsChanged {
+                    seq: 1,
+                    uid: Some(42),
+                    flags: Flags {
+                        read,
+                        flagged: true,
+                        ..Flags::default()
+                    },
+                    modseq: Some(modseq),
+                }],
+            );
+            let kept = store.message(&filed_id).unwrap();
+            assert!(kept.flags.read && !kept.flags.flagged, "modseq {modseq}");
+            assert_eq!(kept.modseq, Some(901));
+        }
+        apply_mailbox_events(
+            &mut store,
+            &account,
+            &inbox,
+            &[MailboxEvent::FlagsChanged {
+                seq: 1,
+                uid: Some(42),
+                flags: Flags {
+                    flagged: true,
+                    ..Flags::default()
+                },
+                modseq: Some(902),
+            }],
+        );
+        let kept = store.message(&filed_id).unwrap();
+        assert!(!kept.flags.read && kept.flags.flagged);
+        assert_eq!(kept.modseq, Some(902));
+    }
+
+    #[test]
+    fn uidvalidity_change_unblocks_pending_move_without_duplicate() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // Offline: file Message 1 into Trash (pending move).
+        let trash = store
+            .system_folder(&acc, FolderKind::Trash)
+            .unwrap()
+            .id
+            .clone();
+        let filed_id = store
+            .messages
+            .iter()
+            .find(|m| m.subject == "Message 1")
+            .unwrap()
+            .id
+            .clone();
+        store.message_mut(&filed_id).unwrap().folder_id = trash.clone();
+        // Server rebuilds the mailbox: new validity, new (lower)
+        // modseq epoch, same messages/UIDs.
+        {
+            let mut s = state.lock().unwrap();
+            s.uid_validity = 888;
+            s.modseq = 5;
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.validity_changed_folders, 1);
+        assert_eq!(report.imported, 0, "filed copy re-matched, no duplicate");
+        assert_eq!(report.removed, 0);
+        assert_eq!(store.messages.len(), 2);
+        let filed = store.message(&filed_id).unwrap();
+        assert_eq!(filed.folder_id, trash, "still filed where the user put it");
+        assert!(
+            filed.labels.iter().any(|l| l == "imap:888:1"),
+            "re-labelled under the new validity: {:?}",
+            filed.labels
+        );
+        assert_eq!(filed.modseq, None, "old-epoch modseq cleared");
+        // New modseq epoch stored as reported, not maxed with
+        // the old epoch's higher value.
+        assert_eq!(store.folder_sync[0].highest_modseq, Some(5));
+        assert_eq!(store.folder_sync[0].uid_validity, Some(888));
+        // The pending move now names the new identity, so the
+        // next push can proceed instead of failing forever.
+        let remote = vec![
+            RemoteFolder {
+                name: "INBOX".into(),
+                delimiter: None,
+                attributes: Vec::new(),
+                kind: FolderKind::Inbox,
+                status: None,
+            },
+            RemoteFolder {
+                name: "Trash".into(),
+                delimiter: None,
+                attributes: Vec::new(),
+                kind: FolderKind::Trash,
+                status: None,
+            },
+        ];
+        let pending = pending_moves(&store, &acc, &remote);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].source_uid_validity, Some(888));
+        assert_eq!(pending[0].source_uid, 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_local_copies_all_reconcile_on_expunge() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // Duplicate delivery / restored backup: a second local
+        // copy of UID 1 under a different local id.
+        let mut dup = store
+            .messages
+            .iter()
+            .find(|m| m.subject == "Message 1")
+            .unwrap()
+            .clone();
+        dup.id = "duplicate-copy".into();
+        store.messages.push(dup);
+        assert_eq!(store.messages.len(), 3);
+        // Another client expunges UID 1; HIGHESTMODSEQ also
+        // regresses (stale/hostile) and must not be stored.
+        {
+            let mut s = state.lock().unwrap();
+            s.uids = vec![2];
+            s.modseq = 3;
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.removed, 2, "both copies of UID 1 reconciled");
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.messages[0].subject, "Message 2");
+        assert_eq!(
+            store.folder_sync[0].highest_modseq,
+            Some(10),
+            "modseq never regresses within one validity"
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn vanished_mailbox_is_reported_and_local_mail_kept() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state));
+        let (mut store, acc) = incremental_store();
+        // Previously synced Projects folder with local mail;
+        // the mock LIST no longer lists it.
+        let projects = store.add_custom_folder(&acc, "Projects", None).unwrap();
+        store.folder_sync.push(crate::FolderSyncState {
+            account_id: acc.clone(),
+            remote_folder: "Projects".into(),
+            uid_validity: Some(555),
+            highest_modseq: Some(9),
+            last_uid: 7,
+        });
+        let mut kept = crate::parse_mime_message(
+            "From: Maya <maya@example.com>\r\nSubject: Kept\r\n\r\nbody\r\n",
+        )
+        .into_message(&acc, &projects, 1_700_000_000);
+        kept.labels = vec!["imap:projects:555:7".into()];
+        let kept_id = store.add_message(kept);
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.vanished_folders, vec!["Projects".to_string()]);
+        assert!(store.message(&kept_id).is_some(), "local mail kept");
+        assert!(
+            store
+                .folder_sync
+                .iter()
+                .any(|f| f.remote_folder == "Projects"),
+            "sync state kept for a later re-listing"
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn uid_reuse_inside_validity_replaces_local_copy_on_header_cycle() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+            qresync: false,
+            enable_fails: false,
+            vanished: Vec::new(),
+            nomodseq: false,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // The server reassigned UID 1 to a different message:
+        // from the client's view the held copy's Message-ID no
+        // longer matches the header now reported for UID 1.
+        // Clear the stored modseq so this cycle takes the
+        // batched-header path that can see Message-IDs.
+        let old_id = store
+            .messages
+            .iter()
+            .find(|m| m.subject == "Message 1")
+            .unwrap()
+            .id
+            .clone();
+        store.message_mut(&old_id).unwrap().message_id_header = Some("replaced@example.com".into());
+        store.folder_sync[0].highest_modseq = None;
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.removed, 1, "reused UID's old copy removed");
+        assert_eq!(report.imported, 1, "message now holding UID 1 imported");
+        assert!(store.message(&old_id).is_none());
+        assert!(store
+            .messages
+            .iter()
+            .any(|m| m.message_id_header.as_deref() == Some("msg-1@example.com")));
+        assert_eq!(store.messages.len(), 2);
         client.logout().unwrap();
         server.join().unwrap();
     }
@@ -11664,6 +12414,10 @@ mod tests {
             "maya@example.com",
             "dörte@sörensen.example.com",
             "first.last+tag@sub.example.co.uk",
+            "\"maya\"@example.com",
+            "\"a b\"@example.com",
+            "maya@[127.0.0.1]",
+            "maya@[IPv6:2001:db8::1]",
         ] {
             assert!(is_valid_smtp_address(ok), "{ok}");
         }
@@ -11677,8 +12431,6 @@ mod tests {
             "maya@example",
             "ma ya@example.com",
             "maya@exam ple.com",
-            "\"maya\"@example.com",
-            "maya@[127.0.0.1]",
         ] {
             assert!(!is_valid_smtp_address(bad), "{bad}");
         }
@@ -13331,5 +14083,155 @@ mod tests {
         assert!(client.get_quota_root("INBOX").is_err());
         let _ = client.logout();
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod chief0025_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_untagged_event_exact_grammar() {
+        assert_eq!(parse_untagged_event("* BYEXYZ going away"), None);
+        assert_eq!(parse_untagged_event("* VANISHED(EARLIER) 41"), None);
+        assert_eq!(parse_untagged_event("* 0 EXPUNGE"), None);
+        assert_eq!(parse_untagged_event("* 1 EXISTS trailing"), None);
+        assert_eq!(parse_untagged_event("* 01 EXISTS"), None);
+        assert_eq!(parse_untagged_event("* +1 EXISTS"), None);
+        assert_eq!(
+            parse_untagged_event("* 0 EXISTS"),
+            Some(MailboxEvent::Exists { count: 0 })
+        );
+        // UID values are exact nz-numbers: no trim-repair of
+        // glued junk, no leading zero, no duplicate last-wins.
+        for bad in [
+            "* 2 FETCH (UID 42abc FLAGS (\\Seen))",
+            "* 2 FETCH (UID abc42 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 042 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 0 FLAGS (\\Seen))",
+            "* 2 FETCH (UID 42 UID 43 FLAGS (\\Seen))",
+        ] {
+            assert_eq!(parse_untagged_event(bad), None, "{bad}");
+        }
+        // Malformed MODSEQ vouches for no modseq; the exact
+        // UID/FLAGS update still applies.
+        for bare in [
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (0))",
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (07))",
+            "* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ 7)",
+        ] {
+            match parse_untagged_event(bare) {
+                Some(MailboxEvent::FlagsChanged { uid, modseq, .. }) => {
+                    assert_eq!(uid, Some(42), "{bare}");
+                    assert_eq!(modseq, None, "{bare}");
+                }
+                other => panic!("expected FlagsChanged for {bare}, got {other:?}"),
+            }
+        }
+        match parse_untagged_event("* 2 FETCH (UID 42 FLAGS (\\Seen) MODSEQ (7))") {
+            Some(MailboxEvent::FlagsChanged {
+                uid, modseq, flags, ..
+            }) => {
+                assert_eq!(uid, Some(42));
+                assert_eq!(modseq, Some(7));
+                assert!(flags.read);
+            }
+            other => panic!("expected FlagsChanged, got {other:?}"),
+        }
+        // NBSP is not an IMAP flag separator.
+        assert!(!parse_imap_flags("\\Seen\u{a0}\\Flagged").read);
+    }
+
+    #[test]
+    fn chief0025_uid_set_exact_and_max() {
+        assert_eq!(parse_uid_set("0"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("01"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("+1"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set(" 1"), Vec::<u64>::new());
+        assert_eq!(parse_uid_set("1, 2"), vec![1]);
+        assert_eq!(parse_uid_set("0:2"), Vec::<u64>::new());
+        assert_eq!(
+            parse_uid_set("18446744073709551615:18446744073709551615"),
+            vec![u64::MAX]
+        );
+        assert_eq!(parse_uid_set("41:43,45"), vec![41, 42, 43, 45]);
+        assert!(parse_uid_set("1:999999999").len() <= 100_000);
+    }
+
+    #[test]
+    fn chief0025_response_codes_exact() {
+        // Lookalike code names, zero/oversized nz-numbers, extra
+        // fields and a missing closing bracket vouch for nothing.
+        for bad in [
+            "tag OK [APPENDUIDX 10 42] done",
+            "tag OK [APPENDUID 0 42] done",
+            "tag OK [APPENDUID 10 0] done",
+            "tag OK [APPENDUID 10 42 43] done",
+            "tag OK [APPENDUID 10 42 done",
+            "tag OK [APPENDUID 4294967296 42] done",
+        ] {
+            assert_eq!(parse_appenduid(bad), AppendResult::default(), "{bad}");
+        }
+        assert_eq!(
+            parse_appenduid("tag OK [APPENDUID 10 42] done"),
+            AppendResult {
+                uid_validity: Some(10),
+                uid: Some(42)
+            }
+        );
+        for bad in [
+            "tag OK [COPYUIDX 10 1 2] done",
+            "tag OK [COPYUID 0 1 2] done",
+            "tag OK [COPYUID 10 1 2 3] done",
+            "tag OK [COPYUID 10 1 2 done",
+        ] {
+            assert_eq!(parse_copyuid(bad), MoveResult::default(), "{bad}");
+        }
+        assert_eq!(
+            parse_copyuid("tag OK [COPYUID 10 1 2] done").dest_uids,
+            vec![2]
+        );
+        // Bracket numbers need a real key boundary and an exact
+        // value terminator; a later stray number is not the value.
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITYX 10] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY abc 10] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 10abc] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 0] x", "UIDVALIDITY"),
+            None
+        );
+        assert_eq!(
+            bracket_number("* OK [UIDVALIDITY 10] x", "UIDVALIDITY"),
+            Some(10)
+        );
+        assert_eq!(
+            bracket_number("* 2 FETCH (RFC822.SIZE 0)", "RFC822.SIZE"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn chief0025_enhanced_code_exact() {
+        assert_eq!(parse_enhanced_code(250, "+2.0.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "02.0.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "2.00.0 queued"), None);
+        assert_eq!(parse_enhanced_code(250, "2.0.0\u{a0}queued"), None);
+        assert_eq!(
+            parse_enhanced_code(250, "2.0.0 queued").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            parse_enhanced_code(550, "5.7.26").as_deref(),
+            Some("5.7.26")
+        );
     }
 }

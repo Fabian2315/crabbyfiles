@@ -271,8 +271,45 @@ pub fn is_tga(data: &[u8]) -> bool {
     if !depth_ok || alpha_bits > 8 {
         return false;
     }
-    if hd.cmap_type == 1 && hd.cmap_len == 0 {
+    // Alpha bits must match the storage: 32bpp carries an
+    // alpha byte (0 or 8 declared), grayscale 16bpp is
+    // gray8+alpha8, truecolor 16bpp at most the top bit,
+    // everything else none. A descriptor claiming 8 alpha
+    // bits in a 24bpp file is forged geometry.
+    let alpha_ok = match (hd.img_type, hd.depth) {
+        // Colormapped: alpha lives in the map entry, so the
+        // descriptor count follows the entry depth (32-bit
+        // entry = 8 alpha bits, 16-bit = 1), not the index
+        // depth. Keying on the index made a transparent
+        // entry both undeclareable and unreadable.
+        (1 | 9, _) => match hd.cmap_depth {
+            32 => matches!(alpha_bits, 0 | 8),
+            15 | 16 => alpha_bits <= 1,
+            _ => alpha_bits == 0,
+        },
+        (3 | 11, 16) => matches!(alpha_bits, 0 | 8),
+        (_, 32) => matches!(alpha_bits, 0 | 8),
+        (_, 16) => alpha_bits <= 1,
+        _ => alpha_bits == 0,
+    };
+    if !alpha_ok {
         return false;
+    }
+    if hd.cmap_type == 1 {
+        // The colormap fields must be a real colormap for
+        // every image type, not just colormapped ones: a
+        // truecolor file carrying a map with a forged entry
+        // depth fed short entries to the 32bpp pixel reader
+        // and panicked. Start+length must fit the index
+        // space the pixel depth can address.
+        if hd.cmap_len == 0
+            || !matches!(hd.cmap_depth, 15 | 16 | 24 | 32)
+            || hd.cmap_start as u32 + hd.cmap_len as u32 > (1u32 << hd.depth.min(16))
+        {
+            return false;
+        }
+    } else if hd.cmap_start != 0 || hd.cmap_len != 0 || hd.cmap_depth != 0 {
+        return false; // no map: the map fields are defined zero
     }
     // Pixel data must at least start inside the file.
     let cmap_bytes = if hd.cmap_type == 1 {
@@ -330,7 +367,14 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
             let raw = data
                 .get(pos + i * entry..pos + (i + 1) * entry)
                 .ok_or("TGA: truncated colormap")?;
-            cmap.push(tga_pixel(raw, hd.cmap_depth, 8));
+            // Map-entry alpha is honoured whether or not the
+            // descriptor restates it.
+            let cmap_alpha = match hd.cmap_depth {
+                32 => 8,
+                15 | 16 => 1,
+                _ => 0,
+            };
+            cmap.push(tga_pixel(raw, hd.cmap_depth, cmap_alpha));
         }
         pos += hd.cmap_len as usize * entry;
     }
@@ -364,7 +408,15 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
                 .copied()
                 .ok_or_else(|| "TGA: colormap index out of range".into())
         } else if matches!(hd.img_type, 3 | 11) && hd.depth == 16 {
-            Ok(argb(raw[1], raw[0], raw[0], raw[0]))
+            // Alpha byte counts only when the descriptor
+            // declares it, as for truecolor: writers that
+            // zero the descriptor rendered invisible.
+            let a = if hd.descriptor & 0x0F > 0 {
+                raw[1]
+            } else {
+                255
+            };
+            Ok(argb(a, raw[0], raw[0], raw[0]))
         } else {
             Ok(tga_pixel(raw, hd.depth, hd.descriptor & 0x0F))
         }
@@ -377,6 +429,12 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
             let count = (packet & 0x7F) as usize + 1;
             if count > n - stored.len() {
                 return Err("TGA: RLE packet overruns the image".into());
+            }
+            if stored.len() % w as usize + count > w as usize {
+                // Packets do not cross scanlines (our encoder
+                // never emits one); per-row readers would
+                // resync and show a different picture.
+                return Err("TGA: RLE packet crosses a scanline".into());
             }
             if packet & 0x80 != 0 {
                 let px = read_px(data, pos)?;
@@ -405,6 +463,73 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
             && data[data.len() - 1] == 0;
         if !footer_ok {
             return Err("TGA: trailing bytes after pixel data".into());
+        }
+        // The footer points at the extension/developer areas
+        // between pixel data and footer. Bytes there that no
+        // offset accounts for are appended junk smuggled
+        // under a valid-looking footer.
+        let footer_at = data.len() - 26;
+        let ext_off =
+            u32::from_le_bytes(data[footer_at..footer_at + 4].try_into().unwrap()) as usize;
+        let dev_off =
+            u32::from_le_bytes(data[footer_at + 4..footer_at + 8].try_into().unwrap()) as usize;
+        for (name, off) in [("extension", ext_off), ("developer", dev_off)] {
+            if off != 0 && (off < pos || off >= footer_at) {
+                return Err(format!(
+                    "TGA: footer {name} offset {off} outside the trailing area"
+                ));
+            }
+        }
+        // The areas the footer points to must account for
+        // every byte between pixel data and footer: an offset
+        // pointing at the last junk byte accounted for
+        // nothing and smuggled the rest. Extension area size
+        // is its first u16 (495 in TGA 2.0); the developer
+        // directory is a u16 count plus 10-byte entries whose
+        // data ranges are accounted too.
+        let mut areas: Vec<(usize, usize)> = Vec::new();
+        if ext_off != 0 {
+            let size = data
+                .get(ext_off..ext_off + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .ok_or("TGA: truncated extension area")?;
+            if size != 495 {
+                // Fixed-size area: a larger declared size
+                // accounted for arbitrary junk bytes under a
+                // valid-looking footer.
+                return Err("TGA: extension area is not the TGA 2.0 495-byte layout".into());
+            }
+            areas.push((ext_off, ext_off + size));
+        }
+        if dev_off != 0 {
+            let count = data
+                .get(dev_off..dev_off + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .ok_or("TGA: truncated developer directory")?;
+            let dir_end = dev_off + 2 + count * 10;
+            if dir_end > footer_at {
+                return Err("TGA: developer directory overruns the footer".into());
+            }
+            areas.push((dev_off, dir_end));
+            for i in 0..count {
+                let at = dev_off + 2 + i * 10;
+                let off = u32::from_le_bytes(data[at + 2..at + 6].try_into().unwrap()) as usize;
+                let size = u32::from_le_bytes(data[at + 6..at + 10].try_into().unwrap()) as usize;
+                if off != 0 || size != 0 {
+                    areas.push((off, off + size));
+                }
+            }
+        }
+        areas.sort_unstable();
+        let mut cursor = pos;
+        for (start, stop) in areas {
+            if start != cursor || stop > footer_at || stop < start {
+                return Err("TGA: unaccounted bytes before the TGA footer".into());
+            }
+            cursor = stop;
+        }
+        if cursor != footer_at {
+            return Err("TGA: unaccounted bytes before the TGA footer".into());
         }
     }
     // Origin bits: bit5 top/bottom, bit4 right/left.
@@ -445,7 +570,14 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
     }
     // Pick the largest entry (0 byte = 256), preferring more
     // bits per pixel on ties.
-    let mut best: Option<(u32, u16, usize, usize, u32, u32)> = None; // area, bpp, offset, len, w, h
+    let dir_end = 6 + count * 16;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    // (area, bpp, offset, len, w, h, selection depth) per
+    // entry: every entry is validated below, not just the
+    // largest. Selection depth is the entry's real depth;
+    // for CUR the directory field is hotspot-Y, and
+    // maximising it chose a 1bpp entry over a 32bpp one.
+    let mut entries: Vec<(u32, u16, usize, usize, u32, u32, u16)> = Vec::new();
     for i in 0..count {
         let e = 6 + i * 16;
         let entry = data.get(e..e + 16).ok_or("ICO: truncated directory")?;
@@ -454,17 +586,162 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
         let bpp = u16::from_le_bytes([entry[6], entry[7]]);
         let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
         let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        // Every directory entry describes this file, not
+        // just the largest: an entry pointing past EOF
+        // was skipped and the icon reported clean.
         if offset.checked_add(len).is_none_or(|end| end > data.len()) || len == 0 {
-            continue;
+            return Err(format!("ICO: entry {i} data is outside the file"));
         }
-        let cand = (w * h, bpp, offset, len, w, h);
-        if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
-            best = Some(cand);
+        if data[2] == 2 {
+            // CUR: planes/bpp fields are the hotspot, which
+            // must land inside the cursor it belongs to.
+            let (hot_x, hot_y) = (u16::from_le_bytes([entry[4], entry[5]]) as u32, bpp as u32);
+            if hot_x >= w || hot_y >= h {
+                return Err(format!(
+                    "CUR: entry {i} hotspot ({hot_x},{hot_y}) outside {w}x{h}"
+                ));
+            }
+        } else {
+            // ICO: colour-count byte must agree with the
+            // depth (0 means 256), planes is 0 or 1.
+            let planes = u16::from_le_bytes([entry[4], entry[5]]);
+            if planes > 1 {
+                return Err(format!("ICO: entry {i} planes {planes} is not 0 or 1"));
+            }
+            let colors = entry[2] as u32;
+            if !matches!(bpp, 0 | 1 | 2 | 4 | 8 | 24 | 32) {
+                return Err(format!(
+                    "ICO: entry {i} directory depth {bpp}bpp is not a depth"
+                ));
+            }
+            let colors_ok = match bpp {
+                1 | 2 | 4 => colors == (1u32 << bpp),
+                8 => colors == 0,
+                _ => colors == 0,
+            };
+            if bpp != 0 && !colors_ok {
+                return Err(format!(
+                    "ICO: entry {i} colour count {colors} disagrees with {bpp}bpp"
+                ));
+            }
+        }
+        // Entry data overlapping the directory, or another
+        // entry, is parser-confusion geometry: the directory
+        // bytes would be decoded as an icon image.
+        if offset < dir_end
+            || ranges
+                .iter()
+                .any(|&(o, l)| offset < o + l && o < offset + len)
+        {
+            return Err(format!(
+                "ICO: entry {i} data overlaps the directory or another entry"
+            ));
+        }
+        ranges.push((offset, len));
+        // Colour count / reserved bytes are defined zero;
+        // CUR hotspots live in the planes/bpp fields, so
+        // only the reserved byte is checked for both.
+        if entry[3] != 0 {
+            return Err(format!("ICO: entry {i} reserved byte is not zero"));
+        }
+        let entry_data = &data[offset..offset + len];
+        let selection_depth = if entry_data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+            // PNG IHDR: bit depth x channels.
+            let channels = match entry_data.get(25) {
+                Some(0 | 3) => 1u16,
+                Some(2) => 3,
+                Some(4) => 2,
+                Some(6) => 4,
+                _ => 0,
+            };
+            entry_data.get(24).copied().unwrap_or(0) as u16 * channels
+        } else if entry_data.len() >= 16 {
+            u16::from_le_bytes([entry_data[14], entry_data[15]])
+        } else {
+            0
+        };
+        entries.push((w * h, bpp, offset, len, w, h, selection_depth));
+    }
+    // Entry data must tile the file exactly from the end of
+    // the directory: gaps before/between entries (and bytes
+    // after the last) are accounted by nobody.
+    ranges.sort_unstable();
+    let mut cursor = dir_end;
+    for (offset, len) in &ranges {
+        if *offset != cursor {
+            return Err("ICO: unaccounted bytes between directory entries".into());
+        }
+        cursor += len;
+    }
+    if cursor != data.len() {
+        return Err("ICO: trailing bytes after the last entry".into());
+    }
+    // Decode every entry, returning the largest: a garbage
+    // non-chosen entry rode along in an icon reported clean.
+    // Entries are at most 256x256 and at most 256 of them, so
+    // validating all is bounded work.
+    let mut best: Option<((u32, u16), Image)> = None;
+    for (area, dir_bpp, offset, len, entry_w, entry_h, selection_depth) in entries {
+        let entry = &data[offset..offset + len];
+        let img = decode_ico_entry(data[2] == 1, dir_bpp, entry, entry_w, entry_h)?;
+        if best
+            .as_ref()
+            .is_none_or(|(key, _)| (area, selection_depth) > *key)
+        {
+            best = Some(((area, selection_depth), img));
         }
     }
-    let (_, _, offset, len, entry_w, entry_h) = best.ok_or("ICO: no readable entry")?;
-    let entry = &data[offset..offset + len];
+    return best
+        .map(|(_, img)| img)
+        .ok_or("ICO: no readable entry".into());
+}
+
+fn decode_ico_entry(
+    is_ico: bool,
+    dir_bpp: u16,
+    entry: &[u8],
+    entry_w: u32,
+    entry_h: u32,
+) -> Result<Image, String> {
     if entry.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // IHDR preflight before decoding: a 1x1 directory
+        // entry wrapping a 10000x10000 PNG forced a 400 MB
+        // allocation before the size check below rejected it.
+        if entry.len() < 24 || &entry[12..16] != b"IHDR" {
+            return Err("ICO: PNG entry has no IHDR".into());
+        }
+        {
+            let pw = u32::from_be_bytes(entry[16..20].try_into().unwrap());
+            let ph = u32::from_be_bytes(entry[20..24].try_into().unwrap());
+            if pw != entry_w || ph != entry_h {
+                return Err(format!(
+                    "ICO: PNG entry is {pw}x{ph}, directory says {entry_w}x{entry_h}"
+                ));
+            }
+            // Directory depth must agree with the PNG it
+            // describes (IHDR bit depth x channels), as it
+            // already must for DIB entries.
+            if is_ico && dir_bpp != 0 {
+                if entry.len() < 26 {
+                    return Err("ICO: PNG entry has a truncated IHDR".into());
+                }
+                let channels = match entry[25] {
+                    0 | 3 => 1u16,
+                    2 => 3,
+                    4 => 2,
+                    6 => 4,
+                    other => {
+                        return Err(format!("ICO: PNG entry colour type {other} is not valid"));
+                    }
+                };
+                let png_bpp = entry[24] as u16 * channels;
+                if dir_bpp != png_bpp {
+                    return Err(format!(
+                        "ICO: directory says {dir_bpp}bpp, PNG entry is {png_bpp}bpp"
+                    ));
+                }
+            }
+        }
         let img = render::decode_image(entry).map_err(|e| format!("ICO PNG entry: {e}"))?;
         // The directory entry is the size contract; a PNG
         // claiming different dimensions is a corrupt icon,
@@ -477,7 +754,18 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
         }
         return Ok(img);
     }
-    decode_ico_dib(entry, entry_w, entry_h)
+    let img = decode_ico_dib(entry, entry_w, entry_h)?;
+    // Directory bpp (ICO only; CUR stores hotspot Y there)
+    // must agree with the DIB it describes.
+    if is_ico && dir_bpp != 0 {
+        let dib_bpp = u16::from_le_bytes([entry[14], entry[15]]);
+        if dir_bpp != dib_bpp {
+            return Err(format!(
+                "ICO: directory says {dir_bpp}bpp, DIB says {dib_bpp}bpp"
+            ));
+        }
+    }
+    Ok(img)
 }
 
 fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String> {
@@ -485,7 +773,10 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
         return Err("ICO: truncated DIB header".into());
     }
     let header_size = u32::from_le_bytes(d[0..4].try_into().unwrap());
-    if header_size < 40 {
+    // BITMAPINFOHEADER (40) and its V2-V5 successors;
+    // an arbitrary size shifts the palette into bytes
+    // that are not a palette.
+    if !matches!(header_size, 40 | 52 | 56 | 108 | 124) {
         return Err(format!("ICO: unsupported DIB header size {header_size}"));
     }
     let width = i32::from_le_bytes(d[4..8].try_into().unwrap());
@@ -517,6 +808,28 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
             "ICO: colors_used {colors_used} exceeds {bpp}bpp palette"
         ));
     }
+    if bpp > 8 && colors_used != 0 {
+        // No palette follows a truecolor DIB; a nonzero
+        // colors_used describes bytes that are not there.
+        return Err(format!(
+            "ICO: colors_used {colors_used} on a {bpp}bpp DIB with no palette"
+        ));
+    }
+    let important_colors = u32::from_le_bytes(d[36..40].try_into().unwrap());
+    let palette_entries = if bpp <= 8 {
+        if colors_used == 0 {
+            1u32 << bpp
+        } else {
+            colors_used
+        }
+    } else {
+        0
+    };
+    if important_colors > palette_entries {
+        return Err(format!(
+            "ICO: important colors {important_colors} exceeds the palette"
+        ));
+    }
     let palette_len = if bpp <= 8 {
         if colors_used == 0 {
             1usize << bpp
@@ -533,6 +846,36 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
     let mask_row = ((w as usize + 31) / 32) * 4;
     if d.len() < mask_at {
         return Err("ICO: truncated XOR bitmap".into());
+    }
+    // Declared image size (0 = unspecified, common in the
+    // wild) must otherwise agree with the XOR+AND bitmaps
+    // actually present.
+    let image_size = u32::from_le_bytes(d[20..24].try_into().unwrap()) as usize;
+    let xor_bytes = xor_row * h as usize;
+    let mask_bytes = mask_row * h as usize;
+    if image_size != 0 && image_size != xor_bytes && image_size != xor_bytes + mask_bytes {
+        return Err(format!(
+            "ICO: declared image size {image_size} disagrees with the bitmaps"
+        ));
+    }
+    // Reserved/padding bytes are defined zero: nonzero
+    // bytes there are smuggled payload in a "clean" icon.
+    for i in 0..palette_len {
+        let at = palette_at + i * 4 + 3;
+        if d.get(at).is_some_and(|&b| b != 0) {
+            return Err("ICO: palette reserved byte is not zero".into());
+        }
+    }
+    let xor_used = (w as usize * bpp as usize).div_ceil(8);
+    if xor_used < xor_row {
+        for y in 0..h as usize {
+            let row = xor_at + y * xor_row;
+            if d.get(row + xor_used..row + xor_row)
+                .is_some_and(|pad| pad.iter().any(|&b| b != 0))
+            {
+                return Err("ICO: XOR row padding is not zero".into());
+            }
+        }
     }
     let palette = |idx: usize| -> Result<u32, String> {
         // An index past the declared palette is corrupt data,
@@ -603,6 +946,20 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
     // stays tolerated for legacy writers.)
     if d.len() > mask_at && d.len() < mask_at + mask_row * h as usize {
         return Err("ICO: truncated AND mask".into());
+    }
+    if d.len() > mask_at + mask_row * h as usize {
+        return Err("ICO: trailing bytes after AND mask".into());
+    }
+    if d.len() >= mask_at + mask_row * h as usize {
+        let mask_used = (w as usize).div_ceil(8);
+        if mask_used < mask_row {
+            for y in 0..h as usize {
+                let row = mask_at + y * mask_row;
+                if d[row + mask_used..row + mask_row].iter().any(|&b| b != 0) {
+                    return Err("ICO: AND mask row padding is not zero".into());
+                }
+            }
+        }
     }
     if !any_alpha && d.len() >= mask_at + mask_row * h as usize {
         for y in 0..h {
@@ -676,12 +1033,31 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
                 seen.push(key);
             }
         }
+        // Extra tokens on a known line, or a signed/plus
+        // number, are not the header the writer claimed.
+        if matches!(
+            key,
+            Some("WIDTH" | "HEIGHT" | "DEPTH" | "MAXVAL" | "TUPLTYPE")
+        ) && parts.next().is_some()
+        {
+            return Err("PAM: extra tokens on header line".into());
+        }
+        let num = |v: &str| -> Result<u32, String> {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("PAM: bad numeric header value".into());
+            }
+            v.parse()
+                .map_err(|_| "PAM: bad numeric header value".into())
+        };
         match (key, value) {
-            (Some("WIDTH"), Some(v)) => w = v.parse().map_err(|_| "PAM: bad WIDTH")?,
-            (Some("HEIGHT"), Some(v)) => h = v.parse().map_err(|_| "PAM: bad HEIGHT")?,
-            (Some("DEPTH"), Some(v)) => depth = v.parse().map_err(|_| "PAM: bad DEPTH")?,
-            (Some("MAXVAL"), Some(v)) => maxval = v.parse().map_err(|_| "PAM: bad MAXVAL")?,
+            (Some("WIDTH"), Some(v)) => w = num(v)?,
+            (Some("HEIGHT"), Some(v)) => h = num(v)?,
+            (Some("DEPTH"), Some(v)) => depth = num(v)?,
+            (Some("MAXVAL"), Some(v)) => maxval = num(v)?,
             (Some("TUPLTYPE"), Some(v)) => tupl = v.to_string(),
+            (Some("WIDTH" | "HEIGHT" | "DEPTH" | "MAXVAL" | "TUPLTYPE"), None) => {
+                return Err("PAM: header key without a value".into());
+            }
             _ => {}
         }
     }
@@ -708,6 +1084,9 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
         };
         if want != depth {
             return Err(format!("PAM: TUPLTYPE {tupl} disagrees with DEPTH {depth}"));
+        }
+        if tupl.starts_with("BLACKANDWHITE") && maxval != 1 {
+            return Err(format!("PAM: BLACKANDWHITE with MAXVAL {maxval} (spec: 1)"));
         }
     }
     let n = check_dims(w, h, "PAM")?;
@@ -820,8 +1199,39 @@ pub fn decode_pfm(data: &[u8]) -> Result<Image, String> {
     } else {
         pos += 1;
     }
-    let w: u32 = tokens[0].parse().map_err(|_| "PFM: bad width")?;
-    let h: u32 = tokens[1].parse().map_err(|_| "PFM: bad height")?;
+    // Exact header grammar (as PAM): unsigned decimal
+    // dimensions, and a scale with digits on both sides
+    // of any decimal point. `+1` / `-.5` are not headers
+    // a PFM writer produced.
+    let dim = |t: &str| -> Result<u32, String> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("PFM: bad dimension".into());
+        }
+        t.parse().map_err(|_| "PFM: bad dimension".to_string())
+    };
+    let w = dim(&tokens[0])?;
+    let h = dim(&tokens[1])?;
+    let scale_token = tokens[2].strip_prefix('-').unwrap_or(&tokens[2]);
+    let (mantissa, exponent) = match scale_token.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (scale_token, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((int, frac)) => {
+            !int.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && !frac.is_empty()
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit()),
+    };
+    let exponent_ok = exponent.is_none_or(|e| {
+        let e = e.strip_prefix(['-', '+']).unwrap_or(e);
+        !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+    });
+    if !mantissa_ok || !exponent_ok {
+        return Err("PFM: bad scale".into());
+    }
     let scale: f32 = tokens[2].parse().map_err(|_| "PFM: bad scale")?;
     if scale == 0.0 || !scale.is_finite() {
         return Err("PFM: bad scale".into());
@@ -1045,6 +1455,10 @@ pub fn encode_gif(img: &Image) -> Vec<u8> {
     // Map each pixel to its nearest palette entry (exact hash
     // hit first; the palette is small so a linear scan with a
     // per-colour cache stays fast on photos).
+    // Bounded cache: a photo with millions of distinct
+    // colours must not grow an unbounded map (past the cap,
+    // nearest-palette is computed uncached, as in colour
+    // conversion).
     let mut cache: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let transparent_index = palette.len() as u8;
     let mut indices = Vec::with_capacity(img.pixels.len());
@@ -1054,6 +1468,23 @@ pub fn encode_gif(img: &Image) -> Vec<u8> {
             continue;
         }
         let rgb = px & 0x00ff_ffff;
+        if cache.len() >= 1 << 16 && !cache.contains_key(&rgb) {
+            let (r, g, b) = (
+                ((rgb >> 16) & 0xff) as i32,
+                ((rgb >> 8) & 0xff) as i32,
+                (rgb & 0xff) as i32,
+            );
+            let best = palette
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &(pr, pg, pb))| {
+                    (r - pr as i32).pow(2) + (g - pg as i32).pow(2) + (b - pb as i32).pow(2)
+                })
+                .map(|(i, _)| i as u8)
+                .unwrap_or(0);
+            indices.push(best);
+            continue;
+        }
         let index = *cache.entry(rgb).or_insert_with(|| {
             let (r, g, b) = (
                 ((rgb >> 16) & 0xff) as i32,
@@ -1275,7 +1706,15 @@ fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
 /// (version, RLE encoding, bits/plane, planes, even
 /// bytes-per-line covering the width) before we claim it.
 pub fn is_pcx(data: &[u8]) -> bool {
-    if data.len() < 128 || data[0] != 0x0A || data[1] > 5 || data[2] != 1 {
+    // Versions are 0, 2, 3, 4, 5; 1 was never assigned.
+    // Byte 64 is reserved (zero); payload there is not
+    // a PCX the writer produced.
+    if data.len() < 128
+        || data[0] != 0x0A
+        || !matches!(data[1], 0 | 2 | 3 | 4 | 5)
+        || data[2] != 1
+        || data[64] != 0
+    {
         return false;
     }
     let bpp = data[3];
@@ -1293,7 +1732,18 @@ pub fn is_pcx(data: &[u8]) -> bool {
     let w = xmax - xmin + 1;
     let bpl = u16::from_le_bytes([data[66], data[67]]) as u32;
     let need = (w * bpp as u32).div_ceil(8);
-    bpl >= need && bpl % 2 == 0 && bpl <= need.saturating_mul(4).max(need + 64)
+    // Bytes-per-line may legitimately pad far past the
+    // packed width (writers align scanlines); the row
+    // allocation it sizes is bounded by the u16 field and
+    // the RLE preflight, so no multiple-of-need cap.
+    // Bits/plane x planes must be a real PCX layout:
+    // 1bpp x 1/3/4 planes (mono/EGA), 2/4/8bpp x 1 plane
+    // (packed/indexed), 8bpp x 3/4 planes (planar RGB).
+    let combo_ok = matches!(
+        (bpp, planes),
+        (1, 1) | (1, 3) | (1, 4) | (2, 1) | (4, 1) | (8, 1) | (8, 3) | (8, 4)
+    );
+    combo_ok && bpl >= need && bpl % 2 == 0
 }
 
 /// Decode PCX: monochrome / CGA / EGA planar, 256-colour
@@ -1324,8 +1774,54 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
         None
     };
     let header_palette = &data[16..64]; // 16 RGB triples
+                                        // Palette info (bytes 68-69): 1 = colour, 2 = grayscale.
+                                        // A grayscale 8bpp file has no trailer palette and its
+                                        // indices are intensities, not palette entries.
+    let palette_info = u16::from_le_bytes([data[68], data[69]]);
+    if palette_info == 0 || palette_info > 2 {
+        return Err(format!("PCX: palette info {palette_info} is not defined"));
+    }
+    // 8-bit planes (256-colour and 24-bit planar) arrived
+    // with version 5 (PC Paintbrush 3.0); earlier versions
+    // describing them are forged headers.
+    if bpp == 8 && data[1] != 5 {
+        return Err(format!(
+            "PCX: version {} cannot carry 8-bit planes",
+            data[1]
+        ));
+    }
+    let grayscale = palette_info == 2;
+    if grayscale && planes >= 3 {
+        // Palette-info 2 is a grayscale image; planar
+        // RGB planes contradict it (the decoder used to
+        // ignore the flag and show colour anyway).
+        return Err("PCX: grayscale palette info on a planar colour file".into());
+    }
+    if data[70..128].iter().any(|&b| b != 0) {
+        // The header tail is defined filler (zero); data
+        // hidden there is not a PCX the writer produced.
+        return Err("PCX: reserved header filler is not zero".into());
+    }
+    if grayscale && trailer_palette.is_some() {
+        return Err("PCX: grayscale file carries a colour trailer palette".into());
+    }
+    if bpp == 8 && planes == 1 && !grayscale && trailer_palette.is_none() && data[1] == 5 {
+        // Version 5 indexed colour without its palette:
+        // indices >= 16 have no defined colour; inventing a
+        // gray ramp is a false decode. Earlier versions
+        // may legitimately use only the 16-colour header
+        // palette; an index past it is refused at decode.
+        return Err("PCX: 256-colour file is missing its trailer palette".into());
+    }
     let palette_color = |index: usize| -> (u8, u8, u8) {
-        if let Some(pal) = trailer_palette {
+        if grayscale {
+            let v = if bpp == 8 {
+                index as u8
+            } else {
+                (index * 255 / ((1usize << bpp) - 1).max(1)) as u8
+            };
+            (v, v, v)
+        } else if let Some(pal) = trailer_palette {
             let i = index.min(255) * 3;
             (pal[i], pal[i + 1], pal[i + 2])
         } else if index < 16 {
@@ -1356,7 +1852,12 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
     } else {
         data.len()
     };
-    let min_row_input = row_bytes.div_ceil(63).saturating_mul(2);
+    // Densest encoding: 63-byte runs (2 input bytes each)
+    // plus a remainder that costs 1 literal byte when it
+    // is a single byte. div_ceil(63)*2 overestimated by
+    // one for row_bytes % 63 == 1 and rejected valid
+    // maximally-compressed files.
+    let min_row_input = (row_bytes / 63) * 2 + (row_bytes % 63).min(2);
     if data_end.saturating_sub(128) < min_row_input.saturating_mul(h as usize) {
         return Err("PCX: pixel count exceeds the data present".into());
     }
@@ -1381,6 +1882,11 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
                 if count == 0 || filled + count > row_bytes {
                     return Err("PCX: RLE run overruns scanline".into());
                 }
+                if filled % bpl + count > bpl {
+                    // Runs do not cross plane boundaries;
+                    // per-plane readers resync at each plane.
+                    return Err("PCX: RLE run crosses a plane boundary".into());
+                }
                 row[filled..filled + count].fill(value);
                 filled += count;
             } else {
@@ -1393,6 +1899,12 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
                 // Planar RGB: one scanline per channel.
                 argb(255, row[x], row[bpl + x], row[2 * bpl + x])
             } else if bpp == 8 {
+                if !grayscale && trailer_palette.is_none() && row[x] >= 16 {
+                    return Err(
+                        "PCX: colour index past the 16-colour header palette with no trailer palette"
+                            .into(),
+                    );
+                }
                 let (r, g, b) = palette_color(row[x] as usize);
                 argb(255, r, g, b)
             } else if planes >= 3 {
@@ -1578,8 +2090,8 @@ mod tests {
                 argb(255, 0, 255, 0)
             ]
         );
-        // RLE truecolor top-left: one run packet of 4.
-        let img = decode_tga(&tga(10, 24, 0x20, &[0x83, 10, 20, 30])).unwrap();
+        // RLE truecolor top-left: one run packet per scanline.
+        let img = decode_tga(&tga(10, 24, 0x20, &[0x81, 10, 20, 30, 0x81, 10, 20, 30])).unwrap();
         assert!(img.pixels.iter().all(|&p| p == argb(255, 30, 20, 10)));
         // Colormapped 8-bit indices into 24-bit palette.
         let mut d = vec![0u8; 18];
@@ -1815,6 +2327,7 @@ mod tests {
         data[2] = 1;
         data[3] = 8;
         data[8] = 1; // xmax
+        data[68] = 1; // palette info: colour
         data[65] = 1;
         data[66] = 2; // bytes per line
         data.extend_from_slice(&[1, 2]);
@@ -1833,6 +2346,7 @@ mod tests {
         ega[2] = 1;
         ega[3] = 1;
         ega[8] = 1;
+        ega[68] = 1; // palette info: colour
         ega[65] = 4;
         ega[66] = 2;
         ega[16 + 15..16 + 18].copy_from_slice(&[10, 20, 30]); // palette[5]
@@ -1849,6 +2363,7 @@ mod tests {
         mono[2] = 1;
         mono[3] = 1;
         mono[8] = 7;
+        mono[68] = 1; // palette info: colour
         mono[65] = 1;
         mono[66] = 2;
         mono.extend_from_slice(&[0b1010_0000, 0]);
@@ -1893,6 +2408,7 @@ mod chunk4_tests {
         data[8..10].copy_from_slice(&9999u16.to_le_bytes());
         data[10..12].copy_from_slice(&9999u16.to_le_bytes());
         data[65] = 3;
+        data[68] = 1;
         data[66..68].copy_from_slice(&10000u16.to_le_bytes());
         let err = decode_pcx(&data).unwrap_err();
         assert!(err.contains("exceeds the data present"), "{err}");

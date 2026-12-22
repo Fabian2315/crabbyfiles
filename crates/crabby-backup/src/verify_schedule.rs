@@ -100,7 +100,7 @@ impl VerifySchedule {
     /// Parse `7d`, `weekly`, `daily`, `monthly`, or
     /// `every:<days>d[:<tier>][@HH:MM+<mins>m]`.
     pub fn parse(text: &str) -> Result<VerifySchedule, String> {
-        let text = text.trim();
+        // Exact grammar (proof153): no trim repair.
         let mut schedule = VerifySchedule::default();
         match text {
             "daily" => schedule.interval_days = 1,
@@ -120,9 +120,8 @@ impl VerifySchedule {
                             "verify schedule {text:?} needs daily|weekly|monthly|off|every:<days>d[:tier][@HH:MM+<mins>m]"
                         )
                     })?;
-                schedule.interval_days = days
-                    .parse()
-                    .map_err(|_| format!("verify interval {days:?} is not a day count"))?;
+                schedule.interval_days = crate::parse_canonical(days)
+                    .ok_or_else(|| format!("verify interval {days:?} is not a day count"))?;
                 if let Some(tail) = tail {
                     let (tier_part, window) = match tail.split_once('@') {
                         Some((t, w)) => (Some(t), Some(w)),
@@ -138,20 +137,24 @@ impl VerifySchedule {
                         let (hh, mm) = start
                             .split_once(':')
                             .ok_or_else(|| "verify window start needs HH:MM".to_string())?;
-                        let hh: u32 = hh
-                            .parse()
-                            .map_err(|_| format!("window hour {hh:?} is not a number"))?;
-                        let mm: u32 = mm
-                            .parse()
-                            .map_err(|_| format!("window minute {mm:?} is not a number"))?;
+                        // Canonical HH:MM only, as the label
+                        // emits: `1:00`/`+1:00` are not clock
+                        // spellings and must not alias 01:00.
+                        let clock = |v: &str, what: &str| -> Result<u32, String> {
+                            if v.len() != 2 || !v.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(format!("window {what} {v:?} is not canonical HH:MM"));
+                            }
+                            Ok(v.parse().expect("two digits"))
+                        };
+                        let hh: u32 = clock(hh, "hour")?;
+                        let mm: u32 = clock(mm, "minute")?;
                         if hh > 23 || mm > 59 {
                             return Err("verify window start must be HH:MM within a day".into());
                         }
                         schedule.window_start_min = hh * 60 + mm;
                         let len = len.strip_suffix('m').unwrap_or(len);
-                        schedule.window_len_min = len
-                            .parse()
-                            .map_err(|_| format!("window length {len:?} is not minutes"))?;
+                        schedule.window_len_min = crate::parse_canonical(len)
+                            .ok_or_else(|| format!("window length {len:?} is not minutes"))?;
                     }
                 }
             }
@@ -202,6 +205,12 @@ impl IntegrityRecord {
         if !self.healthy && self.failures == 0 {
             return Err("an unhealthy record must count at least one failure".into());
         }
+        if self.checked_files == 0 {
+            return Err("a verification record that checked no files proves nothing".into());
+        }
+        if self.failures > self.checked_files {
+            return Err("a verification record cannot fail more files than it checked".into());
+        }
         Ok(())
     }
 
@@ -229,6 +238,8 @@ pub enum VerifyDueState {
     NoSchedule,
     Disabled,
     NeverVerified,
+    /// Latest record failed; never reported as current.
+    Failed,
     Ok,
     Due,
     Overdue,
@@ -251,6 +262,7 @@ impl VerifyAssessment {
             VerifyDueState::NoSchedule => "no verification schedule set",
             VerifyDueState::Disabled => "verification schedule off",
             VerifyDueState::NeverVerified => "never verified under this schedule",
+            VerifyDueState::Failed => "latest verification failed",
             VerifyDueState::Ok => "verification current",
             VerifyDueState::Due => "verification due",
             VerifyDueState::Overdue => "verification overdue",
@@ -314,14 +326,25 @@ impl VerifyHistory {
                 Some(last) => {
                     let interval = u64::from(s.interval_days) * 86_400;
                     let due = last.at_unix.saturating_add(interval);
-                    let state = if now_unix < due {
-                        VerifyDueState::Ok
-                    } else if now_unix < due.saturating_add(interval) {
-                        VerifyDueState::Due
+                    // A failed, future-dated, or weaker-tier-than-
+                    // scheduled latest record is not currency:
+                    // future/weak evidence is due again now.
+                    if !last.healthy {
+                        (VerifyDueState::Failed, Some(now_unix))
+                    } else if last.at_unix > now_unix
+                        || (s.tier == VerifyTier::FullHash && last.tier == VerifyTier::Manifest)
+                    {
+                        (VerifyDueState::Due, Some(now_unix))
                     } else {
-                        VerifyDueState::Overdue
-                    };
-                    (state, Some(due))
+                        let state = if now_unix < due {
+                            VerifyDueState::Ok
+                        } else if now_unix < due.saturating_add(interval) {
+                            VerifyDueState::Due
+                        } else {
+                            VerifyDueState::Overdue
+                        };
+                        (state, Some(due))
+                    }
                 }
             },
         };
@@ -405,8 +428,8 @@ impl VerifyHistory {
                 if history.schedule.is_some() {
                     return Err("verify-schedule file duplicates the schedule".into());
                 }
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() != 5 {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                if parts.len() != 5 || parts.iter().any(|p| p.is_empty()) {
                     return Err(format!("schedule record {line:?} is malformed"));
                 }
                 let schedule = VerifySchedule {
@@ -419,8 +442,8 @@ impl VerifyHistory {
                 schedule.validate()?;
                 history.schedule = Some(schedule);
             } else if let Some(rest) = line.strip_prefix("record: ") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() != 6 {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                if parts.len() != 6 || parts.iter().any(|p| p.is_empty()) {
                     return Err(format!("integrity record {line:?} is malformed"));
                 }
                 let record = IntegrityRecord {
@@ -450,9 +473,13 @@ fn parse_flag(text: &str, line: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_num<T: std::str::FromStr>(text: &str, line: &str) -> Result<T, String> {
-    text.parse()
-        .map_err(|_| format!("record {line:?} has a bad number {text:?}"))
+fn parse_num<T>(text: &str, line: &str) -> Result<T, String>
+where
+    T: TryFrom<u64>,
+{
+    crate::parse_canonical_u64(text)
+        .and_then(|v| T::try_from(v).ok())
+        .ok_or_else(|| format!("record {line:?} has a bad number {text:?}"))
 }
 
 pub fn verify_schedule_path(job_dir: &Path) -> PathBuf {
@@ -474,7 +501,8 @@ pub fn load_verify_history(job_dir: &Path) -> Result<Option<VerifyHistory>, Stri
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_VERIFY_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -629,6 +657,17 @@ mod tests {
     }
 
     #[test]
+    fn proof79_verify_history_canonical_numbers() {
+        let mut h = VerifyHistory::default();
+        h.set_schedule(VerifySchedule::default()).unwrap();
+        h.record(record(42, true)).unwrap();
+        let text = h.encode();
+        assert!(VerifyHistory::decode(&text).is_ok());
+        for bad in [text.replace("42", "042"), text.replace("42", "+42")] {
+            assert!(VerifyHistory::decode(&bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
     fn schedule_parse_assess_and_record_bounds() {
         let s = VerifySchedule::parse("every:14d:manifest@03:30+90m").unwrap();
         assert_eq!(s.interval_days, 14);
@@ -695,5 +734,75 @@ mod tests {
             assert!(save_verify_history(&dir, &h).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    fn hist(rec: IntegrityRecord) -> VerifyHistory {
+        let mut h = VerifyHistory::default();
+        h.set_schedule(VerifySchedule::parse("weekly").unwrap())
+            .unwrap();
+        h.record(rec).unwrap();
+        h
+    }
+    fn rec(
+        at: u64,
+        tier: VerifyTier,
+        healthy: bool,
+        checked: usize,
+        failures: usize,
+    ) -> IntegrityRecord {
+        IntegrityRecord {
+            at_unix: at,
+            snapshot_id: "snap-1".into(),
+            tier,
+            healthy,
+            checked_files: checked,
+            failures,
+        }
+    }
+    #[test]
+    fn proof23_failed_future_and_weak_tier_are_not_current() {
+        // Latest verification failed yesterday: not "current".
+        let h = hist(rec(1_000_000, VerifyTier::FullHash, false, 10, 2));
+        let a = h.assess(1_000_000 + 86_400);
+        assert_ne!(a.state, VerifyDueState::Ok, "{}", a.summary());
+        assert!(
+            !a.summary().contains("verification current"),
+            "{}",
+            a.summary()
+        );
+        // Future-dated healthy record cannot prove currency now.
+        let h = hist(rec(2_000_000, VerifyTier::FullHash, true, 10, 0));
+        assert_ne!(h.assess(1_000_000).state, VerifyDueState::Ok);
+        // Schedule wants full-hash; a manifest-only record is weaker evidence.
+        let h = hist(rec(1_000_000, VerifyTier::Manifest, true, 10, 0));
+        assert_ne!(h.assess(1_000_000 + 86_400).state, VerifyDueState::Ok);
+    }
+    #[test]
+    fn proof23_empty_or_impossible_records_refuse() {
+        assert!(
+            rec(1, VerifyTier::FullHash, true, 0, 0).validate().is_err(),
+            "healthy over zero files"
+        );
+        assert!(
+            rec(1, VerifyTier::FullHash, false, 2, 3)
+                .validate()
+                .is_err(),
+            "more failures than checked"
+        );
+        assert!(rec(1, VerifyTier::FullHash, false, 0, 1)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn proof153_verify_schedule_exact_no_trim_repair() {
+        for bad in [" weekly", "weekly ", "\u{a0}weekly", " every:7d"] {
+            assert!(VerifySchedule::parse(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(VerifySchedule::parse("weekly").is_ok());
     }
 }

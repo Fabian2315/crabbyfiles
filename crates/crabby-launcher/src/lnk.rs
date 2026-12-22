@@ -171,9 +171,13 @@ fn decode_utf16(raw: &[u8]) -> Option<String> {
 /// empty to `None`.
 fn clean_field(s: String, allow_tab: bool) -> Option<Option<String>> {
     let s = s.trim_end_matches('\0');
-    if s.chars()
-        .any(|c| c == '\0' || (c.is_control() && !(allow_tab && c == '\t')))
-    {
+    if s.chars().any(|c| {
+        c == '\0'
+            || (c.is_control() && !(allow_tab && c == '\t'))
+            // Bidi overrides/isolates and friends can make the
+            // displayed target differ from the real one.
+            || crate::is_format_spoof(c)
+    }) {
         return None;
     }
     if s.is_empty() {
@@ -239,6 +243,13 @@ fn parse_link_info(bytes: &[u8], start: usize) -> Option<(Option<String>, bool, 
     let end = start.checked_add(size)?;
     let region = bytes.get(start..end)?;
     let flags = u32_at(region, 8)?;
+    // Both local and network claimed (or unknown flag bits) is
+    // ambiguous/malformed, never silently resolved as local.
+    if flags & !(LINK_INFO_LOCAL | LINK_INFO_NETWORK) != 0
+        || (flags & LINK_INFO_LOCAL != 0 && flags & LINK_INFO_NETWORK != 0)
+    {
+        return None;
+    }
     let volume_id_off = usize_at(region, 12)?;
     let local_base_off = usize_at(region, 16)?;
     let network_off = usize_at(region, 20)?;
@@ -885,5 +896,40 @@ mod tests {
             Some("C:\\Program Files\\Example\\shortcut.exe")
         );
         assert_eq!(lnk.arguments.as_deref(), Some("--profile \"My Notes\""));
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_ambiguous_link_info_and_bidi_fields_refused() {
+        // LinkInfo claiming both a local and a network target is
+        // ambiguous: it must not silently resolve as local.
+        let mut bytes = build_lnk(&LnkFixture {
+            local_base: Some("C:\\Apps\\tool.exe"),
+            common_suffix: Some(""),
+            ..LnkFixture::default()
+        });
+        let info = HEADER_SIZE; // no ID list in this fixture
+        bytes[info + 8..info + 12]
+            .copy_from_slice(&(LINK_INFO_LOCAL | LINK_INFO_NETWORK).to_le_bytes());
+        assert!(parse_lnk(&bytes).is_none());
+        // Bidi-override characters in a displayed name or target
+        // can spoof what will run; refuse the shortcut.
+        let bytes = build_lnk(&LnkFixture {
+            unicode: true,
+            name: Some("Tool\u{202e}exe.txt"),
+            ..LnkFixture::default()
+        });
+        assert!(parse_lnk(&bytes).is_none());
+        let bytes = build_lnk(&LnkFixture {
+            unicode: true,
+            local_base: Some("C:\\Apps\\tool\u{202e}exe"),
+            common_suffix: Some(""),
+            ..LnkFixture::default()
+        });
+        assert!(parse_lnk(&bytes).is_none());
     }
 }

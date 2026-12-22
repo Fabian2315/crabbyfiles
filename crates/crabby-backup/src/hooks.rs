@@ -33,7 +33,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("hooks {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("hooks {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -69,7 +69,9 @@ pub enum HookPhase {
 
 impl HookPhase {
     pub fn parse(text: &str) -> Result<HookPhase, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): padded or case-folded
+        // tokens refuse rather than repair into a phase.
+        match text {
             "pre" => Ok(HookPhase::Pre),
             "post" => Ok(HookPhase::Post),
             "on-failure" => Ok(HookPhase::OnFailure),
@@ -95,7 +97,7 @@ pub enum HookFailure {
 
 impl HookFailure {
     pub fn parse(text: &str) -> Result<HookFailure, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "abort" => Ok(HookFailure::Abort),
             "continue" => Ok(HookFailure::Continue),
             other => Err(format!(
@@ -217,24 +219,25 @@ impl Hook {
             ));
         }
         let hook = Hook {
-            id: parts[0].trim().to_string(),
+            id: parts[0].to_string(),
             phase: HookPhase::parse(parts[1])?,
-            program: parts[2].trim().to_string(),
-            timeout_secs: parts[3]
-                .trim()
-                .parse()
-                .map_err(|_| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
+            program: parts[2].to_string(),
+            timeout_secs: crate::parse_canonical_u64(parts[3])
+                .ok_or_else(|| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
             on_failure: HookFailure::parse(parts[4])?,
-            enabled: match parts[5].trim() {
+            enabled: match parts[5] {
                 "yes" => true,
                 "no" => false,
                 other => return Err(format!("hook enabled wants yes or no, got {other:?}")),
             },
-            env_names: parts[6]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            // Empty field = no env names; an empty entry
+            // between commas poisons via validate(), never
+            // filtered away.
+            env_names: if parts[6].is_empty() {
+                Vec::new()
+            } else {
+                parts[6].split(',').map(str::to_string).collect()
+            },
         };
         hook.validate()?;
         Ok(hook)
@@ -479,9 +482,8 @@ impl HooksBook {
                 id: unesc(parts[0])?,
                 phase: HookPhase::parse(parts[1])?,
                 program: unesc(parts[2])?,
-                timeout_secs: parts[3]
-                    .parse()
-                    .map_err(|_| "hooks timeout is malformed".to_string())?,
+                timeout_secs: crate::parse_canonical(parts[3])
+                    .ok_or_else(|| "hooks timeout is malformed".to_string())?,
                 on_failure: HookFailure::parse(parts[4])?,
                 enabled: match parts[5] {
                     "yes" => true,
@@ -505,27 +507,30 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of hooks file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in hooks file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in hooks file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of hooks file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return Err(format!("non-canonical escape {code:?} in hooks file")),
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "hooks file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn hooks_path(dir: &Path) -> PathBuf {
@@ -545,7 +550,8 @@ pub fn load_hooks(dir: &Path) -> Result<Option<HooksBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_HOOKS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -663,5 +669,47 @@ mod tests {
             assert!(save_hooks(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof31_noncanonical_percent_escapes_refused() {
+        // esc() only emits %25/%7C/%2C/%0A/%0D. %2F decoding to
+        // a path separator (or lowercase %7c) is a forged second
+        // spelling of the hook program/id, never a stored value.
+        for bad in [
+            "crabby-backup-job-hooks v1\nhook: h1|pre|%2Fusr%2Fbin%2Fevil|30|continue|no|\n",
+            "crabby-backup-job-hooks v1\nhook: h%7c1|pre|/usr/bin/true|30|continue|no|\n",
+            "crabby-backup-job-hooks v1\nhook: h1|pre|/usr/bin/true|30|continue|no|PA%00TH\n",
+        ] {
+            assert!(HooksBook::decode(bad).is_err(), "{bad:?}");
+        }
+        // Canonical escapes still round-trip.
+        let ok = "crabby-backup-job-hooks v1\nhook: h1|pre|/usr/bin/a%25b|30|continue|no|\n";
+        assert!(HooksBook::decode(ok).is_ok());
+    }
+    #[test]
+    fn proof148_hook_tokens_and_spec_exact_no_trim_repair() {
+        // Writer emits key() spellings; padded/case-folded tokens
+        // in a stored record or spec must refuse, not repair.
+        for bad in ["PRE", " pre", "pre ", "\tpre", "pre\u{00a0}", "on_failure"] {
+            assert!(HookPhase::parse(bad).is_err(), "phase {bad:?}");
+        }
+        for bad in ["ABORT", " abort", "continue "] {
+            assert!(HookFailure::parse(bad).is_err(), "failure {bad:?}");
+        }
+        assert!(HooksBook::decode(
+            "crabby-backup-job-hooks v1\nhook: h1|PRE|/usr/bin/a|30|continue|no|\n"
+        )
+        .is_err());
+        for bad in [
+            " h1|pre|/usr/bin/a|30|continue|no|",
+            "h1|pre|/usr/bin/a| 30|continue|no|",
+            "h1|pre|/usr/bin/a|30|continue| yes|",
+            "h1|pre|/usr/bin/a|30|continue|yes| FOO",
+            "h1|pre|/usr/bin/a|30|continue|yes|FOO,,BAR",
+            "h1|pre|/usr/bin/a|30|continue|yes|,FOO",
+        ] {
+            assert!(Hook::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(Hook::parse_spec("h1|pre|/usr/bin/a|30|continue|yes|FOO").is_ok());
     }
 }

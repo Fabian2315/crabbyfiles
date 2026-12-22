@@ -42,10 +42,19 @@ pub const MAX_TONE_PIXELS: usize = 16_777_216;
 pub const MAX_WB_GAIN: f32 = 4.0;
 
 fn clamp01(v: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
+    // Infinities clamp to the near bound; only NaN falls back.
+    if v.is_nan() {
         0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+fn clamp_range(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_nan() {
+        fallback
+    } else {
+        v.clamp(lo, hi)
     }
 }
 
@@ -58,6 +67,9 @@ fn channels(px: u32) -> [u8; 3] {
 }
 
 fn pack(alpha: u32, rgb: [u8; 3]) -> u32 {
+    if alpha >> 24 == 0 {
+        return 0;
+    }
     (alpha & 0xff00_0000) | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32
 }
 
@@ -83,13 +95,26 @@ impl ToneCurve {
     /// degrades to the identity curve rather than failing:
     /// a curve editor should never lose the image.
     pub fn new(raw: &[(f32, f32)]) -> Self {
+        // Filter first, then sort, then cap: taking the
+        // first 64 raw points let 64 NaNs hide a valid
+        // curve behind them.
         let mut points: Vec<(f32, f32)> = raw
             .iter()
-            .take(MAX_CURVE_POINTS)
+            .take(65_536)
             .filter(|(x, y)| x.is_finite() && y.is_finite())
             .map(|(x, y)| (clamp01(*x), clamp01(*y)))
             .collect();
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if points.len() > MAX_CURVE_POINTS {
+            // Keep x-coverage: sample exactly
+            // MAX_CURVE_POINTS points by index, endpoints
+            // included. (Stride sampling plus a pushed
+            // endpoint yielded MAX + 1 for some lengths.)
+            let last = points.len() - 1;
+            points = (0..MAX_CURVE_POINTS)
+                .map(|i| points[i * last / (MAX_CURVE_POINTS - 1)])
+                .collect();
+        }
         points.dedup_by(|b, a| (b.0 - a.0).abs() < 1e-4);
         if points.len() < 2 {
             points = vec![(0.0, 0.0), (1.0, 1.0)];
@@ -162,16 +187,8 @@ impl ToneCurve {
     /// Parameters are clamped to sane photographic ranges.
     pub fn lift_gamma_gain(lift: f32, gamma: f32, gain: f32) -> Self {
         let lift = clamp01(lift) * 0.5;
-        let gamma = if gamma.is_finite() {
-            gamma.clamp(0.2, 5.0)
-        } else {
-            1.0
-        };
-        let gain = if gain.is_finite() {
-            gain.clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
+        let gamma = clamp_range(gamma, 0.2, 5.0, 1.0);
+        let gain = clamp_range(gain, 0.5, 2.0, 1.0);
         let points: Vec<(f32, f32)> = (0..=16)
             .map(|i| {
                 let x = i as f32 / 16.0;
@@ -296,14 +313,26 @@ impl ChannelCurves {
             return None;
         }
         let luts = self.bake_luts();
-        Some(apply_channel_luts(canvas, &luts))
+        apply_channel_luts(canvas, &luts)
     }
 }
 
 /// Apply per-channel byte LUTs to a canvas in place.
-pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> usize {
+/// `None` (unmutated) for inconsistent/oversized canvases,
+/// like every other tone pass.
+pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> Option<usize> {
+    if !canvas_ok(canvas) {
+        return None;
+    }
     let mut changed = 0usize;
     for px in &mut canvas.pixels {
+        if *px >> 24 == 0 {
+            if *px != 0 {
+                *px = 0;
+                changed += 1;
+            }
+            continue;
+        }
         let [r, g, b] = channels(*px);
         let next = pack(
             *px,
@@ -318,7 +347,7 @@ pub fn apply_channel_luts(canvas: &mut Canvas, luts: &[[u8; 256]; 3]) -> usize {
             *px = next;
         }
     }
-    changed
+    Some(changed)
 }
 
 fn channel_histograms(canvas: &Canvas) -> [[u64; 256]; 3] {
@@ -382,7 +411,7 @@ pub fn histogram_match_luts(source: &Canvas, reference: &Canvas) -> Option<[[u8;
 /// histograms in place; returns changed-pixel count.
 pub fn match_histogram(canvas: &mut Canvas, reference: &Canvas) -> Option<usize> {
     let luts = histogram_match_luts(canvas, reference)?;
-    Some(apply_channel_luts(canvas, &luts))
+    apply_channel_luts(canvas, &luts)
 }
 
 /// Illuminant estimation strategy for white balance.
@@ -496,13 +525,7 @@ pub fn apply_gains(canvas: &mut Canvas, gains: [f32; 3]) -> Option<usize> {
     if !canvas_ok(canvas) {
         return None;
     }
-    let gains = gains.map(|g| {
-        if g.is_finite() {
-            g.clamp(1.0 / MAX_WB_GAIN, MAX_WB_GAIN)
-        } else {
-            1.0
-        }
-    });
+    let gains = gains.map(|g| clamp_range(g, 1.0 / MAX_WB_GAIN, MAX_WB_GAIN, 1.0));
     let mut changed = 0usize;
     for px in &mut canvas.pixels {
         let c = channels(*px);
@@ -636,7 +659,10 @@ pub fn tone_map_rgb(linear: [f32; 3], operator: ToneMapOperator) -> [f32; 3] {
     };
     let exposure = 2.0f32.powf(stops);
     linear.map(|c| {
-        let x = (if c.is_finite() { c.max(0.0) } else { 0.0 }) * exposure;
+        // Saturate before the rational operators: x=inf
+        // gave inf/inf=NaN; huge finite x overflowed x*x.
+        let base = if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0e6) };
+        let x = (base * exposure).min(1.0e6);
         match operator {
             ToneMapOperator::Exposure(_) => x.clamp(0.0, 1.0),
             ToneMapOperator::Reinhard(_) => x / (1.0 + x),

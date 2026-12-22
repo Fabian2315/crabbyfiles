@@ -450,7 +450,7 @@ pub fn match_rects_capped(
 /// Lowercasing is not length-preserving (İ expands to two
 /// chars), so offsets computed on the normalized text must
 /// be mapped back before they are reported or sliced with.
-fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) {
+pub(crate) fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) {
     let mut chars = Vec::new();
     let mut map = Vec::new();
     for (orig_idx, c) in s.chars().enumerate() {
@@ -458,9 +458,48 @@ fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) 
             chars.push(c);
             map.push(orig_idx);
         } else {
-            for lc in c.to_lowercase() {
-                chars.push(lc);
-                map.push(orig_idx);
+            // Case folding beyond to_lowercase for the
+            // common expansions it misses: ß/ẞ fold to "ss"
+            // (query "strasse" must find "Straße"), final
+            // sigma ς folds to σ, and Latin ligatures unfold.
+            // Each folded char maps back to the same
+            // original char, like the İ expansion.
+            let folded: &[char] = match c {
+                '\u{df}' | '\u{1e9e}' => &['s', 's'],
+                '\u{3c2}' => &['\u{3c3}'],
+                '\u{fb00}' => &['f', 'f'],
+                '\u{fb01}' => &['f', 'i'],
+                '\u{fb02}' => &['f', 'l'],
+                '\u{fb03}' => &['f', 'f', 'i'],
+                '\u{fb04}' => &['f', 'f', 'l'],
+                '\u{fb05}' | '\u{fb06}' => &['s', 't'],
+                _ => &[],
+            };
+            if folded.is_empty() {
+                for lc in c.to_lowercase() {
+                    // ẞ lowercases to ß, handled above; a
+                    // lowercase result of ß/ς from any other
+                    // char folds the same way.
+                    match lc {
+                        '\u{df}' => {
+                            chars.extend(['s', 's']);
+                            map.extend([orig_idx, orig_idx]);
+                        }
+                        '\u{3c2}' => {
+                            chars.push('\u{3c3}');
+                            map.push(orig_idx);
+                        }
+                        _ => {
+                            chars.push(lc);
+                            map.push(orig_idx);
+                        }
+                    }
+                }
+            } else {
+                for fc in folded {
+                    chars.push(*fc);
+                    map.push(orig_idx);
+                }
             }
         }
     }
@@ -472,7 +511,11 @@ fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) 
 /// scan. Linear in hay + needle, unlike slice-compare at
 /// every offset, which a repeated-char needle makes
 /// quadratic.
-fn for_each_match(hay: &[char], needle: &[char], on_match: &mut impl FnMut(usize) -> bool) {
+pub(crate) fn for_each_match(
+    hay: &[char],
+    needle: &[char],
+    on_match: &mut impl FnMut(usize) -> bool,
+) {
     if needle.is_empty() || needle.len() > hay.len() {
         return;
     }
@@ -507,9 +550,12 @@ fn for_each_match(hay: &[char], needle: &[char], on_match: &mut impl FnMut(usize
 }
 
 fn is_whole_word(hay: &[char], start: usize, len: usize) -> bool {
-    let before_ok = start == 0 || !hay[start - 1].is_alphanumeric();
+    // Underscore is a word character (identifiers like
+    // crabby_files): "crabby" is not a whole word inside it.
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let before_ok = start == 0 || !word(hay[start - 1]);
     let after = start + len;
-    let after_ok = after >= hay.len() || !hay[after].is_alphanumeric();
+    let after_ok = after >= hay.len() || !word(hay[after]);
     before_ok && after_ok
 }
 
@@ -523,8 +569,20 @@ fn snippet(orig: &[char], start: usize, len: usize) -> String {
     }
     for ch in &orig[from..to] {
         // Snippets land in UI/log text: control chars from
-        // extracted text (ESC, NUL, ...) read as spaces.
-        s.push(if ch.is_control() { ' ' } else { *ch });
+        // extracted text (ESC, NUL, ...) read as spaces, and
+        // bidi/format spoofing chars (overrides, isolates,
+        // zero-width, tag chars) must not reorder the
+        // displayed snippet versus the searched text --
+        // same set CMap extraction sanitizes.
+        let spoofing = matches!(ch,
+            '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}');
+        s.push(if ch.is_control() || spoofing {
+            ' '
+        } else {
+            *ch
+        });
     }
     if to < orig.len() {
         s.push_str("...");
@@ -875,5 +933,70 @@ mod proof17_tests {
         );
         assert_eq!(s.hits.len(), 1);
         assert_eq!(s.status_label(), "1 of 1");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_whole_word_underscore_is_a_word_char() {
+        let pages = vec!["crabby_files and crabby files".to_string()];
+        let hits = find_all(
+            &pages,
+            "crabby",
+            SearchOptions {
+                case_sensitive: false,
+                whole_word: true,
+            },
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].offset, 17);
+    }
+    #[test]
+    fn proof21_case_fold_sharp_s_and_final_sigma() {
+        // to_lowercase alone never matches ß/ss or ς/σ, so a
+        // case-insensitive search silently missed real hits.
+        let pages = vec![
+            "Die Straße ist lang. \u{3a3}\u{3af}\u{3c3}\u{3c5}\u{3c6}\u{3bf}\u{3c2}".to_string(),
+        ];
+        assert_eq!(
+            find_all(&pages, "STRASSE", SearchOptions::default()).len(),
+            1
+        );
+        assert_eq!(
+            find_all(&pages, "strasse", SearchOptions::default()).len(),
+            1
+        );
+        let sigma = "\u{3c3}\u{3af}\u{3c3}\u{3c5}\u{3c6}\u{3bf}\u{3c3}";
+        assert_eq!(find_all(&pages, sigma, SearchOptions::default()).len(), 1);
+        // Case-sensitive search stays exact.
+        assert!(find_all(
+            &pages,
+            "STRASSE",
+            SearchOptions {
+                case_sensitive: true,
+                whole_word: false
+            }
+        )
+        .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_snippet_strips_bidi_spoofing() {
+        let pages = vec!["invoice \u{202e}fdp.exe \u{2066}x\u{2069} \u{200b}y".to_string()];
+        let hits = find_all(&pages, "invoice", SearchOptions::default());
+        assert_eq!(hits.len(), 1);
+        for c in ['\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}'] {
+            assert!(
+                !hits[0].snippet.contains(c),
+                "snippet {:?}",
+                hits[0].snippet
+            );
+        }
     }
 }

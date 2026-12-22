@@ -35,7 +35,15 @@
 //! - Unix (Linux, macOS, BSD): `(st_dev, st_ino)` mixed into one
 //!   non-zero `u64`. Inode alone collides across filesystems;
 //!   the device half prevents inventing renames between mounts.
-//! - Windows: `(dwVolumeSerialNumber, file index)` from
+//!   The file's birth time is mixed in too, where the platform
+//!   reports one: filesystems such as ext4 promptly reuse a
+//!   freed inode for the next file created in the same
+//!   directory, and without the incarnation half a delete plus
+//!   an unrelated create between polls would pair as a rename
+//!   (the `Deleted`/`Created` changes would vanish). A real
+//!   rename keeps its birth time, so pairing still works.
+//! - Windows: `(dwVolumeSerialNumber, file index)` plus the
+//!   creation time from
 //!   `GetFileInformationByHandle` via direct FFI (the std
 //!   `MetadataExt` accessors for these are unstable), mixed the
 //!   same way. The handle is opened with zero desired access
@@ -223,9 +231,18 @@ pub fn modified_parts(meta: &fs::Metadata) -> (i64, u32) {
 /// the low bits a hash map would bucket on. 0 is reserved for
 /// "unknown", so a zero mix is bumped to 1.
 pub fn mix_file_id(device: u64, inode: u64) -> u64 {
+    mix_file_id_incarnation(device, inode, 0)
+}
+
+/// [`mix_file_id`] plus a birth/creation-time incarnation
+/// discriminator (0 = platform reports none, degrading to the
+/// plain device+inode identity). See the module docs for why
+/// inode reuse makes the incarnation half load-bearing.
+fn mix_file_id_incarnation(device: u64, inode: u64, incarnation: u64) -> u64 {
     let mut z = device
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(inode.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        .wrapping_add(inode.wrapping_add(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(incarnation.wrapping_mul(0xD1B5_4A32_D192_ED03));
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
@@ -234,6 +251,28 @@ pub fn mix_file_id(device: u64, inode: u64) -> u64 {
     } else {
         z
     }
+}
+
+/// Birth time of `meta` as a non-zero incarnation value, or 0
+/// where the platform/filesystem does not report one. Edits,
+/// chmods and renames do not move the birth time, so the
+/// identity stays stable for the life of the file.
+#[cfg(unix)]
+fn birth_incarnation(meta: &fs::Metadata) -> u64 {
+    let Ok(created) = meta.created() else {
+        return 0;
+    };
+    let nanos = match created.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i128) * 1_000_000_000 + i128::from(d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            -((d.as_secs() as i128) * 1_000_000_000 + i128::from(d.subsec_nanos()))
+        }
+    };
+    // 0 is reserved for "unknown"; a file born exactly at the
+    // epoch is indistinguishable from unknown, which only
+    // loses the reuse guard for that one instant.
+    nanos as u64
 }
 
 /// Stable file identity for `meta`, or 0 when the platform does
@@ -245,7 +284,7 @@ pub fn file_id_for_metadata(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        mix_file_id(meta.dev(), meta.ino())
+        mix_file_id_incarnation(meta.dev(), meta.ino(), birth_incarnation(meta))
     }
     #[cfg(windows)]
     {
@@ -353,7 +392,10 @@ fn windows_file_id(path: &Path) -> u64 {
             return 0;
         }
         let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
-        mix_file_id(u64::from(info.volume_serial_number), index)
+        // NTFS file indexes are likewise reused after deletion;
+        // the creation FILETIME distinguishes incarnations.
+        let created = (u64::from(info.creation_time[1]) << 32) | u64::from(info.creation_time[0]);
+        mix_file_id_incarnation(u64::from(info.volume_serial_number), index, created)
     }
 }
 
@@ -944,6 +986,12 @@ mod tests {
         // Mixer: device matters, zero is never produced.
         assert_ne!(mix_file_id(1, 42), mix_file_id(2, 42));
         assert_ne!(mix_file_id(0, 0), 0);
+        // Inode reuse: same (device, inode), new incarnation
+        // (birth time) must not pair as the same file.
+        assert_ne!(
+            mix_file_id_incarnation(1, 42, 1_700_000_000_000_000_000),
+            mix_file_id_incarnation(1, 42, 1_700_000_001_000_000_000)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

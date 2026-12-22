@@ -28,7 +28,9 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text.chars().any(|c| c.is_control() || c == '|' || c == ';')
+        || crate::has_invisible_format(text)
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -60,9 +62,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -71,26 +71,33 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of notification_rules file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in notification_rules file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
     if allowed.contains(&value) {
@@ -166,14 +173,14 @@ impl NotificationRule {
             return Err(format!("notification_rules spec {spec:?} wants name|event|severity|channel|quiet-start-min|quiet-end-min|throttle-min|enabled yes/no"));
         }
         let entry = NotificationRule {
-            name: parts[0].trim().into(),
-            event: parts[1].trim().into(),
-            severity: parts[2].trim().into(),
-            channel: parts[3].trim().into(),
+            name: parts[0].into(),
+            event: parts[1].into(),
+            severity: parts[2].into(),
+            channel: parts[3].into(),
             quiet_start: num(parts[4], "notification_rules quiet-start")?,
             quiet_end: num(parts[5], "notification_rules quiet-end")?,
             throttle_min: num(parts[6], "notification_rules throttle-min")?,
-            enabled: yes_no(parts[7].trim(), "notification_rules enabled")?,
+            enabled: yes_no(parts[7], "notification_rules enabled")?,
         };
         entry.validate()?;
         Ok(entry)
@@ -294,21 +301,22 @@ impl NotificationRulesBook {
         entries: &str,
     ) -> Result<NotificationRulesBook, String> {
         let mut book = NotificationRulesBook {
-            job: owner.trim().into(),
+            job: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.quiet_cap_min = num(header, "notification quiet cap minutes")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `enable:<name>`, `disable:<name>` or `throttle:<name>:<min>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         for (prefix, what) in [
             ("enable:", "enable"),
             ("disable:", "disable"),
@@ -539,7 +547,8 @@ pub fn load_notification_rules(dir: &Path) -> Result<Option<NotificationRulesBoo
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -685,5 +694,31 @@ mod tests {
             assert!(save_notification_rules(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_notification_spec_exact_no_trim_repair() {
+        for bad in [
+            " Failure page|failure|critical|desktop|0|0|0|yes",
+            "Failure page| failure|critical|desktop|0|0|0|yes",
+            "Failure page|failure|critical|desktop| 0|0|0|yes",
+            "Failure page|failure|critical|desktop|0|0|0| yes",
+        ] {
+            assert!(NotificationRule::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(NotificationRulesBook::parse_spec(" nightly", "600", "").is_err());
+        assert!(NotificationRulesBook::parse_spec("nightly", " 600", "").is_err());
+        assert!(NotificationRulesBook::parse_spec(
+            "nightly",
+            "600",
+            "A|failure|critical|desktop|0|0|0|yes;;B|success|info|desktop|0|0|0|yes"
+        )
+        .is_err());
+        let mut book = NotificationRulesBook::demo();
+        assert!(book.apply_record(" enable:Verify warn").is_err());
+        assert!(book.apply_record("throttle:Verify warn: 30").is_err());
+        assert!(
+            NotificationRule::parse_spec("Failure page|failure|critical|desktop|0|0|0|yes").is_ok()
+        );
     }
 }

@@ -348,6 +348,21 @@ pub fn parse_layout(text: &str) -> Result<Node, String> {
 /// Children must tile their container exactly: same cross
 /// size, 1-cell borders, no gaps, no overlaps, in order.
 pub fn validate_tiling(node: &Node) -> Result<(), String> {
+    validate_tiling_at(node, 0)
+}
+
+fn validate_tiling_at(node: &Node, depth: usize) -> Result<(), String> {
+    // Forged trees bypass the parser's depth/children caps:
+    // refuse empty/single-child splits (which underflowed
+    // the cursor arithmetic) and unbounded nesting.
+    if depth > MAX_DEPTH {
+        return Err("layout nested too deeply".into());
+    }
+    if let Node::Split { children, .. } = node {
+        if children.len() < 2 {
+            return Err("split must have at least two children".into());
+        }
+    }
     if let Node::Split {
         dir,
         rect,
@@ -380,7 +395,7 @@ pub fn validate_tiling(node: &Node) -> Result<(), String> {
                     cursor = cr.bottom() + 1;
                 }
             }
-            validate_tiling(child)?;
+            validate_tiling_at(child, depth + 1)?;
         }
         let end = cursor - 1;
         let expected = match dir {
@@ -1070,7 +1085,10 @@ pub fn valid_name(name: &str) -> Result<(), String> {
     if name.starts_with('-') {
         return Err("name must not start with '-'".into());
     }
-    if name.chars().any(|c| c.is_control() || c == ':' || c == '.') {
+    if name
+        .chars()
+        .any(|c| c.is_control() || c == ':' || c == '.' || crate::proof3::is_spoof_format(c))
+    {
         return Err("name must not contain control characters, ':' or '.'".into());
     }
     Ok(())

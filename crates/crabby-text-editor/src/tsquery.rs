@@ -721,7 +721,15 @@ impl<'a> Matcher<'a> {
                 // (skipping punctuation/trivia between reps,
                 // unless anchored), then backtrack on count.
                 let min = usize::from(pat.quantifier == Quantifier::OneOrMore);
-                let mut positions: Vec<(usize, Vec<Capture>)> = vec![(start_ki, caps.clone())];
+                // Snapshot capture *lengths*, not capture
+                // vectors: captures are append-only during a
+                // match attempt, so the state after `count`
+                // reps is a prefix of the full list. Cloning
+                // the whole Vec (up to MAX_CAPTURES entries,
+                // each with a String) per rep made a wide
+                // `+`/`*` match quadratic in child count and
+                // was not charged to the step budget.
+                let mut positions: Vec<(usize, usize)> = vec![(start_ki, caps.len())];
                 let mut k = start_ki;
                 while k < kids.len() {
                     let mark = caps.len();
@@ -737,7 +745,7 @@ impl<'a> Matcher<'a> {
                             }
                         }
                         k += 1;
-                        positions.push((k, caps.clone()));
+                        positions.push((k, caps.len()));
                     } else {
                         caps.truncate(mark);
                         if pat.anchored_before {
@@ -746,16 +754,24 @@ impl<'a> Matcher<'a> {
                         k += 1;
                     }
                 }
+                let full = caps.clone();
                 for count in (min..positions.len()).rev() {
-                    let (next_ki, snapshot) = &positions[count];
-                    let full = caps.clone();
-                    *caps = snapshot.clone();
-                    if self.match_children(pats, kids, pi + 1, *next_ki, anchored_end, caps, depth)
-                    {
+                    let (next_ki, snapshot_len) = positions[count];
+                    caps.truncate(snapshot_len);
+                    if self.match_children(pats, kids, pi + 1, next_ki, anchored_end, caps, depth) {
                         return true;
                     }
-                    *caps = full;
+                    // Continuation attempts only append past
+                    // the snapshot (or truncate to >= it), so
+                    // the prefix up to the next, smaller
+                    // snapshot is still intact in `caps`; if
+                    // it was truncated below that, restore
+                    // from the one full copy.
+                    if caps.len() < positions[count.saturating_sub(1)].1 {
+                        *caps = full.clone();
+                    }
                 }
+                *caps = full;
                 false
             }
         }
@@ -1033,5 +1049,24 @@ mod tests {
         let (_, report) = run_query(&query, &tree, &text);
         // Either matches or truncates; never hangs/panics.
         assert!(report.patterns == 1);
+    }
+
+    #[test]
+    fn proof6_quantifier_wide_match_no_snapshot_clones() {
+        // Each rep cloned the whole capture vector (up to
+        // MAX_CAPTURES Strings): quadratic on a wide group.
+        let text = format!("f({})", "a,".repeat(30_000));
+        let matches = run("(paren_group (identifier)+ @arg)", &text);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].captures.len(), MAX_CAPTURES);
+        // Backtracking to fewer reps still yields the right
+        // captures for the following pattern.
+        let text = "f(a, b, c)";
+        let matches = run("(paren_group (identifier)+ @arg (identifier) @last)", text);
+        assert_eq!(matches.len(), 1);
+        let caps = &matches[0].captures;
+        assert_eq!(caps.len(), 3);
+        assert_eq!(&text[caps[2].start..caps[2].end], "c");
+        assert_eq!(caps[2].name, "last");
     }
 }

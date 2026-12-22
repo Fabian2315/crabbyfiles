@@ -109,14 +109,48 @@ pub fn dedupe_file_name(name: &str, taken: &[String]) -> String {
     unreachable!()
 }
 
+/// Markdown link destination for a store-relative path. Paths
+/// with spaces or parens (every deduped name: `map (2).png`)
+/// use the angle-bracket form so Notes' own parser — and any
+/// CommonMark reader — recovers the exact path instead of
+/// truncating at the first space. Characters that would break
+/// even the angle form are percent-encoded.
+pub(crate) fn markdown_destination(path: &str) -> String {
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '\\'))
+    {
+        let encoded = path
+            .replace('\\', "%5C")
+            .replace('<', "%3C")
+            .replace('>', "%3E")
+            .replace('\n', "%0A")
+            .replace('\r', "%0D");
+        format!("<{encoded}>")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Markdown embed for an attachment: image syntax for images,
 /// a plain link otherwise. Path is the store-relative path.
 pub fn embed_markdown(att: &Attachment) -> String {
-    let label = att.file_name.replace(['[', ']'], "");
+    let label: String = att
+        .file_name
+        .chars()
+        .flat_map(|c| {
+            if matches!(c, '\\' | '[' | ']') {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    let dest = markdown_destination(&att.relative_path);
     if att.is_image() {
-        format!("![{label}]({})", att.relative_path)
+        format!("![{label}]({dest})")
     } else {
-        format!("[{label}]({})", att.relative_path)
+        format!("[{label}]({dest})")
     }
 }
 

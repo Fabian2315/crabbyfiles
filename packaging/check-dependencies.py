@@ -13,6 +13,9 @@ and offline:
   sourced package is the crates.io registry exactly once per
   name+version (a git copy of an audited crate must not collapse
   into its allowlist entry);
+- the ci.yml ``allow`` name is never mutated after its literal
+  block (allow.add/update/|= would widen the effective CI
+  allowlist past the set this checker compares);
 - docs/DEPENDENCY_AUDIT.md headline counts match the shipped
   lockfile (external crates, packages total, workspace crates)
   and the prototype lockfile (external crates).
@@ -144,7 +147,8 @@ def allow_blocks(root):
     ci = root / ".github/workflows/ci.yml"
     if not ci.is_file():
         return [], [".github/workflows/ci.yml: missing"]
-    blocks = re.findall(r"allow = \{(.*?)\n\s*\}", read_text_bounded(ci), re.S)
+    text = read_text_bounded(ci)
+    blocks = re.findall(r"allow = \{(.*?)\n\s*\}", text, re.S)
     parsed, problems = [], []
     for block in blocks:
         # The CI consumer is Python: a commented-out entry is
@@ -164,6 +168,17 @@ def allow_blocks(root):
                 "('name', 'version') entries and commas allowed; "
                 f"found {residue.strip()[:80]!r})")
         parsed.append(entries)
+    # Effective-allowlist pin: every remaining `allow` token must
+    # be one of the two set-difference reads. allow.add(("evil",..))
+    # after a block widened CI's allowlist while the literal block
+    # this checker compares stayed in parity.
+    residue = re.sub(r"allow = \{.*?\n\s*\}", "", text, flags=re.S)
+    residue = residue.replace("found - allow", "").replace("allow - found", "")
+    stray = re.findall(r"\ballow\b[^\n]*", residue)
+    if stray:
+        problems.append(
+            "ci.yml mutates/reassigns the allow allowlist outside "
+            f"its literal blocks: {stray[0].strip()[:80]!r}")
     return parsed, problems
 
 

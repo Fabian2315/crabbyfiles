@@ -181,7 +181,7 @@ impl Track {
         }
         if crate::matroska::looks_like_ebml(head) {
             if let Ok(info) = crate::matroska::parse_matroska(head) {
-                if let Some(title) = info.title.filter(|t| !t.is_empty()) {
+                if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
                     self.title = cap_tag_field(&title);
                 }
             }
@@ -192,7 +192,7 @@ impl Track {
                 let set = |slot: &mut String, keys: &[&str]| {
                     for key in keys {
                         if let Some(v) = info.tag(key) {
-                            if !v.is_empty() {
+                            if !v.trim().is_empty() {
                                 *slot = cap_tag_field(v);
                                 return;
                             }
@@ -224,17 +224,17 @@ impl Track {
             None
         };
         let Some(meta) = meta else { return };
-        if let Some(v) = meta.get("Title") {
-            self.title = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Artist") {
-            self.artist = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Album") {
-            self.album = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Genre") {
-            self.genre = cap_tag_field(v);
+        // Empty/whitespace tag fields never clobber a
+        // filename value (the documented contract).
+        for (slot, key) in [
+            (&mut self.title, "Title"),
+            (&mut self.artist, "Artist"),
+            (&mut self.album, "Album"),
+            (&mut self.genre, "Genre"),
+        ] {
+            if let Some(v) = meta.get(key).filter(|v| !v.trim().is_empty()) {
+                *slot = cap_tag_field(v);
+            }
         }
         if let Some(v) = meta.get("Year") {
             self.year = v.get(..4).and_then(|y| y.parse().ok()).or(self.year);
@@ -253,21 +253,26 @@ impl Track {
     /// defaults. Empty fields never clobber a filename value.
     pub fn apply_mp4_info(&mut self, info: &crate::mp4::Mp4Info) {
         let meta = &info.metadata;
-        if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) {
             self.title = cap_tag_field(title);
         }
+        // A blank artist falls through to album artist.
         if let Some(artist) = meta
             .artist
             .as_deref()
-            .or(meta.album_artist.as_deref())
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                meta.album_artist
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty())
+            })
         {
             self.artist = cap_tag_field(artist);
         }
-        if let Some(album) = meta.album.as_deref().filter(|a| !a.is_empty()) {
+        if let Some(album) = meta.album.as_deref().filter(|a| !a.trim().is_empty()) {
             self.album = cap_tag_field(album);
         }
-        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.is_empty()) {
+        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.trim().is_empty()) {
             self.genre = cap_tag_field(genre);
         }
         if let Some(year) = meta.year() {
@@ -311,7 +316,7 @@ const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAG_FIELD_CHARS: usize = 512;
 
 fn cap_tag_field(value: &str) -> String {
-    value.chars().take(MAX_TAG_FIELD_CHARS).collect()
+    value.trim().chars().take(MAX_TAG_FIELD_CHARS).collect()
 }
 
 /// Durations past a week from container claims are forged.
@@ -490,18 +495,78 @@ fn parse_flac_picture(data: &[u8]) -> Option<(u32, CoverArt)> {
     Some((pic_type, cover_from(mime, bytes)?))
 }
 
+/// ID3v2 tag frame area, or `None` when the tag layout is
+/// not the plain v2.3/v2.4 one the frame walks here parse:
+/// v2.2 uses 6-byte frame headers (and unknown majors have
+/// no defined layout), unsynchronisation and extended
+/// headers shift the bytes, reserved header flags are
+/// undefined, and a tag size with a high bit set is not
+/// the syncsafe integer the format states (masking it
+/// repaired a size the file does not claim). Refusing is
+/// honest: not extracted rather than extracted wrong.
+/// The experimental flag (and v2.4 footer, which sits past
+/// the tag size) do not change the frame layout.
+pub(crate) fn id3_tag_frames(head: &[u8]) -> Option<(u8, &[u8])> {
+    if !head.starts_with(b"ID3") || head.len() < 10 {
+        return None;
+    }
+    let version = head[3];
+    let allowed_flags = match version {
+        3 => 0x20,
+        4 => 0x20 | 0x10,
+        _ => return None,
+    };
+    if head[5] & !allowed_flags != 0 {
+        return None;
+    }
+    let size_bytes = &head[6..10];
+    if size_bytes.iter().any(|b| b & 0x80 != 0) {
+        return None;
+    }
+    let tag_size = ((size_bytes[0] as usize) << 21)
+        | ((size_bytes[1] as usize) << 14)
+        | ((size_bytes[2] as usize) << 7)
+        | (size_bytes[3] as usize);
+    let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+    Some((version, tag))
+}
+
+/// ID3 frame body size: plain u32 in v2.3, syncsafe in
+/// v2.4 (a high bit there is refused, not masked).
+pub(crate) fn id3_frame_size(version: u8, bytes: &[u8]) -> Option<usize> {
+    let bytes: [u8; 4] = bytes.try_into().ok()?;
+    if version >= 4 {
+        if bytes.iter().any(|b| b & 0x80 != 0) {
+            return None;
+        }
+        Some(
+            ((bytes[0] as usize) << 21)
+                | ((bytes[1] as usize) << 14)
+                | ((bytes[2] as usize) << 7)
+                | (bytes[3] as usize),
+        )
+    } else {
+        Some(u32::from_be_bytes(bytes) as usize)
+    }
+}
+
+/// Whether a frame body is the plain layout the parsers
+/// here read. Any format flag (compression, encryption,
+/// grouping identity, frame unsynchronisation, data-length
+/// indicator, or a reserved bit) prefixes or transforms
+/// the body, so such a frame is skipped, never parsed as
+/// if it were plain.
+pub(crate) fn id3_frame_body_plain(format_flags: u8) -> bool {
+    format_flags == 0
+}
+
 /// Extract embedded cover art from a file head: ID3v2 APIC,
 /// FLAC PICTURE metadata block, Ogg METADATA_BLOCK_PICTURE,
 /// or MP4/M4A `covr`.
 /// Front cover (picture type 3) wins over other pictures.
 pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
-    if head.starts_with(b"ID3") && head.len() >= 10 {
-        let version = head[3];
-        let tag_size = ((head[6] as usize & 0x7f) << 21)
-            | ((head[7] as usize & 0x7f) << 14)
-            | ((head[8] as usize & 0x7f) << 7)
-            | (head[9] as usize & 0x7f);
-        let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+    if head.starts_with(b"ID3") {
+        let (version, tag) = id3_tag_frames(head)?;
         let mut at = 0usize;
         let mut fallback: Option<CoverArt> = None;
         while at + 10 <= tag.len() {
@@ -509,18 +574,13 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             if id[0] == 0 {
                 break;
             }
-            let size = if version >= 4 {
-                ((tag[at + 4] as usize & 0x7f) << 21)
-                    | ((tag[at + 5] as usize & 0x7f) << 14)
-                    | ((tag[at + 6] as usize & 0x7f) << 7)
-                    | (tag[at + 7] as usize & 0x7f)
-            } else {
-                u32::from_be_bytes(tag[at + 4..at + 8].try_into().ok()?) as usize
+            let Some(size) = id3_frame_size(version, &tag[at + 4..at + 8]) else {
+                break;
             };
             let Some(body) = tag.get(at + 10..at + 10 + size) else {
                 break;
             };
-            if id == b"APIC" && body.len() > 4 {
+            if id == b"APIC" && body.len() > 4 && id3_frame_body_plain(tag[at + 9]) {
                 let encoding = body[0];
                 if let Some(mime_end) = body[1..].iter().position(|b| *b == 0) {
                     let mime = String::from_utf8_lossy(&body[1..1 + mime_end]).into_owned();
@@ -674,8 +734,11 @@ pub fn title_from_filename(path: &Path) -> (String, String, Option<u32>) {
     // Leading "NN" followed by a separator.
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() && digits.len() <= 3 {
-        let after = rest[digits.len()..].trim_start_matches([' ', '-', '.', ')']);
-        if after.len() < rest.len() && !after.is_empty() {
+        // A separator must follow the digits: "123abc" is
+        // a title, not track 123 + "abc".
+        let tail = &rest[digits.len()..];
+        let after = tail.trim_start_matches([' ', '-', '.', ')']);
+        if tail.starts_with([' ', '-', '.', ')']) && !after.is_empty() {
             track_no = digits.parse().ok();
             rest = after.to_string();
         }
@@ -836,35 +899,16 @@ fn decode_id3_text(body: &[u8]) -> Option<String> {
 
 /// ID3v2 `TLEN` frame: track length in milliseconds, as text.
 pub fn id3_tlen_duration(data: &[u8]) -> Option<f64> {
-    if !data.starts_with(b"ID3") || data.len() < 10 {
-        return None;
-    }
-    let major = data[3];
-    if major != 3 && major != 4 {
-        return None;
-    }
-    let tag_size = ((data[6] as usize & 0x7F) << 21)
-        | ((data[7] as usize & 0x7F) << 14)
-        | ((data[8] as usize & 0x7F) << 7)
-        | (data[9] as usize & 0x7F);
-    let end = (10 + tag_size).min(data.len());
-    let mut pos = 10usize;
-    while pos + 10 <= end {
-        let id = &data[pos..pos + 4];
+    let (version, tag) = id3_tag_frames(data)?;
+    let mut pos = 0usize;
+    while pos + 10 <= tag.len() {
+        let id = &tag[pos..pos + 4];
         if id[0] == 0 {
             break;
         }
-        let size = if major == 4 {
-            ((data[pos + 4] as usize & 0x7F) << 21)
-                | ((data[pos + 5] as usize & 0x7F) << 14)
-                | ((data[pos + 6] as usize & 0x7F) << 7)
-                | (data[pos + 7] as usize & 0x7F)
-        } else {
-            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                as usize
-        };
-        let body = data.get(pos + 10..pos + 10 + size)?;
-        if id == b"TLEN" && !body.is_empty() {
+        let size = id3_frame_size(version, &tag[pos + 4..pos + 8])?;
+        let body = tag.get(pos + 10..pos + 10 + size)?;
+        if id == b"TLEN" && !body.is_empty() && id3_frame_body_plain(tag[pos + 9]) {
             // TLEN is a numeric string in the frame encoding.
             // Decode that encoding and require digits only:
             // filtering digit bytes out of junk fabricated a
@@ -1556,5 +1600,170 @@ mod proof15_tests {
         // Bare mvhd with no box structure is not a header.
         assert_eq!(mp4_duration(&mvhd), None);
         assert_eq!(format_duration(Some(1.0e30)), "--:--");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_filename_digits_need_a_separator() {
+        // "123abc" is a title, not track 123 + "abc".
+        let (title, _, no) = title_from_filename(Path::new("/m/123abc.mp3"));
+        assert_eq!((title.as_str(), no), ("123abc", None));
+        let (title, _, no) = title_from_filename(Path::new("/m/03 - Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+        let (title, _, no) = title_from_filename(Path::new("/m/03.Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+    }
+    #[test]
+    fn proof24_whitespace_tags_do_not_clobber_filename() {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Real Title.m4a"), 1).unwrap();
+        track.artist = "Real Artist".into();
+        let mut info = crate::mp4::parse_mp4(&crate::mp4::test_fixtures::sample_mp4()).unwrap();
+        info.metadata.title = Some("   ".into());
+        info.metadata.artist = Some("  ".into());
+        info.metadata.album_artist = Some("Album Artist".into());
+        track.apply_mp4_info(&info);
+        assert_eq!(track.title, "Real Title");
+        assert_eq!(track.artist, "Album Artist", "blank artist falls through");
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    /// One-frame ID3 tag with caller-chosen header/frame
+    /// mutations, for the refusal cases below.
+    fn id3_one_frame(
+        version: u8,
+        header_flags: u8,
+        tag_size_high_bit: bool,
+        frame_id: &[u8; 4],
+        frame_format_flags: u8,
+        frame_size_high_bit: bool,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(frame_id);
+        let size = body.len();
+        if version >= 4 {
+            tag.extend_from_slice(&[
+                ((size >> 21) & 0x7f) as u8,
+                ((size >> 14) & 0x7f) as u8,
+                ((size >> 7) & 0x7f) as u8,
+                (size & 0x7f) as u8,
+            ]);
+        } else {
+            tag.extend_from_slice(&(size as u32).to_be_bytes());
+        }
+        if frame_size_high_bit {
+            let last = tag.len() - 1;
+            tag[last] |= 0x80;
+        }
+        tag.extend_from_slice(&[0, frame_format_flags]);
+        tag.extend_from_slice(body);
+        let mut head = b"ID3".to_vec();
+        head.extend_from_slice(&[version, 0, header_flags]);
+        let total = tag.len();
+        let mut size_bytes = [
+            ((total >> 21) & 0x7f) as u8,
+            ((total >> 14) & 0x7f) as u8,
+            ((total >> 7) & 0x7f) as u8,
+            (total & 0x7f) as u8,
+        ];
+        if tag_size_high_bit {
+            size_bytes[3] |= 0x80;
+        }
+        head.extend_from_slice(&size_bytes);
+        head.extend_from_slice(&tag);
+        head
+    }
+
+    fn apic_body() -> Vec<u8> {
+        let mut apic = vec![0u8];
+        apic.extend_from_slice(b"image/png\0");
+        apic.push(3);
+        apic.extend_from_slice(b"cover\0");
+        apic.extend_from_slice(b"\x89PNG\r\n\x1a\nfake-png-body");
+        apic
+    }
+
+    #[test]
+    fn proof218b_id3_cover_refuses_unreadable_layouts() {
+        let body = apic_body();
+        // Honest v2.3/v2.4 tags still extract.
+        for version in [3u8, 4] {
+            let head = id3_one_frame(version, 0, false, b"APIC", 0, false, &body);
+            assert!(extract_cover_art(&head).is_some(), "v2.{version}");
+        }
+        // v2.2 uses 6-byte frame headers (PIC, not APIC) and
+        // unknown majors have no defined layout here: parsing
+        // either with the v2.3 layout invents frames, the
+        // same refusal lyrics/TLEN already make.
+        for version in [0u8, 2, 5] {
+            let head = id3_one_frame(version, 0, false, b"APIC", 0, false, &body);
+            assert!(extract_cover_art(&head).is_none(), "version {version}");
+        }
+        // Unsynchronisation / extended-header / reserved
+        // header flags change the byte layout this walk does
+        // not implement: refuse, never extract shifted bytes.
+        for flags in [0x80u8, 0x40, 0x01] {
+            let head = id3_one_frame(3, flags, false, b"APIC", 0, false, &body);
+            assert!(extract_cover_art(&head).is_none(), "flags {flags:#04x}");
+        }
+        // Syncsafe sizes with a high bit set are not syncsafe:
+        // masking repaired them into a size the file does
+        // not state (tag size, and v2.4 frame size).
+        let head = id3_one_frame(3, 0, true, b"APIC", 0, false, &body);
+        assert!(extract_cover_art(&head).is_none(), "tag size high bit");
+        let head = id3_one_frame(4, 0, false, b"APIC", 0, true, &body);
+        assert!(extract_cover_art(&head).is_none(), "frame size high bit");
+        // A compressed/encrypted/grouped APIC body is not the
+        // plain layout parsed here.
+        for format in [0x80u8, 0x40, 0x20] {
+            let head = id3_one_frame(3, 0, false, b"APIC", format, false, &body);
+            assert!(extract_cover_art(&head).is_none(), "format {format:#04x}");
+        }
+        // v2.4 format flags: grouping/compression/encryption/
+        // frame-unsync/data-length-indicator all shift the body.
+        for format in [0x40u8, 0x08, 0x04, 0x02, 0x01] {
+            let head = id3_one_frame(4, 0, false, b"APIC", format, false, &body);
+            assert!(
+                extract_cover_art(&head).is_none(),
+                "v4 format {format:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof218b_id3_tlen_refuses_unreadable_layouts() {
+        let body = b"\x03187000";
+        let head = id3_one_frame(3, 0, false, b"TLEN", 0, false, body);
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        for (version, header_flags, tag_high, format, frame_high) in [
+            (3u8, 0x80u8, false, 0u8, false), // unsynchronisation
+            (3, 0x40, false, 0, false),       // extended header
+            (3, 0, true, 0, false),           // tag size not syncsafe
+            (4, 0, false, 0, true),           // frame size not syncsafe
+            (3, 0, false, 0x80, false),       // compressed frame
+            (4, 0, false, 0x08, false),       // compressed frame v2.4
+        ] {
+            let head = id3_one_frame(
+                version,
+                header_flags,
+                tag_high,
+                b"TLEN",
+                format,
+                frame_high,
+                body,
+            );
+            assert_eq!(
+                id3_tlen_duration(&head),
+                None,
+                "v{version} header {header_flags:#04x} format {format:#04x}"
+            );
+        }
     }
 }

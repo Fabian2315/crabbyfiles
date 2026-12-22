@@ -277,15 +277,30 @@ pub fn plan_gfs_retention(
 ) -> Vec<GfsDecision> {
     let mut sorted: Vec<(String, u64)> = snapshots.to_vec();
     sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let n = sorted.len();
     let keep_last = policy.keep_last.max(1);
     let now_month = month_index(now_unix);
+    // Future-dated snapshots are kept by protection below and
+    // must not compete for tier buckets or keep-last slots:
+    // a clock-skewed snapshot in today's bucket would otherwise
+    // displace today's real daily winner, and a run of future
+    // snapshots would shrink the keep-last window to nothing
+    // real (the retention planner already excludes them; the
+    // two planners must agree on what "newest" means).
+    let non_future: Vec<usize> = sorted
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, created))| *created <= now_unix)
+        .map(|(i, _)| i)
+        .collect();
+    let newest_idx = non_future.last().copied();
+    let keep_last_set: std::collections::HashSet<usize> =
+        non_future.iter().rev().take(keep_last).copied().collect();
 
-    // Newest snapshot index per bucket, per tier.
+    // Newest non-future snapshot index per bucket, per tier.
     let newest_in_bucket = |key: &dyn Fn(u64) -> i64| -> std::collections::BTreeMap<i64, usize> {
         let mut map = std::collections::BTreeMap::new();
-        for (i, (_, created)) in sorted.iter().enumerate() {
-            map.insert(key(*created), i); // later = newer wins
+        for &i in &non_future {
+            map.insert(key(sorted[i].1), i); // later = newer wins
         }
         map
     };
@@ -300,11 +315,16 @@ pub fn plan_gfs_retention(
         .enumerate()
         .map(|(i, (id, created))| {
             let mut reasons: Vec<&'static str> = Vec::new();
-            if i + 1 == n {
+            if Some(i) == newest_idx {
                 reasons.push("newest snapshot");
             }
-            if n - i <= keep_last {
+            if keep_last_set.contains(&i) {
                 reasons.push("within keep-last");
+            }
+            if id.is_empty() {
+                // Unidentifiable: a plan must never name it for
+                // deletion, matching the retention planner.
+                reasons.push("empty id (unidentifiable)");
             }
             if *created > now_unix {
                 reasons.push("future-dated (clock skew)");
@@ -341,11 +361,28 @@ pub fn plan_gfs_retention(
 }
 
 /// Snapshot ids a GFS plan would prune, oldest first.
+/// Keep-wins on duplicate ids: if any decision for an id keeps
+/// it (a corrupt listing naming the same id twice, once inside
+/// a tier and once outside), the id is never emitted, and no
+/// id is emitted twice. An executor deleting by id must not
+/// be able to remove the kept copy through the pruned twin.
 pub fn gfs_prune_candidates(plan: &[GfsDecision]) -> Vec<String> {
-    plan.iter()
-        .filter(|d| !d.keep)
-        .map(|d| d.snapshot_id.clone())
-        .collect()
+    let kept: std::collections::HashSet<&str> = plan
+        .iter()
+        .filter(|d| d.keep)
+        .map(|d| d.snapshot_id.as_str())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for d in plan {
+        if !d.keep
+            && !d.snapshot_id.is_empty()
+            && !kept.contains(d.snapshot_id.as_str())
+            && !out.contains(&d.snapshot_id)
+        {
+            out.push(d.snapshot_id.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -488,6 +525,7 @@ mod tests {
     #[test]
     fn gfs_never_prunes_newest_or_future() {
         let snaps = vec![
+            ("ancient".to_string(), NOW - 800 * DAY),
             ("old".to_string(), NOW - 400 * DAY),
             ("future".to_string(), NOW + DAY),
         ];
@@ -504,9 +542,257 @@ mod tests {
                 .unwrap()
                 .keep
         );
-        assert!(!plan.iter().find(|d| d.snapshot_id == "old").unwrap().keep);
+        // "old" is the newest real (non-future) snapshot: the
+        // future entry must not consume its protection.
+        assert!(plan.iter().find(|d| d.snapshot_id == "old").unwrap().keep);
+        assert!(
+            !plan
+                .iter()
+                .find(|d| d.snapshot_id == "ancient")
+                .unwrap()
+                .keep
+        );
         // Single snapshot is always kept.
         let plan = plan_gfs_retention(&snaps[..1], &policy, NOW);
         assert!(plan[0].keep);
+    }
+
+    #[test]
+    fn gfs_future_snapshots_do_not_displace_tiers_or_keep_last() {
+        // Future snapshot in today's bucket + two more future:
+        // today's real snapshot must still win the daily tier
+        // and keep_last=1 must protect the real newest, not be
+        // consumed by clock-skewed entries.
+        let snaps = vec![
+            ("ancient".to_string(), NOW - 400 * DAY),
+            ("today".to_string(), NOW - 3600),
+            ("future-1".to_string(), NOW + 3600),
+            ("future-2".to_string(), NOW + DAY),
+            ("future-3".to_string(), NOW + 2 * DAY),
+        ];
+        let policy = GfsPolicy {
+            keep_last: 1,
+            keep_daily: 1,
+            keep_weekly: 0,
+            keep_monthly: 0,
+        };
+        let plan = plan_gfs_retention(&snaps, &policy, NOW);
+        let today = plan.iter().find(|d| d.snapshot_id == "today").unwrap();
+        assert!(today.keep, "{today:?}");
+        assert!(today.reasons.contains(&"daily tier"), "{today:?}");
+        assert!(today.reasons.contains(&"within keep-last"), "{today:?}");
+        assert_eq!(gfs_prune_candidates(&plan), vec!["ancient".to_string()]);
+    }
+
+    #[test]
+    fn gfs_duplicate_and_empty_ids_never_prune() {
+        // Same id inside and outside the keep window: keep wins.
+        let snaps = vec![
+            ("dup".to_string(), NOW - 400 * DAY),
+            ("dup".to_string(), NOW - 3600),
+            ("".to_string(), NOW - 500 * DAY),
+            ("old".to_string(), NOW - 300 * DAY),
+        ];
+        let policy = GfsPolicy {
+            keep_last: 1,
+            keep_daily: 0,
+            keep_weekly: 0,
+            keep_monthly: 0,
+        };
+        let plan = plan_gfs_retention(&snaps, &policy, NOW);
+        assert_eq!(gfs_prune_candidates(&plan), vec!["old".to_string()]);
+    }
+
+    /// Deterministic LCG for seeded model tests (no rand dep).
+    fn seeded(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    #[test]
+    fn gfs_seeded_model_matches_naive_spec() {
+        // Naive spec, written as brute-force scans: keep iff
+        // future/empty/newest-nonfuture/keep-last-nonfuture or
+        // newest-in-bucket inside the tier window.
+        for seed0 in 1..40u64 {
+            let mut seed = seed0 * 0x9e37_79b9;
+            let n = 1 + (seeded(&mut seed) % 60) as usize;
+            let mut snaps: Vec<(String, u64)> = (0..n)
+                .map(|i| {
+                    let age_days = seeded(&mut seed) % 800;
+                    let future = seeded(&mut seed) % 17 == 0;
+                    let t = if future {
+                        NOW + (seeded(&mut seed) % 30 + 1) * DAY
+                    } else {
+                        NOW - age_days * DAY - seeded(&mut seed) % DAY
+                    };
+                    // Occasional duplicate / empty ids.
+                    let id = match seeded(&mut seed) % 23 {
+                        0 => String::new(),
+                        1 => "dup".to_string(),
+                        _ => format!("s{i}"),
+                    };
+                    (id, t)
+                })
+                .collect();
+            // Shuffle deterministically: input order must not matter.
+            for i in (1..snaps.len()).rev() {
+                let j = (seeded(&mut seed) as usize) % (i + 1);
+                snaps.swap(i, j);
+            }
+            let policy = GfsPolicy {
+                keep_last: (seeded(&mut seed) % 5) as usize,
+                keep_daily: seeded(&mut seed) % 10,
+                keep_weekly: seeded(&mut seed) % 6,
+                keep_monthly: seeded(&mut seed) % 8,
+            };
+            let plan = plan_gfs_retention(&snaps, &policy, NOW);
+            // Naive expected keep set (by sorted position).
+            let mut sorted = snaps.clone();
+            sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let non_future: Vec<usize> =
+                (0..sorted.len()).filter(|&i| sorted[i].1 <= NOW).collect();
+            let winner = |bucket: &dyn Fn(u64) -> i64, i: usize| -> bool {
+                // i is newest non-future in its bucket iff no
+                // later non-future shares the bucket.
+                !non_future
+                    .iter()
+                    .any(|&j| j > i && bucket(sorted[j].1) == bucket(sorted[i].1))
+            };
+            for (i, d) in plan.iter().enumerate() {
+                let (id, created) = &sorted[i];
+                assert_eq!(&d.snapshot_id, id);
+                let age = NOW.saturating_sub(*created);
+                let expect = *created > NOW
+                    || id.is_empty()
+                    || non_future.last() == Some(&i)
+                    || non_future
+                        .iter()
+                        .rev()
+                        .take(policy.keep_last.max(1))
+                        .any(|&j| j == i)
+                    || (policy.keep_daily > 0
+                        && age < policy.keep_daily * DAY
+                        && winner(&|t| (t / DAY) as i64, i))
+                    || (policy.keep_weekly > 0
+                        && age < policy.keep_weekly * 7 * DAY
+                        && winner(&|t| (t / (7 * DAY)) as i64, i))
+                    || (policy.keep_monthly > 0
+                        && month_index(NOW) >= month_index(*created)
+                        && month_index(NOW) - month_index(*created) < policy.keep_monthly as i64
+                        && winner(&month_index, i));
+                assert_eq!(d.keep, expect, "seed {seed0} {d:?} policy {policy:?}");
+            }
+            // Prune candidates never name a kept/empty id, never repeat.
+            let kept_ids: std::collections::HashSet<&str> = plan
+                .iter()
+                .filter(|d| d.keep)
+                .map(|d| d.snapshot_id.as_str())
+                .collect();
+            let pruned = gfs_prune_candidates(&plan);
+            let mut seen = std::collections::HashSet::new();
+            for id in &pruned {
+                assert!(!id.is_empty() && !kept_ids.contains(id.as_str()));
+                assert!(seen.insert(id.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_next_after_matches_naive_minute_stepping() {
+        use crate::{civil_from_unix, days_in_month, Schedule};
+        let fires = |sched: &Schedule, t: u64| -> bool {
+            let (y, mo, d, h, mi, sec) = civil_from_unix(t);
+            if sec != 0 {
+                return false;
+            }
+            match *sched {
+                Schedule::Manual => false,
+                Schedule::Hourly => mi == 0,
+                Schedule::Daily { hour, minute } => h == hour as u32 && mi == minute as u32,
+                Schedule::Weekly {
+                    weekday,
+                    hour,
+                    minute,
+                } => {
+                    ((t / DAY + 4) % 7) as u8 == weekday && h == hour as u32 && mi == minute as u32
+                }
+                Schedule::Monthly { day, hour, minute } => {
+                    d == (day as u32).min(days_in_month(y, mo))
+                        && h == hour as u32
+                        && mi == minute as u32
+                }
+            }
+        };
+        let schedules = [
+            Schedule::Hourly,
+            Schedule::Daily { hour: 0, minute: 0 },
+            Schedule::Daily {
+                hour: 23,
+                minute: 59,
+            },
+            Schedule::Weekly {
+                weekday: 0,
+                hour: 2,
+                minute: 30,
+            },
+            Schedule::Weekly {
+                weekday: 6,
+                hour: 23,
+                minute: 59,
+            },
+            Schedule::Monthly {
+                day: 31,
+                hour: 1,
+                minute: 15,
+            },
+            Schedule::Monthly {
+                day: 29,
+                hour: 0,
+                minute: 0,
+            },
+            Schedule::Monthly {
+                day: 1,
+                hour: 12,
+                minute: 0,
+            },
+        ];
+        // Seeded start times across ~3 years incl. leap Feb.
+        let mut seed = 42u64;
+        for sched in schedules {
+            for _ in 0..12 {
+                let start = 1_672_531_200 + seeded(&mut seed) % (3 * 365 * DAY);
+                let expect = (1..=40 * 24 * 60u64)
+                    .map(|m| (start / 60 + m) * 60)
+                    .find(|&t| fires(&sched, t));
+                assert_eq!(sched.next_after(start), expect, "{sched:?} after {start}");
+            }
+        }
+        // Invalid schedules fail closed.
+        for bad in [
+            Schedule::Daily {
+                hour: 24,
+                minute: 0,
+            },
+            Schedule::Weekly {
+                weekday: 7,
+                hour: 0,
+                minute: 0,
+            },
+            Schedule::Monthly {
+                day: 0,
+                hour: 0,
+                minute: 0,
+            },
+            Schedule::Monthly {
+                day: 32,
+                hour: 0,
+                minute: 0,
+            },
+        ] {
+            assert_eq!(bad.next_after(NOW), None, "{bad:?}");
+        }
     }
 }

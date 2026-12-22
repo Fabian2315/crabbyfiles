@@ -1026,8 +1026,13 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
             i += 1;
             continue;
         }
+        // An IBAN is at most 34 compact characters
+        // (~42 spaced). Consuming an unbounded
+        // alphanumeric run and shrinking it group by group
+        // was quadratic on entry-sized input.
+        let limit = (i + 48).min(bytes.len());
         let mut end = i;
-        while end < bytes.len()
+        while end < limit
             && (bytes[end].is_ascii_alphanumeric()
                 || (bytes[end] == b' '
                     && end + 1 < bytes.len()
@@ -1075,19 +1080,37 @@ fn scan_private_key_headers(text: &str, spans: &mut Vec<VaultSpan>) {
     while let Some(at) = text[search_from..].find("-----BEGIN ") {
         let start = search_from + at;
         if let Some(close) = text[start..].find("PRIVATE KEY-----") {
-            let end = start + close + "PRIVATE KEY-----".len();
+            let header_end = start + close + "PRIVATE KEY-----".len();
             // The armour label between BEGIN and PRIVATE KEY
             // is short (RSA/EC/OPENSSH/empty).
-            if end - start <= 40 {
+            if header_end - start <= 40 {
+                // Span the whole block, body included:
+                // tokenising only the header left the base64
+                // key body in the "cleaned" output, and the
+                // sensitivity backstop no longer fired once
+                // the BEGIN line was gone. A truncated block
+                // (no END line) spans to the end of text.
+                let end = match text[header_end..].find("-----END ") {
+                    Some(end_at) => {
+                        let end_start = header_end + end_at;
+                        match text[end_start..].find("PRIVATE KEY-----") {
+                            Some(end_close) => end_start + end_close + "PRIVATE KEY-----".len(),
+                            None => text.len(),
+                        }
+                    }
+                    None => text.len(),
+                };
                 spans.push(VaultSpan {
                     kind: VaultKind::PrivateKeyHeader,
                     start,
                     end,
                     validation: Validation::Validated,
-                    detail: "armour-header",
+                    detail: "armour-block",
                 });
+                search_from = end;
+                continue;
             }
-            search_from = end;
+            search_from = header_end;
         } else {
             break;
         }
@@ -1178,7 +1201,15 @@ pub fn tokenize_text(text: &str) -> Result<TokenizedText, String> {
         cursor = span.end;
     }
     out.push_str(&text[cursor..]);
-    if looks_sensitive(&out) {
+    // Backstop over the non-token remainder: our own
+    // placeholders (`{{vault:private-key-header:1}}`) are
+    // secret-shaped labels and must not trip the check,
+    // but anything sensitive left outside the spans must.
+    let mut remainder = out.clone();
+    for entry in &vault {
+        remainder = remainder.replacen(&entry.token, " ", 1);
+    }
+    if looks_sensitive(&remainder) {
         return Err(
             "refused: sensitive-looking material remains outside the detected spans; \
              not returned half-cleaned"
@@ -1214,6 +1245,41 @@ pub fn restore_text(
     tokenized: &TokenizedText,
     originals: &[(&str, &str)],
 ) -> Result<String, String> {
+    // A forged vault is bounded like a real one: text and
+    // span caps first, before any fingerprinting or
+    // expansion (an over-cap vault previously restored
+    // without bound).
+    if tokenized.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "tokenised text is {} bytes; the limit is {MAX_ENTRY_BYTES}",
+            tokenized.text.len()
+        ));
+    }
+    if tokenized.vault.len() > MAX_VAULT_SPANS || originals.len() > MAX_VAULT_SPANS {
+        return Err(format!(
+            "vault has {} entries; the limit is {MAX_VAULT_SPANS}",
+            tokenized.vault.len().max(originals.len())
+        ));
+    }
+    // Duplicate vault tokens are ambiguous: one supplied
+    // original must not satisfy two entries while an
+    // unrelated extra original is silently ignored.
+    {
+        let mut seen = std::collections::HashSet::new();
+        for entry in &tokenized.vault {
+            if !seen.insert(entry.token.as_str()) {
+                return Err(format!("duplicate vault token {}", entry.token));
+            }
+        }
+        let mut supplied = std::collections::HashSet::new();
+        for (token, _) in originals {
+            if !supplied.insert(*token) || !seen.contains(token) {
+                return Err(format!(
+                    "supplied original for unknown or duplicate token {token}"
+                ));
+            }
+        }
+    }
     if originals.len() != tokenized.vault.len() {
         return Err(format!(
             "supplied {} originals for {} vault entries",
@@ -1238,11 +1304,16 @@ pub fn restore_text(
             ));
         }
         let original = supplied[0];
+        // Length before fingerprint: a forged byte_len /
+        // oversized original is refused without hashing it.
+        if entry.byte_len > MAX_ENTRY_BYTES || original.len() != entry.byte_len {
+            return Err(format!(
+                "original for {} does not match the vault fingerprint; refusing restore",
+                entry.token
+            ));
+        }
         let (fnv, crc) = fingerprint(original);
-        if original.len() != entry.byte_len
-            || fnv != entry.fingerprint_fnv1a64
-            || crc != entry.fingerprint_crc32
-        {
+        if fnv != entry.fingerprint_fnv1a64 || crc != entry.fingerprint_crc32 {
             return Err(format!(
                 "original for {} does not match the vault fingerprint; refusing restore",
                 entry.token
@@ -1268,10 +1339,22 @@ pub fn restore_text(
         let Some((_, original)) = verified.iter().find(|(t, _)| *t == token) else {
             return Err(format!("token {token} has no vault entry"));
         };
+        // Restored text is an entry again: cap the output
+        // during expansion, and stop at the vault size, so
+        // a text repeating one token cannot expand without
+        // bound before the final count check.
+        if restored >= tokenized.vault.len()
+            || out.len() + (start - cursor) + original.len() > MAX_ENTRY_BYTES
+        {
+            return Err("restored text exceeds the entry size limit".into());
+        }
         out.push_str(&text[cursor..start]);
         out.push_str(original);
         cursor = start + close + 2;
         restored += 1;
+    }
+    if out.len() + (text.len() - cursor) > MAX_ENTRY_BYTES {
+        return Err("restored text exceeds the entry size limit".into());
     }
     out.push_str(&text[cursor..]);
     if restored != tokenized.vault.len() {

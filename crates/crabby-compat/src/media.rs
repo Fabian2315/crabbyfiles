@@ -274,7 +274,17 @@ fn parse_root_entries(data: &[u8], block_bytes: usize) -> Result<Vec<IsoEntry>, 
     Ok(entries)
 }
 
-const WINDOWS_MARKERS: &[&str] = &["setup.exe", "sources", "bootmgr", "efi", "autorun.inf"];
+/// Marker name and whether it must be a directory: `sources`
+/// and `efi` are directories, the rest are files. A marker
+/// whose record contradicts its type (or carries zero bytes)
+/// is a name without the thing it names.
+const WINDOWS_MARKERS: &[(&str, bool)] = &[
+    ("setup.exe", false),
+    ("sources", true),
+    ("bootmgr", false),
+    ("efi", true),
+    ("autorun.inf", false),
+];
 
 /// Inspect a user-supplied ISO image read-only. Refuses (Err)
 /// anything that is not a structurally valid ISO9660 image;
@@ -472,16 +482,29 @@ pub fn inspect_iso(path: &Path) -> Result<IsoInspection, String> {
             ));
         }
     }
-    let windows_markers: Vec<&'static str> = WINDOWS_MARKERS
-        .iter()
-        .copied()
-        .filter(|marker| {
-            root_entries.iter().any(|e| {
-                e.name.eq_ignore_ascii_case(marker)
-                    && (e.extent as u64 * block).saturating_add(e.size_bytes) <= file_size
-            })
-        })
-        .collect();
+    let mut windows_markers: Vec<&'static str> = Vec::new();
+    for &(marker, want_dir) in WINDOWS_MARKERS {
+        let Some(entry) = root_entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(marker))
+        else {
+            continue;
+        };
+        if entry.is_dir != want_dir || entry.size_bytes == 0 {
+            warnings.push(format!(
+                "root entry {} is a {} of {} bytes, not the {} Windows-media marker {marker}; \
+                 it does not count toward identification",
+                entry.name,
+                if entry.is_dir { "directory" } else { "file" },
+                entry.size_bytes,
+                if want_dir { "directory" } else { "file" },
+            ));
+            continue;
+        }
+        if (entry.extent as u64 * block).saturating_add(entry.size_bytes) <= file_size {
+            windows_markers.push(marker);
+        }
+    }
     if windows_markers.is_empty() {
         warnings.push(
             "no Windows install-media markers (setup.exe/sources/bootmgr/efi) in the root listing"
@@ -735,6 +758,41 @@ mod tests {
         assert!(!got.looks_like_windows_install_media());
         assert!(
             got.warnings.iter().any(|w| w.contains("beyond")),
+            "{:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proof20_marker_type_and_size_contradictions_not_windows_media() {
+        // SETUP.EXE as a zero-size directory and SOURCES as a
+        // zero-size file: names alone must not identify media.
+        let path = fixture_iso("p20marker", true, 20);
+        let mut img = std::fs::read(&path).unwrap();
+        let root = 19 * 2048;
+        let setup =
+            root + dir_record(&[0], 19, 2048, true).len() + dir_record(&[1], 19, 2048, true).len();
+        img[setup + 25] = 0x02; // directory flag on setup.exe
+        img[setup + 10..setup + 18].copy_from_slice(&[0; 8]); // size 0, both-endian
+        let sources = setup + dir_record(b"SETUP.EXE;1", 10, 1000, false).len();
+        img[sources + 25] = 0x00; // file flag on sources
+        img[sources + 10..sources + 18].copy_from_slice(&[0; 8]);
+        std::fs::write(&path, &img).unwrap();
+        let got = inspect_iso(&path).unwrap();
+        assert!(
+            !got.windows_markers.contains(&"setup.exe"),
+            "{:?}",
+            got.windows_markers
+        );
+        assert!(
+            !got.windows_markers.contains(&"sources"),
+            "{:?}",
+            got.windows_markers
+        );
+        assert!(!got.looks_like_windows_install_media());
+        assert!(
+            got.warnings.iter().any(|w| w.contains("SETUP.EXE")),
             "{:?}",
             got.warnings
         );

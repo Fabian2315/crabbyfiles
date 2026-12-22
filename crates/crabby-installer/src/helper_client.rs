@@ -505,7 +505,7 @@ pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<Help
             }
         }
     }
-    if !inv.helper_path.is_absolute() {
+    if !inv.helper_path.has_root() {
         return Err(format!(
             "helper path {} is not absolute; refusing to let PATH choose a privileged binary",
             inv.helper_path.display()

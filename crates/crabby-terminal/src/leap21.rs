@@ -121,10 +121,7 @@ pub(crate) fn name_is_safe(name: &str, max_len: usize, no_separators: bool) -> b
         !c.is_control()
             && c != '\u{7f}'
             && !(no_separators && (c == '/' || c == '\\'))
-            && !matches!(
-                c,
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-            )
+            && !crate::proof3::is_spoof_format(c)
     })
 }
 
@@ -600,7 +597,9 @@ pub mod xymodem {
         let start = index
             .checked_mul(per)
             .ok_or(XyError::Malformed("block index overflow"))?;
-        if start >= data.len() as u64 && !data.is_empty() {
+        // Empty data still has exactly one (index 0) block;
+        // exempting it let index 1 slice data[128..0] and panic.
+        if start > data.len() as u64 || (start == data.len() as u64 && !data.is_empty()) {
             return Err(XyError::Refused("block index past end of data"));
         }
         let start = start as usize;

@@ -218,7 +218,7 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                     String::new()
                 }
             };
-            if !path.is_absolute() {
+            if !path.has_root() {
                 errors.push(format!("SPICE unix socket path {s} must be absolute"));
             }
             if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
