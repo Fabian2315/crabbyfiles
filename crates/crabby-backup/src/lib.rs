@@ -293,6 +293,7 @@ pub mod restore_tags;
 pub mod shared_store;
 pub mod target_health;
 pub mod timeline;
+pub mod transfer_enforce;
 pub mod transfer_window;
 pub mod verify_plan;
 pub mod verify_schedule;
@@ -371,6 +372,7 @@ pub use timeline::{
     SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestoreAction, TimelineRestoreKind,
     TimelineRestorePlan, MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
 };
+pub use transfer_enforce::{pacing_rate_kib, window_gate, EnvState, Pacer, ThrottleBucket};
 pub use transfer_window::{
     clock_label, load_window, parse_clock, save_window, window_path, MeteredPolicy, TransferWindow,
     WindowAssessment,
@@ -3047,6 +3049,27 @@ pub fn run_backup_with_progress(
     // ingest so a missing/corrupt key file fails the run
     // with no snapshot created, never an unsigned snapshot
     // the operator believes is signed.
+    // Transfer-window pacing (transfer_enforce): a recorded
+    // throttle paces newly ingested bytes in every run,
+    // manual included; the hours/pause gate is the daemon
+    // tick's, so a human standing here is never trapped.
+    // A corrupt/mismatched policy fails closed before ingest
+    // rather than running unpaced against recorded intent.
+    // Metered state is unknown (no host probe yet), which
+    // fails slow to the metered rate, never fast.
+    let mut pacer = match transfer_enforce::pacing_rate_kib(
+        &job.job_dir(),
+        &job.id,
+        transfer_enforce::EnvState::UNKNOWN,
+    ) {
+        Ok(Some(rate)) => transfer_enforce::Pacer::new(rate),
+        Ok(None) => None,
+        Err(e) => {
+            return invalid(format!(
+                "transfer window policy unusable, backup not started: {e}"
+            ))
+        }
+    };
     let signing_seed = match &job.signing_key_file {
         Some(path) => Some(signing::load_signing_seed(path).map_err(|e| {
             BackupError::Invalid(format!(
@@ -3135,6 +3158,7 @@ pub fn run_backup_with_progress(
                  stats: &mut dedup::IngestStats,
                  copied_files: &mut usize,
                  fully_deduped_files: &mut usize,
+                 pacer: &mut Option<transfer_enforce::Pacer>,
                  progress: &mut dyn FnMut(&BackupProgress) -> bool|
      -> Result<()> {
         let mut files_done = 0usize;
@@ -3200,6 +3224,11 @@ pub fn run_backup_with_progress(
                 ));
             }
             entry.chunks = refs;
+            // Pace only bytes actually written to the store;
+            // deduped/reused content transfers nothing.
+            if let Some(pacer) = pacer.as_mut() {
+                pacer.pace(file_stats.new_bytes);
+            }
             stats.new_chunks += file_stats.new_chunks;
             stats.reused_chunks += file_stats.reused_chunks;
             stats.new_bytes += file_stats.new_bytes;
@@ -3220,6 +3249,7 @@ pub fn run_backup_with_progress(
         &mut stats,
         &mut copied_files,
         &mut fully_deduped_files,
+        &mut pacer,
         progress,
     ) {
         // Best-effort cleanup of the partial we just created.

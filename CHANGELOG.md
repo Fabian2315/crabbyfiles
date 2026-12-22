@@ -103,6 +103,32 @@ version (currently 0.2.0, pre-release; packaging prep on
   to list-safe characters; no real-server or real-Windows
   proof (Mail retest still owed). Offline unit + hostile
   corpus tests only.
+### Backup: transfer-window enforcement (2026-12-22)
+- **The recorded bandwidth/window policy is now enforced,
+  not just assessed** (AI-assisted, Roshan-directed; chief
+  lane 4). New `transfer_enforce` module: the stated-zone
+  daemon tick gates due jobs on allowed hours and
+  metered/battery pause policies (`ZoneDecision::WindowPaused`,
+  deferred with the reason and next allowed hour named, no
+  failure backoff recorded), and `run_backup` paces newly
+  ingested chunk bytes through a token bucket at the recorded
+  throttle (one-second burst, debt carried, idle banks at
+  most the burst; deduped/reused bytes are not charged).
+- **Unknown environment fails closed or slow, never fast.**
+  Metered/battery state is caller-supplied (`EnvState`);
+  there is no host probe yet, so the zone tick passes
+  unknown/unknown: pause policies defer with that named,
+  the throttle policy paces at the metered rate. A corrupt
+  or job-id-mismatched `transfer-window.txt` defers the tick
+  and refuses a run before ingest instead of running
+  unpaced against recorded intent.
+- **Honest limits**: hours are local wall-clock, so the gate
+  lives in the stated-zone tick only (the UTC tick never
+  guesses a zone); a manual run is paced but not
+  hours-gated; pacing sleeps between files, so one huge
+  file ingests to completion before the next wait; OS
+  metered/battery detection and real-target timing proof
+  remain in TESTING_BACKLOG. VM tests only.
 
 ### Files: archive-as-folder browsing tree (2026-12-22)
 - **Archive browsing is indexed, not quadratic.** The virtual
