@@ -279,6 +279,11 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
     // can be skipped as a unit; track line/col as we go.
     let mut line = 0usize;
     let mut line_start = 0usize; // byte offset of line start
+                                 // Column cache (line_start, offset, col): recounting
+                                 // chars from line start per misspelling was quadratic
+                                 // on one long line with many findings. Offsets only
+                                 // move forward, so each char is counted once.
+    let mut col_cache = (0usize, 0usize, 0usize);
     let mut i = 0usize;
     while i < scan.len() {
         // Skip whitespace, tracking lines.
@@ -346,7 +351,12 @@ pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
                     return report;
                 }
                 let offset = chunk_start + start;
-                let col = scan[line_start..offset].chars().count();
+                let col = if col_cache.0 == line_start && col_cache.1 <= offset {
+                    col_cache.2 + scan[col_cache.1..offset].chars().count()
+                } else {
+                    scan[line_start..offset].chars().count()
+                };
+                col_cache = (line_start, offset, col);
                 let suggestions = suggestion_cache
                     .entry(token.to_string())
                     .or_insert_with(|| dict.suggest(token))
@@ -392,6 +402,7 @@ pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
     let mut prev: Option<(String, usize)> = None; // (lower, end offset)
     let mut line = 0usize;
     let mut line_start = 0usize;
+    let mut col_cache = (0usize, 0usize, 0usize);
     let mut i = 0usize;
     while i < scan.len() {
         let c = scan[i..].chars().next().unwrap_or(' ');
@@ -424,11 +435,17 @@ pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
         let lower = word.to_lowercase();
         if let Some((p, _)) = &prev {
             if *p == lower && out.len() < MAX_MISSPELLINGS {
+                let col = if col_cache.0 == line_start && col_cache.1 <= start {
+                    col_cache.2 + scan[col_cache.1..start].chars().count()
+                } else {
+                    scan[line_start..start].chars().count()
+                };
+                col_cache = (line_start, start, col);
                 out.push(RepeatedWord {
                     word: word.to_string(),
                     offset: start,
                     line,
-                    col: scan[line_start..start].chars().count(),
+                    col,
                 });
             }
         }
@@ -892,5 +909,20 @@ mod user_dictionary_tests {
             .misspellings
             .iter()
             .all(|m| m.suggestions == report.misspellings[0].suggestions));
+    }
+    #[test]
+    fn proof8_spell_column_not_recounted_per_finding() {
+        // Column was recounted from line start per misspelling:
+        // 500 findings x ~800KB single line.
+        let text = format!("{}{}", "the ".repeat(200_000), "zzzzz ".repeat(500));
+        let report = check_text(&text, &Dictionary::builtin());
+        assert_eq!(report.misspellings.len(), 500);
+        assert_eq!(report.misspellings[499].col, 800_000 + 499 * 6);
+        // Alternating prefix (no repeats) so the capped
+        // findings land at the end of a long line.
+        let text = format!("{}{}", "aa bb ".repeat(100_000), "cat ".repeat(600));
+        let repeated = find_repeated_words(&text);
+        assert_eq!(repeated.len(), 500);
+        assert_eq!(repeated[499].col, 600_000 + 500 * 4);
     }
 }

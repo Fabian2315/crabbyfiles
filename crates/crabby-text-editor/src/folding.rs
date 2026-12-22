@@ -304,6 +304,12 @@ fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
     };
     let mut out = Vec::new();
     let mut i = 0;
+    // Last line containing each closer, computed lazily on
+    // first need: an unterminated opener otherwise rescans
+    // to EOF, and a flood of unterminated openers rescans
+    // per opener (quadratic).
+    let mut last_closer: std::collections::HashMap<&str, Option<usize>> =
+        std::collections::HashMap::new();
     while i < lines.len() {
         let t = lines[i].trim_start();
         let opener: Option<(&str, &str)> = match block {
@@ -315,7 +321,11 @@ fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
         };
         if let Some((open, close)) = opener {
             let rest = &t[open.len()..];
-            if !rest.contains(close) {
+            let closer_may_exist = last_closer
+                .entry(close)
+                .or_insert_with(|| lines.iter().rposition(|l| l.contains(close)))
+                .map_or(false, |last| last > i);
+            if !rest.contains(close) && closer_may_exist {
                 let mut j = i + 1;
                 let mut found = None;
                 while j < lines.len() {
@@ -891,7 +901,10 @@ impl FoldState {
     /// Lines the view should paint, in order.
     pub fn visible_lines(&self, folds: &[FoldRange], total_lines: usize) -> Vec<usize> {
         let hidden = self.hidden_intervals(folds);
-        let mut out = Vec::with_capacity(total_lines);
+        // Clamp the reservation: a forged total_lines of
+        // usize::MAX panicked on capacity overflow before
+        // any line was produced.
+        let mut out = Vec::with_capacity(total_lines.min(1 << 20));
         let mut idx = 0usize;
         for line in 0..total_lines {
             while idx < hidden.len() && hidden[idx].1 < line {
@@ -908,7 +921,24 @@ impl FoldState {
     /// Total lines currently hidden by collapsed folds (nested
     /// collapses counted once).
     pub fn hidden_line_count(&self, folds: &[FoldRange], total_lines: usize) -> usize {
-        total_lines - self.visible_lines(folds, total_lines).len()
+        // Arithmetic over merged intervals: materialising
+        // every visible line to count the hidden ones made
+        // a forged huge total_lines allocate/panic.
+        if total_lines == 0 {
+            return 0;
+        }
+        self.hidden_intervals(folds)
+            .iter()
+            .map(|&(start, end)| {
+                let end = end.min(total_lines - 1);
+                if start > end {
+                    0
+                } else {
+                    end - start + 1
+                }
+            })
+            .fold(0usize, usize::saturating_add)
+            .min(total_lines)
     }
 
     /// Line reached by stepping `delta` *visible* lines from
@@ -925,17 +955,44 @@ impl FoldState {
         if total_lines == 0 {
             return 0;
         }
-        let vis = self.visible_lines(folds, total_lines);
-        // Index of `from` in visible lines; if `from` itself is
-        // hidden, anchor at the visible line above it.
-        let idx = match vis.binary_search(&from) {
-            Ok(i) => i as isize,
-            Err(i) => i as isize - 1,
-        };
-        let target = idx
-            .saturating_add(delta)
-            .clamp(0, vis.len().saturating_sub(1) as isize);
-        vis[target as usize]
+        // Arithmetic over hidden intervals instead of
+        // materialising every visible line (a forged huge
+        // total_lines allocated/panicked per caret step).
+        let hidden = self.hidden_intervals(folds);
+        let hidden_count = self.hidden_line_count(folds, total_lines);
+        let vis_len = total_lines - hidden_count;
+        if vis_len == 0 {
+            return 0;
+        }
+        // Visible index of `from`; if `from` itself is
+        // hidden, anchor at the visible line above it:
+        // subtracting hidden lines up to and including
+        // `from` gives exactly that anchor's index.
+        let from = from.min(total_lines - 1);
+        let hidden_up_to = hidden
+            .iter()
+            .map(|&(start, end)| {
+                let end = end.min(from);
+                if start > end {
+                    0
+                } else {
+                    end - start + 1
+                }
+            })
+            .fold(0usize, usize::saturating_add);
+        let idx = from.saturating_sub(hidden_up_to);
+        let target = (idx as i128 + delta as i128).clamp(0, vis_len as i128 - 1) as usize;
+        // Line at visible index `target`: shift past each
+        // hidden interval the running line reaches.
+        let mut line = target;
+        for &(start, end) in &hidden {
+            if line >= start {
+                line = line.saturating_add(end - start + 1);
+            } else {
+                break;
+            }
+        }
+        line.min(total_lines - 1)
     }
 
     /// How many of `match_lines` (start line per find match) sit
@@ -1726,5 +1783,23 @@ mod leap8_tests {
         let text = "<div>\n".repeat(60_000) + &"</span>\n".repeat(60_000);
         let doc = Document::from_path(std::path::PathBuf::from("a.html"), text);
         assert!(compute_folds(&doc).is_empty());
+    }
+    #[test]
+    fn proof8_unterminated_comment_flood_and_forged_totals() {
+        // Every unterminated /* opener rescanned all following
+        // lines for the closer: O(lines^2) contains() checks.
+        let doc = Document::from_path(std::path::PathBuf::from("x.rs"), "/* x\n".repeat(60_000));
+        assert!(compute_folds(&doc).is_empty());
+        let doc = Document::from_path(
+            std::path::PathBuf::from("x.html"),
+            "<!-- x\n".repeat(60_000),
+        );
+        assert!(compute_folds(&doc).is_empty());
+        // Forged total_lines: capacity overflow panic /
+        // materialising every line to count hidden ones.
+        let state = FoldState::new();
+        assert_eq!(state.hidden_line_count(&[], usize::MAX), 0);
+        assert_eq!(state.visible_step(&[], usize::MAX, 5, 1), 6);
+        assert_eq!(state.visible_lines(&[], 3), vec![0, 1, 2]);
     }
 }

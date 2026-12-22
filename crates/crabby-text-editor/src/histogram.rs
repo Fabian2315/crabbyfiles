@@ -549,10 +549,30 @@ pub fn refine_pair(old_line: &str, new_line: &str, kind: TokenKind) -> Vec<Refin
         }];
     }
     let (n, m) = (ot.len(), nt.len());
+    // Intern tokens first: comparing whole token slices per
+    // DP cell rescanned long shared-prefix tokens up to
+    // n*m times (the cell cap bounds cells, not compare
+    // cost). Hashing each token once makes cells O(1).
+    fn intern_all<'a>(
+        intern: &mut std::collections::HashMap<&'a str, u32>,
+        line: &'a str,
+        toks: &[(usize, usize)],
+    ) -> Vec<u32> {
+        toks.iter()
+            .map(|&(s, e)| {
+                let tok = &line[s..e];
+                let next = intern.len() as u32;
+                *intern.entry(tok).or_insert(next)
+            })
+            .collect()
+    }
+    let mut intern: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let old_ids = intern_all(&mut intern, old_line, &ot);
+    let new_ids = intern_all(&mut intern, new_line, &nt);
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if old_line[ot[i].0..ot[i].1] == new_line[nt[j].0..nt[j].1] {
+            dp[i][j] = if old_ids[i] == new_ids[j] {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -576,7 +596,7 @@ pub fn refine_pair(old_line: &str, new_line: &str, kind: TokenKind) -> Vec<Refin
         spans.push(span);
     };
     while i < n && j < m {
-        if old_line[ot[i].0..ot[i].1] == new_line[nt[j].0..nt[j].1] {
+        if old_ids[i] == new_ids[j] {
             push(
                 &mut spans,
                 RefinedSpan {
@@ -822,5 +842,16 @@ mod tests {
         let huge = "a\n".repeat(2_000_000);
         let d = histogram_diff(&huge, &huge);
         assert_eq!(d.old_lines, 2_000_000);
+    }
+    #[test]
+    fn proof8_refine_pair_long_tokens_not_recompared_per_cell() {
+        // DP cell count was capped, but each cell compared
+        // whole long tokens: 250k compares x ~1000 bytes.
+        let old = format!("{}x ", "a".repeat(9_999)).repeat(500);
+        let new = format!("{}y ", "a".repeat(9_999)).repeat(500);
+        let spans = refine_pair(&old, &new, TokenKind::Word);
+        assert!(!spans.is_empty());
+        assert_eq!(spans.last().unwrap().old_end, old.len());
+        assert_eq!(spans.last().unwrap().new_end, new.len());
     }
 }

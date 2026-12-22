@@ -352,6 +352,12 @@ use std::path::{Path, PathBuf};
 /// agent facade keeps its own stricter cap.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Aggregate byte budget for retained undo snapshots (full
+/// text clones). Past it the oldest snapshots drop, so a
+/// large document keeps fewer undo steps instead of
+/// retaining count-cap x document-size bytes.
+pub const MAX_UNDO_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read a file with the [`MAX_FILE_BYTES`] cap enforced
 /// *during* the read (`take(cap + 1)`), so a file that grows
 /// between a metadata check and the read still cannot force
@@ -749,6 +755,10 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
     let b = line.as_bytes();
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0usize;
+    // Once a '<' finds no '>' on the line, no later '<' can
+    // open a tag either; rescanning to end-of-line per '<'
+    // made a tag flood quadratic.
+    let mut tags_possible = true;
     let push = |spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind| {
         if end > start {
             spans.push(Span { start, end, kind });
@@ -940,11 +950,15 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
             continue;
         }
         // HTML tags.
-        if lang == Language::Html && c == '<' {
-            let end = line[i..].find('>').map(|o| i + o + 1).unwrap_or(b.len());
-            push(&mut spans, i, end, TokenKind::Keyword);
-            i = end;
-            continue;
+        if lang == Language::Html && c == '<' && tags_possible {
+            match line[i..].find('>') {
+                Some(o) => {
+                    push(&mut spans, i, i + o + 1, TokenKind::Keyword);
+                    i += o + 1;
+                    continue;
+                }
+                None => tags_possible = false,
+            }
         }
         i += line[i..]
             .chars()
@@ -1286,7 +1300,16 @@ impl Document {
                 cursor: self.cursor,
                 anchor: self.anchor,
             });
-            if self.undo.len() > 200 {
+            // Count cap and aggregate byte cap: snapshots are
+            // full-text clones, so 200 of them on a 32MiB
+            // document retained ~6.4GiB. Oldest snapshots drop
+            // first; at least the newest always stays, so one
+            // undo step survives even for a huge document.
+            while self.undo.len() > 200
+                || (self.undo.len() > 1
+                    && self.undo.iter().map(|s| s.text.len()).sum::<usize>()
+                        > MAX_UNDO_SNAPSHOT_BYTES)
+            {
                 self.undo.remove(0);
             }
         }
@@ -1307,6 +1330,11 @@ impl Document {
             cursor: self.cursor,
             anchor: self.anchor,
         });
+        while self.redo.len() > 1
+            && self.redo.iter().map(|s| s.text.len()).sum::<usize>() > MAX_UNDO_SNAPSHOT_BYTES
+        {
+            self.redo.remove(0);
+        }
         self.text = snap.text;
         self.cursor = clamp_boundary(&self.text, snap.cursor);
         self.anchor = clamp_boundary(&self.text, snap.anchor);
@@ -2921,10 +2949,20 @@ impl Editor {
     }
 
     pub fn doc(&self) -> &Document {
+        // `tabs` is pub: a forged empty list must not panic
+        // (len - 1 underflow / index). Report a shared empty
+        // document; doc_mut reseeds a real tab.
+        if self.tabs.is_empty() {
+            static EMPTY: std::sync::OnceLock<Document> = std::sync::OnceLock::new();
+            return EMPTY.get_or_init(|| Document::untitled(0));
+        }
         &self.tabs[self.active.min(self.tabs.len() - 1)]
     }
 
     pub fn doc_mut(&mut self) -> &mut Document {
+        if self.tabs.is_empty() {
+            self.new_tab();
+        }
         self.active = self.active.min(self.tabs.len() - 1);
         &mut self.tabs[self.active]
     }
@@ -3622,5 +3660,33 @@ mod tests {
         let err = read_file_capped_to(&path, 3).unwrap_err();
         assert!(err.contains("3 bytes"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn proof8_highlight_html_tag_flood_and_undo_budget_and_empty_editor() {
+        // Every '<' with no later '>' rescanned to end of line.
+        let text = "<".repeat(400_000);
+        let spans = highlight(&text, Language::Html);
+        assert_eq!(spans.len(), 1);
+        // Undo snapshots are full-text clones capped only by
+        // count (200): a 1MiB document retained ~200MiB.
+        let mut d = doc(&"a".repeat(1_000_000));
+        for i in 0..100 {
+            d.cursor = d.text.len();
+            d.anchor = d.cursor;
+            d.insert(if i % 2 == 0 { "b" } else { "c" });
+            d.break_coalesce();
+        }
+        let mut undos = 0usize;
+        while d.undo() {
+            undos += 1;
+        }
+        assert!(undos < 100, "undo retained {undos} 1MiB snapshots");
+        assert!(undos >= 8, "undo budget too tight: {undos}");
+        // Forged empty tab list panicked doc()/doc_mut().
+        let mut editor = Editor::new();
+        editor.tabs.clear();
+        assert_eq!(editor.doc().text, "");
+        editor.doc_mut().insert("x");
+        assert_eq!(editor.doc().text, "x");
     }
 }

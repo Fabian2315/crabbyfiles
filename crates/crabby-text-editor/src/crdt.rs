@@ -523,6 +523,22 @@ impl Crdt {
             self.stats.duplicate_ops = self.stats.duplicate_ops.saturating_add(1);
             return Integrated::Duplicate;
         }
+        // Dependency seen but absent as an element: it was
+        // garbage-collected (or never was an element). An
+        // insert anchored on it can never drain — buffering
+        // it forever was a false "pending"; refuse honestly.
+        // A delete of it is already effected, so it applies
+        // as a no-op and advances the frontier.
+        if let Some(dep) = op.dependency() {
+            if !self.elements.contains_key(&dep) && self.is_seen(dep) {
+                if matches!(op, Op::Insert { .. }) {
+                    self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                    return Integrated::Refused;
+                }
+                self.apply(op);
+                return Integrated::Applied;
+            }
+        }
         if self.admission_cap_refused(&op) {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
@@ -731,9 +747,91 @@ impl Crdt {
         ops.extend(other.pending.values().copied());
         ops.sort_by_key(|op| (matches!(op, Op::Delete { .. }), op.id().seq, op.id().actor));
         let mut applied = 0;
+        let mut refused_actors: std::collections::BTreeSet<u32> = Default::default();
         for op in ops {
-            if self.integrate(op) == Integrated::Applied {
-                applied += 1;
+            match self.integrate(op) {
+                Integrated::Applied => applied += 1,
+                Integrated::Refused => {
+                    refused_actors.insert(op.id().actor);
+                }
+                _ => {}
+            }
+        }
+        // Adopt the source's version frontier and ahead/seen
+        // set. Transferring only surviving elements lost the
+        // record of GC'd inserts/deletes: a late joiner
+        // merging from a GC'd replica re-applied the original
+        // insert as fresh and resurrected deleted text.
+        // Actors with cap-refused ops keep their old frontier
+        // (adopting it would mark live data seen and lose it
+        // permanently), and adoption never covers an op still
+        // pending here (drain would drop it as a duplicate).
+        self.clock = self.clock.max(other.clock);
+        for (&actor, &frontier) in &other.vector {
+            if refused_actors.contains(&actor) {
+                continue;
+            }
+            if !self.vector.contains_key(&actor) && self.vector.len() >= MAX_ACTORS {
+                continue;
+            }
+            let mut adopt = frontier;
+            for pending in self.pending.values() {
+                if pending.id().actor == actor && pending.id().seq <= adopt {
+                    adopt = adopt.min(pending.id().seq.saturating_sub(1));
+                }
+            }
+            let entry = self.vector.entry(actor).or_insert(0);
+            if adopt > *entry {
+                *entry = adopt;
+            }
+            if actor == self.actor && *entry >= self.next_seq {
+                self.next_seq = entry.saturating_add(1);
+            }
+        }
+        for &id in &other.seen {
+            if refused_actors.contains(&id.actor)
+                || self.pending.contains_key(&id)
+                || self.is_seen(id)
+                || self.seen.len() >= MAX_SEEN
+            {
+                continue;
+            }
+            if !self.vector.contains_key(&id.actor) && self.vector.len() >= MAX_ACTORS {
+                continue;
+            }
+            self.vector.entry(id.actor).or_insert(0);
+            self.seen.insert(id);
+            self.ahead.entry(id.actor).or_default().insert(id.seq);
+        }
+        // Prune seen/ahead now covered by adopted frontiers,
+        // and drop pending inserts anchored on elements the
+        // adopted frontier proves were GC'd.
+        let covered: Vec<Id> = self
+            .seen
+            .iter()
+            .copied()
+            .filter(|id| self.vector.get(&id.actor).is_some_and(|&f| id.seq <= f))
+            .collect();
+        for id in covered {
+            self.seen.remove(&id);
+            if let Some(set) = self.ahead.get_mut(&id.actor) {
+                set.remove(&id.seq);
+            }
+        }
+        let orphaned: Vec<Id> = self
+            .pending
+            .values()
+            .filter(|op| {
+                matches!(op, Op::Insert { .. })
+                    && op
+                        .dependency()
+                        .is_some_and(|dep| !self.elements.contains_key(&dep) && self.is_seen(dep))
+            })
+            .map(|op| op.id())
+            .collect();
+        for id in orphaned {
+            if self.take_pending(id).is_some() {
+                self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             }
         }
         applied
@@ -1338,5 +1436,30 @@ mod tests {
         }
         let vector = c2.version_vector();
         let _ = c2.collect_garbage(&[vector]);
+    }
+    #[test]
+    fn proof8_merge_after_gc_does_not_resurrect() {
+        // merge_state transferred elements but not the version
+        // vector: a late joiner merging from a GC'd replica
+        // re-applied the original insert as fresh.
+        let mut a = Crdt::new(1);
+        let ops = a.insert_local(0, "x").unwrap();
+        let del = a.delete_range_local(0, 1).unwrap();
+        assert_eq!(a.collect_garbage(&[a.version_vector()]), 1);
+        let mut c = Crdt::new(3);
+        c.merge_state(&a);
+        assert_eq!(c.integrate(ops[0]), Integrated::Duplicate);
+        assert_eq!(c.integrate(del[0]), Integrated::Duplicate);
+        assert_eq!(c.text(), "");
+        // An insert anchored on a GC'd tombstone buffered
+        // forever; it can never drain and must be refused.
+        let forged = Op::Insert {
+            id: Id { actor: 9, seq: 1 },
+            after: Some(ops[0].id()),
+            ch: 'y',
+            ts: 99,
+        };
+        assert_eq!(a.integrate(forged), Integrated::Refused);
+        assert_eq!(a.stats().pending, 0);
     }
 }
