@@ -4,12 +4,12 @@
 //! [`crate::extensions`]), and evaluate rules against a request
 //! context with Chrome's priority / action-precedence rules.
 //!
-//! Honest scope: this is the rules model only. Nothing here is
-//! wired into the network stack, no ruleset is loaded from an
-//! installed extension (there is no extension install/runtime
-//! yet), and there are no dynamic/session rules, no
-//! `updateDynamicRules`/`updateEnabledRulesets` API, no
-//! `getMatchedRules` feedback, and no compiled rule index --
+//! Honest scope: this is the rules model only. The installed-
+//! extension registry (`crate::extension_registry`) loads
+//! static rulesets from packages, owns dynamic/session pools,
+//! and evaluates across extensions, but nothing is wired into
+//! the live network stack yet and there is no compiled rule
+//! index --
 //! evaluation is a linear scan, so a 30,000-rule ruleset costs
 //! 30,000 condition checks per request until an index lands.
 //! Evaluating a ruleset blocks, redirects, and rewrites nothing
@@ -455,7 +455,7 @@ impl RuleAction {
     /// Chrome's tie-break when priorities are equal:
     /// allow/allowAllRequests > block > upgradeScheme >
     /// redirect > modifyHeaders.
-    fn precedence(&self) -> u8 {
+    pub(crate) fn precedence(&self) -> u8 {
         match self {
             Self::Allow | Self::AllowAllRequests => 4,
             Self::Block => 3,
@@ -777,7 +777,7 @@ impl Ruleset {
     }
 }
 
-fn resolve_redirect(redirect: &Redirect, rule: &Rule, request: &RequestContext) -> RedirectTarget {
+pub(crate) fn resolve_redirect(redirect: &Redirect, rule: &Rule, request: &RequestContext) -> RedirectTarget {
     match redirect {
         Redirect::Url(url) => RedirectTarget::Url(url.clone()),
         Redirect::ExtensionPath(path) => RedirectTarget::ExtensionPath(path.clone()),

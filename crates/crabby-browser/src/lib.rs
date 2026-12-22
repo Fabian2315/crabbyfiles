@@ -135,6 +135,7 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_package;
+pub mod extension_registry;
 pub mod extensions;
 pub mod favicon;
 pub mod forms;
@@ -243,6 +244,15 @@ pub use extension_package::{
     PackageEntry, PackageFormat, PackageReport, SignatureStatus, UnpackReport,
     MAX_CRX_HEADER_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES,
     MAX_PACKAGE_PATH_CHARS, MAX_PACKAGE_RATIO, MAX_PACKAGE_TOTAL_BYTES,
+};
+pub use extension_registry::{
+    ContentScriptMatch, ExtensionRegistry, ExtensionResource, ExtensionSummary, InstallConsent,
+    InstallOutcome, InstallSource, InstalledExtension, InstalledFile, InstalledRuleset,
+    MatchedRuleRecord, MatchedRuleRef, RegistryDecision, RuleSource, SuppressedRule,
+    MAX_DYNAMIC_RULES, MAX_DYNAMIC_SESSION_REGEX_RULES, MAX_ENABLED_STATIC_RULESETS,
+    MAX_ENABLED_STATIC_RULES_TOTAL, MAX_EVALUATION_REFS, MAX_INSTALLED_EXTENSIONS,
+    MAX_MATCHED_RULE_HISTORY, MAX_MERGED_HEADER_OPS, MAX_REGISTRY_STATE_BYTES, MAX_SESSION_RULES,
+    MAX_STATIC_RULESETS,
 };
 pub use extensions::{
     glob_match, parse_extension_version, parse_manifest, parse_manifest_bytes,
