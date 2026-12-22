@@ -461,6 +461,11 @@ fn validate_day_logs(logs: &[DayLog], today: CivilDate) -> Result<(), String> {
         if !log.date.is_valid() {
             return Err("day log date is not a valid date".into());
         }
+        // A future log cannot already be met: it credited
+        // days_met/streak/adherence (proof round 12).
+        if log.date > today {
+            return Err(format!("day log date {} is in the future", log.date.iso()));
+        }
         if log.planned_min < 0 || log.done_min < 0 {
             return Err(format!("negative minutes on {}", log.date.iso()));
         }

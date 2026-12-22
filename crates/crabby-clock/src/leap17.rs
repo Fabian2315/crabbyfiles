@@ -591,6 +591,14 @@ pub fn radio_symbol_from_pulse17(signal: RadioSignal17, width_ms: f64) -> Option
     if !finite_in17(width_ms, 1.0, 2_000.0) {
         return None;
     }
+    // An exact nominal width is that symbol, even when it
+    // also falls inside a wider symbol's tolerance band
+    // (WWVB/JJY 500 ms sits in the 800 ms band; proof 12).
+    for symbol in 0..=2u8 {
+        if radio_pulse_ms17(signal, symbol).is_some_and(|n| width_ms == f64::from(n)) {
+            return Some(symbol);
+        }
+    }
     let mut found: Option<u8> = None;
     for symbol in 0..=2u8 {
         if let Some(nominal) = radio_pulse_ms17(signal, symbol) {
@@ -2274,11 +2282,20 @@ fn edtf_year_span17(first: i64, last: i64) -> Option<u32> {
     }
     for x_count in 1..=4u32 {
         let span = 10i64.pow(x_count);
-        // Positive: 1980..=1989. Negative: -1989..=-1980.
-        if last - first == span - 1
-            && (first.rem_euclid(span) == 0 || (last + 1).rem_euclid(span) == 0)
-            && first.signum() == last.signum()
-        {
+        // Positive: 1980..=1989 (including 0..=999 for
+        // "0XXX"). Negative: -1989..=-1980 (including
+        // -999..=0 for "-0XXX"). The old signum check
+        // rejected every span touching year zero, so the
+        // parser's own output was refused by consumers
+        // (proof round 12).
+        let aligned = if first >= 0 {
+            first.rem_euclid(span) == 0
+        } else if last <= 0 {
+            last.rem_euclid(span) == 0
+        } else {
+            false
+        };
+        if last - first == span - 1 && aligned {
             return Some(x_count);
         }
     }

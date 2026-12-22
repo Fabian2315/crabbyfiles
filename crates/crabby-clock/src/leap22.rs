@@ -447,7 +447,8 @@ pub fn time_to_fraction_steady_state22(ke_per_h: f64, fraction: f64) -> Option<f
     if !positive22(ke_per_h, 1.0e7) || !finite_in22(fraction, 0.0, 1.0 - f64::EPSILON) {
         return None;
     }
-    ok22(-(1.0 - fraction).ln() / ke_per_h)
+    // -ln(1 - f) via ln1p: 1 - f rounds to 1 at tiny f.
+    ok22(-(-fraction).ln_1p() / ke_per_h)
 }
 
 /// Oral (first-order absorption) concentration, the Bateman
@@ -956,7 +957,16 @@ pub fn survivors22(initial_count: f64, log_reduction: f64) -> Option<f64> {
     if !nonnegative22(initial_count, 1.0e18) || !nonnegative22(log_reduction, 1.0e6) {
         return None;
     }
-    ok22(initial_count * 10f64.powf(-log_reduction))
+    // Log domain when 10^-LR underflows before the
+    // compensating multiply (proof round 12).
+    let factor = 10f64.powf(-log_reduction);
+    if factor > 0.0 {
+        return ok22(initial_count * factor);
+    }
+    if initial_count == 0.0 {
+        return Some(0.0);
+    }
+    ok22((initial_count.ln() - log_reduction * std::f64::consts::LN_10).exp())
 }
 
 /// `D`-value at a new temperature from the reference `D`
@@ -969,7 +979,12 @@ pub fn d_at_temp22(d_ref_min: f64, t_ref_c: f64, t_c: f64, z_c: f64) -> Option<f
     {
         return None;
     }
-    ok22(d_ref_min * 10f64.powf((t_ref_c - t_c) / z_c))
+    let exponent = (t_ref_c - t_c) / z_c;
+    let factor = 10f64.powf(exponent);
+    if factor > 0.0 && factor.is_finite() {
+        return ok22(d_ref_min * factor);
+    }
+    ok22((d_ref_min.ln() + exponent * std::f64::consts::LN_10).exp())
 }
 
 /// Lethality rate relative to a reference temperature:
@@ -1126,7 +1141,14 @@ pub fn shelf_life_at_temp_q10_22(
     {
         return None;
     }
-    ok22(life_ref_days / q10.powf((t_c - t_ref_c) / 10.0))
+    // Log domain when the q10 power under/overflows
+    // before the division (proof round 12).
+    let exponent = (t_c - t_ref_c) / 10.0;
+    let denominator = q10.powf(exponent);
+    if denominator > 0.0 && denominator.is_finite() {
+        return ok22(life_ref_days / denominator);
+    }
+    ok22((life_ref_days.ln() - exponent * q10.ln()).exp())
 }
 
 /// Accelerated-ageing factor: how many use-temperature days
@@ -1454,7 +1476,9 @@ pub fn soc_exponential_charge22(soc0: f64, tau_h: f64, t_h: f64) -> Option<f64> 
     if !fraction22(soc0) || !positive22(tau_h, 1.0e7) || !nonnegative22(t_h, 1.0e9) {
         return None;
     }
-    ok22(1.0 - (1.0 - soc0) * (-t_h / tau_h).exp())
+    // soc0 + (1-soc0)(1 - exp(-t/tau)) via expm1: the
+    // direct form reads exactly soc0 at tiny t/tau.
+    ok22(soc0 + (1.0 - soc0) * (-(-t_h / tau_h).exp_m1()))
 }
 
 /// Time to reach `soc_target` under exponential charging:
@@ -1468,7 +1492,15 @@ pub fn time_to_soc_exponential22(soc0: f64, soc_target: f64, tau_h: f64) -> Opti
     {
         return None;
     }
-    ok22(tau_h * ((1.0 - soc0) / (1.0 - soc_target)).ln())
+    // ln((1-soc0)/(1-target)) in ln1p form when close.
+    let a = 1.0 - soc0;
+    let b = 1.0 - soc_target;
+    let log_ratio = if a <= 2.0 * b {
+        ((soc_target - soc0) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    };
+    ok22(tau_h * log_ratio)
 }
 
 /// SOC after constant-current discharge. Refuses (rather
@@ -1529,7 +1561,9 @@ pub fn self_discharge_soc22(soc0: f64, rate_per_month: f64, months: f64) -> Opti
     {
         return None;
     }
-    ok22(soc0 * (1.0 - rate_per_month).powf(months))
+    // exp(months * ln1p(-r)): 1 - r rounds to 1 at tiny
+    // rates and the discharge vanished (proof round 12).
+    ok22(soc0 * (months * (-rate_per_month).ln_1p()).exp())
 }
 
 /// Months for self-discharge alone to halve the stored
@@ -1584,7 +1618,7 @@ pub fn capacity_after_cycles22(initial_ah: f64, fade_per_cycle: f64, cycles: u32
     {
         return None;
     }
-    ok22(initial_ah * (1.0 - fade_per_cycle).powi(cycles as i32))
+    ok22(initial_ah * (f64::from(cycles) * (-fade_per_cycle).ln_1p()).exp())
 }
 
 /// Cycles until capacity fades to `target_fraction` of its

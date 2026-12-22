@@ -19,8 +19,8 @@ use crate::analytics::{
     Participant, SeasonEvent,
 };
 use crate::dst::{
-    conversion_table, effective_offset, next_business_overlap, next_transition, next_transitions,
-    offset_difference_label, ConversionRow,
+    conversion_table, effective_offset_checked, next_business_overlap, next_transition,
+    next_transitions, offset_difference_label, ConversionRow,
 };
 use crate::leap6::{
     countdown_announcements, estimate_drift, expand_rrule, movable_feasts, parse_rrule,
@@ -353,13 +353,19 @@ impl AgentApi {
     /// (current rule families, not a full tz database).
     pub fn world_clock(&self, now_unix: i64) -> Result<Vec<(&'static str, i32, bool)>, String> {
         self.read_gate()?;
-        Ok(WORLD_CITIES
+        // Coverage-honest: before a city's modelled era the
+        // unchecked offset presented standard time as fact
+        // (proof round 12).
+        WORLD_CITIES
             .iter()
             .map(|city| {
-                let (offset, dst) = effective_offset(city, now_unix);
-                (city.name, offset, dst)
+                effective_offset_checked(city, now_unix)
+                    .map(|(offset, dst)| (city.name, offset, dst))
+                    .ok_or_else(|| {
+                        format!("offset for {} is not modelled at {now_unix}", city.name)
+                    })
             })
-            .collect())
+            .collect()
     }
 
     pub fn focus_state(&self) -> Result<&FocusSession, String> {
@@ -393,13 +399,16 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<Vec<(&'static str, &'static str, i32, bool)>, String> {
         self.read_gate()?;
-        Ok(search_cities(query)
+        search_cities(query)
             .into_iter()
             .map(|city| {
-                let (offset, dst) = effective_offset(city, now_unix);
-                (city.name, city.country, offset, dst)
+                effective_offset_checked(city, now_unix)
+                    .map(|(offset, dst)| (city.name, city.country, offset, dst))
+                    .ok_or_else(|| {
+                        format!("offset for {} is not modelled at {now_unix}", city.name)
+                    })
             })
-            .collect())
+            .collect()
     }
 
     /// Detail for one city by exact catalogue name: local
@@ -411,7 +420,8 @@ impl AgentApi {
         let Some(city) = WORLD_CITIES.iter().find(|c| c.name == name) else {
             return Ok(None);
         };
-        let (offset_min, is_dst) = effective_offset(city, now_unix);
+        let (offset_min, is_dst) = effective_offset_checked(city, now_unix)
+            .ok_or_else(|| format!("offset for {} is not modelled at {now_unix}", city.name))?;
         let local = civil_from_unix(now_unix, offset_min);
         let sun = sun_times(city, local.year, local.month, local.day, offset_min);
         let (sunrise_min, sunset_min) = match sun {
@@ -581,10 +591,17 @@ impl AgentApi {
         self.read_gate()?;
         let a = WORLD_CITIES.iter().find(|c| c.name == a_name);
         let b = WORLD_CITIES.iter().find(|c| c.name == b_name);
-        Ok(match (a, b) {
-            (Some(a), Some(b)) => Some(offset_difference_label(a, b, now_unix)),
-            _ => None,
-        })
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                if effective_offset_checked(a, now_unix).is_none()
+                    || effective_offset_checked(b, now_unix).is_none()
+                {
+                    return Err(format!("offset difference is not modelled at {now_unix}"));
+                }
+                Ok(Some(offset_difference_label(a, b, now_unix)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn city_by_name(&self, name: &str) -> Option<&'static crate::model::WorldCity> {
@@ -829,7 +846,7 @@ impl AgentApi {
                 .saturating_mul(86_400)
                 .saturating_add(12 * 3600)
                 .saturating_sub(city.offset_min as i64 * 60);
-            let (offset, _) = effective_offset(city, probe);
+            let (offset, _) = effective_offset_checked(city, probe)?;
             twilight_bands(city, date, offset)
         }))
     }
@@ -1005,7 +1022,10 @@ impl AgentApi {
         let Some(method) = crate::leap10::PrayerMethod::from_name(method_name) else {
             return Ok(None);
         };
-        let (offset_min, _) = effective_offset(city, now_unix);
+        let (offset_min, _) = match effective_offset_checked(city, now_unix) {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
         let local = civil_from_unix(now_unix, offset_min);
         let Some(date) = CivilDate::new(local.year, local.month, local.day) else {
             return Ok(None);
@@ -1999,6 +2019,15 @@ impl AgentApi {
                 "stopwatch cannot be read before its last lap".into(),
             );
         }
+        // Forged existing laps: extending them reported
+        // success while making the store unsavable.
+        if !self.stopwatch.laps_consistent() {
+            return self.refuse(
+                now,
+                action,
+                "stopwatch laps are inconsistent; reset it first".into(),
+            );
+        }
         if self.stopwatch.elapsed_ms(now_ms) > crate::persist::MAX_STOPWATCH_MS {
             return self.refuse(
                 now,
@@ -2120,6 +2149,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("set_alarm_enabled", confirmed, now)?;
+        if enabled && self.alarms.iter().any(|a| a.id == id && !a.is_valid_time()) {
+            return self.refuse(
+                now,
+                "set_alarm_enabled",
+                format!("alarm {id} has an invalid time and can never ring"),
+            );
+        }
         match self.alarms.iter_mut().find(|a| a.id == id) {
             Some(a) => {
                 let before = a.enabled;
@@ -2159,6 +2195,13 @@ impl AgentApi {
         let Some(pos) = self.alarms.iter().position(|a| a.id == id) else {
             return self.refuse(now, "snooze_alarm", format!("no alarm with id {id}"));
         };
+        if minutes > 0 && !self.alarms[pos].is_valid_time() {
+            return self.refuse(
+                now,
+                "snooze_alarm",
+                format!("alarm {id} has an invalid time and can never ring"),
+            );
+        }
         if minutes > 0 && !self.alarms[pos].enabled {
             return self.refuse(
                 now,
@@ -2509,6 +2552,20 @@ impl AgentApi {
                     now,
                     "extend_timer",
                     format!("timer {id} already finished; restart it instead"),
+                );
+            }
+            // Forged pre-existing state must not be extended
+            // into a success audit (proof round 12).
+            Some(t)
+                if t.duration_ms <= 0
+                    || t.remaining_ms(now_ms) < 0
+                    || (t.state == TimerState::Running && t.ends_at_ms().is_none())
+                    || (t.state != TimerState::Running && t.ends_at_ms().is_some()) =>
+            {
+                return self.refuse(
+                    now,
+                    "extend_timer",
+                    format!("timer {id} is in an inconsistent state"),
                 );
             }
             Some(t) if t.duration_ms.saturating_add(extra_ms) > MAX_TIMER_MS => {

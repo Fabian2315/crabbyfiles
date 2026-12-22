@@ -235,7 +235,13 @@ fn validate_alarms(alarms: &[Alarm]) -> Result<(), String> {
         if a.hour > 23 || a.minute > 59 {
             return Err("alarm time out of range; refusing to save".into());
         }
-        if clean_label(&a.label).chars().count() > MAX_LABEL_CHARS {
+        // An accepted save must reload as the same state:
+        // a blank or sanitiser-altered label would silently
+        // become a different label (proof round 12).
+        if a.label.is_empty() || clean_label(&a.label) != a.label {
+            return Err("alarm label would not round-trip; refusing to save".into());
+        }
+        if a.label.chars().count() > MAX_LABEL_CHARS {
             return Err(format!(
                 "alarm label over {MAX_LABEL_CHARS} chars; refusing to save"
             ));
@@ -577,6 +583,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
     if !(-720..=840).contains(&offset_min) {
         return Err("local UTC offset out of range".into());
     }
+    // An extreme now_ms overflowed the finished-day
+    // arithmetic (panic in debug, wrap in release) even
+    // for an idle focus phase (proof round 12).
+    if !(0..=MAX_UNIX_MS).contains(&now_ms) {
+        return Err("load instant out of range".into());
+    }
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "clock store text is {} bytes; the limit is {MAX_STORE_BYTES}",
@@ -890,7 +902,9 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 || !(1..=12).contains(&cycles)
                 || completed_in_set < 0
                 || completed_in_set >= cycles
-                || completed_in_set > completed_total
+                // completed_in_set may exceed completed_total:
+                // skipping advances the set without minting a
+                // completed session (proof round 12).
                 || completed_total < 0
                 || completed_total > u32::MAX as i64
                 || focused_ms_total < 0
@@ -967,8 +981,9 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 // local day it ended on (the caller's offset),
                 // not the UTC day or the reopening day.
                 let finished_ms = if ends >= 0 { ends } else { now_ms };
-                let finished_local_day =
-                    (finished_ms + offset_min as i64 * 60_000).div_euclid(86_400_000);
+                let finished_local_day = finished_ms
+                    .saturating_add(offset_min as i64 * 60_000)
+                    .div_euclid(86_400_000);
                 store.focus_finished_while_closed = f.restore_state_on_day(
                     state,
                     remaining,
@@ -1001,6 +1016,13 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             return Err("stopwatch lap total exceeds elapsed time".into());
         }
         store.stopwatch = Some(Stopwatch::restore(accumulated, sw_started, laps));
+    }
+    // The v5 writer always emits seen+prefs first; their
+    // absence is a truncated write, not an empty store.
+    // Loading it as ready also suppressed backup fallback
+    // and the next save overwrote both files (proof 12).
+    if version >= 5 && !(seen_seen && seen_prefs) {
+        return Err("truncated v5 store: missing seen/prefs records".into());
     }
     Ok(store)
 }
@@ -1103,7 +1125,10 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         if t.state != TimerState::Finished && t.cycles_done >= t.cycles_total {
             return Err("live timer has no cycles left; refusing to save".into());
         }
-        if clean_label(&t.label).chars().count() > MAX_LABEL_CHARS {
+        if t.label.is_empty() || clean_label(&t.label) != t.label {
+            return Err("timer label would not round-trip; refusing to save".into());
+        }
+        if t.label.chars().count() > MAX_LABEL_CHARS {
             return Err(format!(
                 "timer label over {MAX_LABEL_CHARS} chars; refusing to save"
             ));
@@ -1130,7 +1155,6 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             || !(1..=180).contains(&f.long_break_minutes)
             || !(1..=12).contains(&(f.cycles_before_long as i64))
             || f.completed_in_set >= f.cycles_before_long
-            || f.completed_in_set > f.completed_total
             || !(0..=MAX_FOCUSED_MS).contains(&f.focused_ms_total)
             || f.completed_today > f.completed_total
             || !(0..=f.focused_ms_total).contains(&f.focused_ms_today)
@@ -1164,21 +1188,25 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
     // an uncapped pin list was quadratic before the cap was
     // ever reached. Duplicates/empties still collapse exactly
     // as the loader collapses them.
-    let mut pins: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Empty/duplicate/sanitiser-altered pins would silently
+    // collapse on reload; refuse instead (proof round 12).
+    let mut pins: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for name in &store.pinned_cities {
-        let name = clean_label(name);
+        if name.is_empty() || clean_label(name) != *name {
+            return Err("pinned city would not round-trip; refusing to save".into());
+        }
         if name.chars().count() > MAX_CITY_CHARS {
             return Err(format!(
                 "pinned city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
         }
-        if !name.is_empty() {
-            pins.insert(name);
-            if pins.len() > MAX_PINNED_CITIES {
-                return Err(format!(
-                    "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
-                ));
-            }
+        if !pins.insert(name.as_str()) {
+            return Err("duplicate pinned city; refusing to save".into());
+        }
+        if pins.len() > MAX_PINNED_CITIES {
+            return Err(format!(
+                "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
+            ));
         }
     }
     if !matches!(
@@ -1188,7 +1216,10 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         return Err("locale preference unknown; refusing to save".into());
     }
     if let Some(city) = &store.prefs.selected_city {
-        if clean_label(city).chars().count() > MAX_CITY_CHARS {
+        if city.is_empty() || clean_label(city) != *city {
+            return Err("selected city would not round-trip; refusing to save".into());
+        }
+        if city.chars().count() > MAX_CITY_CHARS {
             return Err(format!(
                 "selected city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
@@ -1221,8 +1252,9 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             }
         }
         let mut prev_total = 0i64;
-        for lap in &sw.laps {
-            if lap.lap_ms <= 0
+        for (i, lap) in sw.laps.iter().enumerate() {
+            if lap.index != i + 1
+                || lap.lap_ms <= 0
                 || lap.total_ms > MAX_STOPWATCH_MS
                 || prev_total.checked_add(lap.lap_ms) != Some(lap.total_ms)
             {

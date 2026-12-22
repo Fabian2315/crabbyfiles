@@ -970,7 +970,9 @@ pub fn unix_to_excel_1900_serial(unix_secs: i64) -> Option<f64> {
     }
     // 1900-03-01 is 59 real days after 1900-01-01.
     let bug = if since >= 59 * 86_400 { 1.0 } else { 0.0 };
-    Some(since as f64 / 86_400.0 + 1.0 + bug)
+    let serial = since as f64 / 86_400.0 + 1.0 + bug;
+    // Never mint a serial the inverse refuses (proof 12).
+    (serial <= 2_958_466.0).then_some(serial)
 }
 
 /// Excel 1904-system serial to Unix seconds (serial 0 is
@@ -988,7 +990,8 @@ pub fn unix_to_excel_1904_serial(unix_secs: i64) -> Option<f64> {
     if since < 0 {
         return None;
     }
-    Some(since as f64 / 86_400.0)
+    let serial = since as f64 / 86_400.0;
+    (serial <= 2_957_004.0).then_some(serial)
 }
 
 /// OLE Automation date (days since 1899-12-30) to Unix
@@ -1008,7 +1011,8 @@ pub fn unix_to_ole_date(unix_secs: i64) -> Option<f64> {
     if since < 0 {
         return None;
     }
-    Some(since as f64 / 86_400.0)
+    let ole = since as f64 / 86_400.0;
+    (ole <= 2_958_466.0).then_some(ole)
 }
 
 /// Classic Mac OS seconds (unsigned 32-bit count since
@@ -1028,10 +1032,12 @@ pub fn unix_to_mac_classic(unix_secs: i64) -> Option<(u32, u32)> {
     if since < 0 {
         return None;
     }
-    Some((
-        (since / 4_294_967_296) as u32,
-        (since % 4_294_967_296) as u32,
-    ))
+    // The inverse caps era at 100; never mint beyond it.
+    let era = since / 4_294_967_296;
+    if era > 100 {
+        return None;
+    }
+    Some((era as u32, (since % 4_294_967_296) as u32))
 }
 
 /// Checked Unix sub-second conversions. Each returns
