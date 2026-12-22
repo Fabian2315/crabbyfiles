@@ -150,6 +150,7 @@
 
 pub mod agent;
 pub mod archive;
+pub mod archive_browse;
 pub mod bzip2;
 pub mod cab;
 pub mod checksum;

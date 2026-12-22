@@ -122,6 +122,7 @@ pub mod agent;
 pub mod anim_clock;
 pub mod autofill;
 pub mod css_anim;
+pub mod declarative_net;
 pub mod download_queue;
 pub mod downloads;
 pub mod editor;
