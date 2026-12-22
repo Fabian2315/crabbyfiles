@@ -75,13 +75,22 @@ const FUTURE_PREFIX: &str = "newer crabby-clock";
 /// newer than this build writes, else `None`.
 fn future_version(header: &str) -> Option<u64> {
     let (kind, version) = header.rsplit_once(' ')?;
-    let version: u64 = version.parse().ok()?;
     let known = match kind {
         "crabby-clock-alarms" => 1,
         "crabby-clock-store" => 5,
         _ => return None,
     };
-    (version > known).then_some(version)
+    // An all-digit version too large for u64 is still a
+    // future version, not generic corruption to fall back
+    // from (and then overwrite).
+    if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) {
+        return match version.parse::<u64>() {
+            Ok(v) if v > known => Some(v),
+            Ok(_) => None,
+            Err(_) => Some(u64::MAX),
+        };
+    }
+    None
 }
 
 fn future_error(header: &str) -> String {
@@ -355,12 +364,27 @@ fn clean_label(label: &str) -> String {
         .filter_map(|c| match c {
             '\n' | '\r' | '\t' => Some(' '),
             c if c.is_control() => None,
-            '\u{061c}'
+            '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => None,
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' => None,
             c => Some(c),
         })
         .collect::<String>()
@@ -507,6 +531,12 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
 /// rollover. Unknown or malformed records are errors naming
 /// the line, never guesses.
 pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<Store, String> {
+    // The offset derives the local day a finished focus
+    // phase is credited to; a forged offset would poison
+    // today_stamp into a state the next save refuses.
+    if !(-720..=840).contains(&offset_min) {
+        return Err("local UTC offset out of range".into());
+    }
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "clock store text is {} bytes; the limit is {MAX_STORE_BYTES}",
@@ -582,7 +612,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 .parse()
                 .map_err(|_| parse("timer remaining"))?;
             let ends: i64 = next("timer end")?.parse().map_err(|_| parse("timer end"))?;
-            if !(0..=MAX_TIMER_DURATION_MS).contains(&duration)
+            if !(1..=MAX_TIMER_DURATION_MS).contains(&duration)
                 || !(0..=duration).contains(&remaining)
                 || !(-1..=MAX_UNIX_MS).contains(&ends)
             {
@@ -592,7 +622,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             // them; a corrupt combination is refused, not repaired.
             let consistent = match state {
                 TimerState::Idle => remaining == duration && ends == -1,
-                TimerState::Running => ends >= 0,
+                // A running end further out than the duration
+                // (plus a day of clock skew, as the stopwatch
+                // start allows) is corrupt: restoring it made
+                // the next save write remaining > duration,
+                // which this loader refuses, poisoning both
+                // primary and backup (proof round 3).
+                TimerState::Running => {
+                    ends >= 0 && ends <= now_ms.saturating_add(duration).saturating_add(86_400_000)
+                }
                 TimerState::Paused => ends == -1,
                 TimerState::Finished => remaining == 0 && ends == -1,
             };
@@ -638,6 +676,17 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 "Timer".to_string()
             } else {
                 label
+            };
+            // Clamp the clock-skew allowance on load: a
+            // running end beyond now+duration (accepted above
+            // within a day) would restore remaining > duration,
+            // which the next save refuses, poisoning the store
+            // it just loaded from. The excess is skew, not
+            // extra countdown time.
+            let ends = if state == TimerState::Running {
+                ends.min(now_ms.saturating_add(duration))
+            } else {
+                ends
             };
             let mut timer = CountdownTimer::restore(
                 id,
@@ -801,6 +850,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 || !(1..=12).contains(&cycles)
                 || completed_in_set < 0
                 || completed_in_set >= cycles
+                || completed_in_set > completed_total
                 || completed_total < 0
                 || completed_total > u32::MAX as i64
                 || focused_ms_total < 0
@@ -830,6 +880,10 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                     || completed_today > completed_total
                     || focused_ms_today < 0
                     || focused_ms_today > focused_ms_total
+                    // Daily analogue of the lifetime cap:
+                    // no more than 240 focused minutes per
+                    // session completed today.
+                    || focused_ms_today as i128 > completed_today as i128 * 240 * 60_000
                     || !(-100_000..=3_000_000).contains(&today_stamp)
                     || (today_stamp == 0 && (completed_today != 0 || focused_ms_today != 0))
                 {
@@ -844,7 +898,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 let ends = num(10, "focus end")?;
                 let phase_ms = f.phase_duration_ms();
                 let consistent = match state {
-                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
+                    // Same far-future-end poison as timers.
+                    TimerState::Running => {
+                        ends >= 0
+                            && remaining <= phase_ms
+                            && ends <= now_ms.saturating_add(phase_ms).saturating_add(86_400_000)
+                    }
                     TimerState::Paused => ends == -1 && remaining <= phase_ms,
                     TimerState::Idle => ends == -1 && remaining == phase_ms,
                     TimerState::Finished => ends == -1 && remaining == 0,
@@ -855,6 +914,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 {
                     return Err(parse("focus remaining/end"));
                 }
+                // Clamp the clock-skew allowance on load, as
+                // for timers: a running end beyond now+phase
+                // would restore remaining > phase and the next
+                // save would refuse the store it just loaded.
+                let ends = if state == TimerState::Running {
+                    ends.min(now_ms.saturating_add(phase_ms))
+                } else {
+                    ends
+                };
                 // Credit a phase that ended while closed to the
                 // local day it ended on (the caller's offset),
                 // not the UTC day or the reopening day.
@@ -877,6 +945,14 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
         }
     }
     if let Some(accumulated) = sw_accumulated {
+        // A stopped stopwatch's accumulated time cannot be
+        // below the last lap's total (proof round 3:
+        // stopwatch 0 with a 60s lap loaded and round-tripped
+        // forever). A running one legitimately banks less
+        // than its laps; the current run makes up the rest.
+        if sw_started.is_none() && laps.last().is_some_and(|l| accumulated < l.total_ms) {
+            return Err("stopwatch accumulated below last lap total".into());
+        }
         store.stopwatch = Some(Stopwatch::restore(accumulated, sw_started, laps));
     }
     Ok(store)
@@ -948,7 +1024,14 @@ fn parse_flag(value: &str) -> Option<bool> {
 /// Everything `deserialize_store` would refuse, checked on
 /// the in-memory store: counts, the shared alarm/timer id
 /// space, ranges and caps. Contents-free errors.
-fn validate_store(store: &Store) -> Result<(), String> {
+fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
+    // The seen stamp must satisfy the loader's range.
+    if !(0..=MAX_UNIX_SECS).contains(&(now_ms / 1000)) || now_ms < 0 {
+        return Err("save instant out of range; refusing to save".into());
+    }
+    if !(1..=24 * 60).contains(&store.prefs.custom_minutes) {
+        return Err("custom minutes out of range; refusing to save".into());
+    }
     validate_alarms(&store.alarms)?;
     if store.timers.len() > MAX_TIMERS {
         return Err(format!("too many timers to save (cap {MAX_TIMERS})"));
@@ -960,7 +1043,7 @@ fn validate_store(store: &Store) -> Result<(), String> {
         {
             return Err("timer id is zero, maximal or duplicated; refusing to save".into());
         }
-        if !(0..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
+        if !(1..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
             return Err("timer duration out of range; refusing to save".into());
         }
         if !(1..=999).contains(&t.cycles_total) || t.cycles_done > t.cycles_total {
@@ -977,6 +1060,11 @@ fn validate_store(store: &Store) -> Result<(), String> {
             return Err(format!(
                 "timer label over {MAX_LABEL_CHARS} chars; refusing to save"
             ));
+        }
+        // The serialised remaining must satisfy the loader's
+        // 0 <= remaining <= duration, whatever the end is.
+        if !(0..=t.duration_ms).contains(&t.remaining_ms(now_ms)) {
+            return Err("timer remaining exceeds its duration; refusing to save".into());
         }
         match (t.state, t.ends_at_ms()) {
             (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {}
@@ -995,12 +1083,23 @@ fn validate_store(store: &Store) -> Result<(), String> {
             || !(1..=180).contains(&f.long_break_minutes)
             || !(1..=12).contains(&(f.cycles_before_long as i64))
             || f.completed_in_set >= f.cycles_before_long
+            || f.completed_in_set > f.completed_total
             || !(0..=MAX_FOCUSED_MS).contains(&f.focused_ms_total)
             || f.completed_today > f.completed_total
             || !(0..=f.focused_ms_total).contains(&f.focused_ms_today)
             || !(-100_000..=3_000_000).contains(&f.today_stamp)
+            // Mirror the loader's lifetime/daily invariants:
+            // focused time cannot exceed 240 min per
+            // completed session, and daily totals need a
+            // real day stamp.
+            || f.focused_ms_total as i128 > f.completed_total as i128 * 240 * 60_000
+            || f.focused_ms_today as i128 > f.completed_today as i128 * 240 * 60_000
+            || (f.today_stamp == 0 && (f.completed_today != 0 || f.focused_ms_today != 0))
         {
             return Err("focus session out of range; refusing to save".into());
+        }
+        if !(0..=f.phase_duration_ms()).contains(&f.remaining_ms(now_ms)) {
+            return Err("focus remaining exceeds its phase; refusing to save".into());
         }
         match (f.state, f.ends_at_ms()) {
             (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {}
@@ -1013,7 +1112,12 @@ fn validate_store(store: &Store) -> Result<(), String> {
             }
         }
     }
-    let mut pins: Vec<String> = Vec::new();
+    // HashSet dedup with the distinct-count cap checked as
+    // soon as it is exceeded: a linear contains() scan over
+    // an uncapped pin list was quadratic before the cap was
+    // ever reached. Duplicates/empties still collapse exactly
+    // as the loader collapses them.
+    let mut pins: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in &store.pinned_cities {
         let name = clean_label(name);
         if name.chars().count() > MAX_CITY_CHARS {
@@ -1021,14 +1125,14 @@ fn validate_store(store: &Store) -> Result<(), String> {
                 "pinned city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
         }
-        if !name.is_empty() && !pins.contains(&name) {
-            pins.push(name);
+        if !name.is_empty() {
+            pins.insert(name);
+            if pins.len() > MAX_PINNED_CITIES {
+                return Err(format!(
+                    "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
+                ));
+            }
         }
-    }
-    if pins.len() > MAX_PINNED_CITIES {
-        return Err(format!(
-            "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
-        ));
     }
     if !matches!(
         store.prefs.locale.as_str(),
@@ -1044,11 +1148,23 @@ fn validate_store(store: &Store) -> Result<(), String> {
         }
     }
     if let Some(sw) = &store.stopwatch {
-        if !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms()) || sw.laps.len() > MAX_LAPS {
+        if !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms())
+            || sw.laps.len() > MAX_LAPS
+            || (sw.started_at_ms().is_none()
+                && sw
+                    .laps
+                    .last()
+                    .is_some_and(|l| sw.accumulated_ms() < l.total_ms))
+        {
             return Err("stopwatch out of range; refusing to save".into());
         }
         if let Some(started) = sw.started_at_ms() {
-            if !(0..=MAX_UNIX_MS).contains(&started) {
+            // Mirror the loader exactly, including its one-day
+            // clock-skew allowance for a future start: saving
+            // a start further out wrote a primary+backup pair
+            // the loader then refused both of.
+            if !(0..=MAX_UNIX_MS).contains(&started) || started > now_ms.saturating_add(86_400_000)
+            {
                 return Err("stopwatch start out of range; refusing to save".into());
             }
         }
@@ -1076,7 +1192,7 @@ pub fn save_store_full(store: &Store, now_ms: i64, path: &Path) -> Result<(), St
     // Refuse unloadable state before touching either file, so
     // a save can never replace a good store+backup pair with
     // text the loader (or its backup fallback) would reject.
-    validate_store(store)?;
+    validate_store(store, now_ms)?;
     let text = serialize_store_full(store, now_ms);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(

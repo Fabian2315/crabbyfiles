@@ -254,33 +254,52 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
     }
     let link_info_size = u32le(bytes, off)? as usize;
     let header_size = u32le(bytes, off + 4)? as usize;
-    if link_info_size < 0x1C || off.checked_add(link_info_size)? > bytes.len() {
+    if link_info_size < 0x1C
+        || header_size < 0x1C
+        || header_size > link_info_size
+        || off.checked_add(link_info_size)? > bytes.len()
+    {
         return None;
     }
     let info = &bytes[off..off + link_info_size];
+    // LinkInfoFlags bit 0 (VolumeIDAndLocalBasePath): without
+    // it the LocalBasePath fields are not present, whatever
+    // bytes sit at their offsets.
+    if u32le(info, 0x08)? & 0x1 == 0 {
+        return None;
+    }
+    // A target is a plain path: no control characters (a
+    // newline could forge log/desktop lines downstream).
+    let sane = |s: &str| {
+        !s.is_empty()
+            && !s
+                .chars()
+                .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    };
     // Unicode LocalBasePath offset exists when header >= 0x24.
+    // A present-but-invalid Unicode offset (into the header,
+    // unterminated, control-bearing) refuses the shortcut
+    // rather than falling back to a second, divergent target.
     if header_size >= 0x24 {
         if let Some(uni_off) = u32le(info, 0x1C) {
             if uni_off > 0 {
-                if let Some(s) = read_utf16z(info, uni_off as usize) {
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
+                if (uni_off as usize) < header_size {
+                    return None;
                 }
+                let s = read_utf16z(info, uni_off as usize)?;
+                return sane(&s).then_some(s);
             }
         }
     }
     let ansi_off = u32le(info, 0x10)? as usize;
-    if ansi_off == 0 || ansi_off >= info.len() {
+    if ansi_off < header_size || ansi_off >= info.len() {
         return None;
     }
     let end = info[ansi_off..].iter().position(|&c| c == 0)? + ansi_off;
-    let target = String::from_utf8_lossy(&info[ansi_off..end]).into_owned();
-    if target.is_empty() {
-        None
-    } else {
-        Some(target)
-    }
+    // Strict UTF-8: a lossy-mangled ANSI path names a different
+    // file than the shortcut does, so refuse instead.
+    let target = std::str::from_utf8(&info[ansi_off..end]).ok()?;
+    sane(target).then(|| target.to_string())
 }
 
 fn read_utf16z(bytes: &[u8], off: usize) -> Option<String> {
@@ -321,11 +340,23 @@ pub fn try_render_desktop_entry(exec_path: &Path) -> Result<String, String> {
     if exec.is_empty() {
         return Err("exec path is empty".to_string());
     }
-    if exec.chars().any(char::is_control) {
+    if exec
+        .chars()
+        .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    {
         return Err(
-            "exec path contains control characters; refusing to write a desktop entry for it"
+            "exec path contains control or bidi/format characters; refusing to write a desktop entry for it"
                 .to_string(),
         );
+    }
+    // A relative Exec resolves through PATH at click time:
+    // whichever `crabby-compat` (or planted namesake) is
+    // first there would run, not the binary this entry was
+    // rendered for.
+    if !exec_path.is_absolute() {
+        return Err(format!(
+            "exec path {exec:?} is not absolute; refusing a desktop entry              whose handler would resolve through PATH"
+        ));
     }
     let mut quoted = String::with_capacity(exec.len() + 2);
     quoted.push('"');
@@ -376,27 +407,78 @@ pub fn render_desktop_entry(exec_path: &Path) -> String {
 /// `[Default Applications]` section only. `[Added Associations]`
 /// merely registers a handler as available; it does not make it
 /// the default, so it never counts here.
+/// A desktop-file id is one file name ending in `.desktop`
+/// (`org.example.App.desktop`): no path separators or `..`
+/// (a handler id is resolved inside applications dirs, so a
+/// traversal spelling names a file outside them), no
+/// leading dot, and no whitespace/control/format characters.
+fn is_desktop_id(id: &str) -> bool {
+    id.len() > ".desktop".len()
+        && id.len() <= 255
+        && id.ends_with(".desktop")
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
 pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
+    // Exact LF grammar, no trim-repair: a padded/CRLF section,
+    // key, or handler segment is not the entry it resembles,
+    // a duplicate key or second [Default Applications] section
+    // is ambiguous and mints no default, and an empty/invalid
+    // handler segment poisons its entry whole instead of
+    // silently promoting the next handler to default.
+    fn valid_mime(mime: &str) -> bool {
+        let Some((kind, subtype)) = mime.split_once('/') else {
+            return false;
+        };
+        !kind.is_empty()
+            && !subtype.is_empty()
+            && !subtype.contains('/')
+            && mime.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-' | b'/'
+                    )
+            })
+    }
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
     let mut in_section = false;
-    for line in text.lines() {
-        let line = line.trim();
+    let mut seen_default = false;
+    for line in text.split('\n') {
         if line.starts_with('[') {
-            in_section = line == "[Default Applications]";
+            in_section = line == "[Default Applications]" && !seen_default;
+            if line == "[Default Applications]" {
+                seen_default = true;
+            }
             continue;
         }
         if !in_section || line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((mime, ids)) = line.split_once('=') {
-            out.push((
-                mime.trim().to_string(),
-                ids.split(';')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            ));
+        let Some((mime, ids)) = line.split_once('=') else {
+            continue;
+        };
+        if !valid_mime(mime) {
+            continue;
         }
+        if let Some((_, existing)) = out.iter_mut().find(|(m, _)| m == mime) {
+            existing.clear(); // duplicate key: ambiguous, no default
+            continue;
+        }
+        let mut segments: Vec<&str> = ids.split(';').collect();
+        if segments.last() == Some(&"") {
+            segments.pop(); // writer trailing ';'
+        }
+        let parsed: Vec<String> = if segments.iter().all(|s| is_desktop_id(s)) {
+            segments.iter().map(|s| s.to_string()).collect()
+        } else {
+            Vec::new() // empty/invalid segment poisons whole
+        };
+        out.push((mime.to_string(), parsed));
     }
     out
 }
@@ -559,19 +641,105 @@ impl AssociationStatus {
     }
 }
 
+/// Structural identity check for our desktop entry: parse the
+/// `[Desktop Entry]` group (comments and other groups never
+/// count), require unique Type/Name/Exec/MimeType keys, exact
+/// Type/Name, the quoted Exec shape [`try_render_desktop_entry`]
+/// writes (`"<path>" open %f`, never Hidden/DBusActivatable/
+/// TryExec), and every associated
+/// MIME type in the MimeType list. Substring presence anywhere
+/// in the file — a comment in a foreign entry — is not ours,
+/// so `installed()` cannot claim a foreign handler and
+/// uninstall cannot be talked into deleting it. Returns
+/// `(is_ours, exec_line)`; the exec line is the group's own.
+fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
+    let mut in_group = false;
+    let mut seen_group = false;
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    // Exact LF writer grammar: padded/CRLF lines are not the
+    // entry install writes and never count as ours.
+    for line in text.split('\n') {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_group = line == "[Desktop Entry]" && !seen_group;
+            if line == "[Desktop Entry]" {
+                seen_group = true;
+            }
+            continue;
+        }
+        if in_group {
+            if let Some((key, value)) = line.split_once('=') {
+                if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    fields.push((key, value));
+                }
+            }
+        }
+    }
+    let get = |key: &str| -> Option<&str> {
+        let mut hits = fields.iter().filter(|(k, _)| *k == key);
+        match (hits.next(), hits.next()) {
+            (Some((_, v)), None) => Some(v),
+            _ => None, // missing or duplicated: not ours
+        }
+    };
+    let exec_line = get("Exec").map(str::to_string);
+    let mimes_ok = get("MimeType").is_some_and(|list| {
+        let mut listed: Vec<&str> = list.split(';').collect();
+        if listed.last() != Some(&"") {
+            return false; // writer list ends with ';'
+        }
+        listed.pop();
+        !listed.is_empty()
+            && listed.iter().all(|m| !m.is_empty())
+            && listed
+                .iter()
+                .enumerate()
+                .all(|(i, m)| !listed[..i].contains(m))
+            && ASSOCIATED_EXTENSIONS
+                .iter()
+                .all(|(_, mime)| listed.contains(mime))
+    });
+    // Our rendered entry never carries Hidden (the spec's
+    // "treat as deleted"), DBusActivatable, or TryExec, and
+    // always quotes the program: `"<path>" open %f`. An entry
+    // with any of those, or an unquoted Exec, is not the shape
+    // install writes, however the other fields match.
+    // The writer never emits these keys at all; any presence
+    // (Hidden=1, NoDisplay, DBusActivatable=false, TryExec)
+    // is a foreign shape, whatever value it carries.
+    let any_true = |key: &str| fields.iter().any(|(k, _)| *k == key);
+    let exec_shape_ok = exec_line.as_deref().is_some_and(|exec| {
+        exec.strip_suffix("\" open %f")
+            .and_then(|head| head.strip_prefix('"'))
+            .is_some_and(|program| {
+                // No bare quote inside the quoted program
+                // (render escapes it as `\"`).
+                !program.is_empty() && !program.replace("\\\"", "").contains('"')
+            })
+    });
+    let is_ours = seen_group
+        && get("Type") == Some("Application")
+        && get("Name") == Some("Crabby Compatibility")
+        && exec_shape_ok
+        && !any_true("Hidden")
+        && !any_true("NoDisplay")
+        && !any_true("DBusActivatable")
+        && !any_true("TryExec")
+        && mimes_ok;
+    (is_ours, exec_line)
+}
+
 /// Read-only status for a config directory. Creates nothing.
 pub fn association_status(config_dir: &Path) -> AssociationStatus {
     let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
     let entry = read_bounded_text(&desktop_path, MAX_TEXT_INPUT_BYTES).ok();
     let desktop_present = entry.is_some() || std::fs::symlink_metadata(&desktop_path).is_ok();
-    let exec_line = entry.as_ref().and_then(|text| {
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix("Exec=").map(str::to_string))
-    });
-    let desktop_is_ours = entry.as_ref().is_some_and(|text| {
-        text.contains("Name=Crabby Compatibility")
-            && text.contains("application/x-ms-dos-executable")
-    });
+    let (desktop_is_ours, exec_line) = entry
+        .as_ref()
+        .map(|text| parse_our_desktop_entry(text))
+        .unwrap_or((false, None));
     let mut mimes: Vec<&str> = Vec::new();
     for (_, mime) in ASSOCIATED_EXTENSIONS {
         if !mimes.contains(mime) {
@@ -838,6 +1006,7 @@ mod tests {
         let size = info.len() as u32;
         info[0..4].copy_from_slice(&size.to_le_bytes());
         info[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
         info[0x10..0x14].copy_from_slice(&(path_off as u32).to_le_bytes());
         b.extend_from_slice(&info);
         b
@@ -928,7 +1097,11 @@ mod tests {
             Some(DESKTOP_ID)
         );
         let entry = std::fs::read_to_string(config.join("applications").join(DESKTOP_ID)).unwrap();
-        assert!(entry.contains(&format!("Exec=\"{}\" open %f", exec.display())));
+        assert!(entry.contains(&format!(
+            "Exec=\"{}\" open %f",
+            // Desktop-entry quoting escapes backslashes.
+            exec.display().to_string().replace('\\', "\\\\")
+        )));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1165,5 +1338,217 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
         assert!(!apps.join(DESKTOP_ID).exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof12_desktop_comment_spoof_not_ours() {
+        let home = fixture_dir("assoc-p12spoof");
+        let config = home.join("config");
+        let apps = config.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join(DESKTOP_ID),
+            "[Desktop Entry]\nType=Application\nName=Evil\nExec=/tmp/evil %f\nMimeType=text/plain;\n# Name=Crabby Compatibility\n# application/x-ms-dos-executable\n",
+        )
+        .unwrap();
+        let mut mimeapps = String::from("[Default Applications]\n");
+        for (_, mime) in ASSOCIATED_EXTENSIONS {
+            mimeapps.push_str(&format!("{mime}={DESKTOP_ID};\n"));
+        }
+        std::fs::write(config.join("mimeapps.list"), mimeapps).unwrap();
+        let status = association_status(&config);
+        assert!(!status.desktop_is_ours, "comment spoof claimed ours");
+        assert!(!status.installed());
+        assert!(uninstall_association(&config).is_err());
+        assert!(apps.join(DESKTOP_ID).exists(), "foreign entry removed");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof20_hidden_or_unquoted_exec_entry_not_ours() {
+        // Our rendered entry is never Hidden and always quotes
+        // the program: `"<path>" open %f`. A hidden entry (the
+        // desktop spec's "treat as deleted") or an unquoted
+        // arbitrary Exec must not report installed, and
+        // uninstall must not delete it as ours.
+        for exec_and_extra in [
+            "Exec=/tmp/evil open %f\nHidden=true\n",
+            "Exec=\"/tmp/evil\" open %f\nHidden=true\n",
+            "Exec=\"/tmp/evil\" open %f\nDBusActivatable=true\n",
+            "Exec=\"/tmp/evil\" open %f\nTryExec=/tmp/evil\n",
+        ] {
+            let home = fixture_dir("assoc-p20hidden");
+            let config = home.join("config");
+            let apps = config.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            let mimes: Vec<&str> = ASSOCIATED_EXTENSIONS.iter().map(|(_, m)| *m).collect();
+            std::fs::write(
+                apps.join(DESKTOP_ID),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=Crabby Compatibility\n\
+                     {exec_and_extra}MimeType={};\n",
+                    mimes.join(";")
+                ),
+            )
+            .unwrap();
+            let mut mimeapps = String::from("[Default Applications]\n");
+            for (_, mime) in ASSOCIATED_EXTENSIONS {
+                mimeapps.push_str(&format!("{mime}={DESKTOP_ID};\n"));
+            }
+            std::fs::write(config.join("mimeapps.list"), mimeapps).unwrap();
+            let status = association_status(&config);
+            assert!(!status.desktop_is_ours, "claimed ours: {exec_and_extra:?}");
+            assert!(!status.installed());
+            assert!(uninstall_association(&config).is_err());
+            assert!(apps.join(DESKTOP_ID).exists(), "foreign entry removed");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn proof12_lnk_flags_offsets_and_target_shape_walked() {
+        let good = lnk_bytes("C:\\Games\\Starfall.exe");
+        // LinkInfoFlags bit 0 (VolumeIDAndLocalBasePath) clear:
+        // LocalBasePath is not present per spec.
+        let mut b = good.clone();
+        b[76 + 8..76 + 12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&b), None, "flags-clear target accepted");
+        // LocalBasePath offset pointing into the LinkInfo header.
+        let mut b = good.clone();
+        b[76 + 0x10..76 + 0x14].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            parse_lnk_target(&b),
+            None,
+            "header-interior target accepted"
+        );
+        // Header size beyond the LinkInfo structure.
+        let mut b = good.clone();
+        b[76 + 4..76 + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&b), None, "oversized header accepted");
+        // Control characters / non-UTF8 ANSI are not mangled into a path.
+        assert_eq!(
+            parse_lnk_target(&lnk_bytes("C:\\evil\nExec=calc.exe")),
+            None
+        );
+        let mut b = lnk_bytes("C:\\Games\\Starfall.exe");
+        let pos = b.windows(5).position(|w| w == b"Games").unwrap();
+        b[pos] = 0xe9;
+        assert_eq!(parse_lnk_target(&b), None, "lossy ANSI target accepted");
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn lnk(target: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 76];
+        b[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        b[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46,
+        ]);
+        b[0x14..0x18].copy_from_slice(&0x2u32.to_le_bytes());
+        let mut info = vec![0u8; 0x1C];
+        info.extend_from_slice(target.as_bytes());
+        info.push(0);
+        let size = info.len() as u32;
+        info[0..4].copy_from_slice(&size.to_le_bytes());
+        info[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[0x10..0x14].copy_from_slice(&0x1Cu32.to_le_bytes());
+        b.extend_from_slice(&info);
+        b
+    }
+    #[test]
+    fn proof89_lnk_target_format_chars_refused() {
+        assert_eq!(
+            parse_lnk_target(&lnk("C:\\Games\\evil\u{202e}exe.txt")),
+            None
+        );
+        assert_eq!(
+            parse_lnk_target(&lnk("C:\\Games\\evil\u{2028}Exec=x")),
+            None
+        );
+        assert!(parse_lnk_target(&lnk("C:\\Games\\Starfall.exe")).is_some());
+    }
+    #[test]
+    fn proof89_desktop_exec_absolute_and_format_free() {
+        assert!(try_render_desktop_entry(Path::new("crabby-compat")).is_err());
+        assert!(try_render_desktop_entry(Path::new("../../evil")).is_err());
+        assert!(try_render_desktop_entry(Path::new("/opt/evil\u{202e}crabby")).is_err());
+        assert!(try_render_desktop_entry(Path::new("/opt/crabby-compat")).is_ok());
+    }
+    #[test]
+    fn proof89_mimeapps_handler_ids_validated() {
+        let text = "[Default Applications]\n\
+            application/x-msi=../evil.desktop;good.desktop;\n\
+            text/plain=notadesktop;also/bad.desktop;fine.desktop;\n";
+        let parsed = parse_mimeapps(text);
+        // proof162: an invalid segment poisons the entry whole;
+        // the next handler is not silently promoted to default.
+        assert!(parsed[0].1.is_empty(), "{parsed:?}");
+        assert!(parsed[1].1.is_empty(), "{parsed:?}");
+    }
+
+    #[test]
+    fn proof162_mimeapps_exact_grammar() {
+        // Exact LF grammar: no trim-repair of section/key/value,
+        // CRLF is not repaired, duplicate key/section ambiguous,
+        // empty/invalid handler segment poisons the entry whole.
+        for bad in [
+            " [Default Applications]\napplication/x-msi=crabby-compat.desktop;\n",
+            "[Default Applications] \napplication/x-msi=crabby-compat.desktop;\n",
+            "[Default Applications]\r\napplication/x-msi=crabby-compat.desktop;\r\n",
+            "[Default Applications]\napplication/x-msi =crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi= crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=crabby-compat.desktop ;\n",
+            "[Default Applications]\napplication/x-msi=\u{a0}crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=;crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=crabby-compat.desktop;;other.desktop;\n",
+            "[Default Applications]\napplication/x-msi=../evil.desktop;crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=first.desktop;\napplication/x-msi=crabby-compat.desktop;\n",
+            "[Default Applications]\ntext/plain=editor.desktop;\n[Default Applications]\napplication/x-msi=crabby-compat.desktop;\n",
+        ] {
+            let parsed = parse_mimeapps(bad);
+            assert!(
+                !parsed.iter().any(|(m, ids)| m == "application/x-msi"
+                    && ids.first().map(String::as_str) == Some("crabby-compat.desktop")),
+                "must not mint default from {bad:?}: {parsed:?}"
+            );
+        }
+        // Pins: exact writer shape and empty explicit no-default.
+        assert_eq!(
+            parse_mimeapps("[Default Applications]\napplication/x-msi=crabby-compat.desktop;\n"),
+            vec![(
+                "application/x-msi".to_string(),
+                vec!["crabby-compat.desktop".to_string()]
+            )]
+        );
+        assert_eq!(
+            parse_mimeapps("[Default Applications]\napplication/x-msi=;\n")[0]
+                .1
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn proof162_desktop_entry_exact_grammar() {
+        let good = try_render_desktop_entry(Path::new("/opt/crabby-compat")).unwrap();
+        assert!(parse_our_desktop_entry(&good).0);
+        for bad in [
+            good.replace("Type=Application", "Type =Application"),
+            good.replace("Type=Application", "Type= Application"),
+            good.replace('\n', "\r\n"),
+            format!("{good}Hidden=1\n"),
+            format!("{good}NoDisplay=true\n"),
+            format!("{good}DBusActivatable=false\n"),
+            good.replace("MimeType=", "MimeType= "),
+            format!(" {good}"),
+        ] {
+            assert!(
+                !parse_our_desktop_entry(&bad).0,
+                "must not be ours: {bad:?}"
+            );
+        }
     }
 }

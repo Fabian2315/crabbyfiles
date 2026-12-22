@@ -125,7 +125,9 @@ pub fn parse_params(params: &str) -> Osc8Params {
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || value.chars().any(|c| c.is_control())
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::proof2::is_hidden_format(c))
         {
             out.dropped += 1;
             continue;
@@ -232,14 +234,28 @@ impl Osc8Registry {
             return self.close(row, col);
         }
         if uri.len() > MAX_URI_BYTES
-            || uri.chars().any(|c| c.is_control() || c == '\u{7f}')
+            || uri
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
             || self.spans.len() >= MAX_SPANS
         {
             self.rejected = self.rejected.saturating_add(1);
+            // A rejected open still ends the previous link:
+            // otherwise following text is recorded under the
+            // old URI the program meant to replace (proof
+            // round 6).
+            if self.active.is_some() {
+                self.finish_active(row, col);
+                self.implicit_closes = self.implicit_closes.saturating_add(1);
+            }
             return RegistryEvent::Rejected;
         }
         let Some(uri_id) = self.intern(uri) else {
             self.rejected = self.rejected.saturating_add(1);
+            if self.active.is_some() {
+                self.finish_active(row, col);
+                self.implicit_closes = self.implicit_closes.saturating_add(1);
+            }
             return RegistryEvent::Rejected;
         };
         let parsed = parse_params(params);
@@ -364,6 +380,14 @@ impl Osc8Registry {
     /// Grid hook: the active link wrapped to a new row; record
     /// the finished row's exact end column.
     pub fn row_break(&mut self, row: usize, end_col: usize, next_row: usize) {
+        // Only the exact wrap the grid reports is honoured: the
+        // row the active link currently occupies, advancing one
+        // row. A backwards or duplicate hook (caller mishandled
+        // a scroll) must not fabricate spans (proof round 10).
+        match &self.active {
+            Some(a) if a.start_row == row && next_row == row.saturating_add(1) => {}
+            _ => return,
+        }
         if let Some(a) = &self.active {
             let span = LinkSpan {
                 row,

@@ -31,6 +31,17 @@ center instead of owning its own list.
   or suppressed. Blocked apps are suppressed but still
   recorded in history, so suppression is auditable, never
   silent data loss.
+- **Digest of silenced notifications** (`src/digest.rs`):
+  silent deliveries queue title-only (never bodies, never
+  transient) under a global policy (1h interval, 20-entry
+  early flush, 7d max age, 500/100-per-app caps) and drain
+  via `take_due_digest` into one grouped summary; handling
+  the live item removes its entry. Queue + policy persist
+  (`digestcfg`/`digest` store lines) and three-way merge
+  (deletion wins, policy conflicts restrictive). Model only:
+  the GUI does not yet flush/banner it on a timer, there is
+  no per-app opt-out or agent verb, and it is not unified
+  with the shell crate's scheduled-digest planner.
 - **History** of closed items with reason: dismissed,
   expired, cleared, action invoked, suppressed, replaced.
   Per-app "keep history" can opt an app out.
@@ -323,10 +334,18 @@ error.
   but the GUI center is not connected to the bus, so a GUI
   click does not reach the posting app.
 - No sound engine, so no per-app sound settings yet.
-- Quiet-hours/schedules use a fixed local UTC offset
-  (discovered, or `--offset-min`); there is no DST/timezone
-  database, so the offset can be wrong across a DST change
-  until rediscovered.
+- Quiet-hours/schedules use a DST-aware local clock
+  (`crates/crabby-notifications/src/tz.rs`, pure-Rust TZif
+  v1-v4 + POSIX footer rules): `--tz NAME` (host zoneinfo,
+  unloadable names error instead of silently substituting),
+  `--offset-min` / `CRABBY_TZ_OFFSET_SECS` pin a fixed
+  offset, else `TZ` (zone name or POSIX rule string), else
+  `/etc/localtime`, else the legacy fixed-offset discovery.
+  GUI, `--serve-dbus`, `--post` and `--summary` all resolve
+  through the same `LocalClock`, re-evaluated per tick/post.
+  No bundled tzdata: hosts without zoneinfo files fall back
+  to the fixed offset. Leap seconds are validated, not
+  applied (POSIX timestamps).
 - Live session-bus evidence is still owed: sender-identity,
   ownership, and store-concurrency behaviour are covered by
   unit tests with fabricated credentials/messages and

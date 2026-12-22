@@ -168,9 +168,9 @@ pub fn age_label(created_unix: i64, now_unix: i64) -> String {
     let age = now_unix.saturating_sub(created_unix).max(0);
     match age {
         0..=44 => "now".into(),
-        45..=3599 => format!("{}m", (age + 30) / 60),
-        3600..=86_399 => format!("{}h", (age + 1800) / 3600),
-        _ => format!("{}d", (age + 43_200) / 86_400),
+        45..=3599 => format!("{}m", age.saturating_add(30) / 60),
+        3600..=86_399 => format!("{}h", age.saturating_add(1800) / 3600),
+        _ => format!("{}d", age.saturating_add(43_200) / 86_400),
     }
 }
 
@@ -235,9 +235,15 @@ impl SnoozeStore {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn snooze(&mut self, id: u64, wake_unix: i64) {
+    /// Returns whether the snooze was stored: at capacity a
+    /// new id is dropped, and reporting success there left
+    /// the notification visible while claiming it snoozed.
+    pub fn snooze(&mut self, id: u64, wake_unix: i64) -> bool {
         if self.wake.contains_key(&id) || self.wake.len() < MAX_SNOOZED {
             self.wake.insert(id, wake_unix);
+            true
+        } else {
+            false
         }
     }
     pub fn snooze_preset(
@@ -246,10 +252,16 @@ impl SnoozeStore {
         preset: SnoozePreset,
         now: i64,
         tz_offset: i64,
-    ) -> i64 {
+    ) -> Option<i64> {
         let wake = preset.wake_at(now, tz_offset);
-        self.snooze(id, wake);
-        wake
+        // At capacity, expired entries must not block a new
+        // snooze: prune the ones already due (only when room
+        // is actually needed, so `take_due` still gets to
+        // report expiries in the normal case).
+        if !self.wake.contains_key(&id) && self.wake.len() >= MAX_SNOOZED {
+            self.wake.retain(|_, w| *w > now);
+        }
+        self.snooze(id, wake).then_some(wake)
     }
     pub fn unsnooze(&mut self, id: u64) -> bool {
         self.wake.remove(&id).is_some()
@@ -303,10 +315,41 @@ impl SnoozeStore {
     }
     pub fn deserialize(text: &str) -> SnoozeStore {
         let mut store = SnoozeStore::new();
-        for line in text.lines().take(MAX_SNOOZED * 2).filter(|l| l.len() <= 64) {
+        // Header is mandatory (a foreign file is not our store),
+        // canonical decimal spellings only, and the first row
+        // for an id wins: an appended duplicate must not extend
+        // a snooze. Scan the whole byte-bounded file so a junk
+        // prefix cannot crowd out a valid row.
+        if text.len() > 1024 * 1024 {
+            return store;
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("# Crabby notification snooze v1") {
+            return store;
+        }
+        let canonical = |v: &str, signed: bool| {
+            let digits = if signed {
+                v.strip_prefix('-').unwrap_or(v)
+            } else {
+                v
+            };
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && !(digits.len() > 1 && digits.starts_with('0'))
+                && digits != "0"
+                || v == "0"
+        };
+        for line in lines {
+            if line.len() > 64 {
+                continue;
+            }
             if let Some((id, wake)) = line.split_once('\t') {
-                if let (Ok(id), Ok(wake)) = (id.parse(), wake.parse()) {
-                    store.snooze(id, wake);
+                if canonical(id, false) && canonical(wake, true) {
+                    if let (Ok(id), Ok(wake)) = (id.parse::<u64>(), wake.parse::<i64>()) {
+                        if !store.wake.contains_key(&id) {
+                            store.snooze(id, wake);
+                        }
+                    }
                 }
             }
         }
@@ -347,6 +390,10 @@ pub enum ToastDecision {
     /// Do-not-disturb: stored in center, no banner. Critical
     /// notifications are never suppressed this way.
     SuppressedDnd,
+    /// Queue at cap with nothing sheddable (all critical):
+    /// the banner was dropped, not queued. The notification
+    /// still lives in the center history.
+    Dropped,
 }
 
 /// Bounded toast surface: at most `MAX_TOASTS_VISIBLE` banners,
@@ -411,23 +458,49 @@ impl ToastQueue {
                 .position(|t| t.urgency != Urgency::Critical)
             {
                 let demoted = self.visible.remove(pos);
-                self.queued.insert(0, demoted);
+                // Demotion goes through the same backlog cap
+                // as any enqueue: shed the oldest non-critical
+                // queued toast to make room, or — when the
+                // queue is all critical — shed the demoted
+                // (non-critical) banner itself. Inserting
+                // unchecked let each preemption grow the queue
+                // past MAX_QUEUED_TOASTS.
+                if self.queued.len() >= MAX_QUEUED_TOASTS {
+                    match self
+                        .queued
+                        .iter()
+                        .position(|t| t.urgency != Urgency::Critical)
+                    {
+                        Some(shed) => {
+                            self.queued.remove(shed);
+                            self.queued.insert(0, demoted);
+                        }
+                        None => {} // demoted banner dropped; center keeps it
+                    }
+                } else {
+                    self.queued.insert(0, demoted);
+                }
                 self.visible.push(toast);
                 return ToastDecision::Show;
             }
             self.enqueue_front(toast);
             ToastDecision::Queued
-        } else {
-            self.enqueue_back(toast);
+        } else if self.enqueue_back(toast) {
             ToastDecision::Queued
+        } else {
+            // Shed at the cap: report the drop honestly
+            // instead of claiming it queued.
+            ToastDecision::Dropped
         }
     }
 
     /// Backlog cap: past `MAX_QUEUED_TOASTS` the oldest
     /// non-critical queued toast is dropped (it stays in the
     /// center history; only its banner is shed). A critical
-    /// arrival is never the one dropped.
-    fn enqueue_back(&mut self, toast: Toast) {
+    /// arrival is never the one dropped. Returns whether
+    /// `toast` itself was queued (false when it is the one
+    /// shed, so callers do not report it as queued).
+    fn enqueue_back(&mut self, toast: Toast) -> bool {
         if self.queued.len() >= MAX_QUEUED_TOASTS {
             match self
                 .queued
@@ -437,13 +510,14 @@ impl ToastQueue {
                 Some(pos) => {
                     self.queued.remove(pos);
                 }
-                None if toast.urgency != Urgency::Critical => return,
+                None if toast.urgency != Urgency::Critical => return false,
                 None => {
                     self.queued.remove(0);
                 }
             }
         }
         self.queued.push(toast);
+        true
     }
     fn enqueue_front(&mut self, toast: Toast) {
         if self.queued.len() >= MAX_QUEUED_TOASTS {
@@ -495,11 +569,18 @@ impl ToastQueue {
         if self.visible.len() >= MAX_TOASTS_VISIBLE || self.queued.is_empty() {
             return None;
         }
-        let pos = self
+        // DND suppresses promotion too, not just new offers:
+        // a toast queued before DND must not surface after it
+        // starts. Critical toasts still promote.
+        let pos = match self
             .queued
             .iter()
             .position(|t| t.urgency == Urgency::Critical)
-            .unwrap_or(0);
+        {
+            Some(pos) => pos,
+            None if self.do_not_disturb => return None,
+            None => 0,
+        };
         let mut toast = self.queued.remove(pos);
         toast.shown_unix = now_unix;
         let id = toast.notification_id;
@@ -649,7 +730,7 @@ mod tests {
             store.snooze(id, 9_999);
         }
         assert_eq!(store.len(), MAX_SNOOZED);
-        let mut text = String::new();
+        let mut text = String::from("# Crabby notification snooze v1\n");
         for id in 0..5_000u64 {
             text.push_str(&format!("{id}\t9999\n"));
         }
@@ -680,5 +761,134 @@ mod tests {
             q2.offer(&notif(2, "mail", "two", Urgency::Normal, 0, false), 0),
             ToastDecision::Show
         );
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn n(id: u64, urgency: Urgency) -> Notification {
+        Notification::new(id, &format!("app{id}"), "t", "b", urgency, 0)
+    }
+    #[test]
+    fn proof5_toast_demotion_respects_queue_cap() {
+        let mut q = ToastQueue::new();
+        for id in 0..3 {
+            q.offer(&n(id, Urgency::Normal), 0);
+        }
+        for id in 10..10 + MAX_QUEUED_TOASTS as u64 {
+            q.offer(&n(id, Urgency::Normal), 0);
+        }
+        assert_eq!(q.queued_len(), MAX_QUEUED_TOASTS);
+        for id in 200..203 {
+            q.offer(&n(id, Urgency::Critical), 0);
+            assert!(
+                q.queued_len() <= MAX_QUEUED_TOASTS,
+                "demotion breached cap: {}",
+                q.queued_len()
+            );
+        }
+    }
+    #[test]
+    fn proof5_toast_dropped_at_all_critical_cap_not_reported_queued() {
+        let mut q = ToastQueue::new();
+        for id in 0..3 {
+            q.offer(&n(id, Urgency::Critical), 0);
+        }
+        for id in 10..10 + MAX_QUEUED_TOASTS as u64 {
+            q.offer(&n(id, Urgency::Critical), 0);
+        }
+        let decision = q.offer(&n(999, Urgency::Normal), 0);
+        assert_ne!(
+            decision,
+            ToastDecision::Queued,
+            "dropped toast claimed queued"
+        );
+    }
+    #[test]
+    fn proof5_snooze_preset_prunes_expired_at_cap() {
+        let mut s = SnoozeStore::new();
+        for id in 0..MAX_SNOOZED as u64 {
+            s.snooze(id, 10); // all expired by now=1000
+        }
+        let _ = s.snooze_preset(999_999, SnoozePreset::OneHour, 1_000, 0);
+        assert!(
+            s.is_snoozed(999_999, 1_000),
+            "expired entries blocked a new snooze"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_snooze_at_capacity_reports_drop() {
+        let mut s = SnoozeStore::new();
+        for id in 0..MAX_SNOOZED as u64 {
+            s.snooze(id, 10_000);
+        }
+        assert_eq!(s.snooze_preset(999_999, SnoozePreset::OneHour, 0, 0), None);
+        assert_eq!(s.wake_at(999_999), None);
+        // Re-snoozing an existing id still works at capacity.
+        assert!(s.snooze_preset(0, SnoozePreset::OneHour, 0, 0).is_some());
+    }
+    #[test]
+    fn proof7_dnd_blocks_promotion_of_queued_noncritical() {
+        let mut q = ToastQueue::new();
+        for id in 1..=4u64 {
+            q.offer(
+                &Notification::new(id, &format!("app{id}"), "t", "", Urgency::Normal, 0),
+                0,
+            );
+        }
+        assert_eq!(q.visible().len(), MAX_TOASTS_VISIBLE);
+        assert_eq!(q.queued_len(), 1);
+        q.do_not_disturb = true;
+        q.dismiss(1, 10);
+        assert_eq!(
+            q.visible().len(),
+            MAX_TOASTS_VISIBLE - 1,
+            "queued toast promoted under DND"
+        );
+        assert_eq!(q.queued_len(), 1);
+        q.do_not_disturb = false;
+        q.expire(10_000, 60);
+        assert!(q.visible().iter().any(|t| t.notification_id == 4));
+    }
+    #[test]
+    fn proof7_age_label_extreme_no_overflow() {
+        let label = age_label(0, i64::MAX);
+        assert!(label.ends_with('d') && !label.starts_with('-'), "{label}");
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_snooze_duplicate_append_cannot_extend() {
+        let s = SnoozeStore::deserialize(
+            "# Crabby notification snooze v1\n7\t100\n7\t9223372036854775807\n",
+        );
+        assert_eq!(
+            s.wake_at(7),
+            Some(100),
+            "appended duplicate extended snooze"
+        );
+        // Non-canonical id spellings do not alias a real id.
+        let s = SnoozeStore::deserialize("# Crabby notification snooze v1\n+7\t100\n007\t200\n");
+        assert_eq!(s.wake_at(7), None);
+        // Missing header: not our store format.
+        let s = SnoozeStore::deserialize("7\t100\n");
+        assert_eq!(s.wake_at(7), None);
+        // Junk prefix must not crowd out a valid row.
+        let mut text = String::from("# Crabby notification snooze v1\n");
+        for _ in 0..4096 {
+            text.push_str("junk\n");
+        }
+        text.push_str("7\t100\n");
+        assert_eq!(SnoozeStore::deserialize(&text).wake_at(7), Some(100));
     }
 }

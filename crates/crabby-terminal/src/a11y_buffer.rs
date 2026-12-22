@@ -105,12 +105,10 @@ pub fn sanitize_line(line: &str) -> String {
         }
         match c {
             '\t' => out.push(' '),
-            c if c.is_control() => {}
-            '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => {}
+            // Shared spoof-format set (proof round 3): the
+            // narrow copy kept U+061C, U+206A-206F, tag
+            // characters etc., and stripped ZWJ/ZWNJ.
+            c if c.is_control() || crate::proof3::is_spoof_format(c) => {}
             c => out.push(c),
         }
     }
