@@ -133,7 +133,7 @@ impl IndexedEntry {
         };
         let extension = path
             .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let kind = if is_dir {
             Kind::Folder
@@ -209,7 +209,7 @@ impl IndexedEntry {
                 Some(ext) if ext.bytes().all(|b| !b.is_ascii_uppercase() && b.is_ascii()) => {
                     Cow::Borrowed(ext)
                 }
-                _ => Cow::Owned(ext.to_string_lossy().to_ascii_lowercase()),
+                _ => Cow::Owned(ext.to_string_lossy().to_lowercase()),
             },
             None => Cow::Borrowed(""),
         }
@@ -761,46 +761,21 @@ pub struct RankedHit<'a> {
     pub content_occurrences: usize,
 }
 
-/// Name relevance for one plain term against a lowercased name.
-/// Exact (with or without extension) > prefix > word-boundary
-/// substring > substring > wildcard; shorter names win ties.
-fn name_term_score(term: &str, name_lower: &str) -> i64 {
-    if term.contains('*') || term.contains('?') {
-        return 150;
-    }
-    let stem = name_lower
-        .rsplit_once('.')
-        .map(|(s, _)| s)
-        .unwrap_or(name_lower);
-    let base = if name_lower == term || stem == term {
-        500
-    } else if name_lower.starts_with(term) {
-        350
-    } else if let Some(pos) = name_lower.find(term) {
-        let boundary = name_lower[..pos]
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_alphanumeric());
-        if boundary {
-            250
-        } else {
-            180
-        }
-    } else {
-        0
-    };
-    if base == 0 {
-        0
-    } else {
-        base - (name_lower.len().saturating_sub(term.len()).min(60)) as i64
-    }
-}
-
 fn recency_score(modified_unix: i64, now_unix: i64) -> i64 {
     if modified_unix <= 0 {
         return 0;
     }
-    let age_days = ((now_unix - modified_unix).max(0) as f64) / 86_400.0;
+    // Future mtimes (clock skew, touched archives, timezone
+    // round-trips) get a day of grace, then decay like age:
+    // a file dated years ahead must not pin recency at the
+    // maximum and outrank everything genuinely recent.
+    let delta = now_unix - modified_unix;
+    let age_secs = if delta >= 0 {
+        delta
+    } else {
+        (-delta - 86_400).max(0)
+    };
+    let age_days = age_secs as f64 / 86_400.0;
     (120.0 / (1.0 + age_days / 14.0)) as i64
 }
 
@@ -817,7 +792,85 @@ pub struct FileIndex {
     truncated: bool,
 }
 
+/// Path-free management snapshot of a [`FileIndex`]: everything
+/// the index/cache dialog and the agent `files.index_status`
+/// verb report, without exposing root paths to callers that
+/// only need counts. `roots` is carried for the local UI,
+/// which already knows them; agent reporting uses `root_count`
+/// only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexStatus {
+    pub roots: Vec<PathBuf>,
+    /// Number of roots covered. Kept separate from `roots` so
+    /// path-free reporting (agent verb) can strip the paths and
+    /// still report the count.
+    pub root_count: usize,
+    pub entries: usize,
+    pub files: usize,
+    pub folders: usize,
+    pub symlinks: usize,
+    pub hidden: usize,
+    pub total_bytes: u64,
+    pub content_docs: usize,
+    pub content_terms: usize,
+    pub built_unix: i64,
+    pub truncated: bool,
+    pub estimated_memory_bytes: usize,
+}
+
+impl IndexStatus {
+    pub fn root_count(&self) -> usize {
+        self.root_count
+    }
+    /// Age of the stored crawl in seconds at `now_unix`
+    /// (never negative: a clock step backwards reads as fresh).
+    pub fn age_secs(&self, now_unix: i64) -> i64 {
+        (now_unix - self.built_unix).max(0)
+    }
+    /// True when the crawl is older than the app's daily
+    /// full-refresh threshold.
+    pub fn is_stale(&self, now_unix: i64) -> bool {
+        self.age_secs(now_unix) > 86_400
+    }
+}
+
 impl FileIndex {
+    /// Management snapshot (see [`IndexStatus`]).
+    pub fn status(&self) -> IndexStatus {
+        let mut files = 0usize;
+        let mut folders = 0usize;
+        let mut symlinks = 0usize;
+        let mut hidden = 0usize;
+        for entry in &self.entries {
+            if entry.is_dir() {
+                folders += 1;
+            } else {
+                files += 1;
+            }
+            if entry.is_symlink() {
+                symlinks += 1;
+            }
+            if entry.is_hidden() {
+                hidden += 1;
+            }
+        }
+        IndexStatus {
+            root_count: self.roots.len(),
+            roots: self.roots.clone(),
+            entries: self.entries.len(),
+            files,
+            folders,
+            symlinks,
+            hidden,
+            total_bytes: self.total_bytes(),
+            content_docs: self.content_doc_count(),
+            content_terms: self.content_term_count(),
+            built_unix: self.built_unix,
+            truncated: self.truncated,
+            estimated_memory_bytes: self.estimated_memory_bytes(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1059,6 +1112,7 @@ impl FileIndex {
     pub fn search_hits_limit(&self, query_text: &str, limit: usize) -> (Vec<SearchHit<'_>>, usize) {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
+        let excluded = self.content_excluded_entries(&query.negated_content_phrases());
         // Entry index -> occurrence score, for content queries.
         let content_scores: Option<HashMap<u32, usize>> = if phrases.is_empty() {
             None
@@ -1081,9 +1135,14 @@ impl FileIndex {
                     extension: &extension,
                 })
             })
-            .filter_map(|(i, e)| match &content_scores {
-                None => Some((i as u32, e, 0)),
-                Some(scores) => scores.get(&(i as u32)).map(|&s| (i as u32, e, s)),
+            .filter_map(|(i, e)| {
+                if excluded.contains(&(i as u32)) {
+                    return None;
+                }
+                match &content_scores {
+                    None => Some((i as u32, e, 0)),
+                    Some(scores) => scores.get(&(i as u32)).map(|&s| (i as u32, e, s)),
+                }
             })
             .collect();
         let total = scored.len();
@@ -1133,7 +1192,7 @@ impl FileIndex {
     ) -> (Vec<RankedHit<'_>>, usize) {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
-        let name_terms = query.name_terms();
+        let excluded = self.content_excluded_entries(&query.negated_content_phrases());
         let content_scores: Option<HashMap<u32, usize>> = if phrases.is_empty() {
             None
         } else {
@@ -1153,6 +1212,9 @@ impl FileIndex {
             }) {
                 continue;
             }
+            if excluded.contains(&(i as u32)) {
+                continue;
+            }
             let occurrences = match &content_scores {
                 None => 0,
                 Some(scores) => match scores.get(&(i as u32)) {
@@ -1160,15 +1222,12 @@ impl FileIndex {
                     None => continue,
                 },
             };
-            let name_lower = name.to_ascii_lowercase();
-            let name_score: i64 = if name_terms.is_empty() {
-                100 // pure-operator query: recency decides
-            } else {
-                name_terms
-                    .iter()
-                    .map(|t| name_term_score(t, &name_lower))
-                    .sum()
-            };
+            let name_lower = name.to_lowercase();
+            // None = no positive name terms (pure-operator or
+            // content query): neutral score, recency decides.
+            // OR groups score their best alternative and duplicate
+            // terms already collapsed at parse time.
+            let name_score: i64 = query.name_score(&name_lower).unwrap_or(100);
             let content_score = ((occurrences as i64) * 30).min(240);
             let recency = recency_score(e.modified_unix, now_unix);
             let mut total = name_score + content_score + recency;
@@ -1213,6 +1272,19 @@ impl FileIndex {
             )
             .collect();
         (hits, total_matches)
+    }
+
+    /// Entries whose body matches any negated phrase
+    /// (`!content:x`): excluded from results. Union, not the
+    /// AND semantics of positive phrases.
+    fn content_excluded_entries(&self, phrases: &[&[String]]) -> std::collections::HashSet<u32> {
+        let mut excluded = std::collections::HashSet::new();
+        for phrase in phrases {
+            for doc in self.phrase_scores(phrase).into_keys() {
+                excluded.insert(self.content.docs[doc].entry);
+            }
+        }
+        excluded
     }
 
     /// Entries matching every phrase, with total occurrence count.
@@ -2126,11 +2198,23 @@ fn crawl(
                 {
                     // Stored subtree is a contiguous sorted range.
                     let start = old.partition_point(|e| e.path.as_ref() < dir.as_ref());
+                    // Options may have changed since the stored
+                    // crawl: a pruned copy must honour the current
+                    // junk-dir exclusion too, not resurrect a
+                    // subtree the new options skip.
+                    let mut junk_prefix: Option<&Path> = None;
                     for e in &old[start..] {
                         if !e.path.starts_with(&dir) {
                             break;
                         }
                         if e.path == dir || skipped(&e.path) {
+                            continue;
+                        }
+                        if junk_prefix.is_some_and(|prefix| e.path.starts_with(prefix)) {
+                            continue;
+                        }
+                        if junk(&e.path) {
+                            junk_prefix = Some(&e.path);
                             continue;
                         }
                         if !fits(&entries, path_bytes, e.path.as_os_str().len()) {
@@ -2839,5 +2923,149 @@ mod tests {
         assert_eq!(total, DEFAULT_MAX_CONTENT_DOCS - 1);
         assert_eq!(index.search("content:term0").len(), 1);
         assert!(index.search("content:term599").is_empty());
+    }
+
+    #[test]
+    fn status_snapshot_counts_and_staleness() {
+        let dir = sample();
+        let (index, stats) = FileIndex::build(&[dir.path().to_path_buf()]);
+        let status = index.status();
+        assert_eq!(status.root_count(), 1);
+        assert_eq!(status.entries, stats.entries);
+        assert_eq!(status.files, stats.files);
+        assert_eq!(status.folders, stats.dirs);
+        assert_eq!(status.total_bytes, stats.total_bytes);
+        assert_eq!(status.hidden, 1);
+        assert!(!status.truncated);
+        assert!(status.estimated_memory_bytes > 0);
+        assert_eq!(status.age_secs(status.built_unix - 10), 0);
+        assert!(!status.is_stale(status.built_unix + 86_400));
+        assert!(status.is_stale(status.built_unix + 86_401));
+    }
+
+    #[test]
+    fn ranked_dedup_or_wildcard_and_future_recency() {
+        let dir = TempDir::new("index-rank2");
+        dir.write("report.pdf", b"x");
+        dir.write("report-final.pdf", b"x");
+        dir.write("cat.jpg", b"x");
+        dir.write("dog.png", b"x");
+        let (index, _) = FileIndex::build(&[dir.path().to_path_buf()]);
+        let now = crate::entry::now_unix();
+        // Duplicate query terms must not double the name score.
+        let (single, _) = index.search_ranked_limit("report", 10, now);
+        let (dup, _) = index.search_ranked_limit("report report report", 10, now);
+        assert_eq!(single[0].name_score, dup[0].name_score);
+        assert_eq!(single[0].score, dup[0].score);
+        // OR alternatives score by the best matching alternative,
+        // not the flat pure-operator score.
+        let (hits, total) = index.search_ranked_limit("cat|dog", 10, now);
+        assert_eq!(total, 2);
+        assert!(hits.iter().all(|h| h.name_score > 100), "{hits:?}");
+        // Prefix wildcards outrank contains wildcards.
+        let (prefix, _) = index.search_ranked_limit("report*", 10, now);
+        let (contains, _) = index.search_ranked_limit("*report*", 10, now);
+        assert!(prefix[0].name_score > contains[0].name_score);
+        // A far-future mtime must not pin recency at the maximum.
+        let (hits, _) = index.search_ranked_limit("report", 10, now - 3650 * 86_400);
+        assert!(hits.iter().all(|h| h.recency_score < 10), "{hits:?}");
+        // Negated terms filter but do not score.
+        let (hits, total) = index.search_ranked_limit("report !final", 10, now);
+        assert_eq!(total, 1);
+        assert_eq!(&*hits[0].entry.name(), "report.pdf");
+    }
+
+    #[test]
+    fn negated_content_over_persistent_index() {
+        let dir = TempDir::new("index-neg-content");
+        dir.write("keep.txt", b"quarterly summary\n");
+        dir.write("drop.txt", b"quarterly draft summary\n");
+        let (index, _) = FileIndex::build(&[dir.path().to_path_buf()]);
+        assert_eq!(
+            names(index.search("content:quarterly !content:draft")),
+            ["keep.txt"]
+        );
+        assert_eq!(names(index.search("!content:draft ext:txt")), ["keep.txt"]);
+        let (hits, total) = index.search_ranked_limit(
+            "content:quarterly !content:draft",
+            10,
+            crate::entry::now_unix(),
+        );
+        assert_eq!(total, 1);
+        assert_eq!(&*hits[0].entry.name(), "keep.txt");
+    }
+
+    #[test]
+    fn refresh_rename_delete_and_content_follow() {
+        let dir = TempDir::new("index-rename");
+        dir.write("old-name.txt", b"unique-needle-token\n");
+        dir.write("gone.txt", b"bye\n");
+        dir.write("stay.txt", b"stay\n");
+        let roots = vec![dir.path().to_path_buf()];
+        let (mut index, _) = FileIndex::build(&roots);
+        assert_eq!(names(index.search("content:unique")), ["old-name.txt"]);
+        fs::rename(
+            dir.path().join("old-name.txt"),
+            dir.path().join("new-name.txt"),
+        )
+        .unwrap();
+        fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        let opts = IndexOptions::default();
+        let stats = index
+            .refresh(&roots, &opts, &|_| {}, &AtomicBool::new(false))
+            .unwrap();
+        // Rename reads as one removal + one addition; delete another removal.
+        assert_eq!(stats.added, 1, "{stats:?}");
+        assert_eq!(stats.removed, 2, "{stats:?}");
+        assert!(index.search("old-name").is_empty());
+        assert!(index.search("gone").is_empty());
+        // Content index follows the renamed file, not the stale path.
+        assert_eq!(names(index.search("content:unique")), ["new-name.txt"]);
+        // Overlapping roots never duplicate results.
+        let (index2, _) = FileIndex::build(&[
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            dir.path().join("stay.txt"),
+        ]);
+        assert_eq!(index2.search("stay.txt").len(), 1);
+        let paths: Vec<_> = index2.entries().iter().map(|e| &e.path).collect();
+        let mut deduped = paths.clone();
+        deduped.dedup();
+        assert_eq!(paths.len(), deduped.len());
+    }
+
+    #[test]
+    fn update_prune_respects_junk_toggle() {
+        // Build with junk dirs included, then update with them
+        // skipped: a pruned (unchanged-mtime) subtree must not
+        // resurrect junk entries the new options exclude.
+        let dir = TempDir::new("index-junk-toggle");
+        dir.write("keep.txt", b"x");
+        dir.write("node_modules/pkg/index.js", b"x");
+        let roots = vec![dir.path().to_path_buf()];
+        let include = IndexOptions {
+            skip_junk_dirs: false,
+            ..Default::default()
+        };
+        let (mut index, _) =
+            FileIndex::build_with(&roots, &include, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(index
+            .entry(&dir.path().join("node_modules/pkg/index.js"))
+            .is_some());
+        index.built_unix += 10; // prune margin, as in incremental test
+        let skip = IndexOptions {
+            skip_junk_dirs: true,
+            ..Default::default()
+        };
+        index
+            .update(&roots, &skip, &|_| {}, &AtomicBool::new(false))
+            .unwrap();
+        assert!(
+            index
+                .entry(&dir.path().join("node_modules/pkg/index.js"))
+                .is_none(),
+            "junk subtree survived a pruned update"
+        );
+        assert!(index.entry(&dir.path().join("keep.txt")).is_some());
     }
 }

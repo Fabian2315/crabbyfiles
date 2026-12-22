@@ -412,6 +412,37 @@ impl Timeline {
         out
     }
 
+    /// File-picker candidates for the timeline dialog
+    /// (Leap-28): every path that ever appears in the
+    /// timeline (latest files plus deleted/recoverable ones),
+    /// most-changed first then alphabetical, filtered by a
+    /// case-insensitive substring (empty filter matches all).
+    /// Returns (bounded rows, exact matching total) so the
+    /// picker never silently truncates. Read-only.
+    pub fn picker_candidates(&self, filter: &str, limit: usize) -> (Vec<String>, usize) {
+        let needle = filter.trim().to_lowercase();
+        let mut versions: BTreeMap<String, usize> = BTreeMap::new();
+        for m in &self.snapshots {
+            for f in &m.files {
+                *versions.entry(f.rel_path.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut paths: Vec<(String, usize)> = versions
+            .into_iter()
+            .filter(|(path, _)| needle.is_empty() || path.to_lowercase().contains(&needle))
+            .collect();
+        paths.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let total = paths.len();
+        (
+            paths
+                .into_iter()
+                .take(limit.clamp(1, MAX_TIMELINE_RESULTS))
+                .map(|(path, _)| path)
+                .collect(),
+            total,
+        )
+    }
+
     /// Case-insensitive substring search over paths in the
     /// snapshot in effect at `at_unix` (default latest).
     /// Bounded by `limit` (clamped). An empty query matches
@@ -966,6 +997,21 @@ mod tests {
             ),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn leap28_picker_candidates_include_deleted_and_filter() {
+        let t = sample();
+        // a.txt in 3 snapshots first; b.txt (deleted in latest)
+        // and c.txt alphabetical after. Exact total kept.
+        let (rows, total) = t.picker_candidates("", 2);
+        assert_eq!(rows, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(total, 3);
+        let (rows, total) = t.picker_candidates("B.TXT", 5);
+        assert_eq!(rows, vec!["b.txt".to_string()]);
+        assert_eq!(total, 1);
+        let (rows, total) = t.picker_candidates("nope", 5);
+        assert!(rows.is_empty() && total == 0);
     }
 
     #[test]

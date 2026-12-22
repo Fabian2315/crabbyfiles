@@ -124,9 +124,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                         return ord;
                     }
                 } else {
-                    let la: String = ca.to_lowercase().collect();
-                    let lb: String = cb.to_lowercase().collect();
-                    match la.cmp(&lb) {
+                    // Compare lowercase expansions without
+                    // allocating two Strings per char pair
+                    // per sort comparison.
+                    match ca.to_lowercase().cmp(cb.to_lowercase()) {
                         Ordering::Equal => {
                             ai.next();
                             bi.next();
@@ -160,7 +161,10 @@ fn first_number(line: &str) -> Option<NumberKey> {
                 || (bytes[i + 1] == b'.'
                     && i + 2 < bytes.len()
                     && (bytes[i + 2] as char).is_ascii_digit()));
-        if c.is_ascii_digit() || sign_at {
+        // A bare fraction (.5) is a number too; without this
+        // it keyed on the 5 and sorted as five.
+        let bare_frac = c == '.' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit();
+        if c.is_ascii_digit() || sign_at || bare_frac {
             let negative = c == '-';
             let mut j = if sign_at { i + 1 } else { i };
             let int_start = j;
@@ -238,6 +242,78 @@ fn numeric_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Precomputed per-line sort key (see sort_lines_mode).
+enum SortKey {
+    /// Case-insensitive / length secondary key.
+    Lower(String),
+    Length(usize, String),
+    Numeric(Option<NumberKey>, String),
+    /// Natural / case-sensitive compare the line itself.
+    Plain,
+}
+
+impl SortKey {
+    fn new(line: &str, mode: SortMode) -> SortKey {
+        match mode {
+            SortMode::CaseInsensitive => SortKey::Lower(line.to_lowercase()),
+            SortMode::Length => SortKey::Length(line.chars().count(), line.to_lowercase()),
+            SortMode::Numeric => SortKey::Numeric(first_number(line), line.to_lowercase()),
+            SortMode::CaseSensitive | SortMode::Natural => SortKey::Plain,
+        }
+    }
+
+    /// Exactly `compare_lines(a, b, mode)`, from cached keys.
+    fn cmp_key(&self, other: &SortKey, a: &str, b: &str, mode: SortMode) -> Ordering {
+        let primary = match (self, other) {
+            (SortKey::Lower(x), SortKey::Lower(y)) => x.cmp(y),
+            (SortKey::Length(nx, x), SortKey::Length(ny, y)) => nx.cmp(ny).then_with(|| x.cmp(y)),
+            (SortKey::Numeric(x, xl), SortKey::Numeric(y, yl)) => {
+                numeric_key_cmp(x.as_ref(), y.as_ref()).then_with(|| xl.cmp(yl))
+            }
+            _ => match mode {
+                SortMode::Natural => natural_cmp(a, b),
+                _ => a.cmp(b),
+            },
+        };
+        primary.then_with(|| a.cmp(b))
+    }
+}
+
+/// The number part of `numeric_cmp`, from cached keys:
+/// numbered before unnumbered, then exact magnitude.
+fn numeric_key_cmp(x: Option<&NumberKey>, y: Option<&NumberKey>) -> Ordering {
+    match (x, y) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(x), Some(y)) => {
+            let mag = x
+                .int
+                .len()
+                .cmp(&y.int.len())
+                .then_with(|| x.int.cmp(&y.int))
+                .then_with(|| {
+                    let (xf, yf) = (x.frac.as_bytes(), y.frac.as_bytes());
+                    for i in 0..xf.len().max(yf.len()) {
+                        let xd = xf.get(i).copied().unwrap_or(b'0');
+                        let yd = yf.get(i).copied().unwrap_or(b'0');
+                        match xd.cmp(&yd) {
+                            Ordering::Equal => continue,
+                            ord => return ord,
+                        }
+                    }
+                    Ordering::Equal
+                });
+            match (x.negative, y.negative) {
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (true, true) => mag.reverse(),
+                (false, false) => mag,
+            }
+        }
+    }
+}
+
 impl Document {
     /// Line span shared with the other line commands:
     /// selected lines or whole document, phantom trailing
@@ -265,17 +341,24 @@ impl Document {
         if last <= first && !unique {
             return false;
         }
-        let mut lines: Vec<String> = (first..=last)
-            .map(|l| self.line_text(l).to_string())
+        let lines: Vec<String> = self.line_span_texts(first, last);
+        // Decorate with each line's key computed once.
+        // compare_lines inside the comparator recomputed
+        // lowercase / first-number / char-count keys (with
+        // allocations) on every one of O(n log n) comparisons.
+        let mut decorated: Vec<(SortKey, String)> = lines
+            .into_iter()
+            .map(|l| (SortKey::new(&l, mode), l))
             .collect();
-        lines.sort_by(|a, b| {
-            let ord = compare_lines(a, b, mode);
+        decorated.sort_by(|(ka, a), (kb, b)| {
+            let ord = ka.cmp_key(kb, a, b, mode);
             if descending {
                 ord.reverse()
             } else {
                 ord
             }
         });
+        let mut lines: Vec<String> = decorated.into_iter().map(|(_, l)| l).collect();
         if unique {
             lines.dedup();
         }
@@ -299,22 +382,28 @@ impl Document {
         if last <= first {
             return false;
         }
-        let key = |line: &str| {
-            line.split(delimiter)
-                .nth(field)
-                .map(|s| s.trim().to_string())
-        };
-        let mut lines: Vec<String> = (first..=last)
-            .map(|l| self.line_text(l).to_string())
+        // Field key extracted once per line, not per comparison.
+        let mut decorated: Vec<(Option<(SortKey, String)>, SortKey, String)> = self
+            .line_span_texts(first, last)
+            .into_iter()
+            .map(|line| {
+                let field_key = line
+                    .split(delimiter)
+                    .nth(field)
+                    .map(|f| f.trim().to_string())
+                    .map(|f| (SortKey::new(&f, mode), f));
+                let line_key = SortKey::new(&line, mode);
+                (field_key, line_key, line)
+            })
             .collect();
-        lines.sort_by(|a, b| {
-            let ord = match (key(a), key(b)) {
-                (None, None) => compare_lines(a, b, mode),
+        decorated.sort_by(|(fa, ka, a), (fb, kb, b)| {
+            let ord = match (fa, fb) {
+                (None, None) => ka.cmp_key(kb, a, b, mode),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (Some(ka), Some(kb)) => {
-                    compare_lines(&ka, &kb, mode).then_with(|| compare_lines(a, b, mode))
-                }
+                (Some((fka, fa_text)), Some((fkb, fb_text))) => fka
+                    .cmp_key(fkb, fa_text, fb_text, mode)
+                    .then_with(|| ka.cmp_key(kb, a, b, mode)),
             };
             if descending {
                 ord.reverse()
@@ -322,6 +411,7 @@ impl Document {
                 ord
             }
         });
+        let lines: Vec<String> = decorated.into_iter().map(|(_, _, l)| l).collect();
         self.replace_lines(first, last, lines)
     }
 }
@@ -452,5 +542,17 @@ mod tests {
             let _ = d2.sort_lines_by_field(',', usize::MAX, m, true);
         }
         let _ = &mut d;
+    }
+    #[test]
+    fn proof7_numeric_bare_fraction() {
+        assert_eq!(compare_lines(".5", "1", SortMode::Numeric), Ordering::Less);
+        assert_eq!(
+            compare_lines(".5", "0.6", SortMode::Numeric),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_lines("x .25", "x 0.5", SortMode::Numeric),
+            Ordering::Less
+        );
     }
 }

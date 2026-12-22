@@ -146,7 +146,20 @@ impl SilentOptions {
                 .or_else(|| arg.strip_prefix("--"))
                 .ok_or_else(|| format!("unexpected argument {arg:?} (switches start with /)"))?;
             let (name, value) = match body.split_once('=') {
-                Some((n, v)) => (n, Some(v.trim_matches('"').to_string())),
+                // Exactly one wrapping quote pair is the Inno
+                // spelling; trim_matches('"') repaired any
+                // number of quotes on either end into a value.
+                Some((n, v)) => {
+                    let v = if v.contains('"') {
+                        v.strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .filter(|inner| !inner.contains('"'))
+                            .ok_or_else(|| format!("malformed quoted value in /{n} (see --help)"))?
+                    } else {
+                        v
+                    };
+                    (n, Some(v.to_string()))
+                }
                 None => (body, None),
             };
             // Canonical name for repeat detection (aliases share one).
@@ -242,7 +255,8 @@ impl SilentOptions {
                     if matches!(o.install_type, Some(t) if t != InstallType::Custom) {
                         return Err("/COMPONENTS needs /TYPE=custom (or no /TYPE)".into());
                     }
-                    let list = split_list(&need(&value)?);
+                    let list = split_list(&need(&value)?)
+                        .ok_or("/COMPONENTS list is malformed (see --help)")?;
                     if list.is_empty() {
                         return Err("/COMPONENTS needs at least one component".into());
                     }
@@ -255,7 +269,8 @@ impl SilentOptions {
                     }
                 }
                 "TASKS" => {
-                    let list = split_list(&need(&value)?);
+                    let list = split_list(&need(&value)?)
+                        .ok_or("/TASKS list is malformed (see --help)")?;
                     if list.is_empty() {
                         return Err("/TASKS needs at least one task".into());
                     }
@@ -315,15 +330,24 @@ impl SilentOptions {
 }
 
 fn has_duplicate(list: &[String]) -> bool {
+    // Component/task ids are case-insensitive identities on
+    // the Windows side: "core,CORE" is one component twice.
     let mut seen = BTreeSet::new();
-    list.iter().any(|x| !seen.insert(x.as_str()))
+    list.iter().any(|x| !seen.insert(x.to_ascii_lowercase()))
 }
 
-fn split_list(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(|x| x.trim().trim_matches('"').to_string())
-        .filter(|x| !x.is_empty())
-        .collect()
+/// Exact comma list: an empty, padded or quoted item is
+/// malformed, never trimmed/filtered into a selection the
+/// caller did not spell.
+fn split_list(s: &str) -> Option<Vec<String>> {
+    let items: Vec<String> = s.split(',').map(str::to_string).collect();
+    if items
+        .iter()
+        .any(|x| x.is_empty() || x.trim() != x || x.contains('"'))
+    {
+        return None;
+    }
+    Some(items)
 }
 
 // ---------------------------------------------------------------- catalog
@@ -395,14 +419,24 @@ impl AppManifest {
         components.insert("core".to_string());
         let mut header: Option<Vec<String>> = None;
         let mut seen_ids = BTreeSet::new();
+        let mut seen_displays = BTreeSet::new();
         let mut seen_binaries = BTreeSet::new();
         // Bounded like every other catalog load: the embedded
         // catalog is ~40 rows; an unbounded TSV is not a catalog.
         if tsv.len() > 262_144 {
             return Err("suite catalog exceeds 262144 bytes".into());
         }
-        for line in tsv.lines() {
-            let line = line.trim_end();
+        // Exact LF grammar (proof166): lines()+trim_end()
+        // repaired CRLF/trailing-whitespace rows other catalog
+        // consumers parse differently. The embedded catalog
+        // ends with a final LF; a missing one is truncated.
+        if !tsv.ends_with('\n') || tsv.contains('\r') {
+            return Err("suite catalog is not LF-terminated text".into());
+        }
+        for line in tsv.split('\n') {
+            if line.ends_with([' ', '\t']) || line.ends_with('\u{a0}') {
+                return Err(format!("catalog line has trailing whitespace: {line:?}"));
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -418,11 +452,37 @@ impl AppManifest {
                         ));
                     }
                 }
+                // No unknown or duplicated columns either: an
+                // extra column shifts nothing here (fields are
+                // read by name) but means the TSV is not the
+                // catalog shape every other consumer parses.
+                const KNOWN: [&str; 13] = [
+                    "id",
+                    "binary",
+                    "display",
+                    "group",
+                    "categories",
+                    "comment",
+                    "nodisplay",
+                    "generic",
+                    "mimetype",
+                    "keywords",
+                    "execargs",
+                    "package",
+                    "terminal",
+                ];
+                for col in &cols {
+                    if !KNOWN.contains(col) || cols.iter().filter(|c| *c == col).count() != 1 {
+                        return Err(format!(
+                            "suite catalog header has unknown/duplicate column {col:?}"
+                        ));
+                    }
+                }
                 header = Some(cols.iter().map(|c| c.to_string()).collect());
                 continue;
             }
-            if cols.len() > header.as_ref().map_or(0, |h| h.len()) {
-                return Err(format!("catalog row has extra columns: {line:?}"));
+            if cols.len() != header.as_ref().map_or(0, |h| h.len()) {
+                return Err(format!("catalog row column count != header: {line:?}"));
             }
             let get = |name: &str| -> &str {
                 header
@@ -446,7 +506,11 @@ impl AppManifest {
             let slug = |v: &str| {
                 !v.is_empty()
                     && v.len() <= 64
-                    && v.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && v.bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && !v.ends_with('-')
+                    && !v.contains("--")
                     && v.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             };
@@ -467,10 +531,53 @@ impl AppManifest {
                     get("nodisplay")
                 ));
             }
+            // Shortcut file name: no path/control chars, no
+            // leading/trailing dot or space, no Windows device
+            // names, and unique case-insensitively (two rows
+            // sharing a display would fight over one shortcut).
+            let stem = display.split('.').next().unwrap_or("");
             if display.is_empty()
-                || display.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+                || display.trim() != display
+                || display.starts_with('.')
+                || display.ends_with('.')
+                || display.chars().any(|c| {
+                    c.is_control()
+                        || crate::model::is_format_char(c)
+                        || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                })
+                || matches!(
+                    stem.to_ascii_uppercase().as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                )
+                || get("comment")
+                    .chars()
+                    .any(|c| c.is_control() || crate::model::is_format_char(c))
             {
                 return Err(format!("catalog row {id}: unsafe display name"));
+            }
+            if !seen_displays.insert(display.to_ascii_lowercase()) {
+                return Err(format!("catalog has duplicate display {display:?}"));
             }
             let component = match group {
                 "core" => "core".to_string(),
@@ -873,7 +980,17 @@ fn write_atomic_text(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Unique temp per attempt: never delete (or fail on) a
+    // pre-existing file at a predictable temp name.
+    let mut attempt = 0u32;
+    let tmp = loop {
+        let cand = dir.join(format!(".{name}.tmp-{}-{attempt}", std::process::id()));
+        match fs::symlink_metadata(&cand) {
+            Err(_) => break cand,
+            Ok(_) if attempt < 100 => attempt += 1,
+            Ok(_) => return Err(format!("no free temp name beside {}", path.display())),
+        }
+    };
     let write = |tmp: &Path| -> Result<(), String> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -1275,7 +1392,12 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only the escapes `esc` emits
+/// (`\\`, `\t`, `\n`) decode. Anything else (`\q`, `\r`,
+/// trailing backslash) is a journal/manifest this engine did
+/// not write; rewriting it would make rollback/uninstall act
+/// on a path the record never named, so callers refuse whole.
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -1283,14 +1405,14 @@ fn unesc(s: &str) -> String {
             match chars.next() {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('\\') => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -1792,7 +1914,9 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["mkdir", p] => {
-                let p = PathBuf::from(unesc(p));
+                let p = PathBuf::from(
+                    unesc(p).ok_or_else(|| refuse("non-canonical escape in mkdir path"))?,
+                );
                 if !contained_in(dest, &p) {
                     return Err(refuse("mkdir outside install root"));
                 }
@@ -1802,7 +1926,9 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 entries.push(JournalEntry::CreatedDir(p));
             }
             ["file", rel, backup] => {
-                let rel = PathBuf::from(unesc(rel));
+                let rel = PathBuf::from(
+                    unesc(rel).ok_or_else(|| refuse("non-canonical escape in file path"))?,
+                );
                 if !valid_rel(&rel) {
                     return Err(refuse("unsafe file path"));
                 }
@@ -1812,7 +1938,10 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 let backup = if *backup == "-" {
                     None
                 } else {
-                    let b = PathBuf::from(unesc(backup));
+                    let b = PathBuf::from(
+                        unesc(backup)
+                            .ok_or_else(|| refuse("non-canonical escape in backup path"))?,
+                    );
                     if !valid_backup(&b) {
                         return Err(refuse("backup outside bookkeeping backup dir"));
                     }
@@ -1824,8 +1953,12 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 entries.push(JournalEntry::InstalledFile { rel, backup });
             }
             ["swept", rel, backup] => {
-                let rel = PathBuf::from(unesc(rel));
-                let backup = PathBuf::from(unesc(backup));
+                let rel = PathBuf::from(
+                    unesc(rel).ok_or_else(|| refuse("non-canonical escape in file path"))?,
+                );
+                let backup = PathBuf::from(
+                    unesc(backup).ok_or_else(|| refuse("non-canonical escape in backup path"))?,
+                );
                 if !valid_rel(&rel) {
                     return Err(refuse("unsafe swept path"));
                 }
@@ -2074,31 +2207,36 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                 if !seen_scalars.insert("app") {
                     return Err(corrupt("duplicate app line"));
                 }
-                m.app_name = unesc(v)
+                m.app_name = unesc(v).ok_or_else(|| corrupt("non-canonical escape in app name"))?
             }
             ["version", v] => {
                 if !seen_scalars.insert("version") {
                     return Err(corrupt("duplicate version line"));
                 }
-                m.version = unesc(v)
+                m.version = unesc(v).ok_or_else(|| corrupt("non-canonical escape in version"))?
             }
             ["app-id", v] => {
                 if !seen_scalars.insert("app-id") {
                     return Err(corrupt("duplicate app-id line"));
                 }
-                m.app_id = unesc(v)
+                m.app_id = unesc(v).ok_or_else(|| corrupt("non-canonical escape in app-id"))?
             }
             ["components", v] => {
                 if !seen_scalars.insert("components") {
                     return Err(corrupt("duplicate components line"));
                 }
-                m.components = split_list(&unesc(v));
+                m.components = split_list(
+                    &unesc(v).ok_or_else(|| corrupt("non-canonical escape in components"))?,
+                )
+                .ok_or_else(|| corrupt("malformed components list"))?;
                 if has_duplicate(&m.components) {
                     return Err(corrupt("duplicate component"));
                 }
             }
             ["file", rel, hash, size] => {
-                let rel = PathBuf::from(unesc(rel));
+                let rel = PathBuf::from(
+                    unesc(rel).ok_or_else(|| corrupt("non-canonical escape in file path"))?,
+                );
                 if !safe_rel_path(&rel)
                     || rel
                         .components()
@@ -2134,12 +2272,16 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                     size,
                 });
             }
-            ["planned", v] => m.planned_reversals.push(unesc(v)),
+            ["planned", v] => m
+                .planned_reversals
+                .push(unesc(v).ok_or_else(|| corrupt("non-canonical escape in planned reversal"))?),
             ["shortcut-dir", v] => {
                 if m.shortcut_dir.is_some() {
                     return Err(corrupt("duplicate shortcut-dir"));
                 }
-                let dir = PathBuf::from(unesc(v));
+                let dir = PathBuf::from(
+                    unesc(v).ok_or_else(|| corrupt("non-canonical escape in shortcut-dir"))?,
+                );
                 if !dir.is_absolute()
                     || dir
                         .components()
@@ -2150,7 +2292,9 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                 m.shortcut_dir = Some(dir);
             }
             ["shortcut-file", v] => {
-                let f = PathBuf::from(unesc(v));
+                let f = PathBuf::from(
+                    unesc(v).ok_or_else(|| corrupt("non-canonical escape in shortcut-file"))?,
+                );
                 let name_ok = f.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                     n.strip_suffix(".desktop").is_some_and(|stem| {
                         !stem.is_empty() && !stem.chars().any(|c| c.is_control())
@@ -2497,17 +2641,27 @@ mod tests {
                 .to_string(),
             // Bad nodisplay vocabulary.
             format!("{header}ok\tcrabby-ok\tX\tapps\tyes\tc\n"),
+            // Duplicate display: two shortcuts, one file name.
+            format!("{header}a\tcrabby-a\tSame\tapps\tfalse\tc\nb\tcrabby-b\tSame\tapps\tfalse\tc\n"),
+            // Unknown/duplicate header columns launder fields.
+            "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\tcomment\nok\tcrabby-ok\tX\tapps\tfalse\tc\tc\n"
+                .to_string(),
+            "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\textra\nok\tcrabby-ok\tX\tapps\tfalse\tc\tc\n"
+                .to_string(),
+            // Short row: trailing fields silently blank.
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\n"),
+            // Reserved/trailing-dot display is not a shortcut name.
+            format!("{header}ok\tcrabby-ok\tCON\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby-ok\tName.\tapps\tfalse\tc\n"),
         ] {
             assert!(
                 AppManifest::from_catalog_tsv(&tsv, TargetOs::Linux).is_err(),
                 "{tsv:?}"
             );
         }
-        assert!(AppManifest::from_catalog_tsv(
-            &row("ok", "crabby-ok", "apps"),
-            TargetOs::Linux
-        )
-        .is_ok());
+        assert!(
+            AppManifest::from_catalog_tsv(&row("ok", "crabby-ok", "apps"), TargetOs::Linux).is_ok()
+        );
     }
 
     #[test]
@@ -2961,7 +3115,10 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "Exec=\"{}\"",
-                dst.join("crabby-terminal").display()
+                dst.join("crabby-terminal")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
             )),
             "{text}"
         );
@@ -3033,16 +3190,128 @@ mod tests {
         };
         let ok = format!(
             "# crabby install journal v1\nfile\ta.txt\t{}\n",
-            backup.display()
+            backup.display().to_string().replace('\\', "\\\\")
         );
         assert!(journal(ok.clone()).is_ok());
         assert!(journal(format!("{ok}file\ta.txt\t-\n")).is_err());
-        assert!(journal(format!("{ok}file\tb.txt\t{}\n", backup.display())).is_err());
+        assert!(journal(format!(
+            "{ok}file\tb.txt\t{}\n",
+            backup.display().to_string().replace('\\', "\\\\")
+        ))
+        .is_err());
         assert!(journal(format!(
             "# crabby install journal v1\nfile\ta.txt\t{}\n",
-            meta.join("backup").join("001.bak").display()
+            meta.join("backup")
+                .join("001.bak")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
         ))
         .is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proof32_noncanonical_escapes_refuse_journal_and_manifest() {
+        let base = temp_dir("proof32esc");
+        let dst = base.join("app");
+        let meta = dst.join(META_DIR);
+        fs::create_dir_all(&meta).unwrap();
+        // \q was silently rewritten to q: rollback/uninstall
+        // would act on a path the journal never named.
+        for journal in [
+            "# crabby install journal v1\nfile\tbad\\qname.txt\t-\n",
+            "# crabby install journal v1\nfile\ttrail\\\t-\n",
+            "# crabby install journal v1\nmkdir\tbad\\rdir\n",
+        ] {
+            fs::write(meta.join(JOURNAL_FILE), journal).unwrap();
+            assert!(read_journal(&dst).is_err(), "{journal:?}");
+        }
+        let hash = "a".repeat(64);
+        let manifest = format!(
+            "# crabby uninstall manifest v1\napp\tCrabby\\qFiles\nversion\t1\napp-id\t{APP_ID}\ncomponents\tcore\nfile\tcrabbyfiles\t{hash}\t7\n"
+        );
+        fs::write(meta.join(MANIFEST_FILE), manifest).unwrap();
+        assert!(read_uninstall_manifest(&dst).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_silent_options_no_quote_or_list_repair() {
+        // trim_matches('"') stripped any number of quotes from
+        // either end, and split_list trimmed/filtered items:
+        // spellings Inno Setup never emits were repaired into a
+        // retargeted install instead of refused.
+        for args in [
+            vec!["/DIR=\"\"\"C:\\App\"\"\""],
+            vec!["/DIR=C:\\App\""],
+            vec!["/DIR=\"C:\\App"],
+            vec!["/COMPONENTS=core,,shell"],
+            vec!["/COMPONENTS=core,"],
+            vec!["/COMPONENTS= core , shell"],
+            vec!["/TASKS=\"desktopicon\",folderassoc"],
+            vec!["/TASKS=desktopicon,DESKTOPICON"],
+            vec!["/COMPONENTS=core,CORE"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(SilentOptions::parse(&args).is_err(), "{args:?}");
+        }
+        // One exact quote pair (the Inno spelling) still parses.
+        let o = SilentOptions::parse(&["/DIR=\"C:\\My App\"".into()]).unwrap();
+        assert_eq!(o.dir.as_deref(), Some(std::path::Path::new("C:\\My App")));
+    }
+
+    #[test]
+    fn proof144_catalog_display_comment_format_chars_refuse() {
+        // Display/comment become shortcut name/text: bidi and
+        // zero-width format chars spoof the shortcut identity
+        // and were accepted (only control chars refused). A
+        // trailing/double hyphen is not a catalog slug either.
+        let header = "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\n";
+        for tsv in [
+            format!("{header}ok\tcrabby-ok\tEvil\u{202e}gpj\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tsee\u{200b}me\n"),
+            format!("{header}ok-\tcrabby-ok\tX\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby--ok\tX\tapps\tfalse\tc\n"),
+        ] {
+            assert!(
+                AppManifest::from_catalog_tsv(&tsv, TargetOs::Linux).is_err(),
+                "{tsv:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_catalog_tsv_exact_lf_grammar() {
+        // The embedded catalog is LF TSV with no trailing
+        // whitespace; lines()+trim_end() repaired CRLF and
+        // trailing-space/NBSP rows other catalog consumers
+        // parse differently, and whitespace-only lines were
+        // silently skipped.
+        let header = "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\n";
+        let good = format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc\n");
+        assert!(AppManifest::from_catalog_tsv(&good, TargetOs::Linux).is_ok());
+        for bad in [
+            good.replace('\n', "\r\n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc \n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc\u{a0}\n"),
+            format!("{header}   \nok\tcrabby-ok\tX\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc"),
+        ] {
+            assert!(
+                AppManifest::from_catalog_tsv(&bad, TargetOs::Linux).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

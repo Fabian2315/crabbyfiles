@@ -71,9 +71,9 @@ fn argv_safe_path(p: &Path) -> bool {
     // arguments than the spec names.
     let Some(s) = p.to_str() else { return false };
     p.is_absolute()
-        && !s
-            .chars()
-            .any(|c| c == ',' || c.is_control() || c.is_whitespace())
+        && !s.chars().any(|c| {
+            c == ',' || c.is_control() || c.is_whitespace() || crate::textfmt::is_format_char(c)
+        })
         && !s.split('/').any(|part| part == "..")
 }
 
@@ -784,5 +784,16 @@ mod tests {
         assert!(!socket_ready(&link));
         assert!(socket_identity(&link).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_swtpm_paths_format_chars_refused() {
+        let tmp = std::env::temp_dir();
+        assert!(plan_swtpm(&tmp.join("evil\u{202e}.sock"), &tmp.join("state")).is_err());
+        assert!(plan_swtpm(&tmp.join("ok.sock"), &tmp.join("sta\u{2060}te")).is_err());
     }
 }

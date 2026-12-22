@@ -589,6 +589,7 @@ dependencies = [
 name = "crabby-shell"
 version = "0.2.0"
 dependencies = [
+ "crabby-calendar",
  "crabby-quicksettings",
  "crabby-suite-ui",
  "crabby-text",

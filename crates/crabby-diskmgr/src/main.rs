@@ -2220,8 +2220,7 @@ fn main() {
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Text(s)) => {
                 if let Some(d) = &mut app.dialog {
-                    if d.descriptor.requires_typed_confirmation
-                        || d.kind == ActionKind::ChangeLabel
+                    if d.descriptor.requires_typed_confirmation || d.kind == ActionKind::ChangeLabel
                     {
                         for c in s.chars().filter(|c| !c.is_control()) {
                             if d.typed.chars().count() < 256 {

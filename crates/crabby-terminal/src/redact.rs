@@ -235,9 +235,7 @@ pub fn redact(input: &str) -> RedactionReport {
 
 fn push_clean(out: &mut String, chars: &[char], stripped: &mut usize) {
     for &c in chars {
-        if (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
-        {
+        if (c.is_control() && c != '\n' && c != '\t') || crate::proof3::is_spoof_format(c) {
             *stripped = stripped.saturating_add(1);
         } else {
             out.push(c);

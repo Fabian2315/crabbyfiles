@@ -436,7 +436,7 @@ pub fn reconstruct_timeline(
         let p90_index = ((n as f64 * 0.90).ceil() as usize).clamp(1, n) - 1;
         report.inter_arrival = Some(InterArrival {
             samples: n,
-            mean_secs: deltas.iter().sum::<i64>() as f64 / n as f64,
+            mean_secs: deltas.iter().map(|d| *d as f64).sum::<f64>() / n as f64,
             median_secs: median,
             p90_secs: sorted[p90_index] as f64,
             max_secs: sorted[n - 1],

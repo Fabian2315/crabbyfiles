@@ -146,6 +146,11 @@ pub fn home_config_path(file: &str) -> Option<PathBuf> {
 
 fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
+    // Relative HOME scatters config under the launch CWD,
+    // the same failure empty HOME was refused for.
+    if !Path::new(&home).is_absolute() {
+        return None;
+    }
     // `file` must be a bare file name: a separator or `..`
     // would escape the config directory entirely.
     if file.is_empty() || file.contains('/') || file.contains('\\') || file == "." || file == ".." {
@@ -209,14 +214,13 @@ pub fn write_atomic_private(
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "crabby".into());
+    // Fixed short temp name: embedding the target name
+    // pushed a valid 255-byte sidecar name past the
+    // component limit, so it could never be saved.
     let mut last_err = None;
     for _ in 0..16 {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+        let tmp = dir.join(format!(".crabby-tmp-{}-{n}", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -274,8 +278,20 @@ pub fn write_edit_sidecar_atomic(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Prefs/recents/settings write: same, with the 64 KiB
-/// no-clobber bound matching the bounded load.
+/// no-clobber bound matching the bounded load. Unlike
+/// sidecars in untrusted folders, the user's own config
+/// path may legitimately be a dotfiles symlink: it loaded
+/// through the link but could never save, silently. Resolve
+/// the link and write atomically over its target (the link
+/// itself is preserved; a target swapped for a symlink or
+/// non-regular file is still refused by the atomic write).
 pub fn write_prefs_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(path)?;
+            return write_atomic_private(&target, text.as_bytes(), MAX_PREFS_BYTES, "prefs");
+        }
+    }
     write_atomic_private(path, text.as_bytes(), MAX_PREFS_BYTES, "prefs")
 }
 

@@ -6,7 +6,7 @@ use crate::density::UiScaleSettings;
 use crate::focus::WidgetId;
 use crate::layout::LayoutNode;
 use crate::theme::Theme;
-use foundation::{Rect, Size};
+use foundation::Size;
 use render::Framebuffer;
 
 pub trait Widget {
@@ -19,28 +19,9 @@ pub trait Widget {
     fn paint(&self, fb: &mut Framebuffer, theme: &Theme);
 }
 
-fn fill_rect(fb: &mut Framebuffer, rect: Rect, color: foundation::Color) {
-    // Span fills clipped to the framebuffer: a hostile/huge rect
-    // must not iterate billions of off-screen pixels.
-    if !(rect.x().is_finite()
-        && rect.y().is_finite()
-        && rect.width().is_finite()
-        && rect.height().is_finite())
-    {
-        return;
-    }
-    let x0 = (rect.x().floor() as i32).max(0);
-    let x1 = (rect.right().ceil() as i32).min(fb.width() as i32);
-    let y0 = (rect.y().floor() as i32).max(0);
-    let y1 = (rect.bottom().ceil() as i32).min(fb.height() as i32);
-    for y in y0..y1 {
-        fb.blend_span(y, x0, x1, color);
-    }
-}
-
 fn clean_label(s: String, max_chars: usize) -> String {
     s.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -153,13 +134,37 @@ impl Widget for Button {
         self.state != ButtonState::Disabled
     }
     fn paint(&self, fb: &mut Framebuffer, theme: &Theme) {
-        let color = match self.state {
-            ButtonState::Normal => theme.surface,
-            ButtonState::Hover => theme.surface_hover,
-            ButtonState::Pressed => theme.surface_selected,
-            ButtonState::Disabled => theme.background,
+        // Same flat control material as suite chrome: rounded
+        // fill per state + hairline stroke (stronger bottom
+        // edge at rest). Label glyphs are the text pass's job.
+        let (fill, border) = match self.state {
+            ButtonState::Normal => (theme.control, theme.border),
+            ButtonState::Hover => (theme.control_hover, theme.border),
+            ButtonState::Pressed => (theme.control_pressed, theme.border),
+            ButtonState::Disabled => (theme.background, theme.divider),
         };
-        fill_rect(fb, self.layout.rect, color);
+        let r = self.layout.rect;
+        if !(r.x().is_finite()
+            && r.y().is_finite()
+            && r.width().is_finite()
+            && r.height().is_finite())
+        {
+            return;
+        }
+        let mut p = render::Painter::new(fb);
+        p.rounded_rect(r, theme.radius_md, fill);
+        p.border(r, theme.radius_md, 1.0, border);
+        if matches!(self.state, ButtonState::Normal | ButtonState::Hover) {
+            p.fill_rect(
+                foundation::Rect::new(
+                    r.x() + theme.radius_md,
+                    r.bottom() - 1.0,
+                    (r.width() - theme.radius_md * 2.0).max(0.0),
+                    1.0,
+                ),
+                theme.border,
+            );
+        }
     }
 }
 
@@ -294,7 +299,10 @@ impl TextField {
         // Single-line: strip all control chars. Bounded collect:
         // a hostile multi-MB paste is never copied whole.
         let mut clean = String::new();
-        for c in s.chars().filter(|c| !c.is_control()) {
+        for c in s
+            .chars()
+            .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
+        {
             if clean.len() + c.len_utf8() > room {
                 break;
             }
@@ -427,8 +435,6 @@ impl TextField {
         if before == 0 && after == 0 {
             return;
         }
-        self.snapshot();
-        self.anchor = None;
         let start = self.snap(self.cursor.saturating_sub(before));
         let end = {
             let target = self.cursor.saturating_add(after).min(self.text.len());
@@ -439,9 +445,15 @@ impl TextField {
                 .find(|&b| b >= target)
                 .unwrap_or(self.text.len())
         };
-        if end > start {
-            self.text.replace_range(start..end, "");
+        if end <= start {
+            // Nothing to delete (e.g. IME asks to delete before
+            // the caret at offset 0): no undo snapshot, so
+            // can_undo() never claims a phantom edit.
+            return;
         }
+        self.snapshot();
+        self.anchor = None;
+        self.text.replace_range(start..end, "");
         self.cursor = start;
     }
 
@@ -520,7 +532,10 @@ impl TextField {
         // Bounded collect, as in insert().
         let raw = s.into();
         let mut text = String::new();
-        for c in raw.chars().filter(|c| !c.is_control()) {
+        for c in raw
+            .chars()
+            .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
+        {
             if text.len() + c.len_utf8() > Self::MAX_TEXT_BYTES {
                 break;
             }
@@ -573,7 +588,19 @@ impl Widget for TextField {
         true
     }
     fn paint(&self, fb: &mut Framebuffer, theme: &Theme) {
-        fill_rect(fb, self.layout.rect, theme.surface);
+        // Flat field: content fill + hairline stroke; focus
+        // underline is drawn by the focus pass.
+        let r = self.layout.rect;
+        if !(r.x().is_finite()
+            && r.y().is_finite()
+            && r.width().is_finite()
+            && r.height().is_finite())
+        {
+            return;
+        }
+        let mut p = render::Painter::new(fb);
+        p.rounded_rect(r, theme.radius_md, theme.content);
+        p.border(r, theme.radius_md, 1.0, theme.border);
     }
 }
 
@@ -767,5 +794,21 @@ mod tests {
         b.set_enabled(false);
         assert!(!b.key_activate());
         assert!(!b.focusable());
+    }
+    #[test]
+    fn proof62_textfield_noop_delete_and_format_chars() {
+        let mut f = TextField::new(WidgetId(1), "hint\u{202e}");
+        assert_eq!(f.placeholder, "hint");
+        f.insert("a\u{202e}b\u{200b}");
+        assert_eq!(f.text(), "ab");
+        // delete_surrounding that deletes nothing must not create undo history.
+        let mut g = TextField::new(WidgetId(2), "");
+        g.delete_surrounding(5, 5);
+        assert!(!g.can_undo());
+        g.set_text("hi");
+        g.home(false);
+        g.delete_surrounding(3, 0);
+        assert!(!g.can_undo());
+        assert_eq!(g.text(), "hi");
     }
 }

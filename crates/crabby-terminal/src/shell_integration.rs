@@ -236,7 +236,10 @@ fn unescape_command(raw: &str) -> Option<String> {
             out.push(ch);
         }
     }
-    if out.chars().any(|c| c.is_control() && c != '\t') {
+    if out
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || crate::proof3::is_spoof_format(c))
+    {
         return None;
     }
     let trimmed = out.trim();
@@ -246,8 +249,13 @@ fn unescape_command(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_COMMAND_CHARS).collect())
 }
 
-fn parse_mark(payload: &str, prefix: &str) -> Option<ShellMark> {
-    let rest = payload.strip_prefix(prefix)?;
+fn parse_mark(payload: &str, command: u32) -> Option<ShellMark> {
+    // Shared OSC grammar: `0133;A` is the mark the classifiers
+    // say it is, not a spelling this parser drops.
+    let (value, rest) = crate::proof2::split_osc_command(payload)?;
+    if value != command {
+        return None;
+    }
     let (letter, params) = match rest.split_once(';') {
         Some((letter, params)) => (letter, Some(params)),
         None => (rest, None),
@@ -321,12 +329,12 @@ fn parse_mark(payload: &str, prefix: &str) -> Option<ShellMark> {
 /// Extra `;key=value` parameters (WezTerm sends some) are
 /// ignored beyond the ones documented on [`ShellMark`].
 pub fn parse_osc133(payload: &str) -> Option<ShellMark> {
-    parse_mark(payload, "133;")
+    parse_mark(payload, 133)
 }
 
 /// Parse the VS Code `633;…` variant of the same protocol.
 pub fn parse_osc633(payload: &str) -> Option<ShellMark> {
-    parse_mark(payload, "633;")
+    parse_mark(payload, 633)
 }
 
 /// A validated cwd report is absolute (POSIX, UNC, or Windows
@@ -337,7 +345,10 @@ fn validate_cwd(path: &str) -> bool {
     if path.is_empty() || path.len() > MAX_CWD_BYTES {
         return false;
     }
-    if path.chars().any(|c| c.is_control()) {
+    if path
+        .chars()
+        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+    {
         return false;
     }
     let b = path.as_bytes();
@@ -361,8 +372,16 @@ pub struct Osc7 {
 /// `file:///C|/Users/…`) lose the leading slash before the
 /// drive letter.
 pub fn parse_osc7_full(payload: &str) -> Option<Osc7> {
-    let uri = payload.strip_prefix("7;")?;
-    let rest = uri.strip_prefix("file://")?;
+    let (command, uri) = crate::proof2::split_osc_command(payload)?;
+    if command != 7 {
+        return None;
+    }
+    // URI schemes are case-insensitive; `FILE://` is the
+    // same report, not a different (dropped) one.
+    let rest = uri
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])?;
     // rest = host/path or /path
     let idx = rest.find('/')?;
     let (host_raw, path_raw) = rest.split_at(idx);
@@ -405,7 +424,17 @@ pub fn parse_osc7(payload: &str) -> Option<String> {
 /// the path is usually double-quoted). Other OSC 9 payloads
 /// (notifications, progress) are not cwd reports.
 pub fn parse_osc9_cwd(payload: &str) -> Option<String> {
-    let raw = payload.strip_prefix("9;9;")?.trim();
+    // `09;09;<path>` is the same report; `9;99;<text>` is a
+    // notification, not a cwd, and stays refused here.
+    let (command, rest) = crate::proof2::split_osc_command(payload)?;
+    if command != 9 {
+        return None;
+    }
+    let (sub, path) = crate::proof2::split_osc_command(rest)?;
+    if sub != 9 {
+        return None;
+    }
+    let raw = path.trim();
     let path = raw
         .strip_prefix('"')
         .and_then(|p| p.strip_suffix('"'))
@@ -439,8 +468,10 @@ fn percent_decode(s: &str) -> Option<String> {
 /// directory. No host, `localhost`, and loopback always may.
 /// When the local hostname is unknown we cannot prove the
 /// report remote, so it may (shells commonly emit their own
-/// hostname). Otherwise the first DNS label must match,
-/// case-insensitively, so `myhost` matches `myhost.local`.
+/// hostname). Otherwise the names must match
+/// case-insensitively, allowing short/FQDN and `.local`
+/// forms of the same name — never a lookalike FQDN that
+/// merely shares the first label.
 pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
     let Some(host) = host.map(|h| h.trim().trim_end_matches('.')) else {
         return true;
@@ -459,8 +490,19 @@ pub fn host_is_local(host: Option<&str>, local_hostname: Option<&str>) -> bool {
     if local.is_empty() {
         return true;
     }
-    let first_label = |h: &str| h.split('.').next().unwrap_or(h).to_ascii_lowercase();
-    first_label(host) == first_label(local)
+    // Short/FQDN equivalence only in the shapes shells
+    // actually emit: the same name, the short form of the
+    // local FQDN, or the local short name under `.local`
+    // (mDNS). A lookalike FQDN that merely shares the first
+    // label (`myhost.evil.example` for local `myhost`) is a
+    // different machine and must not adopt its cwd locally.
+    let host_l = host.to_ascii_lowercase();
+    let local_l = local.to_ascii_lowercase();
+    host_l == local_l
+        || host_l == local_l.split('.').next().unwrap_or(&local_l)
+        || host_l
+            .strip_suffix(".local")
+            .is_some_and(|short| short == local_l.split('.').next().unwrap_or(&local_l))
 }
 
 /// Tracks command blocks for one pane.
@@ -549,7 +591,10 @@ impl ShellIntegration {
             self.cwd_host = None;
             return true;
         }
-        if let Some(rest) = payload.strip_prefix("1337;") {
+        if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 1337)
+            .map(|(_, rest)| rest)
+        {
             // iTerm2: CurrentDir=<path>, RemoteHost=<user@host>.
             // (1337;File=… images are the grid's business.)
             if let Some(path) = rest.strip_prefix("CurrentDir=") {
