@@ -8,6 +8,32 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Notes reminders fire while closed (2026-12-22, chief lane 5)
+
+- Closed: reminders were in-app only; nothing fired while
+  Notes was closed. `reminder_daemon` + `--reminders-daemon`
+  / `--reminders-once` now deliver due occurrences on live
+  notes into the shared Crabby Notifications store (that
+  center's per-app permission, focus/DND and digest rules
+  decide banner/silent/suppressed; overdue stays Normal
+  urgency), exactly once per occurrence via a strict atomic
+  `<store>.reminder-ledger` sidecar (corrupt never
+  overwritten, unknown lines preserved; delivery failure
+  retries, suppression records; crash between delivery and
+  ledger save can refire once — at-least-once, coalesced by
+  group key). Catch-up window (default 7 days) records older
+  occurrences skipped-stale instead of banner-surprising;
+  per-tick cap oldest-first; title-only by default
+  (excerpt/generic-title opt-ins); single-instance lock;
+  dry-run. The daemon never edits the notes store or marks
+  reminders done; recurring occurrences fire per occurrence
+  after done advances them. VM tests only.
+- Still open: nothing installs/supervises the daemon (no
+  systemd unit / LaunchAgent / Windows service), delivery is
+  into the Crabby Notifications center rather than an
+  OS-native toast, reminder times are UTC (no local-DST
+  following), no GUI daemon status/start-stop surface, no
+  real-hardware proof.
 ## Office/Sheets GROUPBY/PIVOTBY (2026-12-22, chief lane 4)
 
 - Closed: `GROUPBY`/`PIVOTBY` (and standalone `PERCENTOF`)
@@ -62,8 +88,8 @@ nothing here claims real-Windows/Mac proof.
   `<store>.prefs` sidecar (explicit CLI/env wins, vanished
   targets fall back, unknown lines preserved); move targets
   and tag rows page through everything. VM tests only.
-- Still open: reminders still do not fire while closed; no
-  real-hardware proof.
+- Still open: no real-hardware proof. (Reminders firing
+  while closed closed above, same day.)
 - Closed (2026-12-22, chief lane 5): window size and list
   scroll now persist in the same sidecar (strict canonical
   `window=WxH` / `list-scroll=N`, debounced geometry saves,

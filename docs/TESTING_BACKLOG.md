@@ -5944,3 +5944,29 @@ app, the testing still owed before the app can be called done.
       installed through package inspection + registry
       consent, store/Omaha client, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
+
+## Notes reminder daemon (2026-12-22, chief/1341-lane5)
+- [x] Offline tests `-j2`, own target dir,
+      `CARGO_INCREMENTAL=0`, debuginfo=0: targeted
+      `reminder_daemon` 12 passed (plan selection/cap/stale,
+      ledger round-trip + strictness, fire-once + ledger
+      suppression, failure-retry vs suppression-records,
+      stale-skip + dry-run writes nothing, recurring next
+      occurrence, corrupt ledger/store refused untouched,
+      generic-title/excerpt privacy, notifications-store sink
+      end-to-end, daemon lock exclude/reclaim, config
+      bounds); full `crabby-notes` 194 lib + 20 bin passed,
+      0 failed. CLI smoke: `--help` lists the new modes,
+      missing `--store` exits 2, missing store file exits 1
+      and creates nothing. Pre-existing foundation warnings
+      only.
+- [ ] No GUI change in this bundle, so no Light/Dark/Glass
+      screenshots owed; a future GUI daemon status/start-stop
+      surface owes them.
+- [ ] Real-host proof owed: daemon running across a real
+      session (banner via Crabby Notifications GUI / D-Bus
+      server, DND/digest interaction live), systemd user unit
+      / LaunchAgent / Windows service supervision (not
+      installed by this bundle), sleep/resume catch-up on
+      real hardware, Windows/macOS lock-reclaim behaviour
+      (non-Linux stale lock is refused for manual removal).

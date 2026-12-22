@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notes: reminders fire while closed (2026-12-22)
+- **Headless reminder daemon** (AI-assisted, Roshan-directed;
+  chief lane 5), closing the documented "reminders do not
+  fire while the app is closed" gap: `crabby-notes
+  --store PATH --reminders-daemon` (polls, single instance)
+  or `--reminders-once` for cron/systemd timers delivers due
+  occurrences on live notes into the shared Crabby
+  Notifications store, honouring that center's per-app
+  permission, focus/DND and digest rules (overdue stays
+  Normal urgency). Exactly once per occurrence via a strict
+  atomic `<store>.reminder-ledger` sidecar (corrupt never
+  overwritten, unknown lines preserved; delivery failure
+  retries next tick, suppression records; at-least-once
+  across a crash between delivery and ledger save).
+  Occurrences overdue past `--catch-up-days` (default 7) are
+  recorded skipped-stale, per-tick cap is oldest-first,
+  notifications are title-only by default
+  (`--include-excerpt` / `--generic-title`), `--dry-run`
+  reports only. The daemon never edits the notes store or
+  marks reminders done. Honest limits: nothing
+  installs/supervises the daemon yet, delivery is into the
+  Crabby Notifications center (not an OS-native toast),
+  reminder times remain UTC, no GUI daemon surface, VM tests
+  only.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
