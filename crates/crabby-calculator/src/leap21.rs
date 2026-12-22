@@ -1526,14 +1526,23 @@ pub fn milp_is_feasible(p: &MilpProblem, x: &[f64], tol: f64) -> Option<bool> {
         }
     }
     for c in &p.constraints {
-        let lhs: f64 = c.coeffs.iter().zip(x).map(|(a, v)| a * v).sum();
-        if !fin(lhs) {
-            return None;
-        }
+        // Scaled dot: products overflowed before cancelling
+        // (1e400 - 1e400 read NaN, refusing feasibility).
+        let diff = c.coeffs.iter().zip(x).fold(
+            crate::numeric::ScaledFloat::from_f64(-c.rhs),
+            |acc, (a, v)| {
+                acc.add(
+                    crate::numeric::ScaledFloat::from_f64(*a)
+                        .mul(crate::numeric::ScaledFloat::from_f64(*v)),
+                )
+            },
+        );
+        let tol_scaled = crate::numeric::ScaledFloat::from_f64(tol);
+        let within = diff.cmp_abs(tol_scaled) != std::cmp::Ordering::Greater;
         let ok = match c.sense {
-            LpSense::Le => lhs <= c.rhs + tol,
-            LpSense::Ge => lhs >= c.rhs - tol,
-            LpSense::Eq => (lhs - c.rhs).abs() <= tol,
+            LpSense::Le => diff.is_negative() || diff.is_zero() || within,
+            LpSense::Ge => !diff.is_negative() || within,
+            LpSense::Eq => within,
         };
         if !ok {
             return Some(false);
@@ -1547,8 +1556,17 @@ pub fn milp_objective_value(p: &MilpProblem, x: &[f64]) -> Option<f64> {
     if x.len() != p.objective.len() || !x.iter().all(|&v| fin(v)) {
         return None;
     }
-    let value: f64 = p.objective.iter().zip(x).map(|(a, v)| a * v).sum();
-    fin(value).then_some(value)
+    // Scaled dot, as in milp_is_feasible.
+    p.objective
+        .iter()
+        .zip(x)
+        .fold(crate::numeric::ScaledFloat::zero(), |acc, (a, v)| {
+            acc.add(
+                crate::numeric::ScaledFloat::from_f64(*a)
+                    .mul(crate::numeric::ScaledFloat::from_f64(*v)),
+            )
+        })
+        .to_f64()
 }
 
 /// Solve the LP relaxation with node bounds `lower`/`upper`

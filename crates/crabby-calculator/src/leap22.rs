@@ -769,12 +769,27 @@ impl DecisionTreeRegressor {
             return None;
         }
         let pred = self.predict(x)?;
-        let mean = y.iter().sum::<f64>() / y.len() as f64;
-        let ss_tot: f64 = y.iter().map(|v| (v - mean).powi(2)).sum();
+        // R^2 is scale-invariant: scale y and predictions by
+        // their max magnitude first (squares overflowed at
+        // 1e200 targets and underflowed at 1e-200).
+        let scale = y
+            .iter()
+            .chain(pred.iter())
+            .fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale == 0.0 || !scale.is_finite() {
+            return None;
+        }
+        let ys: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        let mean = ys.iter().sum::<f64>() / ys.len() as f64;
+        let ss_tot: f64 = ys.iter().map(|v| (v - mean).powi(2)).sum();
         if !(ss_tot > 0.0) {
             return None;
         }
-        let ss_res: f64 = y.iter().zip(&pred).map(|(a, b)| (a - b).powi(2)).sum();
+        let ss_res: f64 = ys
+            .iter()
+            .zip(&pred)
+            .map(|(a, b)| (a - b / scale).powi(2))
+            .sum();
         ok(1.0 - ss_res / ss_tot)
     }
 

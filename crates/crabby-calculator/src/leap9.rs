@@ -2881,10 +2881,20 @@ impl Kalman1d {
         {
             return None;
         }
-        let predicted_var = self.variance + self.process_var;
-        let gain = predicted_var / (predicted_var + self.measurement_var);
+        // Scale the variances by their max: predicted_var
+        // overflowed at 1e308 + 1e308 although gain,
+        // estimate and posterior variance are representable.
+        // Posterior factor m/(p+m) formed directly (no
+        // 1 - gain cancellation at gain near 1).
+        let scale = self
+            .variance
+            .max(self.process_var)
+            .max(self.measurement_var);
+        let p_scaled = self.variance / scale + self.process_var / scale;
+        let m_scaled = self.measurement_var / scale;
+        let gain = p_scaled / (p_scaled + m_scaled);
         let estimate = self.estimate + gain * (measurement - self.estimate);
-        let variance = (1.0 - gain) * predicted_var;
+        let variance = (m_scaled / (p_scaled + m_scaled)) * p_scaled * scale;
         if !finite(estimate) || !finite(variance) || variance < 0.0 {
             return None;
         }

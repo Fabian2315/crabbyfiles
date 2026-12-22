@@ -1234,7 +1234,9 @@ impl Tape {
     pub fn tanh(&mut self, a: Var) -> Option<Var> {
         let x = self.value_of(a)?;
         let v = x.tanh();
-        self.unary(a, v, 1.0 - v * v)
+        // sech^2 via exp(-2|x|): 1 - v*v read 0 in the tail.
+        let e = (-2.0 * x.abs()).exp();
+        self.unary(a, v, 4.0 * e / (1.0 + e).powi(2))
     }
 
     /// Logistic sigmoid `1 / (1 + e^-x)`, stably evaluated.
@@ -1246,7 +1248,10 @@ impl Tape {
             let e = x.exp();
             e / (1.0 + e)
         };
-        self.unary(a, v, v * (1.0 - v))
+        // v*(1-v) via exp(-|x|)/(1+exp(-|x|))^2: the direct
+        // form read 0 once v rounded to 1 in the tail.
+        let e = (-x.abs()).exp();
+        self.unary(a, v, e / (1.0 + e).powi(2))
     }
 
     /// `|a|` with subgradient `sign(a)` (0 at the kink).
@@ -1266,12 +1271,12 @@ impl Tape {
     /// is the sigmoid.
     pub fn softplus(&mut self, a: Var) -> Option<Var> {
         let x = self.value_of(a)?;
-        let v = if x > 30.0 {
-            x
-        } else if x < -30.0 {
-            x.exp()
+        // log1p forms: the |x| > 30 shortcut dropped
+        // representable digits (softplus(31) - 31 ~ 3.4e-14).
+        let v = if x > 0.0 {
+            x + (-x).exp().ln_1p()
         } else {
-            (1.0 + x.exp()).ln()
+            x.exp().ln_1p()
         };
         let d = if x >= 0.0 {
             1.0 / (1.0 + (-x).exp())

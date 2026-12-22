@@ -1763,8 +1763,30 @@ pub fn md1_queue(lambda: f64, mu: f64) -> Option<QueueMetrics> {
     if !queue_rates_ok(lambda, mu) {
         return None;
     }
-    let mean = 1.0 / mu;
-    mg1_queue(lambda, mean, mean * mean)
+    // Direct M/D/1 formulas: E[S]^2 underflowed to 0 at
+    // mu = 1e200 (and overflowed at tiny mu), refusing a
+    // queue whose metrics are all representable.
+    let rho = lambda / mu;
+    if rho >= 1.0 {
+        return None;
+    }
+    let mean_queue = rho * rho / (2.0 * (1.0 - rho));
+    let mean_wait = mean_queue / lambda;
+    let m = QueueMetrics {
+        utilization: rho,
+        prob_wait: rho,
+        prob_blocked: 0.0,
+        prob_empty: 1.0 - rho,
+        mean_in_system: mean_queue + rho,
+        mean_in_queue: mean_queue,
+        mean_sojourn: mean_wait + 1.0 / mu,
+        mean_wait,
+    };
+    if metrics_finite(&m) {
+        Some(m)
+    } else {
+        None
+    }
 }
 
 /// One priority class for [`priority_queue_waits`].

@@ -591,7 +591,8 @@ pub fn log_rank_test(
         return None;
     }
     let z = fin((observed - expected) / variance.sqrt())?;
-    let p = fin(2.0 * (1.0 - crate::analysis::normal_cdf(z.abs())))?;
+    // Tail form: 1 - N(z) rounded to 0 at z ~ 9.95.
+    let p = fin(2.0 * crate::analysis::normal_cdf(-z.abs()))?;
     Some(LogRank {
         observed_a: observed,
         expected_a: fin(expected)?,
@@ -1097,7 +1098,19 @@ pub fn zero_sum_2x2(pay: &[Vec<f64>]) -> Option<ZeroSum2x2> {
             value: pay[i][j],
         });
     }
-    let (a, b, c, d) = (pay[0][0], pay[0][1], pay[1][0], pay[1][1]);
+    // Scale payoffs by their max: a*d overflowed at 1e200
+    // although mixes and value are representable. Mixes are
+    // scale-invariant; the value scales back.
+    let scale = pay.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let (a, b, c, d) = (
+        pay[0][0] / scale,
+        pay[0][1] / scale,
+        pay[1][0] / scale,
+        pay[1][1] / scale,
+    );
     let denom = a - b - c + d;
     if denom == 0.0 {
         return None;
@@ -1107,7 +1120,7 @@ pub fn zero_sum_2x2(pay: &[Vec<f64>]) -> Option<ZeroSum2x2> {
     if !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&q) {
         return None;
     }
-    let value = fin((a * d - b * c) / denom)?;
+    let value = fin(((a * d - b * c) / denom) * scale)?;
     Some(ZeroSum2x2 {
         row_mix: p,
         col_mix: q,
@@ -2528,17 +2541,24 @@ pub fn bode_point(tf: &TransferFunction, omega: f64) -> Option<(f64, f64)> {
     }
     let (nr, ni) = poly_eval_jw(&tf.num, omega)?;
     let (dr, di) = poly_eval_jw(&tf.den, omega)?;
-    let denom = dr * dr + di * di;
-    if denom == 0.0 {
-        return None;
-    }
-    let re = (nr * dr + ni * di) / denom;
-    let im = (ni * dr - nr * di) / denom;
-    let mag = fin((re * re + im * im).sqrt())?;
-    if mag == 0.0 {
-        return None;
-    }
-    Some((fin(20.0 * mag.log10())?, fin(im.atan2(re).to_degrees())?))
+    // Log-magnitude ratio and scaled phase: sqrt(re^2+im^2)
+    // overflowed at |G| = 1e200 although the dB answer is
+    // 4000, and the cross/dot products overflowed likewise.
+    let log_mag = |re: f64, im: f64| -> Option<f64> {
+        let m = re.abs().max(im.abs());
+        if m == 0.0 || !m.is_finite() {
+            return None;
+        }
+        Some(m.log10() + (re / m).hypot(im / m).log10())
+    };
+    let db = 20.0 * (log_mag(nr, ni)? - log_mag(dr, di)?);
+    let n_scale = nr.abs().max(ni.abs());
+    let d_scale = dr.abs().max(di.abs());
+    let (nr, ni) = (nr / n_scale, ni / n_scale);
+    let (dr, di) = (dr / d_scale, di / d_scale);
+    let re = nr * dr + ni * di;
+    let im = ni * dr - nr * di;
+    Some((fin(db)?, fin(im.atan2(re).to_degrees())?))
 }
 
 /// Log-spaced Bode sweep `(omega, mag_db, phase_deg)` with

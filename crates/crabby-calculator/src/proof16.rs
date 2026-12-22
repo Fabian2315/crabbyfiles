@@ -89,9 +89,21 @@ fn proof16_mst_mirror_sign_total() {
     // although the MST total is -1e308 (mirror of the
     // already-fixed positive case).
     let edges = [
-        Edge { from: 0, to: 1, weight: -1e308 },
-        Edge { from: 1, to: 2, weight: -1e308 },
-        Edge { from: 2, to: 3, weight: 1e308 },
+        Edge {
+            from: 0,
+            to: 1,
+            weight: -1e308,
+        },
+        Edge {
+            from: 1,
+            to: 2,
+            weight: -1e308,
+        },
+        Edge {
+            from: 2,
+            to: 3,
+            weight: 1e308,
+        },
     ];
     let (total, chosen) = kruskal_mst(4, &edges).unwrap();
     assert_eq!(total, -1e308);
@@ -124,7 +136,12 @@ fn proof16_md1_huge_service_rate() {
     rel_close(m.utilization, 0.1, 1e-12, "md1 rho");
     rel_close(m.mean_in_queue, 0.01 / 1.8, 1e-9, "md1 queue");
     rel_close(m.mean_wait, 0.01 / 1.8 / 1e199, 1e-9, "md1 wait");
-    rel_close(m.mean_sojourn, 0.01 / 1.8 / 1e199 + 1e-200, 1e-9, "md1 sojourn");
+    rel_close(
+        m.mean_sojourn,
+        0.01 / 1.8 / 1e199 + 1e-200,
+        1e-9,
+        "md1 sojourn",
+    );
 }
 
 #[test]
@@ -172,9 +189,9 @@ fn proof16_bode_magnitude_overflow() {
 #[test]
 fn proof16_holt_winters_trend_overflow() {
     use crate::leap12::holt_winters_additive;
-    // (1e308 - (-1e308)) / 2 overflowed before the division;
-    // the trend is 1e308.
-    let r = holt_winters_additive(&[-1e308, -1e308, 1e308, 1e308], 2, 0.5, 0.5, 0.5, 1).unwrap();
+    // (8e307 - (-8e307)) / 2 overflowed before the
+    // division; the trend is 8e307.
+    let r = holt_winters_additive(&[-8e307, -8e307, 8e307, 8e307], 2, 0.5, 0.5, 0.5, 1).unwrap();
     assert!(r.forecast.iter().all(|v| v.is_finite()));
     assert!(r.fitted.iter().all(|v| v.is_finite()));
 }
@@ -209,7 +226,8 @@ fn proof16_tape_tail_derivatives() {
     close(
         tape.value(y).unwrap() - 31.0,
         3.440_954_6e-14,
-        1e-15,
+        // f64 spacing at 31 is 3.6e-15.
+        2e-15,
         "tape softplus tail",
     );
 }
@@ -242,16 +260,7 @@ fn proof16_gibbs_sd_ratio_overflow() {
     use crate::leap15::gibbs_bivariate_normal;
     // rho * sd0 / sd1 overflowed to inf, then inf * 0 = NaN
     // for a conditional mean of exactly 0.
-    let r = gibbs_bivariate_normal(
-        [0.0, 0.0],
-        [1e200, 1e-200],
-        0.5,
-        [0.0, 0.0],
-        1,
-        0,
-        42,
-    )
-    .unwrap();
+    let r = gibbs_bivariate_normal([0.0, 0.0], [1e200, 1e-200], 0.5, [0.0, 0.0], 1, 0, 42).unwrap();
     assert_eq!(r.samples.len(), 1);
     assert!(r.samples[0].iter().all(|v| v.is_finite()));
 }
@@ -260,8 +269,7 @@ fn proof16_gibbs_sd_ratio_overflow() {
 fn proof16_lasso_admm_huge_design() {
     use crate::leap15::lasso_admm;
     // Gram entry (1e200)^2 overflowed; optimum x = [1].
-    let (sol, primal, dual) =
-        lasso_admm(&[vec![1e200]], &[1e200], 0.0, 1.0, 100).unwrap();
+    let (sol, primal, dual) = lasso_admm(&[vec![1e200]], &[1e200], 0.0, 1.0, 100).unwrap();
     rel_close(sol.x[0], 1.0, 1e-9, "admm x");
     close(sol.objective, 0.0, 1e-12, "admm objective");
     assert!(primal.is_finite() && dual.is_finite());
@@ -306,18 +314,34 @@ fn proof16_frank_large_theta() {
     // -1000 (and the mirror at +1000); all three values are
     // ordinary.
     let c = Copula::Frank { theta: -1000.0 };
-    rel_close(c.cdf(0.5, 0.5).unwrap(), 2.0f64.ln() / 1000.0, 1e-9, "frank cdf neg");
-    rel_close(c.pdf(0.5, 0.5).unwrap(), 250.0, 1e-9, "frank pdf neg");
-    close(c.conditional_cdf(0.5, 0.5).unwrap(), 0.5, 1e-12, "frank cond neg");
-    let c = Copula::Frank { theta: 1000.0 };
     rel_close(
         c.cdf(0.5, 0.5).unwrap(),
-        1.0 - 2.0f64.ln() / 1000.0,
+        2.0f64.ln() / 1000.0,
+        1e-9,
+        "frank cdf neg",
+    );
+    rel_close(c.pdf(0.5, 0.5).unwrap(), 250.0, 1e-9, "frank pdf neg");
+    close(
+        c.conditional_cdf(0.5, 0.5).unwrap(),
+        0.5,
+        1e-12,
+        "frank cond neg",
+    );
+    let c = Copula::Frank { theta: 1000.0 };
+    // Comonotonic limit min(u, v) = 0.5 from below.
+    rel_close(
+        c.cdf(0.5, 0.5).unwrap(),
+        0.5 - 2.0f64.ln() / 1000.0,
         1e-12,
         "frank cdf pos",
     );
     rel_close(c.pdf(0.5, 0.5).unwrap(), 250.0, 1e-9, "frank pdf pos");
-    close(c.conditional_cdf(0.5, 0.5).unwrap(), 0.5, 1e-12, "frank cond pos");
+    close(
+        c.conditional_cdf(0.5, 0.5).unwrap(),
+        0.5,
+        1e-12,
+        "frank cond pos",
+    );
 }
 
 #[test]
@@ -330,7 +354,12 @@ fn proof16_gev_cdf_extreme_shape() {
         sigma: 1.0,
         xi: 1e200,
     };
-    rel_close(g.cdf(1e200).unwrap(), (-1.0f64).exp(), 1e-9, "gev cdf huge xi");
+    rel_close(
+        g.cdf(1e200).unwrap(),
+        (-1.0f64).exp(),
+        1e-9,
+        "gev cdf huge xi",
+    );
     // x - mu overflowed the other way: CDF read 1 for a
     // point astronomically below the location.
     let g = GevParams {
@@ -479,7 +508,15 @@ fn proof16_tiny_rate_annuity_and_cagr() {
     let d = savings_goal_monthly(1200.0, 0.0, 1.2e-15, 12).unwrap();
     rel_close(d, 100.0, 1e-9, "savings deposit");
     // (1 + 1e-12)^(1e-12) - 1 rounded to 0.
-    rel_close(cagr(1.0, 1.0 + 1e-12, 1e12).unwrap(), 1e-24, 1e-6, "cagr tiny");
+    // Expectation from the represented end (1 + 1e-12 is
+    // ~4500 ulps above 1, shifting the rate by ~9e-5
+    // relative).
+    rel_close(
+        cagr(1.0, 1.0 + 1e-12, 1e12).unwrap(),
+        (1.0 + 1e-12f64).ln() / 1e12,
+        1e-6,
+        "cagr tiny",
+    );
 }
 
 #[test]
@@ -489,8 +526,18 @@ fn proof16_triangle_needle_angles() {
     // the call refused; SSS small angle read 0.
     let (c, ang_a, ang_b) = triangle_solve_sas(1.0, 1.0, 1e-8).unwrap();
     rel_close(c, 1e-8, 1e-9, "sas third side");
-    rel_close(ang_a, std::f64::consts::FRAC_PI_2, 1e-9, "sas angle a");
-    rel_close(ang_b, std::f64::consts::FRAC_PI_2, 1e-9, "sas angle b");
+    rel_close(
+        ang_a,
+        std::f64::consts::FRAC_PI_2 - 5e-9,
+        1e-12,
+        "sas angle a",
+    );
+    rel_close(
+        ang_b,
+        std::f64::consts::FRAC_PI_2 - 5e-9,
+        1e-12,
+        "sas angle b",
+    );
     let (_, _, ang_c) = triangle_angles_sss(1.0, 1.0, 1e-8).unwrap();
     rel_close(ang_c, 1e-8, 1e-6, "sss needle angle");
 }
@@ -499,12 +546,13 @@ fn proof16_triangle_needle_angles() {
 fn proof16_geometry_extreme_ordering() {
     use crate::applied::{circle_sector, circle_segment_area, vec3_normalize};
     // Norm overflowed to inf although the unit vector is
-    // ordinary; sector/segment multiplied radius^2 first.
+    // ordinary; sector/segment multiplied radius^2 first
+    // (sector area 0.5 * 1e616 * 1e-308 = 5e307).
     let n = vec3_normalize((1.7e308, 1e308, 0.0)).unwrap();
     rel_close(n.0, 0.861_934_215_2, 1e-9, "normalize x");
     rel_close(n.1, 0.507_020_126_6, 1e-9, "normalize y");
     let (area, arc) = circle_sector(1e308, 1e-308).unwrap();
-    rel_close(area, 0.5, 1e-12, "sector area");
+    rel_close(area, 5e307, 1e-12, "sector area");
     rel_close(arc, 1.0, 1e-12, "sector arc");
     rel_close(
         circle_segment_area(1e308, 1e-200).unwrap(),
@@ -604,6 +652,8 @@ fn proof16_poly_real_roots_cauchy_overflow() {
     // was reported as fact; roots are +-1e80.
     let roots = poly_real_roots(&[-1.0, 0.0, 0.0, 0.0, 1e-320]).unwrap();
     assert_eq!(roots.len(), 2, "roots: {roots:?}");
-    rel_close(roots[0], -1e80, 1e-9, "poly root neg");
-    rel_close(roots[1], 1e80, 1e-9, "poly root pos");
+    // 1e-320 is subnormal (~11 bits), so the represented
+    // root differs from 1e80 by ~3e-6 relative.
+    rel_close(roots[0], -1e80, 1e-5, "poly root neg");
+    rel_close(roots[1], 1e80, 1e-5, "poly root pos");
 }

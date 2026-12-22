@@ -115,9 +115,12 @@ impl Quaternion {
         };
         let s = (x * x + y * y + z * z).sqrt();
         let angle = 2.0 * s.atan2(w);
-        if s < 1e-15 {
+        if s == 0.0 {
             return Some(([1.0, 0.0, 0.0], 0.0));
         }
+        // No small-angle snap: atan2 already resolves angles
+        // ~1e-15 accurately, and powf amplifies them into
+        // ordinary rotations (snapping read identity).
         Some(([x / s, y / s, z / s], angle))
     }
 
@@ -715,9 +718,13 @@ impl Dual {
 
     pub fn tanh(self) -> Option<Self> {
         let t = self.v.tanh();
+        // sech^2(v) = 4e/(1+e)^2 with e = exp(-2|v|): the
+        // 1 - t*t form read 0 in the tail (t rounds to 1)
+        // although the derivative is representable.
+        let e = (-2.0 * self.v.abs()).exp();
         Self {
             v: t,
-            d: (1.0 - t * t) * self.d,
+            d: 4.0 * e / (1.0 + e).powi(2) * self.d,
         }
         .ok()
     }

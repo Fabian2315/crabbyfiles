@@ -1384,7 +1384,9 @@ pub fn dirichlet_eta(s: f64) -> Option<f64> {
     if s > 1.0 {
         // η(s) = (1 - 2^(1-s)) ζ(s), with ζ = Hurwitz at a = 1.
         let zeta = hurwitz_zeta(s, 1.0)?;
-        let result = (1.0 - 2f64.powf(1.0 - s)) * zeta;
+        // -expm1((1-s) ln 2): 1 - 2^(1-s) cancelled just
+        // above s = 1 (~2e-5 relative error at s-1 = 1e-12).
+        let result = (-((1.0 - s) * std::f64::consts::LN_2).exp_m1()) * zeta;
         return if result.is_finite() {
             Some(result)
         } else {

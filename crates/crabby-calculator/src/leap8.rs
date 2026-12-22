@@ -137,19 +137,24 @@ pub fn black_scholes(
         return None;
     }
     let disc = (-rate * years).exp();
-    if !fin(disc) {
-        return None;
-    }
+    // Discounted strike in log form when disc itself
+    // under/overflows (exp(-1000) = 0 although
+    // 1e308 * e^-1000 is an ordinary f64).
+    let disc_strike = if disc.is_finite() && disc > 0.0 && (strike * disc).is_finite() {
+        strike * disc
+    } else {
+        (strike.ln() - rate * years).exp()
+    };
     if vol == 0.0 || years == 0.0 {
         // Deterministic forward: price is discounted intrinsic
         // against the forward, delta is the step at the strike.
         let forward_intrinsic = match kind {
-            OptionKind::Call => (spot - strike * disc).max(0.0),
-            OptionKind::Put => (strike * disc - spot).max(0.0),
+            OptionKind::Call => (spot - disc_strike).max(0.0),
+            OptionKind::Put => (disc_strike - spot).max(0.0),
         };
         let in_money = match kind {
-            OptionKind::Call => spot > strike * disc,
-            OptionKind::Put => spot < strike * disc,
+            OptionKind::Call => spot > disc_strike,
+            OptionKind::Put => spot < disc_strike,
         };
         let delta = if in_money {
             match kind {
@@ -161,8 +166,8 @@ pub fn black_scholes(
         };
         let rho = if in_money {
             match kind {
-                OptionKind::Call => strike * years * disc,
-                OptionKind::Put => -strike * years * disc,
+                OptionKind::Call => disc_strike * years,
+                OptionKind::Put => -disc_strike * years,
             }
         } else {
             0.0
@@ -173,8 +178,8 @@ pub fn black_scholes(
         // itself there is no time decay left.
         let theta = if in_money && years > 0.0 {
             match kind {
-                OptionKind::Call => -rate * strike * disc,
-                OptionKind::Put => rate * strike * disc,
+                OptionKind::Call => -rate * disc_strike,
+                OptionKind::Put => rate * disc_strike,
             }
         } else {
             0.0
@@ -236,8 +241,23 @@ pub fn black_scholes(
     };
     // Order products so a zero CDF/PDF factor kills a term
     // before an overflowing strike*years can NaN it.
-    let disc_strike = strike * disc;
     let rho_unit = disc_strike * years;
+    // Put tails via N(-d): 1 - N(d) rounds to 0 for d > ~8.3,
+    // pricing a deep-OTM put at exactly 0.
+    let n_neg_d1 = if d1 == f64::INFINITY {
+        0.0
+    } else if d1 == f64::NEG_INFINITY {
+        1.0
+    } else {
+        crate::analysis::normal_cdf(-d1)
+    };
+    let n_neg_d2 = if d2 == f64::INFINITY {
+        0.0
+    } else if d2 == f64::NEG_INFINITY {
+        1.0
+    } else {
+        crate::analysis::normal_cdf(-d2)
+    };
     let theta_vol = spot * pdf_d1 * vol / (2.0 * sqrt_t);
     let (price, delta, theta, rho) = match kind {
         OptionKind::Call => (
@@ -247,10 +267,10 @@ pub fn black_scholes(
             rho_unit * n_d2,
         ),
         OptionKind::Put => (
-            disc_strike * (1.0 - n_d2) - spot * (1.0 - n_d1),
-            n_d1 - 1.0,
-            -theta_vol + rate * disc_strike * (1.0 - n_d2),
-            -rho_unit * (1.0 - n_d2),
+            disc_strike * n_neg_d2 - spot * n_neg_d1,
+            -n_neg_d1,
+            -theta_vol + rate * disc_strike * n_neg_d2,
+            -rho_unit * n_neg_d2,
         ),
     };
     let gamma = pdf_d1 / spot / s_vol;
@@ -347,10 +367,12 @@ pub fn binomial_option(
         return black_scholes(kind, spot, strike, rate, vol, years).map(|q| q.price);
     }
     let dt = years / f64::from(steps);
-    let up = (vol * dt.sqrt()).exp();
-    let down = 1.0 / up;
-    let growth = (rate * dt).exp();
-    let p_up = (growth - down) / (up - down);
+    // expm1 forms: at vol*sqrt(dt) ~ 1e-17, up/down/growth
+    // all round to 1 and p_up read 0/0. With a = vol*sqrt(dt),
+    // p_up = (expm1(rate*dt) - expm1(-a)) / (expm1(a) -
+    // expm1(-a)).
+    let a = vol * dt.sqrt();
+    let p_up = ((rate * dt).exp_m1() - (-a).exp_m1()) / (a.exp_m1() - (-a).exp_m1());
     if !fin(p_up) || !(0.0..=1.0).contains(&p_up) {
         return None;
     }
@@ -358,19 +380,35 @@ pub fn binomial_option(
     let n = steps as usize;
     // Terminal payoffs, node j = j up-moves.
     let mut values: Vec<f64> = Vec::with_capacity(n + 1);
-    for j in 0..=n {
-        let s = spot * up.powi(j as i32) * down.powi((n - j) as i32);
-        if !fin(s) {
-            return None;
+    // Node spot = spot * exp((2j - step) * a); form the
+    // payoff from (spot - strike) + spot*expm1(...) so a
+    // tiny a does not round the node spot back to spot.
+    let payoff = |step: usize, j: usize| -> Option<f64> {
+        let exponent = (2.0 * j as f64 - step as f64) * a;
+        let diff = (spot - strike) + spot * exponent.exp_m1();
+        if !fin(diff) {
+            // expm1 overflowed: node spot is astronomically
+            // above/below strike, payoff is the saturation.
+            return match kind {
+                OptionKind::Call if exponent > 0.0 => None,
+                OptionKind::Call => Some(0.0),
+                OptionKind::Put if exponent > 0.0 => Some(0.0),
+                OptionKind::Put => Some(strike),
+            };
         }
-        values.push(option_intrinsic(kind, s, strike)?);
+        Some(match kind {
+            OptionKind::Call => diff.max(0.0),
+            OptionKind::Put => (-diff).max(0.0),
+        })
+    };
+    for j in 0..=n {
+        values.push(payoff(n, j)?);
     }
     for step in (0..n).rev() {
         for j in 0..=step {
             let continuation = disc * (p_up * values[j + 1] + (1.0 - p_up) * values[j]);
             values[j] = if american {
-                let s = spot * up.powi(j as i32) * down.powi((step - j) as i32);
-                continuation.max(option_intrinsic(kind, s, strike)?)
+                continuation.max(payoff(step, j)?)
             } else {
                 continuation
             };
@@ -608,13 +646,12 @@ pub fn kruskal_mst(nodes: usize, edges: &[Edge]) -> Option<(f64, Vec<Edge>)> {
     });
     let mut uf = UnionFind::new(nodes);
     let mut chosen = Vec::new();
-    let mut total = 0.0;
+    // Scaled total: ascending accumulation overflowed on
+    // [-1e308, -1e308, 1e308] although the total is -1e308.
+    let mut total = crate::numeric::ScaledFloat::zero();
     for e in sorted {
         if uf.union(e.from, e.to) {
-            total += e.weight;
-            if !fin(total) {
-                return None;
-            }
+            total = total.add(crate::numeric::ScaledFloat::from_f64(e.weight));
             chosen.push(e);
             if chosen.len() == nodes - 1 {
                 break;
@@ -627,7 +664,7 @@ pub fn kruskal_mst(nodes: usize, edges: &[Edge]) -> Option<(f64, Vec<Edge>)> {
     if chosen.len() != nodes - 1 {
         return None;
     }
-    Some((total, chosen))
+    Some((total.to_f64()?, chosen))
 }
 
 /// Prim minimum spanning tree weight (undirected), starting
@@ -666,23 +703,16 @@ pub fn prim_mst_weight(nodes: usize, edges: &[Edge]) -> Option<f64> {
             }
         }
     }
-    // Sum in ascending order with compensation:
-    // visitation-order accumulation overflowed on
-    // [1e308, 1e308, -1e308] although the MST total is
-    // 1e308 (Kruskal, sorting first, succeeded).
-    selected.sort_by(|a, b| a.total_cmp(b));
-    let (mut total, mut comp) = (0.0f64, 0.0f64);
-    for w in selected {
-        let sum = total + w;
-        if total.abs() >= w.abs() {
-            comp += (total - sum) + w;
-        } else {
-            comp += (w - sum) + total;
-        }
-        total = sum;
-    }
-    let total = total + comp;
-    fin(total).then_some(total)
+    // Scaled sum: visitation/ascending accumulation
+    // overflowed on [1e308, 1e308, -1e308] and its mirror
+    // [-1e308, -1e308, 1e308] although the totals are
+    // +-1e308.
+    selected
+        .iter()
+        .fold(crate::numeric::ScaledFloat::zero(), |acc, w| {
+            acc.add(crate::numeric::ScaledFloat::from_f64(*w))
+        })
+        .to_f64()
 }
 
 /// Topological order of a directed graph given as
