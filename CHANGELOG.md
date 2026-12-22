@@ -239,6 +239,34 @@ version (currently 0.2.0, pre-release; packaging prep on
   the Explorer dialog shows the escaped spelling without a
   dedicated badge yet.
 
+### Browser: extension install/consent/management flow (2026-12-22)
+- **Extension installs now have a consent flow model driving
+  the registry** (AI-assisted, Roshan-directed; chief lane 2),
+  closing the documented "install/consent UI driving the
+  registry" gap at the model layer in `crates/crabby-browser`
+  (new `src/extension_install.rs`). Proposals over an
+  inspected package carry identity, source/vetting, a
+  risk-ordered consent inventory, required vs optional
+  permissions/host patterns, a capability inventory, package
+  diagnostics, and named policy/channel blockers; unsigned/
+  unpacked source, version/vetting downgrade, permission/
+  host escalation on update (escalation diff against the
+  installed copy), all-urls access, unknown/critical
+  permissions, chrome URL overrides, devtools page, and
+  externally-connectable exposure each require a separate
+  named acknowledgement, firing on update only when newly
+  gained so quiet updates stay silent-eligible. Consent is
+  bound to a fingerprint of the exact package, single-use,
+  and expiring; undeclared optional grants and unoffered
+  acknowledgements refuse whole. Enterprise policy
+  (blocklist/allowlist/force-installed/developer mode/
+  unsigned-sideload switch, must-disable listing), gated
+  enable/disable/uninstall plans with data-cleanup steps,
+  and a bounded audit log with re-validated persistence
+  (pending consent never persists) complete the surface.
+  Honest limits: flow/decision model only -- no GUI prompt
+  or management page is drawn, cleanup steps are named for
+  the shell to execute, and no extension code runs.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

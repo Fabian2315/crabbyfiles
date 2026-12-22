@@ -436,6 +436,24 @@ Real today:
   bounded persistence re-validated on load. Decides only:
   no runtime executes extension code and decisions are not
   yet wired into the live fetch path (see GAPS.md).
+- **Extension install/consent/management flow**
+  (`src/extension_install.rs`): the decision layer driving
+  the registry -- install proposals (identity, source/vetting,
+  risk-ordered consent inventory, required vs optional
+  permissions/hosts, capability inventory, package
+  diagnostics, update escalation diff), separate named
+  acknowledgements (unsigned/unpacked source, downgrade,
+  vetting downgrade, permission/host escalation, all-urls,
+  unknown/critical permissions, URL overrides, devtools,
+  externally-connectable), fingerprint-bound single-use
+  expiring consent (a swapped package cannot reuse it),
+  silent-update eligibility, enterprise policy
+  (blocklist/allowlist/force-installed/developer mode/
+  unsigned-sideload switch), gated enable/disable/uninstall
+  plans with data-cleanup steps, and a bounded audit log
+  with re-validated persistence (pending consent never
+  persists). Decides only: no GUI prompt is drawn and no
+  extension code executes (see GAPS.md).
 - **Per-extension storage isolation**
   (`src/extension_storage.rs`): the `chrome.storage` model
   -- local/sync/session/managed areas isolated by
@@ -725,6 +743,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   registry: consent-gated install/update, grants, DNR
   dynamic/session rules, cross-extension evaluation,
   persistence.
+- `src/extension_install.rs` -- extension install/consent/
+  management flow: proposals, acknowledgements, escalation
+  diffs, enterprise policy, audit, persistence.
 - `src/extension_storage.rs` -- per-extension
   `chrome.storage` model: local/sync/session/managed
   isolation, quotas, write-rate limits, persistence.
