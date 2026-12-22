@@ -1,7 +1,7 @@
 //! Multi-byte charset decoding for mail bodies and RFC 2047
 //! encoded-words: Shift_JIS (Windows-31J), EUC-JP, ISO-2022-JP,
-//! GBK/GB2312, GB18030, Big5-HKSCS, EUC-KR/Windows-949, and
-//! ISO-2022-KR.
+//! GBK/GB2312, GB18030, Big5-HKSCS, EUC-KR/Windows-949,
+//! ISO-2022-KR, and ISO-2022-CN(-EXT).
 //!
 //! Before this module every multi-byte charset fell back to
 //! lossy UTF-8 in [`crate::decode_charset`], so Japanese,
@@ -21,7 +21,8 @@
 //! sequences aside).
 
 use crate::charset_mb_tables::{
-    BIG5, CP932_EXTRA, CP949, GB18030_RANGES, GBK, JIS_X0208, JIS_X0212,
+    BIG5, CNS11643_P1, CNS11643_P2, CNS11643_P3, CNS11643_P4, CNS11643_P5, CNS11643_P6,
+    CNS11643_P7, CP932_EXTRA, CP949, GB18030_RANGES, GBK, JIS_X0208, JIS_X0212,
 };
 
 const REPLACEMENT: char = '\u{fffd}';
@@ -523,6 +524,172 @@ pub fn decode_iso2022_kr(bytes: &[u8]) -> String {
     out
 }
 
+/// Which two-byte set is designated into a shift slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CnSet {
+    Gb2312,
+    CnsPlane(u8),
+    /// Designation recognised (e.g. ISO-IR-165 `ESC $ ) E`)
+    /// but no mapping table: pairs decode as U+FFFD so the
+    /// state machine stays in sync instead of mangling bytes.
+    Unsupported,
+}
+
+fn cn_lookup(set: CnSet, ku: u8, ten: u8) -> Option<char> {
+    match set {
+        CnSet::Gb2312 => {
+            // GB2312-80 is the EUC-CN subset of the GBK table
+            // (pair bytes +0x80), except two punctuation codes
+            // where GBK follows GB18030 instead: pin the strict
+            // GB2312 scalars for those.
+            match (ku, ten) {
+                (0x21, 0x24) => Some('\u{30fb}'),
+                (0x21, 0x2a) => Some('\u{2015}'),
+                _ => lookup(GBK, (u16::from(ku + 0x80) << 8) | u16::from(ten + 0x80)),
+            }
+        }
+        CnSet::CnsPlane(plane) => {
+            let table: &[u64] = match plane {
+                1 => CNS11643_P1,
+                2 => CNS11643_P2,
+                3 => CNS11643_P3,
+                4 => CNS11643_P4,
+                5 => CNS11643_P5,
+                6 => CNS11643_P6,
+                _ => CNS11643_P7,
+            };
+            let key = u64::from((u16::from(ku) << 8) | u16::from(ten)) << 32;
+            table
+                .binary_search_by(|entry| (entry & 0xFFFF_FFFF_0000_0000).cmp(&key))
+                .ok()
+                .and_then(|idx| char::from_u32((table[idx] & 0xFFFF_FFFF) as u32))
+        }
+        CnSet::Unsupported => None,
+    }
+}
+
+/// ISO-2022-CN decoding (RFC 1922), including the
+/// ISO-2022-CN-EXT designations: `ESC $ ) A` designates
+/// GB2312-80 and `ESC $ ) G` CNS 11643 plane 1 into G1
+/// (invoked by SO 0x0E, released by SI 0x0F); `ESC $ * H`
+/// designates CNS plane 2 into G2 (single-shift SS2,
+/// `ESC N`); `ESC $ + I`..`ESC $ + M` designate CNS planes
+/// 3-7 into G3 (single-shift SS3, `ESC O`). `ESC ( B` /
+/// `ESC ( J` return G0 to ASCII. ISO-IR-165 (`ESC $ ) E`)
+/// and other recognised-but-unmapped designations keep the
+/// state machine in sync and decode pairs as U+FFFD.
+/// Undesignated SO/SS2/SS3 and unknown escapes yield U+FFFD
+/// and resync one byte later, as in the other decoders.
+pub fn decode_iso2022_cn(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut g1: Option<CnSet> = None;
+    let mut g2: Option<CnSet> = None;
+    let mut g3: Option<CnSet> = None;
+    let mut shifted = false;
+    let mut i = 0;
+    // Decode one pair at `i` from `set`; returns bytes consumed.
+    fn pair(bytes: &[u8], i: usize, set: CnSet, out: &mut String) -> usize {
+        let b = bytes[i];
+        match bytes.get(i + 1) {
+            Some(&trail) if (0x21..=0x7E).contains(&b) && (0x21..=0x7E).contains(&trail) => {
+                out.push(cn_lookup(set, b, trail).unwrap_or(REPLACEMENT));
+                2
+            }
+            _ => {
+                if b < 0x20 || b == 0x7F {
+                    out.push(b as char);
+                } else {
+                    out.push(REPLACEMENT);
+                }
+                1
+            }
+        }
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x1B => {
+                let rest = &bytes[i + 1..];
+                if rest.starts_with(b"(B") || rest.starts_with(b"(J") {
+                    shifted = false;
+                    i += 3;
+                } else if rest.starts_with(b"$)A") {
+                    g1 = Some(CnSet::Gb2312);
+                    i += 4;
+                } else if rest.starts_with(b"$)G") {
+                    g1 = Some(CnSet::CnsPlane(1));
+                    i += 4;
+                } else if rest.starts_with(b"$*H") {
+                    g2 = Some(CnSet::CnsPlane(2));
+                    i += 4;
+                } else if rest.len() >= 3
+                    && rest[0] == b'$'
+                    && rest[1] == b'+'
+                    && (b'I'..=b'M').contains(&rest[2])
+                {
+                    g3 = Some(CnSet::CnsPlane(rest[2] - b'I' + 3));
+                    i += 4;
+                } else if rest.len() >= 3
+                    && rest[0] == b'$'
+                    && matches!(rest[1], b')' | b'*' | b'+')
+                    && (0x40..=0x7E).contains(&rest[2])
+                {
+                    // Recognised designation form, unmapped set
+                    // (ISO-IR-165, CNS planes beyond 7, ...):
+                    // record it so shifts stay in sync.
+                    match rest[1] {
+                        b')' => g1 = Some(CnSet::Unsupported),
+                        b'*' => g2 = Some(CnSet::Unsupported),
+                        _ => g3 = Some(CnSet::Unsupported),
+                    }
+                    i += 4;
+                } else if rest.starts_with(b"N") || rest.starts_with(b"O") {
+                    let set = if rest[0] == b'N' { g2 } else { g3 };
+                    match set {
+                        Some(set) if i + 2 < bytes.len() => {
+                            i += 2 + pair(bytes, i + 2, set, &mut out);
+                        }
+                        _ => {
+                            // Single-shift with nothing designated
+                            // (or truncated): one replacement,
+                            // following bytes stay visible.
+                            out.push(REPLACEMENT);
+                            i += 2;
+                        }
+                    }
+                } else {
+                    out.push(REPLACEMENT);
+                    i += 1;
+                }
+            }
+            0x0E if g1.is_some() => {
+                shifted = true;
+                i += 1;
+            }
+            0x0E => {
+                out.push(REPLACEMENT);
+                i += 1;
+            }
+            0x0F => {
+                shifted = false;
+                i += 1;
+            }
+            _ if shifted => {
+                i += pair(bytes, i, g1.unwrap_or(CnSet::Unsupported), &mut out);
+            }
+            _ => {
+                if b < 0x80 {
+                    out.push(b as char);
+                } else {
+                    out.push(REPLACEMENT);
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Charset labels this module decodes, after the caller's
 /// normalisation (lowercase, `_` folded to `-`, language and
 /// version suffixes stripped). Returns `None` for labels
@@ -540,6 +707,9 @@ pub fn decode_multi_byte(bytes: &[u8], normalized_label: &str) -> Option<String>
         "euc-kr" | "windows-949" | "cp949" | "ks-c-5601-1987" | "ksc5601" | "ksc-5601"
         | "csksc56011987" | "korean" => decode_windows_949(bytes),
         "iso-2022-kr" | "csiso2022kr" => decode_iso2022_kr(bytes),
+        "iso-2022-cn" | "csiso2022cn" | "iso-2022-cn-ext" | "csiso2022cnext" => {
+            decode_iso2022_cn(bytes)
+        }
         _ => return None,
     })
 }
@@ -685,6 +855,69 @@ mod tests {
     }
 
     #[test]
+    fn iso2022_cn_gb2312_and_cns_plane1() {
+        // 简体中文, GB2312 designated into G1, SO/SI shifts.
+        assert_eq!(decode_iso2022_cn(b"\x1b$)A\x0e<rLeVPND\x0f"), "简体中文");
+        // 繁體中文: GB2312 segment, then CNS plane 1 redesignated
+        // mid-shift (designation does not reset the SO state).
+        assert_eq!(
+            decode_iso2022_cn(b"\x1b$)A\x0e71\x1b$)G|UDcEF\x0f"),
+            "繁體中文"
+        );
+        // ASCII around a shifted segment, ESC ( B return.
+        assert_eq!(
+            decode_iso2022_cn(b"\x1b$)A\x0eVPND\x0f test 123\x1b(B!"),
+            "中文 test 123!"
+        );
+        // Strict GB2312 punctuation where GBK diverges.
+        assert_eq!(decode_iso2022_cn(b"\x1b$)A\x0e!$!*\x0f"), "・―");
+    }
+
+    #[test]
+    fn iso2022_cn_single_shifts_and_ext_planes() {
+        // CNS plane 2 via ESC $ * H + SS2 (ESC N).
+        assert_eq!(decode_iso2022_cn(b"\x1b$*H\x1bN\"#"), "卍");
+        // CNS plane 3 via ESC $ + I + SS3 (ESC O).
+        assert_eq!(decode_iso2022_cn(b"\x1b$+I\x1bO\"#"), "匃");
+        // CNS plane 7 reaches astral scalars.
+        assert_eq!(decode_iso2022_cn(b"\x1b$+M\x1bO\"#"), "\u{21882}");
+        // Single-shift does not disturb the G1 shift state.
+        assert_eq!(
+            decode_iso2022_cn(b"\x1b$)A\x1b$*H\x0eVP\x1bN\"#ND\x0f"),
+            "中卍文"
+        );
+    }
+
+    #[test]
+    fn iso2022_cn_hostile_and_unsupported() {
+        // Undesignated SO / SS2 are not shifts.
+        assert_eq!(decode_iso2022_cn(b"\x0eVP"), "\u{fffd}VP");
+        assert_eq!(decode_iso2022_cn(b"\x1bN\"#"), "\u{fffd}\"#");
+        // ISO-IR-165 designation recognised, pairs unmapped but
+        // consumed in sync; following ASCII intact.
+        assert_eq!(decode_iso2022_cn(b"\x1b$)E\x0e\"#\x0fok"), "\u{fffd}ok");
+        // Unknown escape resyncs one byte; truncated pair and
+        // invalid trail yield one replacement each.
+        assert_eq!(decode_iso2022_cn(b"\x1bXa"), "\u{fffd}Xa");
+        assert_eq!(decode_iso2022_cn(b"\x1b$)A\x0eV"), "\u{fffd}");
+        assert_eq!(
+            decode_iso2022_cn(b"\x1b$)A\x0eV\x01P\x0f"),
+            "\u{fffd}\u{1}\u{fffd}"
+        );
+        // High bytes outside a shift are replacements.
+        assert_eq!(decode_iso2022_cn(&[0xD6, 0xD0]), "\u{fffd}\u{fffd}");
+        // Labels wired through decode_charset.
+        assert_eq!(
+            crate::decode_charset(b"\x1b$)A\x0eVPND\x0f", "ISO-2022-CN"),
+            "中文"
+        );
+        assert_eq!(
+            crate::decode_charset(b"\x1b$*H\x1bN\"#", "iso-2022-cn-ext"),
+            "卍"
+        );
+    }
+
+    #[test]
     fn tables_are_sorted_and_in_range() {
         for table in [JIS_X0208, JIS_X0212, CP932_EXTRA, GBK, CP949] {
             assert!(table.windows(2).all(|w| w[0] >> 16 < w[1] >> 16));
@@ -694,6 +927,20 @@ mod tests {
         assert!(BIG5
             .iter()
             .all(|e| char::from_u32((e & 0xFFFF_FFFF) as u32).is_some()));
+        for table in [
+            CNS11643_P1,
+            CNS11643_P2,
+            CNS11643_P3,
+            CNS11643_P4,
+            CNS11643_P5,
+            CNS11643_P6,
+            CNS11643_P7,
+        ] {
+            assert!(table.windows(2).all(|w| w[0] >> 32 < w[1] >> 32));
+            assert!(table
+                .iter()
+                .all(|e| char::from_u32((e & 0xFFFF_FFFF) as u32).is_some()));
+        }
         // HKSCS astral-plane scalar survives the u64 packing.
         assert_eq!(decode_big5(&[0x87, 0x45]), "\u{27267}");
         assert!(GB18030_RANGES.windows(2).all(|w| w[0].1 < w[1].0));
