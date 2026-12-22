@@ -176,29 +176,51 @@ impl PasswdEntry {
 /// panic; at most 4096 entries are kept so a hostile/huge file
 /// cannot balloon memory. Sorted by uid, duplicate names keep first.
 pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
+    fn canonical_id(v: &str) -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    }
     let mut out: Vec<PasswdEntry> = Vec::new();
     for line in text.lines() {
         if out.len() >= 4096 {
             break;
         }
+        // Exactly seven fields, canonical ids, no trimming:
+        // an extra colon or a padded/signed spelling is a
+        // different (malformed) row, and an over-long shell
+        // must not truncate into a human shell.
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 7 {
+        if f.len() != 7 {
             continue;
         }
-        let (Ok(uid), Ok(gid)) = (f[2].trim().parse::<u32>(), f[3].trim().parse::<u32>()) else {
+        let (Some(uid), Some(gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
-        let name = sanitize(f[0], 64);
-        if name.is_empty() || out.iter().any(|e| e.name == name) {
+        let name = f[0];
+        if name.is_empty()
+            || name.len() > 64
+            || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            || f[5].len() > 512
+            || f[6].len() > 256
+            || f[5].chars().any(|c| c.is_control())
+            || f[6].chars().any(|c| c.is_control() || c.is_whitespace())
+            || out.iter().any(|e| e.name == name)
+        {
             continue;
         }
         out.push(PasswdEntry {
-            name,
+            name: name.to_string(),
             uid,
             gid,
             full_name: sanitize(f[4].split(',').next().unwrap_or(""), 128),
-            home: sanitize(f[5], 512),
-            shell: sanitize(f[6], 256),
+            home: f[5].to_string(),
+            shell: f[6].to_string(),
         });
     }
     out.sort_by_key(|e| e.uid);
@@ -208,17 +230,41 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
 /// Members of the administrator groups (`sudo`, `wheel`, `admin`)
 /// from `/etc/group` text: `name:passwd:gid:member,member`.
 pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for line in group_text.lines().take(4096) {
+    // Exact rows only, and a duplicated admin group is
+    // ambiguous: its members are not unioned (fail closed).
+    let mut by_group: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut poisoned: Vec<&str> = Vec::new();
+    for line in group_text.lines().take(65_536) {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4 || !matches!(f[0].trim(), "sudo" | "wheel" | "admin") {
+        if f.len() != 4 || !matches!(f[0], "sudo" | "wheel" | "admin") {
             continue;
         }
-        for member in f[3].split(',') {
-            let member = sanitize(member, 64);
-            if !member.is_empty() {
-                out.insert(member);
-            }
+        if f[2].is_empty()
+            || !f[2].bytes().all(|b| b.is_ascii_digit())
+            || (f[2].len() > 1 && f[2].starts_with('0'))
+        {
+            poisoned.push(f[0]);
+            continue;
+        }
+        if by_group.iter().any(|(g, _)| *g == f[0]) {
+            poisoned.push(f[0]);
+            continue;
+        }
+        let members: Vec<String> = f[3]
+            .split(',')
+            .filter(|m| {
+                !m.is_empty()
+                    && m.len() <= 64
+                    && !m.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .map(|m| m.to_string())
+            .collect();
+        by_group.push((f[0], members));
+    }
+    let mut out = BTreeSet::new();
+    for (group, members) in by_group {
+        if !poisoned.contains(&group) {
+            out.extend(members);
         }
     }
     out
@@ -227,9 +273,32 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
 /// Effective uid from `/proc/self/status` text (`Uid:\treal eff ...`).
 /// Pure-std alternative to `getuid(2)`; no libc dependency.
 pub fn parse_effective_uid(status_text: &str) -> Option<u32> {
-    let line = status_text.lines().find(|l| l.starts_with("Uid:"))?;
-    // Fields: real, effective, saved, fs. Effective is the second.
-    line[4..].split_whitespace().nth(1)?.parse().ok()
+    // Exactly one Uid row with exactly four canonical ids:
+    // a duplicate row is ambiguous, never first/last-wins.
+    let mut found: Option<u32> = None;
+    for line in status_text.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() != 4
+            || !fields.iter().all(|v| {
+                !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_digit())
+                    && !(v.len() > 1 && v.starts_with('0'))
+            })
+        {
+            return None;
+        }
+        found = fields[1].parse().ok();
+        if found.is_none() {
+            return None;
+        }
+    }
+    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1206,6 +1275,9 @@ impl AccountsSettings {
     /// pre-allowing `spend_money` is dropped, not honored).
     pub fn parse(text: &str) -> Self {
         let mut s = AccountsSettings::default();
+        // First value wins per key: an appended duplicate
+        // line must not flip a security toggle.
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1227,6 +1299,10 @@ impl AccountsSettings {
                 "false" => Some(false),
                 _ => None,
             };
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
             match k {
                 "signin.auto_login" => {
                     if let Some(b) = bool_of(v) {
@@ -1264,10 +1340,12 @@ impl AccountsSettings {
                     }
                 }
                 "family.members" => {
+                    // Bounded and deduplicated (BTreeSet).
                     s.family = v
                         .split(',')
                         .map(|n| sanitize(n, 32))
                         .filter(|n| validate_username(n).is_ok())
+                        .take(64)
                         .collect();
                 }
                 "email.accounts" => {
@@ -2698,5 +2776,70 @@ mod executor_tests {
         std::fs::write(&bad, b"not an image").unwrap();
         assert_eq!(set_profile_picture(&home, &bad).status, ExecStatus::Refused);
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_admin_members_ambiguity_fails_closed() {
+        // Extra field: not a group row at all.
+        let g = "sudo:x:27:mallory:extra\n";
+        assert!(!parse_admin_members(g).contains("mallory"));
+        // Duplicate sudo lines must not union: ambiguous membership.
+        let g = "sudo:x:27:alice\nsudo:x:27:mallory\n";
+        let m = parse_admin_members(g);
+        assert!(!m.contains("mallory"), "duplicate group unioned: {m:?}");
+        // Duplicate member spellings with padding do not create admins.
+        let g = "sudo:x:27: alice \n";
+        assert!(!parse_admin_members(g).contains("alice"));
+    }
+
+    #[test]
+    fn proof10_passwd_shell_truncation_and_field_count() {
+        // Shell longer than the sanitize cap ending in /nologin must
+        // not truncate into a human shell.
+        let shell = format!("/{}/nologin", "a".repeat(300));
+        let text = format!("eve:x:1001:1001:Eve:/home/eve:{shell}\n");
+        let entries = parse_passwd(&text);
+        assert!(entries.iter().all(|e| !e.is_human()), "{entries:?}");
+        // Extra colon field shifts nothing: row is malformed.
+        let text = "eve:x:1001:1001:Eve:/home/eve:/bin/bash:extra\n";
+        assert!(parse_passwd(text).is_empty());
+        // Signed / padded uid spellings are not canonical passwd ids.
+        let text = "eve:x:+1001:1001:Eve:/home/eve:/bin/bash\n\
+                    adam:x: 1002:1002:Adam:/home/adam:/bin/bash\n";
+        assert!(parse_passwd(text).is_empty(), "{:?}", parse_passwd(text));
+    }
+
+    #[test]
+    fn proof10_effective_uid_duplicate_ambiguous() {
+        assert_eq!(
+            parse_effective_uid("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        let dup = "Uid:\t1000\t0\t0\t0\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_effective_uid(dup), None);
+        // Trailing junk fields / signed values are not a status row.
+        assert_eq!(parse_effective_uid("Uid:\t1000\t+0\t0\t0\n"), None);
+        assert_eq!(parse_effective_uid("Uid:\t1000\t0\n"), None);
+    }
+
+    #[test]
+    fn proof10_accounts_duplicate_security_keys_first_wins() {
+        let s = AccountsSettings::parse(
+            "signin.auto_login=false\nsignin.auto_login=true\n\
+             agent.enabled=false\nagent.enabled=true\n",
+        );
+        assert!(!s.sign_in.auto_login, "appended line flipped auto-login");
+        assert!(!s.agent.enabled, "appended line flipped agent");
+        // Family list is bounded and deduplicated.
+        let many: Vec<String> = (0..500).map(|i| format!("user{i}")).collect();
+        let s = AccountsSettings::parse(&format!("family.members={}\n", many.join(",")));
+        assert!(s.family.len() <= 64, "family unbounded: {}", s.family.len());
+        let s = AccountsSettings::parse("family.members=alice,alice,bob\n");
+        assert_eq!(s.family.len(), 2, "duplicate family members kept");
     }
 }

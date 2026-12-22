@@ -236,19 +236,48 @@ pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
 /// Parse `XDG_DESKTOP_DIR` out of `user-dirs.dirs` content,
 /// expanding a leading `$HOME`.
 pub fn parse_user_dirs_desktop(text: &str, home: &Path) -> Option<PathBuf> {
+    // Exact user-dirs grammar: one quoted value, `$HOME` only as
+    // a whole leading component, no traversal/dot/empty
+    // components. A malformed first line does not hide a later
+    // valid one; the first valid value wins over later dupes.
+    if !home.is_absolute() {
+        return None;
+    }
     for line in text.lines() {
-        let line = line.trim();
         let Some(rest) = line.strip_prefix("XDG_DESKTOP_DIR=") else {
             continue;
         };
-        let value = rest.trim().trim_matches('"');
-        if value.is_empty() {
-            return None;
+        let Some(value) = rest.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+            continue;
+        };
+        if value.is_empty() || value.contains('"') || value.chars().any(|c| c.is_control()) {
+            continue;
         }
-        if let Some(tail) = value.strip_prefix("$HOME") {
-            return Some(home.join(tail.trim_start_matches('/')));
+        let path = if value == "$HOME" {
+            home.to_path_buf()
+        } else if let Some(tail) = value.strip_prefix("$HOME/") {
+            if tail.is_empty() {
+                continue;
+            }
+            home.join(tail)
+        } else if value.starts_with('/') && !value.contains('$') {
+            PathBuf::from(value)
+        } else {
+            continue;
+        };
+        let rel = if value.starts_with("$HOME") {
+            value.strip_prefix("$HOME").unwrap_or("")
+        } else {
+            value
+        };
+        if rel.split('/').any(|c| {
+            c == ".." || c == "." || (c.is_empty() && rel.len() > 1 && !rel.starts_with('/'))
+        }) || rel.contains("//")
+            || (rel.len() > 1 && rel.ends_with('/'))
+        {
+            continue;
         }
-        return Some(PathBuf::from(value));
+        return Some(path);
     }
     None
 }
@@ -907,5 +936,52 @@ mod proof7b_tests {
             "{encoded}"
         );
         assert!(encoded.contains("%0A"), "{encoded}");
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_user_dirs_home_prefix_and_traversal() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n", home),
+            Some(PathBuf::from("/home/alice/Desktop"))
+        );
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"$HOME/../../etc\"\n", home),
+            None
+        );
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"$HOMEevil\"\n", home),
+            None
+        );
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"\"\"$HOME/Desktop\"\"\"\n", home),
+            None
+        );
+        // Empty/malformed first line must not hide a later valid one,
+        // and a duplicate later line must not override the first valid.
+        assert_eq!(
+            parse_user_dirs_desktop(
+                "XDG_DESKTOP_DIR=\"\"\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\n",
+                home
+            ),
+            Some(PathBuf::from("/home/alice/Desktop"))
+        );
+        assert_eq!(
+            parse_user_dirs_desktop(
+                "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DESKTOP_DIR=\"/etc\"\n",
+                home
+            ),
+            Some(PathBuf::from("/home/alice/Desktop"))
+        );
+        // Relative value is not an absolute desktop dir.
+        assert_eq!(
+            parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"Desktop\"\n", home),
+            None
+        );
     }
 }

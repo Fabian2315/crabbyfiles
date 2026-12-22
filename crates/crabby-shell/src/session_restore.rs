@@ -1001,10 +1001,23 @@ impl SavedSession {
                     None => errors.push(format!("line {n}: mru before session row")),
                 },
                 "window" if f.len() == 13 => {
-                    let geo: Vec<u32> = f[6]
-                        .split(',')
-                        .filter_map(|v| v.parse::<u32>().ok())
-                        .collect();
+                    // Exact geometry: junk fields must not be
+                    // filtered out, shifting the remaining
+                    // numbers into different slots.
+                    let geo_parts: Vec<&str> = f[6].split(',').collect();
+                    let geo: Vec<u32> = if geo_parts.len() == 4
+                        && geo_parts.iter().all(|v| {
+                            !v.is_empty()
+                                && v.bytes().all(|b| b.is_ascii_digit())
+                                && !(v.len() > 1 && v.starts_with('0'))
+                        }) {
+                        geo_parts
+                            .iter()
+                            .filter_map(|v| v.parse::<u32>().ok())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let parsed = (
                         f[3].parse::<usize>(),
                         f[5].parse::<u32>(),
@@ -1032,7 +1045,14 @@ impl SavedSession {
                             w.monitor_name = sanitize_snapshot_text(&unesc_field(f[4]), 64);
                             w.scale_milli = scale.clamp(500, 4000);
                             w.state = state;
-                            w.sticky = f[8] == "1";
+                            w.sticky = match f[8] {
+                                "0" => false,
+                                "1" => true,
+                                _ => {
+                                    errors.push(format!("line {n}: bad sticky flag"));
+                                    continue;
+                                }
+                            };
                             w.focus_rank = rank;
                             w.crash_count = crashes;
                             w.last_crash_at = if f[11] == "-" {
@@ -1046,18 +1066,26 @@ impl SavedSession {
                                     }
                                 }
                             };
-                            w.depends_on = if f[12].is_empty() {
+                            // Over-cap depends-on refuses the
+                            // load; silently truncating it
+                            // restores in the wrong order.
+                            let deps: Vec<&str> = if f[12].is_empty() {
                                 Vec::new()
                             } else {
-                                f[12]
-                                    .split(',')
-                                    .take(MAX_DEPENDS_ON)
-                                    .map(|d| {
-                                        sanitize_snapshot_text(&unesc_field(d), MAX_APP_ID_CHARS)
-                                    })
-                                    .filter(|d| !d.is_empty())
-                                    .collect()
+                                f[12].split(',').collect()
                             };
+                            if deps.len() > MAX_DEPENDS_ON || deps.iter().any(|d| d.is_empty()) {
+                                errors.push(format!("line {n}: bad depends-on list"));
+                                continue;
+                            }
+                            w.depends_on = deps
+                                .iter()
+                                .map(|d| sanitize_snapshot_text(&unesc_field(d), MAX_APP_ID_CHARS))
+                                .collect();
+                            if w.depends_on.iter().any(|d| d.is_empty()) {
+                                errors.push(format!("line {n}: bad depends-on list"));
+                                continue;
+                            }
                             s.windows.push(w);
                         }
                         (None, _, _) => errors.push(format!("line {n}: window before session row")),
@@ -1159,6 +1187,8 @@ impl SessionRestorePolicy {
     pub fn from_text(text: &str) -> Result<Self, Vec<String>> {
         let mut policy = SessionRestorePolicy::default();
         let mut errors = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        let mut saw_end = false;
         for (idx, line) in text.lines().enumerate() {
             let n = idx + 1;
             if idx == 0 {
@@ -1167,35 +1197,61 @@ impl SessionRestorePolicy {
                 }
                 continue;
             }
-            if line.is_empty() || line == "end" {
+            if saw_end {
+                if !line.is_empty() {
+                    errors.push(format!("line {n}: row after end"));
+                }
+                continue;
+            }
+            if line == "end" {
+                saw_end = true;
+                continue;
+            }
+            if line.is_empty() {
                 continue;
             }
             let Some((key, value)) = line.split_once('\t') else {
                 errors.push(format!("line {n}: malformed row"));
                 continue;
             };
+            if value.contains('\t') {
+                errors.push(format!("line {n}: malformed row"));
+                continue;
+            }
+            // Duplicate keys are ambiguous: an appended row
+            // must not last-win over a safety cap.
+            if seen.contains(&key) {
+                errors.push(format!("line {n}: duplicate key {key}"));
+                continue;
+            }
+            seen.push(key);
+            let canonical = !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && !(value.len() > 1 && value.starts_with('0'));
             let bad = |errors: &mut Vec<String>| {
                 errors.push(format!("line {n}: bad value for {key}"));
             };
             match key {
                 "max_age_secs" => match value.parse::<i64>() {
-                    Ok(v) if (0..=366 * 24 * 3600).contains(&v) => policy.max_age_secs = v,
+                    Ok(v) if canonical && (0..=366 * 24 * 3600).contains(&v) => {
+                        policy.max_age_secs = v
+                    }
                     _ => bad(&mut errors),
                 },
                 "stagger_ms" => match value.parse::<u32>() {
-                    Ok(v) if v <= 60_000 => policy.stagger_ms = v,
+                    Ok(v) if canonical && v <= 60_000 => policy.stagger_ms = v,
                     _ => bad(&mut errors),
                 },
                 "max_parallel_launches" => match value.parse::<usize>() {
-                    Ok(v) if (1..=64).contains(&v) => policy.max_parallel_launches = v,
+                    Ok(v) if canonical && (1..=64).contains(&v) => policy.max_parallel_launches = v,
                     _ => bad(&mut errors),
                 },
                 "crash_loop_threshold" => match value.parse::<u32>() {
-                    Ok(v) if v <= 100 => policy.crash_loop_threshold = v,
+                    Ok(v) if canonical && v <= 100 => policy.crash_loop_threshold = v,
                     _ => bad(&mut errors),
                 },
                 "crash_loop_window_secs" => match value.parse::<i64>() {
-                    Ok(v) if (0..=366 * 24 * 3600).contains(&v) => {
+                    Ok(v) if canonical && (0..=366 * 24 * 3600).contains(&v) => {
                         policy.crash_loop_window_secs = v
                     }
                     _ => bad(&mut errors),
@@ -1212,6 +1268,9 @@ impl SessionRestorePolicy {
                 },
                 other => errors.push(format!("line {n}: unknown key {other:?}")),
             }
+        }
+        if !saw_end {
+            errors.push("missing end row (truncated policy)".into());
         }
         if errors.is_empty() {
             Ok(policy)
@@ -1622,5 +1681,64 @@ mod proof7b_tests {
         e.installed_apps = installed.into_iter().collect();
         let plan = plan_session_restore(&session, &e, &SessionRestorePolicy::default());
         assert_ne!(plan.verdict, SessionVerdict::Full);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_policy_duplicate_and_after_end_refused() {
+        let dup =
+            "crabby-session-policy\t1\ncrash_loop_threshold\t3\ncrash_loop_threshold\t0\nend\n";
+        assert!(
+            SessionRestorePolicy::from_text(dup).is_err(),
+            "duplicate key last-won"
+        );
+        let after =
+            "crabby-session-policy\t1\ncrash_loop_threshold\t3\nend\ncrash_loop_threshold\t0\n";
+        assert!(
+            SessionRestorePolicy::from_text(after).is_err(),
+            "row after end"
+        );
+        let no_end = "crabby-session-policy\t1\ncrash_loop_threshold\t3\n";
+        assert!(
+            SessionRestorePolicy::from_text(no_end).is_err(),
+            "missing end"
+        );
+        let ok = "crabby-session-policy\t1\ncrash_loop_threshold\t3\nend\n";
+        assert_eq!(
+            SessionRestorePolicy::from_text(ok)
+                .unwrap()
+                .crash_loop_threshold,
+            3
+        );
+    }
+
+    #[test]
+    fn proof10_window_geometry_junk_not_shifted() {
+        let mk = |geo: &str, sticky: &str| {
+            format!(
+                "{SESSION_HEADER}\nsession\t100\t1\t0\n\
+                 window\teditor\tTitle\t0\tDP-1\t1000\t{geo}\tnormal\t{sticky}\t0\t0\t-\t\nend\n"
+            )
+        };
+        assert!(SavedSession::from_text(&mk("100,junk,200,600,700", "0")).is_err());
+        assert!(SavedSession::from_text(&mk("100,100,600,700", "yes")).is_err());
+        assert!(SavedSession::from_text(&mk("100,100,600,700", "0")).is_ok());
+        // Over-cap depends-on must refuse, not silently truncate.
+        let deps = (0..20)
+            .map(|i| format!("app{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let text = format!(
+            "{SESSION_HEADER}\nsession\t100\t1\t0\n\
+             window\teditor\tT\t0\tDP-1\t1000\t100,100,600,700\tnormal\t0\t0\t0\t-\t{deps}\nend\n"
+        );
+        assert!(
+            SavedSession::from_text(&text).is_err(),
+            "depends-on truncated"
+        );
     }
 }

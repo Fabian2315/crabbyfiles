@@ -315,10 +315,41 @@ impl SnoozeStore {
     }
     pub fn deserialize(text: &str) -> SnoozeStore {
         let mut store = SnoozeStore::new();
-        for line in text.lines().take(MAX_SNOOZED * 2).filter(|l| l.len() <= 64) {
+        // Header is mandatory (a foreign file is not our store),
+        // canonical decimal spellings only, and the first row
+        // for an id wins: an appended duplicate must not extend
+        // a snooze. Scan the whole byte-bounded file so a junk
+        // prefix cannot crowd out a valid row.
+        if text.len() > 1024 * 1024 {
+            return store;
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("# Crabby notification snooze v1") {
+            return store;
+        }
+        let canonical = |v: &str, signed: bool| {
+            let digits = if signed {
+                v.strip_prefix('-').unwrap_or(v)
+            } else {
+                v
+            };
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && !(digits.len() > 1 && digits.starts_with('0'))
+                && digits != "0"
+                || v == "0"
+        };
+        for line in lines {
+            if line.len() > 64 {
+                continue;
+            }
             if let Some((id, wake)) = line.split_once('\t') {
-                if let (Ok(id), Ok(wake)) = (id.parse(), wake.parse()) {
-                    store.snooze(id, wake);
+                if canonical(id, false) && canonical(wake, true) {
+                    if let (Ok(id), Ok(wake)) = (id.parse::<u64>(), wake.parse::<i64>()) {
+                        if !store.wake.contains_key(&id) {
+                            store.snooze(id, wake);
+                        }
+                    }
                 }
             }
         }
@@ -699,7 +730,7 @@ mod tests {
             store.snooze(id, 9_999);
         }
         assert_eq!(store.len(), MAX_SNOOZED);
-        let mut text = String::new();
+        let mut text = String::from("# Crabby notification snooze v1\n");
         for id in 0..5_000u64 {
             text.push_str(&format!("{id}\t9999\n"));
         }
@@ -829,5 +860,35 @@ mod proof7b_tests {
     fn proof7_age_label_extreme_no_overflow() {
         let label = age_label(0, i64::MAX);
         assert!(label.ends_with('d') && !label.starts_with('-'), "{label}");
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_snooze_duplicate_append_cannot_extend() {
+        let s = SnoozeStore::deserialize(
+            "# Crabby notification snooze v1\n7\t100\n7\t9223372036854775807\n",
+        );
+        assert_eq!(
+            s.wake_at(7),
+            Some(100),
+            "appended duplicate extended snooze"
+        );
+        // Non-canonical id spellings do not alias a real id.
+        let s = SnoozeStore::deserialize("# Crabby notification snooze v1\n+7\t100\n007\t200\n");
+        assert_eq!(s.wake_at(7), None);
+        // Missing header: not our store format.
+        let s = SnoozeStore::deserialize("7\t100\n");
+        assert_eq!(s.wake_at(7), None);
+        // Junk prefix must not crowd out a valid row.
+        let mut text = String::from("# Crabby notification snooze v1\n");
+        for _ in 0..4096 {
+            text.push_str("junk\n");
+        }
+        text.push_str("7\t100\n");
+        assert_eq!(SnoozeStore::deserialize(&text).wake_at(7), Some(100));
     }
 }

@@ -502,6 +502,9 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return invalid("not an HTTP/1.x response");
     }
+    if status_line.chars().any(|c| c.is_control()) {
+        return invalid("control character in HTTP status line");
+    }
     let code = parts.next();
     // Reason phrase is optional, but when present it is one
     // non-empty, unpadded, visible-text field: a control or
@@ -621,6 +624,9 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let mut len: Option<usize> = None;
         for v in &lengths {
             for piece in v.split(',') {
+                // Canonical decimal only: signed/leading-zero
+                // lengths are a second spelling of the framing;
+                // only space/tab OWS may pad a list piece.
                 let piece = piece.trim_matches([' ', '\t']);
                 if piece.is_empty()
                     || !piece.bytes().all(|b| b.is_ascii_digit())
@@ -2420,5 +2426,24 @@ mod proof6_tests {
         assert!(parse_forecast(future, "X", 1_800_000_000).is_err());
         let fresh = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","temperature_2m":4,"weather_code":0,"wind_speed_10m":10}}"#;
         assert!(parse_forecast(fresh, "X", 1000).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_http_content_length_canonical() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        assert!(parse_http_response(ok).is_ok());
+        let signed = b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello";
+        assert!(parse_http_response(signed).is_err(), "signed CL");
+        let padded = b"HTTP/1.1 200 OK\r\nContent-Length: 005\r\n\r\nhello";
+        assert!(parse_http_response(padded).is_err(), "leading-zero CL");
+        let ctrl = b"HTTP/1.1 200 O\x01K\r\nContent-Length: 0\r\n\r\n";
+        assert!(
+            parse_http_response(ctrl).is_err(),
+            "control in reason phrase"
+        );
     }
 }

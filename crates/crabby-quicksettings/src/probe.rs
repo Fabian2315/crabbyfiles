@@ -243,9 +243,10 @@ pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
     );
     // "nan"/"inf"/negative load averages parse as floats but are
     // not readouts; refuse them instead of displaying nonsense.
+    // Values above 100k are likewise not a loadavg readout.
     if [values.0, values.1, values.2]
         .iter()
-        .all(|v| v.is_finite() && *v >= 0.0)
+        .all(|v| v.is_finite() && *v >= 0.0 && *v <= 100_000.0)
     {
         Some(values)
     } else {
@@ -832,5 +833,34 @@ mod proof7_tests {
         assert!(!state.airplane);
         assert!(state.wifi, "saved radio state destroyed by seeding");
         assert_eq!(state.saved_radios(), None);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_probe_canonical_sysfs_numbers() {
+        assert!(parse_battery("+50", "Charging", "BAT0").is_none());
+        assert!(parse_battery("050", "Charging", "BAT0").is_none());
+        assert_eq!(parse_brightness("750", "1000"), Some(75));
+        assert_eq!(parse_brightness("+750", "1000"), None);
+        assert_eq!(parse_brightness("7.5e2", "1000"), None);
+        assert_eq!(parse_brightness("750.0", "1000"), None);
+        assert_eq!(parse_rfkill_state("01"), None);
+        assert_eq!(parse_rfkill_state("+1"), None);
+        assert_eq!(parse_rfkill_state("1\n"), Some(true));
+    }
+    #[test]
+    fn proof10_loadavg_exact_shape() {
+        assert_eq!(
+            parse_loadavg("0.52 0.58 0.59 2/123 4567"),
+            Some((0.52, 0.58, 0.59))
+        );
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4567 junk"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59"), None);
+        assert_eq!(parse_loadavg("5.2e-1 0.58 0.59 2/123 4567"), None);
+        assert_eq!(parse_loadavg("+0.52 0.58 0.59 2/123 4567"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 +4567"), None);
     }
 }

@@ -1148,6 +1148,31 @@ mod proof7_tests {
 }
 
 #[cfg(test)]
+mod proof10_tests {
+    use super::*;
+    #[test]
+    fn proof10_lock_prefs_canonical_numbers_only() {
+        // Signed / leading-zero spellings are not what serialize
+        // writes; they must not weaken idle/grace. (Exact writer
+        // grammar: only a complete writer-shaped file applies.)
+        let full = |idle: &str, grace: &str| {
+            format!(
+                "crabby-lock\t1\nidle\t{idle}\nsuspend\t1\nlid\t1\ngrace\t{grace}\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n"
+            )
+        };
+        let p = LockPrefs::deserialize(&full("+480", "+300"));
+        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.grace_secs, 0);
+        let p = LockPrefs::deserialize(&full("0480", "0300"));
+        assert_eq!(p.policy.idle_minutes, Some(5));
+        assert_eq!(p.policy.grace_secs, 0);
+        let p = LockPrefs::deserialize(&full("30", "10"));
+        assert_eq!(p.policy.idle_minutes, Some(30));
+        assert_eq!(p.policy.grace_secs, 10);
+    }
+}
+
+#[cfg(test)]
 mod proof37_tests {
     use super::*;
     #[test]
