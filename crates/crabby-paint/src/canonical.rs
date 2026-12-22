@@ -24,7 +24,9 @@
 //!   External interchange formats keep their own grammars.
 
 /// True for invisible/format characters and noncharacters:
-/// soft hyphen, Arabic letter mark, Mongolian vowel
+/// soft hyphen, combining grapheme joiner, Arabic/Syriac
+/// format signs, Khmer inherent vowels, Mongolian free
+/// variation selectors, Arabic letter mark, Mongolian vowel
 /// separator, zero-width space and directional marks, bidi
 /// embeddings/overrides/isolates, word joiner and invisible
 /// operators, deprecated format chars (U+206A..=U+206F),
@@ -38,7 +40,16 @@ pub fn is_format_control(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
             | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'
@@ -71,6 +82,7 @@ pub fn is_invisible_name_char(c: char) -> bool {
                 | '\u{e0100}'..='\u{e01ef}'
                 | '\u{115f}'
                 | '\u{1160}'
+                | '\u{2800}'
                 | '\u{3164}'
                 | '\u{ffa0}'
         )

@@ -179,7 +179,10 @@ pub fn sniff_format(bytes: &[u8]) -> ImageFormat {
     if bytes.len() >= 3
         && bytes[0] == b'P'
         && (b'1'..=b'6').contains(&bytes[1])
-        && bytes[2].is_ascii_whitespace()
+        // A comment may follow the magic directly
+        // (`P6# comment`); decode_netpbm accepts it, so
+        // sniffing must agree (proof round 10).
+        && (bytes[2].is_ascii_whitespace() || bytes[2] == b'#')
     {
         return ImageFormat::Netpbm;
     }
@@ -229,6 +232,52 @@ fn looks_like_tga(bytes: &[u8]) -> bool {
             .checked_add(id_len)
             .and_then(|n| n.checked_add(width.checked_mul(height)?.checked_mul(bpp / 8)?));
         return want == Some(bytes.len());
+    }
+    // RLE without a footer (proof round 10): walk the
+    // packet stream exactly as decode_tga validates it —
+    // header fields the decoder refuses, packets summing
+    // to the declared pixel count, no trailing junk — so
+    // sniffing and decoding agree instead of the decoder
+    // accepting a file sniffing calls Unknown.
+    if matches!(image_type, 10 | 11) && cmap_type == 0 {
+        let bytes_per_px = bpp / 8;
+        let descriptor = bytes[17];
+        let want_alpha_bits = if bpp == 32 { 8 } else { 0 };
+        if descriptor & 0x0f != want_alpha_bits
+            || descriptor & 0xc0 != 0
+            || bytes[3..8].iter().any(|&b| b != 0)
+        {
+            return false;
+        }
+        let Some(count) = width.checked_mul(height) else {
+            return false;
+        };
+        let Some(mut i) = 18usize.checked_add(id_len).filter(|&s| s <= bytes.len()) else {
+            return false;
+        };
+        let mut produced = 0usize;
+        while produced < count {
+            let Some(&packet) = bytes.get(i) else {
+                return false;
+            };
+            i += 1;
+            let n = (packet & 0x7f) as usize + 1;
+            if produced + n > count {
+                return false;
+            }
+            let want = if packet & 0x80 != 0 {
+                bytes_per_px
+            } else {
+                n * bytes_per_px
+            };
+            if i.checked_add(want).map_or(true, |end| end > bytes.len()) {
+                return false;
+            }
+            i += want;
+            produced += n;
+        }
+        let trailing = &bytes[i..];
+        return trailing.is_empty() || is_tga_footer(trailing);
     }
     false
 }
