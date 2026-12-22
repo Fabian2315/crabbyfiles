@@ -112,7 +112,10 @@ Known gaps / not proven:
   2026-12-22 (`src/dav_digest.rs`: RFC 7616 MD5/SHA-256,
   -sess, qop auth/auth-int, stale, charset username*,
   userhash; Basic sessions upgrade on a Digest 401, Bearer
-  never downgrades; no SHA-512-256). Still owed: OAuth
+  never downgrades). SHA-512-256/-sess landed 2026-12-22
+  in both Mail CardDAV and Calendar CalDAV responders
+  (strongest offered algorithm wins; foundation
+  `sha512_256` from the audited `sha2` crate). Still owed: OAuth
   flow and real-server proof.
 - DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
   disposition parsing and a safe follow-up planner in

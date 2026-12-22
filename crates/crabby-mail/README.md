@@ -490,8 +490,9 @@ ManageSieve server proof, no vacation sending from the parser.
 `src/carddav_transport.rs`: RFC 7235 `WWW-Authenticate`
 challenge parsing (bounded; duplicate known params refused,
 never first-wins) and an RFC 7616 Digest responder — MD5 /
-MD5-sess / SHA-256 / SHA-256-sess (SHA-256 preferred when
-both are offered), `qop=auth` preferred with `auth-int`
+MD5-sess / SHA-256 / SHA-256-sess / SHA-512-256 /
+SHA-512-256-sess (strongest offered algorithm wins,
+SHA-512-256 over SHA-256 over MD5, in either offer order), `qop=auth` preferred with `auth-int`
 (entity-body hash) accepted and other qop values refused by
 name, RFC 2069 no-qop form, `stale=true` re-challenges
 retried a bounded number of times while a non-stale
@@ -506,8 +507,9 @@ with no UI change; a Bearer token is never downgraded into
 a Digest password hash. The session reports the scheme the
 server accepted (`auth_scheme()`). Calendar's CalDAV
 responder gained the same `userhash` handling and a
-password-redacted `Debug`. Honest limits: no SHA-512-256
-(named refusal), no `auth-conf`, challenge `domain` ignored
+password-redacted `Debug`; Calendar's CalDAV responder
+answers SHA-512-256/-sess the same way. Honest limits: no
+`auth-conf`, challenge `domain` ignored
 (credentials stay pinned to the configured origin), MD5
 only where the server mandates it, and no real-server proof
 yet — RFC 7616 worked example plus mock-stream tests only.

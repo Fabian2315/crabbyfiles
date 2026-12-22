@@ -183,6 +183,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   with no discriminating positive constraint remain
   always-checked by design; VM tests only, real-Windows
   Browser proof still owed (not claimed).
+### Mail+Calendar: SHA-512-256 Digest authentication (2026-12-22)
+- **RFC 7616 `SHA-512-256` and `SHA-512-256-sess` Digest**
+  (AI-assisted, Roshan-directed; chief lane 3), closing the
+  documented "no SHA-512-256" gap in both DAV responders:
+  Mail CardDAV (`crates/crabby-mail/src/dav_digest.rs`) and
+  Calendar CalDAV (`crates/crabby-calendar/src/dav_auth.rs`)
+  now answer every algorithm RFC 7616 registers. When a
+  server offers several Digest challenges the strongest
+  wins (SHA-512-256 over SHA-256 over MD5, either offer
+  order; `-sess` ties with its base), so ordering cannot
+  downgrade the hash. `qop=auth`/`auth-int`, RFC 2069
+  no-qop, `userhash`, `charset=UTF-8` `username*`, `stale`
+  and nonce-count handling all run through the same code
+  path under the new algorithm; unknown and near-miss
+  algorithm names (`SHA-512`, `SHA512-256`) are still
+  refused by name. Foundation gains streaming
+  `Sha512_256` + one-shot `sha512_256` from the existing
+  audited RustCrypto `sha2` (no new dependency; own IV,
+  not truncated SHA-512). Honest limits: no `auth-conf`,
+  no real-server Digest proof yet (RFC 7616 section 3.9
+  shapes + independently computed vectors + mock-stream
+  tests only).
 
 ### Files: SHA-224 / BLAKE2 checksum manifests (2026-12-22)
 - **Checksum verify/create covers SHA-224, BLAKE2b-512 and

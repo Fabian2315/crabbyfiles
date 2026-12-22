@@ -569,6 +569,15 @@ app, the testing still owed before the app can be called done.
       review. VM proof: scripted-transport/unit tests and
       Light/Dark/Glass screenshots only.
 
+- [ ] Mail/Calendar SHA-512-256 Digest live proof
+      (2026-12-22): CardDAV and CalDAV sync against a real
+      server offering `algorithm=SHA-512-256` (and
+      `-sess`), incl. multi-algorithm challenge selection
+      against Radicale/DAViCal/Baikal, `userhash` and
+      `auth-int` under SHA-512-256, and stale-nonce retry.
+      VM proof: RFC 7616 section 3.9 shapes, independently
+      computed vectors, mock-stream tests only.
+
 - [ ] Mail/Calendar Leap-28 live proof: TNEF parts from
       real Outlook/Exchange (RTF bodies, OLE attachments,
       codepages, MAPI fixed-value padding variants), DKIM

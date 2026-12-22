@@ -41,8 +41,8 @@
 //!
 //! Honest limits: no socket/TLS dialing here (host owns it, as
 //! with ManageSieve; the Mail GUI dials since Chunk 3), no
-//! OAuth flow (Bearer takes a host-obtained token), no
-//! SHA-512-256 Digest, and no real-server proof —
+//! OAuth flow (Bearer needs a host-obtained token), and
+//! no real-server proof —
 //! mock-stream tested only.
 
 use std::io::{Read, Write};
@@ -1489,18 +1489,18 @@ mod tests {
         assert!(sent.contains("Authorization: Bearer token-value"), "{sent}");
         assert!(!sent.contains("Authorization: Digest"), "{sent}");
 
-        // Digest offered but unusable (SHA-512-256): the
-        // error names the algorithm instead of a bare 401.
+        // Digest offered but unusable (SHA-1): the error
+        // names the algorithm instead of a bare 401.
         let mut s = session(vec![http(
             401,
             &[(
                 "WWW-Authenticate",
-                "Digest realm=\"dav\", nonce=\"x\", algorithm=SHA-512-256",
+                "Digest realm=\"dav\", nonce=\"x\", algorithm=SHA-1",
             )],
             "",
         )]);
         let err = s.execute(&dav_request()).unwrap_err();
-        assert!(err.to_string().contains("SHA-512-256"), "{err}");
+        assert!(err.to_string().contains("SHA-1"), "{err}");
         assert!(!err.to_string().contains("secret-value"), "{err}");
     }
 
