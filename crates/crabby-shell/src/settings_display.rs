@@ -2934,8 +2934,10 @@ pub fn apply_display_extras_host_with(
         a.leg_refused("color space, ICC profile, gamma and temperature",
             "ICC assignment belongs to colord/ColorSync profile stores; not writing profile blobs from Settings");
         if os != OsKind::Linux {
-            a.leg_refused("night light",
-                "no documented stock command on this OS; preference stored");
+            a.leg_refused(
+                "night light",
+                "no documented stock command on this OS; preference stored",
+            );
         }
     }
     a.finish("Display extras")
@@ -3578,7 +3580,9 @@ mod exec_tests {
         };
         let legs = night_light_gsettings(&nl);
         assert_eq!(legs[0].1, "uint32 4700");
-        assert!(legs.iter().any(|(k, v)| *k == "night-light-schedule-from" && v == "20.5000"));
+        assert!(legs
+            .iter()
+            .any(|(k, v)| *k == "night-light-schedule-from" && v == "20.5000"));
         assert_eq!(legs.last().unwrap().0, "night-light-enabled");
         let mut runner = MockRunner::new();
         for (key, value) in &legs {

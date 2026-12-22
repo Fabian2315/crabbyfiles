@@ -89,57 +89,155 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
     let mut cfg = ScConfig::default();
     // Bounded, sanitised, first-scalar-wins: a duplicated key later
     // in hostile output must not spoof the real start type/path.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Exact sc.exe shape (proof147): ASCII-space indent, an
+    // uppercase/underscore key, spaces, `:`, one space, value.
+    // A tab/NBSP-padded key does not claim ahead of the real line,
+    // and only an all-ASCII-space key is a dependency
+    // continuation; any other line ends the dependency block.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut in_dependencies = false;
+    let mut dependencies_seen = false;
     for line in text.lines().take(4096) {
-        let Some((key, value)) = line.split_once(':') else {
+        let Some((key_raw, value_raw)) = line.split_once(':') else {
+            in_dependencies = false;
             continue;
         };
-        let value = crate::bundle::sanitize_text(value.trim(), 1024);
-        let value = value.as_str();
-        // sc.exe prints extra dependencies as bare ` : NAME`
-        // continuation lines; dropping them hid real dependencies.
-        if key.trim().is_empty() {
-            if in_dependencies
-                && !value.is_empty()
-                && cfg.dependencies.len() < 64
-                && !cfg.dependencies.iter().any(|d| d == value)
-            {
-                cfg.dependencies.push(value.to_string());
-            }
-            continue;
-        }
-        in_dependencies = key.trim() == "DEPENDENCIES";
-        if key.trim() != "DEPENDENCIES" && !seen.insert(key.trim()) {
-            continue;
-        }
-        match key.trim() {
-            "START_TYPE" => {
-                let code: Option<u32> =
-                    value.split_whitespace().next().and_then(|w| w.parse().ok());
-                cfg.startup = match code {
-                    Some(c) => startup_from_sc_start_type(c),
-                    None if value.contains("AUTO_START") => Startup::Automatic,
-                    None if value.contains("DEMAND_START") => Startup::Manual,
-                    None if value.contains("DISABLED") => Startup::Disabled,
-                    None => Startup::Unknown,
-                };
-            }
-            "BINARY_PATH_NAME" => cfg.binary_path = value.to_string(),
-            "DISPLAY_NAME" => cfg.display_name = value.to_string(),
-            "SERVICE_START_NAME" => cfg.account = value.to_string(),
-            "DEPENDENCIES" => {
-                if !value.is_empty()
-                    && cfg.dependencies.len() < 64
-                    && !cfg.dependencies.iter().any(|d| d == value)
-                {
-                    cfg.dependencies.push(value.to_string());
+        // Continuation: ` : NAME` (ASCII spaces only before `:`).
+        if !key_raw.is_empty() && key_raw.bytes().all(|b| b == b' ') {
+            if in_dependencies {
+                if let Some(value) = sc_value(value_raw) {
+                    push_sc_dependencies(&mut cfg.dependencies, value);
                 }
             }
+            continue;
+        }
+        let key = key_raw.trim_matches(' ');
+        let canonical_key = !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            && key_raw
+                .bytes()
+                .all(|b| b == b' ' || b.is_ascii_uppercase() || b == b'_');
+        if !canonical_key {
+            in_dependencies = false;
+            continue;
+        }
+        let value = sc_value(value_raw);
+        // Only the first DEPENDENCIES block counts: a second block
+        // later in hostile output must not append spoofed deps.
+        in_dependencies = key == "DEPENDENCIES" && !dependencies_seen;
+        if key == "DEPENDENCIES" {
+            if dependencies_seen {
+                continue;
+            }
+            dependencies_seen = true;
+        } else if !seen.insert(key.to_string()) {
+            continue;
+        }
+        let Some(value) = value else {
+            continue;
+        };
+        match key {
+            "START_TYPE" => {
+                // `2   AUTO_START`: canonical code and label must
+                // agree. A disagreement (`2 DISABLED`), a lookalike
+                // (`evil AUTO_START`, `02 AUTO_START`), an unknown
+                // code, or tab/NBSP spacing is Unknown, never
+                // guessed from either half.
+                if value.chars().any(|c| c.is_whitespace() && c != ' ') {
+                    cfg.startup = Startup::Unknown;
+                    continue;
+                }
+                let mut tokens = value.split(' ').filter(|t| !t.is_empty());
+                let first = tokens.next().unwrap_or("");
+                let label_for = |c: u32| match c {
+                    0 => "BOOT_START",
+                    1 => "SYSTEM_START",
+                    2 => "AUTO_START",
+                    3 => "DEMAND_START",
+                    4 => "DISABLED",
+                    _ => "",
+                };
+                cfg.startup = if first.len() == 1 && first.bytes().all(|b| b.is_ascii_digit()) {
+                    let code = first.parse::<u32>().unwrap_or(99);
+                    match tokens.next() {
+                        None => startup_from_sc_start_type(code),
+                        Some(label) if label == label_for(code) => {
+                            // Only the delayed-auto marker may follow.
+                            match tokens.next() {
+                                None => startup_from_sc_start_type(code),
+                                Some("(DELAYED)") if code == 2 && tokens.next().is_none() => {
+                                    Startup::Automatic
+                                }
+                                _ => Startup::Unknown,
+                            }
+                        }
+                        _ => Startup::Unknown,
+                    }
+                } else {
+                    match value {
+                        "AUTO_START" => Startup::Automatic,
+                        "DEMAND_START" => Startup::Manual,
+                        "DISABLED" => Startup::Disabled,
+                        _ => Startup::Unknown,
+                    }
+                };
+            }
+            // Identity fields judged whole: a format/control char
+            // refuses the value instead of sanitizing it into a
+            // clean account/path.
+            "BINARY_PATH_NAME" => cfg.binary_path = sc_identity(value),
+            "DISPLAY_NAME" => cfg.display_name = crate::bundle::sanitize_text(value, 1024),
+            "SERVICE_START_NAME" => cfg.account = sc_identity(value),
+            "DEPENDENCIES" => push_sc_dependencies(&mut cfg.dependencies, value),
             _ => {}
         }
     }
     cfg
+}
+
+/// sc.exe value after `:`: empty, or exactly one space then the
+/// value (no second leading space, no trailing whitespace).
+fn sc_value(raw: &str) -> Option<&str> {
+    if raw.is_empty() {
+        return Some("");
+    }
+    let value = raw.strip_prefix(' ')?;
+    if value.starts_with(' ') || value.ends_with(char::is_whitespace) {
+        return None;
+    }
+    Some(value)
+}
+
+fn sc_identity(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+    {
+        String::new()
+    } else {
+        crate::bundle::sanitize_text(value, 1024)
+    }
+}
+
+/// Dependency names from `sc.exe qc`: single-ASCII-space
+/// separated, each a plausible service id. A path/flag-shaped
+/// token is dropped, never carried into the graph as a phantom
+/// dependency; tab/NBSP/double-space joins mint nothing.
+fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) {
+    if value.is_empty()
+        || value.contains("  ")
+        || value.chars().any(|c| c.is_whitespace() && c != ' ')
+    {
+        return;
+    }
+    for token in value.split(' ') {
+        if deps.len() >= 64 {
+            break;
+        }
+        if crate::validate_service_id(token).is_ok() && !deps.iter().any(|d| d == token) {
+            deps.push(token.to_string());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -161,28 +259,120 @@ pub struct LaunchdPrint {
 /// ```
 pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     let mut out = LaunchdPrint::default();
+    // First occurrence of each key wins even when malformed/empty:
+    // `pid = garbage` followed by `pid = 412` must not let the
+    // second line spoof a running pid.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for raw in text.lines().take(8192) {
-        // Only top-level properties (one tab / up to 4 spaces of
-        // indent): nested sub-dictionaries carry their own
-        // state/pid/exit-code and must not spoof the job's.
-        let indent = raw.len() - raw.trim_start_matches(['\t', ' ']).len();
+        // Only top-level properties (exactly one tab, or up to 4
+        // spaces, never mixed): nested sub-dictionaries carry
+        // their own state/pid/exit-code and must not spoof the
+        // job's. Tab-plus-spaces is a nested indent, not top-level.
         let tabs = raw.chars().take_while(|c| *c == '\t').count();
-        if tabs > 1 || (tabs == 0 && indent > 4) {
+        let after_tabs = &raw[tabs..];
+        let spaces = after_tabs.chars().take_while(|c| *c == ' ').count();
+        // Column-zero lines are outside the job dictionary: a
+        // spoofed `pid = 999` before the real block must not win.
+        if tabs > 1 || (tabs == 1 && spaces > 0) || (tabs == 0 && (spaces == 0 || spaces > 4)) {
             continue;
         }
-        let line = raw.trim();
-        let Some((key, value)) = line.split_once('=') else {
+        let rest = &raw[tabs + spaces..];
+        // Exact `key = value` shape (proof147): no trim repair.
+        // A known key in a malformed shape (`pid\t= 412`,
+        // `pid =412`, padded value) claims the key and mints
+        // nothing; a longer key (`program arguments = {`) is a
+        // different property and claims nothing.
+        let mut matched: Option<(&str, &str)> = None;
+        for key in ["state", "program", "pid", "last exit code"] {
+            let Some(after) = rest.strip_prefix(key) else {
+                continue;
+            };
+            if after.is_empty()
+                || after.starts_with('=')
+                || after.starts_with(" =")
+                || after.starts_with("\t=")
+            {
+                matched = Some((key, after));
+                break;
+            }
+        }
+        let Some((key, after)) = matched else {
             continue;
         };
-        let value = value.trim().trim_end_matches(';').trim();
-        match key.trim() {
-            "state" if out.state.is_empty() => out.state = crate::bundle::sanitize_text(value, 64),
-            "program" if out.program.is_empty() => {
-                out.program = crate::bundle::sanitize_text(value, 1024)
+        if !seen.insert(key) {
+            continue;
+        }
+        let value: &str = if after == " =" {
+            ""
+        } else if let Some(v) = after.strip_prefix(" = ") {
+            // No edge whitespace, no tab/CR inside the value.
+            if v.is_empty()
+                || v.starts_with(char::is_whitespace)
+                || v.ends_with(char::is_whitespace)
+                || v.contains(['\t', '\r'])
+            {
+                ""
+            } else {
+                v
             }
-            "pid" if out.pid.is_none() => out.pid = value.parse::<u32>().ok().filter(|p| *p != 0),
-            "last exit code" if out.last_exit_code.is_none() => {
-                out.last_exit_code = value.parse().ok()
+        } else {
+            ""
+        };
+        // One trailing ';' directly against the value is
+        // tolerated; ';;' or a space before ';' is not
+        // launchctl's spelling and mints nothing.
+        let value = if let Some(inner) = value.strip_suffix(';') {
+            if inner.is_empty() || inner.ends_with(';') || inner.ends_with(char::is_whitespace) {
+                ""
+            } else {
+                inner
+            }
+        } else {
+            value
+        };
+        // Canonical pid: digits only, no sign/leading zeros.
+        let canonical_u32 = |v: &str| -> Option<u32> {
+            if v.is_empty()
+                || v.len() > 10
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>().ok().filter(|p| *p != 0)
+        };
+        // Identity judged whole: format/control chars refuse the
+        // value instead of sanitizing `run\u{200b}ning` into a
+        // running verdict.
+        let identity = |v: &str, cap: usize| -> String {
+            if v.chars()
+                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+            {
+                String::new()
+            } else {
+                crate::bundle::sanitize_text(v, cap)
+            }
+        };
+        match key {
+            "state" => out.state = identity(value, 64),
+            "program" => out.program = identity(value, 1024),
+            "pid" => out.pid = canonical_u32(value),
+            "last exit code" => {
+                out.last_exit_code = if value == "0"
+                    || (value
+                        .strip_prefix('-')
+                        .unwrap_or(value)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        && !value.is_empty()
+                        && value != "-"
+                        && !value.starts_with('+')
+                        && !value.strip_prefix('-').unwrap_or(value).starts_with('0'))
+                {
+                    value.parse().ok()
+                } else {
+                    None
+                }
             }
             _ => {}
         }
@@ -214,6 +404,11 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     .map_err(|e| format!("could not run {program}: {e}"))?;
     if out.timed_out {
         return Err(format!("{program} timed out after 15s"));
+    }
+    if out.truncated {
+        return Err(format!(
+            "{program} output exceeded the capture cap; refusing a partial listing"
+        ));
     }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -937,5 +1132,176 @@ system/com.apple.sshd = {
         assert_eq!(launchd_state(&p.state), ServiceState::Running);
         assert_eq!(launchd_state("not running"), ServiceState::Stopped);
         assert_eq!(launchd_state("waiting"), ServiceState::Starting);
+    }
+    #[test]
+    fn proof16_sc_conflicts_and_launchctl_malformed_first() {
+        // Code/label disagreement or a bare lookalike label: Unknown.
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 2 DISABLED\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 4 AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : evil AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 02 AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 2 AUTO_START\n").startup,
+            Startup::Automatic
+        );
+        // A second DEPENDENCIES block must not append spoofed deps.
+        let cfg = parse_sc_qc(
+            "DEPENDENCIES : RPCSS\n : HTTP\nDISPLAY_NAME : X\nDEPENDENCIES : EVIL\n : ALSOEVIL\n",
+        );
+        assert_eq!(
+            cfg.dependencies,
+            vec!["RPCSS".to_string(), "HTTP".to_string()]
+        );
+        // Malformed/empty first launchctl values block later spoofs;
+        // tab+spaces is nested, not top-level.
+        let p = parse_launchctl_print("system/x = {\n\tpid = garbage\n\tpid = 412\n\tstate =\n\tstate = running\n\tprogram =\n\tprogram = /bin/evil\n\tlast exit code = nope\n\tlast exit code = 0\n}\n");
+        assert_eq!(p.pid, None, "{p:?}");
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        assert_eq!(p.last_exit_code, None);
+        let p = parse_launchctl_print(
+            "system/x = {\n\t        state = running\n\t        pid = 412\n}\n",
+        );
+        assert_eq!(p.state, "", "nested indent spoof: {p:?}");
+        assert_eq!(p.pid, None);
+        let p = parse_launchctl_print("system/x = {\n\tpid = +412\n}\n");
+        assert_eq!(p.pid, None);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_launchctl_print_column_zero_not_top_level() {
+        let p = parse_launchctl_print(
+            "pid = 999\nstate = running\nsystem/com.example = {\n\tstate = waiting\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "waiting");
+    }
+
+    #[test]
+    fn proof49_sc_qc_dependencies_validated_and_split() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: A\n        DEPENDENCIES       : RPCSS ../../evil AFD\n                             : ../evil\n                             : SENS\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS", "AFD", "SENS"]);
+        assert_eq!(cfg.startup, Startup::Automatic);
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_launchctl_doubled_semicolon_not_canonical() {
+        // One trailing ';' is tolerated; ';;' is not launchctl's
+        // spelling and must not mint a pid/state/program verdict.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running;;\n\tprogram = /usr/sbin/sshd;;\n\tpid = 412;;\n\tlast exit code = 0;;\n}\n",
+        );
+        assert_eq!(p.pid, None);
+        assert_eq!(p.last_exit_code, None);
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        let p =
+            parse_launchctl_print("system/com.example = {\n\tstate = running;\n\tpid = 412;\n}\n");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "running");
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_sc_exact_key_separator_and_identity() {
+        // NBSP/tab-padded keys do not claim ahead of the real line.
+        let cfg = parse_sc_qc(
+            "\u{a0}START_TYPE : 4   DISABLED\n\tSTART_TYPE : 4   DISABLED\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.startup, Startup::Automatic);
+        // NBSP/tab between code and label is not sc.exe spacing
+        // (multiple ASCII spaces are, and stay valid).
+        assert_eq!(
+            parse_sc_qc("        START_TYPE         : 2\u{a0}AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("        START_TYPE         : 2\tAUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("        START_TYPE         : 2   AUTO_START\n").startup,
+            Startup::Automatic
+        );
+        // NBSP-joined dependencies mint nothing; a tab-indented
+        // continuation line is not a dependency continuation.
+        let cfg = parse_sc_qc(
+            "        DEPENDENCIES       : RPCSS\u{a0}HTTP\n                             : SENS\n\t: EVIL\n                             : ALSOEVIL\n",
+        );
+        // The tab line is not a continuation and ends the block:
+        // a later space continuation is not appended either.
+        assert_eq!(cfg.dependencies, vec!["SENS".to_string()]);
+        // Format-spoofed account/binary identity is refused, not
+        // sanitized into a clean LocalSystem / path.
+        let cfg = parse_sc_qc(
+            "        SERVICE_START_NAME : Local\u{200b}System\n        BINARY_PATH_NAME   : C:\\Win\u{200b}dows\\svc.exe\n        DISPLAY_NAME       : Print Spooler\n",
+        );
+        assert_eq!(cfg.account, "");
+        assert_eq!(cfg.binary_path, "");
+        assert_eq!(cfg.display_name, "Print Spooler");
+    }
+
+    #[test]
+    fn proof147_launchctl_exact_shape_and_identity() {
+        // Format-spoofed state/program must not sanitize into a
+        // running verdict / clean program path.
+        let p = parse_launchctl_print(
+            "system/x = {\n\tstate = run\u{200b}ning\n\tprogram = /usr/\u{200b}sbin/sshd\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        assert_eq!(p.pid, Some(412));
+        // Exact `key = value` shape: padded value, tab before `=`,
+        // missing space after `=`, and space before `;` mint
+        // nothing and claim the key against later spoofs.
+        for bad in [
+            "system/x = {\n\tpid = 412 \n\tpid = 999\n}\n",
+            "system/x = {\n\tpid\t= 412\n\tpid = 999\n}\n",
+            "system/x = {\n\tpid =412\n\tpid = 999\n}\n",
+            "system/x = {\n\tpid = 412 ;\n\tpid = 999\n}\n",
+            "system/x = {\n\tpid = 412; \n\tpid = 999\n}\n",
+            "system/x = {\n\tstate = running \n\tstate = exited\n}\n",
+        ] {
+            let p = parse_launchctl_print(bad);
+            assert_eq!(p.pid, None, "{bad:?} -> {p:?}");
+            assert_eq!(p.state, "", "{bad:?} -> {p:?}");
+        }
+        // Clean pins, incl. one tolerated trailing ';' and a
+        // program path containing spaces.
+        let p = parse_launchctl_print(
+            "system/x = {\n\tstate = running;\n\tprogram = /Applications/My App/run\n\tpid = 412;\n\tlast exit code = 0\n}\n",
+        );
+        assert_eq!(p.state, "running");
+        assert_eq!(p.program, "/Applications/My App/run");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.last_exit_code, Some(0));
     }
 }

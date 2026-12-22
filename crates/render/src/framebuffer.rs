@@ -82,7 +82,12 @@ impl Framebuffer {
 
     /// Return the glass snapshot buffer for reuse next panel/frame.
     pub fn put_glass_scratch(&mut self, scratch: Vec<Color>) {
-        if scratch.capacity() > self.glass_scratch.capacity() {
+        // Retention is bounded by the canvas: a scratch grown
+        // for an oversized/offscreen region must not pin that
+        // allocation for the framebuffer's whole lifetime.
+        let cap =
+            (u64::from(self.width) * u64::from(self.height)).min(MAX_FRAMEBUFFER_PIXELS) as usize;
+        if scratch.capacity() <= cap && scratch.capacity() > self.glass_scratch.capacity() {
             self.glass_scratch = scratch;
         }
     }
@@ -108,11 +113,26 @@ impl Framebuffer {
         &mut self.pixels
     }
 
-    /// Resize, discarding previous contents.
+    /// Resize, discarding previous contents. The pixel
+    /// allocation is reused when its capacity already fits
+    /// (resize drags and swap-with-previous-frame loops then
+    /// allocate nothing); contents are zeroed either way.
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
-        self.pixels = alloc_pixels(width, height);
+        let count = u64::from(width) * u64::from(height);
+        if count == 0 || count > MAX_FRAMEBUFFER_PIXELS {
+            self.pixels = Vec::new();
+        } else if self.pixels.capacity() >= count as usize {
+            self.pixels.clear();
+            self.pixels.resize(count as usize, 0);
+        } else {
+            self.pixels = alloc_pixels(width, height);
+        }
+        let cap = (u64::from(width) * u64::from(height)).min(MAX_FRAMEBUFFER_PIXELS) as usize;
+        if self.glass_scratch.capacity() > cap {
+            self.glass_scratch = Vec::new();
+        }
     }
 
     /// Fill every pixel with a color (no blending).
@@ -182,15 +202,45 @@ impl Framebuffer {
     /// Alpha-blend a horizontal span (coverage-scaled color),
     /// clipped. The translucent counterpart of [`Self::fill_span`].
     pub fn blend_span(&mut self, y: i32, x0: i32, x1: i32, color: Color) {
-        if color.a == 0 {
+        if color.a == 0 || y < 0 || y >= self.height as i32 {
             return;
         }
         if color.a == 255 {
             self.fill_span(y, x0, x1, color);
             return;
         }
-        for x in x0.max(0)..x1.min(self.width as i32) {
-            self.set_pixel(x, y, color);
+        let x0 = x0.max(0);
+        let x1 = x1.min(self.width as i32);
+        if x1 <= x0 {
+            return;
+        }
+        let row = y as usize * self.width as usize;
+        let (a, b) = (row + x0 as usize, row + x1 as usize);
+        if b > self.pixels.len() {
+            return;
+        }
+        // Integer source-over for the common opaque backdrop:
+        // (s*a + d*(255-a)) / 255 rounded, which is exactly the
+        // float `blend_over` result when dst alpha is 255 (the
+        // rational value is never within float error of a .5
+        // boundary). Non-opaque pixels keep the exact float path.
+        let sa = u32::from(color.a);
+        let inv = 255 - sa;
+        let (sr, sg, sb) = (
+            u32::from(color.r) * sa,
+            u32::from(color.g) * sa,
+            u32::from(color.b) * sa,
+        );
+        for px in &mut self.pixels[a..b] {
+            let dst = *px;
+            if dst >> 24 == 0xff {
+                let r = (sr + ((dst >> 16) & 0xff) * inv + 127) / 255;
+                let g = (sg + ((dst >> 8) & 0xff) * inv + 127) / 255;
+                let bl = (sb + (dst & 0xff) * inv + 127) / 255;
+                *px = 0xff00_0000 | (r << 16) | (g << 8) | bl;
+            } else {
+                *px = color.blend_over(Color::from_argb_u32(dst)).to_argb_u32();
+            }
         }
     }
 
@@ -219,19 +269,24 @@ impl Framebuffer {
         if self.is_empty() || src.is_empty() {
             return;
         }
-        for sy in 0..src.height as i32 {
-            let ty = dy.saturating_add(sy);
-            if ty < 0 || ty >= self.height as i32 {
-                continue;
-            }
-            for sx in 0..src.width as i32 {
-                let tx = dx.saturating_add(sx);
-                if tx < 0 || tx >= self.width as i32 {
-                    continue;
-                }
-                if let (Some(si), Some(ti)) = (src.index(sx, sy), self.index(tx, ty)) {
-                    self.pixels[ti] = src.pixels[si];
-                }
+        // Row-slice copies of the clipped intersection (the
+        // per-pixel form made cached-background blits and
+        // thumbnail copies needlessly slow).
+        let sx0 = dx.saturating_neg().max(0);
+        let sy0 = dy.saturating_neg().max(0);
+        let dx0 = dx.max(0);
+        let dy0 = dy.max(0);
+        let copy_w = (src.width as i32 - sx0).min(self.width as i32 - dx0);
+        let copy_h = (src.height as i32 - sy0).min(self.height as i32 - dy0);
+        if copy_w <= 0 || copy_h <= 0 {
+            return;
+        }
+        for row in 0..copy_h {
+            let s_row = (sy0 + row) as usize * src.width as usize + sx0 as usize;
+            let d_row = (dy0 + row) as usize * self.width as usize + dx0 as usize;
+            let n = copy_w as usize;
+            if s_row + n <= src.pixels.len() && d_row + n <= self.pixels.len() {
+                self.pixels[d_row..d_row + n].copy_from_slice(&src.pixels[s_row..s_row + n]);
             }
         }
     }
@@ -327,5 +382,22 @@ mod tests {
         fb.blit_from(&src, -1, -1);
         assert_eq!(fb.get_pixel(0, 0), Color::rgb(0, 255, 0));
         assert_eq!(fb.byte_len(), 6 * 4 * 4);
+    }
+    #[test]
+    fn proof63_glass_scratch_retention_bounded_by_canvas() {
+        let mut fb = Framebuffer::new(4, 3);
+        let mut big = Vec::with_capacity(100_000);
+        big.resize(100_000, Color::BLACK);
+        fb.put_glass_scratch(big);
+        assert!(
+            fb.glass_scratch_capacity() <= 12,
+            "cap {}",
+            fb.glass_scratch_capacity()
+        );
+        // A scratch that fits the canvas is still retained for reuse.
+        let mut fits = Vec::with_capacity(12);
+        fits.resize(12, Color::BLACK);
+        fb.put_glass_scratch(fits);
+        assert_eq!(fb.glass_scratch_capacity(), 12);
     }
 }

@@ -14,7 +14,7 @@
 //! excluded-and-uncounted in every path here.
 //! Hostile-input caps + checked arithmetic; no panics.
 
-use crate::model::{Entry, History};
+use crate::model::{looks_sensitive, Entry, History};
 use std::collections::HashMap;
 
 /// Query byte cap.
@@ -319,12 +319,24 @@ fn query_terms(query: &str) -> Result<Vec<String>, String> {
             query.len()
         ));
     }
+    // A sensitive query is refused, never echoed back in
+    // unmatched terms or suggestions (as in query and
+    // ranksearch).
+    if looks_sensitive(query) {
+        return Err("sensitive query is refused".into());
+    }
     let terms: Vec<String> = query
         .split_whitespace()
-        .take(MAX_FUZZY_TERMS)
         .map(|t| t.to_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    // Refuse overlong queries rather than silently
+    // dropping terms: AND semantics would widen and a
+    // hit could be reported for a query that was never
+    // actually run.
+    if terms.len() > MAX_FUZZY_TERMS {
+        return Err(format!("query has more than {MAX_FUZZY_TERMS} terms"));
+    }
     if terms.is_empty() {
         return Err("query has no terms".into());
     }

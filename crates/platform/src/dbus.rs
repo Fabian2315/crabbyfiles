@@ -350,11 +350,17 @@ pub fn validate_bus_name(name: &str) -> Result<()> {
     }
     if let Some(rest) = name.strip_prefix(':') {
         let mut parts = rest.split('.');
+        // Canonical unique name: no leading zeros (`:01.042` is
+        // not a spelling a bus assigns; accepting it lets
+        // garbled evidence read as a real peer identity). A
+        // zero part is real (`:1.0` is the first connection).
+        let canon = |s: &str| {
+            !s.is_empty()
+                && (s == "0" || !s.starts_with('0'))
+                && s.bytes().all(|c| c.is_ascii_digit())
+        };
         let ok = matches!((parts.next(), parts.next(), parts.next()),
-            (Some(a), Some(b), None)
-            if !a.is_empty() && !b.is_empty()
-                && a.bytes().all(|c| c.is_ascii_digit())
-                && b.bytes().all(|c| c.is_ascii_digit()));
+            (Some(a), Some(b), None) if canon(a) && canon(b));
         return if ok {
             Ok(())
         } else {
@@ -367,6 +373,7 @@ pub fn validate_bus_name(name: &str) -> Result<()> {
     for elem in name.split('.') {
         if elem.is_empty()
             || elem.as_bytes()[0].is_ascii_digit()
+            || elem.as_bytes()[0] == b'-'
             || !elem
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -1473,26 +1480,50 @@ pub fn parse_auth_reply(line: &[u8]) -> Result<AuthReply> {
                 .ok_or_else(|| Error::InvalidAuth("OK without a valid GUID".into()))?;
             AuthReply::Ok(guid.to_string())
         }
-        "REJECTED" => AuthReply::Rejected(
-            rest.map(|r| {
-                r.split(' ')
-                    .filter(|m| {
-                        !m.is_empty()
-                            && m.len() <= 64
-                            && m.bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                    })
-                    .take(32)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        ),
+        "REJECTED" => {
+            // Every listed mechanism must be well-formed; silently
+            // filtering junk would report a false mechanism set.
+            let mut mechanisms = Vec::new();
+            if let Some(r) = rest {
+                for m in r.split(' ') {
+                    if m.is_empty()
+                        || m.len() > 64
+                        || mechanisms.len() >= 32
+                        || !m
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        return Err(Error::InvalidAuth("malformed mechanism in REJECTED".into()));
+                    }
+                    if mechanisms.iter().any(|seen| seen == m) {
+                        return Err(Error::InvalidAuth("duplicate mechanism in REJECTED".into()));
+                    }
+                    mechanisms.push(m.to_string());
+                }
+            }
+            AuthReply::Rejected(mechanisms)
+        }
         "DATA" => AuthReply::Data(match rest {
+            // Bare DATA is the canonical empty challenge;
+            // "DATA " (empty hex) is a second spelling.
+            Some("") => return Err(Error::InvalidAuth("empty DATA hex".into())),
             Some(hex) => hex_decode(hex)?,
             None => Vec::new(),
         }),
-        "ERROR" => AuthReply::Error(rest.unwrap_or_default().to_string()),
+        "ERROR" => {
+            // Error text reaches logs/UI: no format/bidi spoofing
+            // chars, and no padded/empty second spellings.
+            let text = rest.unwrap_or_default();
+            if rest == Some("")
+                || text != text.trim()
+                || text
+                    .chars()
+                    .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+            {
+                return Err(Error::InvalidAuth("malformed ERROR text".into()));
+            }
+            AuthReply::Error(text.to_string())
+        }
         "AGREE_UNIX_FD" if rest.is_none() => AuthReply::AgreeUnixFd,
         _ => return Err(Error::InvalidAuth("unknown auth reply".into())),
     })
@@ -2014,5 +2045,58 @@ mod tests {
         body.extend_from_slice(&(2_000_000u32).to_le_bytes());
         body.resize(4 + 2_000_000, 7);
         assert!(decode_values("ay", &body, Endian::Little).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_auth_rejected_invalid_mechanism_refused() {
+        assert!(parse_auth_reply(b"REJECTED EXTERNAL bogus-mech").is_err());
+        assert!(parse_auth_reply(b"REJECTED EXTERNAL  ").is_err());
+        assert_eq!(
+            parse_auth_reply(b"REJECTED EXTERNAL DBUS_COOKIE_SHA1").unwrap(),
+            AuthReply::Rejected(vec!["EXTERNAL".into(), "DBUS_COOKIE_SHA1".into()])
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_bus_name_canonical() {
+        assert!(validate_bus_name(":1.42").is_ok());
+        assert!(validate_bus_name(":01.42").is_err());
+        assert!(validate_bus_name(":1.042").is_err());
+        assert!(validate_bus_name(":1.0").is_ok());
+        assert!(validate_bus_name("org.-example.App").is_err());
+        assert!(validate_bus_name("org.example.App-1").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_auth_reply_canonical() {
+        // Format/bidi chars in ERROR text are log-spoofing payload.
+        assert!(parse_auth_reply("ERROR bad\u{202e}text\r\n".as_bytes()).is_err());
+        assert!(parse_auth_reply(b"ERROR \r\n").is_err());
+        assert!(parse_auth_reply(b"ERROR  padded\r\n").is_err());
+        assert!(parse_auth_reply(b"ERROR padded \r\n").is_err());
+        // Duplicate mechanisms fabricate a larger mechanism set.
+        assert!(parse_auth_reply(b"REJECTED EXTERNAL EXTERNAL\r\n").is_err());
+        // Bare DATA is the canonical empty challenge; DATA+space is not.
+        assert!(parse_auth_reply(b"DATA \r\n").is_err());
+        assert_eq!(
+            parse_auth_reply(b"DATA\r\n").unwrap(),
+            AuthReply::Data(vec![])
+        );
+        assert_eq!(
+            parse_auth_reply(b"ERROR Authentication failed\r\n").unwrap(),
+            AuthReply::Error("Authentication failed".into())
+        );
     }
 }

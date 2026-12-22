@@ -61,15 +61,17 @@ pub enum Id {
 
 impl Id {
     pub fn parse(text: &str) -> Option<Self> {
-        let (kind, digits) = text.split_at(1.min(text.len()));
-        if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        // Byte-wise: split_at(1) panicked on a multi-byte
+        // first char from a hostile control line (proof4).
+        let (kind, digits) = text.as_bytes().split_first()?;
+        if digits.is_empty() || digits.len() > 10 || !digits.iter().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let n: u32 = digits.parse().ok()?;
+        let n: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
         match kind {
-            "%" => Some(Id::Pane(n)),
-            "@" => Some(Id::Window(n)),
-            "$" => Some(Id::Session(n)),
+            b'%' => Some(Id::Pane(n)),
+            b'@' => Some(Id::Window(n)),
+            b'$' => Some(Id::Session(n)),
             _ => None,
         }
     }
@@ -217,7 +219,7 @@ impl Notification {
 
 fn clean_name(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_NAME_CHARS)
         .collect()
 }

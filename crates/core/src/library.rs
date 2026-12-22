@@ -707,6 +707,94 @@ impl LibraryStore {
         self.collections.iter().find(|c| c.name == name)
     }
 
+    /// Rename the collection at `index`. Refuses (false, nothing
+    /// changed) on an out-of-range index, an empty/whitespace
+    /// name, or a name another collection already carries
+    /// (case-insensitive: sidebar rows must stay unambiguous).
+    /// Renaming to its own name (any case) is allowed.
+    pub fn rename_collection(&mut self, index: usize, new_name: &str) -> bool {
+        let new_name = new_name.trim();
+        if new_name.is_empty() || index >= self.collections.len() {
+            return false;
+        }
+        if self
+            .collections
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != index && c.name.eq_ignore_ascii_case(new_name))
+        {
+            return false;
+        }
+        self.collections[index].name = new_name.to_string();
+        true
+    }
+
+    /// Replace the query (and optionally roots) of the
+    /// collection at `index`. Empty queries refuse: a saved
+    /// search with no query would match the whole index.
+    pub fn update_collection(
+        &mut self,
+        index: usize,
+        query: &str,
+        roots: Option<Vec<PathBuf>>,
+    ) -> bool {
+        let query = query.trim();
+        if query.is_empty() || index >= self.collections.len() {
+            return false;
+        }
+        self.collections[index].query = query.to_string();
+        if let Some(roots) = roots {
+            self.collections[index].roots = roots;
+        }
+        true
+    }
+
+    /// Duplicate the collection at `index` directly below it,
+    /// named `"<name> copy"`, then `"<name> copy 2"`, ... until
+    /// unique. Returns the new index.
+    pub fn duplicate_collection(&mut self, index: usize) -> Option<usize> {
+        let source = self.collections.get(index)?.clone();
+        let mut name = format!("{} copy", source.name);
+        let mut n = 2usize;
+        while self
+            .collections
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&name))
+        {
+            name = format!("{} copy {n}", source.name);
+            n += 1;
+        }
+        let mut copy = source;
+        copy.name = name;
+        self.collections.insert(index + 1, copy);
+        Some(index + 1)
+    }
+
+    /// Move the collection at `index` one step (`delta` -1/+1)
+    /// in sidebar order. Returns the new index, or `None` at
+    /// the edge / out of range (nothing changed).
+    pub fn move_collection(&mut self, index: usize, delta: isize) -> Option<usize> {
+        if index >= self.collections.len() {
+            return None;
+        }
+        let target = index.checked_add_signed(delta)?;
+        if target >= self.collections.len() {
+            return None;
+        }
+        self.collections.swap(index, target);
+        Some(target)
+    }
+
+    /// Remove the collection at `index`, returning it so the
+    /// caller can report/undo. Name-based removal stays for
+    /// the sidebar shortcut.
+    pub fn remove_collection_at(&mut self, index: usize) -> Option<Collection> {
+        if index >= self.collections.len() {
+            return None;
+        }
+        Some(self.collections.remove(index))
+    }
+
     // -- persistence ----------------------------------------------------------
 
     pub fn serialize(&self) -> String {
@@ -2440,5 +2528,44 @@ mod tests {
             .collect();
         assert_eq!(names, ["session.toml"]);
         assert_eq!(Session::load(&path).unwrap().tabs.len(), 1);
+    }
+
+    #[test]
+    fn collection_management_rename_update_duplicate_move_remove() {
+        let mut store = LibraryStore::new();
+        store.upsert_collection(Collection::new(
+            "Reports",
+            "ext:pdf",
+            vec![PathBuf::from("/docs")],
+        ));
+        store.upsert_collection(Collection::new("Photos", "ext:jpg", Vec::new()));
+        // Rename: empty and duplicate (case-insensitive) refuse.
+        assert!(!store.rename_collection(0, "  "));
+        assert!(!store.rename_collection(0, "photos"));
+        assert!(!store.rename_collection(9, "X"));
+        assert!(store.rename_collection(0, "Quarterly reports"));
+        assert_eq!(store.collections[0].name, "Quarterly reports");
+        // Update query; empty refuses and changes nothing.
+        assert!(!store.update_collection(0, " ", None));
+        assert!(store.update_collection(0, "ext:pdf size:>1mb", None));
+        assert_eq!(store.collections[0].query, "ext:pdf size:>1mb");
+        assert_eq!(store.collections[0].roots, [PathBuf::from("/docs")]);
+        // Duplicate lands below with a unique copy name.
+        assert_eq!(store.duplicate_collection(0), Some(1));
+        assert_eq!(store.collections[1].name, "Quarterly reports copy");
+        assert_eq!(store.duplicate_collection(0), Some(1));
+        assert_eq!(store.collections[1].name, "Quarterly reports copy 2");
+        assert_eq!(store.duplicate_collection(99), None);
+        // Move swaps in sidebar order; edges refuse.
+        assert_eq!(store.move_collection(0, -1), None);
+        assert_eq!(store.move_collection(0, 1), Some(1));
+        assert_eq!(store.collections[1].name, "Quarterly reports");
+        assert_eq!(store.move_collection(99, 1), None);
+        // Remove returns the collection; round-trips through parse.
+        let removed = store.remove_collection_at(1).unwrap();
+        assert_eq!(removed.name, "Quarterly reports");
+        assert_eq!(store.remove_collection_at(99), None);
+        let back = LibraryStore::parse(&store.serialize());
+        assert_eq!(back.collections, store.collections);
     }
 }

@@ -400,8 +400,15 @@ pub fn parse_search_query(query: &str) -> Res<SearchQuery> {
     let bytes = query.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-            i += 1;
+        // Char-wise whitespace: casting a UTF-8 continuation
+        // byte to char misreads e.g. 0xA0 as NBSP and stops
+        // mid-char, panicking the slice below.
+        while i < bytes.len() {
+            let c = query[i..].chars().next().unwrap_or('\0');
+            if !c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
         }
         if i >= bytes.len() {
             break;
@@ -447,8 +454,12 @@ pub fn parse_search_query(query: &str) -> Res<SearchQuery> {
             i = end + 1;
         } else {
             let start = i;
-            while i < bytes.len() && !(bytes[i] as char).is_whitespace() {
-                i += 1;
+            while i < bytes.len() {
+                let c = query[i..].chars().next().unwrap_or('\0');
+                if c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
             }
             reject_if(i == start, "empty clause in query")?;
             let word = &query[start..i];
@@ -1819,17 +1830,29 @@ pub fn split_sentences21(text: &str) -> Res<Vec<Sentence21>> {
                     continue;
                 }
                 // Abbreviation / initial check: word before '.'.
-                let mut word = String::new();
+                // Only the longest abbreviation (6 chars) or a
+                // single initial can match, so scan back a
+                // bounded window: an unbounded walk (with
+                // insert(0)) is quadratic/cubic on dotted floods.
+                let mut rev: Vec<char> = Vec::new();
                 let mut j = i;
-                while j > 0 {
+                while j > 0 && rev.len() < 16 {
                     let pc = chars[j - 1].1;
                     if pc.is_alphabetic() || pc == '.' {
-                        word.insert(0, pc.to_ascii_lowercase());
+                        rev.push(pc.to_ascii_lowercase());
                         j -= 1;
                     } else {
                         break;
                     }
                 }
+                let truncated = j > 0
+                    && rev.len() == 16
+                    && (chars[j - 1].1.is_alphabetic() || chars[j - 1].1 == '.');
+                let word: String = if truncated {
+                    String::new()
+                } else {
+                    rev.iter().rev().collect()
+                };
                 let word = word.trim_end_matches('.');
                 if SENTENCE_ABBREVIATIONS.contains(&word)
                     || (word.chars().count() == 1 && word.chars().all(|c| c.is_alphabetic()))
@@ -3717,5 +3740,24 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score.is_finite());
+    }
+    #[test]
+    fn proof7b_query_and_sentence_hostile() {
+        // NBSP / NEL continuation bytes must not be read as
+        // whitespace mid-char.
+        for q in ["a\u{a0}b", "Å\u{85}b", "\u{a0}", "title:a\u{a0}b"] {
+            let _ = parse_search_query(q);
+        }
+        assert!(parse_search_query("rust editor").is_ok());
+        // Abbreviation scan must stay bounded on dotted floods.
+        let text = "a.".repeat(100_000);
+        let s = split_sentences21(&text).unwrap();
+        assert!(!s.is_empty());
+        assert_eq!(
+            split_sentences21("Dr. Smith left. He stayed.")
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

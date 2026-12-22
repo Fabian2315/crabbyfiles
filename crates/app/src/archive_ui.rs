@@ -76,7 +76,9 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const ARCHIVE_SUFFIXES: &[&str] = &[
     ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tgz", ".txz", ".tbz2", ".tzst",
     ".zip", ".tar", ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".lz4", ".cab", ".iso", ".deb",
-    ".cpio", ".ar", ".rpm",
+    // Container formats core lists/extracts (ar/cpio/ISO 9660):
+    // .deb is an ar archive, .a a static library.
+    ".cpio", ".ar", ".rpm", ".a",
 ];
 
 /// Does this file name look like an archive we can browse? (Magic
@@ -2879,6 +2881,11 @@ mod tests {
         assert!(is_archive_name("a.tgz"));
         assert!(is_archive_name("a.7z"));
         assert!(is_archive_name("a.zst"));
+        assert!(is_archive_name("disc.iso"));
+        assert!(is_archive_name("initrd.cpio"));
+        assert!(is_archive_name("pkg.deb"));
+        assert!(is_archive_name("libfoo.a"));
+        assert_eq!(archive_stem("disc.iso"), "disc");
         assert!(!is_archive_name("a.txt"));
         assert!(!is_archive_name("zip"));
         assert_eq!(archive_stem("photos.tar.gz"), "photos");

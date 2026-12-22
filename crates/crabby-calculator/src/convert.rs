@@ -2512,4 +2512,144 @@ mod tests {
         assert!(power_ratio_to_db(0.0).is_none());
         assert!(hydrogen_to_ph(-1.0).is_none());
     }
+
+    // ---- #768 numeric correctness corpus for conversions.
+    // References are exact rational arithmetic in Python
+    // `decimal` (prec 50) from the unit definitions (1 rpm =
+    // 1/60 Hz, T_F = T_C*9/5 + 32, 1 mi = 1609.344 m, 1 nmi =
+    // 1852 m, 1 troy oz = 31.1034768 g, 1 oz = 28.349523125 g,
+    // 1 lb = 0.45359237 kg, 1 pc = 648000/pi au, 1 ly =
+    // 9460730472580800 m), rounded to the nearest f64. A
+    // conversion is a couple of f64 operations, so 4e-16
+    // relative (two ulps) is the tolerance, with no absolute
+    // floor (no reference here is 0).
+
+    fn ref_close(case: &str, got: f64, want: f64, source: &str) {
+        let err = (got - want).abs();
+        assert!(
+            got.is_finite() && err <= 4e-16 * want.abs(),
+            "{case}: got {got:e}, reference {want:e} [{source}], error {err:e}"
+        );
+    }
+
+    #[test]
+    fn reference_corpus_linear_and_frequency() {
+        let cases: &[(&str, f64, &str, &str, f64, &str)] = &[
+            (
+                "Frequency",
+                1.0,
+                "rpm",
+                "Hz",
+                0.016666666666666666,
+                "Decimal(1)/60",
+            ),
+            (
+                "Frequency",
+                7200.0,
+                "rpm",
+                "kHz",
+                0.12,
+                "Decimal(7200)/60/1000",
+            ),
+            (
+                "Frequency",
+                2.45,
+                "GHz",
+                "rpm",
+                147000000000.0,
+                "Decimal('2.45')*10**9*60",
+            ),
+            (
+                "Frequency",
+                33.333,
+                "rpm",
+                "Hz",
+                0.55555,
+                "Decimal('33.333')/60",
+            ),
+            ("Frequency", 1.0, "Hz", "rpm", 60.0, "Decimal(60)"),
+            (
+                "Length",
+                1.0,
+                "nmi",
+                "mi",
+                1.1507794480235425,
+                "Decimal(1852)/Decimal('1609.344')",
+            ),
+            (
+                "Length",
+                1.0,
+                "pc",
+                "ly",
+                3.2615637771674337,
+                "648000/pi*Decimal('149597870700')/Decimal('9460730472580800')",
+            ),
+            (
+                "Mass",
+                1.0,
+                "ozt",
+                "oz",
+                1.0971428571428572,
+                "Decimal('31.1034768')/Decimal('28.349523125')",
+            ),
+            (
+                "Mass",
+                1.0,
+                "long ton",
+                "lb",
+                2240.0,
+                "Decimal('1016.0469088')/Decimal('0.45359237')",
+            ),
+        ];
+        for &(cat, value, from, to, want, source) in cases {
+            let got = convert_named(cat, value, from, to).unwrap();
+            ref_close(&format!("{value} {from} -> {to}"), got, want, source);
+        }
+    }
+
+    #[test]
+    fn reference_corpus_temperature_absolute_and_difference() {
+        let absolute: &[(f64, &str, &str, f64, &str)] = &[
+            (98.6, "°F", "°C", 37.0, "(Decimal('98.6')-32)*5/9"),
+            (-40.0, "°C", "°F", -40.0, "Decimal(-40)*9/5+32"),
+            (0.0, "K", "°F", -459.67, "(0-Decimal('273.15'))*9/5+32"),
+            (300.0, "K", "°R", 540.0, "Decimal(300)*9/5"),
+            (
+                451.0,
+                "°F",
+                "K",
+                505.9277777777778,
+                "(Decimal(451)-32)*5/9+Decimal('273.15')",
+            ),
+            (
+                1000.0,
+                "°R",
+                "°C",
+                282.40555555555557,
+                "Decimal(1000)*5/9-Decimal('273.15')",
+            ),
+        ];
+        for &(value, from, to, want, source) in absolute {
+            let got = convert_named("Temperature", value, from, to).unwrap();
+            ref_close(&format!("{value} {from} -> {to}"), got, want, source);
+        }
+        let difference: &[(f64, &str, &str, f64, &str)] = &[
+            (1.0, "°F", "K", 0.5555555555555556, "Decimal(5)/9"),
+            (100.0, "K", "°F", 180.0, "Decimal(100)*9/5"),
+            (-3.6, "°R", "°C", -2.0, "Decimal('-3.6')*5/9"),
+            (37.0, "°C", "°R", 66.6, "Decimal(37)*9/5"),
+        ];
+        for &(value, from, to, want, source) in difference {
+            let got = convert_temperature_difference(value, from, to).unwrap();
+            ref_close(
+                &format!("difference {value} {from} -> {to}"),
+                got,
+                want,
+                source,
+            );
+        }
+        // Below absolute zero is refused, not converted.
+        assert!(convert_named("Temperature", -459.68, "°F", "K").is_err());
+        assert!(convert_named("Temperature", -0.001, "K", "°C").is_err());
+    }
 }

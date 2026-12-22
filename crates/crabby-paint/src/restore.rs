@@ -279,9 +279,14 @@ fn channels(canvas: &Canvas) -> Option<(usize, usize, [Vec<f32>; 3])> {
     }
     let mut rgb = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
     for (i, &px) in canvas.pixels.iter().enumerate() {
-        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0;
-        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0;
-        rgb[2][i] = (px & 0xff) as f32 / 255.0;
+        // Premultiplied channels: restoration filters spread
+        // energy between neighbours, so stored RGB under
+        // alpha 0 must contribute nothing. `assemble`
+        // unpremultiplies by the template alpha.
+        let a = ((px >> 24) & 0xff) as f32 / 255.0;
+        rgb[0][i] = ((px >> 16) & 0xff) as f32 / 255.0 * a;
+        rgb[1][i] = ((px >> 8) & 0xff) as f32 / 255.0 * a;
+        rgb[2][i] = (px & 0xff) as f32 / 255.0 * a;
     }
     Some((canvas.width as usize, canvas.height as usize, rgb))
 }
@@ -296,7 +301,16 @@ fn assemble(template: &Canvas, rgb: &[Vec<f32>; 3]) -> Canvas {
                 0
             }
         };
-        *px = (*px & 0xff00_0000) | (c(rgb[0][i]) << 16) | (c(rgb[1][i]) << 8) | c(rgb[2][i]);
+        let a = (*px >> 24) & 0xff;
+        if a == 0 {
+            *px = 0;
+        } else {
+            let un = 255.0 / a as f32;
+            *px = (*px & 0xff00_0000)
+                | (c(rgb[0][i] * un) << 16)
+                | (c(rgb[1][i] * un) << 8)
+                | c(rgb[2][i] * un);
+        }
     }
     out
 }

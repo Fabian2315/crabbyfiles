@@ -161,7 +161,11 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let mut out: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control()
+                && !crate::proof3::is_spoof_format(*c)
+                && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .take(MAX_FILENAME_CHARS)
         .collect();
     while out.starts_with('.') || out.starts_with(' ') {

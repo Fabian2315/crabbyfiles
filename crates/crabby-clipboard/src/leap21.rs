@@ -3725,9 +3725,12 @@ mod tests {
             secret_entry(2),
             entry(3, "geo:52.5200,13.4050"),
         ]);
+        // Proof round 4: the Wi-Fi payload carries a `P:`
+        // passphrase, so it is sensitive and excluded from
+        // the census like the flagged secret entry.
         let census = qr_census_history(&h, 16).unwrap();
-        assert_eq!(census.scanned, 2);
-        assert_eq!(census.matched, 2);
+        assert_eq!(census.scanned, 1);
+        assert_eq!(census.matched, 1);
         assert!(census.hits.iter().all(|hit| hit.entry_id != 2));
 
         let h = history(vec![entry(1, "a,b\n1,2\n3,4"), secret_entry(2)]);
@@ -3761,17 +3764,21 @@ mod tests {
 
     #[test]
     fn wifi_payload_shape_without_password() {
-        let report = qr_report_text("WIFI:T:WPA;S:home-net;P:correct horse battery;;").unwrap();
+        // Proof round 4: a Wi-Fi payload with a non-empty
+        // `P:` field is sensitive content and is refused
+        // like any other secret; it is never analysed or
+        // exported. Open payloads still report their shape.
+        assert!(qr_report_text("WIFI:T:WPA;S:home-net;P:correct horse battery;;").is_err());
+        let report = qr_report_text("WIFI:T:WPA;S:home-net;;").unwrap();
         assert_eq!(report.kind, Some(QrPayloadKind::Wifi));
         assert_eq!(report.security.as_deref(), Some("WPA"));
         assert!(report.ssid_present);
-        assert!(report.password_present);
-        assert!(has_finding(
+        assert!(!report.password_present);
+        assert!(!has_finding(
             &report.findings,
             QrFindingKind::PasswordPresent
         ));
         let debug = format!("{report:?}");
-        assert!(!debug.contains("correct horse"));
         assert!(!debug.contains("home-net"));
     }
 
@@ -3779,7 +3786,11 @@ mod tests {
     fn wifi_open_weak_hidden_and_escaped() {
         let open = qr_report_text("WIFI:T:nopass;S:cafe wifi;;").unwrap();
         assert!(has_finding(&open.findings, QrFindingKind::OpenNetwork));
-        let weak = qr_report_text("WIFI:T:WEP;S:old net;P:abcde;H:true;;").unwrap();
+        // A weak-security payload with a passphrase is
+        // sensitive and refused (proof round 4); the
+        // hidden-network shape reports without one.
+        assert!(qr_report_text("WIFI:T:WEP;S:old net;P:abcde;H:true;;").is_err());
+        let weak = qr_report_text("WIFI:T:WEP;S:old net;H:true;;").unwrap();
         assert!(has_finding(&weak.findings, QrFindingKind::WeakSecurity));
         assert!(has_finding(&weak.findings, QrFindingKind::HiddenNetwork));
         // Escaped semicolon inside the SSID must not split.

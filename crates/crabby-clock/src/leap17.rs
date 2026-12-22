@@ -800,10 +800,14 @@ impl Hlc17 {
             match self.logical.checked_add(1) {
                 Some(next) => self.logical = next,
                 None => {
-                    self.physical_ms = self.physical_ms.checked_add(1)?;
-                    if !self.bounded() {
+                    // Validate the candidate before assigning:
+                    // a refused spill must not poison the
+                    // clock into a permanently unbounded state.
+                    let next_physical = self.physical_ms.checked_add(1)?;
+                    if !bounded_unix_ms17(next_physical) {
                         return None;
                     }
+                    self.physical_ms = next_physical;
                     self.logical = 0;
                 }
             }
@@ -831,10 +835,11 @@ impl Hlc17 {
                 self.logical = l;
             }
             None => {
-                self.physical_ms = max_physical.checked_add(1)?;
-                if !self.bounded() {
+                let next_physical = max_physical.checked_add(1)?;
+                if !bounded_unix_ms17(next_physical) {
                     return None;
                 }
+                self.physical_ms = next_physical;
                 self.logical = 0;
             }
         }
@@ -1161,7 +1166,7 @@ pub fn uuid_unix_ms17(bytes: &[u8; 16]) -> Option<i64> {
 /// variant bits, 12-bit `rand_a` (usable as a sub-ms
 /// counter) and 62 bits of caller randomness.
 pub fn uuid_v7_17(unix_ms: i64, rand_a: u16, rand_b: u64) -> Option<[u8; 16]> {
-    if !(0..=(1i64 << 48) - 1).contains(&unix_ms) || rand_a > 0x0fff {
+    if !(0..=(1i64 << 48) - 1).contains(&unix_ms) || rand_a > 0x0fff || rand_b >> 62 != 0 {
         return None;
     }
     let ms = unix_ms as u64;
@@ -1171,7 +1176,7 @@ pub fn uuid_v7_17(unix_ms: i64, rand_a: u16, rand_b: u64) -> Option<[u8; 16]> {
     }
     out[6] = 0x70 | (rand_a >> 8) as u8;
     out[7] = rand_a as u8;
-    let rb = rand_b & 0x3fff_ffff_ffff_ffff;
+    let rb = rand_b;
     out[8] = 0x80 | (rb >> 56) as u8;
     for i in 0..7 {
         out[9 + i] = (rb >> (48 - 8 * i)) as u8;
@@ -1250,14 +1255,11 @@ pub fn uuid_v6_to_v1_17(bytes: &[u8; 16]) -> Option<[u8; 16]> {
 const CROCKFORD17: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 fn crockford_val17(c: u8) -> Option<u8> {
-    // Crockford base32, case-insensitive, with the usual
-    // I/L->1 and O->0 aliases on decode.
+    // ULID alphabet, case-insensitive. I/L/O are not in
+    // it; the Crockford aliases (I/L->1, O->0) would
+    // silently decode a corrupt identifier as a
+    // different valid one.
     let up = c.to_ascii_uppercase();
-    let up = match up {
-        b'I' | b'L' => b'1',
-        b'O' => b'0',
-        _ => up,
-    };
     CROCKFORD17.iter().position(|&x| x == up).map(|p| p as u8)
 }
 
@@ -1835,6 +1837,9 @@ pub fn edtf_parse17(text: &str) -> Option<EdtfDate17> {
         approximate = true;
         body = stripped;
     }
+    if body.ends_with(['?', '~', '%']) {
+        return None; // stacked qualifiers
+    }
     // Extended year: Y-12345 / Y12345 (sign optional).
     if let Some(rest) = body.strip_prefix('Y') {
         let (sign, digits) = match rest.strip_prefix('-') {
@@ -1863,6 +1868,9 @@ pub fn edtf_parse17(text: &str) -> Option<EdtfDate17> {
         return None;
     }
     let year_part = parts[0].trim_end_matches(['?', '~', '%']);
+    if parts[0].len() - year_part.len() > 1 {
+        return None; // stacked component qualifiers
+    }
     if parts[0].len() != year_part.len() {
         uncertain |= parts[0].contains('?') || parts[0].contains('%');
         approximate |= parts[0].contains('~') || parts[0].contains('%');
@@ -2022,6 +2030,9 @@ pub fn edtf_parse_interval17(text: &str) -> Option<EdtfInterval17> {
     };
     let start = parse_end(a)?;
     let end = parse_end(b)?;
+    if start.is_none() && end.is_none() {
+        return None; // open at both ends denotes nothing
+    }
     if let (Some(s), Some(e)) = (start, end) {
         if s.earliest.to_days() > e.latest.to_days() {
             return None; // ends before it starts
@@ -2050,11 +2061,102 @@ pub fn edtf_parse_set17(text: &str) -> Option<(Vec<EdtfDate17>, bool)> {
     if parts.is_empty() || parts.len() > MAX_EDTF_CHOICES17 {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out: Vec<EdtfDate17> = Vec::new();
     for part in parts {
-        out.push(edtf_parse17(part.trim())?);
+        let parsed = edtf_parse17(part.trim())?;
+        if out.contains(&parsed) {
+            return None; // duplicate alternative
+        }
+        out.push(parsed);
     }
     Some((out, one_of))
+}
+
+/// A forged `EdtfDate17` (public fields) must satisfy
+/// the parser's invariants: ordered valid bounds whose
+/// shape matches the precision (a year is Jan 1..Dec 31
+/// of one year or an unspecified-digit span, a month is
+/// one month or a whole year, a day is one day or one
+/// month, a season is exactly its season bounds), and a
+/// season code present exactly for seasons.
+fn edtf_valid17(date: &EdtfDate17) -> bool {
+    if !valid_civil17(date.earliest)
+        || !valid_civil17(date.latest)
+        || date.earliest.to_days() > date.latest.to_days()
+    {
+        return false;
+    }
+    let (e, l) = (date.earliest, date.latest);
+    let month_end = |d: CivilDate| d.day == days_in_month(d.year, d.month);
+    match date.precision {
+        EdtfPrecision17::Year => {
+            date.season.is_none()
+                && (e.month, e.day) == (1, 1)
+                && (l.month, l.day) == (12, 31)
+                && edtf_year_span17(e.year, l.year).is_some()
+        }
+        EdtfPrecision17::Month => {
+            date.season.is_none()
+                && e.day == 1
+                && month_end(l)
+                && ((e.year, e.month) == (l.year, l.month)
+                    || (e.year == l.year && e.month == 1 && l.month == 12))
+        }
+        EdtfPrecision17::Day => {
+            date.season.is_none()
+                && (e == l
+                    || (e.day == 1 && month_end(l) && (e.year, e.month) == (l.year, l.month)))
+        }
+        EdtfPrecision17::Season => {
+            let Some(season) = date.season else {
+                return false;
+            };
+            let bounds = match season {
+                21 => (CivilDate::new(e.year, 3, 1), CivilDate::new(e.year, 5, 31)),
+                22 => (CivilDate::new(e.year, 6, 1), CivilDate::new(e.year, 8, 31)),
+                23 => (CivilDate::new(e.year, 9, 1), CivilDate::new(e.year, 11, 30)),
+                24 => (
+                    CivilDate::new(e.year, 12, 1),
+                    e.year
+                        .checked_add(1)
+                        .and_then(|y| CivilDate::new(y, 2, days_in_month(y, 2))),
+                ),
+                _ => return false,
+            };
+            bounds.0 == Some(e) && bounds.1 == Some(l)
+        }
+    }
+}
+
+/// Unspecified-digit count for a year span: `Some(0)` for
+/// one year, `Some(n)` for an aligned 10^n-year span
+/// (`198X`, `19XX`, ...; negative spans run downward).
+fn edtf_year_span17(first: i64, last: i64) -> Option<u32> {
+    if first == last {
+        return Some(0);
+    }
+    if (first, last) == (0, 9999) || (first, last) == (-9999, 0) {
+        return Some(4); // XXXX / -XXXX
+    }
+    for x_count in 1..=4u32 {
+        let span = 10i64.pow(x_count);
+        // Positive: 1980..=1989. Negative: -1989..=-1980.
+        if last - first == span - 1
+            && (first.rem_euclid(span) == 0 || (last + 1).rem_euclid(span) == 0)
+            && first.signum() == last.signum()
+        {
+            return Some(x_count);
+        }
+    }
+    None
+}
+
+fn edtf_format_year17(year: i64) -> String {
+    if year < 0 {
+        format!("-{:04}", year.unsigned_abs())
+    } else {
+        format!("{year:04}")
+    }
 }
 
 /// Union bound of a set of EDTF dates (earliest of the
@@ -2066,7 +2168,7 @@ pub fn edtf_union_bound17(dates: &[EdtfDate17]) -> Option<(CivilDate, CivilDate)
     let mut earliest = dates[0].earliest;
     let mut latest = dates[0].latest;
     for date in dates {
-        if !valid_civil17(date.earliest) || !valid_civil17(date.latest) {
+        if !edtf_valid17(date) {
             return None;
         }
         if date.earliest.to_days() < earliest.to_days() {
@@ -2083,7 +2185,7 @@ pub fn edtf_union_bound17(dates: &[EdtfDate17]) -> Option<(CivilDate, CivilDate)
 /// Gregorian day? Possible = inside the bounds; definite =
 /// the bounds are that single day.
 pub fn edtf_contains17(date: &EdtfDate17, day: CivilDate) -> Option<(bool, bool)> {
-    if !valid_civil17(day) || !valid_civil17(date.earliest) || !valid_civil17(date.latest) {
+    if !valid_civil17(day) || !edtf_valid17(date) {
         return None;
     }
     let d = day.to_days();
@@ -2093,11 +2195,11 @@ pub fn edtf_contains17(date: &EdtfDate17, day: CivilDate) -> Option<(bool, bool)
 }
 
 /// Render an EDTF date back to canonical text at its
-/// precision (bounds-derived; unspecified-digit forms
-/// render as their bound years — rendering is lossy for
-/// those, parsing is the exact direction).
+/// precision, including the unspecified-digit forms
+/// (`198X`, `1985-XX`, `1985-04-XX`) its bounds denote.
+/// Forged bounds that match no precision are refused.
 pub fn edtf_format17(date: &EdtfDate17) -> Option<String> {
-    if !valid_civil17(date.earliest) || !valid_civil17(date.latest) {
+    if !edtf_valid17(date) {
         return None;
     }
     let qualifier = match (date.uncertain, date.approximate) {
@@ -2106,12 +2208,44 @@ pub fn edtf_format17(date: &EdtfDate17) -> Option<String> {
         (false, true) => "~",
         (false, false) => "",
     };
-    let e = date.earliest;
+    let (e, l) = (date.earliest, date.latest);
     let body = match date.precision {
-        EdtfPrecision17::Year => format!("{:04}", e.year),
-        EdtfPrecision17::Month => format!("{:04}-{:02}", e.year, e.month),
-        EdtfPrecision17::Day => format!("{:04}-{:02}-{:02}", e.year, e.month, e.day),
-        EdtfPrecision17::Season => format!("{:04}-{:02}", e.year, date.season?),
+        EdtfPrecision17::Year => {
+            let x_count = edtf_year_span17(e.year, l.year)?;
+            if x_count == 0 {
+                edtf_format_year17(e.year)
+            } else {
+                // 1980..=1989 renders 198X (and the
+                // negative span -1989..=-1980 as -198X),
+                // not the first year of the span.
+                let anchor = if e.year < 0 { l.year } else { e.year };
+                let digits = format!("{:04}", anchor.unsigned_abs());
+                let keep = 4 - x_count as usize;
+                format!(
+                    "{}{}{}",
+                    if e.year < 0 { "-" } else { "" },
+                    &digits[..keep],
+                    "X".repeat(x_count as usize)
+                )
+            }
+        }
+        EdtfPrecision17::Month => {
+            if e.month == 1 && l.month == 12 && e.year == l.year {
+                format!("{}-XX", edtf_format_year17(e.year))
+            } else {
+                format!("{}-{:02}", edtf_format_year17(e.year), e.month)
+            }
+        }
+        EdtfPrecision17::Day => {
+            if e == l {
+                format!("{}-{:02}-{:02}", edtf_format_year17(e.year), e.month, e.day)
+            } else {
+                format!("{}-{:02}-XX", edtf_format_year17(e.year), e.month)
+            }
+        }
+        EdtfPrecision17::Season => {
+            format!("{}-{:02}", edtf_format_year17(e.year), date.season?)
+        }
     };
     Some(format!("{body}{qualifier}"))
 }

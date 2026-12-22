@@ -128,17 +128,41 @@ fn fold_coord(v: f64, vel: f64, extent: f64) -> (f64, f64) {
 
 /// Per-channel ARGB blend; `t` is clamped to `[0, 1]`.
 fn blend(a: u32, b: u32, t: f64) -> u32 {
+    // Premultiplied interpolation: stored RGB under alpha 0
+    // is invisible and must not lighten the result, and an
+    // alpha-0 result is canonical transparent black.
     let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let (ca, cb) = (((a >> shift) & 0xff) as f64, ((b >> shift) & 0xff) as f64);
-        out |= ((ca + (cb - ca) * t).round() as u32) << shift;
+    let premul = |c: u32| -> [f64; 4] {
+        let alpha = (c >> 24) as f64;
+        [
+            alpha,
+            ((c >> 16) & 0xff) as f64 * alpha / 255.0,
+            ((c >> 8) & 0xff) as f64 * alpha / 255.0,
+            (c & 0xff) as f64 * alpha / 255.0,
+        ]
+    };
+    let (pa, pb) = (premul(a), premul(b));
+    let mut mixed = [0f64; 4];
+    for i in 0..4 {
+        mixed[i] = pa[i] + (pb[i] - pa[i]) * t;
     }
-    out
+    let alpha = mixed[0].round().clamp(0.0, 255.0) as u32;
+    if alpha == 0 {
+        return 0;
+    }
+    let channel = |v: f64| (v * 255.0 / mixed[0]).round().clamp(0.0, 255.0) as u32;
+    (alpha << 24) | (channel(mixed[1]) << 16) | (channel(mixed[2]) << 8) | channel(mixed[3])
 }
 
 /// Final consistency gate for rendered canvases.
-fn finish_canvas(canvas: Canvas) -> Option<Canvas> {
+fn finish_canvas(mut canvas: Canvas) -> Option<Canvas> {
+    // Rendered alpha-0 pixels are canonical transparent
+    // black whatever bg/colour they came from.
+    for px in &mut canvas.pixels {
+        if *px >> 24 == 0 {
+            *px = 0;
+        }
+    }
     (is_consistent_canvas(&canvas) && canvas.pixels.len() <= MAX_LEAP23_AGENTS_PIXELS)
         .then_some(canvas)
 }

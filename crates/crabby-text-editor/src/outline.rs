@@ -849,15 +849,24 @@ fn html_line(s: &str) -> Option<(String, SymbolKind, usize)> {
     for tag in [
         "main", "section", "article", "nav", "header", "footer", "form", "aside",
     ] {
-        if lower.starts_with(&format!("<{tag}"))
-            && (lower.contains(" id=\"") || lower.contains(" id='"))
-        {
-            if let Some(pos) = lower.find("id=") {
-                let rest = &s[pos + 3..];
-                let quote = rest.chars().next().unwrap_or('"');
-                if let Some(id) = rest[1..].split(quote).next() {
-                    if !id.is_empty() {
-                        return Some((format!("{tag}#{id}"), SymbolKind::Section, 0));
+        // Tag name must end here (`<mainframe` is not `<main`),
+        // and the id searched for is the quoted ` id=` attribute
+        // itself — an earlier `data-id=` must not be mistaken
+        // for it (slicing after it could split a multibyte
+        // unquoted value and panic).
+        // Guard the prefix first: slicing past a shorter line
+        // (`<nav>` vs the `header` tag) would panic.
+        let after_tag = lower
+            .strip_prefix(&format!("<{tag}"))
+            .and_then(|rest| rest.chars().next());
+        if matches!(after_tag, Some('>' | ' ' | '\t')) {
+            for quote in ['"', '\''] {
+                if let Some(pos) = lower.find(&format!(" id={quote}")) {
+                    let rest = &s[pos + 5..];
+                    if let Some(id) = rest.split(quote).next() {
+                        if !id.is_empty() {
+                            return Some((format!("{tag}#{id}"), SymbolKind::Section, 0));
+                        }
                     }
                 }
             }
@@ -1474,5 +1483,17 @@ mod hardening_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].max_len, 120);
         assert_eq!(rows[0].last_line, 1);
+    }
+    #[test]
+    fn proof3_html_landmark_hostile_id_attributes() {
+        // `data-id=` must not be mistaken for the quoted `id=`
+        // (slicing after it panicked on the multibyte value), and
+        // `<mainframe` is not the `<main` landmark.
+        let d = doc(
+            "a.html",
+            "<main data-id=\u{e9} id=\"x\">\n<mainframe id=\"y\">\n<nav>\n<section id='app'>\n",
+        );
+        let names: Vec<String> = d.outline().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["main#x", "section#app"]);
     }
 }

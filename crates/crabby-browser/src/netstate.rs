@@ -30,8 +30,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::transport_security::HstsStore;
 use crate::public_suffix::{is_public_suffix, site_of_host};
+use crate::transport_security::HstsStore;
 use crate::url::{parse_absolute, ParsedUrl};
 
 pub fn now_unix() -> i64 {

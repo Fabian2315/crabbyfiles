@@ -163,10 +163,7 @@ impl LayoutKind {
         LayoutKind::Floating,
     ];
     pub fn from_label(s: &str) -> Option<LayoutKind> {
-        LayoutKind::ALL
-            .iter()
-            .find(|l| l.label().eq_ignore_ascii_case(s) || format!("{l:?}").eq_ignore_ascii_case(s))
-            .copied()
+        LayoutKind::ALL.iter().find(|l| l.label() == s).copied()
     }
 }
 
@@ -1994,5 +1991,26 @@ mod tests {
             .map(|w| w.rect)
             .collect();
         assert!(!overlaps(&tiled), "demo tiles overlap: {tiled:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_layout_label_exact() {
+        for bad in [
+            "grid",
+            "MasterStack",
+            "master-stack",
+            " Grid",
+            "Bsp",
+            "floating",
+        ] {
+            assert_eq!(LayoutKind::from_label(bad), None, "{bad:?}");
+        }
+        for l in LayoutKind::ALL {
+            assert_eq!(LayoutKind::from_label(l.label()), Some(l));
+        }
     }
 }

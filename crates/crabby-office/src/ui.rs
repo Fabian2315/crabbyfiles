@@ -10,17 +10,52 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::array_formulas::ArrayFormulasBook;
+use crate::autocorrect::{AutocorrectBook, AutocorrectEntry};
+use crate::bibliography::Bibliography;
+use crate::cf_manager::CfManagerBook;
+use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
+use crate::consolidation::ConsolidationBook;
+use crate::cross_refs::CrossRefsBook;
+use crate::custom_shows::CustomShowsBook;
+use crate::data_connections::DataConnectionsBook;
+use crate::defined_names::DefinedNamesBook;
+use crate::doc_properties::DocPropertiesBook;
+use crate::dv_manager::DvManagerBook;
+use crate::equations::EquationsBook;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
+use crate::external_links::ExternalLinks;
+use crate::figures_index::FiguresIndex;
+use crate::footnote_manager::FootnoteManagerBook;
+use crate::handouts::HandoutsBook;
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
+use crate::inspector::{DocumentInspector, InspectorCategory};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
+use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
+use crate::master_document::MasterDocumentBook;
+use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
+use crate::presenter_view::PresenterViewBook;
+use crate::print_titles::PrintTitlesBook;
+use crate::readability::ReadabilityBook;
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
     SheetClipboard,
 };
+use crate::slide_animation::SlideAnimationBook;
+use crate::slide_master::SlideMasterBook;
+use crate::slide_transitions::SlideTransitionsBook;
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
+use crate::solver::SolverBook;
+use crate::sparklines::SparklinesBook;
+use crate::subtotals::SubtotalsBook;
+use crate::text_boxes::TextBoxesBook;
+use crate::theme_variants::ThemeVariantsBook;
+use crate::tracked_changes::TrackedChanges;
+use crate::what_if::WhatIfModel;
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
+use crate::writer_sections::WriterSectionsBook;
 
 /// Write a save/export payload atomically: stage in a uniquely
 /// named `create_new` temp beside the target, fsync, rename.
@@ -212,7 +247,189 @@ pub struct OfficeApp {
     /// the current surface; running it never edits or dirties
     /// the document.
     pub lint_report: Option<LintReport>,
+    /// Sheets data-validation dropdown picker (Leap-27 GUI
+    /// wiring of the Leap-26 backend): (cell, choices,
+    /// highlighted index) while up. Modal: click a choice or
+    /// Up/Down + Enter applies it through `dv_apply_choice`
+    /// (exact listed spelling only); Esc closes unchanged.
+    pub dv_picker: Option<(CellAddr, Vec<String>, usize)>,
+    /// Read-only info panel (Writer statistics / Slides
+    /// timing plan): (title, lines) while up; Esc closes.
+    /// Running it never edits or dirties the document.
+    pub info_panel: Option<(String, Vec<String>)>,
+    /// Print / PDF model preview (Leap-30): modal honesty
+    /// surface over the model pagination. Paper cycles,
+    /// Export PDF writes the model PDF beside Save/Export
+    /// output; no printer is ever contacted.
+    pub print_panel: Option<crate::print::PrintPreview>,
+    /// Sheets rules manager (Leap-31): highlighted row over
+    /// the combined conditional-formatting + data-validation
+    /// rule list while up, plus the two-step delete arm.
+    /// Modal; deleting one rule is one undo step.
+    pub rules_panel: Option<(usize, bool)>,
+    /// Sheets chart analytics (Leap-33): title, category
+    /// labels, values, preset index and the computed
+    /// report while the modal is up. Read-only; cycling
+    /// the trendline recomputes from the same series and
+    /// never edits the sheet.
+    pub chart_panel: Option<ChartPanel>,
+    /// Writer mail merge (Leap-34): template from the
+    /// document, records from the sheet, preview + plan
+    /// while the modal is up. Read-only; nothing is sent,
+    /// printed or written.
+    pub merge_panel: Option<MergePanel>,
+    /// Writer tracked changes (Leap-35): redline panel
+    /// with accept/reject-all over the shared model.
+    /// Demo apps show a labelled fixture and refuse to
+    /// apply; pending text stays original until accepted.
+    pub tracked_panel: Option<TrackedChanges>,
+    /// Sheets what-if analysis (Leap-36): scenario
+    /// manager / goal seek / data table over the shared
+    /// model. Demo apps refuse to apply a scenario.
+    pub whatif_panel: Option<WhatIfModel>,
+    pub whatif_view: usize,
+    pub whatif_pending_apply: bool,
+    /// Writer document inspector (Leap-37): hidden
+    /// metadata/comments/revisions report + remove plan.
+    /// Demo apps refuse to apply the remove plan.
+    pub inspector_panel: Option<DocumentInspector>,
+    pub inspector_pending_remove: bool,
+    /// Writer external links manager (Leap-37): recorded
+    /// links with break/update plans. Demo refuses apply.
+    pub links_panel: Option<ExternalLinks>,
+    pub links_pending_break: bool,
+    /// Writer bibliography / citations manager (Leap-38):
+    /// recorded sources + cite plan. Demo refuses apply.
+    pub bibliography_panel: Option<Bibliography>,
+    pub bibliography_pending_cite: bool,
+    /// Writer PDF export options (Leap-38): range/metadata/
+    /// tagged/font plans. Demo refuses to record.
+    pub pdf_options_panel: Option<PdfOptions>,
+    pub pdf_options_pending_record: bool,
+    /// Writer table of figures + index (Leap-39): recorded
+    /// captions/terms + insert plan. Demo refuses apply.
+    pub figures_panel: Option<FiguresIndex>,
+    pub figures_pending_insert: bool,
+    /// Writer autocorrect / autotext (Leap-39): recorded
+    /// entries + preview. Demo refuses to add.
+    pub autocorrect_panel: Option<AutocorrectBook>,
+    pub autocorrect_pending_add: bool,
+    /// Writer readability + writing goals (Leap-40):
+    /// recorded goal/snapshots + analysis. Demo refuses.
+    pub readability_panel: Option<ReadabilityBook>,
+    pub readability_pending_record: bool,
+    /// Sheets subtotals + outline (Leap-40): recorded
+    /// rows/groups + insert plan. Demo refuses.
+    pub subtotals_panel: Option<SubtotalsBook>,
+    pub subtotals_pending_add: bool,
+    /// Sheets defined-names manager (Leap-41): recorded
+    /// names + audit. Demo refuses to record.
+    pub defined_names_panel: Option<DefinedNamesBook>,
+    pub defined_names_pending_record: bool,
+    /// Sheets consolidation (Leap-41): recorded source
+    /// rows + write plan. Demo refuses to record.
+    pub consolidation_panel: Option<ConsolidationBook>,
+    pub consolidation_pending_record: bool,
+    /// Slides handouts (Leap-41): recorded layout + page
+    /// plan preview. Demo refuses to record.
+    pub handouts_panel: Option<HandoutsBook>,
+    pub handouts_pending_record: bool,
+    /// Slides master editor (Leap-42): recorded layouts,
+    /// theme colours/fonts + audit. Demo refuses.
+    pub slide_master_panel: Option<SlideMasterBook>,
+    pub slide_master_pending_record: bool,
+    /// Sheets print titles (Leap-42): repeat rows/cols,
+    /// print area, page setup + preview plan. Demo refuses.
+    pub print_titles_panel: Option<PrintTitlesBook>,
+    pub print_titles_pending_record: bool,
+    /// Leap-43 theme_variants panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub theme_variants_panel: Option<ThemeVariantsBook>,
+    pub theme_variants_pending_record: bool,
+    /// Leap-43 cf_manager panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub cf_manager_panel: Option<CfManagerBook>,
+    pub cf_manager_pending_record: bool,
+    /// Leap-43 cross_refs panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub cross_refs_panel: Option<CrossRefsBook>,
+    pub cross_refs_pending_record: bool,
+    /// Leap-43 slide_animation panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub slide_animation_panel: Option<SlideAnimationBook>,
+    pub slide_animation_pending_record: bool,
+    /// Leap-44 slide_transitions panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub slide_transitions_panel: Option<SlideTransitionsBook>,
+    pub slide_transitions_pending_record: bool,
+    /// Leap-44 writer_sections panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub writer_sections_panel: Option<WriterSectionsBook>,
+    pub writer_sections_pending_record: bool,
+    /// Leap-44 footnote_manager panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub footnote_manager_panel: Option<FootnoteManagerBook>,
+    pub footnote_manager_pending_record: bool,
+    /// Leap-44 doc_properties panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub doc_properties_panel: Option<DocPropertiesBook>,
+    pub doc_properties_pending_record: bool,
+    /// Leap-45 presenter_view panel: recorded model + two-step record.
+    pub presenter_view_panel: Option<PresenterViewBook>,
+    pub presenter_view_pending_record: bool,
+    /// Leap-45 data_connections panel: recorded model + two-step record.
+    pub data_connections_panel: Option<DataConnectionsBook>,
+    pub data_connections_pending_record: bool,
+    /// Leap-45 dv_manager panel: recorded model + two-step record.
+    pub dv_manager_panel: Option<DvManagerBook>,
+    pub dv_manager_pending_record: bool,
+    /// Leap-46 master_document panel: recorded model + two-step record.
+    pub master_document_panel: Option<MasterDocumentBook>,
+    pub master_document_pending_record: bool,
+    /// Leap-46 custom_shows panel: recorded model + two-step record.
+    pub custom_shows_panel: Option<CustomShowsBook>,
+    pub custom_shows_pending_record: bool,
+    /// Leap-46 sparklines panel: recorded model + two-step record.
+    pub sparklines_panel: Option<SparklinesBook>,
+    pub sparklines_pending_record: bool,
+    pub array_formulas_panel: Option<ArrayFormulasBook>,
+    pub array_formulas_pending_record: bool,
+    pub equations_panel: Option<EquationsBook>,
+    pub equations_pending_record: bool,
+    pub text_boxes_panel: Option<TextBoxesBook>,
+    pub text_boxes_pending_record: bool,
+    pub solver_panel: Option<SolverBook>,
+    pub solver_pending_record: bool,
 }
+
+/// State behind the mail-merge modal.
+#[derive(Clone, Debug)]
+pub struct MergePanel {
+    pub template: String,
+    pub source: MergeSource,
+    pub mapping: FieldMapping,
+    pub record: usize,
+    pub plan: MailMergePlan,
+}
+
+/// State behind the chart-analytics modal.
+#[derive(Clone, Debug)]
+pub struct ChartPanel {
+    pub title: String,
+    pub labels: Vec<String>,
+    pub values: Vec<f64>,
+    pub preset: usize,
+    pub report: ChartReport,
+}
+
+/// Trendline presets the modal cycles through.
+pub const CHART_PRESETS: &[&str] = &[
+    "trend:linear forecast:2 error:percent:5 labels:value",
+    "trend:poly2 error:stdev:1 labels:value",
+    "trend:moving:3 error:stderr labels:share",
+    "trend:exp forecast:2 error:percent:10 labels:value-category",
+    "trend:log error:fixed:1 labels:category",
+];
 
 impl OfficeApp {
     pub fn new(kind: ThemeKind, mode: AppMode, demo: bool) -> Self {
@@ -267,6 +484,78 @@ impl OfficeApp {
             sheet_anchor: None,
             sheet_clipboard: None,
             lint_report: None,
+            dv_picker: None,
+            info_panel: None,
+            print_panel: None,
+            rules_panel: None,
+            chart_panel: None,
+            merge_panel: None,
+            tracked_panel: None,
+            whatif_panel: None,
+            whatif_view: 0,
+            whatif_pending_apply: false,
+            inspector_panel: None,
+            inspector_pending_remove: false,
+            links_panel: None,
+            links_pending_break: false,
+            bibliography_panel: None,
+            bibliography_pending_cite: false,
+            pdf_options_panel: None,
+            pdf_options_pending_record: false,
+            figures_panel: None,
+            figures_pending_insert: false,
+            autocorrect_panel: None,
+            autocorrect_pending_add: false,
+            readability_panel: None,
+            readability_pending_record: false,
+            subtotals_panel: None,
+            subtotals_pending_add: false,
+            defined_names_panel: None,
+            defined_names_pending_record: false,
+            consolidation_panel: None,
+            consolidation_pending_record: false,
+            handouts_panel: None,
+            handouts_pending_record: false,
+            slide_master_panel: None,
+            slide_master_pending_record: false,
+            print_titles_panel: None,
+            print_titles_pending_record: false,
+            theme_variants_panel: None,
+            theme_variants_pending_record: false,
+            cf_manager_panel: None,
+            cf_manager_pending_record: false,
+            cross_refs_panel: None,
+            cross_refs_pending_record: false,
+            slide_animation_panel: None,
+            slide_animation_pending_record: false,
+            slide_transitions_panel: None,
+            slide_transitions_pending_record: false,
+            writer_sections_panel: None,
+            writer_sections_pending_record: false,
+            footnote_manager_panel: None,
+            footnote_manager_pending_record: false,
+            doc_properties_panel: None,
+            doc_properties_pending_record: false,
+            presenter_view_panel: None,
+            presenter_view_pending_record: false,
+            data_connections_panel: None,
+            data_connections_pending_record: false,
+            dv_manager_panel: None,
+            dv_manager_pending_record: false,
+            master_document_panel: None,
+            master_document_pending_record: false,
+            custom_shows_panel: None,
+            custom_shows_pending_record: false,
+            sparklines_panel: None,
+            sparklines_pending_record: false,
+            array_formulas_panel: None,
+            array_formulas_pending_record: false,
+            equations_panel: None,
+            equations_pending_record: false,
+            text_boxes_panel: None,
+            text_boxes_pending_record: false,
+            solver_panel: None,
+            solver_pending_record: false,
         }
     }
 
@@ -654,6 +943,107 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.inspector_panel.take().is_some() {
+            self.inspector_pending_remove = false;
+            self.status = "Document inspector closed. Document unchanged.".into();
+        } else if self.links_panel.take().is_some() {
+            self.links_pending_break = false;
+            self.status = "External links closed. Document unchanged.".into();
+        } else if self.bibliography_panel.take().is_some() {
+            self.bibliography_pending_cite = false;
+            self.status = "Bibliography closed. Document unchanged.".into();
+        } else if self.pdf_options_panel.take().is_some() {
+            self.pdf_options_pending_record = false;
+            self.status = "PDF export options closed. Nothing exported.".into();
+        } else if self.figures_panel.take().is_some() {
+            self.figures_pending_insert = false;
+            self.status = "Table of figures + index closed. Document unchanged.".into();
+        } else if self.autocorrect_panel.take().is_some() {
+            self.autocorrect_pending_add = false;
+            self.status = "Autocorrect closed. Document unchanged.".into();
+        } else if self.readability_panel.take().is_some() {
+            self.readability_pending_record = false;
+            self.status = "Readability closed. Document unchanged.".into();
+        } else if self.subtotals_panel.take().is_some() {
+            self.subtotals_pending_add = false;
+            self.status = "Subtotals closed. Sheet unchanged.".into();
+        } else if self.defined_names_panel.take().is_some() {
+            self.defined_names_pending_record = false;
+            self.status = "Defined names closed. Sheet unchanged.".into();
+        } else if self.consolidation_panel.take().is_some() {
+            self.consolidation_pending_record = false;
+            self.status = "Consolidation closed. Sheet unchanged.".into();
+        } else if self.handouts_panel.take().is_some() {
+            self.handouts_pending_record = false;
+            self.status = "Handouts closed. Deck unchanged; nothing printed.".into();
+        } else if self.slide_master_panel.take().is_some() {
+            self.slide_master_pending_record = false;
+            self.status = "Slide master closed. Deck unchanged; nothing exported.".into();
+        } else if self.print_titles_panel.take().is_some() {
+            self.print_titles_pending_record = false;
+            self.status = "Print titles closed. Sheet unchanged; nothing printed.".into();
+        } else if self.theme_variants_panel.take().is_some() {
+            self.theme_variants_pending_record = false;
+            self.status = "Theme variants closed. Document unchanged; nothing exported.".into();
+        } else if self.cf_manager_panel.take().is_some() {
+            self.cf_manager_pending_record = false;
+            self.status = "Conditional-format manager closed. Sheet unchanged.".into();
+        } else if self.cross_refs_panel.take().is_some() {
+            self.cross_refs_pending_record = false;
+            self.status = "Cross-references closed. Document unchanged.".into();
+        } else if self.slide_animation_panel.take().is_some() {
+            self.slide_animation_pending_record = false;
+            self.status = "Animation closed. Deck unchanged; nothing played or exported.".into();
+        } else if self.slide_transitions_panel.take().is_some() {
+            self.slide_transitions_pending_record = false;
+            self.status = "Transitions closed. Deck unchanged; nothing played or exported.".into();
+        } else if self.writer_sections_panel.take().is_some() {
+            self.writer_sections_pending_record = false;
+            self.status = "Sections closed. Document unchanged.".into();
+        } else if self.footnote_manager_panel.take().is_some() {
+            self.footnote_manager_pending_record = false;
+            self.status = "Footnotes closed. Document unchanged.".into();
+        } else if self.dv_manager_panel.take().is_some() {
+            self.dv_manager_pending_record = false;
+        } else if self.data_connections_panel.take().is_some() {
+            self.data_connections_pending_record = false;
+        } else if self.presenter_view_panel.take().is_some() {
+            self.presenter_view_pending_record = false;
+        } else if self.master_document_panel.take().is_some() {
+            self.master_document_pending_record = false;
+        } else if self.custom_shows_panel.take().is_some() {
+            self.custom_shows_pending_record = false;
+        } else if self.solver_panel.take().is_some() {
+            self.solver_pending_record = false;
+        } else if self.text_boxes_panel.take().is_some() {
+            self.text_boxes_pending_record = false;
+        } else if self.equations_panel.take().is_some() {
+            self.equations_pending_record = false;
+        } else if self.array_formulas_panel.take().is_some() {
+            self.array_formulas_pending_record = false;
+        } else if self.sparklines_panel.take().is_some() {
+            self.sparklines_pending_record = false;
+        } else if self.doc_properties_panel.take().is_some() {
+            self.doc_properties_pending_record = false;
+            self.status =
+                "Properties closed. Document unchanged; nothing written into any file.".into();
+        } else if self.whatif_panel.take().is_some() {
+            self.whatif_pending_apply = false;
+            self.status = "What-if closed. Sheet unchanged.".into();
+        } else if self.tracked_panel.take().is_some() {
+            self.status = "Tracked changes closed. Document unchanged.".into();
+        } else if self.merge_panel.take().is_some() {
+            self.status = "Mail merge closed. Document and sheet unchanged.".into();
+        } else if self.chart_panel.take().is_some() {
+            self.status = "Chart analytics closed. Sheet unchanged.".into();
+        } else if self.rules_panel.take().is_some() {
+            self.status = self.locale.t("rules.closed").into();
+        } else if self.dv_picker.take().is_some() {
+            self.status = self.locale.t("dv.picker.closed").into();
+        } else if self.print_panel.take().is_some() {
+            self.status = "Print / PDF model closed. Document unchanged.".into();
+        } else if self.info_panel.take().is_some() {
+            self.status = "Panel closed. Document unchanged.".into();
         } else if self.lint_report.take().is_some() {
             self.status = "Lint panel closed. Document unchanged.".into();
         } else if self.presenting {
@@ -703,6 +1093,9 @@ impl OfficeApp {
             return;
         }
         if self.mode == AppMode::Slides {
+            // Deck-wide find (BOS refill model): cycle hits
+            // across shape text and speaker notes, jumping to
+            // the hit's slide.
             let hits = self.deck.find(&needle);
             if hits.is_empty() {
                 self.status = self.locale.tf("find.nomatch", &[&needle]);
@@ -710,12 +1103,11 @@ impl OfficeApp {
             }
             let idx = self.find_cursor % hits.len();
             self.deck.current = hits[idx].0;
+            self.selected_shape = hits[idx].1;
             self.find_cursor = idx + 1;
-            self.status = format!(
-                "Match {} of {} for {needle:?} on slide {}",
-                idx + 1,
-                hits.len(),
-                hits[idx].0 + 1
+            self.status = self.locale.tf(
+                "find.match",
+                &[&(idx + 1).to_string(), &hits.len().to_string(), &needle],
             );
             return;
         }
@@ -1113,6 +1505,2364 @@ impl OfficeApp {
         } else {
             self.status = "No validation rules to clear.".into();
         }
+    }
+
+    /// Data > Pick (Leap-27): open the in-window dropdown
+    /// picker for the selected cell when a list validation
+    /// rule with the dropdown shown covers it. Honest refusal
+    /// (status line, no picker) when there is no such rule or
+    /// the list is empty right now.
+    pub fn begin_dv_picker(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Data validation is a Sheets action.".into();
+            return;
+        }
+        let addr = self.sheet.selected;
+        match self.sheet.dv_dropdown_choices(addr) {
+            Some(choices) if !choices.is_empty() => {
+                let current = self.sheet.display(addr);
+                let highlight = choices
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&current))
+                    .unwrap_or(0);
+                self.open_error = None;
+                self.sheet_edit = None;
+                self.status = self.locale.tf(
+                    "dv.picker.prompt",
+                    &[&addr.name(), &choices.len().to_string()],
+                );
+                self.dv_picker = Some((addr, choices, highlight));
+            }
+            Some(_) => {
+                self.status = self.locale.tf("dv.picker.empty", &[&addr.name()]);
+            }
+            None => {
+                self.status = self.locale.tf("dv.picker.none", &[&addr.name()]);
+            }
+        }
+    }
+
+    /// Move the picker highlight (wraps; no-op when closed).
+    pub fn dv_picker_move(&mut self, delta: i32) {
+        if let Some((_, choices, highlight)) = &mut self.dv_picker {
+            if !choices.is_empty() {
+                let n = choices.len() as i32;
+                *highlight = (*highlight as i32 + delta).rem_euclid(n) as usize;
+            }
+        }
+    }
+
+    /// Apply the highlighted (or clicked) picker choice.
+    /// `dv_apply_choice` re-checks the exact listed spelling
+    /// and every covering rule, so a stale picker cannot
+    /// smuggle an unlisted value past a Stop rule; a refusal
+    /// keeps the picker up and says so.
+    pub fn confirm_dv_picker(&mut self, index: Option<usize>) {
+        let Some((addr, choices, highlight)) = self.dv_picker.clone() else {
+            return;
+        };
+        let Some(choice) = choices.get(index.unwrap_or(highlight)).cloned() else {
+            return;
+        };
+        if self.sheet.dv_apply_choice(addr, &choice) {
+            self.dv_picker = None;
+            self.dirty = true;
+            self.recalc_workbook_ui();
+            self.status = self
+                .locale
+                .tf("dv.picker.applied", &[&addr.name(), &choice]);
+        } else {
+            self.status = self
+                .locale
+                .tf("dv.picker.refused", &[&addr.name(), &choice]);
+        }
+    }
+
+    /// Combined CF + DV rule rows for the rules manager:
+    /// (is_conditional, index within its list, label).
+    pub fn rules_rows(&self) -> Vec<(bool, usize, String)> {
+        let mut rows: Vec<(bool, usize, String)> = self
+            .sheet
+            .cf_rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                (
+                    true,
+                    i,
+                    format!(
+                        "{}: {} ({} matching)",
+                        self.locale.t("rules.conditional"),
+                        rule.label(),
+                        self.sheet.cf_match_count(rule)
+                    ),
+                )
+            })
+            .collect();
+        let (_, invalid) = self.sheet.dv_invalid_cells(0);
+        rows.extend(self.sheet.dv_rules.iter().enumerate().map(|(i, rule)| {
+            (
+                false,
+                i,
+                format!(
+                    "{}: {} [{}{}]",
+                    self.locale.t("rules.validation"),
+                    rule.label(),
+                    rule.error_style.token(),
+                    if i == 0 && invalid > 0 {
+                        format!(", {invalid} invalid cell(s) total")
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+        }));
+        rows
+    }
+
+    /// Data > Rules (Leap-31): modal manager over every CF
+    /// and DV rule on the active sheet. Opens even when
+    /// empty (honest empty state, delete refused).
+    pub fn begin_rules(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Rules manager is a Sheets action.".into();
+            return;
+        }
+        self.open_error = None;
+        self.sheet_edit = None;
+        let n = self.sheet.cf_rules.len() + self.sheet.dv_rules.len();
+        self.status = self.locale.tf(
+            "rules.prompt",
+            &[
+                &self.sheet.cf_rules.len().to_string(),
+                &self.sheet.dv_rules.len().to_string(),
+            ],
+        );
+        let _ = n;
+        self.rules_panel = Some((0, false));
+    }
+
+    pub fn rules_move(&mut self, delta: i32) {
+        let rows = self.rules_rows().len();
+        if let Some((highlight, armed)) = &mut self.rules_panel {
+            if rows > 0 {
+                *highlight = (*highlight as i32 + delta).rem_euclid(rows as i32) as usize;
+            }
+            *armed = false;
+        }
+    }
+
+    /// Two-step delete of the highlighted rule: first press
+    /// arms and names the exact rule, second removes it
+    /// (one undo step). Moving the highlight disarms.
+    pub fn delete_selected_rule(&mut self) {
+        let Some((highlight, armed)) = self.rules_panel else {
+            return;
+        };
+        let rows = self.rules_rows();
+        let Some((is_cf, index, label)) = rows.get(highlight).cloned() else {
+            self.status = self.locale.t("rules.empty").into();
+            return;
+        };
+        if !armed {
+            self.rules_panel = Some((highlight, true));
+            self.status = self.locale.tf("rules.delete_arm", &[&label]);
+            return;
+        }
+        let removed = if is_cf {
+            self.sheet.remove_cf_rule(index)
+        } else {
+            self.sheet.remove_dv_rule(index)
+        };
+        if removed {
+            self.dirty = true;
+            let remaining = self.sheet.cf_rules.len() + self.sheet.dv_rules.len();
+            self.rules_panel = Some((highlight.min(remaining.saturating_sub(1)), false));
+            self.status = self.locale.tf("rules.deleted", &[&label]);
+        } else {
+            self.rules_panel = Some((highlight, false));
+            self.status = self.locale.t("rules.empty").into();
+        }
+    }
+
+    /// Data > Chart (Leap-33): trendline / error bars /
+    /// data labels over the selected range (labels +
+    /// values, or one numeric column; a single-cell
+    /// selection uses its column's numeric block under the
+    /// header). Read-only modal; the sheet never changes.
+    pub fn begin_chart(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("chart.sheets_only").into();
+            return;
+        }
+        let sel = self.sheet.selected;
+        let (lo, hi) = match self.sheet_anchor {
+            Some(anchor) => (
+                CellAddr::new(anchor.col.min(sel.col), anchor.row.min(sel.row)),
+                CellAddr::new(anchor.col.max(sel.col), anchor.row.max(sel.row)),
+            ),
+            None => {
+                // Column block: from the header row (row 0
+                // when it holds text) down while numeric.
+                let col = sel.col;
+                let mut last = sel.row;
+                while matches!(
+                    self.sheet.value(CellAddr::new(col, last + 1)),
+                    CellValue::Number(_)
+                ) {
+                    last += 1;
+                }
+                let first = if sel.row > 0
+                    && matches!(
+                        self.sheet.value(CellAddr::new(col, sel.row - 1)),
+                        CellValue::Number(_)
+                    ) {
+                    let mut f = sel.row;
+                    while f > 0
+                        && matches!(
+                            self.sheet.value(CellAddr::new(col, f - 1)),
+                            CellValue::Number(_)
+                        )
+                    {
+                        f -= 1;
+                    }
+                    f
+                } else {
+                    sel.row
+                };
+                // Include a text header directly above and
+                // the label column to the left when present.
+                let header = first > 0
+                    && matches!(
+                        self.sheet.value(CellAddr::new(col, first - 1)),
+                        CellValue::Text(_)
+                    );
+                let top = if header { first - 1 } else { first };
+                let left = if col > 0
+                    && (first..=last).all(|r| {
+                        !matches!(
+                            self.sheet.value(CellAddr::new(col - 1, r)),
+                            CellValue::Empty
+                        )
+                    }) {
+                    col - 1
+                } else {
+                    col
+                };
+                (CellAddr::new(left, top), CellAddr::new(col, last))
+            }
+        };
+        match series_from_sheet(&self.sheet, lo, hi) {
+            Ok((title, labels, values)) if values.len() >= 2 => {
+                let spec = ChartSpec::parse(CHART_PRESETS[0]).expect("preset parses");
+                match analyse_chart(&labels, &values, spec) {
+                    Ok(report) => {
+                        self.status =
+                            format!("Chart analytics: {} (Esc closes).", report.summary());
+                        self.chart_panel = Some(ChartPanel {
+                            title: if title.is_empty() {
+                                format!("{}:{}", lo.name(), hi.name())
+                            } else {
+                                title
+                            },
+                            labels,
+                            values,
+                            preset: 0,
+                            report,
+                        });
+                    }
+                    Err(e) => self.status = format!("Chart analytics refused: {e}"),
+                }
+            }
+            Ok(_) => self.status = self.locale.t("chart.none").into(),
+            Err(e) => self.status = format!("Chart analytics refused: {e}"),
+        }
+    }
+
+    /// Cycle the modal's trendline preset, recomputing
+    /// from the same series. A preset the series refuses
+    /// (e.g. exp over non-positive values) is named and
+    /// the current report stays.
+    pub fn cycle_chart(&mut self) {
+        let Some(panel) = self.chart_panel.clone() else {
+            return;
+        };
+        for step in 1..=CHART_PRESETS.len() {
+            let preset = (panel.preset + step) % CHART_PRESETS.len();
+            let spec = ChartSpec::parse(CHART_PRESETS[preset]).expect("preset parses");
+            if let Ok(report) = analyse_chart(&panel.labels, &panel.values, spec) {
+                self.status = format!("Chart analytics: {}", report.summary());
+                self.chart_panel = Some(ChartPanel {
+                    preset,
+                    report,
+                    ..panel
+                });
+                return;
+            }
+        }
+        self.status = "No other trendline preset fits this series.".into();
+    }
+
+    /// Writer mail merge (Leap-34): template is the
+    /// document text (`{{field}}` placeholders), records
+    /// come from the sheet (header row + rows). Preview +
+    /// plan only; refuses by name when fields, columns or
+    /// records are missing.
+    pub fn begin_mail_merge(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("merge.none").into();
+            return;
+        }
+        let template = self.doc.plain_text();
+        let Some((max_col, max_row)) = self.sheet.used_range() else {
+            self.status = self.locale.t("merge.none").into();
+            return;
+        };
+        let cols = (max_col + 1).min(32);
+        let rows = (max_row + 1).min(1_001);
+        let mut source_rows: Vec<Vec<String>> = Vec::new();
+        for row in 0..rows {
+            let mut cells = Vec::new();
+            for col in 0..cols {
+                cells.push(self.sheet.display(CellAddr::new(col, row)));
+            }
+            if cells.iter().any(|c| !c.trim().is_empty()) {
+                source_rows.push(cells);
+            }
+        }
+        let result = MergeSource::from_rows(source_rows).and_then(|source| {
+            let mapping = FieldMapping::resolve(&template, &source, "")?;
+            let plan = plan_merge(&template, &source, &mapping, None)?;
+            Ok((source, mapping, plan))
+        });
+        match result {
+            Ok((source, mapping, plan)) => {
+                self.status = format!("Mail merge: {} (Esc closes).", plan.summary());
+                self.merge_panel = Some(MergePanel {
+                    template,
+                    source,
+                    mapping,
+                    record: 0,
+                    plan,
+                });
+            }
+            Err(e) => {
+                self.status = format!("Mail merge refused: {e}");
+            }
+        }
+    }
+
+    /// Cycle the preview record; the plan is unchanged.
+    pub fn next_merge_record(&mut self) {
+        if let Some(panel) = &mut self.merge_panel {
+            panel.record = (panel.record + 1) % panel.source.records.len().max(1);
+            self.status = format!(
+                "Mail merge preview record {} of {}.",
+                panel.record + 1,
+                panel.source.records.len()
+            );
+        }
+    }
+
+    /// Writer Review > Tracked changes (Leap-35): redline
+    /// the document against a labelled demo revision so
+    /// the review flow is visible; real revisions arrive
+    /// via the CLI/agent redline over the same model.
+    pub fn begin_tracked_changes(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("tracked.none").into();
+            return;
+        }
+        let base: Vec<String> = self.doc.blocks.iter().map(|b| b.plain_text()).collect();
+        if base.iter().all(|b| b.trim().is_empty()) {
+            self.status = self.locale.t("tracked.none").into();
+            return;
+        }
+        let mut revised = base.clone();
+        if let Some(first) = revised.iter_mut().find(|b| !b.trim().is_empty()) {
+            first.push_str(" (revised)");
+        }
+        revised.push("Review note: confirm figures before sending.".into());
+        self.begin_tracked_changes_with(revised, "Ada");
+        self.status = format!(
+            "Tracked changes (demo revision): {} (Esc closes).",
+            self.tracked_panel
+                .as_ref()
+                .map(|d| d.summary())
+                .unwrap_or_default()
+        );
+    }
+
+    pub fn begin_tracked_changes_with(&mut self, revised: Vec<String>, author: &str) {
+        let base: Vec<String> = self.doc.blocks.iter().map(|b| b.plain_text()).collect();
+        match TrackedChanges::redline(&self.doc.title, author, base, &revised, 0) {
+            Ok(doc) => {
+                self.status = format!("Tracked changes: {} (Esc closes).", doc.summary());
+                self.tracked_panel = Some(doc);
+            }
+            Err(e) => self.status = format!("Tracked changes refused: {e}"),
+        }
+    }
+
+    /// Accept/reject all pending changes. Demo fixtures
+    /// refuse and persist/apply nothing; a real document
+    /// gets the final blocks (pending kept original).
+    pub fn resolve_tracked_all(&mut self, accept: bool) {
+        if self.demo {
+            self.status =
+                "Demo tracked-changes preview (in-memory only): applying is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(panel) = &mut self.tracked_panel else {
+            return;
+        };
+        match panel.resolve_scope(None, accept) {
+            Ok(count) => {
+                let final_blocks = panel.final_blocks();
+                self.doc.blocks = final_blocks
+                    .iter()
+                    .map(|text| {
+                        crate::writer::Block::Para(crate::writer::Paragraph::new(text.clone()))
+                    })
+                    .collect();
+                if self.doc.blocks.is_empty() {
+                    self.doc.blocks.push(crate::writer::Block::Para(
+                        crate::writer::Paragraph::new(""),
+                    ));
+                }
+                self.dirty = true;
+                self.status = format!(
+                    "{} {count} tracked change(s); document updated.",
+                    if accept { "Accepted" } else { "Rejected" }
+                );
+            }
+            Err(e) => self.status = format!("Tracked changes refused: {e}"),
+        }
+    }
+
+    /// Sheets Data > What-if (Leap-36): scenario manager,
+    /// goal seek and data table over the shared model. The
+    /// panel seeds the labelled Margin demo model; real
+    /// models arrive via the CLI/agent over the same model.
+    pub fn begin_what_if(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("whatif.none").into();
+            return;
+        }
+        self.whatif_panel = Some(WhatIfModel::demo());
+        self.whatif_view = 0;
+        self.whatif_pending_apply = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("whatif.title"),
+            if self.demo {
+                "(demo model)"
+            } else {
+                "(demo model; CLI/agent for real models)"
+            }
+        );
+    }
+
+    pub fn whatif_lines(&self) -> Vec<String> {
+        let Some(model) = &self.whatif_panel else {
+            return Vec::new();
+        };
+        match self.whatif_view % 3 {
+            1 => {
+                let mut lines = vec![format!(
+                    "Goal seek: units for result 7800 in {} ({})",
+                    model.name, model.formula
+                )];
+                match model.goal_seek("units", 7800.0, 0.0, 2000.0) {
+                    Ok(seek) => lines.push(seek.line(7800.0)),
+                    Err(e) => lines.push(format!("Goal seek refused: {e}")),
+                }
+                lines.push("Preview only: the goal value is not applied to the sheet.".into());
+                lines
+            }
+            2 => model
+                .data_table(
+                    "units",
+                    &[100.0, 200.0, 400.0, 600.0],
+                    Some(("price", &[20.0, 25.0, 30.0])),
+                )
+                .unwrap_or_else(|e| vec![format!("Data table refused: {e}")]),
+            _ => model
+                .scenario_lines()
+                .unwrap_or_else(|e| vec![format!("What-if refused: {e}")]),
+        }
+    }
+
+    pub fn cycle_what_if(&mut self) {
+        self.whatif_view = (self.whatif_view + 1) % 3;
+        self.whatif_pending_apply = false;
+        self.status = format!(
+            "What-if view: {}",
+            ["scenarios", "goal seek", "data table"][self.whatif_view]
+        );
+    }
+
+    /// Two-step apply of the first scenario. Demo refuses
+    /// and persists/applies nothing.
+    pub fn apply_what_if(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo what-if preview (in-memory only): applying is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(model) = &mut self.whatif_panel else {
+            return;
+        };
+        let Some(scenario) = model.scenarios.first().map(|s| s.name.clone()) else {
+            self.status = "What-if: no scenario to apply.".into();
+            return;
+        };
+        if !self.whatif_pending_apply {
+            match model.apply_plan(&scenario) {
+                Ok(plan) => {
+                    self.whatif_pending_apply = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("What-if refused: {e}"),
+            }
+            return;
+        }
+        self.whatif_pending_apply = false;
+        match model.apply_scenario(&scenario) {
+            Ok(line) => {
+                self.dirty = true;
+                self.status = format!("What-if {line}; sheet cells unchanged.");
+            }
+            Err(e) => self.status = format!("What-if refused: {e}"),
+        }
+    }
+
+    /// Writer Review > Inspector (Leap-37): hidden
+    /// metadata/comments/revisions report over the shared
+    /// model. Seeds the labelled demo findings; real
+    /// findings arrive via the CLI/agent over the same model.
+    pub fn begin_inspector(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("inspector.none").into();
+            return;
+        }
+        self.inspector_panel = Some(DocumentInspector::demo());
+        self.inspector_pending_remove = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("inspector.title"),
+            if self.demo {
+                "(demo findings)"
+            } else {
+                "(demo findings; CLI/agent for real findings)"
+            }
+        );
+    }
+
+    pub fn inspector_lines(&self) -> Vec<String> {
+        match &self.inspector_panel {
+            Some(inspector) => inspector.lines(12),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step remove of recorded comments. Demo refuses
+    /// and persists/applies nothing.
+    pub fn apply_inspector_remove(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo inspector preview (in-memory only): removing is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(inspector) = &mut self.inspector_panel else {
+            return;
+        };
+        if !self.inspector_pending_remove {
+            match inspector.remove_plan(&[InspectorCategory::Comments]) {
+                Ok(plan) => {
+                    self.inspector_pending_remove = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("Document inspector refused: {e}"),
+            }
+            return;
+        }
+        self.inspector_pending_remove = false;
+        match inspector.apply_remove(&[InspectorCategory::Comments]) {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Document inspector refused: {e}"),
+        }
+    }
+
+    /// Writer Review > Links (Leap-37): recorded external
+    /// links with break/update plans over the shared model.
+    pub fn begin_links(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("links.none").into();
+            return;
+        }
+        self.links_panel = Some(ExternalLinks::demo());
+        self.links_pending_break = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("links.title"),
+            if self.demo {
+                "(demo links)"
+            } else {
+                "(demo links; CLI/agent for real links)"
+            }
+        );
+    }
+
+    pub fn links_lines(&self) -> Vec<String> {
+        match &self.links_panel {
+            Some(links) => links.lines(12),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step break of the first breakable recorded link.
+    /// Demo refuses and persists/applies nothing.
+    pub fn apply_links_break(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo links preview (in-memory only): breaking is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(links) = &mut self.links_panel else {
+            return;
+        };
+        let Some(name) = links
+            .links
+            .iter()
+            .find(|l| l.state != crate::external_links::LinkState::Broken)
+            .map(|l| l.name.clone())
+        else {
+            self.status = "External links: every recorded link is already broken.".into();
+            return;
+        };
+        if !self.links_pending_break {
+            match links.break_plan(&name) {
+                Ok(plan) => {
+                    self.links_pending_break = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("External links refused: {e}"),
+            }
+            return;
+        }
+        self.links_pending_break = false;
+        match links.apply_break(&name) {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("External links refused: {e}"),
+        }
+    }
+
+    /// Writer Review > Citations (Leap-38): recorded
+    /// sources with style entries + uncited audit over the
+    /// shared model. Seeds the labelled demo sources; real
+    /// sources arrive via the CLI/agent over the same model.
+    pub fn begin_bibliography(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("bibliography.none").into();
+            return;
+        }
+        self.bibliography_panel = Some(Bibliography::demo());
+        self.bibliography_pending_cite = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("bibliography.title"),
+            if self.demo {
+                "(demo sources)"
+            } else {
+                "(demo sources; CLI/agent for real sources)"
+            }
+        );
+    }
+
+    pub fn bibliography_lines(&self) -> Vec<String> {
+        match &self.bibliography_panel {
+            Some(book) => book.lines(8),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step cite of the first recorded source. Demo
+    /// refuses and persists/applies nothing.
+    pub fn apply_bibliography_cite(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo bibliography preview (in-memory only): citing is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.bibliography_panel else {
+            return;
+        };
+        let Some(key) = book.sources.first().map(|s| s.key.clone()) else {
+            self.status = "Bibliography: no sources recorded to cite.".into();
+            return;
+        };
+        if !self.bibliography_pending_cite {
+            match book.cite_plan(&key) {
+                Ok(plan) => {
+                    self.bibliography_pending_cite = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("Bibliography refused: {e}"),
+            }
+            return;
+        }
+        self.bibliography_pending_cite = false;
+        match book.apply_cite(&key) {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Bibliography refused: {e}"),
+        }
+    }
+
+    /// Writer Review > PDF opts (Leap-38): export options
+    /// with range/metadata/tagged/font plans over the shared
+    /// model. Seeds the labelled demo options.
+    pub fn begin_pdf_options(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("pdfoptions.none").into();
+            return;
+        }
+        self.pdf_options_panel = Some(PdfOptions::demo());
+        self.pdf_options_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("pdfoptions.title"),
+            if self.demo {
+                "(demo options)"
+            } else {
+                "(demo options; CLI/agent for real options)"
+            }
+        );
+    }
+
+    pub fn pdf_options_lines(&self) -> Vec<String> {
+        match &self.pdf_options_panel {
+            Some(options) => options.lines(12),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of the shown options. Demo refuses
+    /// and persists/exports nothing; recording never exports.
+    pub fn apply_pdf_options_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo PDF options preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(options) = &self.pdf_options_panel else {
+            return;
+        };
+        if !self.pdf_options_pending_record {
+            match options.export_plan("document.pdf") {
+                Ok(plan) => {
+                    self.pdf_options_pending_record = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("PDF options refused: {e}"),
+            }
+            return;
+        }
+        self.pdf_options_pending_record = false;
+        self.status = format!(
+            "Recorded options: {} (exports nothing; no password accepted or stored)",
+            options.summary()
+        );
+    }
+
+    /// Writer Insert > Figures (Leap-39): table of figures
+    /// + index over the shared model. Seeds the labelled
+    /// demo captions/terms; real ones arrive via CLI/agent.
+    pub fn begin_figures_index(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("figures.none").into();
+            return;
+        }
+        self.figures_panel = Some(FiguresIndex::demo());
+        self.figures_pending_insert = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("figures.title"),
+            if self.demo {
+                "(demo captions)"
+            } else {
+                "(demo captions; CLI/agent for real captions)"
+            }
+        );
+    }
+
+    pub fn figures_lines(&self) -> Vec<String> {
+        match &self.figures_panel {
+            Some(book) => book.lines(8),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step insert of both sections into the model.
+    /// Demo refuses and persists/applies nothing.
+    pub fn apply_figures_insert(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo figures/index preview (in-memory only): inserting is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.figures_panel else {
+            return;
+        };
+        if !self.figures_pending_insert {
+            match book.insert_plan("both") {
+                Ok(plan) => {
+                    self.figures_pending_insert = true;
+                    self.status = format!(
+                        "Review: {} Then confirm.",
+                        plan.iter()
+                            .filter(|l| l.starts_with("Insert plan:"))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                }
+                Err(e) => self.status = format!("Figures/index refused: {e}"),
+            }
+            return;
+        }
+        self.figures_pending_insert = false;
+        match book.apply_insert("both") {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Figures/index refused: {e}"),
+        }
+    }
+
+    /// Writer Proofing > Autocorrect (Leap-39): recorded
+    /// entries over the shared model. Seeds labelled demo
+    /// entries; real ones arrive via the CLI/agent.
+    pub fn begin_autocorrect(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("autocorrect.none").into();
+            return;
+        }
+        self.autocorrect_panel = Some(AutocorrectBook::demo());
+        self.autocorrect_pending_add = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("autocorrect.title"),
+            if self.demo {
+                "(demo entries)"
+            } else {
+                "(demo entries; CLI/agent for real entries)"
+            }
+        );
+    }
+
+    pub fn autocorrect_lines(&self) -> Vec<String> {
+        match &self.autocorrect_panel {
+            Some(book) => {
+                let mut lines = book.lines(6);
+                if let Ok(preview) = book.preview("teh field report is ready. sig") {
+                    lines.extend(preview.into_iter().take(3));
+                }
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step add of a fixed example entry. Demo refuses
+    /// and persists/applies nothing; a duplicate refuses.
+    pub fn apply_autocorrect_add(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo autocorrect preview (in-memory only): adding is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.autocorrect_panel else {
+            return;
+        };
+        let entry = match AutocorrectEntry::parse_spec("crabby>CrabbyFiles:abbreviation:yes:0") {
+            Ok(entry) => entry,
+            Err(e) => {
+                self.status = format!("Autocorrect refused: {e}");
+                return;
+            }
+        };
+        if !self.autocorrect_pending_add {
+            self.autocorrect_pending_add = true;
+            self.status = format!(
+                "Review: record {} in profile {:?}. Then confirm.",
+                entry.line(),
+                book.profile
+            );
+            return;
+        }
+        self.autocorrect_pending_add = false;
+        match book.apply_add(entry) {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Autocorrect refused: {e}"),
+        }
+    }
+
+    /// Writer Proofing > Readability (Leap-40): recorded
+    /// goal/snapshots over the shared model. Seeds labelled
+    /// demo data; real data arrives via the CLI/agent.
+    pub fn begin_readability(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("readability.none").into();
+            return;
+        }
+        self.readability_panel = Some(ReadabilityBook::demo());
+        self.readability_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("readability.title"),
+            if self.demo {
+                "(demo goal/snapshots)"
+            } else {
+                "(demo goal/snapshots; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn readability_lines(&self) -> Vec<String> {
+        match &self.readability_panel {
+            Some(book) => {
+                let mut lines = book.lines(5);
+                if let Ok(analysis) = book.analysis_lines(
+                    "The field report is ready. It covers the north sites and the south sites in plain words.",
+                ) {
+                    lines.extend(analysis.into_iter().take(3));
+                }
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of a measured demo-text snapshot.
+    /// Demo refuses and persists nothing; counts only.
+    pub fn apply_readability_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo readability preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.readability_panel else {
+            return;
+        };
+        if !self.readability_pending_record {
+            self.readability_pending_record = true;
+            self.status = format!(
+                "Review: record snapshot \"panel-check\" (counts only) for {:?}. Then confirm.",
+                book.document
+            );
+            return;
+        }
+        self.readability_pending_record = false;
+        match book.apply_record_text(
+            "panel-check",
+            "The field report is ready. It covers the north sites and the south sites in plain words.",
+        ) {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Readability refused: {e}"),
+        }
+    }
+
+    /// Sheets Data > Subtotals (Leap-40): recorded rows
+    /// and outline groups over the shared model. Seeds
+    /// labelled demo data; real data via CLI/agent.
+    pub fn begin_subtotals(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("subtotals.none").into();
+            return;
+        }
+        self.subtotals_panel = Some(SubtotalsBook::demo());
+        self.subtotals_pending_add = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("subtotals.title"),
+            if self.demo {
+                "(demo rows)"
+            } else {
+                "(demo rows; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn subtotals_lines(&self) -> Vec<String> {
+        match &self.subtotals_panel {
+            Some(book) => {
+                let mut lines = book.lines(4);
+                lines.extend(book.insert_plan().into_iter().take(5));
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step add of the West outline group. Demo
+    /// refuses; a duplicate refuses; no sheet rows hide.
+    pub fn apply_subtotals_add(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo subtotals preview (in-memory only): adding is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.subtotals_panel else {
+            return;
+        };
+        if !self.subtotals_pending_add {
+            self.subtotals_pending_add = true;
+            self.status = format!(
+                "Review: record outline group West at level 1 on sheet {:?}. Then confirm.",
+                book.sheet
+            );
+            return;
+        }
+        self.subtotals_pending_add = false;
+        match book.apply_add_outline("West:1:no") {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Subtotals refused: {e}"),
+        }
+    }
+
+    /// Sheets Formulas > Names (Leap-41): defined-names
+    /// manager over the shared recorded model. Seeds
+    /// labelled demo data; real data via CLI/agent.
+    pub fn begin_defined_names(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("defined_names.none").into();
+            return;
+        }
+        self.defined_names_panel = Some(DefinedNamesBook::demo());
+        self.defined_names_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("defined_names.title"),
+            if self.demo {
+                "(demo names)"
+            } else {
+                "(demo names; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn defined_names_lines(&self) -> Vec<String> {
+        match &self.defined_names_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of a WestTotal name. Demo refuses
+    /// and persists nothing; duplicates refuse.
+    pub fn apply_defined_names_record(&mut self) {
+        if self.demo {
+            self.status = "Demo defined-names preview (in-memory only): recording is disabled and nothing persists".into();
+            return;
+        }
+        let Some(book) = &mut self.defined_names_panel else {
+            return;
+        };
+        if !self.defined_names_pending_record {
+            self.defined_names_pending_record = true;
+            self.status = format!(
+                "Review: record WestTotal = Sales!B14 (workbook scope) in {:?}. Then confirm.",
+                book.workbook
+            );
+            return;
+        }
+        self.defined_names_pending_record = false;
+        match book.apply_record("WestTotal|Sales|B14|workbook|1|panel check") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Defined names refused: {e}"),
+        }
+    }
+
+    /// Sheets Formulas > Consolidate (Leap-41): recorded
+    /// source rows over the shared model.
+    pub fn begin_consolidation(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("consolidation.none").into();
+            return;
+        }
+        self.consolidation_panel = Some(ConsolidationBook::demo());
+        self.consolidation_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("consolidation.title"),
+            if self.demo {
+                "(demo rows)"
+            } else {
+                "(demo rows; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn consolidation_lines(&self) -> Vec<String> {
+        match &self.consolidation_panel {
+            Some(book) => {
+                let mut lines = book.lines(4);
+                lines.extend(book.write_plan().into_iter().take(4));
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of the missing West Costs row.
+    /// Demo refuses; duplicates refuse; nothing is written
+    /// to any sheet.
+    pub fn apply_consolidation_record(&mut self) {
+        if self.demo {
+            self.status = "Demo consolidation preview (in-memory only): recording is disabled and nothing persists".into();
+            return;
+        }
+        let Some(book) = &mut self.consolidation_panel else {
+            return;
+        };
+        if !self.consolidation_pending_record {
+            self.consolidation_pending_record = true;
+            self.status = format!(
+                "Review: record West / Costs = 300 for target {:?}. Then confirm.",
+                book.target
+            );
+            return;
+        }
+        self.consolidation_pending_record = false;
+        match book.apply_record("West|Costs|300") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Consolidation refused: {e}"),
+        }
+    }
+
+    /// Slides Show > Handouts (Leap-41): recorded layout
+    /// over the shared model; preview page plan only.
+    pub fn begin_handouts(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("handouts.none").into();
+            return;
+        }
+        self.handouts_panel = Some(HandoutsBook::demo());
+        self.handouts_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("handouts.title"),
+            if self.demo {
+                "(demo deck)"
+            } else {
+                "(demo deck; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn handouts_lines(&self) -> Vec<String> {
+        match &self.handouts_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of an Appendix slide. Demo refuses
+    /// and persists/prints nothing.
+    pub fn apply_handouts_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo handouts preview (in-memory only): recording is disabled and nothing persists or prints"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.handouts_panel else {
+            return;
+        };
+        if !self.handouts_pending_record {
+            self.handouts_pending_record = true;
+            self.status = format!(
+                "Review: record slide Appendix (30 notes words) in deck {:?}. Then confirm.",
+                book.deck
+            );
+            return;
+        }
+        self.handouts_pending_record = false;
+        match book.apply_record("Appendix|30") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Handouts refused: {e}"),
+        }
+    }
+
+    /// Slides > Master (Leap-42): recorded master layouts
+    /// and theme over the shared editor model.
+    pub fn begin_slide_master(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("slide_master.none").into();
+            return;
+        }
+        self.slide_master_panel = Some(SlideMasterBook::demo());
+        self.slide_master_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("slide_master.title"),
+            if self.demo {
+                "(demo master)"
+            } else {
+                "(demo master; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn slide_master_lines(&self) -> Vec<String> {
+        match &self.slide_master_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of a Caption layout. Demo refuses
+    /// and persists/exports nothing.
+    pub fn apply_slide_master_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo slide-master preview (in-memory only): recording is disabled and nothing persists or exports"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.slide_master_panel else {
+            return;
+        };
+        if !self.slide_master_pending_record {
+            self.slide_master_pending_record = true;
+            self.status = format!(
+                "Review: record Caption layout (title, image, slide-number) in deck {:?}. Then confirm.",
+                book.deck
+            );
+            return;
+        }
+        self.slide_master_pending_record = false;
+        match book.apply_record("Caption|caption|title,image,slide-number|2") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Slide master refused: {e}"),
+        }
+    }
+
+    /// Sheets Formulas > Print titles (Leap-42): recorded
+    /// repeat rows/cols and page setup over the model.
+    pub fn begin_print_titles(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("print_titles.none").into();
+            return;
+        }
+        self.print_titles_panel = Some(PrintTitlesBook::demo());
+        self.print_titles_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("print_titles.title"),
+            if self.demo {
+                "(demo setup)"
+            } else {
+                "(demo setup; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn print_titles_lines(&self) -> Vec<String> {
+        match &self.print_titles_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of scale=70. Demo refuses and
+    /// persists/prints nothing.
+    pub fn apply_print_titles_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo print-titles preview (in-memory only): recording is disabled and nothing persists or prints"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.print_titles_panel else {
+            return;
+        };
+        if !self.print_titles_pending_record {
+            self.print_titles_pending_record = true;
+            self.status = format!(
+                "Review: record scale=70 for sheet {:?}. Then confirm.",
+                book.sheet
+            );
+            return;
+        }
+        self.print_titles_pending_record = false;
+        match book.apply_record("scale=70") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Print titles refused: {e}"),
+        }
+    }
+
+    /// Leap-43 theme_variants panel over the shared model.
+    pub fn begin_theme_variants(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("theme_variants.none").into();
+            return;
+        }
+        self.theme_variants_panel = Some(ThemeVariantsBook::demo());
+        self.theme_variants_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("theme_variants.title"),
+            if self.demo {
+                "(demo variants)"
+            } else {
+                "(demo variants; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn theme_variants_lines(&self) -> Vec<String> {
+        match &self.theme_variants_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_theme_variants_record(&mut self) {
+        if self.demo {
+            self.status = "Demo theme-variants preview (in-memory only): recording is disabled and nothing persists, renders or exports".into();
+            return;
+        }
+        let Some(book) = &mut self.theme_variants_panel else {
+            return;
+        };
+        if !self.theme_variants_pending_record {
+            self.theme_variants_pending_record = true;
+            self.status = format!(
+                "Review: record the Crabby Glass variant in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.theme_variants_pending_record = false;
+        match book
+            .apply_record("Crabby Glass|custom|#F8FAFC|#111827|#0F766E|Sans Bold|Sans|moderate")
+        {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Theme variants refused: {e}"),
+        }
+    }
+
+    /// Leap-43 cf_manager panel over the shared model.
+    pub fn begin_cf_manager(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("cf_manager.none").into();
+            return;
+        }
+        self.cf_manager_panel = Some(CfManagerBook::demo());
+        self.cf_manager_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("cf_manager.title"),
+            if self.demo {
+                "(demo rules)"
+            } else {
+                "(demo rules; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn cf_manager_lines(&self) -> Vec<String> {
+        match &self.cf_manager_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_cf_manager_record(&mut self) {
+        if self.demo {
+            self.status = "Demo cf-manager preview (in-memory only): recording is disabled and nothing persists or formats".into();
+            return;
+        }
+        let Some(book) = &mut self.cf_manager_panel else {
+            return;
+        };
+        if !self.cf_manager_pending_record {
+            self.cf_manager_pending_record = true;
+            self.status = format!(
+                "Review: record the Top scores rule at priority 5 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.cf_manager_pending_record = false;
+        match book.apply_record("Top scores|E1:E9|top|3|0|5|no|green-fill") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("CF manager refused: {e}"),
+        }
+    }
+
+    /// Leap-43 cross_refs panel over the shared model.
+    pub fn begin_cross_refs(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("cross_refs.none").into();
+            return;
+        }
+        self.cross_refs_panel = Some(CrossRefsBook::demo());
+        self.cross_refs_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("cross_refs.title"),
+            if self.demo {
+                "(demo targets)"
+            } else {
+                "(demo targets; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn cross_refs_lines(&self) -> Vec<String> {
+        match &self.cross_refs_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_cross_refs_record(&mut self) {
+        if self.demo {
+            self.status = "Demo cross-refs preview (in-memory only): recording is disabled and the document is unchanged".into();
+            return;
+        }
+        let Some(book) = &mut self.cross_refs_panel else {
+            return;
+        };
+        if !self.cross_refs_pending_record {
+            self.cross_refs_pending_record = true;
+            self.status = format!(
+                "Review: record the Summary bookmark target in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.cross_refs_pending_record = false;
+        match book.apply_record("target|bm-summary|bookmark|Summary|2") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Cross-references refused: {e}"),
+        }
+    }
+
+    /// Leap-43 slide_animation panel over the shared model.
+    pub fn begin_slide_animation(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("slide_animation.none").into();
+            return;
+        }
+        self.slide_animation_panel = Some(SlideAnimationBook::demo());
+        self.slide_animation_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("slide_animation.title"),
+            if self.demo {
+                "(demo animations)"
+            } else {
+                "(demo animations; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn slide_animation_lines(&self) -> Vec<String> {
+        match &self.slide_animation_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_slide_animation_record(&mut self) {
+        if self.demo {
+            self.status = "Demo slide-animation preview (in-memory only): recording is disabled and nothing persists, plays or exports".into();
+            return;
+        }
+        let Some(book) = &mut self.slide_animation_panel else {
+            return;
+        };
+        if !self.slide_animation_pending_record {
+            self.slide_animation_pending_record = true;
+            self.status = format!(
+                "Review: record the Closing fade on slide 3 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.slide_animation_pending_record = false;
+        match book.apply_record("3|Closing|fade|on-click|0|500|1") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Slide animation refused: {e}"),
+        }
+    }
+
+    /// Leap-44 slide_transitions panel over the shared model.
+    pub fn begin_slide_transitions(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("slide_transitions.none").into();
+            return;
+        }
+        self.slide_transitions_panel = Some(SlideTransitionsBook::demo());
+        self.slide_transitions_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("slide_transitions.title"),
+            if self.demo {
+                "(demo transitions)"
+            } else {
+                "(demo transitions; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn slide_transitions_lines(&self) -> Vec<String> {
+        match &self.slide_transitions_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_slide_transitions_record(&mut self) {
+        if self.demo {
+            self.status = "Demo slide-transitions preview (in-memory only): recording is disabled and nothing persists, plays or exports".into();
+            return;
+        }
+        let Some(book) = &mut self.slide_transitions_panel else {
+            return;
+        };
+        if !self.slide_transitions_pending_record {
+            self.slide_transitions_pending_record = true;
+            self.status = format!(
+                "Review: record the wipe transition on slide 3 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.slide_transitions_pending_record = false;
+        match book.apply_record("3|wipe|600|on-click|0|none|no") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Slide transitions refused: {e}"),
+        }
+    }
+
+    /// Leap-45 dv_manager panel over the shared model.
+    pub fn begin_dv_manager(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("dv_manager.none").into();
+            return;
+        }
+        self.dv_manager_panel = Some(DvManagerBook::demo());
+        self.dv_manager_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("dv_manager.title"),
+            if self.demo {
+                "(demo DV rules)"
+            } else {
+                "(demo DV rules; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn dv_manager_lines(&self) -> Vec<String> {
+        match &self.dv_manager_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_dv_manager_record(&mut self) {
+        if self.demo {
+            self.status = "Demo dv-manager preview (in-memory only): recording is disabled and nothing persists or changes cells".into();
+            return;
+        }
+        let Some(book) = &mut self.dv_manager_panel else {
+            return;
+        };
+        if !self.dv_manager_pending_record {
+            self.dv_manager_pending_record = true;
+            self.status = format!(
+                "Review: record the drop list rule in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.dv_manager_pending_record = false;
+        match book.apply_record("drop|E2:E9|list|Yes,No|4|yes|stop|yes") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("DV manager refused: {e}"),
+        }
+    }
+
+    /// Leap-45 data_connections panel over the shared model.
+    pub fn begin_data_connections(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("data_connections.none").into();
+            return;
+        }
+        self.data_connections_panel = Some(DataConnectionsBook::demo());
+        self.data_connections_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("data_connections.title"),
+            if self.demo {
+                "(demo connections)"
+            } else {
+                "(demo connections; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn data_connections_lines(&self) -> Vec<String> {
+        match &self.data_connections_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_data_connections_record(&mut self) {
+        if self.demo {
+            self.status = "Demo data-connections preview (in-memory only): recording is disabled and nothing persists, is fetched or contacted".into();
+            return;
+        }
+        let Some(book) = &mut self.data_connections_panel else {
+            return;
+        };
+        if !self.data_connections_pending_record {
+            self.data_connections_pending_record = true;
+            self.status = format!(
+                "Review: record the rates connection in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.data_connections_pending_record = false;
+        match book.apply_record("rates|csv|rates.csv|daily|ok|21010") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Data connections refused: {e}"),
+        }
+    }
+
+    /// Leap-45 presenter_view panel over the shared model.
+    pub fn begin_presenter_view(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("presenter_view.none").into();
+            return;
+        }
+        self.presenter_view_panel = Some(PresenterViewBook::demo());
+        self.presenter_view_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("presenter_view.title"),
+            if self.demo {
+                "(demo presenter slides)"
+            } else {
+                "(demo presenter slides; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn presenter_view_lines(&self) -> Vec<String> {
+        match &self.presenter_view_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_presenter_view_record(&mut self) {
+        if self.demo {
+            self.status = "Demo presenter-view preview (in-memory only): recording is disabled and nothing persists or plays".into();
+            return;
+        }
+        let Some(book) = &mut self.presenter_view_panel else {
+            return;
+        };
+        if !self.presenter_view_pending_record {
+            self.presenter_view_pending_record = true;
+            self.status = format!(
+                "Review: record presenter slide 3 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.presenter_view_pending_record = false;
+        match book.apply_record("3|60|4|40|0|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Presenter view refused: {e}"),
+        }
+    }
+
+    /// Leap-46 master_document panel over the shared model.
+    pub fn begin_master_document(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("master_document.none").into();
+            return;
+        }
+        self.master_document_panel = Some(MasterDocumentBook::demo());
+        self.master_document_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("master_document.title"),
+            if self.demo {
+                "(demo subdocuments)"
+            } else {
+                "(demo subdocuments; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn master_document_lines(&self) -> Vec<String> {
+        match &self.master_document_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_master_document_record(&mut self) {
+        if self.demo {
+            self.status = "Demo master-document preview (in-memory only): recording is disabled and nothing persists, is read, merged or expanded".into();
+            return;
+        }
+        let Some(book) = &mut self.master_document_panel else {
+            return;
+        };
+        if !self.master_document_pending_record {
+            self.master_document_pending_record = true;
+            self.status = format!(
+                "Review: record the Index subdocument in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.master_document_pending_record = false;
+        match book.apply_record("Index|index.crabdoc|5|3|1400|included") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Master document refused: {e}"),
+        }
+    }
+
+    /// Leap-46 custom_shows panel over the shared model.
+    pub fn begin_custom_shows(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("custom_shows.none").into();
+            return;
+        }
+        self.custom_shows_panel = Some(CustomShowsBook::demo());
+        self.custom_shows_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("custom_shows.title"),
+            if self.demo {
+                "(demo custom shows)"
+            } else {
+                "(demo custom shows; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn custom_shows_lines(&self) -> Vec<String> {
+        match &self.custom_shows_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_custom_shows_record(&mut self) {
+        if self.demo {
+            self.status = "Demo custom-shows preview (in-memory only): recording is disabled and nothing persists or plays".into();
+            return;
+        }
+        let Some(book) = &mut self.custom_shows_panel else {
+            return;
+        };
+        if !self.custom_shows_pending_record {
+            self.custom_shows_pending_record = true;
+            self.status = format!(
+                "Review: record the Exec short custom show in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.custom_shows_pending_record = false;
+        match book.apply_record("Exec short|1.8|no|manual|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Custom shows refused: {e}"),
+        }
+    }
+
+    /// Leap-46 sparklines panel over the shared model.
+    pub fn begin_sparklines(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("sparklines.none").into();
+            return;
+        }
+        self.sparklines_panel = Some(SparklinesBook::demo());
+        self.sparklines_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("sparklines.title"),
+            if self.demo {
+                "(demo sparklines)"
+            } else {
+                "(demo sparklines; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn sparklines_lines(&self) -> Vec<String> {
+        match &self.sparklines_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_sparklines_record(&mut self) {
+        if self.demo {
+            self.status = "Demo sparklines preview (in-memory only): recording is disabled and nothing persists, is read or drawn".into();
+            return;
+        }
+        let Some(book) = &mut self.sparklines_panel else {
+            return;
+        };
+        if !self.sparklines_pending_record {
+            self.sparklines_pending_record = true;
+            self.status = format!(
+                "Review: record the B8 sparkline in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.sparklines_pending_record = false;
+        match book.apply_record("B8|line|B9:G9|2.4.3.6.5.7|yes|active") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Sparklines refused: {e}"),
+        }
+    }
+
+    pub fn begin_solver(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("solver.none").into();
+            return;
+        }
+        self.solver_panel = Some(SolverBook::demo());
+        self.solver_pending_record = false;
+        self.status = format!(
+            "{} (demo solver; CLI/agent for real data) (Esc closes).",
+            self.locale.t("solver.title")
+        );
+    }
+    pub fn solver_lines(&self) -> Vec<String> {
+        match &self.solver_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_solver_record(&mut self) {
+        if self.demo {
+            self.status = "Demo solver preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.solver_panel else {
+            return;
+        };
+        if !self.solver_pending_record {
+            self.solver_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.solver_pending_record = false;
+        match book.apply_record("Profit2|max|0|Units|0|100|simplex|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Solver refused: {e}"),
+        }
+    }
+    pub fn begin_text_boxes(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("text_boxes.none").into();
+            return;
+        }
+        self.text_boxes_panel = Some(TextBoxesBook::demo());
+        self.text_boxes_pending_record = false;
+        self.status = format!(
+            "{} (demo text-boxes; CLI/agent for real data) (Esc closes).",
+            self.locale.t("text_boxes.title")
+        );
+    }
+    pub fn text_boxes_lines(&self) -> Vec<String> {
+        match &self.text_boxes_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_text_boxes_record(&mut self) {
+        if self.demo {
+            self.status = "Demo text-boxes preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.text_boxes_panel else {
+            return;
+        };
+        if !self.text_boxes_pending_record {
+            self.text_boxes_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.text_boxes_pending_record = false;
+        match book.apply_record("Caption|2|figure|240|60|square|placed") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Text boxes refused: {e}"),
+        }
+    }
+    pub fn begin_equations(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("equations.none").into();
+            return;
+        }
+        self.equations_panel = Some(EquationsBook::demo());
+        self.equations_pending_record = false;
+        self.status = format!(
+            "{} (demo equations; CLI/agent for real data) (Esc closes).",
+            self.locale.t("equations.title")
+        );
+    }
+    pub fn equations_lines(&self) -> Vec<String> {
+        match &self.equations_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_equations_record(&mut self) {
+        if self.demo {
+            self.status = "Demo equations preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.equations_panel else {
+            return;
+        };
+        if !self.equations_pending_record {
+            self.equations_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.equations_pending_record = false;
+        match book.apply_record("Limit|display|lim_{x}|yes|center|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Equations refused: {e}"),
+        }
+    }
+    pub fn begin_array_formulas(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("array_formulas.none").into();
+            return;
+        }
+        self.array_formulas_panel = Some(ArrayFormulasBook::demo());
+        self.array_formulas_pending_record = false;
+        self.status = format!(
+            "{} (demo array-formulas; CLI/agent for real data) (Esc closes).",
+            self.locale.t("array_formulas.title")
+        );
+    }
+    pub fn array_formulas_lines(&self) -> Vec<String> {
+        match &self.array_formulas_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_array_formulas_record(&mut self) {
+        if self.demo {
+            self.status = "Demo array-formulas preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.array_formulas_panel else {
+            return;
+        };
+        if !self.array_formulas_pending_record {
+            self.array_formulas_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.array_formulas_pending_record = false;
+        match book.apply_record("H2|=SORT(A1:A9)|9|1|yes|active") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Array formulas refused: {e}"),
+        }
+    }
+    /// Leap-44 writer_sections panel over the shared model.
+    pub fn begin_writer_sections(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("writer_sections.none").into();
+            return;
+        }
+        self.writer_sections_panel = Some(WriterSectionsBook::demo());
+        self.writer_sections_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("writer_sections.title"),
+            if self.demo {
+                "(demo sections)"
+            } else {
+                "(demo sections; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn writer_sections_lines(&self) -> Vec<String> {
+        match &self.writer_sections_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_writer_sections_record(&mut self) {
+        if self.demo {
+            self.status = "Demo writer-sections preview (in-memory only): recording is disabled and nothing persists or changes the document".into();
+            return;
+        }
+        let Some(book) = &mut self.writer_sections_panel else {
+            return;
+        };
+        if !self.writer_sections_pending_record {
+            self.writer_sections_pending_record = true;
+            self.status = format!(
+                "Review: record the Index section on pages 15-16 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.writer_sections_pending_record = false;
+        match book.apply_record("Index|15|16|portrait|A4|Index|Page|continue|1") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Writer sections refused: {e}"),
+        }
+    }
+
+    /// Leap-44 footnote_manager panel over the shared model.
+    pub fn begin_footnote_manager(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("footnote_manager.none").into();
+            return;
+        }
+        self.footnote_manager_panel = Some(FootnoteManagerBook::demo());
+        self.footnote_manager_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("footnote_manager.title"),
+            if self.demo {
+                "(demo notes)"
+            } else {
+                "(demo notes; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn footnote_manager_lines(&self) -> Vec<String> {
+        match &self.footnote_manager_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_footnote_manager_record(&mut self) {
+        if self.demo {
+            self.status = "Demo footnote-manager preview (in-memory only): recording is disabled and nothing persists or changes the document".into();
+            return;
+        }
+        let Some(book) = &mut self.footnote_manager_panel else {
+            return;
+        };
+        if !self.footnote_manager_pending_record {
+            self.footnote_manager_pending_record = true;
+            self.status = format!(
+                "Review: record footnote fn4 on page 5 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.footnote_manager_pending_record = false;
+        match book.apply_record("fn4|footnote|5|3|Checked source|active") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Footnote manager refused: {e}"),
+        }
+    }
+
+    /// Leap-44 doc_properties panel over the shared model.
+    pub fn begin_doc_properties(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("doc_properties.none").into();
+            return;
+        }
+        self.doc_properties_panel = Some(DocPropertiesBook::demo());
+        self.doc_properties_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("doc_properties.title"),
+            if self.demo {
+                "(demo properties)"
+            } else {
+                "(demo properties; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn doc_properties_lines(&self) -> Vec<String> {
+        match &self.doc_properties_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_doc_properties_record(&mut self) {
+        if self.demo {
+            self.status = "Demo doc-properties preview (in-memory only): recording is disabled and nothing persists or is written into any file".into();
+            return;
+        }
+        let Some(book) = &mut self.doc_properties_panel else {
+            return;
+        };
+        if !self.doc_properties_pending_record {
+            self.doc_properties_pending_record = true;
+            self.status = format!(
+                "Review: record the Keywords standard property in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.doc_properties_pending_record = false;
+        match book.apply_record("Keywords|text|finance, annual|standard|yes") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Document properties refused: {e}"),
+        }
+    }
+
+    /// Writer Insert > Contents: insert a generated table of
+    /// contents after the current paragraph (one undo step).
+    /// No headings is an honest no-op, never an empty shell.
+    pub fn insert_contents(&mut self) -> usize {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("writer.contents_writer_only").into();
+            return 0;
+        }
+        let at = (self.writer_block + 1).min(self.doc.blocks.len());
+        let n = self.doc.insert_table_of_contents(at);
+        if n == 0 {
+            // Action dispatch armed dirty; caller restores it
+            // via was_dirty when nothing was inserted (below).
+            self.status = self.locale.t("writer.contents_no_headings").into();
+        } else {
+            self.writer_block = at;
+            self.status = self
+                .locale
+                .tf("writer.contents_inserted", &[&n.to_string()]);
+        }
+        n
+    }
+
+    /// Writer Insert > Live contents (Leap-30): live TOC
+    /// field after the current paragraph.
+    pub fn insert_live_contents(&mut self) -> usize {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("writer.contents_writer_only").into();
+            return 0;
+        }
+        let at = (self.writer_block + 1).min(self.doc.blocks.len());
+        let n = self.doc.insert_live_table_of_contents(at, 3);
+        if n == 0 {
+            self.status = self.locale.t("writer.contents_no_headings").into();
+        } else {
+            self.writer_block = at;
+            self.status = self
+                .locale
+                .tf("writer.live_contents_inserted", &[&n.to_string()]);
+        }
+        n
+    }
+
+    /// Writer Review > Refresh fields (Leap-30).
+    pub fn refresh_fields(&mut self) -> usize {
+        if !self.doc.has_fields() {
+            self.status = self.locale.t("writer.fields_none").into();
+            return 0;
+        }
+        let changed = self.doc.refresh_fields();
+        if changed > 0 {
+            self.dirty = true;
+        }
+        self.status = self
+            .locale
+            .tf("writer.fields_refreshed", &[&changed.to_string()]);
+        changed
+    }
+
+    /// Writer File/Review > Print/PDF (Leap-30): open the
+    /// model preview modal. Read-only until Export PDF.
+    pub fn show_print_preview(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Print / PDF model is a Writer action.".into();
+            return;
+        }
+        let preview = crate::print::print_preview(&self.doc, &crate::print::PageSetup::default());
+        self.status = format!(
+            "Print / PDF model: {} page(s), model pagination (Esc closes).",
+            preview.page_count()
+        );
+        self.print_panel = Some(preview);
+    }
+
+    /// Cycle Letter -> A4 -> Legal inside the print modal.
+    pub fn cycle_print_paper(&mut self) {
+        let Some(panel) = &self.print_panel else {
+            return;
+        };
+        let next = match panel.setup.paper {
+            crate::print::PaperSize::Letter => crate::print::PaperSize::A4,
+            crate::print::PaperSize::A4 => crate::print::PaperSize::Legal,
+            crate::print::PaperSize::Legal => crate::print::PaperSize::Letter,
+        };
+        let setup = crate::print::PageSetup {
+            paper: next,
+            ..panel.setup.clone()
+        };
+        self.print_panel = Some(crate::print::print_preview(&self.doc, &setup));
+    }
+
+    /// Export the model PDF to the working directory (same
+    /// place Save/Export write). Honest status either way.
+    pub fn export_print_pdf(&mut self) {
+        let Some(panel) = self.print_panel.clone() else {
+            return;
+        };
+        let stem = self
+            .source_name
+            .as_deref()
+            .and_then(|n| n.rsplit('.').nth(1))
+            .unwrap_or("crabby-office-document");
+        let path = format!("{stem}-model.pdf");
+        let pdf = crate::print::preview_to_pdf(&panel);
+        match std::fs::write(&path, &pdf) {
+            Ok(()) => {
+                self.status = self.locale.tf(
+                    "writer.print_exported",
+                    &[&path, &panel.page_count().to_string()],
+                );
+            }
+            Err(e) => {
+                self.status = format!("Model PDF export failed for {path}: {e}");
+            }
+        }
+    }
+
+    /// Writer Review > Stats: document statistics panel
+    /// (read-only; words/chars/sentences/reading+speaking).
+    pub fn show_writer_stats(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Statistics is a Writer action.".into();
+            return;
+        }
+        let st = self.doc.stats();
+        self.info_panel = Some((
+            "Document statistics".into(),
+            vec![
+                format!("Words: {}", st.words),
+                format!(
+                    "Characters: {} ({} without spaces)",
+                    st.chars, st.chars_no_spaces
+                ),
+                format!("Sentences: {}", st.sentences),
+                format!(
+                    "Paragraphs: {} ({} heading(s), {} title(s), {} list item(s))",
+                    st.paragraphs, st.headings, st.titles, st.list_items
+                ),
+                format!("Tables: {} ({} cell(s))", st.tables, st.table_cells),
+                format!(
+                    "Reading time: {} min at 200 wpm; speaking: {} min at 130 wpm",
+                    st.reading_minutes, st.speaking_minutes
+                ),
+                "Estimate from word counts; Esc closes.".into(),
+            ],
+        ));
+        self.status = format!("{} words. Statistics panel open (Esc closes).", st.words);
+    }
+
+    /// Slides Show > Timing: presenter timing plan panel
+    /// (notes words at 130 wpm + 5 s transition per slide;
+    /// slides without notes are flagged, not guessed).
+    pub fn show_deck_timing(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = "Timing is a Slides action.".into();
+            return;
+        }
+        let plan = self.deck.timing_plan(130, 5);
+        let total = self.deck.estimated_talk_secs(130, 5);
+        let mut lines: Vec<String> = plan
+            .iter()
+            .take(14)
+            .map(|t| {
+                format!(
+                    "Slide {}: {} - {}s ({} notes word(s){})",
+                    t.slide + 1,
+                    t.title,
+                    t.total_secs,
+                    t.notes_words,
+                    if t.has_notes { "" } else { ", no notes" }
+                )
+            })
+            .collect();
+        if plan.len() > 14 {
+            lines.push(format!("... and {} more slide(s)", plan.len() - 14));
+        }
+        lines.push(format!(
+            "Total estimate: {} min {}s at 130 wpm + 5s transitions. Esc closes.",
+            total / 60,
+            total % 60
+        ));
+        self.info_panel = Some(("Presenter timing plan".into(), lines));
+        self.status = format!(
+            "Timing plan: about {} min {}s for {} slide(s) (Esc closes).",
+            total / 60,
+            total % 60,
+            plan.len()
+        );
     }
 
     /// Data > Pivot (Leap-25): prompt for a pivot spec over
@@ -1686,6 +4436,234 @@ impl OfficeApp {
         if self.lint_report.is_some() && !matches!(id, "act:lint" | "act:lint-close") {
             return;
         }
+        // Picker / info panel are modal the same way.
+        if self.dv_picker.is_some()
+            && !id.starts_with("dv-choice:")
+            && !matches!(id, "act:dv-pick-close")
+        {
+            return;
+        }
+        if self.info_panel.is_some() && !matches!(id, "act:info-close") {
+            return;
+        }
+        if self.chart_panel.is_some() && !matches!(id, "act:chart-close" | "act:chart-cycle") {
+            return;
+        }
+        if self.merge_panel.is_some() && !matches!(id, "act:merge-close" | "act:merge-next") {
+            return;
+        }
+        if self.tracked_panel.is_some()
+            && !matches!(
+                id,
+                "act:tracked-close" | "act:tracked-accept-all" | "act:tracked-reject-all"
+            )
+        {
+            return;
+        }
+        if self.whatif_panel.is_some()
+            && !matches!(
+                id,
+                "act:whatif-close" | "act:whatif-cycle" | "act:whatif-apply"
+            )
+        {
+            return;
+        }
+        if self.inspector_panel.is_some()
+            && !matches!(id, "act:inspector-close" | "act:inspector-remove")
+        {
+            return;
+        }
+        if self.links_panel.is_some() && !matches!(id, "act:links-close" | "act:links-break") {
+            return;
+        }
+        if self.bibliography_panel.is_some()
+            && !matches!(id, "act:bibliography-close" | "act:bibliography-cite")
+        {
+            return;
+        }
+        if self.pdf_options_panel.is_some()
+            && !matches!(id, "act:pdfoptions-close" | "act:pdfoptions-record")
+        {
+            return;
+        }
+        if self.figures_panel.is_some() && !matches!(id, "act:figures-close" | "act:figures-insert")
+        {
+            return;
+        }
+        if self.autocorrect_panel.is_some()
+            && !matches!(id, "act:autocorrect-close" | "act:autocorrect-add")
+        {
+            return;
+        }
+        if self.readability_panel.is_some()
+            && !matches!(id, "act:readability-close" | "act:readability-record")
+        {
+            return;
+        }
+        if self.subtotals_panel.is_some()
+            && !matches!(id, "act:subtotals-close" | "act:subtotals-add")
+        {
+            return;
+        }
+        if self.defined_names_panel.is_some()
+            && !matches!(id, "act:defined-names-close" | "act:defined-names-record")
+        {
+            return;
+        }
+        if self.consolidation_panel.is_some()
+            && !matches!(id, "act:consolidation-close" | "act:consolidation-record")
+        {
+            return;
+        }
+        if self.handouts_panel.is_some()
+            && !matches!(id, "act:handouts-close" | "act:handouts-record")
+        {
+            return;
+        }
+        if self.slide_master_panel.is_some()
+            && !matches!(id, "act:slide-master-close" | "act:slide-master-record")
+        {
+            return;
+        }
+        if self.print_titles_panel.is_some()
+            && !matches!(id, "act:print-titles-close" | "act:print-titles-record")
+        {
+            return;
+        }
+        if self.theme_variants_panel.is_some()
+            && !matches!(id, "act:theme-variants-close" | "act:theme-variants-record")
+        {
+            return;
+        }
+        if self.cf_manager_panel.is_some()
+            && !matches!(id, "act:cf-manager-close" | "act:cf-manager-record")
+        {
+            return;
+        }
+        if self.cross_refs_panel.is_some()
+            && !matches!(id, "act:cross-refs-close" | "act:cross-refs-record")
+        {
+            return;
+        }
+        if self.slide_animation_panel.is_some()
+            && !matches!(
+                id,
+                "act:slide-animation-close" | "act:slide-animation-record"
+            )
+        {
+            return;
+        }
+        if self.slide_transitions_panel.is_some()
+            && !matches!(
+                id,
+                "act:slide-transitions-close" | "act:slide-transitions-record"
+            )
+        {
+            return;
+        }
+        if self.writer_sections_panel.is_some()
+            && !matches!(
+                id,
+                "act:writer-sections-close" | "act:writer-sections-record"
+            )
+        {
+            return;
+        }
+        if self.footnote_manager_panel.is_some()
+            && !matches!(
+                id,
+                "act:footnote-manager-close" | "act:footnote-manager-record"
+            )
+        {
+            return;
+        }
+        if self.dv_manager_panel.is_some()
+            && !matches!(id, "act:dv-manager-close" | "act:dv-manager-record")
+        {
+            return;
+        }
+        if self.data_connections_panel.is_some()
+            && !matches!(
+                id,
+                "act:data-connections-close" | "act:data-connections-record"
+            )
+        {
+            return;
+        }
+        if self.presenter_view_panel.is_some()
+            && !matches!(id, "act:presenter-view-close" | "act:presenter-view-record")
+        {
+            return;
+        }
+        if self.doc_properties_panel.is_some()
+            && !matches!(id, "act:doc-properties-close" | "act:doc-properties-record")
+        {
+            return;
+        }
+        if self.master_document_panel.is_some()
+            && !matches!(
+                id,
+                "act:master-document-close" | "act:master-document-record"
+            )
+        {
+            return;
+        }
+        if self.custom_shows_panel.is_some()
+            && !matches!(id, "act:custom-shows-close" | "act:custom-shows-record")
+        {
+            return;
+        }
+        if self.sparklines_panel.is_some()
+            && !matches!(id, "act:sparklines-close" | "act:sparklines-record")
+        {
+            return;
+        }
+        if self.solver_panel.is_some() && !matches!(id, "act:solver-close" | "act:solver-record") {
+            return;
+        }
+        if self.text_boxes_panel.is_some()
+            && !matches!(id, "act:text-boxes-close" | "act:text-boxes-record")
+        {
+            return;
+        }
+        if self.equations_panel.is_some()
+            && !matches!(id, "act:equations-close" | "act:equations-record")
+        {
+            return;
+        }
+        if self.array_formulas_panel.is_some()
+            && !matches!(id, "act:array-formulas-close" | "act:array-formulas-record")
+        {
+            return;
+        }
+        if self.rules_panel.is_some()
+            && !id.starts_with("rule-row:")
+            && !matches!(id, "act:rules-close" | "act:rules-delete")
+        {
+            return;
+        }
+        if let Some(n) = id.strip_prefix("rule-row:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < self.rules_rows().len() {
+                    self.rules_panel = Some((i, false));
+                }
+            }
+            return;
+        }
+        if self.print_panel.is_some()
+            && !matches!(
+                id,
+                "act:print-close" | "act:print-paper" | "act:print-export"
+            )
+        {
+            return;
+        }
+        if let Some(n) = id.strip_prefix("dv-choice:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.confirm_dv_picker(Some(i));
+            }
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1870,6 +4848,14 @@ impl OfficeApp {
                 | "copy-cells"
                 | "lint"
                 | "lint-close"
+                | "dv-pick"
+                | "dv-pick-close"
+                | "stats"
+                | "timing"
+                | "info-close"
+                | "chart"
+                | "chart-close"
+                | "chart-cycle"
         ) {
             self.dirty = true;
         }
@@ -1962,36 +4948,6 @@ impl OfficeApp {
                 );
                 self.writer_block = at;
                 self.status = "Inserted a Heading 2.".into();
-            }
-            (AppMode::Writer, "toc") => {
-                let at = (self.writer_block + 1).min(self.doc.blocks.len());
-                let n = self.doc.insert_table_of_contents(at);
-                if n == 0 {
-                    self.status = "No headings yet: add Heading 1-3 paragraphs, then insert Contents.".into();
-                } else {
-                    self.dirty = true;
-                    self.status = format!("Inserted Contents with {n} heading(s) (no page numbers: no pagination model).");
-                }
-            }
-            (AppMode::Writer, "stats") => {
-                let st = self.doc.stats();
-                self.status = format!(
-                    "{} words, {} characters ({} without spaces), {} sentences, {} paragraphs, {} headings, {} tables; reading {} min, speaking {} min",
-                    st.words, st.chars, st.chars_no_spaces, st.sentences, st.paragraphs,
-                    st.headings, st.tables, st.reading_minutes, st.speaking_minutes
-                );
-            }
-            (AppMode::Slides, "timing") => {
-                let plan = self.deck.timing_plan(130, 5);
-                let total: u32 = plan.iter().map(|t| t.total_secs).sum();
-                let no_notes = plan.iter().filter(|t| !t.has_notes).count();
-                self.status = format!(
-                    "Estimated talk {}:{:02} at 130 wpm + 5s transitions ({} slides, {} without notes)",
-                    total / 60,
-                    total % 60,
-                    plan.len(),
-                    no_notes
-                );
             }
             (_, "lint") => self.run_lint(),
             (_, "lint-close") => self.escape(),
@@ -2192,6 +5148,138 @@ impl OfficeApp {
             (AppMode::Sheets, "validate") => self.begin_validate(),
             (AppMode::Sheets, "clear-validate") => self.clear_validate(),
             (AppMode::Sheets, "pivot") => self.begin_pivot(),
+            (AppMode::Sheets, "dv-pick") => self.begin_dv_picker(),
+            (AppMode::Sheets, "rules") => self.begin_rules(),
+            (AppMode::Sheets, "chart") => self.begin_chart(),
+            (_, "chart-close") => self.escape(),
+            (_, "chart-cycle") => self.cycle_chart(),
+            (AppMode::Writer, "mail-merge") => self.begin_mail_merge(),
+            (_, "merge-close") => self.escape(),
+            (_, "merge-next") => self.next_merge_record(),
+            (AppMode::Writer, "tracked-changes") => self.begin_tracked_changes(),
+            (_, "tracked-close") => self.escape(),
+            (_, "tracked-accept-all") => self.resolve_tracked_all(true),
+            (_, "tracked-reject-all") => self.resolve_tracked_all(false),
+            (AppMode::Writer, "inspector") => self.begin_inspector(),
+            (_, "inspector-close") => self.escape(),
+            (_, "inspector-remove") => self.apply_inspector_remove(),
+            (AppMode::Writer, "external-links") => self.begin_links(),
+            (_, "links-close") => self.escape(),
+            (_, "links-break") => self.apply_links_break(),
+            (AppMode::Writer, "bibliography") => self.begin_bibliography(),
+            (_, "bibliography-close") => self.escape(),
+            (_, "bibliography-cite") => self.apply_bibliography_cite(),
+            (AppMode::Writer, "pdf-options") => self.begin_pdf_options(),
+            (_, "pdfoptions-close") => self.escape(),
+            (_, "pdfoptions-record") => self.apply_pdf_options_record(),
+            (AppMode::Writer, "figures-index") => self.begin_figures_index(),
+            (_, "figures-close") => self.escape(),
+            (_, "figures-insert") => self.apply_figures_insert(),
+            (AppMode::Writer, "autocorrect") => self.begin_autocorrect(),
+            (_, "autocorrect-close") => self.escape(),
+            (_, "autocorrect-add") => self.apply_autocorrect_add(),
+            (AppMode::Writer, "readability") => self.begin_readability(),
+            (_, "readability-close") => self.escape(),
+            (_, "readability-record") => self.apply_readability_record(),
+            (AppMode::Sheets, "subtotals") => self.begin_subtotals(),
+            (_, "subtotals-close") => self.escape(),
+            (_, "subtotals-add") => self.apply_subtotals_add(),
+            (AppMode::Sheets, "defined-names") => self.begin_defined_names(),
+            (_, "defined-names-close") => self.escape(),
+            (_, "defined-names-record") => self.apply_defined_names_record(),
+            (AppMode::Sheets, "consolidation") => self.begin_consolidation(),
+            (_, "consolidation-close") => self.escape(),
+            (_, "consolidation-record") => self.apply_consolidation_record(),
+            (AppMode::Slides, "handouts") => self.begin_handouts(),
+            (_, "handouts-close") => self.escape(),
+            (_, "handouts-record") => self.apply_handouts_record(),
+            (AppMode::Slides, "slide-master") => self.begin_slide_master(),
+            (_, "slide-master-close") => self.escape(),
+            (_, "slide-master-record") => self.apply_slide_master_record(),
+            (AppMode::Sheets, "print-titles") => self.begin_print_titles(),
+            (_, "print-titles-close") => self.escape(),
+            (_, "print-titles-record") => self.apply_print_titles_record(),
+            (AppMode::Slides, "theme-variants") => self.begin_theme_variants(),
+            (_, "theme-variants-close") => self.escape(),
+            (_, "theme-variants-record") => self.apply_theme_variants_record(),
+            (AppMode::Sheets, "cf-manager") => self.begin_cf_manager(),
+            (_, "cf-manager-close") => self.escape(),
+            (_, "cf-manager-record") => self.apply_cf_manager_record(),
+            (AppMode::Writer, "cross-refs") => self.begin_cross_refs(),
+            (_, "cross-refs-close") => self.escape(),
+            (_, "cross-refs-record") => self.apply_cross_refs_record(),
+            (AppMode::Slides, "slide-animation") => self.begin_slide_animation(),
+            (_, "slide-animation-close") => self.escape(),
+            (_, "slide-animation-record") => self.apply_slide_animation_record(),
+            (AppMode::Slides, "slide-transitions") => self.begin_slide_transitions(),
+            (_, "slide-transitions-close") => self.escape(),
+            (_, "slide-transitions-record") => self.apply_slide_transitions_record(),
+            (AppMode::Writer, "writer-sections") => self.begin_writer_sections(),
+            (_, "writer-sections-close") => self.escape(),
+            (_, "writer-sections-record") => self.apply_writer_sections_record(),
+            (AppMode::Writer, "footnote-manager") => self.begin_footnote_manager(),
+            (_, "footnote-manager-close") => self.escape(),
+            (_, "footnote-manager-record") => self.apply_footnote_manager_record(),
+            (AppMode::Writer, "doc-properties") => self.begin_doc_properties(),
+            (_, "doc-properties-close") => self.escape(),
+            (_, "doc-properties-record") => self.apply_doc_properties_record(),
+            (AppMode::Slides, "presenter-view") => self.begin_presenter_view(),
+            (_, "presenter-view-close") => self.escape(),
+            (_, "presenter-view-record") => self.apply_presenter_view_record(),
+            (AppMode::Sheets, "data-connections") => self.begin_data_connections(),
+            (_, "data-connections-close") => self.escape(),
+            (_, "data-connections-record") => self.apply_data_connections_record(),
+            (AppMode::Sheets, "dv-manager") => self.begin_dv_manager(),
+            (_, "dv-manager-close") => self.escape(),
+            (_, "dv-manager-record") => self.apply_dv_manager_record(),
+            (AppMode::Writer, "master-document") => self.begin_master_document(),
+            (_, "master-document-close") => self.escape(),
+            (_, "master-document-record") => self.apply_master_document_record(),
+            (AppMode::Slides, "custom-shows") => self.begin_custom_shows(),
+            (_, "custom-shows-close") => self.escape(),
+            (_, "custom-shows-record") => self.apply_custom_shows_record(),
+            (AppMode::Sheets, "sparklines") => self.begin_sparklines(),
+            (_, "sparklines-close") => self.escape(),
+            (_, "sparklines-record") => self.apply_sparklines_record(),
+            (AppMode::Sheets, "solver") => self.begin_solver(),
+            (_, "solver-close") => self.escape(),
+            (_, "solver-record") => self.apply_solver_record(),
+            (AppMode::Writer, "text-boxes") => self.begin_text_boxes(),
+            (_, "text-boxes-close") => self.escape(),
+            (_, "text-boxes-record") => self.apply_text_boxes_record(),
+            (AppMode::Writer, "equations") => self.begin_equations(),
+            (_, "equations-close") => self.escape(),
+            (_, "equations-record") => self.apply_equations_record(),
+            (AppMode::Sheets, "array-formulas") => self.begin_array_formulas(),
+            (_, "array-formulas-close") => self.escape(),
+            (_, "array-formulas-record") => self.apply_array_formulas_record(),
+            (AppMode::Sheets, "what-if") => self.begin_what_if(),
+            (_, "whatif-close") => self.escape(),
+            (_, "whatif-cycle") => self.cycle_what_if(),
+            (_, "whatif-apply") => self.apply_what_if(),
+            (_, "rules-close") => self.escape(),
+            (_, "rules-delete") => self.delete_selected_rule(),
+            (_, "dv-pick-close") => self.escape(),
+            (AppMode::Writer, "contents") | (AppMode::Writer, "toc") => {
+                if self.insert_contents() == 0 {
+                    self.dirty = was_dirty;
+                }
+            }
+            (AppMode::Writer, "stats") => self.show_writer_stats(),
+            (AppMode::Writer, "live-contents") => {
+                if self.insert_live_contents() == 0 {
+                    self.dirty = was_dirty;
+                }
+            }
+            (AppMode::Writer, "refresh-fields") => {
+                self.refresh_fields();
+            }
+            (AppMode::Writer, "print-pdf") => self.show_print_preview(),
+            (_, "print-close") => self.escape(),
+            (_, "print-paper") => self.cycle_print_paper(),
+            (_, "print-export") => self.export_print_pdf(),
+            (AppMode::Slides, "timing") => self.show_deck_timing(),
+            (_, "info-close") => self.escape(),
             (_, "cf-confirm") => self.confirm_conditional(),
             (_, "cf-close") => self.escape(),
             (_, "dv-confirm") => self.confirm_validate(),
@@ -2377,7 +5465,46 @@ impl OfficeApp {
     }
 
     pub fn type_text(&mut self, s: &str) {
-        if self.lint_report.is_some() {
+        if self.lint_report.is_some()
+            || self.dv_picker.is_some()
+            || self.info_panel.is_some()
+            || self.rules_panel.is_some()
+            || self.chart_panel.is_some()
+            || self.merge_panel.is_some()
+            || self.tracked_panel.is_some()
+            || self.whatif_panel.is_some()
+            || self.inspector_panel.is_some()
+            || self.links_panel.is_some()
+            || self.bibliography_panel.is_some()
+            || self.pdf_options_panel.is_some()
+            || self.figures_panel.is_some()
+            || self.autocorrect_panel.is_some()
+            || self.readability_panel.is_some()
+            || self.subtotals_panel.is_some()
+            || self.defined_names_panel.is_some()
+            || self.consolidation_panel.is_some()
+            || self.handouts_panel.is_some()
+            || self.slide_master_panel.is_some()
+            || self.print_titles_panel.is_some()
+            || self.theme_variants_panel.is_some()
+            || self.cf_manager_panel.is_some()
+            || self.cross_refs_panel.is_some()
+            || self.slide_animation_panel.is_some()
+            || self.slide_transitions_panel.is_some()
+            || self.writer_sections_panel.is_some()
+            || self.footnote_manager_panel.is_some()
+            || self.doc_properties_panel.is_some()
+            || self.presenter_view_panel.is_some()
+            || self.data_connections_panel.is_some()
+            || self.dv_manager_panel.is_some()
+            || self.master_document_panel.is_some()
+            || self.custom_shows_panel.is_some()
+            || self.sparklines_panel.is_some()
+            || self.array_formulas_panel.is_some()
+            || self.equations_panel.is_some()
+            || self.text_boxes_panel.is_some()
+            || self.solver_panel.is_some()
+        {
             return;
         }
         if let Some(buf) = &mut self.open_prompt {
@@ -2462,7 +5589,46 @@ impl OfficeApp {
     }
 
     pub fn backspace(&mut self) {
-        if self.lint_report.is_some() {
+        if self.lint_report.is_some()
+            || self.dv_picker.is_some()
+            || self.info_panel.is_some()
+            || self.rules_panel.is_some()
+            || self.chart_panel.is_some()
+            || self.merge_panel.is_some()
+            || self.tracked_panel.is_some()
+            || self.whatif_panel.is_some()
+            || self.inspector_panel.is_some()
+            || self.links_panel.is_some()
+            || self.bibliography_panel.is_some()
+            || self.pdf_options_panel.is_some()
+            || self.figures_panel.is_some()
+            || self.autocorrect_panel.is_some()
+            || self.readability_panel.is_some()
+            || self.subtotals_panel.is_some()
+            || self.defined_names_panel.is_some()
+            || self.consolidation_panel.is_some()
+            || self.handouts_panel.is_some()
+            || self.slide_master_panel.is_some()
+            || self.print_titles_panel.is_some()
+            || self.theme_variants_panel.is_some()
+            || self.cf_manager_panel.is_some()
+            || self.cross_refs_panel.is_some()
+            || self.slide_animation_panel.is_some()
+            || self.slide_transitions_panel.is_some()
+            || self.writer_sections_panel.is_some()
+            || self.footnote_manager_panel.is_some()
+            || self.doc_properties_panel.is_some()
+            || self.presenter_view_panel.is_some()
+            || self.data_connections_panel.is_some()
+            || self.dv_manager_panel.is_some()
+            || self.master_document_panel.is_some()
+            || self.custom_shows_panel.is_some()
+            || self.sparklines_panel.is_some()
+            || self.array_formulas_panel.is_some()
+            || self.equations_panel.is_some()
+            || self.text_boxes_panel.is_some()
+            || self.solver_panel.is_some()
+        {
             return;
         }
         if let Some(buf) = &mut self.open_prompt {
@@ -2549,7 +5715,15 @@ impl OfficeApp {
     }
 
     pub fn enter(&mut self) {
-        if self.lint_report.is_some() {
+        if self.rules_panel.is_some() {
+            self.delete_selected_rule();
+            return;
+        }
+        if self.dv_picker.is_some() {
+            self.confirm_dv_picker(None);
+            return;
+        }
+        if self.lint_report.is_some() || self.info_panel.is_some() {
             return;
         }
         if self.open_prompt.is_some() {
@@ -2652,6 +5826,18 @@ impl OfficeApp {
     }
 
     pub fn move_selection(&mut self, dx: i32, dy: i32) {
+        if self.rules_panel.is_some() {
+            if dy != 0 {
+                self.rules_move(dy);
+            }
+            return;
+        }
+        if self.dv_picker.is_some() {
+            if dy != 0 {
+                self.dv_picker_move(dy);
+            }
+            return;
+        }
         if self.presenting {
             self.present_step(dx + dy > 0);
             return;
@@ -2683,6 +5869,10 @@ impl OfficeApp {
     /// it removes the last character of the current paragraph
     /// (append-oriented editing; there is no caret selection yet).
     pub fn delete_key(&mut self) {
+        if self.rules_panel.is_some() {
+            self.delete_selected_rule();
+            return;
+        }
         match self.mode {
             AppMode::Sheets => self.action("clear-cell"),
             AppMode::Slides => {
@@ -2862,8 +6052,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
-                    b("act:toc", "Contents", "heading"),
-                    b("act:stats", "Stats", "lint"),
+                    b("act:contents", "Contents", "contents"),
+                    b("act:live-contents", "Live contents", "contents"),
+                    b("act:figures-index", "Figures", "contents"),
                 ],
             },
             RibbonGroup {
@@ -2871,6 +6062,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
+                    b("act:autocorrect", "Correct", "lint"),
+                    b("act:readability", "Readability", "stats"),
                 ],
             },
         ],
@@ -2880,6 +6073,13 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
+                    b("act:cross-refs", "X-ref", "contents"),
+                    b("act:writer-sections", "Sections", "contents"),
+                    b("act:footnote-manager", "Notes", "contents"),
+                    b("act:doc-properties", "Props", "contents"),
+                    b("act:master-document", "Master doc", "contents"),
+                    b("act:text-boxes", "Text boxes", "contents"),
+                    b("act:equations", "Equations", "sum"),
                 ],
             },
             RibbonGroup {
@@ -2893,9 +6093,17 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Review",
                 buttons: vec![
                     b("act:lint", "Lint", "lint"),
-                    b("act:stats", "Stats", "lint"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
+                    b("act:stats", "Stats", "stats"),
+                    b("act:refresh-fields", "Refresh", "contents"),
+                    b("act:print-pdf", "Print/PDF", "export"),
+                    b("act:mail-merge", "Mail merge", "merge"),
+                    b("act:tracked-changes", "Changes", "merge"),
+                    b("act:inspector", "Inspector", "lint"),
+                    b("act:external-links", "Links", "find"),
+                    b("act:bibliography", "Citations", "contents"),
+                    b("act:pdf-options", "PDF opts", "export"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -2940,6 +6148,40 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
+                    b("act:print-titles", "Print titles", "contents"),
+                ],
+            },
+        ],
+        // Insert tab: shorter rows so the Leap-43 CF
+        // manager button fits at 1280px without pushing
+        // Data > Freeze off the Formulas/Data row.
+        (AppMode::Sheets, 2) => vec![
+            RibbonGroup {
+                label: "Formulas",
+                buttons: vec![
+                    b("act:sum", "AutoSum", "sum"),
+                    b("act:recalc", "Recalc", "recalc"),
+                    b("act:subtotals", "Subtotals", "sum"),
+                    b("act:defined-names", "Names", "contents"),
+                    b("act:consolidation", "Consolidate", "merge"),
+                    b("act:cf-manager", "CF mgr", "conditional"),
+                    b("act:dv-manager", "DV mgr", "validate"),
+                    b("act:data-connections", "Data conn", "merge"),
+                    b("act:sparklines", "Sparklines", "chart"),
+                    b("act:solver", "Solver", "chart"),
+                    b("act:array-formulas", "Array fx", "sum"),
+                ],
+            },
+            RibbonGroup {
+                label: "Data",
+                buttons: vec![
+                    b("act:sort", "Sort", "sort"),
+                    b("act:filter", "Filter", "filter"),
+                    b("act:conditional", "Conditional", "conditional"),
+                    b("act:validate", "Validate", "validate"),
+                    b("act:pivot", "Pivot", "pivot"),
+                    b("act:chart", "Chart", "chart"),
+                    b("act:freeze", "Freeze", "freeze"),
                 ],
             },
         ],
@@ -2949,6 +6191,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
+                    b("act:subtotals", "Subtotals", "sum"),
+                    b("act:defined-names", "Names", "contents"),
+                    b("act:consolidation", "Consolidate", "merge"),
                 ],
             },
             RibbonGroup {
@@ -2961,8 +6206,12 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:conditional", "Conditional", "conditional"),
                     b("act:clear-conditional", "Clear cond.", "clear-conditional"),
                     b("act:validate", "Validate", "validate"),
+                    b("act:dv-pick", "Pick", "pick"),
                     b("act:pivot", "Pivot", "pivot"),
                     b("act:clear-validate", "Clear valid.", "clear-validate"),
+                    b("act:rules", "Rules", "conditional"),
+                    b("act:chart", "Chart", "chart"),
+                    b("act:what-if", "What-if", "chart"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -2988,6 +6237,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:new-slide", "New slide", "plus"),
                     b("act:duplicate", "Duplicate", "copy"),
                     b("act:delete-slide", "Delete", "trash"),
+                    b("act:slide-master", "Master", "contents"),
                 ],
             },
             RibbonGroup {
@@ -3014,7 +6264,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:from-start", "From start", "play"),
                     b("act:present", "Present", "play"),
-                    b("act:timing", "Timing", "lint"),
+                    b("act:timing", "Timing", "timing"),
+                    b("act:handouts", "Handouts", "contents"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
@@ -3022,6 +6273,16 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
         ],
         (AppMode::Slides, _) => vec![
+            RibbonGroup {
+                label: "Design",
+                buttons: vec![
+                    b("act:theme-variants", "Themes", "contents"),
+                    b("act:slide-animation", "Animate", "timing"),
+                    b("act:slide-transitions", "Transition", "timing"),
+                    b("act:presenter-view", "Presenter", "play"),
+                    b("act:custom-shows", "Custom shows", "play"),
+                ],
+            },
             RibbonGroup {
                 label: "Insert",
                 buttons: vec![
@@ -3049,7 +6310,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Review",
                 buttons: vec![
                     b("act:lint", "Lint", "lint"),
-                    b("act:timing", "Timing", "lint"),
+                    b("act:timing", "Timing", "timing"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                 ],
@@ -3515,6 +6776,157 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                 CRAB,
             );
         }
+        "pick" | "validate" => {
+            // List box with a chevron (pick) / check (validate).
+            p.border(Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0), 3.0, 1.6, ink);
+            if kind == "pick" {
+                p.line(
+                    Point::new(cx - 5.0, cy - 2.0),
+                    Point::new(cx, cy + 3.0),
+                    2.2,
+                    CRAB,
+                );
+                p.line(
+                    Point::new(cx, cy + 3.0),
+                    Point::new(cx + 5.0, cy - 2.0),
+                    2.2,
+                    CRAB,
+                );
+            } else {
+                p.line(
+                    Point::new(cx - 6.0, cy),
+                    Point::new(cx - 2.0, cy + 4.0),
+                    2.2,
+                    CRAB,
+                );
+                p.line(
+                    Point::new(cx - 2.0, cy + 4.0),
+                    Point::new(cx + 6.0, cy - 5.0),
+                    2.2,
+                    CRAB,
+                );
+            }
+        }
+        "contents" => {
+            // Heading lines with dotted leaders.
+            for i in 0..3 {
+                let y = cy - 7.0 + i as f32 * 7.0;
+                let indent = if i == 1 { 3.0 } else { 0.0 };
+                p.line(
+                    Point::new(cx - 10.0 + indent, y),
+                    Point::new(cx + 2.0, y),
+                    2.2,
+                    ink,
+                );
+                p.circle(Point::new(cx + 7.0, y), 1.4, ink);
+                p.circle(Point::new(cx + 11.0, y), 1.4, ink);
+            }
+        }
+        "stats" => {
+            // Three bars of rising height.
+            for (i, hgt) in [7.0, 12.0, 17.0].iter().enumerate() {
+                p.fill_rect(
+                    Rect::new(cx - 10.0 + i as f32 * 8.0, cy + 9.0 - hgt, 5.0, *hgt),
+                    if i == 2 { CRAB } else { ink },
+                );
+            }
+        }
+        "chart" => {
+            // Axes with bars and a rising trendline.
+            p.line(
+                Point::new(cx - 9.0, cy + 9.0),
+                Point::new(cx + 10.0, cy + 9.0),
+                1.8,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 9.0, cy + 9.0),
+                Point::new(cx - 9.0, cy - 9.0),
+                1.8,
+                ink,
+            );
+            for (i, hgt) in [6.0f32, 10.0, 14.0].iter().enumerate() {
+                let x = cx - 5.0 + i as f32 * 6.0;
+                p.fill_rect(Rect::new(x, cy + 9.0 - hgt, 4.0, *hgt), ink.with_alpha(140));
+            }
+            p.line(
+                Point::new(cx - 6.0, cy + 2.0),
+                Point::new(cx + 9.0, cy - 8.0),
+                2.0,
+                ink,
+            );
+        }
+        "timing" => {
+            // Clock face with hands.
+            p.circle(Point::new(cx, cy), 10.0, ink.with_alpha(40));
+            p.border(Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0), 10.0, 1.8, ink);
+            p.line(Point::new(cx, cy), Point::new(cx, cy - 6.0), 2.0, ink);
+            p.line(
+                Point::new(cx, cy),
+                Point::new(cx + 5.0, cy + 2.0),
+                2.0,
+                CRAB,
+            );
+        }
+        "conditional" | "pivot" => {
+            // Grid; conditional shades one cell, pivot shades
+            // the header row and column.
+            let r = Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0);
+            p.border(r, 2.0, 1.6, ink);
+            p.line(
+                Point::new(cx - 3.5, cy - 9.0),
+                Point::new(cx - 3.5, cy + 9.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 3.5, cy - 9.0),
+                Point::new(cx + 3.5, cy + 9.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 11.0, cy - 3.0),
+                Point::new(cx + 11.0, cy - 3.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 11.0, cy + 3.0),
+                Point::new(cx + 11.0, cy + 3.0),
+                1.2,
+                ink,
+            );
+            if kind == "conditional" {
+                p.fill_rect(
+                    Rect::new(cx - 3.5, cy - 3.0, 7.0, 6.0),
+                    CRAB.with_alpha(200),
+                );
+            } else {
+                p.fill_rect(
+                    Rect::new(cx - 11.0, cy - 9.0, 22.0, 6.0),
+                    ink.with_alpha(120),
+                );
+                p.fill_rect(
+                    Rect::new(cx - 11.0, cy - 3.0, 7.5, 12.0),
+                    CRAB.with_alpha(160),
+                );
+            }
+        }
+        "clear-conditional" | "clear-validate" => {
+            p.line(
+                Point::new(cx - 7.0, cy - 7.0),
+                Point::new(cx + 7.0, cy + 7.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 7.0, cy - 7.0),
+                Point::new(cx - 7.0, cy + 7.0),
+                2.2,
+                CRAB,
+            );
+        }
         _ => {
             p.circle(Point::new(cx, cy), 5.0, ink);
         }
@@ -3704,11 +7116,17 @@ fn draw_ribbon(
     let mut gx = panel.x() + 14.0;
     for (gi, group) in groups.iter().enumerate() {
         let group_w = group.buttons.len() as f32 * 62.0;
-        if gx + group_w > panel.right() - 12.0 {
+        if gx > panel.right() - 12.0 {
             break;
         }
+        // Partial groups still draw the buttons that fit:
+        // dropping a whole group hid Data actions (Freeze)
+        // once the Formulas group grew.
         for (bi, btn) in group.buttons.iter().enumerate() {
             let r = Rect::new(gx + bi as f32 * 62.0, gy, 58.0, 52.0);
+            if r.right() > panel.right() - 12.0 {
+                continue;
+            }
             if r.contains(app.hover) {
                 p.rounded_rect(r, 9.0, pal.hover);
                 p.border(r, 9.0, 1.0, pal.border);
@@ -3867,11 +7285,15 @@ fn draw_writer(
         })
         .collect();
     let total_h: f32 = block_heights.iter().sum();
-    let pages = ((total_h / avail_h).ceil() as usize).max(1);
+    // Leap-29: page count / current page / thumbnail jumps
+    // come from the model pagination engine (the same layout
+    // TOC page numbers use), not from window-height division.
+    let pagination = app.doc.paginate(crate::writer::PageGeometry::default());
+    let pages = pagination.page_count();
     let cur_block = app.writer_block.min(block_heights.len().saturating_sub(1));
     let cur_top: f32 = block_heights[..cur_block].iter().sum();
     let cur_bottom = cur_top + block_heights.get(cur_block).copied().unwrap_or(0.0);
-    let current_page = ((cur_top / avail_h) as usize).min(pages - 1);
+    let current_page = pagination.page_of_block(cur_block).saturating_sub(1);
     // Scroll only enough to keep the current paragraph visible.
     let scroll_offset = if cur_bottom <= avail_h {
         0.0
@@ -3882,7 +7304,14 @@ fn draw_writer(
     // Navigation pane.
     let nav = Rect::new(area.x(), area.y(), nav_w, area.height());
     chrome::card(p, nav, pal, glass);
-    chrome::heading(text, p, "Navigation", nav.x() + 16.0, nav.y() + 30.0, pal);
+    chrome::heading(
+        text,
+        p,
+        app.locale.t("writer.navigation"),
+        nav.x() + 16.0,
+        nav.y() + 30.0,
+        pal,
+    );
     let mut ny = nav.y() + 52.0;
     for (block, style, title) in app.doc.headings() {
         let indent = match style {
@@ -3900,7 +7329,7 @@ fn draw_writer(
             pal.info
         };
         p.circle(Point::new(r.x() + 12.0 + indent, r.center().y), 3.0, dot);
-        let label = text.fit(&title, 12.0, nav_w - 56.0 - indent);
+        let label = text.fit(&title, 12.0, nav_w - 84.0 - indent);
         text.draw(
             p,
             &label,
@@ -3909,13 +7338,23 @@ fn draw_writer(
             12.0,
             pal.ink,
         );
+        // Model-pagination page number for this heading.
+        text.draw_right(
+            p,
+            &format!("{}", pagination.page_of_block(block)),
+            r.right() - 10.0,
+            r.center().y + 4.0,
+            11.0,
+            pal.muted,
+            false,
+        );
         app.hits.push_semantic(
             r,
             format!("nav:{block}"),
-            HitMeta::button(format!("Go to {title}"))
+            HitMeta::button(app.locale.tf("writer.go_to", &[&title]))
                 .role(ui::Role::ListItem)
                 .selected(selected)
-                .group("Document navigation"),
+                .group(app.locale.t("writer.document_navigation")),
         );
         ny += 34.0;
         if ny > nav.bottom() - 150.0 {
@@ -3927,7 +7366,7 @@ fn draw_writer(
     let thumb_y = nav.bottom() - 138.0;
     text.draw_bold(
         p,
-        &format!("Pages ({pages})"),
+        &app.locale.tf("writer.pages", &[&pages.to_string()]),
         nav.x() + 16.0,
         thumb_y,
         12.0,
@@ -3968,14 +7407,17 @@ fn draw_writer(
         );
         // Mini lines from the actual blocks on this page.
         let mut acc = 0.0f32;
-        let mut first_block = app.doc.blocks.len().saturating_sub(1);
+        let first_block = pagination.first_block_on_page(page_no + 1);
         let mut li = 0usize;
         for (bi, block) in app.doc.blocks.iter().enumerate() {
             let hgt = block_heights.get(bi).copied().unwrap_or(0.0);
-            if acc + hgt > page_no as f32 * avail_h && acc < (page_no + 1) as f32 * avail_h {
-                if li == 0 {
-                    first_block = bi;
-                }
+            let _ = acc;
+            if pagination
+                .pages
+                .get(page_no)
+                .map(|spans| spans.iter().any(|span| span.block == bi))
+                .unwrap_or(false)
+            {
                 if li < 7 {
                     let len = block.plain_text().chars().count();
                     let lw = (18.0 + (len % 40) as f32).min(58.0);
@@ -4006,10 +7448,13 @@ fn draw_writer(
         app.hits.push_semantic(
             r,
             format!("nav:{first_block}"),
-            HitMeta::button(format!("Go to page {}", page_no + 1))
-                .role(ui::Role::ListItem)
-                .selected(active)
-                .group("Pages"),
+            HitMeta::button(
+                app.locale
+                    .tf("writer.go_to_page", &[&(page_no + 1).to_string()]),
+            )
+            .role(ui::Role::ListItem)
+            .selected(active)
+            .group(app.locale.t("writer.pages_group")),
         );
     }
 
@@ -6570,6 +10015,1921 @@ fn draw_lint_overlay(
     draw_overlay_buttons(app, text, p, card, pal, &[("act:lint-close", "Close")]);
 }
 
+fn draw_dv_picker_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some((addr, choices, highlight)) = app.dv_picker.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    // Window of at most 10 rows around the highlight; the
+    // count line keeps the full list size honest.
+    let shown = choices.len().min(10);
+    let start = highlight
+        .saturating_sub(shown / 2)
+        .min(choices.len() - shown);
+    let card_w = 460.0f32.min(w - 48.0);
+    let card_h = 150.0 + shown as f32 * 34.0;
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &app.locale.tf("dv.picker.title", &[&addr.name()]),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &app.locale.tf(
+                "dv.picker.hint",
+                &[
+                    &(start + 1).to_string(),
+                    &(start + shown).to_string(),
+                    &choices.len().to_string(),
+                ],
+            ),
+            12.5,
+            inner_w,
+        ),
+        x,
+        card.y() + 58.0,
+        12.5,
+        pal.muted,
+    );
+    let current = app.sheet.display(addr);
+    for (row, i) in (start..start + shown).enumerate() {
+        let r = Rect::new(x, card.y() + 72.0 + row as f32 * 34.0, inner_w, 30.0);
+        if i == highlight {
+            p.rounded_rect(r, 8.0, pal.hover);
+            p.border(r, 8.0, 1.4, pal.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, pal.chip);
+        }
+        let is_current = choices[i].eq_ignore_ascii_case(&current);
+        let mark = if is_current {
+            format!("  ({})", app.locale.t("dv.picker.current"))
+        } else {
+            String::new()
+        };
+        text.draw(
+            p,
+            &text.fit(&format!("{}{mark}", choices[i]), 13.5, inner_w - 24.0),
+            r.x() + 12.0,
+            r.center().y + 4.5,
+            13.5,
+            pal.ink,
+        );
+        app.hits.push_semantic(
+            r,
+            format!("dv-choice:{i}"),
+            HitMeta::button(if is_current {
+                format!(
+                    "{}: {} ({})",
+                    addr.name(),
+                    choices[i],
+                    app.locale.t("dv.picker.current")
+                )
+            } else {
+                format!("{}: {}", addr.name(), choices[i])
+            })
+            .role(ui::Role::ListItem)
+            .group(app.locale.t("dv.picker.title").replace("{0}", &addr.name()))
+            .selected(i == highlight),
+        );
+    }
+    draw_overlay_buttons(app, text, p, card, pal, &[("act:dv-pick-close", "Cancel")]);
+}
+
+fn draw_rules_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some((highlight, armed)) = app.rules_panel else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let rows = app.rules_rows();
+    let shown = rows.len().min(10);
+    let start = if shown == 0 {
+        0
+    } else {
+        highlight.saturating_sub(shown / 2).min(rows.len() - shown)
+    };
+    let card_w = 700.0f32.min(w - 48.0);
+    let card_h = 170.0 + shown.max(1) as f32 * 34.0;
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &app.locale.tf("rules.title", &[&app.sheet.name]),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &app.locale.tf(
+                "rules.hint",
+                &[
+                    &app.sheet.cf_rules.len().to_string(),
+                    &app.sheet.dv_rules.len().to_string(),
+                ],
+            ),
+            12.5,
+            inner_w,
+        ),
+        x,
+        card.y() + 58.0,
+        12.5,
+        pal.muted,
+    );
+    if rows.is_empty() {
+        text.draw(
+            p,
+            app.locale.t("rules.empty"),
+            x,
+            card.y() + 96.0,
+            13.5,
+            pal.ink,
+        );
+    }
+    for (row, i) in (start..start + shown).enumerate() {
+        let r = Rect::new(x, card.y() + 72.0 + row as f32 * 34.0, inner_w, 30.0);
+        if i == highlight {
+            p.rounded_rect(r, 8.0, pal.hover);
+            p.border(r, 8.0, 1.4, if armed { pal.danger } else { pal.accent });
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, pal.chip);
+        }
+        text.draw(
+            p,
+            &text.fit(&rows[i].2, 13.5, inner_w - 24.0),
+            r.x() + 12.0,
+            r.center().y + 4.5,
+            13.5,
+            pal.ink,
+        );
+        app.hits.push_semantic(
+            r,
+            format!("rule-row:{i}"),
+            HitMeta::button(rows[i].2.clone())
+                .role(ui::Role::ListItem)
+                .group(app.locale.tf("rules.title", &[&app.sheet.name]))
+                .selected(i == highlight),
+        );
+    }
+    let delete_label = if armed {
+        app.locale.t("rules.delete_confirm")
+    } else {
+        app.locale.t("rules.delete")
+    };
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:rules-delete", delete_label),
+            ("act:rules-close", "Close"),
+        ],
+    );
+}
+
+fn draw_info_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some((title, lines)) = app.info_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 620.0f32.min(w - 48.0);
+    let card_h = (140.0 + lines.len() as f32 * 23.0).min(h - 120.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(text, p, &title, x, card.y() + 34.0, pal);
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, inner_w),
+            x,
+            card.y() + 66.0 + i as f32 * 23.0,
+            13.0,
+            pal.ink,
+        );
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "info-summary",
+        HitMeta::button(format!("{title}: {}", lines.join("; ")))
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    draw_overlay_buttons(app, text, p, card, pal, &[("act:info-close", "Close")]);
+}
+
+/// Chart analytics modal (Leap-33): bars with data labels,
+/// the fitted trendline and error caps drawn from the
+/// shared `chart::analyse_chart` report. Opaque card in
+/// Glass; cycle recomputes, close leaves the sheet alone.
+fn draw_chart_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(panel) = app.chart_panel.clone() else {
+        return;
+    };
+    let report = &panel.report;
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 560.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    let title = app.locale.tf("chart.title", &[&panel.title]);
+    chrome::heading(
+        text,
+        p,
+        &text.fit(&title, 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(app.locale.t("chart.note"), 12.0, inner_w),
+        x,
+        card.y() + 60.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&report.summary(), 13.0, inner_w),
+        x,
+        card.y() + 84.0,
+        13.0,
+        pal.ink,
+    );
+
+    // Plot area: bars + error caps + trendline + forecast.
+    let plot = Rect::new(x + 8.0, card.y() + 104.0, inner_w - 16.0, card_h - 250.0);
+    let n = report.points.len();
+    let slots = n + report.forecast.len();
+    let mut lo_v = 0.0f64;
+    let mut hi_v = 0.0f64;
+    for point in &report.points {
+        lo_v = lo_v.min(point.value - point.error_minus);
+        hi_v = hi_v.max(point.value + point.error_plus);
+        if let Some(f) = point.fitted {
+            lo_v = lo_v.min(f);
+            hi_v = hi_v.max(f);
+        }
+    }
+    for (_, y) in &report.forecast {
+        lo_v = lo_v.min(*y);
+        hi_v = hi_v.max(*y);
+    }
+    if hi_v - lo_v < 1e-9 {
+        hi_v = lo_v + 1.0;
+    }
+    let pad = (hi_v - lo_v) * 0.08;
+    lo_v -= pad;
+    hi_v += pad;
+    let y_of =
+        |v: f64| -> f32 { plot.bottom() - ((v - lo_v) / (hi_v - lo_v)) as f32 * plot.height() };
+    let slot_w = plot.width() / slots.max(1) as f32;
+    let bar_w = (slot_w * 0.58).min(64.0);
+    // Axes + zero line.
+    p.line(
+        Point::new(plot.x(), plot.bottom()),
+        Point::new(plot.right(), plot.bottom()),
+        1.4,
+        pal.border_strong,
+    );
+    p.line(
+        Point::new(plot.x(), plot.y()),
+        Point::new(plot.x(), plot.bottom()),
+        1.4,
+        pal.border_strong,
+    );
+    if lo_v < 0.0 && hi_v > 0.0 {
+        p.line(
+            Point::new(plot.x(), y_of(0.0)),
+            Point::new(plot.right(), y_of(0.0)),
+            1.0,
+            pal.border,
+        );
+    }
+    let mut trend_points: Vec<Point> = Vec::new();
+    for (i, point) in report.points.iter().enumerate() {
+        let cx = plot.x() + slot_w * (i as f32 + 0.5);
+        let top = y_of(point.value.max(0.0));
+        let bottom = y_of(point.value.min(0.0));
+        p.rounded_rect(
+            Rect::new(cx - bar_w / 2.0, top, bar_w, (bottom - top).max(2.0)),
+            3.0,
+            pal.accent.with_alpha(170),
+        );
+        // Error cap: vertical line with end ticks.
+        if point.error_plus > 0.0 || point.error_minus > 0.0 {
+            let cap_top = y_of(point.value + point.error_plus);
+            let cap_bottom = y_of(point.value - point.error_minus);
+            p.line(
+                Point::new(cx, cap_top),
+                Point::new(cx, cap_bottom),
+                1.8,
+                pal.danger,
+            );
+            p.line(
+                Point::new(cx - 6.0, cap_top),
+                Point::new(cx + 6.0, cap_top),
+                1.8,
+                pal.danger,
+            );
+            p.line(
+                Point::new(cx - 6.0, cap_bottom),
+                Point::new(cx + 6.0, cap_bottom),
+                1.8,
+                pal.danger,
+            );
+        }
+        if let Some(fitted) = point.fitted {
+            trend_points.push(Point::new(cx, y_of(fitted)));
+        }
+        if !point.data_label.is_empty() {
+            text.draw_center(
+                p,
+                &text.fit(&point.data_label, 11.0, slot_w + 24.0),
+                cx,
+                (top - 8.0).max(plot.y() + 10.0),
+                11.0,
+                pal.ink,
+                false,
+            );
+        }
+        text.draw_center(
+            p,
+            &text.fit(&point.label, 11.0, slot_w + 16.0),
+            cx,
+            plot.bottom() + 18.0,
+            11.0,
+            pal.muted,
+            false,
+        );
+    }
+    for (j, (_, y)) in report.forecast.iter().enumerate() {
+        let cx = plot.x() + slot_w * ((n + j) as f32 + 0.5);
+        trend_points.push(Point::new(cx, y_of(*y)));
+        p.circle(Point::new(cx, y_of(*y)), 4.0, CRAB);
+        text.draw_center(
+            p,
+            &crate::chart::fmt_num(*y),
+            cx,
+            (y_of(*y) - 10.0).max(plot.y() + 10.0),
+            11.0,
+            pal.ink,
+            false,
+        );
+        text.draw_center(
+            p,
+            "forecast",
+            cx,
+            plot.bottom() + 18.0,
+            11.0,
+            pal.muted,
+            false,
+        );
+    }
+    for pair in trend_points.windows(2) {
+        p.line(pair[0], pair[1], 2.4, CRAB);
+    }
+    for point in &trend_points {
+        p.circle(*point, 3.0, CRAB);
+    }
+
+    let lines = report.lines(4);
+    let mut ly = plot.bottom() + 44.0;
+    for line in lines.iter().take(4) {
+        if ly > card.bottom() - 66.0 {
+            break;
+        }
+        text.draw(p, &text.fit(line, 12.0, inner_w), x, ly, 12.0, pal.ink);
+        ly += 19.0;
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "chart-summary",
+        HitMeta::button(format!("{title}: {}", report.lines(50).join("; ")))
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    let cycle = app.locale.t("chart.cycle").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[("act:chart-cycle", &cycle), ("act:chart-close", "Close")],
+    );
+}
+
+/// Mail-merge modal (Leap-34): mapping, per-record
+/// preview and merge-to-documents plan from the shared
+/// mail-merge model. Opaque card in Glass; next cycles
+/// the preview record, close leaves everything unchanged.
+fn draw_merge_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(panel) = app.merge_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 560.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t("merge.title"), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t("merge.note"), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    let preview = preview_record(&panel.template, &panel.source, &panel.mapping, panel.record)
+        .unwrap_or_else(|e| e);
+    let mut lines = vec![
+        format!("Mapping: {}", panel.mapping.spec()),
+        format!(
+            "Preview record {} of {}:",
+            panel.record + 1,
+            panel.source.records.len()
+        ),
+    ];
+    lines.extend(text.wrap(&preview, 13.0, inner_w, 6));
+    lines.push(panel.plan.summary());
+    lines.extend(panel.plan.lines(6).into_iter().skip(1));
+    for line in lines {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(&line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "merge-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("merge.title"),
+            panel.plan.lines(50).join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let next = app.locale.t("merge.next").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[("act:merge-next", &next), ("act:merge-close", "Close")],
+    );
+}
+
+/// Tracked-changes modal (Leap-35): redline lines from
+/// the shared model. Opaque card in Glass; accept/reject
+/// all resolve pending changes, close leaves the document
+/// unchanged.
+fn draw_tracked_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(panel) = app.tracked_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 560.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t("tracked.title"), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t("tracked.note"), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    for line in panel.lines(14) {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(&line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "tracked-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("tracked.title"),
+            panel.lines(50).join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let accept = app.locale.t("tracked.accept_all").to_string();
+    let reject = app.locale.t("tracked.reject_all").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:tracked-accept-all", &accept),
+            ("act:tracked-reject-all", &reject),
+            ("act:tracked-close", "Close"),
+        ],
+    );
+}
+
+fn draw_whatif_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.whatif_panel.is_none() {
+        return;
+    }
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 400.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t("whatif.title"), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t("whatif.note"), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    let lines = app.whatif_lines();
+    for line in &lines {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "whatif-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("whatif.title"),
+            lines.join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let cycle = app.locale.t("whatif.cycle").to_string();
+    let apply = app.locale.t("whatif.apply").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:whatif-cycle", &cycle),
+            ("act:whatif-apply", &apply),
+            ("act:whatif-close", "Close"),
+        ],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lines_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+    title_key: &str,
+    note_key: &str,
+    lines: &[String],
+    summary_id: &str,
+    buttons: &[(&str, &str)],
+) {
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 400.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t(title_key), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t(note_key), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    for line in lines {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        summary_id,
+        HitMeta::button(format!("{}: {}", app.locale.t(title_key), lines.join("; ")))
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    draw_overlay_buttons(app, text, p, card, pal, buttons);
+}
+
+fn draw_inspector_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.inspector_panel.is_none() {
+        return;
+    }
+    let lines = app.inspector_lines();
+    let remove = app.locale.t("inspector.remove").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "inspector.title",
+        "inspector.note",
+        &lines,
+        "inspector-summary",
+        &[
+            ("act:inspector-remove", &remove),
+            ("act:inspector-close", "Close"),
+        ],
+    );
+}
+
+fn draw_links_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.links_panel.is_none() {
+        return;
+    }
+    let lines = app.links_lines();
+    let break_label = app.locale.t("links.break").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "links.title",
+        "links.note",
+        &lines,
+        "links-summary",
+        &[
+            ("act:links-break", &break_label),
+            ("act:links-close", "Close"),
+        ],
+    );
+}
+
+fn draw_bibliography_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.bibliography_panel.is_none() {
+        return;
+    }
+    let lines = app.bibliography_lines();
+    let cite = app.locale.t("bibliography.cite").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "bibliography.title",
+        "bibliography.note",
+        &lines,
+        "bibliography-summary",
+        &[
+            ("act:bibliography-cite", &cite),
+            ("act:bibliography-close", "Close"),
+        ],
+    );
+}
+
+fn draw_pdf_options_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.pdf_options_panel.is_none() {
+        return;
+    }
+    let lines = app.pdf_options_lines();
+    let record = app.locale.t("pdfoptions.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "pdfoptions.title",
+        "pdfoptions.note",
+        &lines,
+        "pdfoptions-summary",
+        &[
+            ("act:pdfoptions-record", &record),
+            ("act:pdfoptions-close", "Close"),
+        ],
+    );
+}
+
+fn draw_figures_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.figures_panel.is_none() {
+        return;
+    }
+    let lines = app.figures_lines();
+    let insert = app.locale.t("figures.insert").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "figures.title",
+        "figures.note",
+        &lines,
+        "figures-summary",
+        &[
+            ("act:figures-insert", &insert),
+            ("act:figures-close", "Close"),
+        ],
+    );
+}
+
+fn draw_autocorrect_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.autocorrect_panel.is_none() {
+        return;
+    }
+    let lines = app.autocorrect_lines();
+    let add = app.locale.t("autocorrect.add").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "autocorrect.title",
+        "autocorrect.note",
+        &lines,
+        "autocorrect-summary",
+        &[
+            ("act:autocorrect-add", &add),
+            ("act:autocorrect-close", "Close"),
+        ],
+    );
+}
+
+fn draw_readability_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.readability_panel.is_none() {
+        return;
+    }
+    let lines = app.readability_lines();
+    let record = app.locale.t("readability.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "readability.title",
+        "readability.note",
+        &lines,
+        "readability-summary",
+        &[
+            ("act:readability-record", &record),
+            ("act:readability-close", "Close"),
+        ],
+    );
+}
+
+fn draw_subtotals_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.subtotals_panel.is_none() {
+        return;
+    }
+    let lines = app.subtotals_lines();
+    let add = app.locale.t("subtotals.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "subtotals.title",
+        "subtotals.note",
+        &lines,
+        "subtotals-summary",
+        &[
+            ("act:subtotals-add", &add),
+            ("act:subtotals-close", "Close"),
+        ],
+    );
+}
+
+fn draw_defined_names_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.defined_names_panel.is_none() {
+        return;
+    }
+    let lines = app.defined_names_lines();
+    let record = app.locale.t("defined_names.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "defined_names.title",
+        "defined_names.note",
+        &lines,
+        "defined-names-summary",
+        &[
+            ("act:defined-names-record", &record),
+            ("act:defined-names-close", "Close"),
+        ],
+    );
+}
+
+fn draw_consolidation_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.consolidation_panel.is_none() {
+        return;
+    }
+    let lines = app.consolidation_lines();
+    let record = app.locale.t("consolidation.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "consolidation.title",
+        "consolidation.note",
+        &lines,
+        "consolidation-summary",
+        &[
+            ("act:consolidation-record", &record),
+            ("act:consolidation-close", "Close"),
+        ],
+    );
+}
+
+fn draw_handouts_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.handouts_panel.is_none() {
+        return;
+    }
+    let lines = app.handouts_lines();
+    let record = app.locale.t("handouts.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "handouts.title",
+        "handouts.note",
+        &lines,
+        "handouts-summary",
+        &[
+            ("act:handouts-record", &record),
+            ("act:handouts-close", "Close"),
+        ],
+    );
+}
+
+fn draw_slide_master_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.slide_master_panel.is_none() {
+        return;
+    }
+    let lines = app.slide_master_lines();
+    let record = app.locale.t("slide_master.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "slide_master.title",
+        "slide_master.note",
+        &lines,
+        "slide-master-summary",
+        &[
+            ("act:slide-master-record", &record),
+            ("act:slide-master-close", "Close"),
+        ],
+    );
+}
+
+fn draw_print_titles_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.print_titles_panel.is_none() {
+        return;
+    }
+    let lines = app.print_titles_lines();
+    let record = app.locale.t("print_titles.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "print_titles.title",
+        "print_titles.note",
+        &lines,
+        "print-titles-summary",
+        &[
+            ("act:print-titles-record", &record),
+            ("act:print-titles-close", "Close"),
+        ],
+    );
+}
+
+fn draw_theme_variants_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.theme_variants_panel.is_none() {
+        return;
+    }
+    let lines = app.theme_variants_lines();
+    let record = app.locale.t("theme_variants.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "theme_variants.title",
+        "theme_variants.note",
+        &lines,
+        "theme-variants-summary",
+        &[
+            ("act:theme-variants-record", &record),
+            ("act:theme-variants-close", "Close"),
+        ],
+    );
+}
+
+fn draw_cf_manager_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.cf_manager_panel.is_none() {
+        return;
+    }
+    let lines = app.cf_manager_lines();
+    let record = app.locale.t("cf_manager.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "cf_manager.title",
+        "cf_manager.note",
+        &lines,
+        "cf-manager-summary",
+        &[
+            ("act:cf-manager-record", &record),
+            ("act:cf-manager-close", "Close"),
+        ],
+    );
+}
+
+fn draw_cross_refs_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.cross_refs_panel.is_none() {
+        return;
+    }
+    let lines = app.cross_refs_lines();
+    let record = app.locale.t("cross_refs.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "cross_refs.title",
+        "cross_refs.note",
+        &lines,
+        "cross-refs-summary",
+        &[
+            ("act:cross-refs-record", &record),
+            ("act:cross-refs-close", "Close"),
+        ],
+    );
+}
+
+fn draw_slide_animation_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.slide_animation_panel.is_none() {
+        return;
+    }
+    let lines = app.slide_animation_lines();
+    let record = app.locale.t("slide_animation.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "slide_animation.title",
+        "slide_animation.note",
+        &lines,
+        "slide-animation-summary",
+        &[
+            ("act:slide-animation-record", &record),
+            ("act:slide-animation-close", "Close"),
+        ],
+    );
+}
+
+fn draw_slide_transitions_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.slide_transitions_panel.is_none() {
+        return;
+    }
+    let lines = app.slide_transitions_lines();
+    let record = app.locale.t("slide_transitions.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "slide_transitions.title",
+        "slide_transitions.note",
+        &lines,
+        "slide-transitions-summary",
+        &[
+            ("act:slide-transitions-record", &record),
+            ("act:slide-transitions-close", "Close"),
+        ],
+    );
+}
+
+fn draw_dv_manager_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.dv_manager_panel.is_none() {
+        return;
+    }
+    let lines = app.dv_manager_lines();
+    let record = app.locale.t("dv_manager.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "dv_manager.title",
+        "dv_manager.note",
+        &lines,
+        "dv-manager-summary",
+        &[
+            ("act:dv-manager-record", &record),
+            ("act:dv-manager-close", "Close"),
+        ],
+    );
+}
+
+fn draw_data_connections_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.data_connections_panel.is_none() {
+        return;
+    }
+    let lines = app.data_connections_lines();
+    let record = app.locale.t("data_connections.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "data_connections.title",
+        "data_connections.note",
+        &lines,
+        "data-connections-summary",
+        &[
+            ("act:data-connections-record", &record),
+            ("act:data-connections-close", "Close"),
+        ],
+    );
+}
+
+fn draw_presenter_view_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.presenter_view_panel.is_none() {
+        return;
+    }
+    let lines = app.presenter_view_lines();
+    let record = app.locale.t("presenter_view.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "presenter_view.title",
+        "presenter_view.note",
+        &lines,
+        "presenter-view-summary",
+        &[
+            ("act:presenter-view-record", &record),
+            ("act:presenter-view-close", "Close"),
+        ],
+    );
+}
+
+fn draw_master_document_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.master_document_panel.is_none() {
+        return;
+    }
+    let lines = app.master_document_lines();
+    let record = app.locale.t("master_document.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "master_document.title",
+        "master_document.note",
+        &lines,
+        "master-document-summary",
+        &[
+            ("act:master-document-record", &record),
+            ("act:master-document-close", "Close"),
+        ],
+    );
+}
+
+fn draw_custom_shows_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.custom_shows_panel.is_none() {
+        return;
+    }
+    let lines = app.custom_shows_lines();
+    let record = app.locale.t("custom_shows.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "custom_shows.title",
+        "custom_shows.note",
+        &lines,
+        "custom-shows-summary",
+        &[
+            ("act:custom-shows-record", &record),
+            ("act:custom-shows-close", "Close"),
+        ],
+    );
+}
+
+fn draw_sparklines_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.sparklines_panel.is_none() {
+        return;
+    }
+    let lines = app.sparklines_lines();
+    let record = app.locale.t("sparklines.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "sparklines.title",
+        "sparklines.note",
+        &lines,
+        "sparklines-summary",
+        &[
+            ("act:sparklines-record", &record),
+            ("act:sparklines-close", "Close"),
+        ],
+    );
+}
+
+fn draw_solver_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.solver_panel.is_none() {
+        return;
+    }
+    let lines = app.solver_lines();
+    let record = app.locale.t("solver.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "solver.title",
+        "solver.note",
+        &lines,
+        "solver-summary",
+        &[
+            ("act:solver-record", &record),
+            ("act:solver-close", "Close"),
+        ],
+    );
+}
+fn draw_text_boxes_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.text_boxes_panel.is_none() {
+        return;
+    }
+    let lines = app.text_boxes_lines();
+    let record = app.locale.t("text_boxes.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "text_boxes.title",
+        "text_boxes.note",
+        &lines,
+        "text-boxes-summary",
+        &[
+            ("act:text-boxes-record", &record),
+            ("act:text-boxes-close", "Close"),
+        ],
+    );
+}
+fn draw_equations_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.equations_panel.is_none() {
+        return;
+    }
+    let lines = app.equations_lines();
+    let record = app.locale.t("equations.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "equations.title",
+        "equations.note",
+        &lines,
+        "equations-summary",
+        &[
+            ("act:equations-record", &record),
+            ("act:equations-close", "Close"),
+        ],
+    );
+}
+fn draw_array_formulas_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.array_formulas_panel.is_none() {
+        return;
+    }
+    let lines = app.array_formulas_lines();
+    let record = app.locale.t("array_formulas.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "array_formulas.title",
+        "array_formulas.note",
+        &lines,
+        "array-formulas-summary",
+        &[
+            ("act:array-formulas-record", &record),
+            ("act:array-formulas-close", "Close"),
+        ],
+    );
+}
+fn draw_writer_sections_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.writer_sections_panel.is_none() {
+        return;
+    }
+    let lines = app.writer_sections_lines();
+    let record = app.locale.t("writer_sections.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "writer_sections.title",
+        "writer_sections.note",
+        &lines,
+        "writer-sections-summary",
+        &[
+            ("act:writer-sections-record", &record),
+            ("act:writer-sections-close", "Close"),
+        ],
+    );
+}
+
+fn draw_footnote_manager_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.footnote_manager_panel.is_none() {
+        return;
+    }
+    let lines = app.footnote_manager_lines();
+    let record = app.locale.t("footnote_manager.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "footnote_manager.title",
+        "footnote_manager.note",
+        &lines,
+        "footnote-manager-summary",
+        &[
+            ("act:footnote-manager-record", &record),
+            ("act:footnote-manager-close", "Close"),
+        ],
+    );
+}
+
+fn draw_doc_properties_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.doc_properties_panel.is_none() {
+        return;
+    }
+    let lines = app.doc_properties_lines();
+    let record = app.locale.t("doc_properties.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "doc_properties.title",
+        "doc_properties.note",
+        &lines,
+        "doc-properties-summary",
+        &[
+            ("act:doc-properties-record", &record),
+            ("act:doc-properties-close", "Close"),
+        ],
+    );
+}
+
+fn draw_print_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(preview) = app.print_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let mut lines = preview.honesty_lines();
+    for page in preview.pages.iter().take(6) {
+        let first = page
+            .lines
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        lines.push(format!(
+            "Page {}: {} line(s) - {}",
+            page.number,
+            page.lines.len(),
+            first
+        ));
+    }
+    if preview.page_count() > 6 {
+        lines.push(format!("... and {} more page(s)", preview.page_count() - 6));
+    }
+    let card_w = 680.0f32.min(w - 48.0);
+    let card_h = (150.0 + lines.len() as f32 * 23.0).min(h - 120.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        app.locale.t("writer.print_title"),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, inner_w),
+            x,
+            card.y() + 66.0 + i as f32 * 23.0,
+            13.0,
+            pal.ink,
+        );
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "print-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("writer.print_title"),
+            lines.join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let paper_label = format!(
+        "{}: {}",
+        app.locale.chrome("Paper"),
+        preview.setup.paper.label()
+    );
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:print-paper", paper_label.as_str()),
+            ("act:print-export", app.locale.chrome("Export PDF")),
+            ("act:print-close", "Close"),
+        ],
+    );
+}
+
 fn draw_overlay_buttons(
     app: &mut OfficeApp,
     text: &Text,
@@ -6671,6 +12031,45 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     );
     draw_open_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_lint_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_dv_picker_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_rules_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_chart_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_merge_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_tracked_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_whatif_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_inspector_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_links_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_bibliography_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_pdf_options_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_figures_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_autocorrect_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_readability_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_subtotals_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_defined_names_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_consolidation_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_handouts_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_slide_master_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_print_titles_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_theme_variants_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_cf_manager_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_cross_refs_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_slide_animation_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_slide_transitions_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_writer_sections_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_footnote_manager_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_doc_properties_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_presenter_view_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_data_connections_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_dv_manager_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_master_document_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_custom_shows_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_sparklines_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_array_formulas_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_equations_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_text_boxes_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_solver_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
     app.hits.push_semantic(
@@ -6701,10 +12100,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn payload_write_never_follows_a_planted_symlink() {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-office-atomic-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crabby-office-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");
@@ -6736,6 +12132,939 @@ mod tests {
         app.activate("app:slides");
         app.activate("slide:0");
         assert_eq!(app.deck.current, 0);
+    }
+
+    #[test]
+    fn leap33_chart_panel_cycles_and_sheet_unchanged() {
+        let mut app = OfficeApp::new(ThemeKind::Glass, AppMode::Sheets, true);
+        for (i, (m, v)) in [("Jan", "120"), ("Feb", "165"), ("Mar", "240")]
+            .iter()
+            .enumerate()
+        {
+            app.sheet.set(CellAddr::new(0, 20 + i as u32), *m);
+            app.sheet.set(CellAddr::new(1, 20 + i as u32), *v);
+        }
+        app.sheet.selected = CellAddr::new(1, 22);
+        app.sheet_anchor = Some(CellAddr::new(0, 20));
+        let dirty_before = app.dirty;
+        app.activate("act:chart");
+        let panel = app.chart_panel.clone().expect("chart panel");
+        assert_eq!(panel.report.points.len(), 3);
+        assert_eq!(panel.report.forecast.len(), 2);
+        app.activate("act:chart-cycle");
+        assert!(app.chart_panel.is_some());
+        assert_eq!(app.dirty, dirty_before);
+        app.escape();
+        assert!(app.chart_panel.is_none());
+    }
+
+    #[test]
+    fn leap35_tracked_panel_demo_refuses_and_real_applies() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.doc = crate::writer::Document::from_plain_text(
+            "Report",
+            "Quarterly report\nRevenue grew.\nOutlook is stable.",
+        );
+        let before = app.doc.plain_text();
+        app.activate("act:tracked-changes");
+        let panel = app.tracked_panel.clone().expect("tracked panel");
+        assert!(panel.pending_count() >= 2);
+        app.activate("act:tracked-accept-all");
+        assert_eq!(app.doc.plain_text(), before, "demo applies nothing");
+        app.activate("act:tracked-close");
+        assert!(app.tracked_panel.is_none());
+        // Real (non-demo) app applies the final blocks.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.doc = crate::writer::Document::from_plain_text("Report", "Alpha\nBeta");
+        real.begin_tracked_changes_with(vec!["Alpha".into(), "Beta revised".into()], "Ada");
+        real.resolve_tracked_all(true);
+        assert!(real.doc.plain_text().contains("Beta revised"));
+        assert!(real.dirty);
+    }
+
+    #[test]
+    fn leap36_whatif_panel_demo_refuses_and_real_applies() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        app.activate("act:what-if");
+        assert!(app.whatif_panel.is_some());
+        let lines = app.whatif_lines().join("\n");
+        assert!(lines.contains("Scenario Growth"), "{lines}");
+        app.activate("act:whatif-cycle");
+        assert!(app.whatif_lines().join("\n").contains("Goal seek"));
+        app.activate("act:whatif-cycle");
+        assert!(app.whatif_lines().join("\n").contains("Data table"));
+        app.activate("act:whatif-apply");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            app.whatif_panel.as_ref().unwrap().variables["units"],
+            400.0,
+            "demo applies nothing"
+        );
+        app.activate("act:whatif-close");
+        assert!(app.whatif_panel.is_none());
+        // Real app: two-step apply writes the model values.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real.begin_what_if();
+        real.apply_what_if();
+        assert!(real.whatif_pending_apply);
+        real.apply_what_if();
+        assert_eq!(
+            real.whatif_panel.as_ref().unwrap().variables["units"],
+            600.0
+        );
+        assert!(real.dirty);
+    }
+
+    #[test]
+    fn leap37_inspector_and_links_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:inspector");
+        assert!(app.inspector_panel.is_some());
+        assert!(app.inspector_lines().join("\n").contains("revisions: 7"));
+        app.activate("act:inspector-remove");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            app.inspector_panel
+                .as_ref()
+                .unwrap()
+                .category_total(InspectorCategory::Comments),
+            3,
+            "demo removes nothing"
+        );
+        app.activate("act:inspector-close");
+        assert!(app.inspector_panel.is_none());
+        app.activate("act:external-links");
+        assert!(app.links_panel.is_some());
+        assert!(app.links_lines().join("\n").contains("Budget workbook"));
+        app.activate("act:links-break");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("act:links-close");
+        assert!(app.links_panel.is_none());
+        // Real app: two-step remove + break apply to the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_inspector();
+        real.apply_inspector_remove();
+        assert!(real.inspector_pending_remove);
+        real.apply_inspector_remove();
+        assert_eq!(
+            real.inspector_panel
+                .as_ref()
+                .unwrap()
+                .category_total(InspectorCategory::Comments),
+            0
+        );
+        real.escape();
+        real.begin_links();
+        real.apply_links_break();
+        assert!(real.links_pending_break);
+        real.apply_links_break();
+        assert_eq!(
+            real.links_panel
+                .as_ref()
+                .unwrap()
+                .get("Budget workbook")
+                .unwrap()
+                .state,
+            crate::external_links::LinkState::Broken
+        );
+    }
+
+    #[test]
+    fn leap38_bibliography_and_pdf_options_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:bibliography");
+        assert!(app.bibliography_panel.is_some());
+        assert!(app
+            .bibliography_lines()
+            .join("\n")
+            .contains("Uncited source"));
+        app.activate("act:bibliography-cite");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            app.bibliography_panel
+                .as_ref()
+                .unwrap()
+                .get("smith2024")
+                .unwrap()
+                .citations,
+            3,
+            "demo cites nothing"
+        );
+        app.activate("act:bibliography-close");
+        assert!(app.bibliography_panel.is_none());
+        app.activate("act:pdf-options");
+        assert!(app.pdf_options_panel.is_some());
+        assert!(app.pdf_options_lines().join("\n").contains("pages 1-12"));
+        app.activate("act:pdfoptions-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("act:pdfoptions-close");
+        assert!(app.pdf_options_panel.is_none());
+        // Real app: two-step cite + record apply to the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_bibliography();
+        real.apply_bibliography_cite();
+        assert!(real.bibliography_pending_cite);
+        real.apply_bibliography_cite();
+        assert_eq!(
+            real.bibliography_panel
+                .as_ref()
+                .unwrap()
+                .get("smith2024")
+                .unwrap()
+                .citations,
+            4
+        );
+        real.escape();
+        real.begin_pdf_options();
+        real.apply_pdf_options_record();
+        assert!(real.pdf_options_pending_record);
+        real.apply_pdf_options_record();
+        assert!(real.status.contains("Recorded options"), "{}", real.status);
+    }
+
+    #[test]
+    fn leap44_transitions_sections_notes_props_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (
+                AppMode::Slides,
+                "act:slide-transitions",
+                "missing-transition:",
+            ),
+            (AppMode::Writer, "act:writer-sections", "missing-header:"),
+            (AppMode::Writer, "act:footnote-manager", "duplicate-marker:"),
+            (AppMode::Writer, "act:doc-properties", "missing-standard:"),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:slide-transitions" => app.slide_transitions_lines(),
+                "act:writer-sections" => app.writer_sections_lines(),
+                "act:footnote-manager" => app.footnote_manager_lines(),
+                _ => app.doc_properties_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_slide_transitions();
+        slides.apply_slide_transitions_record();
+        assert!(slides.slide_transitions_pending_record);
+        slides.apply_slide_transitions_record();
+        assert_eq!(
+            slides
+                .slide_transitions_panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            4
+        );
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_writer_sections();
+        writer.apply_writer_sections_record();
+        writer.apply_writer_sections_record();
+        assert_eq!(
+            writer.writer_sections_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+        writer.escape();
+        writer.begin_footnote_manager();
+        writer.apply_footnote_manager_record();
+        writer.apply_footnote_manager_record();
+        assert_eq!(
+            writer
+                .footnote_manager_panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            5
+        );
+        writer.escape();
+        writer.begin_doc_properties();
+        writer.apply_doc_properties_record();
+        writer.apply_doc_properties_record();
+        assert_eq!(
+            writer.doc_properties_panel.as_ref().unwrap().entries.len(),
+            7
+        );
+    }
+
+    #[test]
+    fn leap45_dv_connections_presenter_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (AppMode::Sheets, "act:dv-manager", "invalid-cell: B2=-3"),
+            (
+                AppMode::Sheets,
+                "act:data-connections",
+                "broken: connection ledger",
+            ),
+            (
+                AppMode::Slides,
+                "act:presenter-view",
+                "rehearsal-over: slide 2",
+            ),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:dv-manager" => app.dv_manager_lines(),
+                "act:data-connections" => app.data_connections_lines(),
+                _ => app.presenter_view_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_dv_manager();
+        sheets.apply_dv_manager_record();
+        assert!(sheets.dv_manager_pending_record);
+        sheets.apply_dv_manager_record();
+        assert_eq!(sheets.dv_manager_panel.as_ref().unwrap().entries.len(), 4);
+        sheets.escape();
+        sheets.begin_data_connections();
+        sheets.apply_data_connections_record();
+        sheets.apply_data_connections_record();
+        assert_eq!(
+            sheets
+                .data_connections_panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            4
+        );
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_presenter_view();
+        slides.apply_presenter_view_record();
+        slides.apply_presenter_view_record();
+        assert_eq!(
+            slides.presenter_view_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+    }
+
+    #[test]
+    fn leap46_master_custom_sparkline_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (
+                AppMode::Writer,
+                "act:master-document",
+                "order-gap: included order(s) 3",
+            ),
+            (
+                AppMode::Slides,
+                "act:custom-shows",
+                "beyond-deck: show \"Appendix tour\"",
+            ),
+            (AppMode::Sheets, "act:sparklines", "flat: sparkline B4"),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:master-document" => app.master_document_lines(),
+                "act:custom-shows" => app.custom_shows_lines(),
+                _ => app.sparklines_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_master_document();
+        writer.apply_master_document_record();
+        assert!(writer.master_document_pending_record);
+        writer.apply_master_document_record();
+        assert_eq!(
+            writer.master_document_panel.as_ref().unwrap().entries.len(),
+            5
+        );
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_custom_shows();
+        slides.apply_custom_shows_record();
+        slides.apply_custom_shows_record();
+        assert_eq!(slides.custom_shows_panel.as_ref().unwrap().entries.len(), 4);
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_sparklines();
+        sheets.apply_sparklines_record();
+        sheets.apply_sparklines_record();
+        assert_eq!(sheets.sparklines_panel.as_ref().unwrap().entries.len(), 4);
+    }
+
+    #[test]
+    fn leap47_solver_textbox_equation_array_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (AppMode::Sheets, "act:solver", "unreachable: solver Revenue"),
+            (
+                AppMode::Writer,
+                "act:text-boxes",
+                "too-wide: text box Sidebar",
+            ),
+            (
+                AppMode::Writer,
+                "act:equations",
+                "broken: equation Integral",
+            ),
+            (
+                AppMode::Sheets,
+                "act:array-formulas",
+                "blocked: array formula F2",
+            ),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:solver" => app.solver_lines(),
+                "act:text-boxes" => app.text_boxes_lines(),
+                "act:equations" => app.equations_lines(),
+                _ => app.array_formulas_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_solver();
+        sheets.apply_solver_record();
+        sheets.apply_solver_record();
+        assert_eq!(sheets.solver_panel.as_ref().unwrap().entries.len(), 4);
+        sheets.begin_array_formulas();
+        sheets.apply_array_formulas_record();
+        sheets.apply_array_formulas_record();
+        assert_eq!(
+            sheets.array_formulas_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_text_boxes();
+        writer.apply_text_boxes_record();
+        writer.apply_text_boxes_record();
+        assert_eq!(writer.text_boxes_panel.as_ref().unwrap().entries.len(), 4);
+        writer.begin_equations();
+        writer.apply_equations_record();
+        writer.apply_equations_record();
+        assert_eq!(writer.equations_panel.as_ref().unwrap().entries.len(), 4);
+    }
+    #[test]
+    fn leap46_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        for (mode, tab, want) in [
+            (AppMode::Writer, 2usize, "act:master-document"),
+            (AppMode::Sheets, 2, "act:sparklines"),
+            (AppMode::Slides, 3, "act:custom-shows"),
+        ] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    assert!(ids.contains(&want), "{ids:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leap45_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        for (mode, tab) in [(AppMode::Sheets, 2usize), (AppMode::Slides, 3)] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    if mode == AppMode::Sheets {
+                        assert!(ids.contains(&"act:dv-manager"), "{ids:?}");
+                        assert!(ids.contains(&"act:data-connections"), "{ids:?}");
+                    } else {
+                        assert!(ids.contains(&"act:presenter-view"), "{ids:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leap44_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        for (mode, tab) in [(AppMode::Writer, 2usize), (AppMode::Slides, 3)] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    if mode == AppMode::Writer {
+                        for want in [
+                            "act:writer-sections",
+                            "act:footnote-manager",
+                            "act:doc-properties",
+                        ] {
+                            assert!(ids.contains(&want), "{want} missing at 1280px: {ids:?}");
+                        }
+                    } else {
+                        assert!(ids.contains(&"act:slide-transitions"), "{ids:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leap43_theme_cf_xref_animation_panels_demo_refuse_real_apply() {
+        // (mode, action, needle in demo lines)
+        for (mode, action, needle) in [
+            (
+                AppMode::Slides,
+                "act:theme-variants",
+                "missing-slot: variant",
+            ),
+            (AppMode::Sheets, "act:cf-manager", "invalid-ref: rule"),
+            (AppMode::Writer, "act:cross-refs", "dangling: reference"),
+            (AppMode::Slides, "act:slide-animation", "orphan-trigger:"),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:theme-variants" => app.theme_variants_lines(),
+                "act:cf-manager" => app.cf_manager_lines(),
+                "act:cross-refs" => app.cross_refs_lines(),
+                _ => app.slide_animation_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        // Real apps: two-step records apply in the model.
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_theme_variants();
+        slides.apply_theme_variants_record();
+        assert!(slides.theme_variants_pending_record);
+        slides.apply_theme_variants_record();
+        assert_eq!(
+            slides.theme_variants_panel.as_ref().unwrap().variants.len(),
+            4
+        );
+        slides.escape();
+        slides.begin_slide_animation();
+        slides.apply_slide_animation_record();
+        slides.apply_slide_animation_record();
+        assert_eq!(
+            slides
+                .slide_animation_panel
+                .as_ref()
+                .unwrap()
+                .animations
+                .len(),
+            5
+        );
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_cf_manager();
+        sheets.apply_cf_manager_record();
+        sheets.apply_cf_manager_record();
+        assert_eq!(sheets.cf_manager_panel.as_ref().unwrap().rules.len(), 5);
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_cross_refs();
+        writer.apply_cross_refs_record();
+        writer.apply_cross_refs_record();
+        assert_eq!(writer.cross_refs_panel.as_ref().unwrap().targets.len(), 6);
+    }
+
+    #[test]
+    fn leap43_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        // New Leap-43 buttons sit early in their ribbon rows;
+        // every act: hit rect must be pairwise disjoint and
+        // inside the window at both widths (overflow buttons
+        // clip out of the registry rather than overlapping).
+        for (mode, tab) in [
+            (AppMode::Writer, 2usize),
+            (AppMode::Sheets, 2),
+            (AppMode::Slides, 3),
+        ] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    let want = match mode {
+                        AppMode::Writer => "act:cross-refs",
+                        AppMode::Sheets => "act:cf-manager",
+                        AppMode::Slides => "act:theme-variants",
+                    };
+                    assert!(ids.contains(&want), "{want} missing at 1280px: {ids:?}");
+                    if mode == AppMode::Slides {
+                        assert!(ids.contains(&"act:slide-animation"), "{ids:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leap42_slide_master_print_titles_panels_demo_refuse_real_apply() {
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        slides.activate("act:slide-master");
+        assert!(slides.slide_master_panel.is_some());
+        assert!(slides
+            .slide_master_lines()
+            .join("\n")
+            .contains("missing-placeholder: layout \"Section\""));
+        slides.activate("act:slide-master-record");
+        assert!(
+            slides.status.contains("in-memory only"),
+            "{}",
+            slides.status
+        );
+        assert_eq!(slides.slide_master_panel.as_ref().unwrap().layouts.len(), 4);
+        slides.activate("act:slide-master-close");
+        assert!(slides.slide_master_panel.is_none());
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        sheets.activate("act:print-titles");
+        assert!(sheets.print_titles_panel.is_some());
+        assert!(sheets
+            .print_titles_lines()
+            .join("\n")
+            .contains("repeat rows 1:2"));
+        sheets.activate("act:print-titles-record");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        assert_eq!(sheets.print_titles_panel.as_ref().unwrap().scale_pct, 85);
+        sheets.activate("act:print-titles-close");
+        assert!(sheets.print_titles_panel.is_none());
+        // Real app: two-step records apply in the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        real.begin_slide_master();
+        real.apply_slide_master_record();
+        assert!(real.slide_master_pending_record);
+        real.apply_slide_master_record();
+        assert_eq!(real.slide_master_panel.as_ref().unwrap().layouts.len(), 5);
+        real.escape();
+        let mut real_sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real_sheets.begin_print_titles();
+        real_sheets.apply_print_titles_record();
+        assert!(real_sheets.print_titles_pending_record);
+        real_sheets.apply_print_titles_record();
+        assert_eq!(
+            real_sheets.print_titles_panel.as_ref().unwrap().scale_pct,
+            70
+        );
+    }
+
+    #[test]
+    fn leap41_names_consolidation_handouts_panels_demo_refuse_real_apply() {
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        sheets.activate("act:defined-names");
+        assert!(sheets.defined_names_panel.is_some());
+        assert!(sheets
+            .defined_names_lines()
+            .join("\n")
+            .contains("unused: OldPromo"));
+        sheets.activate("act:defined-names-record");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        assert_eq!(
+            sheets.defined_names_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+        sheets.activate("act:defined-names-close");
+        assert!(sheets.defined_names_panel.is_none());
+        sheets.activate("act:consolidation");
+        assert!(sheets.consolidation_panel.is_some());
+        assert!(sheets
+            .consolidation_lines()
+            .join("\n")
+            .contains("Revenue sum = 2740"));
+        sheets.activate("act:consolidation-record");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        sheets.activate("act:consolidation-close");
+        assert!(sheets.consolidation_panel.is_none());
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        slides.activate("act:handouts");
+        assert!(slides.handouts_panel.is_some());
+        assert!(slides.handouts_lines().join("\n").contains("page 1:"));
+        slides.activate("act:handouts-record");
+        assert!(
+            slides.status.contains("in-memory only"),
+            "{}",
+            slides.status
+        );
+        slides.activate("act:handouts-close");
+        assert!(slides.handouts_panel.is_none());
+        // Real app: two-step records apply in the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real.begin_defined_names();
+        real.apply_defined_names_record();
+        assert!(real.defined_names_pending_record);
+        real.apply_defined_names_record();
+        assert_eq!(real.defined_names_panel.as_ref().unwrap().entries.len(), 5);
+        real.escape();
+        real.begin_consolidation();
+        real.apply_consolidation_record();
+        real.apply_consolidation_record();
+        assert_eq!(real.consolidation_panel.as_ref().unwrap().rows.len(), 6);
+        real.escape();
+        let mut real_slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        real_slides.begin_handouts();
+        real_slides.apply_handouts_record();
+        real_slides.apply_handouts_record();
+        assert_eq!(real_slides.handouts_panel.as_ref().unwrap().slides.len(), 6);
+    }
+
+    #[test]
+    fn leap40_readability_and_subtotals_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:readability");
+        assert!(app.readability_panel.is_some());
+        assert!(app
+            .readability_lines()
+            .join("\n")
+            .contains("Flesch reading ease"));
+        app.activate("act:readability-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(app.readability_panel.as_ref().unwrap().snapshots.len(), 2);
+        app.activate("act:readability-close");
+        assert!(app.readability_panel.is_none());
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        sheets.activate("act:subtotals");
+        assert!(sheets.subtotals_panel.is_some());
+        assert!(sheets
+            .subtotals_lines()
+            .join("\n")
+            .contains("insert grand sum = 5065"));
+        sheets.activate("act:subtotals-add");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        sheets.activate("act:subtotals-close");
+        assert!(sheets.subtotals_panel.is_none());
+        // Real app: two-step record + outline add apply.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_readability();
+        real.apply_readability_record();
+        assert!(real.readability_pending_record);
+        real.apply_readability_record();
+        assert_eq!(real.readability_panel.as_ref().unwrap().snapshots.len(), 3);
+        real.escape();
+        let mut real_sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real_sheets.begin_subtotals();
+        real_sheets.apply_subtotals_add();
+        assert!(real_sheets.subtotals_pending_add);
+        real_sheets.apply_subtotals_add();
+        assert_eq!(
+            real_sheets.subtotals_panel.as_ref().unwrap().outline.len(),
+            3
+        );
+    }
+
+    #[test]
+    fn leap39_figures_and_autocorrect_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:figures-index");
+        assert!(app.figures_panel.is_some());
+        assert!(app
+            .figures_lines()
+            .join("\n")
+            .contains("Figure 1: Survey area overview"));
+        app.activate("act:figures-insert");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!app.figures_panel.as_ref().unwrap().inserted_tof);
+        app.activate("act:figures-close");
+        assert!(app.figures_panel.is_none());
+        app.activate("act:autocorrect");
+        assert!(app.autocorrect_panel.is_some());
+        assert!(app.autocorrect_lines().join("\n").contains("Preview:"));
+        app.activate("act:autocorrect-add");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("act:autocorrect-close");
+        assert!(app.autocorrect_panel.is_none());
+        // Real app: two-step insert + add apply to the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_figures_index();
+        real.apply_figures_insert();
+        assert!(real.figures_pending_insert);
+        real.apply_figures_insert();
+        assert!(real.figures_panel.as_ref().unwrap().inserted_tof);
+        assert!(real.figures_panel.as_ref().unwrap().inserted_index);
+        real.escape();
+        real.begin_autocorrect();
+        real.apply_autocorrect_add();
+        assert!(real.autocorrect_pending_add);
+        real.apply_autocorrect_add();
+        assert!(real
+            .autocorrect_panel
+            .as_ref()
+            .unwrap()
+            .get("crabby")
+            .is_some());
+    }
+
+    #[test]
+    fn leap34_mail_merge_panel_previews_and_doc_unchanged() {
+        let mut app = OfficeApp::new(ThemeKind::Glass, AppMode::Writer, false);
+        app.doc =
+            Document::from_plain_text("Welcome", "Dear {{name}} of {{city}}, total {{amount}}.");
+        app.sheet = crate::sheet::Sheet::default();
+        for (col, header) in ["name", "city", "amount"].iter().enumerate() {
+            app.sheet.set(CellAddr::new(col as u32, 0), *header);
+        }
+        app.sheet.set(CellAddr::new(0, 1), "Ada");
+        app.sheet.set(CellAddr::new(1, 1), "Paris");
+        app.sheet.set(CellAddr::new(2, 1), "10");
+        app.sheet.set(CellAddr::new(0, 2), "Bo");
+        app.sheet.set(CellAddr::new(1, 2), "Rome");
+        let doc_before = app.doc.plain_text();
+        app.activate("act:mail-merge");
+        let panel = app.merge_panel.clone().expect("merge panel");
+        assert_eq!(panel.plan.documents, 2);
+        assert!(!panel.plan.ready);
+        assert_eq!(panel.mapping.spec(), "name=name,city=city,amount=amount");
+        app.activate("act:merge-next");
+        assert_eq!(app.merge_panel.as_ref().unwrap().record, 1);
+        // Modal: other actions refuse while it is up.
+        app.activate("act:bold");
+        assert!(app.merge_panel.is_some());
+        assert_eq!(app.doc.plain_text(), doc_before);
+        app.escape();
+        assert!(app.merge_panel.is_none());
     }
 
     #[test]
@@ -7526,5 +13855,141 @@ mod gui_wiring_tests {
                 .entries()
                 .any(|(_, id, meta)| { id == "cell:E2" && meta.label.contains("spills") }));
         }
+    }
+    #[test]
+    fn dv_picker_toc_stats_timing_and_deck_find() {
+        // Picker: list rule, open, move, apply exact spelling.
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        app.sheet.set(CellAddr::parse("F1").unwrap(), "Status");
+        app.sheet.set(CellAddr::parse("F2").unwrap(), "Open");
+        let rule = crate::sheet::DvRule::parse(
+            "list:Open,In progress,Done",
+            CellAddr::parse("F2").unwrap(),
+            CellAddr::parse("F7").unwrap(),
+        )
+        .expect("list rule parses");
+        assert!(app.sheet.add_dv_rule(rule));
+        app.sheet.selected = CellAddr::parse("F2").unwrap();
+        app.begin_dv_picker();
+        let (_, choices, highlight) = app.dv_picker.clone().expect("picker up");
+        assert_eq!(choices, ["Open", "In progress", "Done"]);
+        assert_eq!(highlight, 0, "current value highlighted");
+        app.move_selection(0, 1);
+        app.move_selection(0, 1);
+        app.enter();
+        assert!(app.dv_picker.is_none());
+        assert_eq!(app.sheet.display(CellAddr::parse("F2").unwrap()), "Done");
+        assert!(app.dirty);
+        // No rule: honest refusal, no picker.
+        app.sheet.selected = CellAddr::parse("A1").unwrap();
+        app.begin_dv_picker();
+        assert!(app.dv_picker.is_none());
+        assert!(app.status.contains("no dropdown list"), "{}", app.status);
+        // Esc closes unchanged; click choice applies.
+        app.sheet.selected = CellAddr::parse("F3").unwrap();
+        app.begin_dv_picker();
+        app.escape();
+        assert!(app.dv_picker.is_none());
+        app.begin_dv_picker();
+        app.activate("dv-choice:1");
+        assert_eq!(
+            app.sheet.display(CellAddr::parse("F3").unwrap()),
+            "In progress"
+        );
+        // Modal: background activation refused while picker up.
+        app.begin_dv_picker();
+        app.activate("act:sum");
+        assert!(app.dv_picker.is_some());
+
+        // Writer TOC + stats.
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        let headings = app.doc.table_of_contents().len();
+        assert!(headings > 0, "demo doc has headings");
+        let blocks = app.doc.blocks.len();
+        app.activate("act:contents");
+        assert_eq!(app.doc.blocks.len(), blocks + headings + 1);
+        app.activate("act:stats");
+        let (title, lines) = app.info_panel.clone().expect("stats panel");
+        assert_eq!(title, "Document statistics");
+        assert!(lines.iter().any(|l| l.starts_with("Words:")), "{lines:?}");
+        assert!(!app.dirty || app.doc.blocks.len() > blocks);
+        app.escape();
+        assert!(app.info_panel.is_none());
+
+        // Slides timing + deck find/replace.
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        app.activate("act:timing");
+        let (title, lines) = app.info_panel.clone().expect("timing panel");
+        assert_eq!(title, "Presenter timing plan");
+        assert!(
+            lines.last().unwrap().starts_with("Total estimate:"),
+            "{lines:?}"
+        );
+        app.escape();
+        let needle = app.deck.slides[0].title();
+        let word = needle.split_whitespace().next().unwrap_or("").to_string();
+        assert!(!word.is_empty());
+        app.begin_find();
+        app.type_text(&word);
+        app.enter();
+        assert!(app.status.contains("Match"), "{}", app.status);
+        app.escape();
+        app.begin_replace();
+        app.type_text(&word);
+        app.enter();
+        app.type_text("Zqx");
+        app.enter();
+        assert!(app.deck.find("Zqx").len() >= 1);
+    }
+
+    #[test]
+    fn leap31_rules_manager_modal_two_step_delete() {
+        let mut app = OfficeApp::new(ThemeKind::Glass, AppMode::Sheets, false);
+        app.sheet.set(CellAddr::parse("B2").unwrap(), "150");
+        let lo = CellAddr::parse("B2").unwrap();
+        let hi = CellAddr::parse("B4").unwrap();
+        assert!(app
+            .sheet
+            .add_cf_rule(crate::sheet::CfRule::parse(">100", lo, hi).unwrap()));
+        assert!(app
+            .sheet
+            .add_dv_rule(crate::sheet::DvRule::parse("whole between 1 200", lo, hi).unwrap()));
+        // Data ribbon carries Rules.
+        assert!(ribbon_groups(AppMode::Sheets, 4)
+            .iter()
+            .flat_map(|g| g.buttons.iter())
+            .any(|b| b.id == "act:rules"));
+        app.activate("act:rules");
+        assert_eq!(app.rules_panel, Some((0, false)));
+        assert_eq!(app.rules_rows().len(), 2);
+        // Modal draw registers rows + buttons, opaque card.
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"rule-row:0"), "{ids:?}");
+        assert!(ids.contains(&"act:rules-delete"), "{ids:?}");
+        // Typing behind the modal does nothing.
+        app.type_text("sneaky");
+        assert_eq!(app.sheet.display(lo), "150");
+        // First Delete arms only; moving disarms.
+        app.delete_key();
+        assert_eq!(app.rules_panel, Some((0, true)));
+        assert_eq!(app.sheet.cf_rules.len(), 1);
+        app.move_selection(0, 1);
+        assert_eq!(app.rules_panel, Some((1, false)));
+        // Arm + confirm deletes the DV rule, one undo step.
+        app.delete_key();
+        app.delete_key();
+        assert!(app.sheet.dv_rules.is_empty());
+        assert_eq!(app.sheet.cf_rules.len(), 1);
+        assert!(app.dirty);
+        app.escape();
+        assert!(app.rules_panel.is_none());
+        // Empty manager opens honestly, delete refused.
+        let mut empty = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        empty.begin_rules();
+        empty.delete_selected_rule();
+        assert!(empty.status.contains("No conditional"), "{}", empty.status);
     }
 }
