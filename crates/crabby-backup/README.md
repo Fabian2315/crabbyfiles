@@ -144,15 +144,25 @@ temp directories:
   one file never restamps its parent); compare reports
   empty-dir additions/removals (a directory that gains files
   leaves the empty set) and folder mode changes.
-- **Encrypted exports** (`src/encryption.rs`) — seal any file (e.g. a
-  snapshot archive) as `.crabenc`: PBKDF2-HMAC-SHA256 (600k iterations)
-  + HKDF, chunked ChaCha20-Poly1305 AEAD with authenticated header,
-  chunk counters and final flag (reorder/truncate/tamper all fail).
-  Decryption renames into place only after full authentication, so a
-  wrong password never leaves partial plaintext. Snapshot folders
-  and the chunk store themselves stay plain; encryption is the
-  export layer. No recovery key; PBKDF2 is not memory-hard (Argon2
-  needs the ADR 0002 dependency process first).
+- **Encrypted exports** (`src/encryption.rs`, v1; `src/envelope.rs`,
+  v2) — seal any file as `.crabenc`: PBKDF2-HMAC-SHA256 (600k
+  iterations) + HKDF, chunked ChaCha20-Poly1305 AEAD with
+  authenticated header, chunk counters and final flag
+  (reorder/truncate/tamper all fail). Decryption renames into place
+  only after full authentication, so a wrong password never leaves
+  partial plaintext. v2 is envelope encryption: a random
+  per-envelope data key wrapped into a password slot and an
+  optional recovery-key slot (256-bit key, checksummed base32,
+  shown once, never stored), so password rotation and recovery
+  slot add/replace/remove re-wrap only the header — payload bytes
+  are copied verbatim — while `reseal_envelope` rotates the data
+  key itself after suspected compromise. Authenticated metadata
+  binds a sealed snapshot bundle to its snapshot id, job id and
+  manifest SHA-256, cross-checked before import on open.
+  Snapshot folders and the chunk store themselves stay plain;
+  encryption is the export layer, and v2 has no GUI/CLI wiring yet
+  (library API only). PBKDF2 is not memory-hard (Argon2 needs the
+  ADR 0002 dependency process first).
 - **Diff detail + restore dry run** (`src/diffplan.rs`, Leap-9) —
   moved-file detection over the compare diff (deleted/added
   paired by exact SHA-256 + size, deterministic path-order
@@ -344,7 +354,9 @@ See `GAPS.md` for the honest-limits list.
   export as signed `.crabbundle` files whose signature is
   verified on inspect/import (Leap-24, `--require-trusted`).
   Snapshot folders are plain, encryption is the `.crabenc`
-  export layer. See `GAPS.md`.
+  export layer (v1 password-only; v2 envelope with recovery-key
+  slot and re-wrap rotation, library API only so far). See
+  `GAPS.md`.
 - Deduplication is per job: two jobs backing up the same content
   each keep their own chunk store.
 - Directory mode/mtime is recorded and restored (see above),

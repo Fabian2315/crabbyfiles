@@ -187,6 +187,14 @@ pub use encryption::{
     decrypt_file as decrypt_backup_file, encrypt_file as encrypt_backup_file, inspect_encrypted,
     is_encrypted_file, EncryptedHeader,
 };
+pub mod envelope;
+pub use envelope::{
+    add_or_replace_recovery_slot, generate_recovery_key, inspect_envelope, is_envelope_file,
+    open_envelope_file, open_snapshot_envelope, recovery_key_fingerprint, remove_recovery_slot,
+    reseal_envelope, rotate_envelope_password, seal_file_envelope, seal_snapshot_envelope,
+    verify_envelope_credential, Credential, EnvelopeInfo, EnvelopeMetadata, PayloadKind,
+    SealReport, SnapshotOpenReport, SnapshotSealReport, ENVELOPE_MAGIC,
+};
 pub mod compare;
 pub mod coverage;
 pub use coverage::{
