@@ -60,6 +60,26 @@ what is real today; this file is the owed list.
   (`public`/`s-maxage`), HEAD cache updates, and real-
   Windows proof of the whole network path (TLS root-store
   fix landed earlier is still not real-Windows-proven).
+- WebSocket protocol model landed (2026-12-22,
+  `src/websocket.rs`): RFC 6455 client handshake (request
+  build, accept verification, subprotocol selection, any
+  selected extension refused since none is offered), frame
+  codec + streaming decoder (masking rules, minimal lengths,
+  RSV/reserved-opcode/control rules, over-cap declared
+  lengths fail on the header), message reassembly (UTF-8,
+  close rules), WHATWG URL/subprotocol/`close()` rules,
+  mixed-content block, and the ready-state/`bufferedAmount`
+  state machine with automatic pong/close echo. Still owed:
+  the JS `WebSocket` constructor and live socket wiring
+  (event delivery needs checkpoint integration with the
+  synchronous interpreter plus a non-blocking transport
+  beside synchronous fetch; `binaryType`/`bufferedAmount`
+  JS surface comes with it), `permessage-deflate` and any
+  other extension, handshake redirect following, cookies on
+  the handshake from the jar at connect time (the request
+  builder accepts a computed `Cookie:` value; nothing calls
+  it live yet), and real-server/real-Windows proof. Message
+  cap is a labeled 16 MiB subset limit (fail 1009).
 - Image submit buttons submit click coordinates
   (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
   through forms + shell wiring.

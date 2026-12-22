@@ -74,6 +74,10 @@
 //! `referrerpolicy`/`rel="noreferrer"`, fetch() init,
 //! `document.referrer`), and `nosniff` MIME blocking for
 //! script/stylesheet loads; no HSTS preload list ships.
+//! [`websocket`] adds the RFC 6455 client protocol model
+//! (handshake, frame codec, message reassembly, connection
+//! state machine); the JS `WebSocket` constructor and live
+//! socket wiring are still owed (see GAPS.md).
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -152,6 +156,7 @@ pub mod web_anim;
 pub mod web_security;
 pub mod webapi;
 pub mod webfonts;
+pub mod websocket;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
@@ -369,4 +374,17 @@ pub use web_security::{
     check_actual_response, check_preflight_response, filter_exposed_headers, is_cross_origin,
     mixed_content_verdict, needs_preflight, origin_of, verify_integrity, CspPolicy, CspSet,
     MixedVerdict, ResourceKind,
+};
+pub use websocket::{
+    accept_key as websocket_accept_key, close_payload as websocket_close_payload, encode_frame,
+    generate_key as websocket_generate_key, is_valid_subprotocol, is_valid_wire_close_code,
+    validate_close_args, validate_subprotocols, validate_url as validate_websocket_url,
+    ClientHandshake as WebSocketHandshake, CloseInfo as WebSocketCloseInfo,
+    Frame as WebSocketFrame, FrameDecoder as WebSocketFrameDecoder,
+    HandshakeOutcome as WebSocketHandshakeOutcome, Message as WebSocketMessage,
+    MessageAssembler as WebSocketMessageAssembler, Opcode as WebSocketOpcode,
+    ReadyState as WebSocketReadyState, ReceiveOutcome as WebSocketReceiveOutcome,
+    Role as WebSocketRole, WsConnection, WsError, WsEvent, MAX_CLOSE_REASON_BYTES,
+    MAX_HANDSHAKE_HEAD_BYTES, MAX_MESSAGE_BYTES as MAX_WEBSOCKET_MESSAGE_BYTES, MAX_SUBPROTOCOLS,
+    MAX_SUBPROTOCOL_CHARS,
 };
