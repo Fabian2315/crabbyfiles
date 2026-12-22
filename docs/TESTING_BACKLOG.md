@@ -158,6 +158,16 @@ app, the testing still owed before the app can be called done.
       folder showing its localized name in the listing, and
       escaping/UNC/env-var icon references staying
       badge-only (never loaded) for untrusted folders.
+## Task Manager LaunchDaemons owed (2026-12-22 15:11 EST, chief/1511-lane5b)
+- [ ] Real-Mac proof: LaunchDaemon scan against real
+      `/Library/LaunchDaemons` + `/System/Library/LaunchDaemons`
+      (Apple + third-party installer daemons, binary plists,
+      `UserName` variants), merged agent/daemon list in the
+      Startup tab Light/Dark/Glass, read-only refusal, and a
+      HOME-unset launch still listing daemons. Offline:
+      startup tests (parse/scan/merge/toggle-refusal) +
+      `startup-macos` sample renders only.
+
 ## Task Manager binary startup formats owed (2026-12-22 06:11 EST, chief/0611-lane5b)
 - [ ] Real-host proof: binary (`bplist00`) LaunchAgent scan +
       `Disabled` toggle on a real Mac (plutil-written and

@@ -401,6 +401,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   retention policy (no new deletion path), recorded
   points naming no real snapshot pin nothing, no GUI
   pin/unpin surface, offline VM tests only.
+### Task Manager: macOS LaunchDaemons in Startup tab (2026-12-22)
+- **LaunchDaemons are now listed beside LaunchAgents**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented "LaunchDaemons not shown" gap in
+  `crates/crabby-task-manager`: `/Library/LaunchDaemons` and
+  `/System/Library/LaunchDaemons` scan with the same bounded
+  XML/binary plist parsing (malformed/oversized counted as
+  skipped), kind labelled per row and in agent
+  `list_startup_apps`, boot-time trigger wording with run-as
+  identity (`UserName`, or root when absent), duplicate
+  agent/daemon labels both listed, toggle always refused
+  with the administrator/boot-time reason (files never
+  edited). Login Items still honestly not shown; real-Mac
+  proof owed in `docs/TESTING_BACKLOG.md`.
 
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
