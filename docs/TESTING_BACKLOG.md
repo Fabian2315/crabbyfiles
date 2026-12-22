@@ -6210,3 +6210,30 @@ app, the testing still owed before the app can be called done.
       installed by this bundle), sleep/resume catch-up on
       real hardware, Windows/macOS lock-reclaim behaviour
       (non-Linux stale lock is refused for manual removal).
+
+## Search Settings catalog parity (2026-12-22, chief/1641-1222-lane5b)
+- [x] Offline `cargo test --offline -j2 -p crabby-search`
+      (isolated target, debuginfo=0): 235 lib passed, 0
+      failed, incl. catalog census (59 pages, bundle/backend
+      counts), unique/well-formed ids, sibling naming,
+      previously-unfindable page queries landing top,
+      legacy alias queries, honest stored/sibling preview
+      wording, host-plan core-id + legacy-slug acceptance and
+      unknown/hostile refusal, and the pre-existing ranking
+      suite (a settings keyword no longer outranks the
+      Terminal app title). First attempt in a /tmp target hit
+      the 512 MiB tmpfs cap; reran in a workspace target.
+- [x] Light/Dark/Glass headless renders (1280x820, demo,
+      query "group policy") visually checked: Group Policy
+      top result, bundle + mixed-backend subtitle, preview
+      backend wording, deep link
+      `crabby-settings://system.group-policy`; fixed preview
+      meta overlap found in the first render by shortening
+      the preview body/note.
+- [ ] Real-host proof owed: Enter spawning a real
+      `crabby-shell` and landing/focusing each core page
+      section on a live session (resolver is unit-tested in
+      crabby-shell; not run end-to-end here), Windows/macOS
+      shell spawn, and a drift check when Shell adds/renames
+      a core page (hand mirror until a shared crate owns the
+      catalog).
