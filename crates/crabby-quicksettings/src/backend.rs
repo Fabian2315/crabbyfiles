@@ -1844,3 +1844,47 @@ mod proof14_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_rfkill_duplicate_soft_and_untyped_entries_unverifiable() {
+        // A second "Soft blocked:" line under one header is
+        // malformed evidence, not a second (untyped) radio:
+        // it must not verify wifi-off.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Wifi, false),
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tSoft blocked: no\n"
+            ),
+            None,
+            "duplicate Soft blocked verified wifi-off"
+        );
+        // Nor airplane-on, even when both copies agree.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, true),
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tSoft blocked: yes\n"
+            ),
+            None,
+            "duplicate Soft blocked verified airplane-on"
+        );
+        // An untyped entry (no `N: name: Type` header) is
+        // not evidence about any radio: alone or beside a
+        // typed one it must not verify airplane-on.
+        for text in [
+            "mystery radio\n\tSoft blocked: yes\n",
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\nmystery radio\n\tSoft blocked: yes\n",
+            "\tSoft blocked: yes\n",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Toggle(Toggle::Airplane, true), "rfkill", text),
+                None,
+                "untyped rfkill entry verified airplane-on: {text:?}"
+            );
+        }
+    }
+}

@@ -1048,3 +1048,47 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    // Same clock as the existing calendar tests:
+    // Tue 2026-12-15 17:05:30 at UTC-5.
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof15_ics_valarm_fields_and_duplicate_status_do_not_make_event() {
+        // Fields nested in a VALARM subcomponent are the
+        // alarm's, not the event's: they must not supply a
+        // summary/start for an event that has none.
+        let alarm_only = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nBEGIN:VALARM\n\
+            SUMMARY:Alarm title\nDTSTART:20261220T120000Z\nEND:VALARM\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(alarm_only, NOW, OFFSET);
+        assert!(
+            out.as_ref().map_or(true, |s| s.upcoming.is_empty()),
+            "VALARM fields supplied an upcoming event: {out:?}"
+        );
+        // Nor may VALARM fields shadow/block the event's own
+        // later fields.
+        let shadowed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nBEGIN:VALARM\n\
+            SUMMARY:Alarm title\nDTSTART:20200101T120000Z\nEND:VALARM\n\
+            SUMMARY:Real event\nDTSTART:20261220T120000Z\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(shadowed, NOW, OFFSET).expect("calendar");
+        assert_eq!(out.upcoming.len(), 1, "real event lost: {out:?}");
+        assert_eq!(out.upcoming[0].title, "Real event");
+        // Duplicate STATUS: a later CANCELLED is conflicting
+        // evidence, not a normal upcoming event (first-wins
+        // must not hide the cancellation).
+        let dup_status = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Maybe\n\
+            DTSTART:20261220T120000Z\nSTATUS:CONFIRMED\nSTATUS:CANCELLED\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(dup_status, NOW, OFFSET);
+        assert!(
+            out.as_ref().map_or(true, |s| s.upcoming.is_empty()),
+            "CONFIRMED-then-CANCELLED yielded a normal upcoming event: {out:?}"
+        );
+    }
+}

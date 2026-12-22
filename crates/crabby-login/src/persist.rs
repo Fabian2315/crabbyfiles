@@ -781,3 +781,30 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_conflicting_duplicate_prefs_reset_key_to_default() {
+        // Two different valid values for one key are
+        // conflicting evidence (cf. lock proof14): that key
+        // resets to default/None instead of first-wins, so
+        // an appended or prepended forged row cannot pick
+        // the remembered user/session/a11y state.
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\talice\nuser\tbob\nsession\tplasma\nsession\tgnome\nlocale\tde_DE.UTF-8\nlocale\tfr_FR.UTF-8\na11y\t1\t0\t0\t0\t0\t0\t0\na11y\t0\t1\t0\t0\t0\t0\t0\n",
+        );
+        assert_eq!(prefs.last_user, None, "conflicting user first-won");
+        assert_eq!(prefs.last_session, None, "conflicting session first-won");
+        assert_eq!(prefs.locale_code, None, "conflicting locale first-won");
+        assert_eq!(
+            prefs.accessibility,
+            GreeterPrefs::default().accessibility,
+            "conflicting a11y first-won"
+        );
+        // Identical duplicates are not a conflict.
+        let same = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\talice\nuser\talice\n");
+        assert_eq!(same.last_user.as_deref(), Some("alice"));
+    }
+}

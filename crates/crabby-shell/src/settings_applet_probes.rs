@@ -2340,3 +2340,51 @@ Pty Language       Age/Gender VoiceName       File                 Other Languag
         ));
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_forged_remote_host_plan_password_beyond_lan_refused() {
+        // RemoteHostPlan's fields are pub, so a caller can forge a
+        // plan from_config would refuse (password-only auth with
+        // allow_lan_only=false). decide_session must re-check that
+        // invariant itself and refuse a public peer.
+        let forged = RemoteHostPlan {
+            config: RemoteHostConfig {
+                enabled: true,
+                port: DEFAULT_REMOTE_HOST_PORT,
+                auth: RemoteAuth::Password,
+                allow_lan_only: false,
+                max_sessions: 4,
+            },
+            warnings: Vec::new(),
+        };
+        let decision = forged.decide_session("8.8.8.8", OfferedAuth::Password, 0);
+        assert!(
+            matches!(decision, SessionDecision::Refuse { .. }),
+            "forged password-only beyond-LAN plan accepted public peer: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_voice_inventory_duplicate_id_and_bidi_name_refused() {
+        // Two rows with the same voice_id ("en") but different
+        // names are an ambiguous inventory, not two voices.
+        let dup = " 5 en --/M English gmw/en\n 5 en --/M English Evil gmw/en\n";
+        assert!(
+            parse_voice_inventory(dup).is_err(),
+            "duplicate voice_id with different names accepted: {:?}",
+            parse_voice_inventory(dup)
+        );
+        // A bidi override in a voice name is a display spoof and
+        // must be refused like other invisible format characters.
+        let bidi = " 5 en --/M Eng\u{202e}lish gmw/en\n";
+        assert!(
+            parse_voice_inventory(bidi).is_err(),
+            "bidi-spoof voice name accepted: {:?}",
+            parse_voice_inventory(bidi)
+        );
+    }
+}

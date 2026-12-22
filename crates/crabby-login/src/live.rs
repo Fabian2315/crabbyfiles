@@ -1391,3 +1391,62 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_exec_field_code_manufactured_option_and_quoted_empty_arg() {
+        // Stripping a field code must not manufacture an
+        // option-like argument the session file never wrote
+        // as one (cf. proof14 program-slot refusal).
+        for exec in ["prog %f--force", "prog --%f"] {
+            assert!(
+                parse_exec_argv(exec).is_err(),
+                "{exec:?} repaired: {:?}",
+                parse_exec_argv(exec)
+            );
+        }
+        // A quoted empty argument is a real argv entry:
+        // preserve it or refuse, never silently drop it and
+        // shift the remaining arguments.
+        match parse_exec_argv("prog \"\" x") {
+            Ok(argv) => assert_eq!(
+                argv,
+                vec!["prog".to_string(), String::new(), "x".to_string()],
+                "quoted empty arg silently dropped"
+            ),
+            Err(_) => {}
+        }
+    }
+    // `set` hardcodes /usr/bin/orca|onboard with no
+    // injectable program, so double-on is driven with a
+    // fake tracked child prefilled into the slot: turning
+    // an already-on tool on again must be an idempotent
+    // no-op (not a second spawn that orphans the first
+    // child, nor an error), and off then stops it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proof15_a11y_double_on_keeps_tracked_child_and_off_stops_it() {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn fake a11y child");
+        let pid = child.id();
+        let mut launcher = A11yLauncher::new();
+        launcher.reader = Some(child);
+        let second_on = launcher.set(A11yTool::ScreenReader, true);
+        let tracked_after = launcher.reader.as_ref().map(|c| c.id());
+        let _ = launcher.set(A11yTool::ScreenReader, false);
+        let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+        if alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(
+            second_on.is_ok() && tracked_after == Some(pid) && !alive,
+            "double-on not idempotent: result {second_on:?}, tracked {tracked_after:?} (was {pid}), alive after off: {alive}"
+        );
+    }
+}

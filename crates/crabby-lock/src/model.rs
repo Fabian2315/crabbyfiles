@@ -2962,3 +2962,29 @@ mod proof14_tests {
         assert!(missed.is_empty(), "not sensitive: {missed:?}");
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_sensitivity_uppercase_accent_combining_and_digit_separators() {
+        let cases = [
+            // Uppercase accented letters spell the keyword
+            // visually (proof14 covered lowercase à only).
+            "P\u{c0}SSWORD: hunter2",
+            "S\u{c9}CRET: hunter2",
+            // Combining acute accent inside the keyword.
+            "pa\u{301}ssword: hunter2",
+            // Digit groups: wider padding than proof14, a
+            // thin space, and a semicolon separator.
+            "123          456",
+            "123\u{2009}456",
+            "123;456",
+        ];
+        let missed: Vec<&str> = cases
+            .into_iter()
+            .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
+            .collect();
+        assert!(missed.is_empty(), "not sensitive: {missed:?}");
+    }
+}

@@ -3053,3 +3053,55 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_locked_or_nologin_first_row_claims_uid() {
+        // getpwuid/NSS resolves the first row for a uid: a
+        // locked or nologin first row for uid 1000 must claim
+        // that uid, so a later valid row under another name
+        // is not listed or resolved as the signed-in identity.
+        for first in [
+            "alice:!:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n",
+            "alice:!:1000:1000:Alice:/home/alice:/bin/bash\n",
+            "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n",
+        ] {
+            let text = format!("{first}mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n");
+            let listed: Vec<String> = parse_passwd_users(&text, Some(1000))
+                .into_iter()
+                .map(|u| u.id)
+                .collect();
+            assert!(
+                listed.is_empty(),
+                "second row for claimed uid listed: {listed:?} from {text:?}"
+            );
+            assert_eq!(
+                username_for_uid(&text, 1000),
+                None,
+                "second row for claimed uid resolved: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof15_duplicate_notification_different_timestamps_ors_sensitivity() {
+        // Same id, conflicting content at different timestamps:
+        // whichever row wins display, sensitivity must OR, in
+        // either file order (cf. proof14 equal timestamps).
+        let sensitive_old = "7\t1000\t1\t0\t0\tMail\tYour code is 123456\thello\t\t\t\n";
+        let benign_new = "7\t2000\t1\t0\t0\tMail\tHi\thello\t\t\t\n";
+        for rows in [
+            format!("{sensitive_old}{benign_new}"),
+            format!("{benign_new}{sensitive_old}"),
+        ] {
+            let text = format!("crabby-shell-notifications 1\n{rows}");
+            let notes = parse_notifications_at(&text, 3000);
+            assert_eq!(notes.len(), 1);
+            assert!(
+                notes[0].sensitive,
+                "different-ts duplicate erased sensitivity: {rows:?}"
+            );
+        }
+    }
+}

@@ -728,3 +728,46 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-familyusage-proof15-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    #[test]
+    fn proof15_case_variant_child_identity_not_split() {
+        // The family model treats child names case-insensitively
+        // (settings_family child lookup / duplicate check), so usage
+        // accounting must too: recording as "Kid" and reading as
+        // "kid" must not silently report a fresh zero day.
+        let r = roots("case-variant");
+        assert_eq!(record_usage(&r, "Kid", "2026-12-18", 30).unwrap(), 30);
+        assert_eq!(
+            used_minutes(&r, "kid", "2026-12-18").unwrap(),
+            30,
+            "case-variant lookup split the child's usage identity"
+        );
+        // A stored file holding both spellings for one date is a
+        // duplicate child/date pair, i.e. corrupt, never two totals.
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(usage_file(&r), "Kid\t2026-12-18\t30\nkid\t2026-12-18\t5\n").unwrap();
+        assert!(
+            used_minutes(&r, "Kid", "2026-12-18").is_err(),
+            "case-variant duplicate entries must be corrupt state"
+        );
+    }
+}

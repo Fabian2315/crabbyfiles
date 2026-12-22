@@ -1343,3 +1343,68 @@ mod integrity_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletcons-proof15-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn seed_synced(roots: &BackendRoots, text: &str) {
+        let path = power_plan_file(roots);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn proof15_synced_power_timeout_garbage_not_adopted() {
+        // The synced plan file is only ever written with bounded
+        // canonical timeouts; absurd, duplicated, or non-canonical
+        // values in it must not be adopted by the idle watcher.
+        let r = roots("huge");
+        seed_synced(
+            &r,
+            "ac.display_mins=15\nac.sleep_mins=4294967295\nac.hibernate_mins=0\n",
+        );
+        assert_ne!(
+            effective_timeouts_now(&r, true).sleep_mins,
+            4294967295,
+            "absurd synced sleep timeout adopted"
+        );
+        let r = roots("duplicate");
+        seed_synced(
+            &r,
+            "ac.display_mins=15\nac.sleep_mins=4294967295\nac.sleep_mins=30\n\
+             ac.hibernate_mins=0\n",
+        );
+        assert_ne!(
+            effective_timeouts_now(&r, true).sleep_mins,
+            4294967295,
+            "duplicated synced sleep timeout adopted"
+        );
+        let r = roots("noncanonical");
+        seed_synced(
+            &r,
+            "ac.display_mins=11\nac.sleep_mins=+30\nac.hibernate_mins=12\n",
+        );
+        let got = effective_timeouts_now(&r, true);
+        assert_ne!(
+            (got.display_mins, got.sleep_mins, got.hibernate_mins),
+            (11, 30, 12),
+            "non-canonical synced timeouts adopted"
+        );
+    }
+}

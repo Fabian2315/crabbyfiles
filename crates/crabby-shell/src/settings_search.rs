@@ -3414,3 +3414,49 @@ mod executor_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_duplicate_keys_must_not_weaken_restrictions() {
+        // A repeated key later in the file must not silently
+        // weaken an earlier restrictive value (last-wins lets an
+        // appended line undo a deliberate deny / redaction).
+        let parsed = SearchSettings::parse(
+            "agent.permission=delete-file:deny\n\
+             agent.permission=delete-file:allow\n\
+             semantic.redact_secrets=true\n\
+             semantic.redact_secrets=false\n",
+        );
+        assert_eq!(
+            parsed.agent.permission_for(AgentAction::DeleteFile),
+            Permission::Deny,
+            "duplicate agent.permission weakened deny"
+        );
+        assert!(
+            parsed.semantic.redact_secrets,
+            "duplicate semantic.redact_secrets weakened redaction"
+        );
+    }
+
+    #[test]
+    fn proof15_index_root_garbage_booleans_not_fully_enabled() {
+        // Garbage booleans and a trailing extra field must not
+        // default a root to enabled+recursive+index_content.
+        let parsed = SearchSettings::parse(
+            "index.root=/data|Data|bogus|bogus|bogus|extra\n\
+             index.root=/data2|Data2|true|true|true|extra\n",
+        );
+        assert!(
+            parsed
+                .index
+                .roots
+                .iter()
+                .all(|r| !(r.enabled && r.recursive && r.index_content)),
+            "garbage index.root yielded a fully-enabled root: {:?}",
+            parsed.index.roots
+        );
+    }
+}

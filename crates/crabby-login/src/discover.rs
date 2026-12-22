@@ -1235,3 +1235,44 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_restricted_higher_priority_session_masks_lower_duplicate() {
+        // A trusted higher-priority session restricted with
+        // OnlyShowIn/NotShowIn masks the same id below it
+        // (like Hidden, proof8): the lower valid copy must
+        // not resurrect a session the higher dir restricted.
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-proof15-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+        std::fs::write(
+            high.join("foo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\nOnlyShowIn=GNOME;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            high.join("bar.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Bar\nExec=bar\nNotShowIn=KDE;\n",
+        )
+        .unwrap();
+        for id in ["foo", "bar"] {
+            std::fs::write(
+                low.join(format!("{id}.desktop")),
+                format!("[Desktop Entry]\nType=Application\nName={id}\nExec={id}\n"),
+            )
+            .unwrap();
+        }
+        let sessions =
+            discover_sessions_in(&[(high, SessionKind::Wayland), (low, SessionKind::Wayland)]);
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.is_empty(), "restricted session resurrected: {ids:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

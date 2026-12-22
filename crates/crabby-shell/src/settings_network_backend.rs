@@ -1096,3 +1096,95 @@ lo:loopback:lo:yes
         assert_eq!(probe.enabled, None);
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn proof15_vacuous_plan_must_not_report_applied_verified() {
+        // An alternative with no steps ran nothing, and a read-back
+        // with an empty must_contain checks nothing; together (or
+        // either alone) they must never yield Applied{verified:true}.
+        let read_back = ReadBack {
+            argv: vec!["nmcli".into(), "radio".into()],
+            must_contain: Vec::new(),
+            must_not_contain: Vec::new(),
+        };
+        let runner = MockRunner::new().on(&["nmcli", "radio"], CommandOutput::ok("anything"));
+        let empty_steps = NetPlan {
+            id: "proof15.vacuous",
+            label: "vacuous".into(),
+            alternatives: vec![("nmcli", Vec::new())],
+            read_back: Some(read_back.clone()),
+            unverifiable_reason: None,
+        };
+        let outcome = execute_net_plan(&runner, &empty_steps, true);
+        assert!(
+            !matches!(outcome, NetOutcome::Applied { verified: true, .. }),
+            "empty-steps alternative with empty must_contain verified: {outcome:?}"
+        );
+        // A real step plus an empty-must_contain read-back still
+        // verifies nothing about the change.
+        let runner = MockRunner::new()
+            .on(&["nmcli", "radio", "wifi", "on"], CommandOutput::ok(""))
+            .on(&["nmcli", "radio"], CommandOutput::ok("unrelated output"));
+        let empty_check = NetPlan {
+            id: "proof15.vacuous-check",
+            label: "vacuous check".into(),
+            alternatives: vec![(
+                "nmcli",
+                vec![vec![
+                    "nmcli".into(),
+                    "radio".into(),
+                    "wifi".into(),
+                    "on".into(),
+                ]],
+            )],
+            read_back: Some(read_back),
+            unverifiable_reason: None,
+        };
+        let outcome = execute_net_plan(&runner, &empty_check, true);
+        assert!(
+            !matches!(outcome, NetOutcome::Applied { verified: true, .. }),
+            "empty must_contain read-back verified: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_readback_substring_must_not_false_verify_ssid() {
+        // Connecting to SSID "Home" must not verify against a
+        // read-back whose in-use SSID is the different network
+        // "HomeNetEvil" merely because "*:Home" is a substring.
+        let tools = NetTools {
+            nmcli: true,
+            ..NetTools::default()
+        };
+        let plan = plan_wifi_connect(tools, "Home", None, false, None).unwrap();
+        let runner = MockRunner::new()
+            .on(
+                &["nmcli", "device", "wifi", "connect", "Home"],
+                CommandOutput::ok("activated"),
+            )
+            .on(
+                &[
+                    "nmcli",
+                    "-t",
+                    "-f",
+                    "IN-USE,SSID",
+                    "device",
+                    "wifi",
+                    "list",
+                    "--rescan",
+                    "no",
+                ],
+                CommandOutput::ok("*:HomeNetEvil\n :Home\n"),
+            );
+        let outcome = execute_net_plan(&runner, &plan, true);
+        assert!(
+            matches!(outcome, NetOutcome::Unverified { .. }),
+            "substring read-back false-verified a different SSID: {outcome:?}"
+        );
+    }
+}

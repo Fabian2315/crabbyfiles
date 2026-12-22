@@ -1183,3 +1183,64 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_impossible_tray_pin_identities_do_not_crowd_out_valid_pin() {
+        // 128 pins that can never be D-Bus identities: a
+        // service containing a space, and an object path
+        // with an empty (`//`) element. Neither may consume
+        // the pin cap ahead of a valid pin, on write or load.
+        let junk: Vec<(String, String)> = (0..MAX_TRAY_PINS)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (format!("bad svc{i}"), "/StatusNotifierItem".to_string())
+                } else {
+                    (
+                        format!("org.example.App{i}"),
+                        format!("//StatusNotifierItem{i}"),
+                    )
+                }
+            })
+            .collect();
+        let valid = (
+            "org.example.App".to_string(),
+            "/StatusNotifierItem".to_string(),
+        );
+        let mut pins = junk.clone();
+        pins.push(valid.clone());
+        let text = serialize_with_tray_pins(&QuickState::default(), &pins);
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "valid pin crowded out by impossible identities: {text}"
+        );
+        assert!(
+            !text.contains("%20") && !text.contains("//StatusNotifierItem"),
+            "impossible pin identity written to store: {text}"
+        );
+        // Load side: same junk as store lines (space escaped
+        // as the writer escapes it), valid pin last. Junk is
+        // dropped *and reported*; the valid pin survives.
+        let mut store = String::from("crabby-quicksettings 1\n");
+        for (service, path) in &junk {
+            store.push_str(&format!(
+                "tray-pin {} {}\n",
+                esc_tray_id(service),
+                esc_tray_id(path)
+            ));
+        }
+        store.push_str("tray-pin org.example.App /StatusNotifierItem\n");
+        let (_state, repairs, loaded) = deserialize_with_tray_pins(&store).unwrap();
+        assert_eq!(
+            loaded,
+            vec![valid],
+            "impossible identities kept / valid pin crowded out on load"
+        );
+        assert!(
+            repairs.iter().any(|r| r.contains("tray-pin")),
+            "dropped junk pins not reported: {repairs:?}"
+        );
+    }
+}

@@ -501,3 +501,40 @@ mod proof7_tests {
         let _ = out;
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_brightness_actual_zero_vs_model_floor_is_drift() {
+        // Hardware at 0% is a real readout (parse_brightness
+        // returns Some(0)), not the slider floor: a model
+        // showing the 5% floor while the panel is actually
+        // dark is drift, not in-sync.
+        assert_eq!(crate::probe::parse_brightness("0", "255"), Some(0));
+        let mut state = QuickState::default();
+        state.brightness = Slider::Brightness.floor();
+        let probe = Probe {
+            brightness_pct: Some(0),
+            ..Default::default()
+        };
+        let report = detect_drift(&state, &probe, None);
+        assert!(
+            !report.in_sync(),
+            "actual 0% vs model {}% reported in sync: {:?}",
+            state.brightness,
+            report.entries
+        );
+        assert!(
+            report.entries.iter().any(|e| matches!(
+                e,
+                DriftKind::Brightness {
+                    model,
+                    actual: 0
+                } if *model == state.brightness
+            )),
+            "no Brightness drift entry with actual 0: {:?}",
+            report.entries
+        );
+    }
+}

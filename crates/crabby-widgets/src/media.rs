@@ -2198,3 +2198,140 @@ mod proof13_tests {
         assert!(!s.can_play);
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn not_controllable(session: Option<MediaSession>) -> bool {
+        session.is_none_or(|s| !MediaState::Session(s).controls_enabled())
+    }
+
+    #[test]
+    fn proof15_conflicting_duplicates_and_missing_metadata_not_controllable() {
+        let metadata = |track: &str| {
+            dict(vec![
+                ("xesam:title", Value::String("Song".into())),
+                ("mpris:trackid", Value::ObjectPath(track.into())),
+            ])
+        };
+        // Duplicate PlaybackStatus with conflicting values is
+        // ambiguous evidence: first-wins must not present a
+        // controllable Playing session.
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("PlaybackStatus", Value::String("Stopped".into())),
+            ("Metadata", metadata("/org/Track1")),
+            ("CanPause", Value::Bool(true)),
+            ("CanPlay", Value::Bool(true)),
+        ]);
+        assert!(
+            not_controllable(session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props,
+                None,
+                None,
+            )),
+            "conflicting duplicate PlaybackStatus yielded a controllable session"
+        );
+        // Duplicate mpris:trackid with conflicting paths:
+        // SetPosition would target an ambiguous track.
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            (
+                "Metadata",
+                dict(vec![
+                    ("xesam:title", Value::String("Song".into())),
+                    ("mpris:trackid", Value::ObjectPath("/org/Track1".into())),
+                    ("mpris:trackid", Value::ObjectPath("/org/Track2".into())),
+                ]),
+            ),
+            ("CanPause", Value::Bool(true)),
+            ("CanSeek", Value::Bool(true)),
+        ]);
+        assert!(
+            not_controllable(session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props,
+                None,
+                None,
+            )),
+            "conflicting duplicate trackid yielded a controllable session"
+        );
+        // Playing with no Metadata at all is not a
+        // controllable session with an invented title.
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ]);
+        assert!(
+            not_controllable(session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props,
+                None,
+                None,
+            )),
+            "Playing without Metadata yielded a controllable session"
+        );
+        // Legacy pair-list path: duplicate trackid likewise.
+        #[cfg(unix)]
+        {
+            let props = vec![
+                (
+                    "PlaybackStatus".to_string(),
+                    Value::String("Playing".into()),
+                ),
+                (
+                    "Metadata".to_string(),
+                    dict(vec![
+                        ("xesam:title", Value::String("Song".into())),
+                        ("mpris:trackid", Value::ObjectPath("/org/Track1".into())),
+                        ("mpris:trackid", Value::ObjectPath("/org/Track2".into())),
+                    ]),
+                ),
+                ("CanPause".to_string(), Value::Bool(true)),
+                ("CanSeek".to_string(), Value::Bool(true)),
+            ];
+            assert!(
+                not_controllable(session_from_mpris_properties(
+                    "org.mpris.MediaPlayer2.player",
+                    &props,
+                )),
+                "legacy path: conflicting duplicate trackid controllable"
+            );
+        }
+    }
+
+    #[test]
+    fn proof15_list_names_junk_does_not_crowd_out_player() {
+        // Substitute for the legacy mpris_current crowd-out
+        // (128 junk GetAll entries before CanControl=false,
+        // dropped by take(MAX_PROPERTIES) before the
+        // known-key filter): that extraction is inline in a
+        // bus-bound function and not unit-testable without a
+        // bus. Same crowd-out class at the reachable
+        // ListNames seam: MAX_NAMES junk names must not push
+        // the real player out of the scan.
+        let mut items: Vec<Value> = (0..MAX_NAMES)
+            .map(|i| Value::String(format!("org.example.Junk{i}")))
+            .collect();
+        items.push(Value::String("org.mpris.MediaPlayer2.vlc".into()));
+        let names = player_names_from_list_names(&[Value::array("s", items)]);
+        assert!(
+            names.iter().any(|n| n == "org.mpris.MediaPlayer2.vlc"),
+            "real player crowded out by junk ListNames entries: {names:?}"
+        );
+    }
+}

@@ -1247,3 +1247,25 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_malformed_duplicate_keeps_strict_first_value() {
+        // A garbage duplicate is not conflicting evidence
+        // (cf. proof14 valid conflicts): it must not reset a
+        // strict first value to the weaker default.
+        let prefs = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n",
+        );
+        assert_eq!(prefs.policy.idle_minutes, Some(1), "idle weakened");
+        assert_eq!(
+            prefs.policy.privacy,
+            NotificationPrivacy::HideAll,
+            "privacy weakened"
+        );
+        assert!(!prefs.policy.show_media_controls, "media weakened");
+        assert!(!prefs.policy.allow_user_switching, "switching weakened");
+    }
+}

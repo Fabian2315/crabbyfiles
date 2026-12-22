@@ -1282,3 +1282,45 @@ mod proof14_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_missing_singletons_and_junk_id_tokens_not_clean() {
+        let text = serialize_wm(&Wm::new());
+        let (_wm, report) = deserialize_wm(&text);
+        assert!(report.is_clean(), "baseline not clean: {report:?}");
+        // Deleting any singleton line the serializer always
+        // emits is damage, even when the default it falls
+        // back to happens to match: restore must not call
+        // the truncated file clean.
+        for key in ["policy", "layout", "mru", "z"] {
+            let truncated: String = text
+                .lines()
+                .filter(|l| l.split('\t').next() != Some(key))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let (_wm, report) = deserialize_wm(&truncated);
+            assert!(
+                !report.is_clean(),
+                "session with {key} line deleted restored clean"
+            );
+        }
+        // Junk tokens inside mru/z are dropped refs, not
+        // silently filtered into a clean restore.
+        for (from, to) in [
+            ("mru\t\n", "mru\tjunk,also-junk\n"),
+            ("mru\t\n", "mru\t01\n"),
+            ("z\t\n", "z\tjunk\n"),
+            ("z\t\n", "z\t+1\n"),
+        ] {
+            assert!(text.contains(from), "fixture shape changed: {text:?}");
+            let (_wm, report) = deserialize_wm(&text.replacen(from, to, 1));
+            assert!(
+                !report.is_clean(),
+                "{to:?} junk tokens dropped but restore reported clean"
+            );
+        }
+    }
+}

@@ -2206,3 +2206,50 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_vacuous_plan_must_not_report_applied() {
+        // An alternative with no steps ran no backend at all; it
+        // must not report Applied (the verified-success outcome).
+        let plan = BackendPlan {
+            id: "proof15.vacuous",
+            label: "vacuous".into(),
+            alternatives: vec![("nmcli", Vec::new())],
+            confirmation_required: false,
+        };
+        let outcome = execute_plan(&MockRunner::new(), &plan, true);
+        assert!(
+            !outcome.applied(),
+            "empty-steps alternative reported applied: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_radio_parsers_garbage_values_not_definite() {
+        // Garbage tool values are unknown state, never a definite
+        // on/off: nmcli "bogus" is neither enabled nor disabled.
+        let st = parse_nmcli_radio(
+            "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  bogus    enabled  bogus\n",
+        );
+        assert_eq!(st.wifi, None, "nmcli bogus wifi read as definite: {st:?}");
+        assert_eq!(st.wwan, None, "nmcli bogus wwan read as definite: {st:?}");
+        assert_eq!(st.airplane, None, "airplane derived from garbage: {st:?}");
+        // rfkill "Soft blocked: maybe" is likewise unknown.
+        let st = parse_rfkill(
+            "0: phy0: Wireless LAN\n\tSoft blocked: maybe\n\tHard blocked: no\n\
+             1: hci0: Bluetooth\n\tSoft blocked: maybe\n\tHard blocked: no\n",
+        );
+        assert_eq!(st.wifi, None, "rfkill maybe wifi read as definite: {st:?}");
+        assert_eq!(
+            st.bluetooth_soft_blocked, None,
+            "rfkill maybe bluetooth read as definite: {st:?}"
+        );
+        // Soft-unblocked but hard-blocked must not read as on.
+        let st = parse_rfkill("0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes\n");
+        assert_ne!(st.wifi, Some(true), "hard-blocked wifi read as on: {st:?}");
+    }
+}

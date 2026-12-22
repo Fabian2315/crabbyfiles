@@ -1177,3 +1177,40 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_seal_binds_appended_matched_index_and_name() {
+        // Rule 0 matches Firefox (not once); rule 1 is a
+        // once-rule for Chrome that this resolution never
+        // matched. Appending its index after resolve must
+        // break the seal, not consume it via mark_fired.
+        let mut set = RuleSet::new(vec![
+            WindowRule::new("ff").app(Pattern::exact("Firefox")),
+            WindowRule::new("chrome-once")
+                .app(Pattern::exact("Chrome"))
+                .once(true),
+        ]);
+        let mut resolved = set.resolve("Firefox", "");
+        assert_eq!(resolved.matched_rule_indices, vec![0]);
+        resolved.matched_rule_indices.push(1);
+        set.mark_fired(&resolved);
+        assert_eq!(
+            set.resolve("Chrome", "").matched_rule_indices,
+            vec![1],
+            "appended unmatched index consumed the once-rule"
+        );
+        // Appending only a name (indices untouched) must
+        // likewise break the seal: the matched set the seal
+        // covers is indices *and* names, at full length.
+        let mut resolved = set.resolve("Firefox", "");
+        resolved.matched_rules.push("chrome-once".into());
+        assert_ne!(
+            resolved.seal,
+            resolution_seal(set.set_id, &resolved),
+            "appended matched name left the seal intact"
+        );
+    }
+}

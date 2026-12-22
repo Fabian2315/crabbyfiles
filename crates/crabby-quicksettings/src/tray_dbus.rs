@@ -2251,3 +2251,108 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn variant(v: Value) -> Value {
+        Value::variant(v).unwrap()
+    }
+
+    fn entry(id: i32, label: &str, extra: Vec<(Value, Value)>, kids: Vec<Value>) -> Value {
+        let mut props = vec![(
+            Value::String("label".into()),
+            variant(Value::String(label.into())),
+        )];
+        props.extend(extra);
+        Value::Struct(vec![
+            Value::Int32(id),
+            Value::dict("s", "v", props),
+            Value::array("v", kids.into_iter().map(variant).collect()),
+        ])
+    }
+
+    #[test]
+    fn proof15_children_of_invisible_or_disabled_parent_not_clickable() {
+        // A submenu child inherits its parent's fate: under
+        // an invisible or disabled parent it was never shown
+        // as actionable, so it must not be clickable (nor
+        // pass menu_click_allowed) on its own enabled/visible
+        // flags alone.
+        let layout = vec![
+            Value::UInt32(1),
+            entry(
+                0,
+                "",
+                vec![],
+                vec![
+                    entry(
+                        10,
+                        "Hidden parent",
+                        vec![(Value::String("visible".into()), variant(Value::Bool(false)))],
+                        vec![entry(11, "Hidden child", vec![], vec![])],
+                    ),
+                    entry(
+                        20,
+                        "Disabled parent",
+                        vec![(Value::String("enabled".into()), variant(Value::Bool(false)))],
+                        vec![entry(21, "Disabled child", vec![], vec![])],
+                    ),
+                ],
+            ),
+        ];
+        let entries = parse_menu_layout(&layout);
+        let mut item = item_from_props("org.example.App", "/StatusNotifierItem", &[]);
+        item.menu_path = "/MenuBar".into();
+        item.menu_entries = entries;
+        for child in [11, 21] {
+            assert!(
+                item.menu_entries
+                    .iter()
+                    .find(|e| e.id == child)
+                    .is_none_or(|e| !e.clickable()),
+                "child {child} of invisible/disabled parent is clickable: {:?}",
+                item.menu_entries
+            );
+            assert!(
+                !menu_click_allowed(&item, child),
+                "menu click allowed for child {child} of invisible/disabled parent"
+            );
+        }
+    }
+
+    #[test]
+    fn proof15_malformed_getall_reply_registers_no_invented_item() {
+        // fetch_item needs a live bus connection, so this
+        // drives the exact seam it uses on the reply:
+        // `values.first().map(prop_pairs)` -> item_from_props
+        // -> registry.try_register. A malformed GetAll reply
+        // (empty, non-dict, empty dict, or trailing junk
+        // after a valid dict) carries no item evidence and
+        // must not register an invented item.
+        let valid_dict = Value::dict(
+            "s",
+            "v",
+            vec![(
+                Value::String("Id".into()),
+                variant(Value::String("mail".into())),
+            )],
+        );
+        for reply in [
+            Vec::new(),
+            vec![Value::String("junk".into())],
+            vec![Value::Int32(3)],
+            vec![Value::dict("s", "v", vec![])],
+            vec![valid_dict, Value::String("trailing junk".into())],
+        ] {
+            let props = reply.first().map(prop_pairs).unwrap_or_default();
+            let item = item_from_props("org.example.App", "/StatusNotifierItem", &props);
+            let mut registry = TrayRegistry::default();
+            assert!(
+                registry.try_register(item).is_err() && registry.ordered().is_empty(),
+                "malformed GetAll reply {reply:?} registered an invented item"
+            );
+        }
+    }
+}
