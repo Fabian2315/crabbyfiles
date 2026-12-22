@@ -40,8 +40,8 @@
 //! as independent files).
 
 use crate::ops::{
-    copy_path, delete_path_report_progress, move_path, move_to_trash_progress, prepare_replace,
-    unique_destination, ConflictPolicy, OpProgress, ReplacePlan, UndoAction,
+    copy_path, delete_path_report_progress, move_path, move_to_trash_progress_routed,
+    prepare_replace, unique_destination, ConflictPolicy, OpProgress, ReplacePlan, UndoAction,
 };
 use crate::sha256::Sha256;
 use std::path::{Path, PathBuf};
@@ -336,12 +336,25 @@ fn run_job_sequential(
     remembered: &mut Option<ConflictChoice>,
 ) {
     let items_total = job.sources.len();
+    // One router per job: a multi-item trash job resolves each
+    // parent folder's volume once, however many items it holds.
+    let mut trash_router = crate::trash_service::TrashRouter::per_volume();
     for (item, src) in job.sources.iter().enumerate() {
         if !control.wait_while_paused() {
             outcome.cancelled = true;
             break;
         }
-        let result = run_item(id, job, src, item, items_total, control, remembered, events);
+        let result = run_item(
+            id,
+            job,
+            src,
+            item,
+            items_total,
+            control,
+            remembered,
+            &mut trash_router,
+            events,
+        );
         match result {
             ItemResult::Done(undo) => {
                 outcome.done += 1;
@@ -375,6 +388,7 @@ fn run_item(
     items_total: usize,
     control: &JobControl,
     remembered: &mut Option<ConflictChoice>,
+    trash_router: &mut crate::trash_service::TrashRouter,
     events: &Sender<OpEvent>,
 ) -> ItemResult {
     let cancel = &control.cancelled;
@@ -395,7 +409,7 @@ fn run_item(
         JobKind::Trash => {
             report(&item_progress(src, 0), false);
             let mut progress_cb = |p: &OpProgress| report(p, false);
-            match move_to_trash_progress(src, cancel, &mut progress_cb) {
+            match move_to_trash_progress_routed(src, trash_router, cancel, &mut progress_cb) {
                 Ok(trashed) => ItemResult::Done(Some(UndoAction::Trash {
                     original: src.to_path_buf(),
                     trashed,

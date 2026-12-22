@@ -30,6 +30,22 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Notifications digest daemon owed (2026-12-22, chief lane 5)
+- [ ] Real-session proof: run `--digest-daemon` against a
+      live shared store on Linux (and the one-shot under a
+      systemd user timer / cron), post silenced items from
+      another Crabby process, confirm the summary lands
+      while the GUI is closed, focus deferral holds, a
+      second daemon refuses to start, and killing/restarting
+      the daemon neither duplicates nor loses a summary.
+      Offline chief lane-5 tests cover tick semantics
+      (due/not-due/deferred/blocked/disabled/prune/dry-run/
+      corrupt/missing/expire/wake), sleep/backoff bounds,
+      single-instance lock, and counts-only logging.
+- [ ] Windows/macOS: daemon lock + tick behaviour on real
+      hardware (try_lock semantics, path handling); no
+      service/LaunchAgent installer exists yet.
+
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
       and macOS with a broken operator (`file:exts:pdf`), a
@@ -165,6 +181,19 @@ app, the testing still owed before the app can be called done.
       long-s/Kelvin folds, sharp-s non-merge, suggestion and
       fix-row avoidance, both-equivalence dedupe).
 
+## Files name-audit non-UTF-8 names owed (2026-12-22, chief/1341-lane1b)
+- [ ] Real-host proof: legacy-encoded (e.g. Latin-1) byte names
+      on a real Linux volume audited and fix-all renamed in the
+      Explorer dialog (distinct byte names suggesting distinct
+      renames, undo restores the byte names), a non-UTF-8 folder
+      name walked and renamed, and Windows unpaired-surrogate
+      names through the documented lossy fallback. Offline
+      chief1341b tests cover the model on Linux (decode runs,
+      genuine U+FFFD preserved, distinct-byte-name non-merging,
+      suggestion avoidance vs existing/normalization siblings,
+      valid-part reserved/invalid naming, non-UTF-8 directory
+      walk).
+
 ## Files folder-compare normalization collisions owed (2026-12-22 09:41 EST, chief/0941-lane1)
 - [ ] Real-host proof: NFC-left vs NFD-right compare + mirror
       sync refusal on a real APFS volume (pair cannot coexist
@@ -282,6 +311,21 @@ app, the testing still owed before the app can be called done.
 - [ ] Properties dialog PDF Details tab Light/Dark/Glass +
       real-Windows/Mac proof; agent `files.properties` on a real
       profile
+
+## Explorer per-volume delete routing (2026-12-22, chief lane1)
+- [ ] Real removable-volume proof: Explorer Del, cleanup
+      execution, and duplicate execution on a USB/SD volume
+      land in that volume's `.Trash-<uid>` (and sticky
+      `.Trash/<uid>`), appear in the Trash browser and in
+      GNOME/KDE, restore to the volume; home-volume deletes
+      unchanged; volume unmounted mid-batch reported per
+      item without losing the rest (VM fixture tests only)
+- [ ] `CRABBY_TRASH_DIR` flat-override behaviour on a real
+      profile; legacy `~/.crabby-trash` items from before
+      routing (not migrated, not listed) — decide/document
+      migration if users hit it
+- [ ] Undo/redo after restart (journal) for a per-volume
+      trashed item on real hardware
 
 ## Explorer per-volume Trash browser (2026-12-22, chief lane1)
 - [ ] Real removable-volume proof: USB/SD volume with
@@ -572,6 +616,29 @@ app, the testing still owed before the app can be called done.
       real mailbox corpus in these charsets (Arabic/Hebrew/
       Thai/Vietnamese .eml from real clients, incl.
       ISO-8859-8 visual vs logical ordering) and the Mail
+      real-Windows launch retest.
+- [ ] Mail Sieve date extension owed proof (2026-12-22, chief
+      lane 3): offline tests cover all 13 RFC 5260 date parts
+      in named zones, :originalzone/currentdate caller-fact
+      handling, validation and parse refusals, and a hostile
+      prefix/mutation sweep; still owed a real ManageSieve
+      server accepting and executing a date/currentdate
+      script (incl. its local-zone default vs the preview's
+      named-UTC fallback) and the Mail real-Windows launch
+      retest.
+- [ ] Mail IMAP shared folders owed proof (2026-12-22,
+      chief lane 3): offline mock-stream tests cover
+      NAMESPACE parse/classify, ACL rights/identifiers/
+      effective rights and GET/SET/DELETE/LIST/MYRIGHTS
+      wire forms, METADATA get/set with literal values and
+      LONGENTRIES, capability gates sending nothing, and a
+      hostile prefix/mutation sweep; still owed a real
+      Cyrus/Dovecot shared-folder account (namespace
+      prefixes vs LIST, ACL changes visible from another
+      client, negative rights, METADATA private/shared
+      round trip incl. server annotations), a
+      shared-folder GUI/sharing dialog with
+      Light/Dark/Glass screenshots, and the Mail
       real-Windows launch retest.
 - [ ] Mail Leap-24 live proof: real JMAP provider account
       for Email/set edit push (flag/move/destroy incl.
@@ -6053,3 +6120,93 @@ app, the testing still owed before the app can be called done.
       duplicate-review/merge UI (no UI in this bundle).
 - [ ] Real-library proof: large real note corpus scan timing
       and threshold tuning on real duplicates (fixtures only).
+
+## Browser extension API dispatch core (2026-12-22, chief/1341-lane2)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_api` -- 11 passed,
+      0 failed (catalog uniqueness + deterministic gating
+      order, storage dispatch with onChanged/session access,
+      runtime identity/manifest/getURL/i18n/plans, messaging
+      + ports + externally-connectable, permissions
+      contains/request/resolve/remove, DNR dispatch, alarms
+      schedule/fire/coalesce/persist, action per-tab state/
+      click/persistence + MV2 aliases, completion shaping +
+      lastError, lifecycle cleanup + clock regression,
+      2,000-call seeded hostile dispatch sweep).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      865 passed, 0 failed (854 base + 11 new).
+      `rustfmt` clean on the new module; no new warnings in
+      touched files (13 pre-existing crate warnings remain).
+- [ ] Real-host proof still owed: extension runtime
+      executing code and injecting the JS facade into
+      contexts, shell acting on reload/options/permission/
+      update plans, owed namespaces' backing models, and
+      Roshan's real-Windows Browser TLS ROOT-store retest
+      (not claimed here).
+
+## Browser extension action/popup/options/side-panel UI model (2026-12-22, chief/1341-lane2b)
+- [x] Offline targeted tests: `cargo test -p crabby-browser
+      --offline -j2 --lib extension_action` -- 16 passed,
+      0 failed (manifest defaults + retained
+      options_ui.open_in_tab/side_panel.default_path,
+      per-tab-over-global-over-manifest resolution with
+      explicit popup clearing, hostile setter refusals,
+      badge color hex/named parsing, icon size pick, click
+      order popup/onClicked/disabled/hidden, popup bounds/
+      replacement/focus-loss, navigation reset vs panel
+      option survival, options embedded/tab/focus-existing,
+      side-panel permission/options/behavior/window session,
+      toolbar pinning/order, persistence round-trip +
+      tamper refusal, remove-extension cleanup, bounded
+      change records, no-action refusals, per-tab cap).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      870 passed, 0 failed (854 base + 16 new);
+      `cargo check -p crabby-browser --all-targets` clean
+      apart from pre-existing warnings (foundation TLS
+      roots, anim_clock/extension_registry/import_export
+      mut, js.rs unreachable patterns); rustfmt clean on
+      the new module (crate-wide fmt drift in untouched
+      files left alone).
+- [ ] Real-host proof still owed: shell rendering of
+      toolbar buttons/popups/options/side panels in
+      Light/Dark/Glass, executing those pages, `chrome.*`
+      dispatch into the model, and Roshan's real-Windows
+      Browser TLS ROOT-store retest (not claimed here).
+
+## Office securities/bond family (2026-12-22, chief lane 4)
+- [ ] Excel/LibreOffice recalculation check for the new
+      DAYS360/YEARFRAC/COUP*/ACCRINT/PRICE/YIELD/DURATION/
+      DISC/TBILL*/AMORLINC family, especially basis-1
+      (actual/actual) denominators vs Excel's quirks,
+      TBILLEQ beyond 182 days, February 30/360 corners,
+      ACCRINT calc_method=FALSE before first interest, and
+      YEARFRAC with reversed dates (refused #NUM! here).
+- [ ] Real Windows/macOS proof and GUI function-picker
+      entry for the family; ODDF*/ODDL*/AMORDEGRC still
+      absent.
+
+## Notes reminder daemon (2026-12-22, chief/1341-lane5)
+- [x] Offline tests `-j2`, own target dir,
+      `CARGO_INCREMENTAL=0`, debuginfo=0: targeted
+      `reminder_daemon` 12 passed (plan selection/cap/stale,
+      ledger round-trip + strictness, fire-once + ledger
+      suppression, failure-retry vs suppression-records,
+      stale-skip + dry-run writes nothing, recurring next
+      occurrence, corrupt ledger/store refused untouched,
+      generic-title/excerpt privacy, notifications-store sink
+      end-to-end, daemon lock exclude/reclaim, config
+      bounds); full `crabby-notes` 194 lib + 20 bin passed,
+      0 failed. CLI smoke: `--help` lists the new modes,
+      missing `--store` exits 2, missing store file exits 1
+      and creates nothing. Pre-existing foundation warnings
+      only.
+- [ ] No GUI change in this bundle, so no Light/Dark/Glass
+      screenshots owed; a future GUI daemon status/start-stop
+      surface owes them.
+- [ ] Real-host proof owed: daemon running across a real
+      session (banner via Crabby Notifications GUI / D-Bus
+      server, DND/digest interaction live), systemd user unit
+      / LaunchAgent / Windows service supervision (not
+      installed by this bundle), sleep/resume catch-up on
+      real hardware, Windows/macOS lock-reclaim behaviour
+      (non-Linux stale lock is refused for manual removal).

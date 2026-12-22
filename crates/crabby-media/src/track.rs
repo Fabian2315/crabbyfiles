@@ -13,6 +13,7 @@
 //! past the head window). Truncated or hostile input yields
 //! `None`, never a panic.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::subtitles::SubtitleTrack;
@@ -217,7 +218,7 @@ impl Track {
             return;
         }
         let meta = if head.starts_with(b"ID3") {
-            crabby_core::preview::parse_id3v2(head)
+            id3_core_metadata(head)
         } else if head.starts_with(b"fLaC") {
             crabby_core::preview::parse_flac(head)
         } else {
@@ -360,11 +361,23 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
     };
     match mime {
         "image/png" => {
-            // IHDR is the first chunk: width/height BE.
-            if bytes.get(12..16) != Some(b"IHDR".as_slice()) {
-                return None;
+            // Walk chunks to IHDR: the render decoder does,
+            // so an ancillary chunk first must not hide a
+            // dimension bomb behind a non-IHDR first chunk.
+            let mut at = 8usize;
+            loop {
+                let len = be32(at)? as usize;
+                if bytes.get(at + 4..at + 8) == Some(b"IHDR".as_slice()) {
+                    if len < 13 {
+                        return None;
+                    }
+                    return Some((be32(at + 8)?, be32(at + 12)?));
+                }
+                at = at.checked_add(12usize.checked_add(len)?)?;
+                if at >= bytes.len() {
+                    return None;
+                }
             }
-            Some((be32(16)?, be32(20)?))
         }
         "image/gif" => Some((le16(6)?, le16(8)?)),
         "image/bmp" => {
@@ -374,7 +387,11 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 let h = le32(22)? as i32;
                 Some((w.unsigned_abs(), h.unsigned_abs()))
             } else {
-                Some((le16(18)?, le16(20)?))
+                // Not the DIB layout the decoder reads i32
+                // geometry from: its u16 fields can look
+                // small while the i32 fields are huge.
+                // Fail closed rather than guess geometry.
+                Some((u32::MAX, u32::MAX))
             }
         }
         "image/webp" => match bytes.get(12..16)? {
@@ -403,7 +420,16 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 if bytes.get(at) != Some(&0xFF) {
                     return None;
                 }
+                // Fill bytes: repeated 0xFF before a marker
+                // are padding, not a segment; skipping them
+                // keeps a fill-hidden SOF inside the cap.
+                while bytes.get(at + 1) == Some(&0xFF) {
+                    at += 1;
+                }
                 let marker = *bytes.get(at + 1)?;
+                if marker == 0 {
+                    return None; // stuffed byte: scan data, no SOF seen
+                }
                 if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
                     at += 2;
                     continue;
@@ -495,28 +521,184 @@ fn parse_flac_picture(data: &[u8]) -> Option<(u32, CoverArt)> {
     Some((pic_type, cover_from(mime, bytes)?))
 }
 
-/// ID3v2 tag frame area, or `None` when the tag layout is
-/// not the plain v2.3/v2.4 one the frame walks here parse:
-/// v2.2 uses 6-byte frame headers (and unknown majors have
-/// no defined layout), unsynchronisation and extended
-/// headers shift the bytes, reserved header flags are
-/// undefined, and a tag size with a high bit set is not
-/// the syncsafe integer the format states (masking it
-/// repaired a size the file does not claim). Refusing is
-/// honest: not extracted rather than extracted wrong.
-/// The experimental flag (and v2.4 footer, which sits past
-/// the tag size) do not change the frame layout.
-pub(crate) fn id3_tag_frames(head: &[u8]) -> Option<(u8, &[u8])> {
+/// Remove ID3 unsynchronisation escapes: a 0x00 inserted
+/// between 0xFF and a byte with the top three bits set (a
+/// would-be MPEG frame sync). A pre-existing FF 00 not
+/// followed by such a byte is data and is kept. Returns
+/// the decoded bytes and the escape count.
+fn id3_deunsync(data: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(data.len());
+    let mut escapes = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i] == 0xFF
+            && data.get(i + 1) == Some(&0)
+            && data.get(i + 2).is_some_and(|b| b & 0xE0 == 0xE0)
+        {
+            out.push(0xFF);
+            i += 2;
+            escapes += 1;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    (out, escapes)
+}
+
+/// v2.3 extended header: u32 size (6, or 10 with CRC)
+/// excluding the size field, 2 flag bytes, u32 padding
+/// size, optional CRC. Returns the frame area past it;
+/// inconsistent sizes/flags are refused, not guessed.
+fn id3_strip_extended_v3(tag: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_be_bytes(tag.get(0..4)?.try_into().ok()?) as usize;
+    if size != 6 && size != 10 {
+        return None;
+    }
+    let flags = tag.get(4..6)?;
+    if flags[0] & !0x80 != 0 || flags[1] != 0 {
+        return None; // reserved extended-flag bits
+    }
+    if (size == 10) != (flags[0] & 0x80 != 0) {
+        return None; // CRC flag and CRC field disagree
+    }
+    let total = 4 + size;
+    let padding = u32::from_be_bytes(tag.get(6..10)?.try_into().ok()?) as usize;
+    if padding > tag.len().saturating_sub(total) {
+        return None;
+    }
+    tag.get(total..)
+}
+
+/// v2.4 extended header: syncsafe size including itself
+/// (minimum 6), flag-byte count (1), flag byte (update /
+/// CRC / restrictions), then the flagged fields. Returns
+/// the frame area past it.
+fn id3_strip_extended_v4(tag: &[u8]) -> Option<&[u8]> {
+    let size = id3_frame_size(4, tag.get(0..4)?)?;
+    if size < 6 || size > tag.len() || tag.get(4) != Some(&1) {
+        return None;
+    }
+    let flags = *tag.get(5)?;
+    if flags & !0x70 != 0 {
+        return None; // reserved extended-flag bits
+    }
+    let expected =
+        6 + if flags & 0x20 != 0 { 5 } else { 0 } + if flags & 0x10 != 0 { 1 } else { 0 };
+    if size != expected {
+        return None;
+    }
+    tag.get(size..)
+}
+
+/// Rebuild a v2.4 frame area with unsynchronised frame
+/// bodies decoded. Frame sizes state the decoded size,
+/// so an encoded body is scanned until that many decoded
+/// bytes are produced; the rebuilt frame clears the
+/// unsync bit. A frame combining unsync with another
+/// format transform has no walkable encoded length here
+/// and truncates the area rather than desynchronising
+/// the walk into invented frames.
+fn id3_normalize_v4_frames(tag: &[u8], tag_unsync: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(tag.len());
+    let mut escapes = 0usize;
+    let mut at = 0usize;
+    while at + 10 <= tag.len() {
+        let id = &tag[at..at + 4];
+        if id[0] == 0 {
+            out.extend_from_slice(&tag[at..]); // padding
+            break;
+        }
+        let Some(size) = id3_frame_size(4, &tag[at + 4..at + 8]) else {
+            break;
+        };
+        let format = tag[at + 9];
+        if tag_unsync || format & 0x02 != 0 {
+            if format & !0x02 != 0 {
+                break;
+            }
+            // Decoded bytes cannot outnumber encoded bytes.
+            if size > tag.len() - (at + 10) {
+                break;
+            }
+            let mut body = Vec::with_capacity(size);
+            let mut frame_escapes = 0usize;
+            let mut i = at + 10;
+            while body.len() < size {
+                let Some(&b) = tag.get(i) else { break };
+                if b == 0xFF
+                    && tag.get(i + 1) == Some(&0)
+                    && tag.get(i + 2).is_some_and(|n| n & 0xE0 == 0xE0)
+                {
+                    body.push(0xFF);
+                    i += 2;
+                    frame_escapes += 1;
+                } else {
+                    body.push(b);
+                    i += 1;
+                }
+            }
+            if body.len() < size {
+                break;
+            }
+            if !tag_unsync && frame_escapes == 0 {
+                // Flag claims an encoding the bytes do not
+                // evidence: leave the frame flagged so the
+                // plain-body walks skip it (proof218b pin),
+                // without poisoning later frames.
+                out.extend_from_slice(&tag[at..at + 10 + size]);
+                at += 10 + size;
+                continue;
+            }
+            escapes += frame_escapes;
+            out.extend_from_slice(id);
+            out.extend_from_slice(&tag[at + 4..at + 8]);
+            out.extend_from_slice(&[tag[at + 8], format & !0x02]);
+            out.extend_from_slice(&body);
+            at = i;
+        } else {
+            let Some(body) = tag.get(at + 10..at + 10 + size) else {
+                break;
+            };
+            out.extend_from_slice(&tag[at..at + 10]);
+            out.extend_from_slice(body);
+            at += 10 + size;
+        }
+    }
+    if tag_unsync && escapes == 0 {
+        // Same fail-closed pin as v2.3: an unsync claim
+        // with no escape anywhere is not decoded on trust.
+        return None;
+    }
+    Some(out)
+}
+
+/// ID3v2 tag frame area in plain layout, or `None` when
+/// the tag layout cannot be read exactly: v2.2 uses
+/// 6-byte frame headers (and unknown majors have no
+/// defined layout), reserved header flags are undefined,
+/// and a tag size with a high bit set is not the syncsafe
+/// integer the format states (masking it repaired a size
+/// the file does not claim). Unsynchronisation and
+/// extended headers are decoded/stripped (v2.3: whole-tag
+/// de-unsync, then extended header; v2.4: extended header,
+/// then per-frame de-unsync); a malformed extended header
+/// or an unsync claim with no escape present stays
+/// refused (proof218b pins). The experimental flag (and
+/// v2.4 footer, which sits past the tag size) do not
+/// change the frame layout. Tag size is the stored byte
+/// count, as `mp3::audio_start` also treats it.
+pub(crate) fn id3_tag_frames(head: &[u8]) -> Option<(u8, Cow<'_, [u8]>)> {
     if !head.starts_with(b"ID3") || head.len() < 10 {
         return None;
     }
     let version = head[3];
-    let allowed_flags = match version {
-        3 => 0x20,
-        4 => 0x20 | 0x10,
-        _ => return None,
-    };
-    if head[5] & !allowed_flags != 0 {
+    if version != 3 && version != 4 {
+        return None;
+    }
+    let flags = head[5];
+    let allowed_flags = if version == 4 { 0xF0 } else { 0xE0 };
+    if flags & !allowed_flags != 0 {
         return None;
     }
     let size_bytes = &head[6..10];
@@ -528,7 +710,80 @@ pub(crate) fn id3_tag_frames(head: &[u8]) -> Option<(u8, &[u8])> {
         | ((size_bytes[2] as usize) << 7)
         | (size_bytes[3] as usize);
     let tag = head.get(10..(10 + tag_size).min(head.len()))?;
-    Some((version, tag))
+    if version == 3 {
+        let mut owned: Option<Vec<u8>> = None;
+        if flags & 0x80 != 0 {
+            let (decoded, escapes) = id3_deunsync(tag);
+            if escapes == 0 {
+                return None;
+            }
+            owned = Some(decoded);
+        }
+        if flags & 0x40 != 0 {
+            let stripped = id3_strip_extended_v3(owned.as_deref().unwrap_or(tag))?;
+            return Some((version, Cow::Owned(stripped.to_vec())));
+        }
+        return Some((version, owned.map_or(Cow::Borrowed(tag), Cow::Owned)));
+    }
+    let frames = if flags & 0x40 != 0 {
+        id3_strip_extended_v4(tag)?
+    } else {
+        tag
+    };
+    Some((
+        version,
+        Cow::Owned(id3_normalize_v4_frames(frames, flags & 0x80 != 0)?),
+    ))
+}
+
+/// Core-parser metadata for an ID3 head, fed a rebuilt
+/// plain tag (normalized frame area, plain-body frames
+/// only) so title/artist/etc. obey the same layout rules
+/// as cover/TLEN/lyrics instead of the core parser's
+/// masking, flag-blind walk.
+fn id3_core_metadata(head: &[u8]) -> Option<crabby_core::preview::Metadata> {
+    let (version, tag) = id3_tag_frames(head)?;
+    let mut frames = Vec::new();
+    let mut at = 0usize;
+    while at + 10 <= tag.len() {
+        let id = &tag[at..at + 4];
+        if id[0] == 0 {
+            break;
+        }
+        let Some(size) = id3_frame_size(version, &tag[at + 4..at + 8]) else {
+            break;
+        };
+        let Some(body) = tag.get(at + 10..at + 10 + size) else {
+            break;
+        };
+        if id3_frame_body_plain(tag[at + 9]) {
+            frames.extend_from_slice(id);
+            if version >= 4 {
+                frames.extend_from_slice(&[
+                    ((size >> 21) & 0x7f) as u8,
+                    ((size >> 14) & 0x7f) as u8,
+                    ((size >> 7) & 0x7f) as u8,
+                    (size & 0x7f) as u8,
+                ]);
+            } else {
+                frames.extend_from_slice(&(size as u32).to_be_bytes());
+            }
+            frames.extend_from_slice(&[tag[at + 8], 0]);
+            frames.extend_from_slice(body);
+        }
+        at += 10 + size;
+    }
+    let mut rebuilt = b"ID3".to_vec();
+    rebuilt.extend_from_slice(&[version, 0, 0]);
+    let total = frames.len();
+    rebuilt.extend_from_slice(&[
+        ((total >> 21) & 0x7f) as u8,
+        ((total >> 14) & 0x7f) as u8,
+        ((total >> 7) & 0x7f) as u8,
+        (total & 0x7f) as u8,
+    ]);
+    rebuilt.extend_from_slice(&frames);
+    crabby_core::preview::parse_id3v2(&rebuilt)
 }
 
 /// ID3 frame body size: plain u32 in v2.3, syncsafe in
@@ -580,7 +835,8 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             let Some(body) = tag.get(at + 10..at + 10 + size) else {
                 break;
             };
-            if id == b"APIC" && body.len() > 4 && id3_frame_body_plain(tag[at + 9]) {
+            if id == b"APIC" && body.len() > 4 && body[0] <= 3 && id3_frame_body_plain(tag[at + 9])
+            {
                 let encoding = body[0];
                 if let Some(mime_end) = body[1..].iter().position(|b| *b == 0) {
                     let mime = String::from_utf8_lossy(&body[1..1 + mime_end]).into_owned();
@@ -595,9 +851,12 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
                         continue;
                     };
                     let data_start = if encoding == 1 || encoding == 2 {
-                        desc.windows(2)
+                        // Terminator aligned to the UTF-16
+                        // units: an unaligned 00 00 crossing
+                        // two units is text, not the end.
+                        desc.chunks_exact(2)
                             .position(|w| w == [0, 0])
-                            .map(|i| desc_start + i + 2)
+                            .map(|i| desc_start + i * 2 + 2)
                     } else {
                         desc.iter()
                             .position(|b| *b == 0)
@@ -1765,5 +2024,216 @@ mod proof218b_tests {
                 "v{version} header {header_flags:#04x} format {format:#04x}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof221b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+    /// ID3 unsynchronisation encoding: insert 0x00 after a
+    /// 0xFF that precedes a byte with the top three bits set.
+    fn unsync_encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in data.iter().enumerate() {
+            out.push(b);
+            if b == 0xFF && data.get(i + 1).is_some_and(|n| n & 0xE0 == 0xE0) {
+                out.push(0);
+            }
+        }
+        out
+    }
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        // SOI, APP0, SOF0 with the given geometry.
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn apic(image: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(image);
+        body
+    }
+
+    #[test]
+    fn proof221b_id3_unsync_and_extended_cover_and_tlen() {
+        let image = jpeg(8, 8);
+        // v2.3 tag-level unsynchronisation: the whole frame
+        // area is encoded (JPEG FF E0 / FF C0 gain a 00);
+        // extraction must return the exact original bytes.
+        let plain = frame(3, b"APIC", 0, &apic(&image));
+        let head = tag(3, 0x80, &unsync_encode(&plain));
+        let art = extract_cover_art(&head).expect("unsync APIC");
+        assert_eq!(art.bytes, image);
+        // v2.3 extended header (size 6: flags + padding size)
+        // precedes the frames.
+        let mut body = vec![0, 0, 0, 6, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&plain);
+        let head = tag(3, 0x40, &body);
+        assert_eq!(extract_cover_art(&head).expect("ext APIC").bytes, image);
+        // v2.4 extended header (syncsafe size 6 incl. itself,
+        // one flag byte) precedes TLEN.
+        let mut body = vec![0, 0, 0, 6, 1, 0];
+        body.extend_from_slice(&frame(4, b"TLEN", 0, b"\x03187000"));
+        assert_eq!(id3_tlen_duration(&tag(4, 0x40, &body)), Some(187.0));
+        // v2.4 tag-level unsync: every frame body is encoded;
+        // frame sizes state the decoded size. TIT2 carries
+        // the escape, TLEN is identity-encoded.
+        let tit2 = frame(4, b"TIT2", 0, b"\x00A\xff\xe0B");
+        let tlen = frame(4, b"TLEN", 0, b"\x03187000");
+        let mut body = unsync_encode(&tit2[..10]);
+        body.extend_from_slice(&unsync_encode(&tit2[10..]));
+        body.extend_from_slice(&tlen);
+        assert_eq!(id3_tlen_duration(&tag(4, 0x80, &body)), Some(187.0));
+        // Malformed extended headers stay refused: v2.3 size
+        // other than 6/10, CRC flag without the CRC field,
+        // v2.4 size below the 6-byte minimum, reserved
+        // extended-flag bits.
+        for (version, ext) in [
+            (3u8, vec![0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]),
+            (3, vec![0, 0, 0, 6, 0x80, 0, 0, 0, 0, 0]),
+            (4, vec![0, 0, 0, 5, 1, 0]),
+            (4, vec![0, 0, 0, 6, 1, 0x01]),
+        ] {
+            let mut body = ext;
+            body.extend_from_slice(&frame(version, b"APIC", 0, &apic(&image)));
+            assert!(
+                extract_cover_art(&tag(version, 0x40, &body)).is_none(),
+                "v{version} malformed extended header accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn proof221b_id3_v4_frame_unsync_apic() {
+        // Frame-level unsynchronisation (v2.4 format flag
+        // 0x02) without the tag flag: body is encoded, the
+        // size field states the decoded size.
+        let image = jpeg(8, 8);
+        let body = apic(&image);
+        let mut raw = b"APIC".to_vec();
+        raw.extend_from_slice(&syncsafe(body.len()));
+        raw.extend_from_slice(&[0, 0x02]);
+        raw.extend_from_slice(&unsync_encode(&body));
+        let art = extract_cover_art(&tag(4, 0, &raw)).expect("frame-unsync APIC");
+        assert_eq!(art.bytes, image);
+    }
+
+    #[test]
+    fn proof221b_id3_core_overlay_consistent() {
+        let title_of = |head: &[u8]| {
+            let mut track = Track::from_path(0, PathBuf::from("/m/Filename Title.mp3"), 1).unwrap();
+            track.apply_tags(head);
+            track.title
+        };
+        // Unsynchronised TIT2 decodes exactly (no NUL-split
+        // truncation at the inserted escape byte).
+        let plain = frame(3, b"TIT2", 0, b"\x00A\xff\xe0B");
+        assert_eq!(
+            title_of(&tag(3, 0x80, &unsync_encode(&plain))),
+            "A\u{ff}\u{e0}B"
+        );
+        // Extended-header TIT2 is found past the header.
+        let mut body = vec![0, 0, 0, 6, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&frame(3, b"TIT2", 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(3, 0x40, &body)), "Real Title");
+        // Layouts the media walks refuse must not leak in
+        // through the core parser: reserved header flag,
+        // compressed frame body, non-syncsafe tag size.
+        let plain = frame(3, b"TIT2", 0, b"\x03Forged");
+        assert_eq!(title_of(&tag(3, 0x01, &plain)), "Filename Title");
+        let compressed = frame(3, b"TIT2", 0x80, b"\x03Forged");
+        assert_eq!(title_of(&tag(3, 0, &compressed)), "Filename Title");
+        let mut head = tag(3, 0, &plain);
+        head[9] |= 0x80;
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof221b_cover_dimensions_hidden_headers() {
+        // JPEG fill bytes (repeated 0xFF) before SOF0 must
+        // not hide a dimension bomb from the cap.
+        let mut bomb = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xC0, 0, 11, 8];
+        bomb.extend_from_slice(&60_000u16.to_be_bytes());
+        bomb.extend_from_slice(&60_000u16.to_be_bytes());
+        bomb.extend_from_slice(&[1, 1, 0x11, 0]);
+        assert!(cover_from("image/jpeg", &bomb).is_none(), "fill-hidden SOF");
+        let mut small = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xC0, 0, 11, 8];
+        small.extend_from_slice(&8u16.to_be_bytes());
+        small.extend_from_slice(&8u16.to_be_bytes());
+        small.extend_from_slice(&[1, 1, 0x11, 0]);
+        assert!(cover_from("image/jpeg", &small).is_some());
+        // PNG: an ancillary chunk before IHDR (the render
+        // decoder walks chunks to IHDR) must not hide it.
+        let png = |w: u32, h: u32| {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            out.extend_from_slice(&4u32.to_be_bytes());
+            out.extend_from_slice(b"tEXt");
+            out.extend_from_slice(b"k\0v\0");
+            out.extend_from_slice(&[0, 0, 0, 0]); // CRC (unchecked here)
+            out.extend_from_slice(&13u32.to_be_bytes());
+            out.extend_from_slice(b"IHDR");
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&[8, 6, 0, 0, 0]);
+            out
+        };
+        assert!(cover_from("image/png", &png(100_000, 100_000)).is_none());
+        assert!(cover_from("image/png", &png(8, 8)).is_some());
+        // BMP whose DIB header is not the >=40-byte layout
+        // the decoder reads i32 geometry from: the u16
+        // fields look small while the i32 fields are huge.
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(14, 0);
+        bmp.extend_from_slice(&12u32.to_le_bytes()); // DIB size
+        bmp.extend_from_slice(&100_000u32.to_le_bytes());
+        bmp.extend_from_slice(&100_000u32.to_le_bytes());
+        assert!(cover_from("image/bmp", &bmp).is_none(), "core-BMP geometry");
+    }
+
+    #[test]
+    fn proof221b_apic_unknown_text_encoding_refused() {
+        // APIC description encoding is 0..=3; an unknown
+        // encoding has no defined terminator, so the image
+        // offset would be a guess.
+        let mut body = vec![9u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(&jpeg(8, 8));
+        let head = tag(3, 0, &frame(3, b"APIC", 0, &body));
+        assert!(extract_cover_art(&head).is_none());
     }
 }

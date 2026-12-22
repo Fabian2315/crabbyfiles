@@ -5990,6 +5990,14 @@ struct Args {
     import_enex: Option<PathBuf>,
     export_enex: Option<PathBuf>,
     window: Option<WindowSize>,
+    reminders_once: bool,
+    reminders_daemon: bool,
+    notify_store: Option<PathBuf>,
+    reminder_interval_secs: u64,
+    catch_up_days: i64,
+    include_excerpt: bool,
+    generic_title: bool,
+    dry_run: bool,
 }
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
@@ -6004,6 +6012,14 @@ fn parse_args() -> Result<Args, String> {
         import_enex: None,
         export_enex: None,
         window: None,
+        reminders_once: false,
+        reminders_daemon: false,
+        notify_store: None,
+        reminder_interval_secs: 30,
+        catch_up_days: 7,
+        include_excerpt: false,
+        generic_title: false,
+        dry_run: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -6061,6 +6077,26 @@ fn parse_args() -> Result<Args, String> {
             "--export-enex" => {
                 a.export_enex = Some(PathBuf::from(value(&mut it, "--export-enex")?))
             }
+            "--reminders-once" => a.reminders_once = true,
+            "--reminders-daemon" => a.reminders_daemon = true,
+            "--notify-store" => {
+                a.notify_store = Some(PathBuf::from(value(&mut it, "--notify-store")?))
+            }
+            "--reminder-interval-secs" => {
+                let v = value(&mut it, "--reminder-interval-secs")?;
+                a.reminder_interval_secs = v
+                    .parse()
+                    .map_err(|_| format!("invalid --reminder-interval-secs {v:?} (5 to 3600)"))?;
+            }
+            "--catch-up-days" => {
+                let v = value(&mut it, "--catch-up-days")?;
+                a.catch_up_days = v
+                    .parse()
+                    .map_err(|_| format!("invalid --catch-up-days {v:?} (0 to 365)"))?;
+            }
+            "--include-excerpt" => a.include_excerpt = true,
+            "--generic-title" => a.generic_title = true,
+            "--dry-run" => a.dry_run = true,
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -6074,7 +6110,8 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale
                     [--window WxH]
                     [--import-dir DIR] [--sync-folder DIR]
                     [--import-enex FILE] [--export-enex FILE]
-                    [--render out.png]
+                    [--reminders-once|--reminders-daemon]
+                    [--notify-store PATH] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: the
                    theme saved in <store>.prefs, else light;
@@ -6092,6 +6129,29 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale
   --sync-folder <d> Folder-sync --store with DIR (manifest+blobs), exit
   --import-enex <f> Import an Evernote .enex export into --store, exit
   --export-enex <f> Export live notes as Evernote .enex (new file), exit
+  --reminders-once Deliver due reminders into the Crabby
+                   Notifications store once and exit (needs
+                   --store; for cron/systemd timers). Each
+                   occurrence fires once (ledger sidecar);
+                   overdue past --catch-up-days is recorded
+                   skipped, not delivered. --dry-run reports
+                   without delivering or recording
+  --reminders-daemon
+                   Same, polling until stopped (single
+                   instance per store; nothing installs or
+                   supervises it)
+  --notify-store <p> Notifications store path (default: the
+                   shared Crabby Notifications store)
+  --reminder-interval-secs <n>
+                   Daemon poll interval, 5 to 3600 (default 30;
+                   wakes earlier for the next due reminder)
+  --catch-up-days <n>
+                   Catch-up window for overdue reminders,
+                   0 to 365 (default 7)
+  --include-excerpt Include a short body excerpt in reminder
+                   notifications (default: title only)
+  --generic-title  Reminder notifications carry a generic
+                   title, not the note title
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_NOTES_RENDER works too)
   --help           This text
@@ -6118,6 +6178,95 @@ Keyboard: Tab/Shift+Tab move focus through every control,
 arrows move within view/note/theme/panel-tab groups,
 Enter/Space activates the focused control.
 ";
+
+/// Headless reminder delivery (`--reminders-once` /
+/// `--reminders-daemon`): due occurrences go into the shared
+/// Crabby Notifications store; the notes store is only read
+/// and never created here. Exit 0 clean, 1 delivery/tick
+/// failure, 2 usage.
+fn run_reminders_cli(args: &Args, store_path: Option<&Path>) -> i32 {
+    use crabby_notes::{
+        default_notify_store, run_reminder_daemon, run_reminder_tick, NotificationsStoreSink,
+        ReminderDaemonConfig,
+    };
+    if args.reminders_once && args.reminders_daemon {
+        eprintln!("crabby-notes: choose --reminders-once or --reminders-daemon, not both");
+        return 2;
+    }
+    if args.dry_run && args.reminders_daemon {
+        eprintln!("crabby-notes: --dry-run only applies to --reminders-once");
+        return 2;
+    }
+    let Some(store_path) = store_path else {
+        eprintln!("crabby-notes: --reminders-once/--reminders-daemon need --store PATH");
+        return 2;
+    };
+    let Some(notify_path) = args.notify_store.clone().or_else(default_notify_store) else {
+        eprintln!("crabby-notes: no default notifications store; pass --notify-store PATH");
+        return 2;
+    };
+    let config = ReminderDaemonConfig {
+        catch_up_secs: args.catch_up_days.saturating_mul(86_400),
+        include_excerpt: args.include_excerpt,
+        generic_title: args.generic_title,
+        ..ReminderDaemonConfig::default()
+    };
+    if let Err(e) = config.validate() {
+        eprintln!("crabby-notes: {e}");
+        return 2;
+    }
+    let mut sink = NotificationsStoreSink { path: notify_path };
+    if args.reminders_once {
+        match run_reminder_tick(store_path, &mut sink, now_unix(), &config, args.dry_run) {
+            Ok(report) => {
+                println!("{}", report.summary_line());
+                for record in report.fired.iter().chain(report.stale_skipped.iter()) {
+                    println!(
+                        "  note {} reminder at {}: {}",
+                        record.note_id, record.at, record.detail
+                    );
+                }
+                for (note_id, error) in &report.failures {
+                    eprintln!("  note {note_id}: delivery failed: {error}");
+                }
+                if report.failures.is_empty() {
+                    0
+                } else {
+                    1
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-notes: {e}");
+                1
+            }
+        }
+    } else {
+        println!(
+            "crabby-notes reminder daemon: store {}, polling every {}s (Ctrl+C to stop)",
+            store_path.display(),
+            args.reminder_interval_secs
+        );
+        let mut log = |line: &str| {
+            println!("{line}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        };
+        match run_reminder_daemon(
+            store_path,
+            &mut sink,
+            &config,
+            args.reminder_interval_secs,
+            None,
+            &mut log,
+        ) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("crabby-notes: {e}");
+                1
+            }
+        }
+    }
+}
 
 fn main() {
     let args = match parse_args() {
@@ -6150,6 +6299,13 @@ fn main() {
             .clone()
             .or_else(|| std::env::var_os("CRABBY_NOTES_STORE").map(PathBuf::from))
     };
+    if args.reminders_once || args.reminders_daemon {
+        std::process::exit(run_reminders_cli(&args, store_path.as_deref()));
+    }
+    if args.dry_run {
+        eprintln!("crabby-notes: --dry-run only applies to --reminders-once");
+        std::process::exit(2);
+    }
     let (store, demo) = match &store_path {
         None => (demo_store(now_unix()), true),
         // No-clobber open: an existing-but-corrupt/unreadable

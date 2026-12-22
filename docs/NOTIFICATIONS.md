@@ -54,10 +54,21 @@ center instead of owning its own list.
   (`digestcfg`/`digest`/`digestoptout` store lines; older
   binaries skip the opt-out lines) and three-way merge
   (deletion wins, policy/opt-out conflicts restrictive).
-  Still open: no background daemon (delivery waits for a
-  running GUI or an explicit flush), suite agent-bus
-  wiring of the facade verbs, and unification with the
-  shell crate's scheduled-digest planner.
+  Headless delivery (`src/digest_daemon.rs`, 2026-12-22):
+  `--digest-daemon` (single-instance advisory lock beside
+  the store, bounded poll 5..=3600s waking early for a due
+  digest, capped error backoff, clock re-resolved per tick,
+  counts-only logging) and `--digest-once` (one tick for
+  cron/systemd timers, `--digest-dry-run` writes nothing)
+  run the GUI tick's exact order — expire, wake snoozes,
+  non-forced `deliver_due_digest` — under the store lock,
+  rewriting the store only when a tick changed it; a
+  missing store creates nothing and a corrupt store is
+  refused untouched. Still open: nothing installs or
+  supervises the daemon (no systemd unit / LaunchAgent /
+  Windows service), suite agent-bus wiring of the facade
+  verbs, and unification with the shell crate's
+  scheduled-digest planner.
 - **History** of closed items with reason: dismissed,
   expired, cleared, action invoked, suppressed, replaced.
   Per-app "keep history" can opt an app out.

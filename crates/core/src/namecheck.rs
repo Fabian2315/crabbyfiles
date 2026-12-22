@@ -26,6 +26,13 @@
 //! - Sibling collisions under Windows equivalence: case-insensitive
 //!   (Unicode lowercase folding) after trailing dot/space trim, so
 //!   `Readme.md` vs `README.md` and `notes.` vs `notes` both flag.
+//! - Names that are not valid UTF-8 at all (legacy-encoded byte
+//!   names on Unix, unpaired surrogates on Windows): they cannot
+//!   be represented on NTFS/APFS or in most sync/archive tooling,
+//!   and lossy display merges distinct byte names into one. The
+//!   tree walk keeps them byte-exact, flags them as their own
+//!   issue kind, and suggests a rename with each invalid sequence
+//!   replaced by `_` (valid UTF-8 parts preserved).
 //! - Sibling collisions under canonical (macOS/APFS) equivalence:
 //!   canonically decomposed, combining-class ordered, case-folded
 //!   ([`crate::unicode_norm::equivalence_key`]), so NFC `café` vs
@@ -50,6 +57,7 @@
 //! checked against the sibling set under both equivalences.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -87,6 +95,13 @@ pub enum NameIssueKind {
     /// coexist on a normalization-insensitive volume (APFS/HFS+),
     /// even though the Windows key keeps them apart.
     NormalizationCollision { other: String },
+    /// The name is not valid UTF-8 (invalid byte sequences on
+    /// Unix, unpaired surrogates on Windows), so it cannot be
+    /// represented faithfully on NTFS/APFS or in most tooling.
+    /// `invalid_sequences` counts the undecodable runs; the
+    /// issue's `name` is the lossy display form and its
+    /// suggestion replaces each invalid run with `_`.
+    NonUtf8Name { invalid_sequences: usize },
 }
 
 impl NameIssueKind {
@@ -104,6 +119,7 @@ impl NameIssueKind {
             NameIssueKind::PathTooLong { .. } => "path-too-long",
             NameIssueKind::CaseCollision { .. } => "case-collision",
             NameIssueKind::NormalizationCollision { .. } => "normalization-collision",
+            NameIssueKind::NonUtf8Name { .. } => "non-utf8-name",
         }
     }
 
@@ -136,6 +152,12 @@ impl NameIssueKind {
             NameIssueKind::NormalizationCollision { other } => {
                 format!(
                     "collides with '{other}' on normalization-insensitive filesystems (macOS/APFS)"
+                )
+            }
+            NameIssueKind::NonUtf8Name { invalid_sequences } => {
+                format!(
+                    "name is not valid UTF-8 ({invalid_sequences} invalid sequence{})",
+                    if *invalid_sequences == 1 { "" } else { "s" }
                 )
             }
         }
@@ -529,6 +551,74 @@ pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
     issues
 }
 
+/// Decode a raw entry name, replacing each invalid sequence
+/// with `_`. Returns `(cleaned, invalid_sequences)`; a valid
+/// UTF-8 name returns itself and `0`. On Unix this is exact
+/// over the raw bytes (a genuine U+FFFD in the name is valid
+/// and preserved, never counted). Elsewhere (Windows unpaired
+/// surrogates) it falls back to the lossy form with U+FFFD
+/// runs replaced, which can also replace a genuine U+FFFD --
+/// documented, and only in a name already flagged non-UTF-8.
+pub fn decode_os_name(name: &OsStr) -> (String, usize) {
+    if let Some(valid) = name.to_str() {
+        return (valid.to_string(), 0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = name.as_bytes();
+        let mut cleaned = String::with_capacity(bytes.len());
+        let mut invalid = 0usize;
+        let mut rest = bytes;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    cleaned.push_str(valid);
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    // The prefix up to valid_up_to is valid UTF-8
+                    // by the Utf8Error contract.
+                    cleaned.push_str(std::str::from_utf8(&rest[..valid_up_to]).unwrap_or(""));
+                    cleaned.push('_');
+                    invalid += 1;
+                    // error_len is None for an incomplete sequence
+                    // at the end: that whole tail is one invalid run.
+                    let skip = e.error_len().unwrap_or(rest.len() - valid_up_to);
+                    rest = &rest[valid_up_to + skip..];
+                    if rest.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        (cleaned, invalid)
+    }
+    #[cfg(not(unix))]
+    {
+        let lossy = name.to_string_lossy();
+        let invalid = lossy.matches('\u{fffd}').count().max(1);
+        (lossy.replace('\u{fffd}', "_"), invalid)
+    }
+}
+
+/// Raw byte length of an entry name where the platform has
+/// one (Unix); elsewhere the cleaned form's length.
+fn os_name_byte_len(name: &OsStr, cleaned: &str) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let _ = cleaned;
+        name.as_bytes().len()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        cleaned.len()
+    }
+}
+
 /// Walk `root` (symlinks never followed) auditing every entry
 /// name, sibling collisions per directory, and optionally full
 /// path length. Bounded by `options`; cancellation via `cancel`.
@@ -552,28 +642,81 @@ pub fn audit_tree(root: &Path, options: NameAuditOptions, cancel: &AtomicBool) -
             }
         };
         audit.dirs_scanned += 1;
-        let mut entries: Vec<(PathBuf, String, bool)> = Vec::new();
+        // Names stay raw (OsString): a non-UTF-8 name must never
+        // lossy-merge with a distinct sibling or pass as clean
+        // just because U+FFFD is portable.
+        let mut entries: Vec<(PathBuf, OsString, bool)> = Vec::new();
         for entry in read {
             let Ok(entry) = entry else {
                 audit.truncated = true;
                 continue;
             };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // Non-UTF8 names lossy-convert; the replacement chars
-            // themselves are portable, and exact byte auditing is
-            // out of scope (documented in module limits).
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            entries.push((entry.path(), name, is_dir));
+            entries.push((entry.path(), entry.file_name(), is_dir));
         }
         entries.sort_by(|a, b| a.1.cmp(&b.1));
-        let names: Vec<String> = entries.iter().map(|e| e.1.clone()).collect();
-        let by_name: HashMap<&str, &PathBuf> =
-            entries.iter().map(|e| (e.1.as_str(), &e.0)).collect();
+        let names: Vec<String> = entries
+            .iter()
+            .filter_map(|e| e.1.to_str().map(str::to_string))
+            .collect();
+        let by_name: HashMap<&str, &PathBuf> = entries
+            .iter()
+            .filter_map(|e| e.1.to_str().map(|n| (n, &e.0)))
+            .collect();
+        let mut suggested: Vec<String> = Vec::new();
         for mut issue in audit_names(&names) {
             if let Some(path) = by_name.get(issue.name.as_str()) {
                 issue.path = (*path).clone();
             }
+            if let Some(s) = &issue.suggestion {
+                if !suggested.contains(s) {
+                    suggested.push(s.clone());
+                }
+            }
             audit.issues.push(issue);
+        }
+        // Non-UTF-8 siblings: flagged in their own right, kept
+        // out of the lossy collision keys above, and given a
+        // suggestion checked against every UTF-8 sibling and
+        // every earlier suggestion under both equivalences, so
+        // two distinct byte names never suggest the same rename.
+        for (path, raw_name, _is_dir) in &entries {
+            if raw_name.to_str().is_some() {
+                continue;
+            }
+            let (cleaned, invalid_sequences) = decode_os_name(raw_name);
+            let suggestion = suggest_safe_name(&cleaned, &|candidate| {
+                names
+                    .iter()
+                    .chain(suggested.iter())
+                    .any(|n| n == candidate || names_collide(n, candidate))
+            });
+            suggested.push(suggestion.clone());
+            let display = raw_name.to_string_lossy().into_owned();
+            let mut kinds = vec![NameIssueKind::NonUtf8Name { invalid_sequences }];
+            // The valid parts can carry their own problems
+            // (reserved stem, invalid char, trailing dot); the
+            // suggestion already cleans them, so name them too.
+            for kind in audit_name(&cleaned) {
+                if !matches!(kind, NameIssueKind::ComponentTooLong { .. }) {
+                    kinds.push(kind);
+                }
+            }
+            let bytes = os_name_byte_len(raw_name, &cleaned);
+            if bytes > MAX_COMPONENT {
+                kinds.push(NameIssueKind::ComponentTooLong {
+                    bytes,
+                    utf16_units: cleaned.encode_utf16().count(),
+                });
+            }
+            for kind in kinds {
+                audit.issues.push(NameIssue {
+                    path: path.clone(),
+                    name: display.clone(),
+                    kind,
+                    suggestion: Some(suggestion.clone()),
+                });
+            }
         }
         for (path, _name, is_dir) in entries {
             if audit.scanned >= options.max_entries {
@@ -1335,5 +1478,161 @@ mod chief0611_tests {
         };
         assert_eq!(audit.counts_by_tag(), [("normalization-collision", 1)]);
         assert!(!audit.is_clean());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod chief1341b_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    fn raw(bytes: &[u8]) -> OsString {
+        OsString::from_vec(bytes.to_vec())
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-namecheck-1341b-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn chief1341b_decode_replaces_invalid_runs_and_keeps_valid() {
+        assert_eq!(decode_os_name(&raw(b"plain.txt")), ("plain.txt".into(), 0));
+        // A genuine U+FFFD is valid UTF-8: preserved, not counted.
+        assert_eq!(
+            decode_os_name(OsStr::new("a\u{fffd}b.txt")),
+            ("a\u{fffd}b.txt".into(), 0)
+        );
+        assert_eq!(decode_os_name(&raw(b"caf\xe9.txt")), ("caf_.txt".into(), 1));
+        // Two separated invalid runs count twice; a truncated
+        // multi-byte tail is one run.
+        assert_eq!(
+            decode_os_name(&raw(b"\xffa\xfeb.txt")),
+            ("_a_b.txt".into(), 2)
+        );
+        assert_eq!(decode_os_name(&raw(b"end\xc3")), ("end_".into(), 1));
+        // Valid multi-byte parts survive around the invalid run.
+        let mut mixed = "caf\u{e9}-".as_bytes().to_vec();
+        mixed.extend_from_slice(b"\xff.txt");
+        assert_eq!(decode_os_name(&raw(&mixed)), ("caf\u{e9}-_.txt".into(), 1));
+        let kind = NameIssueKind::NonUtf8Name {
+            invalid_sequences: 2,
+        };
+        assert_eq!(kind.tag(), "non-utf8-name");
+        assert!(
+            kind.label().contains("2 invalid sequences"),
+            "{}",
+            kind.label()
+        );
+    }
+
+    #[test]
+    fn chief1341b_tree_flags_distinct_byte_names_without_merging() {
+        let root = temp_root("distinct");
+        // Two distinct byte names that lossy-decode identically,
+        // plus the UTF-8 name their suggestions would first pick.
+        std::fs::write(root.join(raw(b"caf\xe9.txt")), b"a").unwrap();
+        std::fs::write(root.join(raw(b"caf\xff.txt")), b"b").unwrap();
+        std::fs::write(root.join("caf_.txt"), b"c").unwrap();
+        std::fs::write(root.join("ok.txt"), b"d").unwrap();
+        let audit = audit_tree(&root, NameAuditOptions::default(), &AtomicBool::new(false));
+        assert_eq!(audit.scanned, 4);
+        assert!(!audit.is_clean());
+        let non_utf8: Vec<_> = audit
+            .issues
+            .iter()
+            .filter(|i| i.kind.tag() == "non-utf8-name")
+            .collect();
+        assert_eq!(non_utf8.len(), 2, "{:?}", audit.issues);
+        // No phantom case/normalization collision from lossy merging.
+        assert!(
+            audit
+                .issues
+                .iter()
+                .all(|i| !i.kind.tag().contains("collision")),
+            "{:?}",
+            audit.issues
+        );
+        // Each issue keeps its own byte-exact path.
+        let mut paths: Vec<_> = non_utf8.iter().map(|i| i.path.clone()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                root.join(raw(b"caf\xe9.txt")),
+                root.join(raw(b"caf\xff.txt"))
+            ]
+        );
+        // Suggestions step aside from the existing caf_.txt and
+        // from each other, and audit clean themselves.
+        let mut suggestions: Vec<_> = non_utf8
+            .iter()
+            .map(|i| i.suggestion.clone().expect("suggestion"))
+            .collect();
+        suggestions.sort();
+        assert_eq!(suggestions, ["caf_ (2).txt", "caf_ (3).txt"]);
+        for s in &suggestions {
+            assert!(audit_name(s).is_empty(), "{s}");
+            assert!(!root.join(s).exists(), "{s}");
+        }
+        assert_eq!(audit.counts_by_tag(), [("non-utf8-name", 2)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chief1341b_valid_part_problems_named_and_suggestion_cleans_all() {
+        let root = temp_root("valid-parts");
+        // Reserved stem + invalid byte; invalid char + invalid byte.
+        std::fs::write(root.join(raw(b"CON.\xff")), b"a").unwrap();
+        std::fs::write(root.join(raw(b"a<b\x80.txt")), b"b").unwrap();
+        // A non-UTF-8 directory is still walked.
+        std::fs::create_dir(root.join(raw(b"dir\xff"))).unwrap();
+        std::fs::write(root.join(raw(b"dir\xff")).join("inner.txt"), b"c").unwrap();
+        let audit = audit_tree(&root, NameAuditOptions::default(), &AtomicBool::new(false));
+        assert_eq!(audit.scanned, 4, "{:?}", audit.issues);
+        assert_eq!(audit.dirs_scanned, 2);
+        let tags: Vec<_> = audit.issues.iter().map(|i| i.kind.tag()).collect();
+        assert_eq!(
+            tags.iter().filter(|t| **t == "non-utf8-name").count(),
+            3,
+            "{tags:?}"
+        );
+        assert!(tags.contains(&"reserved-device"), "{tags:?}");
+        assert!(tags.contains(&"invalid-char"), "{tags:?}");
+        for issue in &audit.issues {
+            let s = issue.suggestion.as_deref().expect("suggestion");
+            assert!(audit_name(s).is_empty(), "{} -> {s}", issue.name);
+        }
+        let con = audit
+            .issues
+            .iter()
+            .find(|i| i.kind.tag() == "reserved-device")
+            .expect("reserved issue");
+        assert_eq!(con.suggestion.as_deref(), Some("CON_._"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chief1341b_suggestion_avoids_normalization_sibling() {
+        let root = temp_root("norm-sibling");
+        // Suggestion would be NFC cafe-acute + "_.txt"; an NFD
+        // sibling already owns that name on APFS.
+        std::fs::write(root.join("cafe\u{301}_.txt"), b"a").unwrap();
+        let mut bad = "caf\u{e9}".as_bytes().to_vec();
+        bad.extend_from_slice(b"\xff.txt");
+        std::fs::write(root.join(raw(&bad)), b"b").unwrap();
+        let audit = audit_tree(&root, NameAuditOptions::default(), &AtomicBool::new(false));
+        let issue = audit
+            .issues
+            .iter()
+            .find(|i| i.kind.tag() == "non-utf8-name")
+            .expect("non-utf8 issue");
+        assert_eq!(issue.suggestion.as_deref(), Some("caf\u{e9}_ (2).txt"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

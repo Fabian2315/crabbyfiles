@@ -7,6 +7,220 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: per-volume routing for app delete paths (2026-12-22)
+- **Deletes now land in the file's own volume trash**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented Files/Trash gap: op-queue trash previously went
+  to a flat `~/.crabby-trash` fallback invisible to the Trash
+  browser, and cleanup/duplicate execution always used the
+  home trash. A bounded caching `TrashRouter` routes
+  Explorer delete (op-queue, progress/cancel preserved),
+  cleanup execution (outcomes name where each item landed),
+  duplicate execution (confirmation/re-hash/keeper guards
+  unchanged), and journal undo-of-copy removals to the
+  per-volume freedesktop trash (`.Trash/<uid>` /
+  `.Trash-<uid>`, home fallback when the volume cannot be
+  established safely). `CRABBY_TRASH_DIR` still pins a flat
+  folder; the agent sandbox trash stays isolated. Undo/redo
+  keep `.trashinfo` consistent (no orphans, re-trashed items
+  list again). Honest limits: VM tests only, no
+  real-removable-volume proof; pre-existing `~/.crabby-trash`
+  items are not migrated.
+### Files: name audit flags non-UTF-8 names (2026-12-22)
+- **The filename portability audit now flags names that are
+  not valid UTF-8** (AI-assisted, Roshan-directed; chief lane
+  1), closing the documented "non-UTF-8 names are still lossy
+  in the tree walk" gap: lossy conversion flagged nothing
+  (U+FFFD is portable) and merged distinct byte names into
+  one sibling identity. Core `namecheck::audit_tree` keeps
+  entry names raw, reports a typed `non-utf8-name` issue per
+  entry (invalid-sequence count; valid-part problems named
+  alongside), and suggests a collision-checked rename with
+  each invalid run replaced by `_` (valid UTF-8 preserved;
+  both Windows and normalization equivalence checked against
+  siblings and earlier suggestions). The Explorer name-audit
+  dialog labels the new tag (7 locales; normalization
+  collisions get their own label too) and its fix-row
+  re-validation now exempts only the exact source name, not
+  a lossy-equal sibling; agent `files.name_audit` counts the
+  new tag with no catalog change. Honest limits: VM tests
+  only, Windows unpaired-surrogate names use a documented
+  lossy fallback, folder-compare still skips non-UTF-8 names
+  as partial scans.
+### Browser: extension API dispatch core (2026-12-22)
+- **The `chrome.*`/`browser.*` API surface now has a
+  dispatch core** (AI-assisted, Roshan-directed; chief
+  lane 2), closing the documented API-surface gap in
+  `crates/crabby-browser` (`src/extension_api.rs`). A
+  120+-entry catalog of known methods/events is gated
+  deterministically by caller extension (installed +
+  enabled), manifest version, caller context (background /
+  extension page / popup / options / content script /
+  devtools / external web page; content scripts restricted
+  to the Chrome subset, external pages only to
+  `externally_connectable` targets), and granted
+  permission, with MV3 promise vs MV2 callback/`lastError`
+  completion shaping. Real dispatch into the existing
+  models: `storage.*` into per-extension storage with
+  `storage.onChanged` deliveries and session access levels,
+  `declarativeNetRequest.*` dynamic/session/static-ruleset/
+  matched-rules into the registry, `permissions.*`
+  contains/getAll/request (user-consent plan the shell
+  resolves, onAdded/onRemoved)/remove, `runtime` identity/
+  manifest/`getURL`/platform info and sendMessage/connect
+  port routing with sender validation and response
+  completion, `alarms.*` scheduling with due-firing and
+  period coalescing, `action.*`/`browserAction.*`/
+  `pageAction.*` per-tab badge/title/popup/enable state
+  with click planning (popup suppresses `onClicked`, tab
+  URL only with `tabs`/host access), `i18n` predefined
+  messages, and `tabs.sendMessage`/`connect`/`getCurrent`.
+  Namespaces without a backing model (cookies, history,
+  bookmarks, downloads, notifications, scripting, tabs/
+  windows inventory, and the rest of the catalog) refuse
+  by name after gating instead of faking success. Alarms
+  and global action state persist in a bounded
+  length-prefixed format re-validated whole on load;
+  listeners, ports, pending messages/requests, and per-tab
+  action state are session-only, with forget/tab-close/
+  restart cleanup.
+- Honest limits: dispatch/planning model only -- no
+  extension script executes, no JS facade is injected into
+  any context, and reload/options/permission-prompt/update
+  plans are returned for the shell; owed namespaces still
+  need backing models, `i18n.getMessage` needs the locale
+  catalog loaded, and real-Windows Browser proof (incl.
+  TLS ROOT-store retest) remains owed by Roshan.
+### Browser: extension action/popup/options/side-panel UI model (2026-12-22)
+- **Extensions now have a toolbar-UI state model**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  documented "options/popup/action UI" gap in
+  `crates/crabby-browser` (new `src/extension_action.rs`).
+  Per-extension global vs per-tab overrides for
+  title/popup/icon/enabled/badge text and badge colors over
+  the manifest defaults (an explicitly cleared popup is a
+  real state distinct from never-set, so `onClicked` vs
+  popup resolves correctly), page-action per-tab
+  visibility, per-tab reset on navigation, click dispatch
+  in Chrome's order (hidden/disabled,
+  `openPanelOnActionClick`, popup, queued `onClicked`),
+  one-popup sessions clamped to Chrome's 25x25..800x600
+  bounds, options-page embedded vs open-in-tab decisions
+  with focus-existing, `sidePanel`-gated default/per-tab
+  panel options, panel behavior and per-window panel
+  sessions, and toolbar pinning/order with bounded
+  persistence re-validated on load (runtime badge/title
+  state is not persisted, as in Chrome). The manifest model
+  now retains `options_ui.open_in_tab` and
+  `side_panel.default_path` (previously parsed and dropped)
+  and the package layer cross-checks the panel page exists.
+- Honest limits: model layer only -- no shell rendering of
+  toolbar buttons/popups/options/side panels, no execution
+  of those pages, no `setIcon` imageData, and no `chrome.*`
+  dispatch yet; title/badge/per-tab caps and the default
+  badge background are labeled subset choices, and manifest
+  `default_icon` sizes remain lost in the manifest model.
+  Real-Windows Browser/TLS proof remains owed by Roshan.
+### Mail: Sieve date extension (2026-12-22)
+- **RFC 5260 `date`/`currentdate` Sieve tests** (AI-assisted,
+  Roshan-directed; chief lane 3), closing the recognised-but-
+  not-implemented `date` capability in `crates/crabby-mail`
+  (`src/sieve.rs`): all 13 date parts (incl. Modified Julian
+  Day, restricted ISO 8601 with `Z` for zero offset, std11,
+  weekday 0=Sunday), `:zone` offsets strictly validated and
+  `:originalzone` in any tag order (both together refused),
+  validator checks (require, header name, keys, zone range),
+  and honest local preview — stored `Date` instant only
+  (`exists`/`header "Date"` agree; unknown date absent),
+  caller-supplied clock/original-zone/local-zone via
+  `SieveContext`, missing facts named false rather than
+  guessed, zoneless preview in UTC named in diagnostics.
+  Sibling `index` extension refused by name. Honest limits:
+  no real ManageSieve server proof, no local-timezone
+  database, non-`Date` date headers unmodelled in preview,
+  Mail real-Windows launch retest still owed.
+### Mail: IMAP shared folders — NAMESPACE, ACL, METADATA (2026-12-22)
+- **Shared-folder protocol surface landed** (AI-assisted,
+  Roshan-directed; chief lane 3), closing the zero-code gap
+  where shared/other-user folders could not be discovered,
+  sharing rights could not be read or changed, and mailbox
+  annotations were unreachable. New
+  `crates/crabby-mail/src/imap_shared.rs`: RFC 2342
+  NAMESPACE (personal/other-users/shared prefixes,
+  delimiters, extension parameters preserved, longest-prefix
+  classification), RFC 4314 ACL (`AclRights` with vendor/
+  legacy letters preserved, identifier classification incl.
+  negative rights, GETACL/SETACL add-remove-replace/
+  DELETEACL/LISTRIGHTS/MYRIGHTS, effective-rights
+  computation), and RFC 5464 METADATA (GETMETADATA with
+  MAXSIZE/DEPTH, SETMETADATA with NIL delete, entry-name
+  validation, literal values, LONGENTRIES/TOOMANY/
+  NOPRIVATE response codes surfaced). Every command is
+  capability-gated by name and refused locally when
+  unadvertised. Honest limits: protocol layer only — no
+  shared-folder GUI/sharing dialog yet, sync still lists
+  through the existing LIST path, SETMETADATA values must
+  be quoted-string-safe text, and real Cyrus/Dovecot proof
+  is owed (see `docs/TESTING_BACKLOG.md`).
+### Office: Sheets securities/bond financial family (2026-12-22)
+- **DAYS360/YEARFRAC, COUP*, ACCRINT, PRICE/YIELD/DURATION,
+  DISC/TBILL* and AMORLINC are real evaluated functions**
+  (AI-assisted, Roshan-directed; chief lane 4), closing the
+  absent fixed-income surface (zero occurrences before, so
+  bond workbooks imported them as dead names). New
+  `crates/crabby-office/src/bond_funcs.rs`: day-count bases
+  0-4 (US/European 30/360 month-end and February rules,
+  actual/360, actual/365, ISDA actual/actual), coupon
+  schedules anchored on maturity (frequency 1/2/4,
+  month-end anchoring), quasi-coupon accrued interest,
+  clean price with Excel's one-coupon-period formula, yield
+  by bisection, Macaulay/modified duration, discount and
+  T-bill formulas, prorated linear depreciation, elementwise
+  broadcast/spill, bare .xlsx/.ods spelling round-trip.
+  Honest limits: odd-coupon ODDF*/ODDL* and AMORDEGRC still
+  absent; Excel/LibreOffice recalculation of edge semantics
+  unverified (testing backlog); no GUI function-picker entry.
+### Notes: reminders fire while closed (2026-12-22)
+- **Headless reminder daemon** (AI-assisted, Roshan-directed;
+  chief lane 5), closing the documented "reminders do not
+  fire while the app is closed" gap: `crabby-notes
+  --store PATH --reminders-daemon` (polls, single instance)
+  or `--reminders-once` for cron/systemd timers delivers due
+  occurrences on live notes into the shared Crabby
+  Notifications store, honouring that center's per-app
+  permission, focus/DND and digest rules (overdue stays
+  Normal urgency). Exactly once per occurrence via a strict
+  atomic `<store>.reminder-ledger` sidecar (corrupt never
+  overwritten, unknown lines preserved; delivery failure
+  retries next tick, suppression records; at-least-once
+  across a crash between delivery and ledger save).
+  Occurrences overdue past `--catch-up-days` (default 7) are
+  recorded skipped-stale, per-tick cap is oldest-first,
+  notifications are title-only by default
+  (`--include-excerpt` / `--generic-title`), `--dry-run`
+  reports only. The daemon never edits the notes store or
+  marks reminders done. Honest limits: nothing
+  installs/supervises the daemon yet, delivery is into the
+  Crabby Notifications center (not an OS-native toast),
+  reminder times remain UTC, no GUI daemon surface, VM tests
+  only.
+### Notifications: headless digest daemon (2026-12-22)
+- **Digest summaries now deliver while the GUI is closed**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented no-background-daemon gap in
+  `crates/crabby-notifications`: `--digest-daemon`
+  (single-instance per store, bounded poll waking early for
+  a due digest, capped error backoff, counts-only logging)
+  and `--digest-once` (one tick for cron/systemd timers,
+  `--digest-dry-run` writes nothing) run the GUI tick's
+  expire/wake/non-forced-deliver order against the shared
+  store under its lock, honouring focus deferral, per-app
+  opt-outs, blocked/disabled states and max-age pruning;
+  idle ticks never rewrite the store, a missing store
+  creates nothing, a corrupt store is refused untouched.
+  Honest limits: nothing installs/supervises the daemon,
+  delivery is into the Crabby store not an OS toast, no
+  real-session proof yet.
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

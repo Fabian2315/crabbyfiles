@@ -659,7 +659,7 @@ impl<T: Transport> Conn<T> {
     }
 }
 
-fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
+pub(crate) fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
     // U+2028/U+2029 are line breaks to some parsers even
     // though they are not Cc controls: refuse, never emit a
     // header another reader could split differently.
@@ -673,7 +673,7 @@ fn check_no_injection(what: &str, value: &str) -> MailResult<()> {
 }
 
 /// IMAP quoted-string with `\` and `"` escaped.
-fn imap_quote(value: &str) -> MailResult<String> {
+pub(crate) fn imap_quote(value: &str) -> MailResult<String> {
     check_no_injection("IMAP string", value)?;
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -689,7 +689,7 @@ fn imap_quote(value: &str) -> MailResult<String> {
 
 /// Parse a quoted string at the start of `s`; returns
 /// (unescaped value, remainder after the closing quote).
-fn parse_quoted(s: &str) -> Option<(String, &str)> {
+pub(crate) fn parse_quoted(s: &str) -> Option<(String, &str)> {
     let s = s.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = s.char_indices();
@@ -1126,9 +1126,9 @@ pub fn parse_imap_flags(list: &str) -> Flags {
     flags
 }
 
-struct ImapLine {
-    text: String,
-    literals: Vec<Vec<u8>>,
+pub(crate) struct ImapLine {
+    pub(crate) text: String,
+    pub(crate) literals: Vec<Vec<u8>>,
 }
 
 /// One untagged update received while idling.
@@ -1317,14 +1317,18 @@ impl<T: Transport> ImapClient<T> {
 
     /// Run a tagged command; returns untagged lines. `secret` is
     /// only used to scrub server text out of errors.
-    fn command(&mut self, cmd: &str, secret: Option<&Secret>) -> MailResult<Vec<ImapLine>> {
+    pub(crate) fn command(
+        &mut self,
+        cmd: &str,
+        secret: Option<&Secret>,
+    ) -> MailResult<Vec<ImapLine>> {
         Ok(self.command_with_tagged(cmd, secret)?.0)
     }
 
     /// Like [`ImapClient::command`], but also returns the tagged
     /// OK line text, for response codes that live there
     /// (`[MODIFIED uid-set]`, `[APPENDUID ...]`).
-    fn command_with_tagged(
+    pub(crate) fn command_with_tagged(
         &mut self,
         cmd: &str,
         secret: Option<&Secret>,
@@ -1390,7 +1394,7 @@ impl<T: Transport> ImapClient<T> {
         Ok(self.capabilities.clone())
     }
 
-    fn has_cap(&self, cap: &str) -> bool {
+    pub(crate) fn has_cap(&self, cap: &str) -> bool {
         self.capabilities.iter().any(|c| c == cap)
     }
 
