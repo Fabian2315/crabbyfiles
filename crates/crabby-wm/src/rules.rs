@@ -438,10 +438,15 @@ pub struct ResolvedPlacement {
     seal: u64,
 }
 
-/// FNV-1a over the matched indices and rule names; 0 is the
-/// unsealed (default/forged) value and never a valid seal for
-/// a non-empty match set.
-fn resolution_seal(indices: &[usize], names: &[String]) -> u64 {
+/// FNV-1a over the set identity, matched indices/names, and
+/// every resolved action field + trace (proof14: tampering
+/// with actions after resolve, or presenting the resolution
+/// to a different RuleSet with same name/index, still
+/// consumed once-rules). 0 is the unsealed value.
+fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
+    if resolved.matched_rule_indices.is_empty() {
+        return 0;
+    }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for b in bytes {
@@ -449,16 +454,46 @@ fn resolution_seal(indices: &[usize], names: &[String]) -> u64 {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    for (index, name) in indices.iter().zip(names) {
+    mix(&set_id.to_le_bytes());
+    for (index, name) in resolved
+        .matched_rule_indices
+        .iter()
+        .zip(&resolved.matched_rules)
+    {
         mix(&index.to_le_bytes());
         mix(name.as_bytes());
         mix(&[0xff]);
     }
-    if indices.is_empty() {
-        0
-    } else {
-        hash.max(1)
+    // Debug form covers every action field deterministically.
+    let actions = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        resolved.workspace,
+        resolved.monitor,
+        resolved.floating,
+        resolved.sticky,
+        resolved.always_on_top,
+        resolved.snap,
+        resolved.initial_state,
+        resolved.min_w,
+        resolved.min_h,
+        resolved.opacity_milli,
+        resolved.layer,
+        resolved.focus_on_open,
+        resolved.follow_on_open,
+        resolved.rect,
+    );
+    mix(actions.as_bytes());
+    for line in &resolved.trace {
+        mix(line.as_bytes());
+        mix(&[0xfe]);
     }
+    hash.max(1)
+}
+
+fn next_set_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ResolvedPlacement {
@@ -469,11 +504,25 @@ impl ResolvedPlacement {
 }
 
 /// A set of rules plus once-rule firing state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RuleSet {
     pub rules: Vec<WindowRule>,
     fired_once: Vec<String>,
     fired_once_indices: Vec<usize>,
+    /// Identity bound into resolution seals (proof14).
+    /// Clones share identity; independently built sets differ.
+    set_id: u64,
+}
+
+impl Default for RuleSet {
+    fn default() -> Self {
+        RuleSet {
+            rules: Vec::new(),
+            fired_once: Vec::new(),
+            fired_once_indices: Vec::new(),
+            set_id: next_set_id(),
+        }
+    }
 }
 
 impl RuleSet {
@@ -484,6 +533,7 @@ impl RuleSet {
             rules,
             fired_once: Vec::new(),
             fired_once_indices: Vec::new(),
+            set_id: next_set_id(),
         }
     }
 
@@ -517,7 +567,7 @@ impl RuleSet {
             out.matched_rule_indices.push(index);
             merge_rule(&mut out, rule);
         }
-        out.seal = resolution_seal(&out.matched_rule_indices, &out.matched_rules);
+        out.seal = resolution_seal(self.set_id, &out);
         out
     }
 
@@ -526,8 +576,7 @@ impl RuleSet {
         // Only a placement `resolve` actually produced (seal
         // intact over its matched set) may consume once-rules;
         // a forged or tampered one is ignored (proof13).
-        if resolved.seal != resolution_seal(&resolved.matched_rule_indices, &resolved.matched_rules)
-        {
+        if resolved.seal != resolution_seal(self.set_id, resolved) {
             return;
         }
         // By index: a non-once rule must not consume a

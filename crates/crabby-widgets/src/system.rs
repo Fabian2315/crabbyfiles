@@ -230,7 +230,11 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
         }
     }
     if parts.len() == 5 {
-        if canonical_u64(parts[4])? == 0 {
+        // Last pid is a pid_t (proof14, mirroring QS proof13).
+        if canonical_u64(parts[4])
+            .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
+            .is_none()
+        {
             return None;
         }
     }

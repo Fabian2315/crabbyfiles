@@ -356,7 +356,12 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut z: Vec<u64> = Vec::new();
     let mut seen_singletons: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-    for line in lines.take(8192) {
+    let all_lines: Vec<&str> = lines.collect();
+    if all_lines.len() > 8192 {
+        // Truncation is a repair, never clean (proof14).
+        report.dropped_lines += all_lines.len() - 8192;
+    }
+    for line in all_lines.into_iter().take(8192) {
         if line.is_empty() {
             continue;
         }
@@ -864,12 +869,27 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
         let flags = 0x0100 | 0x0004;
         options.custom_flags(flags);
     }
-    let Ok(mut file) = options.open(path) else {
-        return (Wm::new(), RestoreReport::default());
+    let corrupt = || {
+        (
+            Wm::new(),
+            RestoreReport {
+                dropped_lines: 1,
+                ..RestoreReport::default()
+            },
+        )
+    };
+    let mut file = match options.open(path) {
+        Ok(f) => f,
+        // Missing is a clean fresh start; any other open
+        // failure is corrupt, not clean (proof14).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Wm::new(), RestoreReport::default());
+        }
+        Err(_) => return corrupt(),
     };
     match file.metadata() {
         Ok(md) if md.is_file() && md.len() <= MAX_SESSION_BYTES => {}
-        _ => return (Wm::new(), RestoreReport::default()),
+        _ => return corrupt(),
     }
     let mut buf = Vec::new();
     if file
@@ -879,11 +899,11 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
         .is_err()
         || buf.len() as u64 > MAX_SESSION_BYTES
     {
-        return (Wm::new(), RestoreReport::default());
+        return corrupt();
     }
     match String::from_utf8(buf) {
         Ok(text) => deserialize_wm(&text),
-        Err(_) => (Wm::new(), RestoreReport::default()),
+        Err(_) => corrupt(),
     }
 }
 

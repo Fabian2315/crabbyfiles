@@ -328,6 +328,8 @@ impl ExplorerSettings {
         }
         let mut settings = ExplorerSettings::default();
         let mut skipped = 0usize;
+        // Duplicate scalars: first valid wins (proof14).
+        let mut seen_scalars: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -335,6 +337,12 @@ impl ExplorerSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
+                if key != "explorer.folder_view" {
+                    if seen_scalars.contains(&key) {
+                        return None;
+                    }
+                    seen_scalars.push(key);
+                }
                 let o = &mut settings.options;
                 match key {
                     "explorer.show_hidden_files" => o.show_hidden_files = parse_bool(value)?,

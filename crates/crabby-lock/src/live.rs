@@ -246,6 +246,11 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             continue;
         };
         let shell = f[6];
+        // Locked (`!`/`*`) or passwordless (empty) password
+        // field is not a login-ready account (proof14).
+        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
+            continue;
+        }
         if !is_valid_username(username) || !(1000..=59999).contains(&uid) || !is_login_shell(shell)
         {
             continue;
@@ -1008,8 +1013,13 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             sensitive,
         };
         if let Some(&slot) = out_index.get(&id) {
-            if created >= out[slot].at_unix {
+            if created > out[slot].at_unix {
                 out[slot] = note;
+            } else if created == out[slot].at_unix {
+                // Equal timestamps are conflicting evidence,
+                // not newer (proof14): sensitivity ORs, the
+                // first row's content stands.
+                out[slot].sensitive |= note.sensitive;
             }
         } else if seen_ids.contains(&id) {
             continue; // a read row already claimed this id
@@ -1237,9 +1247,32 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items,
         _ => return None,
     };
+    // Duplicate known keys are ambiguous evidence (proof14,
+    // extending proof13 capability handling): first-wins
+    // status/metadata/volume/position is not a session.
+    let dup_known = |items: &[Value], keys: &[&str]| {
+        keys.iter().any(|key| {
+            items
+                .iter()
+                .filter(|item| {
+                    matches!(item, Value::DictEntry(k, _) if matches!(k.as_ref(), Value::String(name) if name == key))
+                })
+                .count()
+                > 1
+        })
+    };
+    if dup_known(items, &["PlaybackStatus", "Metadata", "Position", "Volume"]) {
+        return None;
+    }
     // Missing/invalid status is not a session at all; never
     // fabricate "Stopped" for a player we could not read.
-    let state = match as_str(dict_get(items, "PlaybackStatus")).as_deref() {
+    // Exact spelling only: sanitising "Play\u{200b}ing" or
+    // " Playing " into Playing repairs hostile evidence.
+    let raw_status = match dict_get(items, "PlaybackStatus") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let state = match raw_status {
         Some("Playing") => PlaybackState::Playing,
         Some("Paused") => PlaybackState::Paused,
         Some("Stopped") => PlaybackState::Stopped,
@@ -1249,6 +1282,12 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items.as_slice(),
         _ => &[],
     };
+    if dup_known(
+        metadata,
+        &["xesam:title", "xesam:artist", "xesam:album", "mpris:length"],
+    ) {
+        return None;
+    }
     // Identity is the player's name, never a track title:
     // a missing title is "Unknown title", not fabricated
     // from the app name. (Identity is still accepted for

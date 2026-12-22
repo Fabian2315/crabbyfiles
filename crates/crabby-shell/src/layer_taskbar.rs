@@ -132,6 +132,11 @@ impl TaskbarLayer {
     /// should do. `shell_h`/`bar_h` are the shell window's
     /// logical height and bar height, for y translation.
     pub fn on_event(&mut self, event: Event, shell_h: f32, bar_h: f32) -> TaskbarAction {
+        // A closed surface emits nothing and mutates nothing
+        // (proof14: clicks/redraws after Close).
+        if self.closed {
+            return TaskbarAction::Ignored;
+        }
         let y_off = (shell_h - bar_h).max(0.0);
         match event {
             Event::Resize { width, height } => {
@@ -139,10 +144,12 @@ impl TaskbarLayer {
                 TaskbarAction::Redraw
             }
             Event::ScaleChanged { scale } => {
-                if scale.is_finite() && scale > 0.0 {
+                if scale.is_finite() && scale > 0.0 && scale <= 8.0 {
                     self.scale = scale;
+                    TaskbarAction::Redraw
+                } else {
+                    TaskbarAction::Ignored
                 }
-                TaskbarAction::Redraw
             }
             Event::MouseMove { x, y, .. } => TaskbarAction::Hover {
                 x: x as f32,

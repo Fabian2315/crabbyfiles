@@ -396,7 +396,13 @@ impl DigestPolicy {
         };
         let mut policy_seen = false;
         let mut schedules_explicitly_empty = false;
-        for line in text.lines().take(MAX_SCHEDULES + MAX_APP_RULES + 16) {
+        // Exact v1 header first (proof14): a 999/headerless
+        // store applied its policy line anyway.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-notification-digest\t1") {
+            return DigestPolicy::surface_default();
+        }
+        for line in lines.take(MAX_SCHEDULES + MAX_APP_RULES + 16) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["schedules", "0"] => {
@@ -408,17 +414,37 @@ impl DigestPolicy {
                     if !policy_seen =>
                 {
                     policy_seen = true;
-                    policy.enabled = *enabled == "1";
-                    policy.critical_bypass = *critical == "1";
-                    policy.include_read = *read == "1";
-                    if let Ok(v) = max_items.parse::<usize>() {
-                        policy.max_items = v.clamp(1, MAX_DIGEST_ITEMS);
-                    }
-                    if let Ok(v) = max_per_app.parse::<usize>() {
-                        policy.max_per_app = v.clamp(1, MAX_PER_APP_ITEMS);
-                    }
-                    if let Ok(v) = due.parse::<u32>() {
-                        policy.due_window_mins = v.min(MAX_DUE_WINDOW_MINS);
+                    // Canonical booleans and in-range caps only
+                    // (proof14): non-"1" silently became false
+                    // and caps clamped instead of refusing.
+                    let flag = |v: &str| match v {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => None,
+                    };
+                    let parsed = (
+                        flag(enabled),
+                        flag(critical),
+                        flag(read),
+                        max_items
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|v| (1..=MAX_DIGEST_ITEMS).contains(v)),
+                        max_per_app
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|v| (1..=MAX_PER_APP_ITEMS).contains(v)),
+                        due.parse::<u32>()
+                            .ok()
+                            .filter(|v| *v <= MAX_DUE_WINDOW_MINS),
+                    );
+                    if let (Some(e), Some(c), Some(r), Some(mi), Some(mpa), Some(d)) = parsed {
+                        policy.enabled = e;
+                        policy.critical_bypass = c;
+                        policy.include_read = r;
+                        policy.max_items = mi;
+                        policy.max_per_app = mpa;
+                        policy.due_window_mins = d;
                     }
                 }
                 ["schedule", id, minute, mask, enabled]
@@ -429,13 +455,17 @@ impl DigestPolicy {
                         if !id.is_empty()
                             && id.chars().count() <= MAX_SCHEDULE_ID_CHARS
                             && minute < 1440
-                            && mask & 0x7f != 0
-                            && !policy.schedules.iter().any(|s| s.id == id)
+                            && (1..=0x7f).contains(&mask)
+                            && matches!(*enabled, "0" | "1")
+                            && !policy
+                                .schedules
+                                .iter()
+                                .any(|s| s.id.eq_ignore_ascii_case(&id))
                         {
                             policy.schedules.push(DigestSchedule {
                                 id,
                                 minute_of_day: minute,
-                                weekday_mask: mask & 0x7f,
+                                weekday_mask: mask,
                                 enabled: *enabled == "1",
                             });
                         }
@@ -1246,11 +1276,13 @@ mod tests {
         });
         let back = DigestPolicy::from_text(&policy.to_text());
         assert_eq!(back, policy);
+        // Headerless/out-of-range store: safe default, no
+        // clamp-repair (proof14).
         let corrupt = DigestPolicy::from_text(
             "garbage\nschedule\t\t9999\t0\t1\nrule\t\timmediate\npolicy\t1\t1\t0\t99999\t999\t9999\n",
         );
-        assert!(corrupt.enabled);
-        assert_eq!(corrupt.max_items, MAX_DIGEST_ITEMS);
+        assert!(!corrupt.enabled);
+        assert_eq!(corrupt.max_items, DigestPolicy::default().max_items);
         assert!(!corrupt.schedules.is_empty(), "defaults restored");
         assert!(corrupt.app_rules.is_empty());
     }

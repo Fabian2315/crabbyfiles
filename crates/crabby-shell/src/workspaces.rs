@@ -164,20 +164,26 @@ impl WorkspaceManager {
     /// unless `workspace` says otherwise (None = sticky).
     /// New windows take focus, matching the WM model.
     pub fn add_window(&mut self, id: u64, title: &str, app: &str, workspace: Option<usize>) {
-        if self.wm.window(id).is_some() {
-            if let Some(w) = self.wm.window_mut(id) {
-                w.title = title.into();
-                w.app = app.into();
+        if let Some(existing) = self.wm.window(id) {
+            // Retitle only the same app identity (proof14: an
+            // id collision silently became a different app).
+            if existing.app == app {
+                if let Some(w) = self.wm.window_mut(id) {
+                    w.title = title.into();
+                }
             }
             return;
         }
         if self.count() == 0 {
             return;
         }
+        // Out-of-range workspace refuses, never clamps
+        // (proof14, matching move_window).
+        if workspace.is_some_and(|ws| ws >= self.count()) {
+            return;
+        }
         let monitor = self.wm.primary_monitor().map(|m| m.id).unwrap_or(0);
-        let ws_index = workspace
-            .map(|ws| ws.min(self.count() - 1))
-            .unwrap_or_else(|| self.current());
+        let ws_index = workspace.unwrap_or_else(|| self.current());
         let Some(ws_id) = self.workspace_id(ws_index) else {
             return;
         };

@@ -287,6 +287,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut seen_next_id = false;
     for (n, line) in lines.enumerate() {
         let mut fields = line.split('\t');
         match fields.next() {
@@ -325,10 +326,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 let updated_at: i64 = canonical(f[6])
                     .and_then(|v| i64::try_from(v).ok())
                     .ok_or_else(|| bad("timestamp"))?;
+                // Archived/trashed titles still validated
+                // (proof14: bad escapes hid behind the flag).
+                let title = unescape_notes_field(f[8])?;
                 if archived || trashed {
                     continue;
                 }
-                let title = unescape_notes_field(f[8])?;
                 let title = sanitize_card_title(&title, "Untitled note");
                 rows.push(Row {
                     pinned,
@@ -336,9 +339,24 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     title,
                 });
             }
-            // next-id / notebook / body / attachment records
-            // carry nothing the card shows.
-            Some("next-id" | "notebook" | "body" | "attachment") => {}
+            // Auxiliary records carry nothing the card shows,
+            // but their shape is validated (proof14: junk /
+            // duplicate next-id and bare records were clean).
+            Some("next-id") => {
+                let f: Vec<&str> = fields.collect();
+                if seen_next_id || f.len() != 1 || canonical(f[0]).filter(|id| *id > 0).is_none() {
+                    return Err(format!("notes store line {}: bad next-id", n + 2));
+                }
+                seen_next_id = true;
+            }
+            Some("notebook" | "body" | "attachment") => {
+                if fields.next().is_none() {
+                    return Err(format!(
+                        "notes store line {}: malformed auxiliary record",
+                        n + 2
+                    ));
+                }
+            }
             Some(other) => {
                 return Err(format!(
                     "notes store line {}: unknown record {other:?}",

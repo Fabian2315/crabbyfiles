@@ -215,6 +215,11 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             continue;
         }
         seen_names.insert(username.to_string());
+        // Locked/passwordless password field: not login-ready
+        // (proof14, mirroring crabby-lock).
+        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
+            continue;
+        }
         // Canonical uid AND gid decimal spellings, mirroring
         // lock: sign/leading-zero/whitespace forms are not
         // the identity other passwd readers resolve.
@@ -348,6 +353,7 @@ pub fn parse_desktop_session(
         return None;
     }
     let mut in_entry = false;
+    let mut seen_entry_group = false;
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
     let mut seen_type = false;
@@ -364,6 +370,14 @@ pub fn parse_desktop_session(
         }
         let line = raw.trim();
         if line.starts_with('[') {
+            if line == "[Desktop Entry]" {
+                // Duplicate group merges two declarations
+                // (proof14, mirroring crabby-shell).
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+            }
             in_entry = line == "[Desktop Entry]";
             continue;
         }
@@ -375,10 +389,18 @@ pub fn parse_desktop_session(
         };
         let (key, value) = (key.trim(), value.trim());
         match key {
-            // First value wins: a later duplicate key must not
-            // override the name/exec the file first declared.
-            "Name" if name.is_none() => name = Some(sanitize_display_text(value, 80)),
-            "Exec" if !seen_exec => {
+            // Duplicate singleton keys refuse (proof14):
+            // other readers may resolve them differently.
+            "Name" => {
+                if name.is_some() {
+                    return None;
+                }
+                name = Some(sanitize_display_text(value, 80));
+            }
+            "Exec" => {
+                if seen_exec {
+                    return None;
+                }
                 // First value wins even when empty: a later
                 // duplicate must not supply a command the file
                 // first omitted. Model text only, never
@@ -752,11 +774,10 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
 
     #[test]
     fn desktop_session_first_wins_and_fail_safe_hiding() {
+        // Duplicate singletons refuse (proof14).
         let dup =
             "[Desktop Entry]\nType=Application\nName=Real\nName=Spoofed\nExec=real\nExec=evil\n";
-        let s = parse_desktop_session("real", dup, SessionKind::Wayland, "/x").unwrap();
-        assert_eq!(s.name, "Real");
-        assert_eq!(s.exec, "real");
+        assert!(parse_desktop_session("real", dup, SessionKind::Wayland, "/x").is_none());
         for hidden in ["true", "True", "1", "yes", "garbage"] {
             let text = format!("[Desktop Entry]\nType=Application\nName=X\nHidden={hidden}\n");
             assert!(

@@ -352,6 +352,11 @@ impl LockPrefs {
         // a junk-line prefix must not block a later stricter
         // valid value (shorter idle, hide-all privacy).
         let mut seen: Vec<&str> = Vec::new();
+        // Conflicting duplicates fall back to safe defaults
+        // for that key (proof14: weaker-first won). Track the
+        // first valid raw value per key.
+        let mut first_raw: Vec<(&str, String)> = Vec::new();
+        let mut conflicted: Vec<&str> = Vec::new();
         // Canonical decimal only (what serialize writes):
         // signed/leading-zero spellings must not weaken policy.
         let canonical_u32 = |v: &str| -> Option<u32> {
@@ -380,6 +385,26 @@ impl LockPrefs {
                 continue;
             };
             if seen.contains(&key) {
+                let raw = parts[1..].join("\t");
+                if !conflicted.contains(&key)
+                    && first_raw.iter().any(|(k, v)| *k == key && *v != raw)
+                {
+                    conflicted.push(key);
+                    let d = LockPrefs::default();
+                    match key {
+                        "idle" => prefs.policy.idle_minutes = d.policy.idle_minutes,
+                        "suspend" => prefs.policy.lock_on_suspend = d.policy.lock_on_suspend,
+                        "lid" => prefs.policy.lock_on_lid_close = d.policy.lock_on_lid_close,
+                        "grace" => prefs.policy.grace_secs = d.policy.grace_secs,
+                        "privacy" => prefs.policy.privacy = d.policy.privacy,
+                        "media" => prefs.policy.show_media_controls = d.policy.show_media_controls,
+                        "switching" => {
+                            prefs.policy.allow_user_switching = d.policy.allow_user_switching
+                        }
+                        "a11y" => prefs.accessibility = d.accessibility,
+                        _ => {}
+                    }
+                }
                 continue;
             }
             match key {
@@ -387,9 +412,11 @@ impl LockPrefs {
                     if parts[1] == "never" {
                         prefs.policy.idle_minutes = None;
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     } else if let Some(m) = canonical_u32(parts[1]) {
                         prefs.policy.idle_minutes = Some(m.clamp(1, 480));
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                     // Unparseable: keep the default timeout.
                 }
@@ -397,36 +424,42 @@ impl LockPrefs {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.lock_on_suspend = v;
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 "lid" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.lock_on_lid_close = v;
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 "grace" if parts.len() == 2 => {
                     if let Some(g) = canonical_i64(parts[1]) {
                         prefs.policy.grace_secs = g.clamp(0, 300);
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 "privacy" if parts.len() == 2 => {
                     if let Some(p) = parse_privacy(parts[1]) {
                         prefs.policy.privacy = p;
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 "media" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.show_media_controls = v;
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 "switching" if parts.len() == 2 => {
                     if let Some(v) = parse_flag(parts[1]) {
                         prefs.policy.allow_user_switching = v;
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 "a11y" if parts.len() == 6 => {
@@ -440,6 +473,7 @@ impl LockPrefs {
                             focus_credential_first: b(5),
                         };
                         seen.push(key);
+                        first_raw.push((key, parts[1..].join("\t")));
                     }
                 }
                 _ => continue,
@@ -819,12 +853,13 @@ mod hostile_tests {
         assert!(prefs.policy.lock_on_suspend);
         assert!(prefs.policy.lock_on_lid_close);
         assert_eq!(prefs.policy.grace_secs, 0);
-        // Explicit values still apply; first value wins.
+        // Explicit values still apply; conflicting duplicates
+        // fall back to safe defaults (proof14).
         let prefs = LockPrefs::deserialize(
             "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
         );
-        assert_eq!(prefs.policy.idle_minutes, None);
-        assert!(!prefs.policy.lock_on_suspend);
+        assert_eq!(prefs.policy.idle_minutes, Some(5));
+        assert!(prefs.policy.lock_on_suspend);
         // Garbage a11y keeps defaults whole.
         let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
         assert_eq!(prefs.accessibility, AccessibilitySettings::default());

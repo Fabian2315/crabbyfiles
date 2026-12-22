@@ -1324,6 +1324,21 @@ impl Wm {
             })
             .take(layout.zones().len())
             .collect();
+        // Prevalidate every target (proof14): a fullscreen
+        // window later in MRU errored after earlier windows
+        // were already snapped — partial apply + Err.
+        for id in &ids {
+            let w = self.window(*id).ok_or_else(|| format!("no window {id}"))?;
+            if matches!(w.state, WindowState::Minimized | WindowState::Fullscreen) {
+                return Err(format!(
+                    "window {id} is {:?}; restore it before snapping",
+                    w.state
+                ));
+            }
+            if self.monitor(w.monitor).is_none() {
+                return Err("window has no monitor".into());
+            }
+        }
         for (id, zone) in ids.iter().zip(layout.zones()) {
             self.snap(*id, *zone)?;
         }

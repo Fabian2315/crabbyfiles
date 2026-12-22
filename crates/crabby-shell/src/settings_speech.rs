@@ -404,6 +404,10 @@ impl SpeechSettings {
         // against the profiles actually present.
         let mut pending_active: Option<String> = None;
         let mut pending_enabled = false;
+        // Duplicate scalars: first valid wins, later ones are
+        // counted (proof14: appended duplicates weakened
+        // push-to-talk / dictation privacy).
+        let mut seen_scalars: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -411,6 +415,12 @@ impl SpeechSettings {
             }
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
+                if key != "speech.profile" {
+                    if seen_scalars.contains(&key) {
+                        return None;
+                    }
+                    seen_scalars.push(key);
+                }
                 match key {
                     "speech.enabled" => pending_enabled = parse_bool(value)?,
                     "speech.dictation_enabled" => settings.dictation_enabled = parse_bool(value)?,

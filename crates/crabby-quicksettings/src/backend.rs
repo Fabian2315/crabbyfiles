@@ -863,15 +863,18 @@ pub fn execute_plan(
                     // anything further off still disagrees.
                     let max = read_sysfs_u32(&device.join("max_brightness")).unwrap_or(0);
                     let want_percent = v.clamp(5, 100) as u64;
-                    let verified = read_sysfs_u32(&device.join("actual_brightness"))
-                        .or_else(|_| read_sysfs_u32(&device.join("brightness")))
-                        .ok()
-                        .map(|actual| {
-                            actual == written
-                                || (max > 0
-                                    && (actual as u64 * 100 + max as u64 / 2) / max as u64
-                                        == want_percent)
-                        });
+                    // No actual_brightness = unverified
+                    // (proof14): falling back to the requested
+                    // `brightness` file verified itself.
+                    let verified =
+                        read_sysfs_u32(&device.join("actual_brightness"))
+                            .ok()
+                            .map(|actual| {
+                                actual == written
+                                    || (max > 0
+                                        && (actual as u64 * 100 + max as u64 / 2) / max as u64
+                                            == want_percent)
+                            });
                     return BackendOutcome::Applied {
                         argv: vec![format!("sysfs:{}", device.display())],
                         verified,

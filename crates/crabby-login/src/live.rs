@@ -126,7 +126,9 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                 cur.push(next);
                 has_cur = true;
             }
-            c if c.is_whitespace() && !in_quotes => {
+            // ASCII space only (proof14): NBSP/other Unicode
+            // whitespace is not a Desktop Entry separator.
+            ' ' if !in_quotes => {
                 if has_cur {
                     args.push(std::mem::take(&mut cur));
                     has_cur = false;
@@ -163,6 +165,11 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                     Some(code) if code.is_ascii_alphabetic() => {
                         // %f %F %u %U %i %c %k and unknown codes:
                         // stripped, never substituted with a guess.
+                        // In the program slot stripping repairs a
+                        // different program name (proof14): refuse.
+                        if i == 0 {
+                            return Err("session Exec program carries a field code".into());
+                        }
                     }
                     _ => return Err("session Exec has a malformed % field code".into()),
                 }

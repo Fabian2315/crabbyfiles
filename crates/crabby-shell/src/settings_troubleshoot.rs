@@ -724,12 +724,29 @@ impl Default for TroubleshootSettings {
     }
 }
 
+/// Whether `outcome` is reachable in `flow` (proof14: a
+/// fixed slow-pc record in 1 step was accepted history for a
+/// flow with no Fixed terminal).
+fn outcome_reachable(flow: &Flow, outcome: Outcome) -> bool {
+    flow.steps.iter().any(|s| {
+        s.outcome == Some(outcome)
+            || (outcome == Outcome::NeedsAdmin
+                && matches!(
+                    s.kind,
+                    StepKind::Fix {
+                        requires_admin: true
+                    }
+                ))
+            || (outcome == Outcome::Inconclusive && s.branches.iter().any(|b| b.is_none()))
+    })
+}
+
 impl TroubleshootSettings {
     pub fn record(&mut self, record: SessionRecord) {
         // Bounds are enforced on the way in, not just on
         // parse: unknown flow, out-of-range day, or a step
         // count no flow could produce is dropped.
-        if flow(&record.flow_id).is_none()
+        if flow(&record.flow_id).is_none_or(|f| !outcome_reachable(f, record.outcome))
             || !(0..=MAX_HISTORY_DAY).contains(&record.day)
             || record.steps_taken == 0
             || record.steps_taken > MAX_STEPS_PER_FLOW
@@ -803,7 +820,8 @@ impl TroubleshootSettings {
                     }
                     let day: i64 = parts[1].parse().ok()?;
                     let steps: usize = parts[3].parse().ok()?;
-                    if flow(parts[0]).is_none()
+                    let outcome = Outcome::from_slug(parts[2])?;
+                    if flow(parts[0]).is_none_or(|f| !outcome_reachable(f, outcome))
                         || day < 0
                         || day > today.saturating_add(1)
                         || day > MAX_HISTORY_DAY
@@ -815,7 +833,7 @@ impl TroubleshootSettings {
                     Some(SessionRecord {
                         flow_id: parts[0].to_string(),
                         day,
-                        outcome: Outcome::from_slug(parts[2])?,
+                        outcome,
                         steps_taken: steps,
                     })
                 })();

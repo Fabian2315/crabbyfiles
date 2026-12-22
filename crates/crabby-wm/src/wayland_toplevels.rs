@@ -264,11 +264,25 @@ impl WaylandGate {
             return Err("Wayland control spec is implausibly long".into());
         }
         let mut gate = WaylandGate::default();
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            match token.to_ascii_lowercase().as_str() {
+        if spec.is_empty() {
+            return Ok(gate);
+        }
+        // Canonical tokens only (proof14, mirroring EWMH
+        // proof13): padding/case/aliases/empty/duplicate
+        // tokens are refused, never repaired into a grant.
+        let mut seen: Vec<&str> = Vec::new();
+        for token in spec.split(',') {
+            if seen.contains(&token) {
+                return Err(format!(
+                    "duplicate Wayland control capability {token:?} \
+                     (focus|state|workspace|close|all)"
+                ));
+            }
+            seen.push(token);
+            match token {
                 "focus" => gate.focus = true,
                 "state" => gate.state = true,
-                "workspace" | "desktop" => gate.workspace = true,
+                "workspace" => gate.workspace = true,
                 "close" => gate.close = true,
                 "all" => {
                     gate.focus = true;

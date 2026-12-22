@@ -259,9 +259,17 @@ impl OptimizeSettings {
         }
         if entry.success {
             if let Some(d) = self.drives.iter_mut().find(|d| d.id == entry.drive_id) {
-                d.last_optimized_day = Some(entry.day);
-                if entry.action == OptimizeAction::Defrag {
-                    d.fragmentation_pct = Some(0);
+                // Only the media-appropriate action, not stale
+                // (proof14): a Defrag/None success on an SSD, or
+                // an older entry, rewrote readiness/fragmentation.
+                let appropriate =
+                    entry.action == d.action() && !matches!(entry.action, OptimizeAction::None(_));
+                let fresh = d.last_optimized_day.is_none_or(|last| entry.day >= last);
+                if appropriate && fresh {
+                    d.last_optimized_day = Some(entry.day);
+                    if entry.action == OptimizeAction::Defrag {
+                        d.fragmentation_pct = Some(0);
+                    }
                 }
             }
         }

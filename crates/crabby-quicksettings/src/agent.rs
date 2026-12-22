@@ -298,6 +298,18 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
         }
+        // Preview refuses out-of-range like set_slider
+        // (proof14): a clamped preview confirms a different
+        // change than requested.
+        if let Change::Slider(s, v) = change {
+            if v < s.floor() || v > 100 {
+                return Err(format!(
+                    "slider {} value {v} out of range {}..=100",
+                    s.id(),
+                    s.floor()
+                ));
+            }
+        }
         Ok(self.state.plan(change))
     }
 

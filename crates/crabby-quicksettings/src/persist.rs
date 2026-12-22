@@ -148,7 +148,9 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
         ));
     }
     let mut written: Vec<(String, String)> = Vec::new();
-    for (service, path) in pins.iter().take(4096) {
+    // Filter/dedupe before the cap (proof14): 4096 junk pins
+    // crowded a valid pin out of the take(4096) prefix.
+    for (service, path) in pins.iter() {
         if written.len() >= MAX_TRAY_PINS {
             break;
         }

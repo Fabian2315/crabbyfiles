@@ -316,6 +316,12 @@ impl PowerMenu {
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
     pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
+        // A deadline-less (legacy/forged) confirmation cannot
+        // prove freshness against a clock (proof14).
+        if matches!(self.phase, PowerPhase::Confirming(_)) && self.confirm_deadline_unix.is_none() {
+            self.cancel();
+            return None;
+        }
         if self.confirmation_expired(now_unix) {
             self.cancel();
             return None;
@@ -456,10 +462,12 @@ impl LocalePicker {
         self.keyboard = cycle(self.keyboard, KEYBOARDS.len(), forward);
     }
     pub fn locale(&self) -> &'static LocaleOption {
-        &LOCALES[self.locale.min(LOCALES.len() - 1)]
+        // Forged index falls back to default, never clamps to
+        // a real unrelated locale (proof14).
+        LOCALES.get(self.locale).unwrap_or(&LOCALES[0])
     }
     pub fn keyboard(&self) -> &'static KeyboardLayout {
-        &KEYBOARDS[self.keyboard.min(KEYBOARDS.len() - 1)]
+        KEYBOARDS.get(self.keyboard).unwrap_or(&KEYBOARDS[0])
     }
     /// Match a `LANG`-style value to a known locale, if present.
     /// Accepts `de_DE.UTF-8`, `de_DE`, `de_DE@euro` and a bare
@@ -469,8 +477,34 @@ impl LocalePicker {
     /// prefix-match its way to a locale.
     pub fn from_lang(lang: &str) -> Self {
         let mut p = Self::default();
-        let lang = lang.trim();
-        if lang.is_empty() || lang.len() > 64 {
+        // No trimming/repair (proof14): padded or junk-suffixed
+        // LANG values are not a locale selection.
+        if lang.is_empty() || lang.len() > 64 || lang.trim() != lang {
+            return p;
+        }
+        // Canonical components only: lang[_TERR][.encoding]
+        // [@modifier], each plain ASCII alnum/-.
+        let canonical = {
+            let (head, modifier) = match lang.split_once('@') {
+                Some((h, m)) => (h, Some(m)),
+                None => (lang, None),
+            };
+            let (base, encoding) = match head.split_once('.') {
+                Some((b, e)) => (b, Some(e)),
+                None => (head, None),
+            };
+            let part_ok = |s: &str| {
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+            let base_ok = match base.split_once('_') {
+                Some((l, t)) => part_ok(l) && part_ok(t) && !t.contains('_'),
+                None => part_ok(base),
+            };
+            base_ok
+                && encoding.is_none_or(|e| matches!(e, "UTF-8" | "utf8" | "UTF8"))
+                && modifier.is_none_or(|m| m == "euro")
+        };
+        if !canonical {
             return p;
         }
         if let Some(i) = LOCALES.iter().position(|l| l.code == lang) {
@@ -478,7 +512,7 @@ impl LocalePicker {
             return p;
         }
         // Strip `.encoding` and `@modifier` suffixes.
-        let base = lang.split(['.', '@']).next().unwrap_or("").trim();
+        let base = lang.split(['.', '@']).next().unwrap_or("");
         if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
             return p;
         }
