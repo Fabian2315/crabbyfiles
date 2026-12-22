@@ -150,7 +150,9 @@ Real today:
   real interactive controls: click to toggle/cycle/focus, type
   into focused fields, GET forms submit with a built query
   string, reset restores defaults.
-  2 MiB body cap, 12 s fetch timeout, 5 redirects.
+  2 MiB body cap, 12 s fetch timeout, 20 redirects (fetch-spec cap;
+  303 rewrites non-HEAD to GET, 301/302 only POST, 307/308 preserve
+  method+body, credentials stripped cross-origin, fragment inherited).
   External stylesheets load as subresources in document order,
   and `gzip`/`deflate` content-encoding is decoded by the own
   DEFLATE inflate (`src/gzip.rs`, checksums verified;
@@ -331,10 +333,14 @@ Real today:
   cap, per-domain and total caps, third-party blocking enforced
   from the privacy setting, `document.cookie` on the same jar)
   and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
-  must-revalidate, Expires, Last-Modified heuristic freshness,
-  ETag/Last-Modified revalidation with 304 reuse, Vary handling,
-  Set-Cookie never stored or replayed, LRU eviction to a 64 MiB
-  cap). Persistence is opt-in: `open_net_state(dir)` stores
+  must-revalidate incl. repeated header lines and field-name
+  forms, Expires, Age/Date corrected-age, Last-Modified heuristic
+  freshness capped at 24h, ETag/Last-Modified revalidation with
+  304 reuse, cacheable statuses beyond 200 incl. permanent
+  redirects followed from cache, Vary handling, authorized GETs
+  neither served from nor stored in cache, unsafe-method
+  invalidation, Set-Cookie never stored or replayed, LRU eviction
+  to a 64 MiB cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
   directory with containment checks. The shell opens it under
   the profile directory on real runs (never for `--render`/

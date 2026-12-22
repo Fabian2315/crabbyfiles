@@ -37,7 +37,29 @@ what is real today; this file is the owed list.
   the third-party block only within their partition. Still
   owed: full upstream PSL refresh (unlisted multi-label
   registries fall back to last-two-labels), partitioned
-  `document.cookie` in cross-site iframes (no iframe model).
+  `document.cookie` in cross-site iframes (no iframe model),
+  schemeful same-site (http top-level vs https subresource on
+  one registrable domain still counts as same-site), and the
+  Lax POST grace window.
+- Redirects/cache (2026-12-21 depth): 20-hop cap (fetch
+  spec), 303/301/302 method rewriting per spec (only POST
+  becomes GET on 301/302; PUT/PATCH/DELETE keep method+body),
+  entity headers dropped with the body, Authorization/
+  Proxy-Authorization/Range/If-Range stripped cross-origin,
+  fragment inheritance, cached permanent redirects followed
+  through the same guards, cacheable statuses beyond 200
+  (203/204/300/301/308/404/405/410/414/501), repeated
+  Cache-Control/Vary lines combined, Age/Date corrected-age
+  freshness, heuristic cap 24h, authorized GETs neither
+  served from nor stored in cache, unsafe-method
+  invalidation incl. same-origin Location/Content-Location.
+  Still owed: multi-variant `Vary` secondary keys (non-
+  Accept-Encoding Vary is not stored), `stale-while-
+  revalidate`/`stale-if-error`, request Cache-Control and
+  fetch() cache modes, authorized-reuse exceptions
+  (`public`/`s-maxage`), HEAD cache updates, and real-
+  Windows proof of the whole network path (TLS root-store
+  fix landed earlier is still not real-Windows-proven).
 - Image submit buttons submit click coordinates
   (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
   through forms + shell wiring.

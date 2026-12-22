@@ -201,6 +201,37 @@ version (currently 0.2.0, pre-release; packaging prep on
   multi-window session save is last-writer-wins, and
   real-Windows restore proof is still owed. AI-assisted
   (Muse, chief lane 1).
+### Browser: redirect chains, cookie jar, HTTP cache depth (2026-12-21)
+- Redirects: hop cap 5 -> 20 (fetch spec; SSO chains), method
+  rewriting per spec (303 non-HEAD -> GET, 301/302 only POST ->
+  GET so PUT/PATCH/DELETE keep method+body, 307/308 preserve),
+  entity headers dropped with the body, Authorization/
+  Proxy-Authorization/Range/If-Range stripped cross-origin,
+  fragment inheritance, cached permanent redirects followed
+  through the same guards as network hops.
+- HTTP cache: cacheable statuses beyond 200 (203/204/300/301/
+  308/404/405/410/414/501; permanent redirects retained
+  heuristically, capped 24h), repeated Cache-Control/Vary lines
+  combined (a second `no-store` line now counts), quoted/
+  field-name directive forms, Age/Date corrected-age freshness,
+  invalid Expires already-expired, heuristic freshness capped
+  24h, fragment/default-port/host-case cache-key normalization,
+  304 merge strips hop-by-hop headers and honors no-store.
+  Fixed: authorized GETs were cached (store always passed
+  no-authorization) -- they are now neither served from nor
+  stored in cache. Unsafe-method invalidation now also covers
+  redirect responses and same-origin Location/Content-Location
+  (POST -> 303 -> /home refetches /home).
+- Cookies: replacement keeps creation order, insecure origins
+  cannot shadow/delete a Secure cookie under another path,
+  token-only cookie names, strict Max-Age grammar, trailing-dot
+  Domain, impossible Expires dates rejected (31 Feb) with
+  two-digit years in every HTTP-date shape, crafted profile
+  cookie files revalidated on load.
+- Honest limits: no multi-variant Vary keys, no stale-while-
+  revalidate/stale-if-error or fetch() cache modes, no
+  schemeful same-site or Lax POST grace, real-Windows network
+  proof still owed. AI-assisted (Muse, chief lane 2).
 
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite

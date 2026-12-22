@@ -141,7 +141,12 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Cap for a downloaded navigation body held in memory before
 /// the shell writes it to disk (synchronous fetch; labeled).
 pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_REDIRECTS: usize = 5;
+/// Redirect hop cap: the fetch spec's 20. Five was too few for
+/// real login/SSO chains (IdP round-trips routinely exceed it);
+/// a true loop still terminates here with an error. No cycle
+/// detection on top of the cap: revisiting a URL after a hop
+/// set a cookie is the normal login shape, not a loop.
+pub const MAX_REDIRECTS: usize = 20;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
 // ------------------------------------------------------------------ color
@@ -15654,6 +15659,95 @@ fn same_origin(a: &crate::url::ParsedUrl, b: &crate::url::ParsedUrl) -> bool {
     a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }
 
+/// Is this a status the redirect machinery follows (with a
+/// `Location`)? 300/304/305/306 are deliberately not followed.
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The request for the next redirect hop (fetch spec,
+/// HTTP-redirect fetch):
+/// * 303 turns any method except HEAD into GET and drops the
+///   body; 301/302 do the same only for POST. PUT/PATCH/DELETE
+///   keep method and body on 301/302, and 307/308 always do.
+///   (The old code turned every non-GET/HEAD method into GET on
+///   301/302, silently rewriting API writes into reads.)
+/// * When the body is dropped, entity headers describing it
+///   (`Content-Encoding`/`-Language`/`-Location`/`-MD5` and the
+///   forbidden-at-send `Content-Type`/`Content-Length`) go too.
+/// * Cross-origin hops strip `Authorization` and
+///   `Proxy-Authorization` (credentials never cross origins),
+///   plus `Range`/`If-Range` (a resume validator belongs to the
+///   origin that issued it; dropping it makes the target answer
+///   200 and the download verdict restart instead of splicing).
+///   Other custom headers survive, as in browsers. Cookies are
+///   not carried either: the jar recomputes the `Cookie` header
+///   for the new target on the next hop.
+fn redirect_next_request(status: u16, request: &HttpRequest, cross_origin: bool) -> HttpRequest {
+    let rewrite_to_get = (status == 303 && !request.method.eq_ignore_ascii_case("HEAD"))
+        || (matches!(status, 301 | 302) && request.method.eq_ignore_ascii_case("POST"));
+    let mut next = if rewrite_to_get {
+        let mut get = HttpRequest::get();
+        get.headers = request.headers.clone();
+        get.redirect = request.redirect;
+        get.origin = request.origin.clone();
+        get.credentials = request.credentials;
+        get.referrer_url = request.referrer_url.clone();
+        get.referrer_policy = request.referrer_policy;
+        get
+    } else {
+        request.clone()
+    };
+    if rewrite_to_get {
+        next.headers.retain(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-encoding"
+                    | "content-language"
+                    | "content-location"
+                    | "content-md5"
+                    | "content-type"
+                    | "content-length"
+            )
+        });
+    }
+    if cross_origin {
+        next.headers.retain(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "range" | "if-range"
+            )
+        });
+    }
+    next
+}
+
+/// A redirect `Location` without a fragment inherits the
+/// current URL's fragment (RFC 9110 10.2.2 / fetch spec), so
+/// `page#section` -> 302 `/other` lands on `/other#section`.
+fn inherit_fragment(current_url: &str, next_url: &str) -> String {
+    let current = parse_absolute(current_url);
+    let next = parse_absolute(next_url);
+    match (current, next) {
+        (Some(current), Some(next)) if next.fragment.is_none() => match current.fragment {
+            Some(fragment) => format!("{next_url}#{fragment}"),
+            None => next_url.to_string(),
+        },
+        _ => next_url.to_string(),
+    }
+}
+
+/// Does this request carry credentials a cache must not replay
+/// around? Only `Authorization` counts for RFC 9111 section
+/// 3.5; cookies are the jar's business (Vary/no-store/private
+/// are the server's tools there, as in browsers).
+fn request_has_authorization(request: &HttpRequest) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
 /// Resolve `href` against `base`. Returns None for fragment-only
 /// links to the same document handled by caller? No: fragment
 /// links resolve to base+fragment so the UI can note them.
@@ -17151,6 +17245,148 @@ fn sanitized_custom_headers(headers: &[(String, String)]) -> Vec<(String, String
     out
 }
 
+/// Follow one redirect hop to `location` (raw header value or
+/// cached `Location`), applying every guard a network hop gets:
+/// resolution, HSTS upgrade before downgrade refusal, blocked
+/// schemes, private-address refusal, fragment inheritance,
+/// method rewriting and cross-origin credential stripping.
+/// Shared by network, fresh-cache, and 304-revalidated
+/// redirects so a cached 301 can never bypass a guard.
+#[allow(clippy::too_many_arguments)]
+fn follow_redirect(
+    current_url: &str,
+    status: u16,
+    location: &str,
+    redirects: usize,
+    proxy: Option<&Proxy>,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
+) -> FetchResult<Fetched> {
+    let next = resolve_url(current_url, location)
+        .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
+    // HSTS rewrite before downgrade/private refusal: a redirect
+    // to http on a pinned host goes to https, it is not a
+    // downgrade to refuse.
+    let next = hsts_upgraded_url(&next);
+    let next = inherit_fragment(current_url, &next);
+    if is_blocked_link(&next) {
+        return Err(FetchError::Unsupported(
+            "redirect to a blocked scheme was refused".into(),
+        ));
+    }
+    if let Some(refusal) = redirect_refusal(current_url, &next) {
+        return Err(FetchError::Unsupported(refusal));
+    }
+    let cross_origin = match (parse_absolute(current_url), parse_absolute(&next)) {
+        (Some(a), Some(b)) => !same_origin(&a, &b),
+        _ => true,
+    };
+    let next_request = redirect_next_request(status, request, cross_origin);
+    fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx)
+}
+
+/// Turn a cache entry (fresh, or refreshed by a 304) into this
+/// request's result, with the same semantics a network response
+/// would have: a stored redirect is followed (or refused /
+/// returned per redirect mode), and a stored non-2xx fails
+/// subresource/binary loads while documents render it.
+#[allow(clippy::too_many_arguments)]
+fn cached_entry_result(
+    url: &str,
+    entry: crate::netstate::CacheEntry,
+    redirects: usize,
+    proxy: Option<&Proxy>,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
+) -> FetchResult<Fetched> {
+    if is_redirect_status(entry.status) {
+        if let Some(location) = entry.header("location").map(|v| v.to_string()) {
+            match request.redirect {
+                RedirectMode::Error => {
+                    return Err(FetchError::Unsupported(format!(
+                        "redirect ({}) refused by redirect: error",
+                        entry.status
+                    )));
+                }
+                RedirectMode::Follow => {
+                    return follow_redirect(
+                        url,
+                        entry.status,
+                        &location,
+                        redirects,
+                        proxy,
+                        kind,
+                        request,
+                        ctx,
+                    );
+                }
+                RedirectMode::Manual => {}
+            }
+        }
+    }
+    if !(200..300).contains(&entry.status)
+        && kind != FetchKind::FetchApi
+        && kind != FetchKind::Document
+    {
+        return Err(FetchError::Http {
+            status: entry.status,
+            reason: status_text_for(entry.status).to_string(),
+        });
+    }
+    fetched_from_parts(
+        url,
+        entry.status,
+        "",
+        &entry.headers,
+        &entry.body,
+        kind,
+        true,
+    )
+}
+
+/// RFC 9111 4.4: a non-error response to an unsafe method
+/// invalidates the target URI, plus any same-origin
+/// `Location` / `Content-Location` URI in the response (the
+/// POST -> 303 -> /home shape must not serve a stale /home).
+fn invalidate_unsafe_response(url: &str, headers: &[(String, String)]) {
+    let mut state = lock_net();
+    state.cache.invalidate(url);
+    let Some(current) = parse_absolute(url) else {
+        return;
+    };
+    for name in ["location", "content-location"] {
+        if let Some(value) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+        {
+            if let Some(target) = resolve_url(url, value) {
+                if let Some(parsed) = parse_absolute(&target) {
+                    if same_origin(&current, &parsed) {
+                        state.cache.invalidate(&target);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Content-Encoding: gzip/deflate decoded by the own inflate
+/// (stacked encodings unwound in reverse order, output capped).
+fn decode_response_body(response: &HttpResponse) -> FetchResult<Vec<u8>> {
+    let mut body = response.body.clone();
+    if let Some(enc) = response.header("content-encoding") {
+        let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
+        for encoding in encodings.iter().rev() {
+            body = crate::gzip::decode_content_encoding(encoding, &body, MAX_DOWNLOAD_BYTES)
+                .map_err(FetchError::Unsupported)?;
+        }
+    }
+    Ok(body)
+}
+
 fn fetch_http_via_ctx(
     url: &str,
     redirects: usize,
@@ -17215,8 +17451,14 @@ fn fetch_http_via_ctx(
     // make a stored GET response the wrong answer. Ranged
     // GETs bypass too (Leap-19): a fresh full-body cache hit
     // is not a 206, and revalidation validators must not
-    // fight If-Range.
-    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() {
+    // fight If-Range. Authorized GETs bypass as well (RFC 9111
+    // 3.5): a stored response must not be replayed to a request
+    // carrying Authorization, and its validators must not be
+    // sent either. (This used to pass `false` for
+    // request_had_authorization at store time, caching
+    // authorized responses for later unauthenticated reuse.)
+    let authorized = request_has_authorization(request);
+    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() && !authorized {
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
@@ -17229,15 +17471,7 @@ fn fetch_http_via_ctx(
                         state.save_hsts();
                     }
                 }
-                return fetched_from_parts(
-                    url,
-                    entry.status,
-                    "",
-                    &entry.headers,
-                    &entry.body,
-                    kind,
-                    true,
-                );
+                return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
             }
             crate::netstate::CacheLookup::Stale(entry) => stale_entry = Some(entry),
             crate::netstate::CacheLookup::Miss => {}
@@ -17419,15 +17653,7 @@ fn fetch_http_via_ctx(
 
     if response.status == 304 && kind != FetchKind::FetchApi {
         if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
-            return fetched_from_parts(
-                url,
-                entry.status,
-                "",
-                &entry.headers,
-                &entry.body,
-                kind,
-                true,
-            );
+            return cached_entry_result(url, entry, redirects, proxy, kind, request, ctx);
         }
         return Err(FetchError::Http {
             status: 304,
@@ -17435,78 +17661,85 @@ fn fetch_http_via_ctx(
         });
     }
 
-    if matches!(response.status, 301 | 302 | 303 | 307 | 308)
-        && response.header("location").is_some()
-        && request.redirect == RedirectMode::Error
-    {
-        return Err(FetchError::Unsupported(format!(
-            "redirect ({}) refused by redirect: error",
-            response.status
-        )));
-    }
-    if matches!(response.status, 301 | 302 | 303 | 307 | 308)
-        && request.redirect == RedirectMode::Follow
-    {
-        if let Some(location) = response.header("location") {
-            let next = resolve_url(url, location)
-                .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
-            // HSTS rewrite before downgrade/private refusal:
-            // a redirect to http on a pinned host goes to
-            // https, it is not a downgrade to refuse.
-            let next = hsts_upgraded_url(&next);
-            if is_blocked_link(&next) {
-                return Err(FetchError::Unsupported(
-                    "redirect to a blocked scheme was refused".into(),
-                ));
-            }
-            if let Some(refusal) = redirect_refusal(url, &next) {
-                return Err(FetchError::Unsupported(refusal));
-            }
-            // Credentials never cross origins on a redirect:
-            // Authorization (and any proxy authorization a
-            // caller planted in custom headers) is stripped
-            // when scheme/host/port changes. Cookies are not
-            // carried either: the jar recomputes the Cookie
-            // header for the new target on the next hop, and
-            // Secure cookies are withheld from http targets
-            // (downgrade redirects are refused above anyway).
-            let cross_origin = match (parse_absolute(url), parse_absolute(&next)) {
-                (Some(a), Some(b)) => !same_origin(&a, &b),
-                _ => true,
-            };
-            // 303 always becomes GET; 301/302 turn POST into GET
-            // (browser behavior); 307/308 preserve method + body.
-            let mut next_request = if response.status == 303
-                || (matches!(response.status, 301 | 302) && !request.is_get_or_head())
-            {
-                // Body dropped; custom headers survive (content-*
-                // is forbidden in `headers`, so nothing stale).
-                let mut get = HttpRequest::get();
-                get.headers = request.headers.clone();
-                get.redirect = request.redirect;
-                get.origin = request.origin.clone();
-                get.credentials = request.credentials;
-                get.referrer_url = request.referrer_url.clone();
-                get.referrer_policy = request.referrer_policy;
-                get
-            } else {
-                request.clone()
-            };
-            if cross_origin {
-                next_request.headers.retain(|(name, _)| {
-                    !name.eq_ignore_ascii_case("authorization")
-                        && !name.eq_ignore_ascii_case("proxy-authorization")
-                        // Leap-19: a resume validator belongs to
-                        // the origin that issued it; dropping
-                        // Range/If-Range cross-origin makes the
-                        // target answer 200 and the download
-                        // verdict restarts instead of splicing.
-                        && !name.eq_ignore_ascii_case("range")
-                        && !name.eq_ignore_ascii_case("if-range")
-                });
-            }
-            return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
+    if is_redirect_status(response.status) && response.header("location").is_some() {
+        // A non-error unsafe-method response invalidates its
+        // target (and same-origin Location/Content-Location)
+        // even when the redirect is then followed -- the old
+        // code returned into the next hop before invalidation,
+        // so POST -> 303 never invalidated anything.
+        if !request.is_get_or_head() {
+            invalidate_unsafe_response(url, &response.headers);
         }
+        match request.redirect {
+            RedirectMode::Error => {
+                return Err(FetchError::Unsupported(format!(
+                    "redirect ({}) refused by redirect: error",
+                    response.status
+                )));
+            }
+            RedirectMode::Follow => {
+                // Permanent redirects are cacheable: store
+                // before following so the next navigation skips
+                // this hop entirely (netstate decides freshness;
+                // temporary 302/303/307 are refused there).
+                if request.is_get()
+                    && kind != FetchKind::FetchApi
+                    && !request.has_range()
+                    && crate::netstate::cacheable_status(response.status)
+                {
+                    if let Ok(decoded) = decode_response_body(&response) {
+                        if decoded.len() <= MAX_BODY_BYTES {
+                            lock_net().cache.store(
+                                url,
+                                response.status,
+                                &response.headers,
+                                &decoded,
+                                now,
+                                authorized,
+                            );
+                        }
+                    }
+                }
+                let location = response.header("location").unwrap_or_default().to_string();
+                return follow_redirect(
+                    url,
+                    response.status,
+                    &location,
+                    redirects,
+                    proxy,
+                    kind,
+                    request,
+                    ctx,
+                );
+            }
+            RedirectMode::Manual => {}
+        }
+    }
+    // Decode and cache/invalidate before the subresource
+    // non-2xx refusal: an explicitly-fresh 404 is cacheable
+    // even though this load fails, and the next load must
+    // reproduce the failure from cache (cached_entry_result).
+    let response_body = decode_response_body(&response)?;
+    if request.is_get()
+        && kind != FetchKind::FetchApi
+        && !request.has_range()
+        && crate::netstate::cacheable_status(response.status)
+        && response_body.len() <= MAX_BODY_BYTES
+    {
+        // Store the decoded body; netstate strips Set-Cookie and
+        // Content-Encoding so a cache hit never replays either.
+        lock_net().cache.store(
+            url,
+            response.status,
+            &response.headers,
+            &response_body,
+            now,
+            authorized,
+        );
+    } else if !request.is_get_or_head() && (200..400).contains(&response.status) {
+        // Non-error unsafe method invalidates the target URI
+        // (RFC 9111 4.4), including manual-redirect finals.
+        invalidate_unsafe_response(url, &response.headers);
     }
     // Subresource loads fail on non-2xx; fetch() resolves with
     // the response (ok=false), per spec. Document navigations
@@ -17522,38 +17755,6 @@ fn fetch_http_via_ctx(
             status: response.status,
             reason: response.reason.clone(),
         });
-    }
-    // Content-Encoding: gzip/deflate decoded by the own inflate
-    // (stacked encodings unwound in reverse order, output capped).
-    let mut response_body = response.body.clone();
-    if let Some(enc) = response.header("content-encoding") {
-        let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
-        for encoding in encodings.iter().rev() {
-            response_body =
-                crate::gzip::decode_content_encoding(encoding, &response_body, MAX_DOWNLOAD_BYTES)
-                    .map_err(FetchError::Unsupported)?;
-        }
-    }
-    if request.is_get()
-        && kind != FetchKind::FetchApi
-        && !request.has_range()
-        && response.status == 200
-        && response_body.len() <= MAX_BODY_BYTES
-    {
-        // Store the decoded body; netstate strips Set-Cookie and
-        // Content-Encoding so a cache hit never replays either.
-        lock_net().cache.store(
-            url,
-            response.status,
-            &response.headers,
-            &response_body,
-            now,
-            false,
-        );
-    } else if !request.is_get_or_head() && (200..300).contains(&response.status) {
-        // Successful unsafe method invalidates the target URI
-        // (RFC 9111 4.4).
-        lock_net().cache.invalidate(url);
     }
     fetched_from_parts(
         url,
@@ -18315,6 +18516,276 @@ mod tests {
         assert!(!fetched.truncated);
         assert!(fetched.body_truncated);
         assert_eq!(fetched.body.len(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn redirect_method_rewriting_matrix() {
+        let req = |method: &str| {
+            let mut r = HttpRequest::get();
+            r.method = method.into();
+            r.content_type = Some("text/plain".into());
+            r.body = b"payload".to_vec();
+            r.headers = vec![
+                ("Authorization".into(), "Bearer x".into()),
+                ("Content-Language".into(), "en".into()),
+                ("X-Custom".into(), "keep".into()),
+                ("Range".into(), "bytes=10-".into()),
+            ];
+            r
+        };
+        // 303: everything except HEAD becomes GET, body dropped.
+        for method in ["GET", "POST", "PUT", "DELETE"] {
+            let next = redirect_next_request(303, &req(method), false);
+            assert_eq!(next.method, "GET", "303 {method}");
+            assert!(next.body.is_empty() && next.content_type.is_none());
+            assert!(
+                !next
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-language")),
+                "entity header survived body drop"
+            );
+            assert!(next.headers.iter().any(|(k, _)| k == "X-Custom"));
+        }
+        assert_eq!(
+            redirect_next_request(303, &req("HEAD"), false).method,
+            "HEAD"
+        );
+        // 301/302: only POST becomes GET; other writes preserved.
+        for status in [301, 302] {
+            assert_eq!(
+                redirect_next_request(status, &req("POST"), false).method,
+                "GET"
+            );
+            for method in ["PUT", "PATCH", "DELETE", "HEAD", "GET"] {
+                let next = redirect_next_request(status, &req(method), false);
+                assert_eq!(next.method, method, "{status} {method}");
+                assert_eq!(next.body, b"payload", "{status} {method} body");
+            }
+        }
+        // 307/308: method and body always preserved.
+        for status in [307, 308] {
+            for method in ["POST", "PUT", "DELETE"] {
+                let next = redirect_next_request(status, &req(method), false);
+                assert_eq!(next.method, method);
+                assert_eq!(next.body, b"payload");
+            }
+        }
+        // Cross-origin strips credentials + range validators,
+        // keeps other custom headers; same-origin keeps all.
+        let cross = redirect_next_request(307, &req("POST"), true);
+        assert!(!cross.headers.iter().any(
+            |(k, _)| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("range")
+        ));
+        assert!(cross.headers.iter().any(|(k, _)| k == "X-Custom"));
+        let same = redirect_next_request(307, &req("POST"), false);
+        assert!(same
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+        // Fragment inheritance.
+        assert_eq!(
+            inherit_fragment("https://e.com/a#section", "https://e.com/b"),
+            "https://e.com/b#section"
+        );
+        assert_eq!(
+            inherit_fragment("https://e.com/a#section", "https://e.com/b#other"),
+            "https://e.com/b#other"
+        );
+        assert_eq!(
+            inherit_fragment("https://e.com/a", "https://e.com/b"),
+            "https://e.com/b"
+        );
+        assert!(is_redirect_status(308) && !is_redirect_status(300) && !is_redirect_status(304));
+        assert_eq!(MAX_REDIRECTS, 20);
+    }
+
+    /// One-shot local HTTP server: `handler(request) -> response`
+    /// for exactly `count` requests; returns captured requests.
+    fn serve_n(
+        count: usize,
+        handler: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let response = handler(&request);
+                seen.push(request);
+                let _ = stream.write_all(response.as_bytes());
+            }
+            seen
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn redirect_chain_beyond_five_and_loop_cap() {
+        // Eight-hop chain (SSO shape) succeeds under the cap of 20.
+        let (port, server) = serve_n(9, |request| {
+            let path = request.split_whitespace().nth(1).unwrap_or("/");
+            let hop: usize = path
+                .trim_start_matches("/hop")
+                .parse()
+                .unwrap_or(usize::MAX);
+            if hop < 8 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /hop{}\r\nContent-Length: 0\r\n\r\n",
+                    hop + 1
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ndone"
+                    .to_string()
+            }
+        });
+        let fetched = fetch(&format!("http://127.0.0.1:{port}/hop0")).unwrap();
+        assert_eq!(fetched.body, "done");
+        assert_eq!(server.join().unwrap().len(), 9);
+        // A true loop terminates at the cap with a named error.
+        let (port, server) = serve_n(MAX_REDIRECTS + 1, |_| {
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n".to_string()
+        });
+        let err = fetch(&format!("http://127.0.0.1:{port}/loop")).unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+        assert_eq!(server.join().unwrap().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn put_302_preserved_and_post_302_becomes_get_on_wire() {
+        for (method, expect_second) in [("PUT", "PUT /final"), ("POST", "GET /final")] {
+            let (port, server) = serve_n(2, |request| {
+                if request.contains("/start") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+                        .to_string()
+                }
+            });
+            let mut request = HttpRequest::post("text/plain", b"payload".to_vec());
+            request.method = method.into();
+            request
+                .headers
+                .push(("Content-Language".into(), "en".into()));
+            request.headers.push(("X-Custom".into(), "keep".into()));
+            let fetched = fetch_api(
+                &format!("http://127.0.0.1:{port}/start"),
+                &format!("http://127.0.0.1:{port}/"),
+                &request,
+            )
+            .unwrap();
+            assert_eq!(fetched.body, "ok");
+            let seen = server.join().unwrap();
+            let second = &seen[1];
+            assert!(second.starts_with(expect_second), "{method}: {second}");
+            assert!(second.contains("X-Custom: keep"), "{second}");
+            if method == "PUT" {
+                assert!(second.contains("payload"), "{second}");
+            } else {
+                assert!(!second.contains("payload"), "{second}");
+                assert!(
+                    !second.to_ascii_lowercase().contains("content-language"),
+                    "{second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_permanent_redirect_skips_network_and_inherits_fragment() {
+        let (port, server) = serve_n(2, |request| {
+            if request.contains("/old") {
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 0\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 12\r\n\r\n<h1>New</h1>"
+                    .to_string()
+            }
+        });
+        let first = fetch(&format!("http://127.0.0.1:{port}/old")).unwrap();
+        assert!(first.body.contains("New"));
+        // Second navigation: cached 301 followed from cache,
+        // cached /new served; the server sees no more requests
+        // (serve_n would block the join otherwise) and the
+        // fragment is inherited onto the final URL.
+        let second = fetch(&format!("http://127.0.0.1:{port}/old#section")).unwrap();
+        assert!(second.body.contains("New"));
+        assert!(second.from_cache);
+        assert!(
+            second.final_url.ends_with("/new#section"),
+            "{}",
+            second.final_url
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn authorized_get_neither_served_from_nor_stored_in_cache() {
+        let (port, server) = serve_n(2, |request| {
+            let body = if request.to_ascii_lowercase().contains("authorization") {
+                "private"
+            } else {
+                "public!"
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let url = format!("http://127.0.0.1:{port}/page");
+        assert_eq!(fetch(&url).unwrap().body, "public!");
+        // Authorized: must hit the network, not the fresh entry.
+        let mut request = HttpRequest::get();
+        request
+            .headers
+            .push(("Authorization".into(), "Bearer x".into()));
+        assert_eq!(fetch_request(&url, &request).unwrap().body, "private");
+        // And the authorized response must not have replaced the
+        // cached public one.
+        let third = fetch(&url).unwrap();
+        assert_eq!(third.body, "public!");
+        assert!(third.from_cache);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn post_303_invalidates_cached_target_and_location() {
+        // Prime /home in cache, POST /submit -> 303 /home, and
+        // the follow-up GET /home must refetch (server count),
+        // not serve the primed copy.
+        let (port, server) = serve_n(3, |request| {
+            if request.starts_with("POST /submit") {
+                "HTTP/1.1 303 See Other\r\nLocation: /home\r\nContent-Length: 0\r\n\r\n".to_string()
+            } else if request.contains("/submit") {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 4\r\n\r\nform"
+                    .to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Cache-Control: max-age=600\r\nContent-Length: 13\r\n\r\n<h1>Home</h1>"
+                    .to_string()
+            }
+        });
+        assert!(fetch(&format!("http://127.0.0.1:{port}/home"))
+            .unwrap()
+            .body
+            .contains("Home"));
+        let fetched = fetch_request(
+            &format!("http://127.0.0.1:{port}/submit"),
+            &HttpRequest::post("application/x-www-form-urlencoded", b"a=1".to_vec()),
+        )
+        .unwrap();
+        assert!(fetched.body.contains("Home"));
+        assert!(!fetched.from_cache, "stale /home served after POST 303");
+        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]
