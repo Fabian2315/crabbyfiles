@@ -51,9 +51,15 @@ Known gaps / not proven:
 - HTML mail renders as safe extracted text, never HTML; no
   remote content, links not actionable. Charsets beyond
   UTF-8/ASCII, ISO-8859-1/-2/-5/-7/-9/-15,
-  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32 (i.e.
-  multi-byte Shift_JIS/GB18030/EUC) fall back to lossy
-  UTF-8. Date labels are UTC.
+  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16/32, and the
+  multi-byte set landed 2026-12-22 (`src/charset_mb.rs`:
+  Shift_JIS/Windows-31J, EUC-JP, ISO-2022-JP, GBK/GB2312,
+  GB18030 incl. four-byte plane, Big5-HKSCS,
+  EUC-KR/Windows-949, ISO-2022-KR; decode-only, U+FFFD
+  one-byte resync on invalid sequences) fall back to lossy
+  UTF-8. Still owed: ISO-2022-CN, JIS X 0213 ISO-2022-JP
+  states, and real-provider CJK mailbox proof. Date labels
+  are UTC.
 - Attachments over 10 MiB are metadata-only locally with
   on-click part re-fetch (64 MiB cap); no file-picker dialog
   (attach by typed path).

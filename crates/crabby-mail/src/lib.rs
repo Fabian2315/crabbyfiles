@@ -54,6 +54,8 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub mod charset_mb;
+mod charset_mb_tables;
 pub mod protocol;
 pub mod sasl;
 pub use protocol::{
@@ -3663,10 +3665,12 @@ const KOI8_U_HIGH: [u16; 128] = [
 /// Decode bytes in a MIME charset to text. UTF-8, US-ASCII,
 /// ISO-8859-1/-2/-5/-7/-9/-15, Windows-1250/-1251/-1252,
 /// KOI8-R/-U, UTF-16LE/BE and UTF-32LE/BE (BOM or declared)
-/// are exact; anything else (e.g. Shift_JIS, GB18030, EUC-JP
-/// multi-byte encodings, which need full mapping tables this
-/// crate does not carry yet) falls back to lossy UTF-8
-/// rather than failing the whole message.
+/// are exact, as are the multi-byte encodings in
+/// [`charset_mb`] (Shift_JIS/Windows-31J, EUC-JP,
+/// ISO-2022-JP, GBK/GB2312, GB18030 incl. its four-byte
+/// plane, Big5-HKSCS, EUC-KR/Windows-949, ISO-2022-KR);
+/// anything else falls back to lossy UTF-8 rather than
+/// failing the whole message.
 pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
     // Normalize: strip quotes, RFC 2047 language tag
     // (`utf-8*en`), and common alias spellings.
@@ -3705,6 +3709,9 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
         "koi8" | "cskoi8r" => "koi8-r".to_string(),
         other => other.to_string(),
     };
+    if let Some(text) = charset_mb::decode_multi_byte(bytes, &cs) {
+        return text;
+    }
     match cs.as_str() {
         // A UTF-8 BOM is framing, not body text.
         "utf-8" => {
