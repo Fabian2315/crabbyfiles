@@ -467,10 +467,11 @@ pub struct Keyness {
     pub g2: f64,
 }
 
-fn count_map(text: &str, options: &ConcordanceOptions) -> (BTreeMap<String, usize>, usize) {
+fn count_map(text: &str, options: &ConcordanceOptions) -> (BTreeMap<String, usize>, usize, bool) {
     let stream = tokenize(text, options.case_fold);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut total = 0usize;
+    let mut truncated = stream.truncated;
     for token in &stream.tokens {
         if !keep(&token.word, options) {
             continue;
@@ -478,14 +479,18 @@ fn count_map(text: &str, options: &ConcordanceOptions) -> (BTreeMap<String, usiz
         total += 1;
         if counts.len() < MAX_VOCABULARY || counts.contains_key(&token.word) {
             *counts.entry(token.word.clone()).or_insert(0) += 1;
+        } else {
+            truncated = true;
         }
     }
-    (counts, total)
+    (counts, total, truncated)
 }
 
 /// Log-likelihood keyness of `target` against `reference`,
 /// ranked by |G²| descending, capped at `limit`. Words below
 /// `min_total` combined occurrences are skipped as noise.
+/// Empty when either side exceeds the token/vocabulary caps:
+/// counts past a cap would be fabricated, not measured.
 pub fn keyness(
     target: &str,
     reference: &str,
@@ -493,9 +498,12 @@ pub fn keyness(
     min_total: usize,
     limit: usize,
 ) -> Vec<Keyness> {
-    let (a_counts, a_total) = count_map(target, options);
-    let (b_counts, b_total) = count_map(reference, options);
-    if a_total == 0 || b_total == 0 {
+    let (a_counts, a_total, a_truncated) = count_map(target, options);
+    let (b_counts, b_total, b_truncated) = count_map(reference, options);
+    if a_total == 0 || b_total == 0 || a_truncated || b_truncated {
+        // A word dropped by the vocabulary/token caps would
+        // be reported with count 0 and an inflated G² as if
+        // exact (proof11); refuse whole instead.
         return Vec::new();
     }
     let mut words: Vec<&String> = a_counts.keys().chain(b_counts.keys()).collect();
@@ -720,5 +728,54 @@ mod tests {
         // Limit check ran after the push: limit 0 returned 1.
         assert!(kwic("the cat sat", "cat", 2, 0).is_empty());
         assert_eq!(kwic("the cat sat", "cat", 2, 1).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_keyness_refuses_truncated_vocabulary() {
+        // Reference vocabulary overflows the cap before 'zebra' arrives;
+        // reporting reference_count=0 for zebra would be fabricated.
+        let mut reference = String::new();
+        for i in 0..=MAX_VOCABULARY {
+            // distinct 4-letter words
+            let mut n = i;
+            let w: String = (0..4)
+                .map(|_| {
+                    let c = (b'a' + (n % 26) as u8) as char;
+                    n /= 26;
+                    c
+                })
+                .collect();
+            reference.push_str(&w);
+            reference.push(' ');
+        }
+        reference.push_str(&"zebra ".repeat(10));
+        let target = "zebra ".repeat(10);
+        let rows = keyness(
+            &target,
+            &reference,
+            &ConcordanceOptions {
+                exclude_stopwords: false,
+                ..ConcordanceOptions::default()
+            },
+            1,
+            10,
+        );
+        assert!(
+            rows.is_empty(),
+            "keyness over truncated vocabulary reported as exact: {rows:?}"
+        );
+        // Small inputs still rank.
+        let rows = keyness(
+            "apple apple banana",
+            "banana cherry",
+            &ConcordanceOptions::default(),
+            1,
+            10,
+        );
+        assert!(!rows.is_empty());
     }
 }

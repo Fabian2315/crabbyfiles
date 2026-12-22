@@ -298,13 +298,36 @@ pub fn histogram_diff(old_text: &str, new_text: &str) -> HistogramDiff {
     let mut ops = Vec::new();
     let mut stats = HistogramStats::default();
     if old_total > MAX_LINES || new_total > MAX_LINES {
-        // Over cap: honest coarse diff over the capped prefix is
-        // not valid, so report delete-all/insert-all counts via
-        // stats only and no ops. Callers check `ops.is_empty()`
-        // against line counts. (Editor files this size go
-        // through largefile policy first.)
-        stats.deleted = old_total;
-        stats.inserted = new_total;
+        // Over cap: no ops, but the common prefix/suffix is
+        // still exact and cheap to credit. Reporting
+        // delete-all/insert-all made near-identical texts
+        // score similarity 0.0 (proof11). Streaming line
+        // iterators keep this allocation-free.
+        fn line<'a>(l: &'a str) -> &'a str {
+            l.strip_suffix('\r').unwrap_or(l)
+        }
+        let mut prefix = 0usize;
+        for (a, b) in old_text.split('\n').zip(new_text.split('\n')) {
+            if line(a) != line(b) || prefix >= old_total.min(new_total) {
+                break;
+            }
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        let max_suffix = old_total.min(new_total).saturating_sub(prefix);
+        // Strip one trailing newline so rsplit does not yield
+        // the phantom final "" as a line.
+        let old_tail = old_text.strip_suffix('\n').unwrap_or(old_text);
+        let new_tail = new_text.strip_suffix('\n').unwrap_or(new_text);
+        for (a, b) in old_tail.rsplit('\n').zip(new_tail.rsplit('\n')) {
+            if suffix >= max_suffix || line(a) != line(b) {
+                break;
+            }
+            suffix += 1;
+        }
+        stats.equal = prefix + suffix;
+        stats.deleted = old_total - stats.equal;
+        stats.inserted = new_total - stats.equal;
         stats.coarse_regions = 1;
         return HistogramDiff {
             ops,
@@ -853,5 +876,25 @@ mod tests {
         assert!(!spans.is_empty());
         assert_eq!(spans.last().unwrap().old_end, old.len());
         assert_eq!(spans.last().unwrap().new_end, new.len());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_over_cap_similarity_not_zero_for_near_identical() {
+        let old = "x\n".repeat(MAX_LINES + 1);
+        let mut new = "x\n".repeat(MAX_LINES);
+        new.push_str("y\n");
+        let sim = similarity(&old, &new);
+        assert!(sim > 0.99, "near-identical over-cap similarity {sim}");
+        let d = histogram_diff(&old, &new);
+        assert_eq!(d.stats.equal, MAX_LINES, "common prefix not credited");
+        assert_eq!(d.stats.deleted, 1);
+        assert_eq!(d.stats.inserted, 1);
+        // Genuinely disjoint over-cap texts stay near zero.
+        let other = "z\n".repeat(MAX_LINES + 1);
+        assert!(similarity(&old, &other) < 0.01);
     }
 }

@@ -1463,8 +1463,18 @@ impl Format {
                             let mut j = i + 1;
                             let mut n: usize = 0;
                             while let Some(d) = chars.get(j).filter(|c| c.is_ascii_digit()) {
-                                n = n.saturating_mul(10) + (*d as usize - '0' as usize);
+                                // saturating_mul then plain `+`
+                                // overflowed (panic in debug) on
+                                // a long digit run (proof11).
+                                n = n
+                                    .saturating_mul(10)
+                                    .saturating_add(*d as usize - '0' as usize);
                                 j += 1;
+                            }
+                            if n > MAX_GROUPS {
+                                return invalid(format!(
+                                    "format group index {n} over {MAX_GROUPS}"
+                                ));
                             }
                             if !text.is_empty() {
                                 parts.push(FormatPart::Text(std::mem::take(&mut text)));
@@ -1610,8 +1620,13 @@ fn parse_braced_ref(
     let group = if chars.first().is_some_and(|c| c.is_ascii_digit()) {
         let mut n: usize = 0;
         while let Some(d) = chars.get(i).filter(|c| c.is_ascii_digit()) {
-            n = n.saturating_mul(10) + (*d as usize - '0' as usize);
+            n = n
+                .saturating_mul(10)
+                .saturating_add(*d as usize - '0' as usize);
             i += 1;
+        }
+        if n > MAX_GROUPS {
+            return invalid(format!("format group index {n} over {MAX_GROUPS}"));
         }
         GroupRef::Index(n)
     } else if chars
@@ -2092,5 +2107,22 @@ mod tests {
         let huge = "a".repeat(MAX_INPUT_CHARS * 4);
         assert!(re.apply(&huge, &format).is_err());
         assert!(re.apply("a", &format).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_format_group_index_overflow_refused_not_panic() {
+        let huge = format!("${}", "9".repeat(100));
+        assert!(
+            Format::parse(&huge, &[]).is_err(),
+            "huge group index accepted/panicked"
+        );
+        let huge = format!("${{{}}}", "9".repeat(100));
+        assert!(Format::parse(&huge, &[]).is_err());
+        assert!(Format::parse("$1", &[None, None]).is_ok());
+        assert!(Format::parse("${1:/upcase}", &[None, None]).is_ok());
     }
 }
