@@ -646,3 +646,19 @@ mod proof17_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_deeplink_ext_case_variant_does_not_cross_category() {
+        // Lowercase ext.notifications.* on Display is
+        // refused; the EXT. case variant landed the row on
+        // the wrong category.
+        assert!(
+            parse_settings_deeplink("settings://display/EXT.notifications.dnd").is_err(),
+            "EXT. row crossed category"
+        );
+    }
+}

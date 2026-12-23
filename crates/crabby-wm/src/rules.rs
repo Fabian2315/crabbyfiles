@@ -1219,3 +1219,42 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_disabled_rules_do_not_crowd_out_enabled_rule() {
+        // Truncation ran before filtering: 512 disabled junk
+        // rules silently dropped the enabled rule after them.
+        let mut rules: Vec<WindowRule> = (0..MAX_RULES)
+            .map(|i| {
+                let mut rule = WindowRule::new(&format!("junk{i}")).app(Pattern::exact("junk"));
+                rule.enabled = false;
+                rule
+            })
+            .collect();
+        rules.push(WindowRule::new("real").app(Pattern::exact("firefox")));
+        let set = RuleSet::new(rules);
+        let resolved = set.resolve("firefox", "title");
+        assert_eq!(resolved.matched_rules, vec!["real".to_string()]);
+    }
+
+    #[test]
+    fn proof19_forged_oversized_rules_vec_is_bounded_in_resolve() {
+        // `rules` is pub: pushing past MAX_RULES after
+        // construction made resolve scan/clone unboundedly.
+        let mut set = RuleSet::new(vec![WindowRule::new("real").app(Pattern::exact("firefox"))]);
+        for i in 0..(MAX_RULES + 100) {
+            set.rules
+                .push(WindowRule::new(&format!("junk{i}")).app(Pattern::exact("firefox")));
+        }
+        let resolved = set.resolve("firefox", "title");
+        assert!(
+            resolved.matched_rules.len() <= MAX_RULES,
+            "resolve matched {} rules past the cap",
+            resolved.matched_rules.len()
+        );
+    }
+}

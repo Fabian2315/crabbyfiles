@@ -7392,3 +7392,91 @@ mod tests {
         assert!(status.contains("10%"), "{status}");
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_parse_groups_empty_user_is_not_admin() {
+        // "".split(',') yields [""], which equalled an empty
+        // user and reported sudo membership.
+        let (groups, admin) = parse_groups("sudo:x:27:\n", "");
+        assert!(groups.is_empty() && !admin, "{groups:?} admin={admin}");
+        // Duplicate admin group lines unioned members.
+        let (_groups, admin) = parse_groups("sudo:x:27:mallory\nsudo:x:27:alice\n", "alice");
+        assert!(!admin, "duplicate sudo lines unioned");
+    }
+
+    #[test]
+    fn proof19_parse_passwd_garbage_gid_is_not_root_group() {
+        // Garbage gid defaulted to 0 (root group), extra
+        // fields and duplicate names were accepted.
+        let text = "eve:x:+1000:garbage:Eve:/home/eve:/bin/bash:extra\n\
+                    alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                    alice:x:1001:1001:Alice2:/home/alice2:/bin/bash\n";
+        let accounts = parse_passwd(text);
+        assert_eq!(accounts.len(), 1, "{accounts:?}");
+        assert_eq!(accounts[0].name, "alice");
+        assert_eq!(accounts[0].gid, 1000);
+    }
+
+    #[test]
+    fn proof19_parse_autostart_hidden_case_and_missing_fields() {
+        // Only exact lowercase true/false were recognised:
+        // Hidden=TRUE stayed enabled, and entries with no
+        // Type/Exec were listed as startable.
+        let entry = parse_autostart(
+            "[Desktop Entry]\nName=X\nType=Application\nExec=/bin/true\nHidden=TRUE\n",
+            "x.desktop",
+        );
+        assert!(
+            entry.map(|e| e.enabled) != Some(true),
+            "Hidden=TRUE shown enabled"
+        );
+        assert!(
+            parse_autostart("[Desktop Entry]\nName=X\n", "x.desktop").is_none(),
+            "missing Type/Exec accepted"
+        );
+    }
+
+    #[test]
+    fn proof19_parse_resolv_requires_keyword_and_ip() {
+        // strip_prefix without a word boundary or IP
+        // validation minted DNS servers from junk.
+        let servers = parse_resolv(
+            "nameserverXYZ\nnameserver 999.1.1.1\nnameserver 1.1.1.1 # evil\n\
+             nameserver 1.1.1.1\nnameserver 1.1.1.1\n",
+        );
+        assert_eq!(servers, vec!["1.1.1.1".to_string()]);
+    }
+
+    #[test]
+    fn proof19_parse_default_gateway_mask_and_metric() {
+        // Mask and metric were ignored: a /32 row and a
+        // high-metric first row won over the real default.
+        let header = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n";
+        let host_route = format!("{header}eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\tFFFFFFFF\n");
+        assert_eq!(parse_default_gateway(&host_route), None);
+        let two = format!(
+            "{header}eth0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n\
+             wlan0\t00000000\t0201A8C0\t0003\t0\t0\t0\t00000000\n"
+        );
+        assert_eq!(
+            parse_default_gateway(&two).as_deref(),
+            Some("192.168.1.2"),
+            "lowest metric must win"
+        );
+        let short = format!("{header}eth0\t00000000\t1\t0003\t0\t0\t0\t00000000\n");
+        assert_eq!(parse_default_gateway(&short), None);
+    }
+
+    #[test]
+    fn proof19_backlight_over_max_and_uptime_inf_refused() {
+        // Forged brightness > max clamped to 100%; an "inf"
+        // uptime saturated to u64::MAX seconds.
+        assert_eq!(backlight_pct(200, 100), None);
+        assert_eq!(parse_uptime("inf 0"), 0);
+        assert_eq!(parse_uptime("-5 0"), 0);
+    }
+}

@@ -2518,3 +2518,24 @@ mod proof18_tests {
         assert_eq!(session.progress(), Some(0.5));
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_list_names_valid_junk_does_not_crowd_out_player() {
+        // Valid-but-junk MPRIS names filled the MAX_NAMES
+        // scan cap in list order, crowding out the real
+        // player that sorts into the kept set.
+        let mut items: Vec<Value> = (0..600)
+            .map(|i| Value::String(format!("org.mpris.MediaPlayer2.junk{i:03}")))
+            .collect();
+        items.push(Value::String("org.mpris.MediaPlayer2.aaa-real".into()));
+        let names = player_names_from_list_names(&[Value::array("s", items)]);
+        assert!(
+            names.iter().any(|n| n == "org.mpris.MediaPlayer2.aaa-real"),
+            "real player crowded out: {names:?}"
+        );
+    }
+}

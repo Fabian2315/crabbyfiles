@@ -717,3 +717,21 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_bidi_format_char_in_blocked_category_rejected() {
+        // A bidi override in a blocked category passed
+        // validation and then never matched, so the stored
+        // restriction silently never fired.
+        let mut child = ChildProfile::new("Kid", AgeBand::Teen).unwrap();
+        child.blocked_categories = vec!["gambling\u{202e}".into()];
+        assert!(child.validate().is_err(), "bidi category validated");
+        child.blocked_categories = vec!["gambling".into()];
+        child.name = "Kid\u{200b}".into();
+        assert!(child.validate().is_err(), "zero-width name validated");
+    }
+}

@@ -2195,3 +2195,22 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_power_confirm_clock_backwards_or_overflow_refuses() {
+        // Confirming at a time before the request (clock
+        // stepped back) cannot prove freshness.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, 1_000_000);
+        assert_eq!(menu.confirm_at(500_000), None);
+        // A request near i64::MAX saturates the deadline to
+        // "never expires" instead of refusing.
+        let mut menu = PowerMenu::default();
+        menu.request_at(PowerAction::ShutDown, i64::MAX - 1);
+        assert_eq!(menu.confirm_at(i64::MAX), None);
+    }
+}

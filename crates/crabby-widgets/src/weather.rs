@@ -2056,3 +2056,19 @@ mod proof16_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_cache_key_long_locations_do_not_collide() {
+        // The key truncated at 160 chars: two different long
+        // locations sharing that prefix served each other's
+        // cached reading.
+        let prefix = "a".repeat(200);
+        let one = format!("{prefix} Berlin");
+        let two = format!("{prefix} Paris");
+        assert_ne!(cache_key(&one), cache_key(&two));
+    }
+}

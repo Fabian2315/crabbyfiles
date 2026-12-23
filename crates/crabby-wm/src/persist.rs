@@ -1421,3 +1421,32 @@ mod proof17_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_garbage_singleton_does_not_block_valid_one() {
+        // The singleton claim was taken before validity: a
+        // garbage policy line made the valid one a "duplicate
+        // repair" and focus policy silently stayed default.
+        let text = format!("{WM_SESSION_HEADER}\npolicy\tgarbage\npolicy\tfollows\nmru\t\nz\t\n");
+        let (wm, report) = deserialize_wm(&text);
+        assert_eq!(wm.focus_policy, FocusPolicy::FollowsMouse);
+        assert!(!report.is_clean(), "garbage line not counted");
+    }
+
+    #[test]
+    fn proof19_blank_lines_and_crlf_are_not_clean() {
+        // The serializer emits neither blank lines nor CRLF;
+        // both restored as "clean" repairs-free.
+        let text = serialize_wm(&Wm::new());
+        let with_blank = text.replacen('\n', "\n\n", 1);
+        let (_wm, report) = deserialize_wm(&with_blank);
+        assert!(!report.is_clean(), "blank lines restored clean");
+        let crlf = text.replace('\n', "\r\n");
+        let (_wm, report) = deserialize_wm(&crlf);
+        assert!(!report.is_clean(), "CRLF restored clean");
+    }
+}

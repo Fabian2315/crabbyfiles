@@ -1921,3 +1921,31 @@ mod proof17_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_battery_label_implausible_estimate_is_omitted() {
+        // A forged minutes_left far beyond a week (or zero
+        // while charging) is not an estimate to label.
+        let battery = Battery {
+            percent: 50,
+            charging: false,
+            plugged: false,
+            minutes_left: Some(100_000),
+            source: "test".into(),
+        };
+        let label = battery.label();
+        assert!(!label.contains("about"), "implausible estimate: {label}");
+        let battery = Battery {
+            minutes_left: Some(0),
+            charging: true,
+            plugged: true,
+            ..battery
+        };
+        let label = battery.label();
+        assert!(!label.contains("about"), "zero estimate: {label}");
+    }
+}

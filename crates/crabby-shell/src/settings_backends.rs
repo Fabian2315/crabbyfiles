@@ -2312,3 +2312,39 @@ mod proof15_tests {
         assert_ne!(st.wifi, Some(true), "hard-blocked wifi read as on: {st:?}");
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_upower_forged_percent_is_not_clamped() {
+        // 250% / inf / NaN percentages clamped or cast into
+        // plausible battery readings.
+        for pct in ["250%", "inf%", "-5%", "55%%"] {
+            let text = format!("model: BAT0\nstate: discharging\npercentage: {pct}\n");
+            assert!(
+                parse_upower(&text).map(|b| b.pct) != Some(Some(100)),
+                "forged percentage {pct} clamped to 100"
+            );
+            assert!(
+                parse_upower(&text).is_none() || parse_upower(&text).unwrap().pct.is_none(),
+                "forged percentage {pct} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn proof19_display_mode_nan_or_inf_rate_refused() {
+        // NaN <= 0 is false and inf > 0, so both passed the
+        // refresh-rate check into the xrandr plan.
+        let caps = Capabilities::default();
+        for rate in ["NaN", "inf", "1e9", "+60", "060"] {
+            assert!(
+                plan_display_mode(&caps, "HDMI-1", "1920x1080", Some(rate), None).is_err(),
+                "rate {rate} accepted"
+            );
+        }
+        assert!(plan_display_mode(&caps, "HDMI-1", "1920x1080", Some("59.94"), None).is_ok());
+    }
+}

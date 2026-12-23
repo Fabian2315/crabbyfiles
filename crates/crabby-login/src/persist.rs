@@ -851,3 +851,22 @@ mod proof15_tests {
         assert_eq!(same.last_user.as_deref(), Some("alice"));
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_remembered_values_padded_or_traversal_are_dropped() {
+        // Remembered identifiers are exact: a padded user, a
+        // path-shaped session id and a padded locale are not
+        // values the writer emits and must not be kept.
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\t alice \nsession\t../evil\nlocale\t de_DE.UTF-8\nkeyboard\tus\n",
+        );
+        assert_eq!(prefs.last_user, None);
+        assert_eq!(prefs.last_session, None);
+        assert_eq!(prefs.locale_code, None);
+        assert_eq!(prefs.keyboard_code.as_deref(), Some("us"));
+    }
+}

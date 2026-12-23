@@ -5013,3 +5013,47 @@ mod proof13_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_text_overlay_newline_cannot_smuggle_second_setting() {
+        // One stored override with an embedded newline
+        // appended a second key=value line, flipping a
+        // different setting than the row that was confirmed.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.input.zzz",
+            ConfigValue::String("1\nagent.enabled=true".into()),
+        );
+        assert!(
+            !build_input(&cfg).agent.enabled,
+            "newline override smuggled agent.enabled"
+        );
+        let overlaid = text_overlay(
+            "agent.enabled=false\n",
+            &[("zzz".into(), "1\nagent.enabled=true".into())],
+        );
+        assert!(
+            !overlaid.contains("zzz=1\nagent.enabled=true"),
+            "overlay kept injected line: {overlaid:?}"
+        );
+    }
+
+    #[test]
+    fn proof19_search_duplicate_tokens_do_not_crowd_out_real_token() {
+        // 16 copies of one token filled the token cap and
+        // the 17th (distinct, non-matching) token was
+        // dropped, breaking multi-token AND.
+        let all: Vec<(Category, Row)> = Category::ALL
+            .iter()
+            .flat_map(|cat| category_rows(*cat).into_iter().map(move |r| (*cat, r)))
+            .collect();
+        let query = format!("{}zzz-nope", "magnifier ".repeat(16));
+        assert!(search(&query, &all).is_empty(), "AND token crowded out");
+        let query = format!("{}magnifier", "magnifier ".repeat(16));
+        assert!(!search(&query, &all).is_empty(), "dupes broke search");
+    }
+}

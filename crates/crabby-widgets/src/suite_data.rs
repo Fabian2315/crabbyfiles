@@ -1461,3 +1461,20 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_notes_aux_records_are_validated() {
+        // Auxiliary records were accepted with any payload:
+        // a bad escape / duplicate notebook id hid in a file
+        // reported as a clean notes store.
+        let bad_escape = "crabby-notes-store\tv1\nbody\t1\tbad\\qescape\n";
+        assert!(parse_notes_store(bad_escape).is_err());
+        let dup_notebook = "crabby-notes-store\tv1\nnotebook\t1\t2563eb\tWork\n\
+                            notebook\t1\t2563eb\tHome\n";
+        assert!(parse_notes_store(dup_notebook).is_err());
+    }
+}

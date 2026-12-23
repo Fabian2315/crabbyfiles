@@ -875,3 +875,47 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use crate::model::{sample_sessions, LoginUser};
+
+    #[test]
+    fn proof19_diagnose_duplicate_beyond_tree_cap_is_reported() {
+        // Duplicate checks stopped at the tree cap, so a
+        // duplicate username past it diagnosed clean.
+        let mut users: Vec<LoginUser> = (0..600)
+            .map(|i| {
+                LoginUser::new(
+                    format!("user{i}"),
+                    format!("User {i}"),
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        users.push(LoginUser::new(
+            "user0",
+            "User Zero Again",
+            9999,
+            "/bin/bash",
+            "",
+            false,
+        ));
+        let controller =
+            GreeterController::new(users, sample_sessions(), "test".into(), "test".into());
+        let diags = diagnose(
+            &controller,
+            &LocalePicker::default(),
+            &PowerMenu::default(),
+            0,
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "duplicate-username"),
+            "duplicate past cap not reported: {diags:?}"
+        );
+    }
+}

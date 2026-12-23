@@ -1003,3 +1003,24 @@ mod proof18_tests {
         assert!(!label.contains("100%"), "battery label clamped: {label}");
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+
+    #[test]
+    fn proof19_forged_brightness_below_floor_is_unknown() {
+        // The brightness slider floors at 5; a directly
+        // constructed 0 is forged state, not a reading the
+        // agent may report as fact.
+        let mut agent = AgentApi::new(
+            QuickState::default(),
+            demo_registry(),
+            AgentPermissions::default(),
+        );
+        agent.state.brightness = 0;
+        let snap = agent.get_state().unwrap();
+        assert_eq!(snap.brightness, None, "below-floor brightness reported");
+    }
+}

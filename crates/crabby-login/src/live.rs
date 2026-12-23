@@ -1650,3 +1650,23 @@ mod proof18_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_session_env_bogus_locale_is_not_lang() {
+        // Character-class validation let "..." / "@" / "-x"
+        // through as a LANG value for the started session.
+        for bogus in ["...", "@", "-x", "a@b@c", "de_DE.UTF-8@euro@x"] {
+            let env = build_session_env(bogus, SessionKind::Wayland);
+            assert!(
+                !env.iter().any(|e| e.starts_with("LANG=")),
+                "bogus locale {bogus:?} became LANG: {env:?}"
+            );
+        }
+        let env = build_session_env("de_DE.UTF-8", SessionKind::Wayland);
+        assert!(env.iter().any(|e| e == "LANG=de_DE.UTF-8"), "{env:?}");
+    }
+}
