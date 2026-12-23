@@ -3737,3 +3737,33 @@ mod proof14_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_workspace_selector_canonical_index_only() {
+        // Signed/leading-zero spellings are ambiguous with a
+        // workspace actually named that; they must not be
+        // silently adopted as an enumeration index.
+        for spec in ["+1", "01", "00"] {
+            assert!(
+                WorkspaceSelector::parse(spec).is_err(),
+                "{spec:?} adopted as index"
+            );
+        }
+        assert_eq!(
+            WorkspaceSelector::parse("1").unwrap(),
+            WorkspaceSelector::Index(1)
+        );
+        assert_eq!(
+            WorkspaceSelector::parse("0").unwrap(),
+            WorkspaceSelector::Index(0)
+        );
+        assert_eq!(
+            WorkspaceSelector::parse("Code").unwrap(),
+            WorkspaceSelector::Name("Code".into())
+        );
+    }
+}

@@ -1446,6 +1446,19 @@ pub fn parse_forecast(
         ));
     }
     if current
+        .get("relative_humidity_2m")
+        .is_some_and(|v| !matches!(v, Json::Null))
+    {
+        // Humidity unit checked like wind (proof16): a
+        // fraction 0.85 read as percent is a fabricated 1%.
+        let humidity_unit = units.get("relative_humidity_2m").and_then(Json::as_str);
+        if humidity_unit != Some("%") {
+            return Err(format!(
+                "forecast humidity unit {humidity_unit:?} is not %; refusing to relabel it"
+            ));
+        }
+    }
+    if current
         .get("wind_speed_10m")
         .is_some_and(|v| !matches!(v, Json::Null))
     {
@@ -1877,7 +1890,7 @@ mod tests {
     use std::cell::Cell;
 
     const GEOCODE: &[u8] = br#"{"results":[{"id":5183975,"name":"Bethlehem","latitude":40.62593,"longitude":-75.37046,"admin1":"Pennsylvania","country":"United States","population":75781}],"generationtime_ms":0.5}"#;
-    const FORECAST: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","interval":900,"temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
+    const FORECAST: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","interval":900,"temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
 
     #[test]
     fn percent_encoding_and_paths() {
@@ -2451,7 +2464,9 @@ mod proof155_tests {
                 "{current}"
             );
         }
-        let ok = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C"},"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55}}"#;
+        // Humidity present, so its unit is declared "%"
+        // (proof16: undeclared humidity unit is refused).
+        let ok = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%"},"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55}}"#;
         assert!(parse_forecast(ok, "X", 1_797_678_000).is_ok());
     }
 }
@@ -2551,5 +2566,31 @@ mod proof14_tests {
         let payload: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","temperature_2m":4.2,"weather_code":2,"wind_speed_10m":12.5}}"#;
         assert!(parse_forecast(payload, "X", i64::MIN).is_err());
         assert!(parse_forecast(payload, "X", i64::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_humidity_fraction_unit_refused_not_read_as_percent() {
+        let fraction: &[u8] = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"fraction"},"current":{"time":"1970-01-01T00:10","temperature_2m":4,"weather_code":0,"relative_humidity_2m":0.85}}"#;
+        assert!(
+            parse_forecast(fraction, "X", 1000).is_err(),
+            "0.85 fraction read as 1 percent"
+        );
+        let percent: &[u8] = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","relative_humidity_2m":"%"},"current":{"time":"1970-01-01T00:10","temperature_2m":4,"weather_code":0,"relative_humidity_2m":85}}"#;
+        let r = parse_forecast(percent, "X", 1000).expect("percent humidity");
+        assert_eq!(r.humidity_percent, Some(85));
+    }
+
+    #[test]
+    fn proof16_sanitize_weather_text_strips_invisible_spoof_chars() {
+        assert_eq!(
+            sanitize_weather_text("Par\u{200b}is\u{e0041}\u{115f}", 80),
+            "Paris",
+            "invisible payload survived into place label"
+        );
     }
 }

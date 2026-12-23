@@ -52,6 +52,9 @@ fn esc(s: &str) -> String {
         .replace('\n', "%0A")
         .replace('\r', "%0D")
         .replace('=', "%3D")
+        // Comma joins the monitor fingerprint (proof16):
+        // an id containing one must not split into two.
+        .replace(',', "%2C")
 }
 
 fn unesc(s: &str) -> String {
@@ -59,6 +62,7 @@ fn unesc(s: &str) -> String {
         .replace("%0A", "\n")
         .replace("%0D", "\r")
         .replace("%3D", "=")
+        .replace("%2C", ",")
         .replace("%25", "%")
 }
 
@@ -728,7 +732,11 @@ impl DisplayRecallStore {
         for set in &self.sets {
             out.push_str(&format!(
                 "set\t{}\t{}\n",
-                esc(&set.monitors.join(",")),
+                set.monitors
+                    .iter()
+                    .map(|m| esc(m))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 esc(set.profile_id.as_deref().unwrap_or(""))
             ));
             for o in &set.overrides {
@@ -764,9 +772,11 @@ impl DisplayRecallStore {
             match parts.as_slice() {
                 ["set", monitors, profile] => {
                     flush(&mut store, &mut current);
-                    let ids: Vec<String> = unesc(monitors)
+                    // Split on separator commas first, then
+                    // unescape each id (proof16).
+                    let ids: Vec<String> = monitors
                         .split(',')
-                        .map(|s| s.to_string())
+                        .map(unesc)
                         .filter(|s| !s.is_empty())
                         .collect();
                     let profile = unesc(profile);
@@ -1043,5 +1053,36 @@ mod tests {
                 .map(String::as_str),
             Some("dark")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_display_recall_comma_monitor_id_round_trips() {
+        let mut store = DisplayRecallStore::new();
+        store
+            .remember(
+                &["DP-1,HDMI-1"],
+                None,
+                vec![MonitorOverride {
+                    monitor_id: "DP-1,HDMI-1".into(),
+                    scale_pct: Some(125),
+                    brightness_pct: None,
+                    night_light: None,
+                    primary: true,
+                }],
+            )
+            .unwrap();
+        let back = DisplayRecallStore::deserialize(&store.serialize());
+        assert_eq!(back.sets().len(), 1);
+        assert_eq!(
+            back.sets()[0].monitors,
+            vec!["DP-1,HDMI-1".to_string()],
+            "comma id split into two monitors"
+        );
+        assert_eq!(back.sets()[0].overrides.len(), 1, "override dropped");
     }
 }

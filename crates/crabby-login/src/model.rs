@@ -565,9 +565,11 @@ fn cycle(i: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
     }
-    // Normalise first: the picker fields are public, so a stale
-    // or forged index (up to usize::MAX) must not overflow.
-    let i = i % len;
+    // A forged/out-of-range index falls back to the default
+    // (as locale()/keyboard() do, proof14) and steps from
+    // there (proof16): modulo would silently adopt it as an
+    // unrelated real selection.
+    let i = if i >= len { 0 } else { i };
     if forward {
         (i + 1) % len
     } else {
@@ -675,7 +677,11 @@ impl SecureEntry {
             CredentialKind::Pin => c.is_ascii_digit(),
             // Parity with CredentialEntry/SecretAnswer: the
             // length mirror and the real buffer must accept
-            // exactly the same characters.
+            // exactly the same characters. The shared
+            // crabby_auth::is_format_spoof set is a superset
+            // of proof16's invisible-char list (soft hyphen,
+            // ALM, MVS, variation selectors, CGJ, Khmer
+            // inherent, tags), so this keeps both contracts.
             CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
         };
         if !ok || self.chars >= kind.max_len() {
@@ -2205,5 +2211,55 @@ mod proof14_tests {
                 "{lang:?} repaired into a locale"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_secure_entry_refuses_invisible_format_chars() {
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{e0061}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c) && e.char_len() == 0,
+                "invisible U+{:04X} accepted into secure entry",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_forged_picker_index_cycles_from_default_not_modulo() {
+        // locale()/keyboard() fall back to the default for a
+        // forged index (proof14); cycling must step from that
+        // default, not adopt the forged index modulo the list.
+        let mut p = LocalePicker {
+            locale: 7,
+            keyboard: usize::MAX,
+        };
+        p.cycle_locale(true);
+        assert_eq!(p.locale, 1, "forged locale index adopted modulo");
+        p.cycle_keyboard(true);
+        assert_eq!(p.keyboard, 1, "forged keyboard index adopted modulo");
+        let mut q = LocalePicker {
+            locale: 7,
+            keyboard: usize::MAX,
+        };
+        q.cycle_locale(false);
+        assert_eq!(
+            q.locale,
+            LOCALES.len() - 1,
+            "backward step not from default"
+        );
     }
 }

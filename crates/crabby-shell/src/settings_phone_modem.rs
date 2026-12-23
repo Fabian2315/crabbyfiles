@@ -329,6 +329,15 @@ impl PhoneModemSettings {
         if self.modems.iter().any(|m| m.name == modem.name) {
             return Err(PhoneModemError::DuplicateModem(modem.name));
         }
+        // One port is one modem (proof16): a second name on
+        // the same port is conflicting inventory.
+        if self
+            .modems
+            .iter()
+            .any(|m| m.port.eq_ignore_ascii_case(&modem.port))
+        {
+            return Err(PhoneModemError::DuplicateModem(modem.name));
+        }
         if self.modems.len() >= MAX_MODEMS {
             return Err(PhoneModemError::TooManyModems);
         }
@@ -359,7 +368,10 @@ impl PhoneModemSettings {
         }
         for (i, modem) in self.modems.iter().enumerate() {
             modem.validate()?;
-            if self.modems[..i].iter().any(|m| m.name == modem.name) {
+            if self.modems[..i]
+                .iter()
+                .any(|m| m.name == modem.name || m.port.eq_ignore_ascii_case(&modem.port))
+            {
                 return Err(PhoneModemError::DuplicateModem(modem.name.clone()));
             }
         }
@@ -699,6 +711,36 @@ mod proof11_tests {
         assert!(
             skipped >= 1,
             "duplicate current_location last-won uncounted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn modem(name: &str, port: &str) -> ModemDevice {
+        ModemDevice {
+            name: name.into(),
+            port: port.into(),
+            max_speed_bps: 0,
+            driver_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof16_same_port_cannot_be_two_modems() {
+        let mut s = PhoneModemSettings::default();
+        s.record_modem(modem("Modem A", "COM3")).unwrap();
+        assert!(
+            s.record_modem(modem("Modem B", "com3")).is_err(),
+            "same port recorded as second modem"
+        );
+        let mut forged = PhoneModemSettings::default();
+        forged.modems = vec![modem("Modem A", "COM3"), modem("Modem B", "com3")];
+        assert!(
+            forged.validate().is_err(),
+            "forged duplicate port validated"
         );
     }
 }

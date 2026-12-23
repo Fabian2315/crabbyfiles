@@ -412,6 +412,7 @@ impl EnvSet {
         }
         let mut set = EnvSet::default();
         let mut skipped = 0usize;
+        let mut seen: Vec<(Scope, String)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -424,7 +425,15 @@ impl EnvSet {
                 Some((scope, name.to_string(), unesc(value)))
             })();
             match parsed {
-                Some((scope, name, value)) if set.set(scope, &name, &value).is_ok() => {}
+                // First valid occurrence wins (proof16):
+                // a duplicate line must not silently
+                // replace the earlier value.
+                Some((scope, name, value))
+                    if !seen.contains(&(scope, name.clone()))
+                        && set.set(scope, &name, &value).is_ok() =>
+                {
+                    seen.push((scope, name));
+                }
                 _ => skipped += 1,
             }
         }
@@ -563,15 +572,22 @@ impl EnvSettings {
         let mut s = EnvSettings::default();
         let mut skipped = 0usize;
         let mut var_lines = Vec::new();
+        let (mut seen_expand, mut seen_system) = (false, false);
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("env.expand_preview", v)) => match parse_bool(v.trim()) {
-                    Some(b) => s.expand_preview = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_expand => {
+                        seen_expand = true;
+                        s.expand_preview = b;
+                    }
+                    _ => skipped += 1,
                 },
                 Some(("env.show_system", v)) => match parse_bool(v.trim()) {
-                    Some(b) => s.show_system = b,
-                    None => skipped += 1,
+                    Some(b) if !seen_system => {
+                        seen_system = true;
+                        s.show_system = b;
+                    }
+                    _ => skipped += 1,
                 },
                 _ => var_lines.push(line),
             }
@@ -1005,5 +1021,27 @@ mod proof7b_tests {
         let out = apply_env_host_with(&mock, OsKind::Linux, &s);
         assert_eq!(out.applied_legs, 1, "{}", out.message);
         assert!(out.message.contains("LD_PRELOAD"), "{}", out.message);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_env_text_duplicate_first_wins_and_counted() {
+        let parsed = EnvSet::from_text("user.PATH=/safe\nuser.PATH=/evil\n").unwrap();
+        assert_eq!(parsed.set.get("PATH"), Some("/safe"), "duplicate last-won");
+        assert_eq!(parsed.skipped, 1, "duplicate not counted");
+        let (s, skipped) = EnvSettings::from_text_counted(
+            "env.expand_preview=false\nenv.expand_preview=true\n\
+             env.show_system=false\nenv.show_system=true\n",
+        )
+        .unwrap();
+        assert!(
+            !s.expand_preview && !s.show_system,
+            "duplicate pref last-won"
+        );
+        assert_eq!(skipped, 2, "duplicate prefs not counted");
     }
 }

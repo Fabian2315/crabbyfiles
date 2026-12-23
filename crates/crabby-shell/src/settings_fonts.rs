@@ -193,7 +193,9 @@ impl FontInventory {
         let idx = self
             .faces
             .iter()
-            .position(|f| f.family == family && f.style == style)
+            .position(|f| {
+                f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style)
+            })
             .ok_or_else(|| FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
@@ -216,7 +218,7 @@ impl FontInventory {
         let face = self
             .faces
             .iter_mut()
-            .find(|f| f.family == family && f.style == style)
+            .find(|f| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style))
             .ok_or_else(|| FontsError::UnknownFace {
                 family: family.into(),
                 style: style.into(),
@@ -241,7 +243,10 @@ impl FontInventory {
     }
 
     pub fn faces_of(&self, family: &str) -> Vec<&FontFace> {
-        self.faces.iter().filter(|f| f.family == family).collect()
+        self.faces
+            .iter()
+            .filter(|f| f.family.eq_ignore_ascii_case(family))
+            .collect()
     }
 
     pub fn search(&self, query: &str) -> Vec<String> {
@@ -605,5 +610,33 @@ mod proof7_tests {
             FontInventory::check_install_file("My Font.OTF").unwrap(),
             FontFormat::OpenType
         );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn face(family: &str, style: &str) -> FontFace {
+        FontFace {
+            family: family.into(),
+            style: style.into(),
+            weight: 400,
+            format: FontFormat::TrueType,
+            source: FontSource::User,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn proof16_font_lookup_case_insensitive_like_install() {
+        let mut inv = FontInventory::default();
+        inv.install(face("Arial", "Regular")).unwrap();
+        assert_eq!(inv.faces_of("arial").len(), 1, "faces_of case-split");
+        inv.set_enabled("arial", "regular", false)
+            .expect("set_enabled case-split");
+        assert!(!inv.faces[0].enabled);
+        inv.remove("ARIAL", "REGULAR").expect("remove case-split");
+        assert!(inv.faces.is_empty());
     }
 }

@@ -669,15 +669,20 @@ impl TrayItem {
     /// tooltip, for overflow-flyout search. Empty query matches
     /// everything.
     pub fn matches_query(&self, query: &str) -> bool {
+        // A spoof-only query is not an empty query, and an
+        // overlong query must not prefix-match by truncation
+        // (proof16): both match nothing.
+        if query.chars().count() > 128 {
+            return false;
+        }
         let q: String = query
             .trim()
             .chars()
             .filter(|c| !is_format_spoof(*c))
-            .take(128)
             .collect::<String>()
             .to_lowercase();
         if q.is_empty() {
-            return true;
+            return query.trim().is_empty();
         }
         let contains = |field: &str| {
             field
@@ -831,27 +836,41 @@ impl TrayRegistry {
             .find(|i| i.service == service && i.path == path)
         {
             Some(i) => {
+                // Report only an actual change (proof16): a
+                // spoof-only title that sanitises to empty,
+                // or an all-None update, applied nothing and
+                // must not report success to the signal caller.
+                let mut changed = false;
                 if let Some(t) = title {
                     let t = sanitize_text(t, MAX_TITLE_CHARS);
-                    if !t.is_empty() {
+                    if !t.is_empty() && i.title != t {
                         i.title = t;
+                        changed = true;
                     }
                 }
                 if let Some(t) = tooltip {
-                    i.tooltip = sanitize_text(t, MAX_TOOLTIP_CHARS);
+                    let t = sanitize_text(t, MAX_TOOLTIP_CHARS);
+                    if i.tooltip != t {
+                        i.tooltip = t;
+                        changed = true;
+                    }
                 }
                 if let Some(n) = icon_name {
                     // Same validation as registration: a
                     // path-like icon name must not be stored
                     // (or spoof a themed glyph by substring).
                     let n = sanitize_text(n, MAX_ID_CHARS);
-                    i.icon_name = if valid_icon_name(&n) {
+                    let n = if valid_icon_name(&n) {
                         n
                     } else {
                         String::new()
                     };
+                    if i.icon_name != n {
+                        i.icon_name = n;
+                        changed = true;
+                    }
                 }
-                true
+                changed
             }
             None => false,
         }
@@ -1715,6 +1734,71 @@ mod proof7_tests {
             got.icon_name, "",
             "path-like icon stored via update_display"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn item() -> TrayItem {
+        TrayItem {
+            service: ":1.9".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "app".into(),
+            title: "App".into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: Vec::new(),
+            menu_items: Vec::new(),
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn proof16_update_display_vacuous_change_reports_false() {
+        let mut r = TrayRegistry::new();
+        r.register(item());
+        assert!(
+            !r.update_display(
+                ":1.9",
+                "/StatusNotifierItem",
+                Some("\u{202e}\u{200b}"),
+                None,
+                None
+            ),
+            "spoof-only title reported applied"
+        );
+        assert_eq!(r.get(":1.9", "/StatusNotifierItem").unwrap().title, "App");
+        assert!(
+            !r.update_display(":1.9", "/StatusNotifierItem", None, None, None),
+            "all-None update reported applied"
+        );
+        assert!(
+            r.update_display(":1.9", "/StatusNotifierItem", Some("New"), None, None),
+            "real title change refused"
+        );
+    }
+
+    #[test]
+    fn proof16_matches_query_spoof_only_and_overlong_never_match_all() {
+        let it = item();
+        assert!(it.matches_query(""), "empty query should match");
+        assert!(
+            !it.matches_query("\u{202e}\u{200b}"),
+            "spoof-only query matched everything"
+        );
+        let long = format!("app{}", "x".repeat(200));
+        assert!(!it.matches_query(&long), "truncated query prefix-matched");
     }
 }
 

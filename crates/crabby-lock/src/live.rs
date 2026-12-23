@@ -240,37 +240,45 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // (unresolvable) identity, not this user. The cap is
         // applied after sorting so filler rows cannot push
         // the current user out of the list.
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.contains('\r')
-            || line.chars().count() > 4096
-        {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Claim name and (canonical) uid independently, and
+        // claim them BEFORE the overlong/field-count/`\r`
+        // rejection (proof16 claim, main `\r` rejection):
+        // padding the GECOS past the line cap, splicing the
+        // field count, or CRLF-terminating the row must not
+        // bypass proof15's first-row claim, since NSS still
+        // resolves that first row; the row itself is never
+        // listed. A duplicate-name row still claims its uid
+        // and vice versa. A non-canonical uid/gid claims no
+        // uid: it is not the identity other passwd readers
+        // resolve and must not shadow the canonical row.
+        // A duplicate is only carried through validation
+        // below so a differing duplicate can poison both
+        // rows (main); it is never itself added.
+        let mut head = line.split(':');
+        let username = head.next().unwrap_or("");
+        let _passwd = head.next();
+        let canonical = match (
+            head.next().and_then(parse_canonical_id),
+            head.next().and_then(parse_canonical_id),
+        ) {
+            (Some(uid), Some(_gid)) => Some(uid),
+            _ => None,
+        };
+        let duplicate_name = !claimed_names.insert(username.to_string());
+        let duplicate_uid = match canonical {
+            Some(uid) => !claimed_uids.insert(uid),
+            None => false,
+        };
+        if line.contains('\r') || line.chars().count() > 4096 {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
         if f.len() != 7 {
             continue;
         }
-        // Claim the name before any filtering (proof8): a
-        // locked/nologin/system first row still shadows a
-        // later same-name login row. A duplicate is only
-        // carried through validation so a differing
-        // duplicate can poison both rows (main); it is
-        // never itself added below.
-        let duplicate_name = !claimed_names.insert(f[0].to_string());
-        // Claim the (canonical) uid independently too
-        // (proof15): a duplicate-name row still claims its
-        // uid, and a locked/nologin first row claims its uid
-        // so a later valid row under another name is not
-        // listed. A non-canonical uid/gid claims no uid: it
-        // is not the identity other passwd readers resolve
-        // and must not shadow the canonical row. A duplicate
-        // is carried through validation so a differing
-        // duplicate can still poison both rows (proof171).
-        let duplicate_uid = match (parse_canonical_id(f[2]), parse_canonical_id(f[3])) {
-            (Some(uid), Some(_gid)) => !claimed_uids.insert(uid),
-            _ => false,
-        };
         // Login parity: locked/passwordless rows and a non-clean
         // home are not sign-in targets, even for the current uid.
         if f[1].is_empty()
@@ -294,8 +302,7 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // No trim-canonicalisation: " alice :x:+1000:...:/bin/bash "
         // is a malformed row, not alice. Fields are exact, and
         // uid/gid must be canonical decimal spellings.
-        let username = f[0];
-        let (Some(uid), Some(_gid)) = (parse_canonical_id(f[2]), parse_canonical_id(f[3])) else {
+        let Some(uid) = canonical else {
             continue;
         };
         let shell = f[6];
@@ -398,13 +405,16 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     let mut claimed = false;
     for line in content.split('\n') {
         // Same row eligibility as parse_passwd_users (char cap
-        // only): an extra byte cap here hid a multibyte-padded
-        // alias row, making UID ambiguity order-dependent.
-        if line.chars().count() > 4096 || line.contains('\r') {
-            continue;
-        }
+        // only, main): an extra byte cap here hid a
+        // multibyte-padded alias row, making UID ambiguity
+        // order-dependent. An overlong or `\r` row is never
+        // resolved itself, but as the first canonical row
+        // for the uid it still claims it (proof16 claim,
+        // extended to main's `\r` rejection below).
+        let overlong = line.chars().count() > 4096;
+        let has_cr = line.contains('\r');
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() != 7
+        if f.len() < 4
             || parse_canonical_id(f[2]) != Some(uid)
             || parse_canonical_id(f[3]).is_none()
         {
@@ -412,6 +422,13 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         }
         if !claimed {
             claimed = true;
+            // An overlong, `\r`-bearing, or wrong-field-count
+            // first row still claims the uid (proof16): it is
+            // the row NSS resolves, so no later row may be
+            // resolved in its place.
+            if overlong || has_cr || f.len() != 7 {
+                return None;
+            }
             // The first canonical row for this uid is the
             // identity NSS resolves (proof15): if it is not
             // a login-ready identity (invalid name, non-clean
@@ -429,7 +446,18 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
                 return None;
             }
         }
-        if !f[1].is_empty()
+        // Ambiguity evidence must be a login-ready-shaped
+        // alias (main: unlocked field, absolute home; a
+        // locked/nologin alias after a valid first row does
+        // not create ambiguity, matching the list's
+        // poisoning rules) in a well-formed row (proof16:
+        // not overlong/`\r`, exactly seven fields; the
+        // field-count check also guards the f[5]/f[6]
+        // indexing below).
+        if !overlong
+            && !has_cr
+            && f.len() == 7
+            && !f[1].is_empty()
             && !f[1].starts_with('!')
             && !f[1].starts_with('*')
             && f[5].starts_with('/')
@@ -1586,9 +1614,10 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "Unknown title".into());
     let artist = match dict_get(metadata, "xesam:artist") {
+        // Filter before capping (proof16): junk artists
+        // must not crowd the real one out of the list.
         Some(Value::Array { items, .. }) => items
             .iter()
-            .take(16)
             .filter_map(|v| as_str(Some(v)))
             .filter(|a| !a.is_empty())
             .take(4)
@@ -3740,5 +3769,75 @@ mod proof15_tests {
                 "different-ts duplicate erased sensitivity: {rows:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof16b_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_overlong_first_passwd_row_still_claims_name_and_uid() {
+        // Padding the GECOS past the line cap must not bypass
+        // proof15's first-row claim: NSS still resolves the
+        // first row, so a later row for that name/uid is a
+        // different identity than the credential check uses.
+        let pad = "x".repeat(5000);
+        let by_uid = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd_users(&by_uid, Some(1000)).is_empty(),
+            "overlong locked first row let a later uid row list"
+        );
+        assert_eq!(username_for_uid(&by_uid, 1000), None);
+        let by_name = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             alice:x:1001:1001:Alice:/home/alice:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd_users(&by_name, Some(1001)).is_empty(),
+            "overlong first row let a later same-name row list"
+        );
+    }
+
+    #[test]
+    fn proof16_mpris_artist_junk_cannot_crowd_out_real_artist() {
+        fn dict(pairs: Vec<(&str, Value)>) -> Value {
+            Value::Array {
+                element: "{sv}".into(),
+                items: pairs
+                    .into_iter()
+                    .map(|(k, v)| {
+                        Value::DictEntry(
+                            Box::new(Value::String(k.into())),
+                            Box::new(Value::variant(v).unwrap()),
+                        )
+                    })
+                    .collect(),
+            }
+        }
+        let mut artists: Vec<Value> = (0..16).map(|_| Value::String(String::new())).collect();
+        artists.push(Value::String("Real Artist".into()));
+        let metadata = dict(vec![
+            ("xesam:title", Value::String("Song".into())),
+            (
+                "xesam:artist",
+                Value::Array {
+                    element: "s".into(),
+                    items: artists,
+                },
+            ),
+        ]);
+        let props = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("Metadata", metadata),
+        ])];
+        let m = extract_mpris(&props, Some("Player")).unwrap();
+        assert_eq!(
+            m.artist, "Real Artist",
+            "junk artists crowded out the real one"
+        );
     }
 }

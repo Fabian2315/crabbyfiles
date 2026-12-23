@@ -338,6 +338,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     let mut seen_notebooks: Vec<u64> = Vec::new();
     let mut seen_reminders: Vec<u64> = Vec::new();
     let mut seen_next_id = false;
+    let mut next_id: Option<u64> = None;
     let canon_u64 = |s: &str| -> Option<u64> {
         if s.is_empty()
             || !s.bytes().all(|b| b.is_ascii_digit())
@@ -509,6 +510,10 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 }
                 if kind == "next-id" {
                     seen_next_id = true;
+                    // Captured for the post-loop collision
+                    // check: next-id must exceed every live
+                    // note id, wherever it appears (proof16).
+                    next_id = id(f[0]);
                 }
                 if kind == "notebook" {
                     if let Some(v) = id(f[0]) {
@@ -528,6 +533,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 ))
             }
             None => {}
+        }
+    }
+    // next-id must not reissue a live note id (proof16).
+    if let Some(next) = next_id {
+        if seen_ids.iter().any(|id| *id >= next) {
+            return Err("notes store: next-id collides with a live note id".into());
         }
     }
     let active = rows.len();
@@ -915,6 +926,8 @@ pub fn parse_calendar_ics(
     let mut summary_seen = false;
     let mut status_seen = false;
     let mut rrule_seen = false;
+    let mut end: Option<(i64, bool)> = None;
+    let mut end_seen = false;
     // Subcomponent nesting inside a VEVENT (VALARM etc.):
     // nested fields are the subcomponent's, not the event's.
     let mut nested = 0usize;
@@ -934,6 +947,8 @@ pub fn parse_calendar_ics(
             summary_seen = false;
             status_seen = false;
             rrule_seen = false;
+            end = None;
+            end_seen = false;
             nested = 0;
             ambiguous = false;
             continue;
@@ -970,7 +985,12 @@ pub fn parse_calendar_ics(
                     // one-hour in-progress grace hid them by
                     // mid-morning. Ambiguous events stay excluded.
                     let grace = if all_day { 86_400 } else { 3600 };
-                    if start_unix >= now_unix.saturating_sub(grace) {
+                    // An event whose DTEND has passed (or
+                    // precedes its start) is over, however
+                    // recent its start (proof16).
+                    let ended = end
+                        .is_some_and(|(end_unix, _)| end_unix <= now_unix || end_unix < start_unix);
+                    if !ended && start_unix >= now_unix.saturating_sub(grace) {
                         upcoming.push(UpcomingEvent {
                             title: if title.is_empty() {
                                 "Untitled event".into()
@@ -1028,6 +1048,24 @@ pub fn parse_calendar_ics(
                     start = parse_dtstart(params, value, offset_min);
                 }
                 start_seen = true;
+            }
+            "DTEND" if !end_seen => {
+                end_seen = true;
+                end = parse_dtstart(params, value, offset_min);
+                if end.is_none() {
+                    // Present but unparseable end is
+                    // incoherent evidence: drop the event.
+                    // `ambiguous` too, so a later
+                    // STATUS:CONFIRMED cannot resurrect it
+                    // by clearing `cancelled`.
+                    cancelled = true;
+                    ambiguous = true;
+                }
+            }
+            // Duplicate DTEND is conflicting evidence.
+            "DTEND" => {
+                cancelled = true;
+                ambiguous = true;
             }
             "RRULE" => {
                 if rrule_seen {
@@ -1645,5 +1683,64 @@ mod proof15_tests {
             out.as_ref().map_or(true, |s| s.upcoming.is_empty()),
             "CONFIRMED-then-CANCELLED yielded a normal upcoming event: {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof16_ics_ended_or_invalid_dtend_not_upcoming() {
+        // Started 30 min ago (inside the in-progress grace)
+        // but already ended: not upcoming.
+        let ended = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Done\n\
+            DTSTART:20261215T213000Z\nDTEND:20261215T214500Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(ended, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "ended event upcoming: {out:?}");
+        // End before start is incoherent evidence: drop.
+        let invalid = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Bad\n\
+            DTSTART:20261220T120000Z\nDTEND:20261220T110000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(invalid, NOW, OFFSET).expect("calendar");
+        assert!(
+            out.upcoming.is_empty(),
+            "end-before-start upcoming: {out:?}"
+        );
+        // Duplicate DTEND is conflicting evidence: drop.
+        let dup = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Dup\n\
+            DTSTART:20261220T120000Z\nDTEND:20261220T130000Z\nDTEND:20261220T140000Z\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(dup, NOW, OFFSET).expect("calendar");
+        assert!(out.upcoming.is_empty(), "duplicate DTEND upcoming: {out:?}");
+        // A still-running event stays upcoming.
+        let running = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Live\n\
+            DTSTART:20261215T220000Z\nDTEND:20261215T233000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(running, NOW, OFFSET).expect("calendar");
+        assert_eq!(out.upcoming.len(), 1, "running event lost: {out:?}");
+    }
+
+    #[test]
+    fn proof16_notes_store_next_id_and_coherence_validated() {
+        let base = "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t100\t100\t\tTitle\n";
+        for extra in ["next-id\t1\n", "next-id\t0\n"] {
+            assert!(
+                parse_notes_store(&format!("{base}{extra}")).is_err(),
+                "{extra:?} reissues a live id but loaded clean"
+            );
+        }
+        assert!(parse_notes_store(&format!("{base}next-id\t2\n")).is_ok());
+        // Notebook 0, created after updated, bad tag escape.
+        for note in [
+            "note\t2\t0\t0\t0\t0\t100\t100\t\tT\n",
+            "note\t2\t-\t0\t0\t0\t200\t100\t\tT\n",
+            "note\t2\t-\t0\t0\t0\t100\t100\tbad\\qtag\tT\n",
+        ] {
+            assert!(
+                parse_notes_store(&format!("{base}{note}")).is_err(),
+                "{note:?} loaded clean"
+            );
+        }
     }
 }

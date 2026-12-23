@@ -215,6 +215,12 @@ impl StartPins {
     /// Drag one pinned app onto another: forms a folder at the
     /// target's grid position (or joins the target's folder).
     pub fn group(&mut self, dragged: &str, target: &str) -> Result<String, String> {
+        // Canonicalise like pin/is_pinned (proof16): a
+        // padded id must not end up both top-level and in
+        // a folder under its raw spelling.
+        let dragged_owned = clean_id(dragged).ok_or("invalid app id")?;
+        let target_owned = clean_id(target).ok_or("invalid app id")?;
+        let (dragged, target) = (dragged_owned.as_str(), target_owned.as_str());
         if dragged == target {
             return Err("cannot group an app with itself".into());
         }
@@ -272,6 +278,8 @@ impl StartPins {
     }
 
     pub fn add_to_folder(&mut self, app_id: &str, folder_id: &str) -> Result<(), String> {
+        let app_id_owned = clean_id(app_id).ok_or("invalid app id")?;
+        let app_id = app_id_owned.as_str();
         if !self.is_pinned(app_id) {
             return Err("app is not pinned".into());
         }
@@ -295,6 +303,8 @@ impl StartPins {
     /// after the folder cell. Dissolves the folder if it shrinks
     /// below two apps.
     pub fn remove_from_folder(&mut self, app_id: &str) -> Result<(), String> {
+        let app_id_owned = clean_id(app_id).ok_or("invalid app id")?;
+        let app_id = app_id_owned.as_str();
         let fi = self.folder_of(app_id).ok_or("app is not in a folder")?;
         self.folders[fi].app_ids.retain(|a| a != app_id);
         let key = format!("folder:{}", self.folders[fi].id);
@@ -1121,5 +1131,26 @@ mod proof7c_tests {
         let loaded = StartPins::load_from(&path);
         assert!(loaded.pins().is_empty(), "oversized file was parsed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_group_padded_id_canonical_single_place() {
+        let mut pins = StartPins::new();
+        pins.pin("files", "Files").unwrap();
+        pins.pin("mail", "Mail").unwrap();
+        pins.group(" files", "mail").unwrap();
+        let grid = pins.grid();
+        assert_eq!(grid.len(), 1, "padded id left a top-level cell: {grid:?}");
+        match &grid[0] {
+            GridCell::Folder(f) => {
+                assert_eq!(f.app_ids, vec!["mail".to_string(), "files".to_string()])
+            }
+            other => panic!("expected folder cell, got {other:?}"),
+        }
     }
 }

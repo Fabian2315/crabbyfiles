@@ -208,6 +208,11 @@ pub fn format_offset(offset_min: i32) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
+    // `date +%z` output ends with one newline (proof16:
+    // refusing it made SystemDate discovery unreachable).
+    // Exactly one trailing newline is stripped; other
+    // padding stays refused.
+    let s = s.strip_suffix('\n').unwrap_or(s);
     // Sign is mandatory (`date +%z` always emits one): an
     // unsigned value must not be guessed positive, and
     // negative zero is not an offset spelling.
@@ -429,6 +434,37 @@ mod proof10_tests {
         );
         assert_eq!(parse_offset_hhmm(" +0530 "), None);
         assert_eq!(parse_offset_hhmm("-0000"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_offset_hhmm_accepts_date_newline_only() {
+        // `date +%z` output ends with a newline; refusing it
+        // made SystemDate discovery unreachable and silently
+        // fell back to UTC.
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500\n"), Some(-300));
+        assert_eq!(parse_offset_hhmm("+0530\n\n"), None);
+        assert_eq!(parse_offset_hhmm("+0530 "), None);
+    }
+}
+
+#[cfg(test)]
+mod env_offset_tests {
+    use super::*;
+
+    #[test]
+    fn env_offset_secs_canonical_whole_minutes_only() {
+        assert_eq!(parse_env_offset_secs("19800"), Some(330));
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        assert_eq!(parse_env_offset_secs("0"), Some(0));
+        for bad in ["3599", "+3600", "03600", " 3600", "-0", "999999"] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?} accepted");
+        }
     }
 }
 

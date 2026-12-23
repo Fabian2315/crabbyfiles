@@ -180,26 +180,53 @@ fn fold_for_sensitivity(text: &str) -> String {
             // Modifier letters + accented vowels (proof14
             // lowercase, proof15 uppercase): they spell the
             // keyword visually in either case.
-            '\u{1d43}' | '\u{e0}'..='\u{e5}' | '\u{c0}'..='\u{c5}' => 'a',
+            // Macron/breve/ogonek/caron vowels spell the
+            // keyword too (proof16: pāssword, sēcret).
+            '\u{1d43}'
+            | '\u{e0}'..='\u{e5}'
+            | '\u{c0}'..='\u{c5}'
+            | '\u{100}'..='\u{105}'
+            | '\u{1ce}'
+            | '\u{1de}'
+            | '\u{1e1}' => 'a',
             '\u{1d47}' => 'b',
             '\u{1d9c}' | '\u{e7}' | '\u{c7}' => 'c',
             '\u{1d48}' | '\u{1d30}' => 'd',
-            '\u{1d49}' | '\u{e8}'..='\u{eb}' | '\u{c8}'..='\u{cb}' => 'e',
+            '\u{1d49}'
+            | '\u{e8}'..='\u{eb}'
+            | '\u{c8}'..='\u{cb}'
+            | '\u{112}'..='\u{11b}'
+            | '\u{1eb9}' => 'e',
             '\u{da0}' => 'f',
             '\u{1d4d}' => 'g',
             '\u{2b0}' => 'h',
-            '\u{2071}' | '\u{ec}'..='\u{ef}' | '\u{cc}'..='\u{cf}' => 'i',
+            '\u{2071}'
+            | '\u{ec}'..='\u{ef}'
+            | '\u{cc}'..='\u{cf}'
+            | '\u{12a}'..='\u{131}'
+            | '\u{1d0}' => 'i',
             '\u{2b2}' => 'j',
             '\u{1d4f}' => 'k',
             '\u{2e1}' => 'l',
             '\u{1d50}' => 'm',
             '\u{207f}' | '\u{f1}' | '\u{d1}' => 'n',
-            '\u{1d52}' | '\u{f2}'..='\u{f6}' | '\u{d2}'..='\u{d6}' => 'o',
+            '\u{1d52}'
+            | '\u{f2}'..='\u{f6}'
+            | '\u{d2}'..='\u{d6}'
+            | '\u{14c}'..='\u{151}'
+            | '\u{1d2}'
+            | '\u{f8}'
+            | '\u{d8}' => 'o',
             '\u{1d56}' => 'p',
             '\u{2b3}' | '\u{1d3f}' => 'r',
-            '\u{2e2}' => 's',
+            // Long s (proof16: paſſword) and caron/cedilla s.
+            '\u{2e2}' | '\u{17f}' | '\u{15e}'..='\u{161}' => 's',
             '\u{1d57}' => 't',
-            '\u{1d58}' | '\u{f9}'..='\u{fc}' | '\u{d9}'..='\u{dc}' => 'u',
+            '\u{1d58}'
+            | '\u{f9}'..='\u{fc}'
+            | '\u{d9}'..='\u{dc}'
+            | '\u{16a}'..='\u{173}'
+            | '\u{1d4}' => 'u',
             '\u{2b7}' => 'w',
             '\u{2e3}' => 'x',
             '\u{2b8}' | '\u{fd}' | '\u{ff}' | '\u{dd}' => 'y',
@@ -625,6 +652,11 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | '_'
                 | ','
                 | '|'
+                // Punctuation separators (proof16) group a
+                // digit code just as visibly as spaces.
+                | '\'' | '+' | '=' | '*' | '#' | '%' | '&' | '?'
+                | '~' | '^' | '`' | '\\' | '"' | '<' | '>'
+                | '[' | ']' | '{' | '}'
                 | '\u{a0}'
                 | '\u{b7}'
                 | '\u{2022}'
@@ -996,7 +1028,9 @@ impl NetworkStatus {
             NetworkKind::Offline => "Offline".into(),
             NetworkKind::AirplaneMode => "Airplane mode".into(),
         };
-        if self.vpn_active {
+        // A forged Offline/Airplane status must not claim a
+        // VPN (proof16): the claim needs a live link kind.
+        if self.vpn_active && matches!(self.kind, NetworkKind::Wifi | NetworkKind::Ethernet) {
             format!("{base} · VPN on")
         } else {
             base
@@ -1059,6 +1093,10 @@ impl SecureEntry {
             // Parity with login SecureEntry / CredentialEntry:
             // one shared format-spoof set, not a narrower
             // hand list a lock-only password could slip past.
+            // crabby_auth::is_format_spoof is a superset of
+            // proof16's invisible-char list (soft hyphen, ALM,
+            // MVS, variation selectors, CGJ, Khmer inherent,
+            // tags), so this keeps both contracts.
             CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
         };
         if !ok || self.chars >= kind.max_len() {
@@ -3220,5 +3258,74 @@ mod proof15_tests {
             .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
             .collect();
         assert!(missed.is_empty(), "not sensitive: {missed:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_forged_offline_status_never_claims_vpn() {
+        for kind in [NetworkKind::Offline, NetworkKind::AirplaneMode] {
+            let s = NetworkStatus {
+                kind,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: true,
+            };
+            assert!(
+                !s.label().contains("VPN"),
+                "forged {kind:?} status claimed VPN: {}",
+                s.label()
+            );
+        }
+        let wifi = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("Home".into()),
+            signal_bars: 3,
+            vpn_active: true,
+        };
+        assert!(wifi.label().contains("VPN on"), "real wifi VPN claim lost");
+    }
+
+    #[test]
+    fn proof16_sensitivity_macron_long_s_and_digit_separators() {
+        for title in [
+            "p\u{101}ssword: shown",
+            "s\u{113}cret note",
+            "pa\u{17f}\u{17f}word",
+        ] {
+            assert!(
+                notification_is_sensitive("Chat", title, "hello", ""),
+                "accented keyword spelling not sensitive: {title:?}"
+            );
+        }
+        for body in ["123'456", "123+456", "123=456", "123*456", "123#456"] {
+            assert!(
+                notification_is_sensitive("Chat", "hi", body, ""),
+                "separated digit code not sensitive: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_secure_entry_refuses_invisible_format_chars() {
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{e0061}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c) && e.char_len() == 0,
+                "invisible U+{:04X} accepted into secure entry",
+                c as u32
+            );
+        }
     }
 }

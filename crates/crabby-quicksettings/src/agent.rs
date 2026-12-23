@@ -946,6 +946,43 @@ mod proof14_tests {
 }
 
 #[cfg(test)]
+mod proof16_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+
+    #[test]
+    fn proof16_forged_percents_never_reported_raw() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms);
+        a.state.brightness = 255;
+        a.state.volume = 200;
+        a.state.battery = Some(crate::model::Battery {
+            percent: 250,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "test".into(),
+        });
+        let snap = a.get_state().unwrap();
+        assert!(
+            snap.brightness <= 100,
+            "brightness {} reported raw",
+            snap.brightness
+        );
+        assert!(snap.volume <= 100, "volume {} reported raw", snap.volume);
+        assert!(
+            snap.battery_percent.is_some_and(|p| p <= 100),
+            "battery {:?} reported raw",
+            snap.battery_percent
+        );
+    }
+}
+
+#[cfg(test)]
 mod proof82_tests {
     use super::*;
     #[test]

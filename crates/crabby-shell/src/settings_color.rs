@@ -272,17 +272,44 @@ impl ColorSettings {
         // The stored class must match the query: a display
         // assignment must not serve a printer query for the
         // same device id (class mismatch by the back door).
-        if let Some((_, _, file)) = self
+        // Re-validate at use (proof16): forged pub-field
+        // assignments/defaults bypass assign()'s checks, so
+        // the referenced profile must exist and match the
+        // class; conflicting duplicates are ambiguous and
+        // serve nothing.
+        let valid = |file: &str| {
+            self.profiles
+                .iter()
+                .any(|p| p.file == file && p.class == class)
+        };
+        let mut assigned: Vec<&str> = self
             .assignments
             .iter()
-            .find(|(d, c, _)| d == device && *c == class)
-        {
-            return Some(file);
+            .filter(|(d, c, _)| d == device && *c == class)
+            .map(|(_, _, f)| f.as_str())
+            .collect();
+        assigned.sort_unstable();
+        assigned.dedup();
+        if assigned.len() > 1 {
+            return None;
         }
-        self.class_defaults
+        if let Some(file) = assigned.first() {
+            if valid(file) {
+                return Some(file);
+            }
+        }
+        let mut defaults: Vec<&str> = self
+            .class_defaults
             .iter()
-            .find(|(c, _)| *c == class)
+            .filter(|(c, _)| *c == class)
             .map(|(_, f)| f.as_str())
+            .collect();
+        defaults.sort_unstable();
+        defaults.dedup();
+        if defaults.len() > 1 {
+            return None;
+        }
+        defaults.first().copied().filter(|f| valid(f))
     }
 
     pub fn to_text(&self) -> String {
@@ -556,5 +583,37 @@ mod proof7_tests {
         assert!(s
             .install(profile("SRGB.ICC", DeviceClass::Printer))
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_forged_assignment_and_default_revalidated_at_use() {
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "CMYK.icc".into(),
+            description: "CMYK".into(),
+            class: DeviceClass::Printer,
+        })
+        .unwrap();
+        // Forged pub-field state bypassing assign()'s checks.
+        s.assignments
+            .push(("Monitor 1".into(), DeviceClass::Display, "CMYK.icc".into()));
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "printer profile served for display"
+        );
+        s.assignments.clear();
+        s.class_defaults
+            .push((DeviceClass::Display, "missing.icc".into()));
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "missing default profile served"
+        );
     }
 }

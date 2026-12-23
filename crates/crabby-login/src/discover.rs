@@ -225,18 +225,20 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
     for line in content.split('\n') {
         // No trimming: passwd fields are exact, and a
         // whitespace-padded name/uid/gid/shell is a different
-        // (unresolvable) identity, not this user.
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.contains('\r')
-            || line.chars().count() > MAX_LINE_CHARS
-        {
+        // (unresolvable) identity, not this user. The cap is
+        // applied after sorting so filler rows cannot push a
+        // legitimate user out; input bytes bound the work.
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // Claims are taken from the head fields below, before
+        // the overlong/field-count/`\r` rejection (proof16
+        // claim, main `\r` rejection, mirroring crabby-lock):
+        // padding or CRLF-terminating the row must not bypass
+        // the first-row claim; the row itself is never listed.
+        let overlong = line.chars().count() > MAX_LINE_CHARS;
         let f: Vec<&str> = line.split(':').collect();
-        // Exactly seven fields: an extra colon means the shell
-        // field is not where this parser thinks it is.
-        if f.len() != 7 {
+        if f.len() < 4 {
             continue;
         }
         // Canonical fields only: trimming/sign/leading-zero
@@ -283,7 +285,14 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         if let Some(uid) = canonical {
             seen_uids.insert(uid);
         }
-        if name_shadowed || uid_shadowed {
+        // Exactly seven fields: an extra colon means the shell
+        // field is not where this parser thinks it is. The
+        // row still claimed its name/uid above, as does an
+        // overlong or `\r`-bearing row. A shadowed row (prior
+        // claim with no accepted signature) is refused; a
+        // duplicate of an accepted row falls through to the
+        // poisoning check below instead.
+        if overlong || line.contains('\r') || f.len() != 7 || name_shadowed || uid_shadowed {
             continue;
         }
         let Some(uid) = canonical else {
@@ -501,6 +510,10 @@ pub fn parse_desktop_session(
         if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // A non-empty, non-comment line without '=' is not a
+        // Desktop Entry line (proof16): skipping it let a
+        // malformed first `Hidden`/`Exec`/`Type` declaration
+        // hide behind a later valid duplicate.
         let Some((key, value)) = line.split_once('=') else {
             // A malformed in-entry line (`NoDisplay true`) must
             // not be skipped into a shown session.
@@ -544,6 +557,11 @@ pub fn parse_desktop_session(
                     || value
                         .chars()
                         .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+                    // Validate the command at discovery
+                    // (proof16): a wrapper/field-code-only/
+                    // manufactured-option Exec can never
+                    // start, so listing it is false-ready.
+                    || crate::live::parse_exec_argv(value).is_err()
                 {
                     return None;
                 }
@@ -629,10 +647,13 @@ fn desktop_session_is_hidden(content: &str) -> bool {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            // Malformed hide line masks rather than resurrecting
-            // a lower-priority copy.
+            // A malformed bare hide/restrict declaration
+            // still masks (proof16: bare `OnlyShowIn`/
+            // `NotShowIn` too; main: `NoDisplay true` form),
+            // rather than resurrecting the lower-priority
+            // copy.
             let word = line.split_whitespace().next().unwrap_or("");
-            if matches!(word, "NoDisplay" | "Hidden") {
+            if matches!(word, "NoDisplay" | "Hidden" | "OnlyShowIn" | "NotShowIn") {
                 return true;
             }
             continue;
@@ -1502,6 +1523,74 @@ mod proof15_tests {
         let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         assert!(ids.is_empty(), "restricted session resurrected: {ids:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    fn session(exec: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName=X\nExec={exec}\n")
+    }
+
+    #[test]
+    fn proof16_session_exec_validated_at_discovery() {
+        // A session that can never start (wrapper, field code
+        // only, manufactured option, unterminated quote) must
+        // not be listed as a sign-in target.
+        for exec in [
+            "env LD_PRELOAD=/tmp/x.so crabby-shell",
+            "sudo crabby-shell",
+            "%f",
+            "--force",
+            "\"unterminated",
+        ] {
+            assert!(
+                parse_desktop_session("x", &session(exec), SessionKind::Wayland, "test").is_none(),
+                "unstartable Exec listed: {exec:?}"
+            );
+        }
+        assert!(
+            parse_desktop_session("x", &session("crabby-shell"), SessionKind::Wayland, "test")
+                .is_some(),
+            "plain session lost"
+        );
+    }
+
+    #[test]
+    fn proof16_malformed_desktop_line_does_not_hide_singleton() {
+        for content in [
+            "[Desktop Entry]\nType=Application\nName=X\nHidden\nHidden=false\nExec=crabby-shell\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec\nExec=crabby-shell\n",
+            "[Desktop Entry]\nType\nType=Application\nName=X\nExec=crabby-shell\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", content, SessionKind::Wayland, "test").is_none(),
+                "malformed singleton line bypassed duplicate refusal: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof16_overlong_first_passwd_row_still_claims_name_and_uid() {
+        let pad = "x".repeat(5000);
+        let by_uid = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd(&by_uid).is_empty(),
+            "overlong locked first row let a later uid row list"
+        );
+        let by_name = format!(
+            "alice:!:1000:1000:{pad}:/home/alice:/usr/sbin/nologin\n\
+             alice:x:1001:1001:Alice:/home/alice:/bin/bash\n"
+        );
+        assert!(
+            parse_passwd(&by_name).is_empty(),
+            "overlong first row let a later same-name row list"
+        );
     }
 }
 

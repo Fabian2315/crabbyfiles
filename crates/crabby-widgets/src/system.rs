@@ -515,6 +515,8 @@ pub fn parse_battery(
         return None;
     }
     // No clamping: 250% / -5% is a broken source, not 100/0.
+    // (Supersedes proof16's 101..=110 clamp: main's later
+    // contract refuses 101 outright.)
     let percent = canonical_u64(sysfs_value(capacity_text)).filter(|v| *v <= 100)? as u8;
     // Exact sysfs status vocabulary (same set crabby-lock
     // accepts); padded/lowercase/invented statuses are a
@@ -524,6 +526,19 @@ pub fn parse_battery(
         status,
         "Charging" | "Discharging" | "Full" | "Not charging" | "Unknown"
     ) {
+        return None;
+    }
+    // Name is a sysfs entry name (proof16): path/bidi/space
+    // payloads must not reach UI/source labels, and "Full"
+    // at 0% is incoherent (mirroring quicksettings probe).
+    if name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    if percent == 0 && status == "Full" {
         return None;
     }
     Some(BatteryInfo {
@@ -1188,5 +1203,23 @@ mod proof14_tests {
     #[test]
     fn proof14_loadavg_pid_beyond_u32_refused() {
         assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4294967296"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof16_tests {
+    use super::*;
+
+    #[test]
+    fn proof16_battery_full_at_zero_and_spoof_name_refused() {
+        assert!(
+            parse_battery("BAT0", "Battery", "0", "Full").is_none(),
+            "Full at 0% accepted"
+        );
+        assert!(
+            parse_battery("../BAT\u{202e}0", "Battery", "50", "Discharging").is_none(),
+            "path/bidi battery name accepted"
+        );
+        assert!(parse_battery("BAT0", "Battery", "50", "Full").is_some());
     }
 }
