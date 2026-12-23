@@ -222,7 +222,14 @@ mod tests {
             ..base
         };
         assert_eq!(next_prayer(&exhausted, Some(&bad_tomorrow), 800.0), None);
-        let (prayer, until, tomorrow) = next_prayer(&exhausted, Some(&base), 800.0).unwrap();
+        // Proof 21: the stand-in must actually be
+        // tomorrow, not today relabelled.
+        let real_tomorrow = PrayerTimes {
+            date: CivilDate::new(2026, 1, 2).unwrap(),
+            ..base
+        };
+        let (prayer, until, tomorrow) =
+            next_prayer(&exhausted, Some(&real_tomorrow), 800.0).unwrap();
         assert_eq!(prayer, Prayer::Fajr);
         assert!(tomorrow && (0.0..1440.0).contains(&until));
     }

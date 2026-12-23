@@ -72,8 +72,10 @@ mod tests {
                 total_ms: 5,
             },
         ];
-        assert_eq!(api.lap_insights().unwrap(), None);
-        assert_eq!(api.lap_analytics().unwrap(), None);
+        // Proof 21: refusal is an Err, not Ok(None)
+        // (which reads as "no laps yet").
+        assert!(api.lap_insights().is_err());
+        assert!(api.lap_analytics().is_err());
     }
 
     #[test]

@@ -45,6 +45,42 @@ fn valid_geo(lat_deg: f64, lon_deg: f64, offset_min: i32) -> bool {
         && (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
 }
 
+/// Bidi/zero-width/tag format characters that must not
+/// ride in names/abbreviations readers present as fact
+/// (mirror of the persist/agent label sets, proof 21).
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 fn wrap_min(minutes: f64) -> f64 {
     let wrapped = minutes.rem_euclid(1440.0);
     // A tiny negative input rounds up to exactly 1440.0;
@@ -438,6 +474,15 @@ pub fn prayer_times_at(
     {
         return None;
     }
+    // A supplied Isha interval override that is nonsense
+    // was silently ignored in favour of the method
+    // default, answering a different convention than the
+    // caller asked for (proof 21).
+    if let Some(v) = options.isha_interval_override_min {
+        if !v.is_finite() || !(0.0..=360.0).contains(&v) {
+            return None;
+        }
+    }
     let dep = |angle: f64| sun_depression_times_at(lat_deg, lon_deg, date, offset_min, angle);
     let rise_set = dep(0.833);
     let (sunrise, sunset) = match rise_set {
@@ -455,10 +500,7 @@ pub fn prayer_times_at(
     let mut isha = match isha_rule {
         TwilightRule::Angle(a) => dep(a).map(|p| p.1),
         TwilightRule::MinutesAfterMaghrib(m) => {
-            let interval = options
-                .isha_interval_override_min
-                .filter(|v| v.is_finite() && (0.0..=360.0).contains(v))
-                .unwrap_or(m);
+            let interval = options.isha_interval_override_min.unwrap_or(m);
             maghrib.map(|mg| wrap_min(mg + interval))
         }
     };
@@ -576,7 +618,10 @@ pub fn next_prayer(
         return Some((prayer, at - now, at >= 1440.0));
     }
     let tomorrow = tomorrow?;
-    if !tomorrow.is_valid() {
+    // The stand-in must actually be tomorrow: a same-day
+    // or far-future date's Fajr is not tomorrow's Fajr
+    // (proof 21).
+    if !tomorrow.is_valid() || today.date.add_days(1) != Some(tomorrow.date) {
         return None;
     }
     let fajr = tomorrow.fajr_min?;
@@ -1071,6 +1116,15 @@ impl ZoneHistory {
         if zone.len() > 4 * 128 || zone.chars().count() > 128 {
             return Err("zone name too long".into());
         }
+        // An empty/padded/control/format-carrying zone name
+        // is not a zone any catalogue would name; readers
+        // presented it as fact (proof 21).
+        if zone.is_empty()
+            || zone.trim() != zone
+            || zone.chars().any(|c| c.is_control() || is_format_char(c))
+        {
+            return Err("zone name invalid".into());
+        }
         if eras.is_empty() || eras.len() > MAX_ZONE_ERAS {
             return Err("era count out of bounds".into());
         }
@@ -1081,7 +1135,11 @@ impl ZoneHistory {
             if era.abbrev.is_empty()
                 || era.abbrev.len() > 4 * MAX_ABBREV_CHARS
                 || era.abbrev.chars().count() > MAX_ABBREV_CHARS
-                || era.abbrev.chars().any(|c| c.is_control())
+                || era.abbrev.trim() != era.abbrev
+                || era
+                    .abbrev
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
             {
                 return Err("era abbreviation invalid".into());
             }
@@ -1333,6 +1391,27 @@ pub fn roster_spans(roster: &[RosterDay]) -> Vec<ShiftSpan> {
     if roster.len() > MAX_ROSTER_SHIFTS {
         return Vec::new();
     }
+    // Forged days (invalid date, shift outside the
+    // expand_roster bounds, duplicate/out-of-order dates)
+    // spanned into absolute minutes readers trusted
+    // (proof 21). Refuse the whole roster, like the
+    // oversized case.
+    let mut prev_days: Option<i64> = None;
+    for day in roster {
+        if !day.date.is_valid() {
+            return Vec::new();
+        }
+        let days = day.date.to_days();
+        if prev_days.is_some_and(|prev| days <= prev) {
+            return Vec::new();
+        }
+        prev_days = Some(days);
+        if let Some((start, end)) = day.shift_min {
+            if start >= 1440 || end <= start || end > start + 24 * 60 {
+                return Vec::new();
+            }
+        }
+    }
     roster
         .iter()
         .filter_map(|day| {
@@ -1458,10 +1537,16 @@ pub fn evaluate_roster(shifts: &[ShiftSpan], rules: &FatigueRules) -> Option<Ros
     if shifts.len() > MAX_ROSTER_SHIFTS {
         return None;
     }
-    if rules.max_shift_min <= 0
-        || rules.min_rest_min < 0
-        || rules.max_weekly_min <= 0
+    // Rules are bounded to what a week can contain: a
+    // zero/huge cap fabricated violations (or hid every
+    // one) under a compliant-looking report (proof 21).
+    if !(1..=48 * 60).contains(&rules.max_shift_min)
+        || !(0..=7 * 24 * 60).contains(&rules.min_rest_min)
+        || !(1..=7 * 24 * 60).contains(&rules.max_weekly_min)
         || rules.quick_return_min < rules.min_rest_min
+        || rules.quick_return_min > 7 * 24 * 60
+        || !(1..=366).contains(&rules.max_consecutive_days)
+        || !(1..=366).contains(&rules.max_consecutive_nights)
     {
         return None;
     }
@@ -1648,7 +1733,11 @@ pub enum Rotation {
 }
 
 pub fn rotation_direction(starts_min_of_day: &[u32]) -> Option<Rotation> {
-    if starts_min_of_day.len() > MAX_ROSTER_SHIFTS || starts_min_of_day.iter().any(|&s| s >= 1440) {
+    // No starts at all is not a fixed rotation (proof 21).
+    if starts_min_of_day.is_empty()
+        || starts_min_of_day.len() > MAX_ROSTER_SHIFTS
+        || starts_min_of_day.iter().any(|&s| s >= 1440)
+    {
         return None;
     }
     let mut forward = 0usize;
@@ -1729,6 +1818,17 @@ pub fn roster_fairness(workers: &[Vec<ShiftSpan>], epoch_weekday: u32) -> Option
     for shifts in workers {
         if shifts.len() > MAX_ROSTER_SHIFTS {
             return None;
+        }
+        // Overlapping shifts double-counted the worker's
+        // minutes in the spread (proof 21).
+        let mut sorted: Vec<ShiftSpan> = shifts.clone();
+        sorted.sort_by_key(|s| (s.start_min, s.end_min));
+        let mut latest_end: Option<i64> = None;
+        for shift in &sorted {
+            if latest_end.is_some_and(|end| shift.start_min < end) {
+                return None;
+            }
+            latest_end = Some(latest_end.map_or(shift.end_min, |e: i64| e.max(shift.end_min)));
         }
         let mut load = WorkerLoad {
             total_min: 0,
@@ -2168,10 +2268,14 @@ impl PlannedEvent {
         start_unix: Option<i64>,
     ) -> Result<PlannedEvent, String> {
         let name = name.into();
-        if name.trim().is_empty() || name.chars().count() > MAX_EVENT_NAME_CHARS {
+        if name.trim().is_empty()
+            || name.trim() != name
+            || name.len() > 4 * MAX_EVENT_NAME_CHARS
+            || name.chars().count() > MAX_EVENT_NAME_CHARS
+        {
             return Err("event name empty or too long".into());
         }
-        if name.chars().any(|c| c.is_control()) {
+        if name.chars().any(|c| c.is_control() || is_format_char(c)) {
             return Err("event name has control characters".into());
         }
         if let Some(start) = start_unix {
@@ -2186,6 +2290,26 @@ impl PlannedEvent {
         })
     }
 
+    /// Whether the (public) fields form an event readers
+    /// can trust: the same name/start rules
+    /// [`PlannedEvent::new`] enforces. Hand-built values
+    /// that fail yield `None`/empty/`Err` from every
+    /// reader instead of checkpoints for a nameless event
+    /// whose preparation starts after it ends (proof 21).
+    pub fn is_valid(&self) -> bool {
+        !self.name.trim().is_empty()
+            && self.name.trim() == self.name
+            && self.name.len() <= 4 * MAX_EVENT_NAME_CHARS
+            && self.name.chars().count() <= MAX_EVENT_NAME_CHARS
+            && !self
+                .name
+                .chars()
+                .any(|c| c.is_control() || is_format_char(c))
+            && self
+                .start_unix
+                .is_none_or(|start| start <= self.target_unix)
+    }
+
     /// Seconds until the event (negative once past).
     pub fn seconds_until(&self, now_unix: i64) -> i64 {
         self.target_unix.saturating_sub(now_unix)
@@ -2194,6 +2318,9 @@ impl PlannedEvent {
     /// Fraction of the preparation window elapsed at `now`
     /// (0..1, clamped); `None` without a start.
     pub fn elapsed_fraction(&self, now_unix: i64) -> Option<f64> {
+        if !self.is_valid() {
+            return None;
+        }
         let start = self.start_unix?;
         let span = self.target_unix.saturating_sub(start);
         if span <= 0 {
@@ -2243,7 +2370,7 @@ pub fn checkpoint_schedule(
     now_unix: i64,
     future_only: bool,
 ) -> Vec<Checkpoint> {
-    if offsets_secs.len() > MAX_CHECKPOINTS {
+    if offsets_secs.len() > MAX_CHECKPOINTS || !event.is_valid() {
         return Vec::new();
     }
     let mut offsets: Vec<i64> = offsets_secs
@@ -2270,6 +2397,9 @@ pub fn checkpoint_schedule(
 /// (e.g. 0.25/0.5/0.75/0.9 elapsed): "quarter-way" reviews
 /// rather than fixed T-minus reminders. Needs a start.
 pub fn fraction_checkpoints(event: &PlannedEvent, fractions: &[f64]) -> Vec<Checkpoint> {
+    if !event.is_valid() {
+        return Vec::new();
+    }
     let Some(start) = event.start_unix else {
         return Vec::new();
     };
@@ -2334,6 +2464,9 @@ pub fn schedule_event_tasks(
     if tasks.len() > MAX_EVENT_TASKS {
         return Err("too many tasks".into());
     }
+    if !event.is_valid() {
+        return Err("event is invalid".into());
+    }
     let mut out = Vec::with_capacity(tasks.len());
     for task in tasks {
         if task.name.trim().is_empty()
@@ -2378,6 +2511,28 @@ pub struct EventReadiness {
 }
 
 pub fn event_readiness(scheduled: &[ScheduledTask], now_unix: i64) -> EventReadiness {
+    // Forged tasks (latest start after the deadline,
+    // blank/spoofed names) never read as ready: the
+    // summary reports nothing done and no slack, rather
+    // than a done fraction over impossible state
+    // (proof 21).
+    if scheduled.iter().any(|t| {
+        t.latest_start_unix > t.deadline_unix
+            || t.name.trim().is_empty()
+            || t.name.trim() != t.name
+            || t.name.len() > 4 * MAX_EVENT_NAME_CHARS
+            || t.name.chars().count() > MAX_EVENT_NAME_CHARS
+            || t.name.chars().any(|c| c.is_control() || is_format_char(c))
+    }) {
+        return EventReadiness {
+            tasks: scheduled.len(),
+            done: 0,
+            overdue: 0,
+            must_start_now: 0,
+            min_slack_secs: None,
+            done_fraction: 0.0,
+        };
+    }
     let tasks = scheduled.len();
     let done = scheduled.iter().filter(|t| t.done).count();
     // `slack_secs` / `overdue` on a task are snapshots from
@@ -2414,7 +2569,7 @@ pub fn event_readiness(scheduled: &[ScheduledTask], now_unix: i64) -> EventReadi
 /// Events sorted by target with countdowns from `now`:
 /// (event index in input order, seconds until). Bounded.
 pub fn event_timeline(events: &[PlannedEvent], now_unix: i64) -> Vec<(usize, i64)> {
-    if events.len() > MAX_EVENTS {
+    if events.len() > MAX_EVENTS || events.iter().any(|e| !e.is_valid()) {
         return Vec::new();
     }
     let mut out: Vec<(usize, i64)> = events
@@ -2428,7 +2583,7 @@ pub fn event_timeline(events: &[PlannedEvent], now_unix: i64) -> Vec<(usize, i64
 
 /// The next event at or after `now`, if any.
 pub fn next_event<'a>(events: &'a [PlannedEvent], now_unix: i64) -> Option<&'a PlannedEvent> {
-    if events.len() > MAX_EVENTS {
+    if events.len() > MAX_EVENTS || events.iter().any(|e| !e.is_valid()) {
         return None;
     }
     events
@@ -2445,7 +2600,7 @@ pub fn next_event<'a>(events: &'a [PlannedEvent], now_unix: i64) -> Option<&'a P
 /// Output is capped at [`MAX_EVENTS`] pairs, earliest
 /// first.
 pub fn event_clashes(events: &[PlannedEvent], within_secs: i64) -> Vec<(usize, usize, i64)> {
-    if events.len() > MAX_EVENTS || within_secs < 0 {
+    if events.len() > MAX_EVENTS || within_secs < 0 || events.iter().any(|e| !e.is_valid()) {
         return Vec::new();
     }
     let mut order: Vec<usize> = (0..events.len()).collect();
@@ -2469,7 +2624,7 @@ pub fn event_clashes(events: &[PlannedEvent], within_secs: i64) -> Vec<(usize, u
 /// Longest quiet gap between consecutive events (seconds)
 /// and where it starts; `None` with fewer than two events.
 pub fn longest_event_gap(events: &[PlannedEvent]) -> Option<(i64, i64)> {
-    if events.len() < 2 || events.len() > MAX_EVENTS {
+    if events.len() < 2 || events.len() > MAX_EVENTS || events.iter().any(|e| !e.is_valid()) {
         return None;
     }
     let mut targets: Vec<i64> = events.iter().map(|e| e.target_unix).collect();
@@ -2528,7 +2683,12 @@ pub fn business_days_until(
     offset_min: i32,
     holidays: &[CivilDate],
 ) -> Option<i64> {
-    if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) || holidays.len() > 4096 {
+    if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+        || holidays.len() > 4096
+        // An invalid holiday date silently never matched
+        // (proof 21).
+        || holidays.iter().any(|d| !d.is_valid())
+    {
         return None;
     }
     let to_date = |unix: i64| -> Option<CivilDate> {
