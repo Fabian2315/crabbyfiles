@@ -373,3 +373,277 @@ fn proof24_supplement_bessel_cap_and_huge_tol() {
     let sol = bicgstab_solve(&a, &[3e200, 3e200], 1e190, 100).unwrap();
     vec_close(&sol.x, &[1.0, 1.0], 1e-12, "bicg huge tol");
 }
+
+// ---------------------------------------------------------------------
+// Batch 2 (late hunt reports: leap16 GP, leap17 MDP/GMM,
+// leap19 special functions). Seeded reproduced-first like
+// batch 1; expectations mpmath/exact at represented inputs.
+// ---------------------------------------------------------------------
+
+// Elliptic F/Einc at small phi, huge negative m: y formed
+// via cos^2(reduced) = 1.0 exactly, cancelling to 0 in
+// ScaledFloat; F read 1.57e-8 for 3.37e-152, Einc 7.85e283
+// for 5e137.
+#[test]
+fn proof24_elliptic_small_phi_huge_negative_m() {
+    use crate::leap19::{elliptic_e_incomplete, elliptic_f};
+    rel_close(
+        elliptic_f(1e-8, -1e308).unwrap(),
+        3.368_705_707_576_906e-152,
+        1e-9,
+        "F(1e-8,-1e308)",
+    );
+    rel_close(
+        elliptic_e_incomplete(1e-8, -1e308).unwrap(),
+        5e137,
+        1e-9,
+        "Einc(1e-8,-1e308)",
+    );
+    rel_close(
+        elliptic_f(1e-6, -1e308).unwrap(),
+        3.368_705_707_576_906e-148,
+        1e-6,
+        "F(1e-6,-1e308)",
+    );
+}
+
+// Airy Bi pair computation refused where Bi itself is
+// finite but Bi' overflows (doc: None only where Bi
+// itself overflows).
+#[test]
+fn proof24_airy_bi_finite_prime_overflows() {
+    rel_close(
+        crate::leap19::airy_bi(104.3).unwrap(),
+        4.472_500_738_060_502e307,
+        1e-9,
+        "Bi(104.3)",
+    );
+    // Ai' magnitude is comparable to Ai here; guard direction.
+    assert!(crate::leap19::airy_ai(104.3).is_some());
+}
+
+// GP Periodic subnormal period: BigFloat phase reduction
+// precision cap resolved frac(dx/period) to 2^-2 (kernel
+// exp(-1) for exp(-1.5)); tinier period refused outright.
+#[test]
+fn proof24_gp_periodic_subnormal_period() {
+    use crate::leap16::{gp_kernel_value, GpKernel};
+    let period = 3.0 * 2f64.powi(-1024);
+    rel_close(
+        gp_kernel_value(GpKernel::Periodic { period }, &[1.0], 1.0, &[1e308], &[0.0]).unwrap(),
+        0.223_130_160_148_429_82,
+        1e-12,
+        "periodic subnormal period",
+    );
+    rel_close(
+        gp_kernel_value(
+            GpKernel::Periodic { period: 3.0 * 5e-324 },
+            &[1.0],
+            1.0,
+            &[1e308],
+            &[0.0],
+        )
+        .unwrap(),
+        0.223_130_160_148_429_82,
+        1e-12,
+        "periodic min subnormal period",
+    );
+}
+
+// GP Linear dot: precision chosen from exponent spread
+// only, so signal_sd^2 amplified the absolute dot error;
+// exact dot 0 read kernel ~6.37.
+#[test]
+fn proof24_gp_linear_dot_cancellation() {
+    use crate::leap16::{gp_kernel_value, GpKernel};
+    let v = gp_kernel_value(
+        GpKernel::Linear,
+        &[0.7, 0.7],
+        1e29,
+        &[0.5, 1.5],
+        &[4.5, -1.5],
+    )
+    .unwrap();
+    close(v, 0.0, 1e-6, "linear dot cancellation");
+}
+
+// GP fit Linear kernel-matrix entry overflow refused an
+// ordinary fit (normalisation ignored kernel diagonal).
+#[test]
+fn proof24_gp_fit_linear_huge_input() {
+    use crate::leap16::{GaussianProcess, GpHyper, GpKernel};
+    let hyper = GpHyper {
+        kernel: GpKernel::Linear,
+        length_scales: vec![1.0],
+        signal_sd: 1.0,
+        noise_sd: 0.0,
+        mean: 0.0,
+    };
+    let gp = GaussianProcess::fit_1d(&[1e200], &[1.0], &hyper).unwrap();
+    let (mean, var) = gp.predict(&[1e200]).unwrap();
+    close(mean, 1.0, 1e-12, "gp linear predict mean");
+    close(var, 0.0, 1e-12, "gp linear predict var");
+    rel_close(
+        gp.log_marginal_likelihood().unwrap(),
+        -461.435_957_132_013_8,
+        1e-9,
+        "gp linear LML",
+    );
+}
+
+// GP predict Linear variance quad overflow refused a
+// representable tuple (mean 1e200, var 0).
+#[test]
+fn proof24_gp_predict_linear_huge_point() {
+    use crate::leap16::{GaussianProcess, GpHyper, GpKernel};
+    let hyper = GpHyper {
+        kernel: GpKernel::Linear,
+        length_scales: vec![1.0],
+        signal_sd: 1.0,
+        noise_sd: 0.0,
+        mean: 0.0,
+    };
+    let gp = GaussianProcess::fit_1d(&[1.0], &[1.0], &hyper).unwrap();
+    let (mean, var) = gp.predict(&[1e200]).unwrap();
+    rel_close(mean, 1e200, 1e-12, "gp predict huge mean");
+    close(var, 0.0, 1e-12, "gp predict huge var");
+}
+
+// MDP Q values in plain f64: gamma*V rounding cancelled
+// the reward exactly; exact Q = 50.28, read 0.
+#[test]
+fn proof24_mdp_q_values_cancellation() {
+    use crate::leap17::{mdp_q_values, Mdp};
+    let gamma = 1.0 - f64::EPSILON / 2.0;
+    let mdp = Mdp {
+        num_states: 1,
+        num_actions: 1,
+        transitions: vec![vec![vec![1.0]]],
+        rewards: vec![vec![-(gamma * 7e17)]],
+        discount: gamma,
+    };
+    let q = mdp_q_values(&mdp, &[7e17]).unwrap();
+    close(q[0][0], 50.284_388_276_239_04, 1e-6, "mdp Q cancellation");
+}
+
+// MDP finite horizon: stage Q tie in f64 (1 + 1e16 =
+// 1e16) picked the zero-reward action for 10000 stages.
+#[test]
+fn proof24_mdp_finite_horizon_tie() {
+    use crate::leap17::{mdp_finite_horizon, Mdp};
+    let mdp = Mdp {
+        num_states: 1,
+        num_actions: 2,
+        transitions: vec![vec![vec![1.0], vec![1.0]]],
+        rewards: vec![vec![0.0, 1.0]],
+        discount: 1.0,
+    };
+    let fh = mdp_finite_horizon(&mdp, 10_000, &[1e16]).unwrap();
+    assert!(
+        fh.stage_policies.iter().all(|p| p[0] == 1),
+        "finite horizon policy must pick reward action"
+    );
+    close(
+        fh.stage_values[0][0],
+        10_000_000_000_010_000.0,
+        4.0,
+        "finite horizon stage0 value",
+    );
+}
+
+// MDP value iteration greedy policy from f64 Q tie:
+// certified converged with the worse action.
+#[test]
+fn proof24_mdp_value_iteration_policy_tie() {
+    use crate::leap17::{mdp_value_iteration, Mdp};
+    let mdp = Mdp {
+        num_states: 1,
+        num_actions: 2,
+        transitions: vec![vec![vec![1.0], vec![1.0]]],
+        rewards: vec![vec![1e16, 1e16 + 2.0]],
+        discount: 0.5,
+    };
+    let sol = mdp_value_iteration(&mdp, 2.0, 100).unwrap();
+    assert_eq!(sol.policy[0], 1, "VI policy must pick better action");
+}
+
+// MDP simulate discounted return sequential summation
+// lost 9999 (1e16 + 1 rounds to 1e16 every step).
+#[test]
+fn proof24_mdp_simulate_return_sum() {
+    use crate::leap17::{mdp_simulate, Mdp};
+    let mdp = Mdp {
+        num_states: 2,
+        num_actions: 1,
+        transitions: vec![vec![vec![0.0, 1.0]], vec![vec![0.0, 1.0]]],
+        rewards: vec![vec![1e16], vec![1.0]],
+        discount: 1.0,
+    };
+    let sim = mdp_simulate(&mdp, &[0, 0], 0, 10_000, 42).unwrap();
+    close(
+        sim.discounted_return,
+        10_000_000_000_009_999.0,
+        4.0,
+        "simulate discounted return",
+    );
+}
+
+// k-means/GMM at moderate common offset (1e15, spread 1):
+// untransformed path sequential sums gave centroid 1e15
+// (true 1e15 + 0.5), inertia/variance 2x exact.
+#[test]
+fn proof24_kmeans_moderate_offset() {
+    use crate::leap17::kmeans;
+    let data: Vec<Vec<f64>> = (0..5000)
+        .map(|i| vec![1e15 + (i % 2) as f64])
+        .collect();
+    let res = kmeans(&data, 1, 100, 0).unwrap();
+    close(res.centroids[0][0], 1e15 + 0.5, 0.01, "kmeans centroid offset");
+    close(res.inertia, 1250.0, 0.01, "kmeans inertia offset");
+}
+
+#[test]
+fn proof24_gmm_moderate_offset() {
+    use crate::leap17::{gaussian_mixture_em, GmmCovariance};
+    let data: Vec<Vec<f64>> = (0..5000)
+        .map(|i| vec![1e15 + (i % 2) as f64])
+        .collect();
+    let res = gaussian_mixture_em(&data, 1, GmmCovariance::Full, 100, 1e-12, 1e-6, 0).unwrap();
+    close(res.model.means[0][0], 1e15 + 0.5, 0.01, "gmm mean offset");
+    close(
+        res.model.covariances[0][0][0],
+        0.25 + 1e-6,
+        1e-4,
+        "gmm var offset",
+    );
+    close(res.log_likelihood, -3628.956_763_243_637, 0.01, "gmm LL offset");
+}
+
+// GMM posterior at far point: point-mean cancellation in
+// ScaledFloat erased the 2e-12 mean separation at 1e12.
+#[test]
+fn proof24_gmm_predict_proba_far_point() {
+    use crate::leap17::{gmm_predict, gmm_predict_proba, GmmModel};
+    let model = GmmModel {
+        weights: vec![0.5, 0.5],
+        means: vec![vec![0.0], vec![2e-12]],
+        covariances: vec![vec![vec![1.0]], vec![vec![1.0]]],
+    };
+    let proba = gmm_predict_proba(&model, &[1e12]).unwrap();
+    close(proba[0], 0.119_202_922_022_117_56, 1e-9, "gmm proba far 0");
+    close(proba[1], 0.880_797_077_977_882_4, 1e-9, "gmm proba far 1");
+    assert_eq!(gmm_predict(&model, &[1e12]), Some(1));
+}
+
+// Asymmetric covariance accepted (symmetry tolerance
+// 1e-9 * max entry), log-pdf silently used lower triangle.
+#[test]
+fn proof24_gmm_asymmetric_covariance() {
+    use crate::leap17::{gmm_log_pdf, GmmModel};
+    let model = GmmModel {
+        weights: vec![1.0],
+        means: vec![vec![0.0, 0.0]],
+        covariances: vec![vec![vec![1e18, 0.0], vec![5e8, 1.0]]],
+    };
+    assert_eq!(gmm_log_pdf(&model, &[0.0, 0.0]), None);
+}
