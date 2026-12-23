@@ -355,15 +355,16 @@ fn proof14_mdp_row_sum_tolerance_sign_flip() {
         rewards: vec![vec![1.0], vec![1.0]],
         discount: 1.0 - 1e-12,
     };
-    match mdp_policy_iteration(&mdp, 100) {
-        None => {}
-        Some(sol) => {
-            assert!(
-                sol.values.iter().all(|v| *v > 0.0),
-                "values {:?}",
-                sol.values
-            );
-        }
+    // Renormalised rows are a true contraction, so the
+    // value is 1 / (1 - discount) ~ 1e12 (not a refusal,
+    // and not the sign-flipped huge negative). The loose
+    // relative tolerance covers the ill-conditioned solve:
+    // coefficient rounding ~1e-16 against 1 - discount
+    // ~1e-12 costs ~1e-4 relative.
+    let sol = mdp_policy_iteration(&mdp, 100).unwrap();
+    assert!(sol.converged, "mdp policy iteration converged");
+    for &v in &sol.values {
+        rel_close(v, 1e12, 1e-3, "mdp renormalised value");
     }
 }
 
