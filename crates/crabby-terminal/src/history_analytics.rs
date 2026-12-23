@@ -56,13 +56,7 @@ pub fn sanitize_command(command: &str) -> String {
     let mut out = String::new();
     let mut last_space = true;
     for c in command.chars() {
-        let hidden = c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}');
+        let hidden = c.is_control() || crate::proof3::is_spoof_format(c);
         if hidden {
             continue;
         }

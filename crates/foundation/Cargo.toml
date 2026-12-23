@@ -25,6 +25,16 @@ sha2 = { version = "=0.11.3", default-features = false }
 # are already in the tree; justification in
 # docs/DEPENDENCY_AUDIT.md, allowlisted in CI at this version.
 sha1 = { version = "=0.11.0", default-features = false }
+# BLAKE2b-512 / BLAKE2s-256 for checksum manifests (2026-12-22):
+# GNU b2sum / BSD BLAKE2B512 + BLAKE2S256 manifests real downloads
+# ship. Already in the tree at exactly this version as the argon2
+# backend (crates/crabby-security), so promoting it to a direct dep
+# adds no new package to Cargo.lock or the CI allowlist. No features:
+# the sequential unkeyed hashes only (no alloc/reset/zeroize); the
+# parallel BLAKE2sp tree mode stays our own code in crypto.rs because
+# this crate exposes no tree parameters. Justification in
+# docs/DEPENDENCY_AUDIT.md.
+blake2 = { version = "=0.11.0", default-features = false }
 hmac = { version = "=0.13.0", default-features = false }
 hkdf = { version = "=0.13.0", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }

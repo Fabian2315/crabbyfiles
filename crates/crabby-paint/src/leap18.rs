@@ -131,6 +131,9 @@ fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {
 }
 
 fn luma(color: u32) -> f32 {
+    if color >> 24 == 0 {
+        return 0.0;
+    }
     let (_, r, g, b) = channels(color);
     0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
 }
@@ -266,6 +269,12 @@ pub fn linear_to_srgb(c: f32) -> f32 {
 }
 
 fn linear_rgb(color: u32) -> (f64, f64, f64) {
+    // Fully transparent is canonical transparent black:
+    // stored RGB is invisible (proof round 5). This also
+    // covers argb_to_xyz and, through it, CAM16.
+    if color >> 24 == 0 {
+        return (0.0, 0.0, 0.0);
+    }
     let (_, r, g, b) = channels(color);
     (
         srgb_to_linear(r as f32 / 255.0) as f64,
@@ -274,7 +283,8 @@ fn linear_rgb(color: u32) -> (f64, f64, f64) {
     )
 }
 
-/// ARGB to OKLab (alpha ignored).
+/// ARGB to OKLab (alpha ignored except that fully
+/// transparent is canonical transparent black).
 pub fn argb_to_oklab(color: u32) -> Oklab {
     let (r, g, b) = linear_rgb(color);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
@@ -925,7 +935,14 @@ pub fn noise_heat_canvas(report: &NoiseReport, scale: u32) -> Option<Canvas> {
     }
     let w = report.cols.checked_mul(scale as usize)?;
     let h = report.rows.checked_mul(scale as usize)?;
-    if !work_ok(&[w, h]) || w > MAX_LEAP18_PIXELS || h > MAX_LEAP18_PIXELS {
+    // Output pixel product cap: each side was checked
+    // against the pixel cap separately, so a 5000x4000
+    // sheet (20M pixels) passed (proof round 13).
+    if !work_ok(&[w, h])
+        || w > MAX_LEAP18_PIXELS
+        || h > MAX_LEAP18_PIXELS
+        || w.checked_mul(h).map_or(true, |px| px > MAX_LEAP18_PIXELS)
+    {
         return None;
     }
     let mut sorted = report.tile_std.clone();
@@ -1233,17 +1250,31 @@ pub fn double_quantization_score(canvas: &Canvas) -> Option<f32> {
     // Comb strength: mean absolute second difference of the
     // log-histogram, normalised. A smooth (single-quantisation
     // or never-quantised) histogram scores low.
+    // The zero bin (index 32) is excluded (proof round
+    // 12): a flat canvas puts every AC coefficient there,
+    // and its log-histogram second difference scored
+    // maximum suspicion for the least suspicious image
+    // possible. Too few occupied non-zero bins is no
+    // evidence (score 0), not a comb.
+    let occupied = hist
+        .iter()
+        .enumerate()
+        .filter(|(i, &c)| *i != 32 && c > 0)
+        .count();
+    if occupied < 8 {
+        return Some(0.0);
+    }
     let logs: Vec<f64> = hist.iter().map(|&c| (c as f64 + 1.0).ln()).collect();
     let mut acc = 0f64;
     let mut n = 0usize;
     for i in 1..64 {
-        if hist[i] > 0 {
+        if i != 32 && hist[i] > 0 {
             acc += (logs[i - 1] - 2.0 * logs[i] + logs[i + 1]).abs();
             n += 1;
         }
     }
     if n == 0 {
-        return None;
+        return Some(0.0);
     }
     Some(((acc / n as f64) / 1.5).clamp(0.0, 1.0) as f32)
 }
@@ -1280,11 +1311,7 @@ pub fn forensic_report(canvas: &Canvas) -> Option<ForensicReport> {
     let (_, ela_mean) = error_level_canvas(canvas, 90, 1.0)?;
     let pairs = copy_move_detect(canvas, 16, 8, 25.0)?;
     let dq = double_quantization_score(canvas)?;
-    let suspicion = (0.30 * noise.outlier_fraction.clamp(0.0, 1.0)
-        + 0.20 * ((blockiness.ratio - 1.0) / 1.5).clamp(0.0, 1.0)
-        + 0.25 * (pairs.len() as f32 / 8.0).clamp(0.0, 1.0)
-        + 0.25 * dq)
-        .clamp(0.0, 1.0);
+    let suspicion = suspicion_from(noise.outlier_fraction, blockiness.ratio, pairs.len(), dq);
     Some(ForensicReport {
         noise_outlier_fraction: noise.outlier_fraction,
         noise_max_abs_z: noise.max_abs_z,
@@ -1296,8 +1323,24 @@ pub fn forensic_report(canvas: &Canvas) -> Option<ForensicReport> {
     })
 }
 
+fn suspicion_from(
+    noise_outlier_fraction: f32,
+    blockiness_ratio: f32,
+    copy_move_pairs: usize,
+    double_quant_score: f32,
+) -> f32 {
+    (0.30 * noise_outlier_fraction.clamp(0.0, 1.0)
+        + 0.20 * ((blockiness_ratio - 1.0) / 1.5).clamp(0.0, 1.0)
+        + 0.25 * (copy_move_pairs as f32 / 8.0).clamp(0.0, 1.0)
+        + 0.25 * double_quant_score.clamp(0.0, 1.0))
+    .clamp(0.0, 1.0)
+}
+
 /// Validate a (possibly forged) [`ForensicReport`] and return
-/// its suspicion if every field is in range.
+/// its suspicion if every field is in range and the stored
+/// suspicion is the value its own signals produce (proof
+/// round 12: the derived score was trusted, so zero
+/// signals with suspicion 1.0 validated).
 pub fn forensic_suspicion(report: &ForensicReport) -> Option<f32> {
     let ok = report.noise_outlier_fraction.is_finite()
         && (0.0..=1.0).contains(&report.noise_outlier_fraction)
@@ -1309,7 +1352,15 @@ pub fn forensic_suspicion(report: &ForensicReport) -> Option<f32> {
         && report.error_level_mean >= 0.0
         && report.copy_move_pairs <= MAX_COPY_MOVE_PAIRS
         && (0.0..=1.0).contains(&report.double_quant_score)
-        && (0.0..=1.0).contains(&report.suspicion);
+        && (0.0..=1.0).contains(&report.suspicion)
+        && (suspicion_from(
+            report.noise_outlier_fraction,
+            report.blockiness_ratio,
+            report.copy_move_pairs,
+            report.double_quant_score,
+        ) - report.suspicion)
+            .abs()
+            <= 1.0e-6;
     ok.then_some(report.suspicion)
 }
 
@@ -2063,15 +2114,25 @@ impl Vec3 {
     }
 
     /// Unit vector, or `None` for zero/non-finite input.
+    /// Scale-invariant (f64): direction vectors like face
+    /// normals carry area magnitude, so the position bound
+    /// in `is_sane` must not refuse them — meshes with
+    /// edges over ~1000 units rendered blank with all
+    /// vertex normals falling back to +Y.
     pub fn normalized(self) -> Option<Vec3> {
-        if !self.is_sane() {
+        if ![self.x, self.y, self.z].iter().all(|v| v.is_finite()) {
             return None;
         }
-        let len = self.length();
+        let (x, y, z) = (self.x as f64, self.y as f64, self.z as f64);
+        let len = (x * x + y * y + z * z).sqrt();
         if len <= 1.0e-12 || !len.is_finite() {
             return None;
         }
-        Some(self.scale(1.0 / len))
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
     }
 
     /// Rotate about the Y axis by `degrees` (turntable motion).
@@ -3007,6 +3068,14 @@ pub fn polygon_boolean(
                 crossings.push((i, alpha, j, beta, p));
             }
         }
+    }
+    // Crossing-driven work budget: build_loop filters
+    // all crossings per edge and select() runs
+    // point-in-polygon per sub-segment, so cost scales
+    // with crossings x vertices — comb polygons produced
+    // ~1e6 crossings inside the a.len() x b.len() cap.
+    if !work_ok(&[na + nb + crossings.len(), na + nb]) {
+        return None;
     }
     // Node ids: A vertices 0..na, B vertices na..na+nb,
     // crossings after that (shared by both polygons).

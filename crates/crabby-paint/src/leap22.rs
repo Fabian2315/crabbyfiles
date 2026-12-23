@@ -56,6 +56,7 @@
 //! on sizes is checked or saturating, seeds are explicit and
 //! deterministic, pure std, no network.
 
+use crate::canonical::is_invisible_name_char;
 use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
 
@@ -92,11 +93,27 @@ fn argb(r: f32, g: f32, b: f32) -> u32 {
 }
 
 fn channels01(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // dehazing or illuminant estimation (proof round 6).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xFF) as f32 / 255.0,
         ((px >> 8) & 0xFF) as f32 / 255.0,
         (px & 0xFF) as f32 / 255.0,
     ]
+}
+
+/// Write transformed RGB back under the pixel's alpha,
+/// canonicalising alpha-0 output to transparent black.
+fn with_alpha(px: u32, rgb: [f32; 3]) -> u32 {
+    if px >> 24 == 0 {
+        0
+    } else {
+        (px & 0xFF00_0000) | (argb(rgb[0], rgb[1], rgb[2]) & 0x00FF_FFFF)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -655,17 +672,92 @@ pub fn qr_encode(data: &[u8], level: QrLevel) -> Option<QrCode> {
     best.map(|(_, c)| c)
 }
 
+/// Function modules (timing, finders/separators,
+/// alignment, format information, dark module) a real
+/// symbol of this version/level/mask must carry, as
+/// `Some(dark)` per cell; data cells are `None`. Built
+/// with the same placement order as [`qr_matrix`].
+fn qr_function_modules(version: u32, level: QrLevel, mask: u32) -> Option<Vec<Option<bool>>> {
+    let size = (17 + 4 * version) as usize;
+    let mut cells: Vec<Option<bool>> = vec![None; size * size];
+    let set = |cells: &mut Vec<Option<bool>>, x: i32, y: i32, dark: bool| {
+        if x >= 0 && y >= 0 && (x as usize) < size && (y as usize) < size {
+            cells[y as usize * size + x as usize] = Some(dark);
+        }
+    };
+    for i in 0..size as i32 {
+        let dark = i % 2 == 0;
+        set(&mut cells, i, 6, dark);
+        set(&mut cells, 6, i, dark);
+    }
+    for &(cx, cy) in &[(3i32, 3i32), (size as i32 - 4, 3), (3, size as i32 - 4)] {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let dist = dx.abs().max(dy.abs());
+                set(&mut cells, cx + dx, cy + dy, dist != 2 && dist != 4);
+            }
+        }
+    }
+    if let Some(c) = QR_ALIGN[(version - 1) as usize] {
+        for dy in -2..=2i32 {
+            for dx in -2..=2i32 {
+                set(
+                    &mut cells,
+                    c as i32 + dx,
+                    c as i32 + dy,
+                    dx.abs().max(dy.abs()) != 1,
+                );
+            }
+        }
+    }
+    let fmt = qr_format_bits(level, mask)?;
+    let get_bit = |i: u32| (fmt >> i) & 1 == 1;
+    for i in 0..6i32 {
+        set(&mut cells, 8, i, get_bit(i as u32));
+    }
+    set(&mut cells, 8, 7, get_bit(6));
+    set(&mut cells, 8, 8, get_bit(7));
+    set(&mut cells, 7, 8, get_bit(8));
+    for i in 9..15i32 {
+        set(&mut cells, 14 - i, 8, get_bit(i as u32));
+    }
+    for i in 0..8i32 {
+        set(&mut cells, size as i32 - 1 - i, 8, get_bit(i as u32));
+    }
+    for i in 8..15i32 {
+        set(&mut cells, 8, size as i32 - 15 + i, get_bit(i as u32));
+    }
+    set(&mut cells, 8, size as i32 - 8, true); // dark module
+    Some(cells)
+}
+
+/// A symbol is real only if geometry, mask range, and
+/// every function module match its claimed
+/// version/level/mask (proof round 12: geometry alone
+/// let an all-white "symbol" render and report).
+fn qr_symbol_ok(code: &QrCode) -> bool {
+    if !(1..=MAX_QR_VERSION).contains(&code.version)
+        || code.mask > 7
+        || code.size != 17 + 4 * code.version
+        || code.modules.len() != (code.size as usize) * (code.size as usize)
+    {
+        return false;
+    }
+    match qr_function_modules(code.version, code.level, code.mask) {
+        Some(cells) => cells
+            .iter()
+            .zip(&code.modules)
+            .all(|(want, &got)| want.is_none_or(|dark| dark == got)),
+        None => false,
+    }
+}
+
 /// Render a symbol to a canvas: `scale` pixels per module
 /// (1..=64) inside a `quiet` module-wide light border
 /// (0..=16; scanners want 4). `None` for a forged symbol or
 /// out-of-range geometry.
 pub fn qr_render(code: &QrCode, scale: u32, quiet: u32) -> Option<Canvas> {
-    if !(1..=MAX_QR_VERSION).contains(&code.version)
-        || code.size != 17 + 4 * code.version
-        || code.modules.len() != (code.size as usize) * (code.size as usize)
-        || !(1..=64).contains(&scale)
-        || quiet > 16
-    {
+    if !qr_symbol_ok(code) || !(1..=64).contains(&scale) || quiet > 16 {
         return None;
     }
     let side = (code.size + 2 * quiet).checked_mul(scale)?;
@@ -710,10 +802,7 @@ pub struct QrReport {
 /// forged symbol (bad version/size/module count).
 pub fn qr_report(code: &QrCode) -> Option<QrReport> {
     let capacity = qr_data_capacity(code.version, code.level)?;
-    if code.size != 17 + 4 * code.version
-        || code.modules.len() != (code.size as usize) * (code.size as usize)
-        || code.mask > 7
-    {
+    if !qr_symbol_ok(code) {
         return None;
     }
     Some(QrReport {
@@ -987,7 +1076,7 @@ pub fn dehaze(canvas: &Canvas, spec: DehazeSpec) -> Option<(Canvas, DehazeReport
             (c[1] - airlight[1]) / ti + airlight[1],
             (c[2] - airlight[2]) / ti + airlight[2],
         ];
-        out.pixels[i] = (px & 0xFF00_0000) | (argb(j[0], j[1], j[2]) & 0x00FF_FFFF);
+        out.pixels[i] = with_alpha(px, j);
     }
     let dark_after_field = dark_channel(&out, spec.radius)?;
     let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
@@ -1029,7 +1118,7 @@ pub fn apply_haze(canvas: &Canvas, depth: &[f32], airlight: [f32; 3], beta: f32)
             c[1] * t + airlight[1] * (1.0 - t),
             c[2] * t + airlight[2] * (1.0 - t),
         ];
-        out.pixels[i] = (px & 0xFF00_0000) | (argb(j[0], j[1], j[2]) & 0x00FF_FFFF);
+        out.pixels[i] = with_alpha(px, j);
     }
     Some(out)
 }
@@ -1082,10 +1171,22 @@ pub fn estimate_illuminant(canvas: &Canvas, method: ConstancyMethod) -> Option<[
                     if canvas.pixels[i] >> 24 < 128 {
                         continue;
                     }
-                    let dx = channels01(canvas.pixels[i + 1]);
-                    let dx0 = channels01(canvas.pixels[i - 1]);
-                    let dy = channels01(canvas.pixels[i + w]);
-                    let dy0 = channels01(canvas.pixels[i - w]);
+                    // Near-transparent neighbours carry no
+                    // visible colour: their stored RGB must
+                    // not drive the derivative (proof 13:
+                    // alpha-1 red neighbours invented an
+                    // illuminant on a black canvas).
+                    let visible = |px: u32| {
+                        if px >> 24 < 128 {
+                            [0.0; 3]
+                        } else {
+                            channels01(px)
+                        }
+                    };
+                    let dx = visible(canvas.pixels[i + 1]);
+                    let dx0 = visible(canvas.pixels[i - 1]);
+                    let dy = visible(canvas.pixels[i + w]);
+                    let dy0 = visible(canvas.pixels[i - w]);
                     for c in 0..3 {
                         let gx = (dx[c] - dx0[c]) as f64;
                         let gy = (dy[c] - dy0[c]) as f64;
@@ -1139,8 +1240,7 @@ pub fn correct_illuminant(canvas: &Canvas, illuminant: [f32; 3]) -> Option<Canva
     let mut out = canvas.clone();
     for (i, &px) in canvas.pixels.iter().enumerate() {
         let c = channels01(px);
-        out.pixels[i] = (px & 0xFF00_0000)
-            | (argb(c[0] * gain[0], c[1] * gain[1], c[2] * gain[2]) & 0x00FF_FFFF);
+        out.pixels[i] = with_alpha(px, [c[0] * gain[0], c[1] * gain[1], c[2] * gain[2]]);
     }
     Some(out)
 }
@@ -1152,13 +1252,21 @@ pub fn illuminant_angular_error(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
     if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
         return None;
     }
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na <= 1e-9 || nb <= 1e-9 {
+    // Scale-invariant: normalise by the largest component
+    // first, in f64, so huge finite illuminants do not
+    // overflow the dot product to inf/inf = NaN.
+    let scale = |v: [f32; 3]| v.iter().fold(0f64, |m, x| m.max((*x as f64).abs()));
+    let (sa, sb) = (scale(a), scale(b));
+    if sa <= 1e-9 || sb <= 1e-9 {
         return None;
     }
-    Some((dot / (na * nb)).clamp(-1.0, 1.0).acos().to_degrees())
+    let a: [f64; 3] = std::array::from_fn(|i| a[i] as f64 / sa);
+    let b: [f64; 3] = std::array::from_fn(|i| b[i] as f64 / sb);
+    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let cos = (dot / (na * nb)).clamp(-1.0, 1.0);
+    cos.is_finite().then(|| cos.acos().to_degrees() as f32)
 }
 
 // ---------------------------------------------------------------------
@@ -1194,7 +1302,11 @@ impl Pigment {
         if k.iter().chain(s.iter()).all(|v| *v == 0.0) {
             return None;
         }
-        let clean: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+        let clean: String = name
+            .chars()
+            .filter(|c| !c.is_control() && !is_invisible_name_char(*c))
+            .take(48)
+            .collect();
         Some(Self {
             name: if clean.trim().is_empty() {
                 "pigment".to_string()
@@ -1204,6 +1316,17 @@ impl Pigment {
             k,
             s,
         })
+    }
+    /// Re-validate a (possibly hand-built) pigment against
+    /// the constructor's rules: coefficients finite, in
+    /// `0..=1e4`, and not all zero (an all-zero pigment is
+    /// not perfect white).
+    pub fn validate(&self) -> bool {
+        self.k
+            .iter()
+            .chain(self.s.iter())
+            .all(|v| v.is_finite() && (0.0..=1e4).contains(v))
+            && self.k.iter().chain(self.s.iter()).any(|v| *v != 0.0)
     }
     /// Opaque (masstone) reflectance per band.
     pub fn reflectance(&self) -> [f32; 3] {
@@ -1242,7 +1365,10 @@ pub fn ks_ratio_from_reflectance(r: f32) -> Option<f32> {
     if !r.is_finite() || r <= 0.0 || r > 1.0 {
         return None;
     }
-    Some((1.0 - r) * (1.0 - r) / (2.0 * r))
+    let ratio = (1.0 - r) * (1.0 - r) / (2.0 * r);
+    // Near-black reflectance needs unbounded absorption;
+    // refuse rather than return Some(inf).
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Build a pigment whose masstone matches `rgb` (each in
@@ -1310,13 +1436,9 @@ pub fn mix_pigments(mix: &[(Pigment, f32)]) -> Option<[f32; 3]> {
             return None;
         }
         // Re-validate: Pigment fields are public, so a forged
-        // pigment must not smuggle NaN into the mixture.
-        if pigment
-            .k
-            .iter()
-            .chain(pigment.s.iter())
-            .any(|v| !v.is_finite() || *v < 0.0)
-        {
+        // pigment must not smuggle NaN / all-zero / oversized
+        // coefficients into the mixture.
+        if !pigment.validate() {
             return None;
         }
         total += *weight as f64;
@@ -1356,11 +1478,7 @@ pub fn glaze_reflectance(
         || substrate
             .iter()
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-        || pigment
-            .k
-            .iter()
-            .chain(pigment.s.iter())
-            .any(|v| !v.is_finite() || *v < 0.0)
+        || !pigment.validate()
     {
         return None;
     }
@@ -1376,27 +1494,33 @@ pub fn glaze_reflectance(
             out[c] = rg * (-2.0 * k * thickness).exp();
             continue;
         }
-        let a = 1.0 + k / s;
+        // f64 and b*coth(b*s*t) as one quantity: for a
+        // pure scatterer (k=0) b=0 and the old f32 form
+        // collapsed b*coth to 0, jumping any positive
+        // thickness to white. The limit b->0 is
+        // 1/(s*t) (proof round 13).
+        let (k64, s64, rg64, t64) = (k as f64, s as f64, rg as f64, thickness as f64);
+        let a = 1.0 + k64 / s64;
         let b = (a * a - 1.0).max(0.0).sqrt();
-        let bsx = b * s * thickness;
-        // coth, guarded against overflow for opaque layers.
-        let coth = if bsx > 20.0 {
-            1.0
-        } else if bsx < 1e-6 {
-            1.0 / bsx.max(1e-12)
+        let x = b * s64 * t64;
+        let b_coth = if x > 20.0 {
+            b
+        } else if x < 1.0e-3 {
+            // b*coth(x) = 1/(s*t) * (1 + x^2/3 - ...)
+            (1.0 / (s64 * t64)) * (1.0 + x * x / 3.0)
         } else {
-            let e = (2.0 * bsx).exp();
-            (e + 1.0) / (e - 1.0)
+            let e = (2.0 * x).exp();
+            b * (e + 1.0) / (e - 1.0)
         };
-        let numerator = 1.0 - rg * (a - b * coth);
-        let denominator = a - rg + b * coth;
+        let numerator = 1.0 - rg64 * (a - b_coth);
+        let denominator = a - rg64 + b_coth;
         out[c] = if denominator.abs() < 1e-12 {
             reflectance_from_ks(k, s)
         } else {
-            (numerator / denominator).clamp(0.0, 1.0)
+            (numerator / denominator).clamp(0.0, 1.0) as f32
         };
     }
-    Some(out)
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 /// Tint (mix with white), shade (black) or tone (grey) ramp:
@@ -1529,11 +1653,7 @@ pub fn solve_mixture(
         || target
             .iter()
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-        || palette.iter().any(|p| {
-            p.k.iter()
-                .chain(p.s.iter())
-                .any(|v| !v.is_finite() || *v < 0.0)
-        })
+        || palette.iter().any(|p| !p.validate())
     {
         return None;
     }
