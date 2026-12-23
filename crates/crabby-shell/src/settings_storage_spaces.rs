@@ -296,11 +296,34 @@ impl StoragePool {
                 have: self.disks.len(),
             });
         }
-        // Fixed provisioning must fit usable capacity outright;
-        // thin may overcommit but the model flags it.
+        // Fixed provisioning must fit usable capacity outright,
+        // cumulatively with existing fixed spaces (proof14:
+        // two individually-fitting fixed mirrors overcommitted
+        // the pool while both reported success); thin may
+        // overcommit but the model flags it.
         if !space.thin {
             let usable = self.usable_bytes(space.resiliency);
-            if space.provisioned_bytes > usable {
+            let n = self.disks.len().max(1) as u64;
+            let raw_of = |s: &Space| match s.resiliency {
+                Resiliency::Simple => s.provisioned_bytes,
+                Resiliency::Mirror => s.provisioned_bytes.saturating_mul(2),
+                Resiliency::Parity => {
+                    if n > 1 {
+                        s.provisioned_bytes.saturating_mul(n) / (n - 1)
+                    } else {
+                        s.provisioned_bytes
+                    }
+                }
+            };
+            let fixed_raw = self
+                .spaces
+                .iter()
+                .filter(|s| !s.thin)
+                .map(raw_of)
+                .fold(0u64, |acc, v| acc.saturating_add(v));
+            if space.provisioned_bytes > usable
+                || fixed_raw.saturating_add(raw_of(&space)) > self.raw_bytes()
+            {
                 return Err(SpacesError::ExceedsUsable {
                     want: space.provisioned_bytes,
                     usable,
@@ -696,5 +719,37 @@ mod proof11_tests {
             spaces: vec![],
         };
         assert_eq!(forged.raw_bytes(), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_fixed_spaces_cannot_cumulatively_overcommit() {
+        let mut pool = StoragePool::default();
+        for id in ["a", "b"] {
+            pool.add_disk(PoolDisk {
+                id: id.into(),
+                bytes: 100 << 30,
+                health: DiskHealth::Healthy,
+            })
+            .unwrap();
+        }
+        let space = |name: &str| Space {
+            name: name.into(),
+            resiliency: Resiliency::Mirror,
+            provisioned_bytes: 100 << 30,
+            thin: false,
+        };
+        pool.add_space(space("One")).unwrap();
+        assert!(
+            matches!(
+                pool.add_space(space("Two")),
+                Err(SpacesError::ExceedsUsable { .. })
+            ),
+            "second fixed mirror overcommitted: {:?}",
+            pool.spaces
+        );
     }
 }

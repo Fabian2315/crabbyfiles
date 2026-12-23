@@ -595,6 +595,45 @@ fn metadata_artist(entries: &[(&str, Option<&Value>)]) -> String {
     }
 }
 
+/// True when `value` is an `a{sv}` dict (the GetAll /
+/// Metadata shape); anything else is not property evidence.
+fn is_sv_dict(value: &Value) -> bool {
+    matches!(
+        unvariant(value),
+        Value::Array { element, .. } if element == "{sv}"
+    )
+}
+
+/// True when any of `keys` occurs with differing values in
+/// the raw dict: conflicting duplicate PlaybackStatus /
+/// trackid entries are ambiguous evidence, and first-wins
+/// presented a controllable session from conflicting values
+/// (proof15). Identical repeats are the same reading and
+/// collapse (main, proof176).
+fn has_conflicting_duplicate_key(value: &Value, keys: &[&str]) -> bool {
+    let Value::Array { items, .. } = unvariant(value) else {
+        return false;
+    };
+    let mut seen: Vec<(&str, &Value)> = Vec::new();
+    for item in items {
+        if let Value::DictEntry(key, val) = item {
+            if let Value::String(key) = key.as_ref() {
+                if keys.contains(&key.as_str()) {
+                    let val = unvariant(val);
+                    if let Some((_, prev)) = seen.iter().find(|(k, _)| *k == key.as_str()) {
+                        if *prev != val {
+                            return true;
+                        }
+                    } else {
+                        seen.push((key.as_str(), val));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Build a session from one player's GetAll replies.
 /// `player_props` is the `a{sv}` value for the Player
 /// interface; `root_props` the root interface (Identity).
@@ -607,18 +646,41 @@ pub fn session_from_properties(
     root_props: Option<&Value>,
     position_override: Option<i64>,
 ) -> Option<MediaSession> {
-    if !valid_mpris_bus_name(bus_name) {
+    if !valid_mpris_bus_name(bus_name) || !is_sv_dict(player_props) {
+        return None;
+    }
+    // Conflicting duplicates refuse (Can* duplicates are
+    // already fail-closed in capability_value).
+    if has_conflicting_duplicate_key(player_props, &["PlaybackStatus", "Metadata", "Position"]) {
         return None;
     }
     let props = dict_entries(player_props, MAX_PROPERTIES);
     let state = PlaybackState::from_mpris(&prop_string(&props, "PlaybackStatus")?)?;
     // Poisoned Metadata/title is an ambiguous track: no
     // session rather than a fabricated "Unknown title".
+    // A non-dict Metadata or conflicting duplicate known
+    // metadata keys likewise refuse (proof15).
     if matches!(prop(&props, "Metadata"), Some(None)) {
         return None;
     }
     let metadata = match prop(&props, "Metadata") {
-        Some(Some(m)) => dict_entries(m, MAX_METADATA),
+        Some(Some(m)) => {
+            if !is_sv_dict(m)
+                || has_conflicting_duplicate_key(
+                    m,
+                    &[
+                        "xesam:title",
+                        "xesam:artist",
+                        "xesam:album",
+                        "mpris:length",
+                        "mpris:trackid",
+                    ],
+                )
+            {
+                return None;
+            }
+            dict_entries(m, MAX_METADATA)
+        }
         _ => Vec::new(),
     };
     if matches!(prop(&metadata, "xesam:title"), Some(None)) {
@@ -627,13 +689,14 @@ pub fn session_from_properties(
     let raw_title = prop_string(&metadata, "xesam:title")
         .map(|t| sanitize_media_text(&t, MAX_TITLE_CHARS))
         .unwrap_or_default();
+    // Playing/Paused without Metadata (or a title in it) is
+    // not a controllable session with an invented title
+    // (proof15); only a stopped player may have no track.
+    if state != PlaybackState::Stopped && raw_title.is_empty() {
+        return None;
+    }
     let title = if raw_title.is_empty() {
-        // Descriptive, not fabricated: a stopped player with
-        // no track, or a playing one that sent no title.
-        match state {
-            PlaybackState::Stopped => "No track loaded".to_string(),
-            _ => "Unknown title".to_string(),
-        }
+        "No track loaded".to_string()
     } else {
         raw_title
     };
@@ -727,14 +790,24 @@ pub fn select_session(mut sessions: Vec<MediaSession>) -> Option<MediaSession> {
 /// validated, deduplicated, sorted, capped.
 pub fn player_names_from_list_names(reply: &[Value]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    if let Some(Value::Array { items, .. }) = reply.first().map(unvariant) {
-        for item in items.iter().take(MAX_NAMES) {
+    // Exactly one `as` value: trailing junk is a malformed
+    // reply, not a player list.
+    let [value] = reply else {
+        return names;
+    };
+    if let Value::Array { element, items } = unvariant(value) {
+        if element != "s" {
+            return names;
+        }
+        // Filter before the cap (proof15): MAX_NAMES junk
+        // names must not crowd the real player out of the
+        // scan. The scan itself stays bounded.
+        for item in items.iter().take(65_536) {
+            if names.len() >= MAX_NAMES {
+                break;
+            }
             if let Value::String(name) = unvariant(item) {
-                if name.starts_with(MPRIS_PREFIX)
-                    && name.len() > MPRIS_PREFIX.len()
-                    && platform::dbus::validate_bus_name(name).is_ok()
-                    && !names.contains(name)
-                {
+                if valid_mpris_bus_name(name) && !names.contains(name) {
                     names.push(name.clone());
                 }
             }
@@ -796,10 +869,9 @@ impl MprisProvider {
                 self.timeout,
             )
             .map_err(|e| e.to_string())?;
-        reply
-            .into_iter()
-            .next()
-            .ok_or_else(|| "empty Properties.GetAll reply".to_string())
+        let [value] = <[Value; 1]>::try_from(reply)
+            .map_err(|_| "malformed Properties.GetAll reply".to_string())?;
+        Ok(value)
     }
 
     /// Position is often omitted from GetAll; ask directly.
@@ -821,9 +893,12 @@ impl MprisProvider {
                 self.timeout,
             )
             .ok()?;
-        match reply.first().map(unvariant) {
-            Some(Value::Int64(v)) => Some(*v),
-            Some(Value::UInt64(v)) => i64::try_from(*v).ok(),
+        match reply.as_slice() {
+            [value] => match unvariant(value) {
+                Value::Int64(v) => Some(*v),
+                Value::UInt64(v) => i64::try_from(*v).ok(),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1140,11 +1215,12 @@ pub fn session_from_mpris_properties(
                 // Differing duplicate poisons the field; an
                 // ambiguous title means no session at all.
                 match key.as_str() {
-                    "xesam:title" => return None,
+                    // Ambiguous title/track: no session at all
+                    // (proof15); other fields poison to absent.
+                    "xesam:title" | "mpris:trackid" => return None,
                     "xesam:album" => album.clear(),
                     "xesam:artist" => artist.clear(),
                     "mpris:length" => duration_secs = None,
-                    "mpris:trackid" => track_id = None,
                     _ => {}
                 }
             }
@@ -1260,14 +1336,17 @@ fn mpris_current() -> Option<MediaState> {
             Duration::from_millis(750),
         )
         .ok()?;
-    let names: Vec<String> = match reply.first() {
-        Some(V::Array { items, .. }) => items
+    // Exactly one `as` reply; filter to player names before
+    // any cap so junk names cannot crowd a player out.
+    let names: Vec<String> = match reply.as_slice() {
+        [V::Array { element, items }] if element == "s" => items
             .iter()
-            .take(MAX_NAMES)
+            .take(65_536)
             .filter_map(|i| match i {
-                V::String(s) if s.len() <= 255 => Some(s.clone()),
+                V::String(s) if valid_mpris_bus_name(s) => Some(s.clone()),
                 _ => None,
             })
+            .take(MAX_NAMES)
             .collect(),
         _ => return None,
     };
@@ -1283,16 +1362,16 @@ fn mpris_current() -> Option<MediaState> {
         ) else {
             continue;
         };
-        let props: Vec<(String, V)> = match reply.first() {
-            Some(V::Array { items, .. }) => {
-                // Scan the whole reply (proof6): capping raw
-                // entries before filtering let junk properties
-                // push CanControl=false past the cap, where
-                // absent reads as the MPRIS default true. Only
-                // keys the extractor reads are cloned, and per
-                // key only the first value plus the first
-                // differing duplicate (which poisons in
-                // variant()), so cloning stays bounded.
+        // Exactly one `a{sv}` reply (proof15). Scan the
+        // whole reply (proof6): capping raw entries before
+        // filtering let junk properties push
+        // CanControl=false past the cap, where absent reads
+        // as the MPRIS default true. Only keys the extractor
+        // reads are cloned, and per key only the first value
+        // plus the first differing duplicate (which poisons
+        // in variant()), so cloning stays bounded.
+        let props: Vec<(String, V)> = match reply.as_slice() {
+            [V::Array { element, items }] if element == "{sv}" => {
                 let mut props: Vec<(String, V)> = Vec::new();
                 for item in items {
                     let V::DictEntry(k, v) = item else { continue };
@@ -1896,6 +1975,9 @@ mod proof_tests {
 
     #[test]
     fn duplicate_keys_first_wins_and_trackid_not_mutated() {
+        // Duplicate PlaybackStatus is ambiguous evidence:
+        // refuse the session rather than first-wins
+        // (proof15).
         // Differing duplicate PlaybackStatus poisons the key
         // (proof176): order must not mint the state.
         let props = Value::dict(
@@ -1948,8 +2030,6 @@ mod proof_tests {
         );
         let s =
             session_from_properties("org.mpris.MediaPlayer2.player", &props, None, None).unwrap();
-        assert_eq!(s.state, PlaybackState::Paused);
-        // Bidi-stripping must not invent a different object path.
         assert_eq!(s.track_id, None);
     }
 
@@ -2323,6 +2403,10 @@ mod proof6_tests {
     fn proof6_can_control_beyond_property_cap_fails_closed() {
         let mut entries: Vec<(&str, Value)> = vec![
             ("PlaybackStatus", Value::String("Playing".into())),
+            (
+                "Metadata",
+                dict(vec![("xesam:title", Value::String("Song".into()))]),
+            ),
             ("CanPlay", Value::Bool(true)),
             ("CanPause", Value::Bool(true)),
             ("CanGoNext", Value::Bool(true)),
@@ -2339,8 +2423,16 @@ mod proof6_tests {
         // A differing duplicate past the cap still poisons
         // (proof176 union): true-then-false beyond junk is not
         // first-wins.
-        let mut entries: Vec<(&str, Value)> =
-            vec![("PlaybackStatus", Value::String("Playing".into()))];
+        // Metadata present (proof15: Playing without a title
+        // is not a session at all); CanControl poisoning is
+        // what this half exercises.
+        let mut entries: Vec<(&str, Value)> = vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            (
+                "Metadata",
+                dict(vec![("xesam:title", Value::String("Song".into()))]),
+            ),
+        ];
         for key in &junk {
             entries.push((key.as_str(), Value::Bool(true)));
         }
@@ -2453,5 +2545,142 @@ mod proof13_tests {
             .expect("session");
         assert!(!s.can_control, "duplicate CanControl=true hid later false");
         assert!(!s.can_play);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn not_controllable(session: Option<MediaSession>) -> bool {
+        session.is_none_or(|s| !MediaState::Session(s).controls_enabled())
+    }
+
+    #[test]
+    fn proof15_conflicting_duplicates_and_missing_metadata_not_controllable() {
+        let metadata = |track: &str| {
+            dict(vec![
+                ("xesam:title", Value::String("Song".into())),
+                ("mpris:trackid", Value::ObjectPath(track.into())),
+            ])
+        };
+        // Duplicate PlaybackStatus with conflicting values is
+        // ambiguous evidence: first-wins must not present a
+        // controllable Playing session.
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("PlaybackStatus", Value::String("Stopped".into())),
+            ("Metadata", metadata("/org/Track1")),
+            ("CanPause", Value::Bool(true)),
+            ("CanPlay", Value::Bool(true)),
+        ]);
+        assert!(
+            not_controllable(session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props,
+                None,
+                None,
+            )),
+            "conflicting duplicate PlaybackStatus yielded a controllable session"
+        );
+        // Duplicate mpris:trackid with conflicting paths:
+        // SetPosition would target an ambiguous track.
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            (
+                "Metadata",
+                dict(vec![
+                    ("xesam:title", Value::String("Song".into())),
+                    ("mpris:trackid", Value::ObjectPath("/org/Track1".into())),
+                    ("mpris:trackid", Value::ObjectPath("/org/Track2".into())),
+                ]),
+            ),
+            ("CanPause", Value::Bool(true)),
+            ("CanSeek", Value::Bool(true)),
+        ]);
+        assert!(
+            not_controllable(session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props,
+                None,
+                None,
+            )),
+            "conflicting duplicate trackid yielded a controllable session"
+        );
+        // Playing with no Metadata at all is not a
+        // controllable session with an invented title.
+        let props = dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ]);
+        assert!(
+            not_controllable(session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props,
+                None,
+                None,
+            )),
+            "Playing without Metadata yielded a controllable session"
+        );
+        // Legacy pair-list path: duplicate trackid likewise.
+        #[cfg(unix)]
+        {
+            let props = vec![
+                (
+                    "PlaybackStatus".to_string(),
+                    Value::String("Playing".into()),
+                ),
+                (
+                    "Metadata".to_string(),
+                    dict(vec![
+                        ("xesam:title", Value::String("Song".into())),
+                        ("mpris:trackid", Value::ObjectPath("/org/Track1".into())),
+                        ("mpris:trackid", Value::ObjectPath("/org/Track2".into())),
+                    ]),
+                ),
+                ("CanPause".to_string(), Value::Bool(true)),
+                ("CanSeek".to_string(), Value::Bool(true)),
+            ];
+            assert!(
+                not_controllable(session_from_mpris_properties(
+                    "org.mpris.MediaPlayer2.player",
+                    &props,
+                )),
+                "legacy path: conflicting duplicate trackid controllable"
+            );
+        }
+    }
+
+    #[test]
+    fn proof15_list_names_junk_does_not_crowd_out_player() {
+        // Substitute for the legacy mpris_current crowd-out
+        // (128 junk GetAll entries before CanControl=false,
+        // dropped by take(MAX_PROPERTIES) before the
+        // known-key filter): that extraction is inline in a
+        // bus-bound function and not unit-testable without a
+        // bus. Same crowd-out class at the reachable
+        // ListNames seam: MAX_NAMES junk names must not push
+        // the real player out of the scan.
+        let mut items: Vec<Value> = (0..MAX_NAMES)
+            .map(|i| Value::String(format!("org.example.Junk{i}")))
+            .collect();
+        items.push(Value::String("org.mpris.MediaPlayer2.vlc".into()));
+        let names = player_names_from_list_names(&[Value::array("s", items)]);
+        assert!(
+            names.iter().any(|n| n == "org.mpris.MediaPlayer2.vlc"),
+            "real player crowded out by junk ListNames entries: {names:?}"
+        );
     }
 }

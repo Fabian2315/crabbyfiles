@@ -91,6 +91,18 @@ fn ok22(value: f64) -> Option<f64> {
     }
 }
 
+/// `ln(a / b)` for positive capped `a`/`b` without forming
+/// the ratio: it can overflow while the log ratio is a tame
+/// few hundred, and near `a == b` the `ln_1p` form keeps
+/// the small difference `ln(a) - ln(b)` would cancel.
+fn log_ratio22(a: f64, b: f64) -> f64 {
+    if a >= 0.5 * b && a <= 2.0 * b {
+        ((a - b) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    }
+}
+
 // ---------------------------------------------------------------------
 // Pharmacokinetic timing. Concentrations are mg/L when doses
 // are mg and volumes are litres; times are hours unless the
@@ -180,7 +192,7 @@ pub fn time_to_conc_decay22(c0: f64, c_target: f64, ke_per_h: f64) -> Option<f64
     if c_target > c0 {
         return None;
     }
-    ok22((c0 / c_target).ln() / ke_per_h)
+    ok22(log_ratio22(c0, c_target) / ke_per_h)
 }
 
 /// Washout time until only `fraction_remaining` (in `(0, 1]`)
@@ -510,7 +522,7 @@ pub fn oral_tmax22(ka_per_h: f64, ke_per_h: f64) -> Option<f64> {
     if (ka_per_h - ke_per_h).abs() <= 1.0e-12 * ka_per_h.max(ke_per_h) {
         return ok22(1.0 / ka_per_h);
     }
-    ok22((ka_per_h / ke_per_h).ln() / (ka_per_h - ke_per_h))
+    ok22(log_ratio22(ka_per_h, ke_per_h) / (ka_per_h - ke_per_h))
 }
 
 /// Peak concentration after an oral dose (Bateman at `Tmax`).
@@ -1371,7 +1383,7 @@ pub fn peukert_exponent_from_tests22(i1_a: f64, t1_h: f64, i2_a: f64, t2_h: f64)
     {
         return None;
     }
-    let k = (t2_h / t1_h).ln() / (i1_a / i2_a).ln();
+    let k = log_ratio22(t2_h, t1_h) / log_ratio22(i1_a, i2_a);
     if finite_in22(k, 1.0, 3.0) {
         Some(k)
     } else {

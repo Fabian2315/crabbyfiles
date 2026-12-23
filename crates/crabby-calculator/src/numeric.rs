@@ -133,6 +133,10 @@ impl ScaledFloat {
         v.is_finite().then_some(v)
     }
 
+    pub(crate) fn is_finite(self) -> bool {
+        self.mantissa.is_finite()
+    }
+
     pub(crate) fn is_zero(self) -> bool {
         self.mantissa == 0.0
     }
@@ -2956,8 +2960,12 @@ fn poly_roots_rec(coeffs: &[f64]) -> Vec<f64> {
             let (c, b, a) = (coeffs[0], coeffs[1], coeffs[2]);
             let disc = b * b - 4.0 * a * c;
             if disc < 0.0 {
-                // Tolerate rounding dust on a double root.
-                if disc >= -1e-12 * (b * b + (4.0 * a * c).abs()) {
+                // Tolerate rounding dust on a double root:
+                // a few ulps, not 1e-12 relative — the loose
+                // tolerance fabricated a double root for
+                // (x-1)^2 + 1e-12, whose discriminant is
+                // genuinely negative.
+                if disc >= -8.0 * f64::EPSILON * (b * b + (4.0 * a * c).abs()) {
                     vec![-b / (2.0 * a)]
                 } else {
                     Vec::new()

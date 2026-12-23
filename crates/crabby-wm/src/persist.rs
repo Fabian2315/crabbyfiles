@@ -390,7 +390,12 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // not override policy/layout/focus/order, and is counted.
     let mut seen_singleton: Vec<&str> = Vec::new();
 
-    for line in lines.take(8192) {
+    let all_lines: Vec<&str> = lines.collect();
+    if all_lines.len() > 8192 {
+        // Truncation is a repair, never clean (proof14).
+        report.dropped_lines += all_lines.len() - 8192;
+    }
+    for line in all_lines.into_iter().take(8192) {
         if line.is_empty() {
             continue;
         }
@@ -671,6 +676,15 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         }
     }
 
+    // The serializer always emits policy/layout/mru/z; a
+    // missing singleton is a truncated/damaged file, never a
+    // clean restore just because defaults happen to match.
+    // (`focused` is legitimately absent when nothing is focused.)
+    for key in ["policy", "layout", "mru", "z"] {
+        if !seen_singletons.contains(key) {
+            report.dropped_lines += 1;
+        }
+    }
     // Repair: ids share one allocation space across kinds, so
     // an id used by two kinds is a collision even when each
     // kind is internally unique. Keep the first occurrence in
@@ -955,12 +969,27 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
         let flags = 0x0100 | 0x0004;
         options.custom_flags(flags);
     }
-    let Ok(mut file) = options.open(path) else {
-        return (Wm::new(), RestoreReport::default());
+    let corrupt = || {
+        (
+            Wm::new(),
+            RestoreReport {
+                dropped_lines: 1,
+                ..RestoreReport::default()
+            },
+        )
+    };
+    let mut file = match options.open(path) {
+        Ok(f) => f,
+        // Missing is a clean fresh start; any other open
+        // failure is corrupt, not clean (proof14).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Wm::new(), RestoreReport::default());
+        }
+        Err(_) => return corrupt(),
     };
     match file.metadata() {
         Ok(md) if md.is_file() && md.len() <= MAX_SESSION_BYTES => {}
-        _ => return (Wm::new(), RestoreReport::default()),
+        _ => return corrupt(),
     }
     let mut buf = Vec::new();
     if file
@@ -970,11 +999,11 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
         .is_err()
         || buf.len() as u64 > MAX_SESSION_BYTES
     {
-        return (Wm::new(), RestoreReport::default());
+        return corrupt();
     }
     match String::from_utf8(buf) {
         Ok(text) => deserialize_wm(&text),
-        Err(_) => (Wm::new(), RestoreReport::default()),
+        Err(_) => corrupt(),
     }
 }
 
@@ -1420,5 +1449,70 @@ mod proof12_tests {
             (1, "1")
         );
         assert!(!report.is_clean());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_corrupt_session_load_is_not_clean() {
+        let dir = std::env::temp_dir().join(format!("crabby-wm-proof14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.txt");
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(!report.is_clean(), "non-UTF8 session reported clean/fresh");
+        // Truncation past the line cap is counted, not clean.
+        let mut text = serialize_wm(&Wm::new());
+        for _ in 0..9000 {
+            text.push_str("junk\n");
+        }
+        let (_wm, report) = deserialize_wm(&text);
+        assert!(!report.is_clean(), "9000 junk lines reported clean");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_missing_singletons_and_junk_id_tokens_not_clean() {
+        let text = serialize_wm(&Wm::new());
+        let (_wm, report) = deserialize_wm(&text);
+        assert!(report.is_clean(), "baseline not clean: {report:?}");
+        // Deleting any singleton line the serializer always
+        // emits is damage, even when the default it falls
+        // back to happens to match: restore must not call
+        // the truncated file clean.
+        for key in ["policy", "layout", "mru", "z"] {
+            let truncated: String = text
+                .lines()
+                .filter(|l| l.split('\t').next() != Some(key))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let (_wm, report) = deserialize_wm(&truncated);
+            assert!(
+                !report.is_clean(),
+                "session with {key} line deleted restored clean"
+            );
+        }
+        // Junk tokens inside mru/z are dropped refs, not
+        // silently filtered into a clean restore.
+        for (from, to) in [
+            ("mru\t\n", "mru\tjunk,also-junk\n"),
+            ("mru\t\n", "mru\t01\n"),
+            ("z\t\n", "z\tjunk\n"),
+            ("z\t\n", "z\t+1\n"),
+        ] {
+            assert!(text.contains(from), "fixture shape changed: {text:?}");
+            let (_wm, report) = deserialize_wm(&text.replacen(from, to, 1));
+            assert!(
+                !report.is_clean(),
+                "{to:?} junk tokens dropped but restore reported clean"
+            );
+        }
     }
 }

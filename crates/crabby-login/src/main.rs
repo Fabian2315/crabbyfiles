@@ -751,16 +751,27 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = id.starts_with("user:")
-            || id.starts_with("session:")
-            || id.starts_with("locale-")
-            || id.starts_with("kb-")
-            || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state (proof15, mirroring crabby-lock):
+        // a modal-blocked or invalid/out-of-range id changes
+        // nothing, and rewriting the prefs file then would
+        // clobber an external change with stale in-memory
+        // choices.
+        let before = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
         self.activate_inner(id);
-        if prefs_relevant {
+        let after = (
+            self.controller.selected_user,
+            self.controller.selected_session,
+            self.locale,
+            self.a11y,
+        );
+        if after != before {
+            self.prefs_dirty = true;
             self.persist_prefs();
         }
     }
@@ -2997,5 +3008,62 @@ mod proof6_tests {
         // Cancel still works, then normal activation resumes.
         app.activate("power-cancel");
         assert_eq!(app.power.phase, PowerPhase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    #[test]
+    fn proof15_modal_blocked_or_invalid_activate_does_not_rewrite_prefs() {
+        // Mirror lock proof5: an activation that changes
+        // nothing (blocked by the modal power dialog, or an
+        // invalid/out-of-range id) must not rewrite the
+        // prefs file with stale in-memory choices.
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_login::persist::GreeterPrefs;
+        use crabby_login::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-proof15-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        GreeterPrefs::default().save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        // External change after startup.
+        let mut external = GreeterPrefs::default();
+        external.last_user = Some("external-user".into());
+        external.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // Modal-blocked prefs-relevant ids.
+        app.activate("power:shutdown");
+        for id in ["user:1", "session:1", "a11y-large", "locale-next"] {
+            app.activate(id);
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "modal-blocked activate rewrote prefs"
+        );
+        app.activate("power-cancel");
+        // Invalid / out-of-range prefs-relevant ids.
+        for id in ["user:999", "session:999", "a11y-bogus", "locale-bogus"] {
+            app.activate(id);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "invalid activate {id} rewrote prefs"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

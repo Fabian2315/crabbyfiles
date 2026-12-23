@@ -34,6 +34,7 @@
 //! pixmap is not rendered, and XEmbed legacy tray icons are
 //! out of scope.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use platform::dbus::Value;
@@ -333,7 +334,9 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         }
     }
     let items = match cur {
-        Value::Array { items, .. } => items,
+        // a{sv} only: another array shape is not a property
+        // dict, whatever its items look like.
+        Value::Array { element, items } if element == "{sv}" => items,
         _ => return Vec::new(),
     };
     // Scan past a junk prefix, but bounded, and known SNI /
@@ -417,6 +420,44 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         }
     }
     out
+}
+
+/// Parse a `Properties.GetAll` reply body for an SNI item.
+/// Exactly one `a{sv}` value, every entry a string key with
+/// a variant value, no duplicate keys: anything else (empty
+/// reply, non-dict, trailing values, junk entries) is a
+/// malformed reply and yields `None`, so the caller keeps
+/// any previous entry instead of registering an invented
+/// item from no evidence (proof15).
+pub fn parse_getall_reply(values: &[Value]) -> Option<Vec<(String, Value)>> {
+    let [value] = values else {
+        return None;
+    };
+    let Value::Array { element, items } = value else {
+        return None;
+    };
+    if element != "{sv}" {
+        return None;
+    }
+    // Bound the duplicate scan to what prop_pairs will read
+    // (take(8192)): a larger dict is refused outright rather
+    // than scanned quadratically/unboundedly first.
+    if items.len() > 8192 {
+        return None;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for item in items {
+        let Value::DictEntry(key, val) = item else {
+            return None;
+        };
+        let Value::String(key) = key.as_ref() else {
+            return None;
+        };
+        if !matches!(val.as_ref(), Value::Variant { .. }) || !seen.insert(key.as_str()) {
+            return None;
+        }
+    }
+    Some(prop_pairs(value))
 }
 
 fn prop<'a>(props: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
@@ -535,6 +576,7 @@ pub fn parse_menu_layout(values: &[Value]) -> Vec<TrayMenuEntry> {
             &values[1],
             0,
             true,
+            true,
             None,
             &mut Vec::new(),
             &mut out,
@@ -548,6 +590,7 @@ fn walk_menu(
     node: &Value,
     depth: u8,
     is_root: bool,
+    ancestor_actionable: bool,
     root_id: Option<i32>,
     poisoned_ids: &mut Vec<i32>,
     out: &mut Vec<TrayMenuEntry>,
@@ -593,20 +636,27 @@ fn walk_menu(
     // dbusmenu defaults are true when absent; a present but
     // wrong-typed value (Int32(0), "false", ...) is not
     // evidence of enabled/visible and fails closed.
-    let enabled = match prop(&props, "enabled") {
-        None => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => false,
-    };
-    let visible = match prop(&props, "visible") {
-        None => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => false,
-    };
+    // Children inherit an invisible/disabled/separator
+    // ancestor's fate (proof15): a submenu child was never
+    // shown as actionable under such a parent, whatever its
+    // own flags say.
+    let enabled = ancestor_actionable
+        && match prop(&props, "enabled") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => false,
+        };
+    let visible = ancestor_actionable
+        && match prop(&props, "visible") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => false,
+        };
     // Duplicate ids make a click ambiguous: differing
     // duplicates drop both (proof175), identical collapse. A
     // child reusing the root id is refused: that id addresses
     // the menu root itself (AboutToShow/click), not an entry.
+    let mut pushed = false;
     if !is_root
         && Some(id) != root_id
         && (separator || !label.trim().is_empty())
@@ -621,20 +671,34 @@ fn walk_menu(
             depth,
         };
         match out.iter().position(|e| e.id == id) {
-            Some(i) if out[i] == entry => {}
+            Some(i) if out[i] == entry => {
+                pushed = true;
+            }
             Some(i) => {
                 out.remove(i);
                 poisoned_ids.push(id);
             }
-            None => out.push(entry),
+            None => {
+                out.push(entry);
+                pushed = true;
+            }
         }
     }
     if let Some(Value::Array { items, .. }) = fields.get(2) {
         for child in items.iter().take(MAX_MENU_ITEMS * 2) {
             walk_menu(
                 child,
-                if is_root { 0 } else { depth + 1 },
+                // Depth tracks pushed ancestors only, so the
+                // flattened list's ancestor chain is exact.
+                if is_root {
+                    0
+                } else if pushed {
+                    depth + 1
+                } else {
+                    depth
+                },
                 false,
+                enabled && visible && !separator,
                 if is_root { Some(id) } else { root_id },
                 poisoned_ids,
                 out,
@@ -705,12 +769,36 @@ pub fn register_host(hosts: &mut Vec<String>, arg: &str, sender: &str) -> bool {
 /// id must not activate a disabled, invisible or separator
 /// entry the user never saw as actionable.
 pub fn menu_click_allowed(item: &TrayItem, entry_id: i32) -> bool {
-    valid_bus_name(&item.service)
-        && valid_object_path(&item.menu_path)
-        && item
-            .menu_entries
-            .iter()
-            .any(|e| e.id == entry_id && e.clickable())
+    if !valid_bus_name(&item.service) || !valid_object_path(&item.menu_path) {
+        return false;
+    }
+    let Some(index) = item.menu_entries.iter().position(|e| e.id == entry_id) else {
+        return false;
+    };
+    let entry = &item.menu_entries[index];
+    if !entry.clickable() {
+        return false;
+    }
+    // Every ancestor in the flattened list must itself be
+    // actionable (proof15): a directly-constructed entry
+    // list must not reintroduce a clickable child under an
+    // invisible/disabled/separator parent, or with a
+    // missing ancestor (depth jump).
+    let mut want = entry.depth;
+    for ancestor in item.menu_entries[..index].iter().rev() {
+        if want == 0 {
+            break;
+        }
+        if ancestor.depth == want - 1 {
+            if !ancestor.clickable() {
+                return false;
+            }
+            want -= 1;
+        } else if ancestor.depth < want - 1 {
+            return false;
+        }
+    }
+    want == 0
 }
 
 /// Whether a `StatusNotifierItemRegistered/Unregistered`
@@ -1007,7 +1095,16 @@ impl SniTransport {
             &[Value::String(ITEM_INTERFACE.into())],
             CALL_TIMEOUT,
         ) {
-            Ok(values) => values.first().map(prop_pairs).unwrap_or_default(),
+            Ok(values) => match parse_getall_reply(&values) {
+                Some(props) => props,
+                None => {
+                    // Malformed reply: keep any previous
+                    // entry, never register an invented item.
+                    self.last_event =
+                        format!("Tray item {service}{path} returned a malformed GetAll reply");
+                    return self.registry.get(service, path).is_some();
+                }
+            },
             Err(e) => {
                 self.last_event = format!("Tray item {service}{path} unreadable: {e}");
                 return self.registry.get(service, path).is_some();
@@ -2205,14 +2302,20 @@ mod proof2_tests {
         let mut item = item_from_props(
             "org.example.Mail",
             "/StatusNotifierItem",
-            &[("Title".to_string(), Value::String("Mail".into()))],
+            &[
+                ("Id".to_string(), Value::String("mail".into())),
+                ("Title".to_string(), Value::String("Mail".into())),
+            ],
         );
         item.menu_path = "/MenuBar".into();
         registry.try_register(item).unwrap();
         let mut other = item_from_props(
             "org.example.Chat",
             "/StatusNotifierItem",
-            &[("Title".to_string(), Value::String("Chat".into()))],
+            &[
+                ("Id".to_string(), Value::String("chat".into())),
+                ("Title".to_string(), Value::String("Chat".into())),
+            ],
         );
         other.menu_path = "/ChatMenu".into();
         registry.try_register(other).unwrap();
@@ -2573,6 +2676,133 @@ mod proof13_tests {
             None,
             "wrong element type accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn variant(v: Value) -> Value {
+        Value::variant(v).unwrap()
+    }
+
+    fn entry(id: i32, label: &str, extra: Vec<(Value, Value)>, kids: Vec<Value>) -> Value {
+        let mut props = vec![(
+            Value::String("label".into()),
+            variant(Value::String(label.into())),
+        )];
+        props.extend(extra);
+        Value::Struct(vec![
+            Value::Int32(id),
+            Value::dict("s", "v", props),
+            Value::array("v", kids.into_iter().map(variant).collect()),
+        ])
+    }
+
+    #[test]
+    fn proof15_children_of_invisible_or_disabled_parent_not_clickable() {
+        // A submenu child inherits its parent's fate: under
+        // an invisible or disabled parent it was never shown
+        // as actionable, so it must not be clickable (nor
+        // pass menu_click_allowed) on its own enabled/visible
+        // flags alone.
+        let layout = vec![
+            Value::UInt32(1),
+            entry(
+                0,
+                "",
+                vec![],
+                vec![
+                    entry(
+                        10,
+                        "Hidden parent",
+                        vec![(Value::String("visible".into()), variant(Value::Bool(false)))],
+                        vec![entry(11, "Hidden child", vec![], vec![])],
+                    ),
+                    entry(
+                        20,
+                        "Disabled parent",
+                        vec![(Value::String("enabled".into()), variant(Value::Bool(false)))],
+                        vec![entry(21, "Disabled child", vec![], vec![])],
+                    ),
+                ],
+            ),
+        ];
+        let entries = parse_menu_layout(&layout);
+        let mut item = item_from_props("org.example.App", "/StatusNotifierItem", &[]);
+        item.menu_path = "/MenuBar".into();
+        item.menu_entries = entries;
+        for child in [11, 21] {
+            assert!(
+                item.menu_entries
+                    .iter()
+                    .find(|e| e.id == child)
+                    .is_none_or(|e| !e.clickable()),
+                "child {child} of invisible/disabled parent is clickable: {:?}",
+                item.menu_entries
+            );
+            assert!(
+                !menu_click_allowed(&item, child),
+                "menu click allowed for child {child} of invisible/disabled parent"
+            );
+        }
+    }
+
+    #[test]
+    fn proof15_malformed_getall_reply_registers_no_invented_item() {
+        // fetch_item needs a live bus connection, so this
+        // drives the exact seam it uses on the reply:
+        // `values.first().map(prop_pairs)` -> item_from_props
+        // -> registry.try_register. A malformed GetAll reply
+        // (empty, non-dict, empty dict, or trailing junk
+        // after a valid dict) carries no item evidence and
+        // must not register an invented item.
+        let valid_dict = Value::dict(
+            "s",
+            "v",
+            vec![(
+                Value::String("Id".into()),
+                variant(Value::String("mail".into())),
+            )],
+        );
+        for reply in [
+            Vec::new(),
+            vec![Value::String("junk".into())],
+            vec![Value::Int32(3)],
+            vec![Value::dict("s", "v", vec![])],
+            vec![valid_dict, Value::String("trailing junk".into())],
+        ] {
+            let props = reply.first().map(prop_pairs).unwrap_or_default();
+            let item = item_from_props("org.example.App", "/StatusNotifierItem", &props);
+            let mut registry = TrayRegistry::default();
+            assert!(
+                registry.try_register(item).is_err() && registry.ordered().is_empty(),
+                "malformed GetAll reply {reply:?} registered an invented item"
+            );
+        }
+    }
+
+    #[test]
+    fn proof15_parse_getall_reply_direct_refusals_and_cap() {
+        let entry = |k: &str, v: &str| (Value::String(k.into()), variant(Value::String(v.into())));
+        let valid = Value::dict("s", "v", vec![entry("Id", "mail")]);
+        // Sanity: a well-formed reply parses.
+        let props = parse_getall_reply(&[valid.clone()]).expect("valid GetAll reply");
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "Id");
+        // Trailing junk after a valid dict is refused.
+        assert!(parse_getall_reply(&[valid.clone(), Value::String("junk".into())]).is_none());
+        // Duplicate keys are refused, even identical ones.
+        let dup = Value::dict("s", "v", vec![entry("Id", "mail"), entry("Id", "mail")]);
+        assert!(parse_getall_reply(&[dup]).is_none());
+        // Over the 8192-entry cap prop_pairs would scan: refused
+        // before any duplicate scan, however well-formed.
+        let over: Vec<_> = (0..8193).map(|i| entry(&format!("K{i}"), "v")).collect();
+        assert!(parse_getall_reply(&[Value::dict("s", "v", over)]).is_none());
+        // Exactly at the cap still parses.
+        let at: Vec<_> = (0..8192).map(|i| entry(&format!("K{i}"), "v")).collect();
+        assert!(parse_getall_reply(&[Value::dict("s", "v", at)]).is_some());
     }
 }
 

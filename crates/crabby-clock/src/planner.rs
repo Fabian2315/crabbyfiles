@@ -434,9 +434,12 @@ impl Recurrence {
         Ok(out)
     }
 
-    /// Occurrences in `[from, to]` (both inclusive), capped at
-    /// [`MAX_RECURRENCE_OCCURRENCES`]. An inverted window is
-    /// an empty list, not an error.
+    /// Occurrences in `[from, to]` (both inclusive). A
+    /// range holding more than [`MAX_RECURRENCE_OCCURRENCES`]
+    /// occurrences is an error, never a silently truncated
+    /// list presented as the whole range; exactly the cap
+    /// is a complete answer. An inverted window is an
+    /// empty list, not an error.
     pub fn occurrences_between(
         &self,
         start: CivilDate,
@@ -450,11 +453,23 @@ impl Recurrence {
             self.validate()?;
             return Ok(Vec::new());
         }
-        Ok(self
-            .occurrences(start, from, MAX_RECURRENCE_OCCURRENCES)?
-            .into_iter()
-            .filter(|d| *d <= to)
-            .collect())
+        let occ = self.occurrences(start, from, MAX_RECURRENCE_OCCURRENCES)?;
+        let out: Vec<CivilDate> = occ.into_iter().filter(|d| *d <= to).collect();
+        // A range holding more than the cap must refuse,
+        // not present the first cap-many as the whole range
+        // (proof round 15).
+        if out.len() == MAX_RECURRENCE_OCCURRENCES {
+            if let Some(after) = out.last().and_then(|last| last.add_days(1)) {
+                if let Some(next) = self.occurrences(start, after, 1)?.first() {
+                    if *next <= to {
+                        return Err(format!(
+                            "more than {MAX_RECURRENCE_OCCURRENCES} occurrences in range"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// First occurrence strictly after `after`, if any within
@@ -1558,22 +1573,35 @@ pub struct OffsetSegment {
 /// instants whose UTC year is outside 1900..=2200 (the rule
 /// engine's honest range).
 pub fn offset_timeline(city: &WorldCity, from_unix: i64, to_unix: i64) -> Vec<OffsetSegment> {
+    offset_timeline_checked(city, from_unix, to_unix).unwrap_or_default()
+}
+
+/// [`offset_timeline`] with refusal honesty: `None` for an
+/// invalid city, an inverted/empty or over-long window, or
+/// a window outside the rule engine's modelled coverage,
+/// instead of an empty list that reads as a checked
+/// timeline with no segments (proof round 15).
+pub fn offset_timeline_checked(
+    city: &WorldCity,
+    from_unix: i64,
+    to_unix: i64,
+) -> Option<Vec<OffsetSegment>> {
     if !city_is_valid(city)
         || to_unix <= from_unix
         || to_unix as i128 - from_unix as i128 > 5 * 366 * 86_400
     {
-        return Vec::new();
+        return None;
     }
     let from_year = civil_from_unix(from_unix, 0).year;
     // `to_unix` is exclusive: a window ending exactly at
     // 2201-01-01 covers only instants in 2200.
     let to_year = civil_from_unix(to_unix - 1, 0).year;
     if !(1900..=2200).contains(&from_year) || !(1900..=2200).contains(&to_year) {
-        return Vec::new();
+        return None;
     }
     if let Some(coverage) = analytics_coverage_start(city) {
         if from_unix < coverage {
-            return Vec::new();
+            return None;
         }
     }
     let mut points: Vec<i64> = transitions_between(city, from_unix, to_unix)
@@ -1586,18 +1614,20 @@ pub fn offset_timeline(city: &WorldCity, from_unix: i64, to_unix: i64) -> Vec<Of
     let mut bounds = vec![from_unix];
     bounds.extend(points);
     bounds.push(to_unix);
-    bounds
-        .windows(2)
-        .map(|w| {
-            let (offset_min, is_dst) = effective_offset(city, w[0]);
-            OffsetSegment {
-                from_unix: w[0],
-                to_unix: w[1],
-                offset_min,
-                is_dst,
-            }
-        })
-        .collect()
+    Some(
+        bounds
+            .windows(2)
+            .map(|w| {
+                let (offset_min, is_dst) = effective_offset(city, w[0]);
+                OffsetSegment {
+                    from_unix: w[0],
+                    to_unix: w[1],
+                    offset_min,
+                    is_dst,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// One UTC calendar year of DST for a city. The window is the
@@ -1613,9 +1643,15 @@ pub struct DstYearSummary {
     pub standard_seconds: i64,
     pub min_offset_min: i32,
     pub max_offset_min: i32,
-    /// First spring-forward (standard -> DST) instant, if any.
+    /// First spring-forward instant, if any: the first
+    /// transition where the offset increases (clocks jump
+    /// ahead), whether into DST or, as in Paraguay's 2024
+    /// permanent-offset adoption, into a new standard
+    /// offset. Direction, not the DST flag, decides.
     pub spring_forward: Option<i64>,
-    /// First fall-back (DST -> standard) instant, if any.
+    /// First fall-back instant, if any: the first
+    /// transition where the offset decreases, likewise by
+    /// direction rather than the DST flag.
     pub fall_back: Option<i64>,
 }
 
@@ -1643,15 +1679,22 @@ pub fn dst_year_summary(city: &WorldCity, year: i64) -> Option<DstYearSummary> {
             standard_seconds += seg.to_unix - seg.from_unix;
         }
     }
+    // Spring/fall are clock directions, not DST-flag
+    // edges: Paraguay's permanent-offset adoption springs
+    // forward into a standard offset (dst_after is false),
+    // and reporting no spring-forward that year hid the
+    // gap (proof round 15).
+    let direction =
+        |instant: i64| effective_offset(city, instant).0 - effective_offset(city, instant - 1).0;
     Some(DstYearSummary {
         year,
         spring_forward: transitions
             .iter()
-            .find(|(_, after)| *after)
+            .find(|(instant, _)| direction(*instant) > 0)
             .map(|(instant, _)| *instant),
         fall_back: transitions
             .iter()
-            .find(|(_, after)| !*after)
+            .find(|(instant, _)| direction(*instant) < 0)
             .map(|(instant, _)| *instant),
         transitions,
         dst_seconds,
@@ -1756,28 +1799,48 @@ pub fn alarm_dst_days(
 /// a policy for. Empty for most alarm times (03:30 is usually
 /// safe; 02:30 in US/EU cities is not).
 pub fn alarm_dst_impacts(city: &WorldCity, hour: u32, minute: u32, year: i64) -> Vec<AlarmDstDay> {
+    alarm_dst_impacts_checked(city, hour, minute, year).unwrap_or_default()
+}
+
+/// [`alarm_dst_impacts`] with refusal honesty: `None` for
+/// an invalid time, a year outside 1900..=2200, or a year
+/// only partially inside the rule engine's modelled
+/// coverage, instead of an empty list that reads as
+/// "checked, no alarm date affected" (proof round 15).
+/// A fully covered year with no gap/fold dates answers
+/// `Some([])`.
+pub fn alarm_dst_impacts_checked(
+    city: &WorldCity,
+    hour: u32,
+    minute: u32,
+    year: i64,
+) -> Option<Vec<AlarmDstDay>> {
     if hour > 23 || minute > 59 || !city_is_valid(city) || !(1900..=2200).contains(&year) {
-        return Vec::new();
+        return None;
     }
     if let Some(coverage) = analytics_coverage_start(city) {
         let jan1 = CivilDate::new(year, 1, 1).map(|d| d.to_days() * 86_400);
         if jan1.map(|start| start < coverage).unwrap_or(true) {
-            return Vec::new();
+            return None;
         }
     }
-    let Some(jan1) = CivilDate::new(year, 1, 1) else {
-        return Vec::new();
-    };
+    let jan1 = CivilDate::new(year, 1, 1)?;
     let days = if crate::time::is_leap_year(year) {
         366
     } else {
         365
     };
-    (0..days)
-        .filter_map(|i| jan1.add_days(i))
-        .filter_map(|date| alarm_dst_day(city, hour, minute, date))
-        .filter(|day| day.kind != AlarmDstKind::Unique)
-        .collect()
+    // All-or-nothing like alarm_dst_days: a date that fails
+    // to resolve must not silently shorten the year.
+    let mut out = Vec::new();
+    for i in 0..days {
+        let date = jan1.add_days(i)?;
+        let day = alarm_dst_day(city, hour, minute, date)?;
+        if day.kind != AlarmDstKind::Unique {
+            out.push(day);
+        }
+    }
+    Some(out)
 }
 
 // ---------- timer finish timeline ----------

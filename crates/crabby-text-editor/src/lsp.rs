@@ -1005,6 +1005,23 @@ pub fn parse_completion(result: &Json) -> (Vec<CompletionItem>, bool) {
         if label.is_empty() {
             continue;
         }
+        // Unhonourable items are skipped whole (proof15):
+        // snippet format (2, or anything malformed — plain
+        // text is 1/absent) would insert literal `$1`
+        // placeholders, and additionalTextEdits would be
+        // silently dropped (the import never lands). The
+        // client does not advertise either capability.
+        if let Some(format) = item.get("insertTextFormat") {
+            if format.as_i64() != Some(1) {
+                continue;
+            }
+        }
+        if let Some(edits) = item.get("additionalTextEdits") {
+            match edits.as_array() {
+                Some(edits) if edits.is_empty() => {}
+                _ => continue,
+            }
+        }
         // Fallback is the sanitised label: inserting the raw
         // label put exactly the bidi/format characters the
         // display hid into the document.

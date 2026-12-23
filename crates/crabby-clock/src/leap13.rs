@@ -1258,13 +1258,20 @@ pub fn simulate_alarms(
                     })
                 {
                     report.coalesced += 1;
+                    // Coalescing is still starting late when
+                    // the fire was deferred/queued past its
+                    // scheduled time (proof 14).
+                    let lateness = now.saturating_sub(item.scheduled_fire).max(0);
+                    report.max_lateness_secs = report.max_lateness_secs.max(lateness);
+                    report.total_lateness_secs =
+                        report.total_lateness_secs.saturating_add(lateness);
                     record(
                         &mut report,
                         SimEvent {
                             at_unix: now,
                             alarm_id: alarms[idx].id,
                             kind: SimEventKind::Coalesced,
-                            lateness_secs: 0,
+                            lateness_secs: lateness,
                         },
                     );
                     finish_firing(
@@ -1927,7 +1934,13 @@ pub fn transit_times(
         RiseSet::RisesAndSets { half_arc_deg, .. } => {
             let half_secs = (half_arc_deg / RATE).round() as i64;
             (
-                transit.checked_sub(half_secs),
+                // Already risen at `from_unix`: the rise
+                // bracketing this transit is in the past and
+                // must not be reported as a following event
+                // (proof 14).
+                transit
+                    .checked_sub(half_secs)
+                    .filter(|&rise| rise >= from_unix),
                 transit.checked_add(half_secs),
             )
         }
@@ -2605,6 +2618,11 @@ pub fn gregorian_from_discordian(dd: DiscordianDate) -> Option<CivilDate> {
         return None;
     }
     if dd.is_st_tibs_day {
+        // St. Tib's Day belongs to no season: contradictory
+        // season/day fields are forged, not ignored.
+        if dd.season != 0 || dd.day != 0 {
+            return None;
+        }
         return CivilDate::new(year, 2, 29);
     }
     if !(1..=5).contains(&dd.season) || !(1..=73).contains(&dd.day) {
@@ -3613,7 +3631,10 @@ pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
 
 /// Long weekends in a year: runs of at least three
 /// consecutive non-working days that include a weekday
-/// holiday.
+/// holiday. A run is reported by the year it starts in,
+/// at its full length even when it crosses into the next
+/// year (proof 14: the 2023-12-30..2024-01-01 break was
+/// clipped away by both yearly queries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LongWeekend {
     pub start: CivilDate,
@@ -3637,8 +3658,19 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
     while day <= end {
         if is_off(day) {
             let run_start = day;
+            // A run continuing from before the year was
+            // reported (at full length) by the year it
+            // started in; skip it here.
+            let continuing = day == start && is_off(day - 1);
             let mut has_weekday_holiday = false;
-            while day <= end && is_off(day) {
+            // The run may cross into the next year; follow
+            // it to its true end, refusing if it outruns
+            // the known holiday set rather than reporting
+            // a clipped length.
+            while is_off(day) {
+                if day > end + 366 {
+                    return None;
+                }
                 let wd = crate::time::weekday_from_days(day);
                 if wd != 0 && wd != 6 && holidays.binary_search(&day).is_ok() {
                     has_weekday_holiday = true;
@@ -3646,7 +3678,7 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
                 day += 1;
             }
             let length = (day - run_start) as u32;
-            if length >= 3 && has_weekday_holiday {
+            if !continuing && length >= 3 && has_weekday_holiday {
                 if let (Some(s), Some(e)) = (
                     CivilDate::from_days(run_start),
                     CivilDate::from_days(day - 1),

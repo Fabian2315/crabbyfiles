@@ -73,6 +73,8 @@ pub mod patch;
 pub mod patience;
 pub mod phonetic;
 pub mod piecetable;
+#[cfg(test)]
+mod proof15;
 pub mod prose;
 pub mod quickfix;
 pub mod references;

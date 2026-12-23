@@ -247,19 +247,28 @@ pub fn leq_db22(samples: &[(f64, f64)]) -> Option<f64> {
     if samples.is_empty() || samples.len() > MAX_ITEMS22B {
         return None;
     }
-    let mut weighted = 0.0;
-    let mut total_time = 0.0;
     for &(duration, level) in samples {
         if !positive22b(duration, 1.0e12) || !finite_in22b(level, -100.0, 300.0) {
             return None;
         }
-        weighted += duration * 10f64.powf(level / 10.0);
-        total_time += duration;
-        if !weighted.is_finite() || !total_time.is_finite() {
-            return None;
-        }
     }
-    ok22b(10.0 * (weighted / total_time).log10())
+    // Scale durations and powers by their maxima before
+    // summing: an unscaled subnormal duration times a
+    // quiet power underflowed to zero and reported -inf
+    // for a single sample (proof 14). The scale factors
+    // cancel in the ratio; the level shift is added back.
+    let max_duration = samples.iter().map(|s| s.0).fold(0.0f64, f64::max);
+    let max_level = samples.iter().map(|s| s.1).fold(f64::MIN, f64::max);
+    let mut weighted = 0.0;
+    let mut total_time = 0.0;
+    for &(duration, level) in samples {
+        weighted += (duration / max_duration) * 10f64.powf((level - max_level) / 10.0);
+        total_time += duration / max_duration;
+    }
+    if !weighted.is_finite() || weighted <= 0.0 || !total_time.is_finite() || total_time <= 0.0 {
+        return None;
+    }
+    ok22b(max_level + 10.0 * (weighted / total_time).log10())
 }
 
 /// Sabine reverberation time with an explicit sound speed:
@@ -1629,7 +1638,10 @@ pub fn bode_mag_first_order22(tau_secs: f64, w_rad_s: f64) -> Option<f64> {
         return None;
     }
     let x = w_rad_s * tau_secs;
-    ok22b(1.0 / (1.0 + x * x).sqrt())
+    // hypot, not sqrt(1 + x^2): x can reach 1e27 inside the
+    // input caps, where squaring overflowed and reported a
+    // false exact 0 instead of ~1e-27.
+    ok22b(1.0 / 1.0f64.hypot(x))
 }
 
 /// Bode phase (degrees) of a first-order low-pass:
@@ -1652,9 +1664,22 @@ pub fn bode_mag_second_order22(zeta: f64, wn_rad_s: f64, w_rad_s: f64) -> Option
         return None;
     }
     let r = w_rad_s / wn_rad_s;
+    if r > 1.0 {
+        // Scale by 1/r^2 (as the phase below scales by
+        // 1/r): at r = 1e160 (wn = 1e-145, w = 1e15, both
+        // inside the caps) r*r overflowed inside hypot's
+        // argument and reported a false exact 0, where the
+        // true magnitude ~1/r^2 = 1e-320 is a representable
+        // subnormal. inv*inv, not 1/(r*r), for the same
+        // reason.
+        let inv = 1.0 / r;
+        return ok22b(inv * inv / (1.0 - inv * inv).hypot(2.0 * zeta * inv));
+    }
     let real = 1.0 - r * r;
     let imag = 2.0 * zeta * r;
-    ok22b(1.0 / (real * real + imag * imag).sqrt())
+    // hypot, not sqrt(real^2 + imag^2): squaring overflowed
+    // for large r and reported a false exact 0 (proof 14).
+    ok22b(1.0 / real.hypot(imag))
 }
 
 /// Bode phase (degrees) of the standard second-order

@@ -608,6 +608,10 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                     None
                 }
             } else {
+                // Off is verified only when every listed radio
+                // of this kind is blocked (soft or hard); main's
+                // exact rfkill grammar above already refuses
+                // untyped/duplicate entries whole (proof15).
                 Some(radios.iter().all(|(_, soft, hard)| *soft || *hard))
             }
         }
@@ -1017,15 +1021,18 @@ pub fn execute_plan(
                     // anything further off still disagrees.
                     let max = read_sysfs_u32(&device.join("max_brightness")).unwrap_or(0);
                     let want_percent = v.clamp(5, 100) as u64;
-                    let verified = read_sysfs_u32(&device.join("actual_brightness"))
-                        .or_else(|_| read_sysfs_u32(&device.join("brightness")))
-                        .ok()
-                        .map(|actual| {
-                            actual == written
-                                || (max > 0
-                                    && (actual as u64 * 100 + max as u64 / 2) / max as u64
-                                        == want_percent)
-                        });
+                    // No actual_brightness = unverified
+                    // (proof14): falling back to the requested
+                    // `brightness` file verified itself.
+                    let verified =
+                        read_sysfs_u32(&device.join("actual_brightness"))
+                            .ok()
+                            .map(|actual| {
+                                actual == written
+                                    || (max > 0
+                                        && (actual as u64 * 100 + max as u64 / 2) / max as u64
+                                            == want_percent)
+                            });
                     return BackendOutcome::Applied {
                         argv: vec![format!("sysfs:{}", device.display())],
                         verified,
@@ -2309,5 +2316,78 @@ mod proof13_tests {
             runner.calls
         );
         assert!(state.wifi && inverse.is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_brightness_without_actual_is_unverified_not_verified() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = dir.join("intel_backlight");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("max_brightness"), "255").unwrap();
+        std::fs::write(device.join("brightness"), "10").unwrap();
+        let mut state = QuickState::default();
+        let p = state.plan(Change::Slider(Slider::Brightness, 50)).unwrap();
+        struct OkRunner;
+        impl CommandRunner for OkRunner {
+            fn run(&mut self, _argv: &[String]) -> Result<(), RunnerError> {
+                Ok(())
+            }
+        }
+        let mut runner = OkRunner;
+        let outcome = execute_plan(&p, &mut runner, &dir, false);
+        assert!(
+            matches!(outcome, BackendOutcome::Applied { verified: None, .. }),
+            "requested value verified itself: {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_rfkill_duplicate_soft_and_untyped_entries_unverifiable() {
+        // A second "Soft blocked:" line under one header is
+        // malformed evidence, not a second (untyped) radio:
+        // it must not verify wifi-off.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Wifi, false),
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tSoft blocked: no\n"
+            ),
+            None,
+            "duplicate Soft blocked verified wifi-off"
+        );
+        // Nor airplane-on, even when both copies agree.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, true),
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tSoft blocked: yes\n"
+            ),
+            None,
+            "duplicate Soft blocked verified airplane-on"
+        );
+        // An untyped entry (no `N: name: Type` header) is
+        // not evidence about any radio: alone or beside a
+        // typed one it must not verify airplane-on.
+        for text in [
+            "mystery radio\n\tSoft blocked: yes\n",
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\nmystery radio\n\tSoft blocked: yes\n",
+            "\tSoft blocked: yes\n",
+        ] {
+            assert_eq!(
+                parse_readback(&Change::Toggle(Toggle::Airplane, true), "rfkill", text),
+                None,
+                "untyped rfkill entry verified airplane-on: {text:?}"
+            );
+        }
     }
 }

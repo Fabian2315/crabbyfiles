@@ -1397,6 +1397,21 @@ impl Wm {
             })
             .take(layout.zones().len())
             .collect();
+        // Prevalidate every target (proof14): a fullscreen
+        // window later in MRU errored after earlier windows
+        // were already snapped — partial apply + Err.
+        for id in &ids {
+            let w = self.window(*id).ok_or_else(|| format!("no window {id}"))?;
+            if matches!(w.state, WindowState::Minimized | WindowState::Fullscreen) {
+                return Err(format!(
+                    "window {id} is {:?}; restore it before snapping",
+                    w.state
+                ));
+            }
+            if self.monitor(w.monitor).is_none() {
+                return Err("window has no monitor".into());
+            }
+        }
         for (id, zone) in ids.iter().zip(layout.zones()) {
             self.snap(*id, *zone)?;
         }
@@ -2262,6 +2277,40 @@ mod proof13_tests {
         let a = wm.add_window("A", "a", ws, mon).unwrap();
         let b = wm.add_window("B", "b", ws, mon).unwrap();
         assert_ne!(a, b, "allocator reissued id {a}");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_snap_layout_error_leaves_model_unchanged() {
+        let mut wm = demo_wm();
+        let ws = wm.workspaces[0].id;
+        let ids: Vec<u64> = wm
+            .mru
+            .iter()
+            .copied()
+            .filter(|id| wm.window(*id).is_some_and(|w| w.workspace == ws))
+            .collect();
+        assert!(ids.len() >= 2, "demo ws1 windows: {ids:?}");
+        let (first, second) = (ids[0], ids[1]);
+        wm.set_state(second, WindowState::Fullscreen).unwrap();
+        let before: Vec<(u64, Geo, Placement, WindowState)> = wm
+            .windows
+            .iter()
+            .map(|w| (w.id, w.rect, w.placement, w.state))
+            .collect();
+        let result = wm.apply_snap_layout(ws, SnapLayout::MainAndStack);
+        let after: Vec<(u64, Geo, Placement, WindowState)> = wm
+            .windows
+            .iter()
+            .map(|w| (w.id, w.rect, w.placement, w.state))
+            .collect();
+        assert!(
+            result.is_err() && before == after,
+            "partial snap: result={result:?} first={first}"
+        );
     }
 }
 

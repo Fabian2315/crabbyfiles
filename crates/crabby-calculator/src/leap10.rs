@@ -1118,7 +1118,12 @@ pub fn markov_absorbing_analysis(p: &[Vec<f64>]) -> Option<AbsorbingChain> {
         return None;
     }
     let n = p.len();
-    let absorbing: Vec<usize> = (0..n).filter(|&i| (p[i][i] - 1.0).abs() <= 1e-12).collect();
+    // Absorbing means no escape probability at all: a
+    // 1e-12 tolerance on P[i][i] swallowed a genuine
+    // 1e-13 escape and misclassified the state.
+    let absorbing: Vec<usize> = (0..n)
+        .filter(|&i| (0..n).all(|j| j == i || p[i][j] == 0.0) && p[i][i] > 0.0)
+        .collect();
     let transient: Vec<usize> = (0..n).filter(|i| !absorbing.contains(i)).collect();
     if absorbing.is_empty() {
         return None;
@@ -2931,7 +2936,10 @@ pub fn apr_with_fees(
         if monthly == 0.0 {
             payment * months as f64
         } else {
-            payment * (1.0 - (1.0 + monthly).powi(-(months as i32))) / monthly
+            // -expm1(-months ln1p(r)): 1 - (1+r)^-months
+            // cancelled for the tiny monthly rates a tiny
+            // fee implies, walking bisection to a wrong APR.
+            payment * (-(-(months as f64) * monthly.ln_1p()).exp_m1()) / monthly
         }
     };
     // PV decreases in the rate; bracket and bisect.

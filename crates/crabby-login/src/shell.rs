@@ -430,7 +430,24 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
 /// first (or last, moving backwards) focusable node. `None`
 /// when nothing is focusable.
 pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    // Duplicate ids collapse to their first occurrence and
+    // empty ids are never a target (proof15, mirroring
+    // crabby-lock): stepping from "a" must reach the next
+    // distinct node, not land on the second "a" and trap
+    // keyboard focus.
+    let mut seen: Vec<&str> = Vec::new();
+    let focusable: Vec<&AccessNode> = nodes
+        .iter()
+        .filter(|n| n.focusable && !n.id.is_empty())
+        .filter(|n| {
+            if seen.contains(&n.id.as_str()) {
+                false
+            } else {
+                seen.push(n.id.as_str());
+                true
+            }
+        })
+        .collect();
     if focusable.is_empty() {
         return None;
     }
@@ -847,5 +864,41 @@ mod proof6_tests {
             "Roshan"
         );
         assert!(!is_clean_label("Ros\u{2061}han", 64));
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn node(id: &str) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        }
+    }
+    #[test]
+    fn proof15_next_focus_skips_duplicate_and_empty_ids() {
+        // Duplicate ids are one focus target: forward from
+        // "a" must reach "b", not land on "a" again and trap
+        // keyboard focus. Empty ids are never a target.
+        let dup = [node("a"), node("a"), node("b")];
+        assert_eq!(next_focus(&dup, Some("a"), true).as_deref(), Some("b"));
+        let empty_mid = [node("a"), node(""), node("b")];
+        assert_eq!(
+            next_focus(&empty_mid, Some("a"), true).as_deref(),
+            Some("b")
+        );
+        let empty_first = [node(""), node("b")];
+        assert_eq!(next_focus(&empty_first, None, true).as_deref(), Some("b"));
+        let empty_back = [node("b"), node(""), node("a")];
+        assert_eq!(
+            next_focus(&empty_back, Some("a"), false).as_deref(),
+            Some("b")
+        );
     }
 }

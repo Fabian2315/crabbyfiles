@@ -165,7 +165,9 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
         ));
     }
     let mut written: Vec<(String, String)> = Vec::new();
-    for (service, path) in pins.iter().take(4096) {
+    // Filter/dedupe before the cap (proof14): 4096 junk pins
+    // crowded a valid pin out of the take(4096) prefix.
+    for (service, path) in pins.iter() {
         if written.len() >= MAX_TRAY_PINS {
             break;
         }
@@ -1027,9 +1029,9 @@ future-thing xyz
                 "org.example.App".to_string(),
                 "/StatusNotifierItem".to_string(),
             ),
-            // A free-form label is not a tray identity and a
-            // newline/control service is refused outright,
-            // never an extra record.
+            // A space-bearing service is not a bus name and a
+            // newline/control service is refused outright:
+            // neither becomes a pin or an extra record.
             ("evil app".to_string(), "/x".to_string()),
             ("evil\ntoggle wifi on".to_string(), "/y".to_string()),
             ("bad".to_string(), "not-a-path".to_string()),
@@ -1043,8 +1045,13 @@ future-thing xyz
         assert!(!text.contains("\ntoggle wifi on\ntray"), "{text}");
         let (_back, repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
         assert!(repairs.is_empty(), "{repairs:?}");
-        assert_eq!(back_pins.len(), 1);
-        assert_eq!(back_pins[0].0, "org.example.App");
+        assert_eq!(
+            back_pins,
+            vec![(
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string()
+            )]
+        );
         // Malformed / duplicate / over-cap pins become notes.
         let mut hostile = String::from(
             "crabby-quicksettings 1\ntray-pin %zz /x\ntray-pin org.example.A relative\ntray-pin org.example.A /x\ntray-pin org.example.A /x\n",
@@ -1115,6 +1122,9 @@ future-thing xyz
     #[cfg(unix)]
     #[test]
     fn depth_tray_pin_unicode_whitespace_roundtrips_and_repairs_bounded() {
+        // Unicode-whitespace identities are not bus names /
+        // object paths: refused outright (proof15), never
+        // escaped into a pin that can never match an item.
         let state = QuickState::default();
         // Unicode-whitespace identities are not bus names/paths:
         // dropped, while a real identity round-trips exactly.
@@ -1129,6 +1139,11 @@ future-thing xyz
             ),
         ];
         let text = serialize_with_tray_pins(&state, &pins);
+        assert_eq!(text.matches("tray-pin ").count(), 1, "{text}");
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "{text}"
+        );
         let (_back, _repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
         assert_eq!(back_pins, pins[1..].to_vec());
         let mut hostile = String::from("crabby-quicksettings 1\n");
@@ -1280,6 +1295,84 @@ mod proof13_tests {
         assert!(
             !state.get(crate::model::Toggle::Bluetooth),
             "NBSP-separated record applied"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_tray_pin_crowdout_does_not_drop_valid_pin() {
+        let mut pins: Vec<(String, String)> = (0..4096)
+            .map(|i| (format!("bad\n{i}"), "/x".to_string()))
+            .collect();
+        pins.push(("org.example.App".into(), "/StatusNotifierItem".into()));
+        let text = serialize_with_tray_pins(&QuickState::default(), &pins);
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "valid pin crowded out: {text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_impossible_tray_pin_identities_do_not_crowd_out_valid_pin() {
+        // 128 pins that can never be D-Bus identities: a
+        // service containing a space, and an object path
+        // with an empty (`//`) element. Neither may consume
+        // the pin cap ahead of a valid pin, on write or load.
+        let junk: Vec<(String, String)> = (0..MAX_TRAY_PINS)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (format!("bad svc{i}"), "/StatusNotifierItem".to_string())
+                } else {
+                    (
+                        format!("org.example.App{i}"),
+                        format!("//StatusNotifierItem{i}"),
+                    )
+                }
+            })
+            .collect();
+        let valid = (
+            "org.example.App".to_string(),
+            "/StatusNotifierItem".to_string(),
+        );
+        let mut pins = junk.clone();
+        pins.push(valid.clone());
+        let text = serialize_with_tray_pins(&QuickState::default(), &pins);
+        assert!(
+            text.contains("tray-pin org.example.App /StatusNotifierItem"),
+            "valid pin crowded out by impossible identities: {text}"
+        );
+        assert!(
+            !text.contains("%20") && !text.contains("//StatusNotifierItem"),
+            "impossible pin identity written to store: {text}"
+        );
+        // Load side: same junk as store lines (space escaped
+        // as the writer escapes it), valid pin last. Junk is
+        // dropped *and reported*; the valid pin survives.
+        let mut store = String::from("crabby-quicksettings 1\n");
+        for (service, path) in &junk {
+            store.push_str(&format!(
+                "tray-pin {} {}\n",
+                esc_tray_id(service),
+                esc_tray_id(path)
+            ));
+        }
+        store.push_str("tray-pin org.example.App /StatusNotifierItem\n");
+        let (_state, repairs, loaded) = deserialize_with_tray_pins(&store).unwrap();
+        assert_eq!(
+            loaded,
+            vec![valid],
+            "impossible identities kept / valid pin crowded out on load"
+        );
+        assert!(
+            repairs.iter().any(|r| r.contains("tray-pin")),
+            "dropped junk pins not reported: {repairs:?}"
         );
     }
 }

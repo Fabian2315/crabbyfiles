@@ -624,14 +624,31 @@ pub fn rebase(op: &Operation, over: &[Operation], op_priority: bool) -> Result<O
             })
             .sum()
     };
+    op.validate()?;
     let mut work = 0usize;
     let mut current = op.clone();
     for other in over {
-        if !other.is_identity() && !current.is_identity() {
-            work = work.saturating_add(insert_chars(&current) + insert_chars(other));
-            if work > MAX_REBASE_WORK_CHARS {
-                return Err("rebase work budget exceeded".to_string());
+        // Identity ops are O(1) here (proof15): routing them
+        // through transform cloned/recounted the whole
+        // insert text per op, so 10k identities over a
+        // 1M-char insert copied ~10 GB. Validate the
+        // identity (retain-only, cheap) and its base length
+        // — a mismatched identity still errors — then skip.
+        if other.is_identity() {
+            other.validate()?;
+            if other.base_len != current.base_len {
+                return Err(format!(
+                    "transform: base lengths differ ({} vs {})",
+                    current.base_len, other.base_len
+                ));
             }
+            continue;
+        }
+        // Charge even when `current` is identity: transform
+        // still clones `other`'s insert text.
+        work = work.saturating_add(insert_chars(&current) + insert_chars(other));
+        if work > MAX_REBASE_WORK_CHARS {
+            return Err("rebase work budget exceeded".to_string());
         }
         let (rebased, _) = transform(&current, other, op_priority)?;
         current = rebased;

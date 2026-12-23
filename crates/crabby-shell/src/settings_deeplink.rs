@@ -261,10 +261,30 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             // pages-listing form `settings://<cat>/ext.<module>`
             // normalize to the full registry row id.
             if let Some(module) = r.strip_prefix("ext.") {
-                if !module.contains('.') && settings_registry::page_for_module(module).is_some() {
-                    Some(format!("ext.{module}.__header"))
-                } else {
-                    Some(r.to_string())
+                // An ext row must name a known module hosted in
+                // this link's category (proof14: a display link
+                // carrying ext.notifications.* landed on the
+                // wrong category, and ext.unknownmodule was
+                // accepted as a row).
+                let module = module.split('.').next().unwrap_or("");
+                // Hosted = registry page in this category, or a
+                // core page in this category naming the module
+                // (apps.startup hosts ext.apps under Startup).
+                let hosted = settings_registry::PAGES
+                    .iter()
+                    .any(|p| p.module == module && p.category == category)
+                    || settings_core::CORE_PAGES
+                        .iter()
+                        .any(|p| p.ext_module == Some(module) && p.category == category);
+                match hosted.then_some(()) {
+                    Some(()) => {
+                        if r.matches('.').count() == 1 {
+                            Some(format!("ext.{module}.__header"))
+                        } else {
+                            Some(r.to_string())
+                        }
+                    }
+                    _ => return Err("settings row belongs to a different category".into()),
                 }
             } else if settings_registry::page_for_module(page).is_some()
                 && category_slug(category) != page
@@ -531,5 +551,24 @@ mod tests {
         let ok_row = "a".repeat(MAX_ROW_ID_CHARS - "ext.notifications.".len());
         let link = parse_settings_deeplink(&format!("settings://notifications/{ok_row}")).unwrap();
         assert_eq!(parse_settings_deeplink(&link.to_uri()).unwrap(), link);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_ext_row_must_belong_to_link_category() {
+        for link in [
+            "crabby-settings://display/ext.notifications.dnd",
+            "crabby-settings://display/ext.unknownmodule.dnd",
+            "crabby-settings://display/ext.unknownmodule",
+        ] {
+            assert!(
+                parse_settings_deeplink(link).is_err(),
+                "{link} accepted: {:?}",
+                parse_settings_deeplink(link)
+            );
+        }
     }
 }

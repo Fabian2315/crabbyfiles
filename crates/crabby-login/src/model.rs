@@ -316,6 +316,12 @@ impl PowerMenu {
     /// Confirm, honouring the deadline from `request_at`. An
     /// expired confirmation resets to idle and plans nothing.
     pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
+        // A deadline-less (legacy/forged) confirmation cannot
+        // prove freshness against a clock (proof14).
+        if matches!(self.phase, PowerPhase::Confirming(_)) && self.confirm_deadline_unix.is_none() {
+            self.cancel();
+            return None;
+        }
         if self.confirmation_expired(now_unix) {
             self.cancel();
             return None;
@@ -461,10 +467,12 @@ impl LocalePicker {
         self.keyboard = cycle(self.keyboard, KEYBOARDS.len(), forward);
     }
     pub fn locale(&self) -> &'static LocaleOption {
-        &LOCALES[self.locale.min(LOCALES.len() - 1)]
+        // Forged index falls back to default, never clamps to
+        // a real unrelated locale (proof14).
+        LOCALES.get(self.locale).unwrap_or(&LOCALES[0])
     }
     pub fn keyboard(&self) -> &'static KeyboardLayout {
-        &KEYBOARDS[self.keyboard.min(KEYBOARDS.len() - 1)]
+        KEYBOARDS.get(self.keyboard).unwrap_or(&KEYBOARDS[0])
     }
     /// Match a `LANG`-style value to a known locale, if present.
     /// Accepts `de_DE.UTF-8`, `de_DE`, `de_DE@euro` and a bare
@@ -496,7 +504,9 @@ impl LocalePicker {
             None => (lang, None),
         };
         if let Some(m) = modifier {
-            if m.is_empty() || !m.bytes().all(|b| b.is_ascii_lowercase()) {
+            // Only the modifier locale writers emit here
+            // (proof14): `de@anything` is not a selection.
+            if m != "euro" {
                 return p;
             }
         }
@@ -505,11 +515,8 @@ impl LocalePicker {
             None => (rest, None),
         };
         if let Some(e) = encoding {
-            if e.is_empty()
-                || !e
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
+            // Canonical UTF-8 spellings only (proof14).
+            if !matches!(e, "UTF-8" | "utf8" | "UTF8") {
                 return p;
             }
         }
@@ -2160,6 +2167,43 @@ mod proof7_tests {
                 );
             }
             other => panic!("expected WrongEntry, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_deadline_less_confirmation_cannot_confirm_at_any_time() {
+        let mut p = PowerMenu::default();
+        p.request(PowerAction::ShutDown);
+        assert_eq!(
+            p.confirm_at(i64::MAX),
+            None,
+            "no-deadline dialog confirmed at i64::MAX"
+        );
+        assert_eq!(p.phase, PowerPhase::Idle);
+    }
+    #[test]
+    fn proof14_forged_locale_index_and_junk_lang_fall_back() {
+        let p = LocalePicker {
+            locale: 999,
+            keyboard: 999,
+        };
+        assert_eq!(p.locale().code, LocalePicker::default().locale().code);
+        assert_eq!(p.keyboard().code, LocalePicker::default().keyboard().code);
+        for lang in [
+            "de_DE.UTF-8;evil",
+            "de@anything",
+            " de_DE ",
+            "de_DE@euro;junk",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                LocalePicker::default().locale().code,
+                "{lang:?} repaired into a locale"
+            );
         }
     }
 }

@@ -27,6 +27,14 @@ pub const MAX_SERIALIZED_BYTES: usize = 16_000_000;
 /// without it, squashing could hold up to `MAX_NODES` full texts
 /// (each up to `MAX_TEXT_BYTES`) in memory at once.
 pub const MAX_SQUASH_TEXT_BYTES: usize = 32_000_000;
+/// Aggregate cap on replay work (bytes memmoved/compared/
+/// copied) along any root -> node path in a tree accepted
+/// by [`UndoTree::deserialize`]: per-node and serialised
+/// caps alone allowed
+/// 20k one-byte inserts at offset 0 into a 200k text —
+/// ~4 GB of memmove from a ~1 MB file (proof15).
+/// Deserialise refuses past the budget instead of grinding.
+pub const MAX_DESERIALIZE_REPLAY_BYTES: usize = 64_000_000;
 
 pub type NodeId = usize;
 pub const ROOT: NodeId = 0;
@@ -862,6 +870,19 @@ impl UndoTree {
         // every branch); length/position honesty is.
         let mut text_lens: Vec<usize> = vec![0; raw_nodes.len()];
         text_lens[ROOT] = root_text.len();
+        // Replay-work budget (proof15): reconstructing any
+        // node's text applies each delta on the root -> node
+        // path with `replace_range`, memmoving the tail
+        // after the edit. Charge tail + removed + inserted
+        // per node, cumulative root -> node in this same
+        // parent-first pass, and refuse if *any* path
+        // exceeds the cap: budgeting only root -> current
+        // let a forged side chain (current at the root)
+        // deserialize and land quadratic replay on a later
+        // goto/text_at/redo. Inverse replay charges the
+        // same tail, so a goto between two budgeted nodes
+        // is bounded by twice the cap.
+        let mut replay_work: Vec<usize> = vec![0; raw_nodes.len()];
         for i in 1..raw_nodes.len() {
             let parent = raw_nodes[i].parent.unwrap_or(ROOT);
             let parent_len = text_lens[parent];
@@ -874,6 +895,14 @@ impl UndoTree {
                 return Err("history node text exceeds cap".to_string());
             }
             text_lens[i] = len;
+            let tail = parent_len - node.pos - node.removed.len();
+            replay_work[i] = replay_work[parent]
+                .saturating_add(tail)
+                .saturating_add(node.removed.len())
+                .saturating_add(node.inserted.len());
+            if replay_work[i] > MAX_DESERIALIZE_REPLAY_BYTES {
+                return Err("history replay work exceeds cap".to_string());
+            }
         }
         let current = current.ok_or("missing current id")?;
         if current >= raw_nodes.len() {

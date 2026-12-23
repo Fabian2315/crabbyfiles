@@ -220,11 +220,15 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
     // First row for a name claims it, even when filtered
     // (nologin/system uid): NSS resolves the first row, so
     // a later same-name login row is a different identity
-    // than the credential check would use. Identity
+    // than the credential check would use. Same for a uid
+    // (proof15): a locked/nologin first row for uid 1000
+    // claims that uid, so a later valid row under another
+    // name is not listed as the signed-in identity. Identity
     // signatures (excluding GECOS) plus poisoned names/uids
     // (proof171, login parity) additionally remove both rows
     // when a differing duplicate reaches validation.
     let mut claimed_names: HashSet<String> = HashSet::new();
+    let mut claimed_uids: HashSet<u32> = HashSet::new();
     type Sig = (String, String, u32, String, String, String);
     let mut sig_by_name: HashMap<String, Sig> = HashMap::new();
     let mut sig_by_uid: HashMap<u32, Sig> = HashMap::new();
@@ -254,6 +258,19 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         // duplicate can poison both rows (main); it is
         // never itself added below.
         let duplicate_name = !claimed_names.insert(f[0].to_string());
+        // Claim the (canonical) uid independently too
+        // (proof15): a duplicate-name row still claims its
+        // uid, and a locked/nologin first row claims its uid
+        // so a later valid row under another name is not
+        // listed. A non-canonical uid/gid claims no uid: it
+        // is not the identity other passwd readers resolve
+        // and must not shadow the canonical row. A duplicate
+        // is carried through validation so a differing
+        // duplicate can still poison both rows (proof171).
+        let duplicate_uid = match (parse_canonical_id(f[2]), parse_canonical_id(f[3])) {
+            (Some(uid), Some(_gid)) => !claimed_uids.insert(uid),
+            _ => false,
+        };
         // Login parity: locked/passwordless rows and a non-clean
         // home are not sign-in targets, even for the current uid.
         if f[1].is_empty()
@@ -282,6 +299,11 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             continue;
         };
         let shell = f[6];
+        // Locked (`!`/`*`) or passwordless (empty) password
+        // field is not a login-ready account (proof14).
+        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
+            continue;
+        }
         if !is_valid_username(username) || !(1000..=59999).contains(&uid) || !is_login_shell(shell)
         {
             continue;
@@ -312,8 +334,8 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             poisoned_uids.insert(uid);
             continue;
         }
-        if duplicate_name {
-            // First row claimed this name but was filtered
+        if duplicate_name || duplicate_uid {
+            // First row claimed this name/uid but was filtered
             // (no signature): the later login row is a
             // different identity than NSS resolves.
             continue;
@@ -364,30 +386,53 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     // the signed-in list and the auth identity can name
     // different accounts for the same uid. Two distinct such
     // names for one uid is ambiguous identity evidence: fail
-    // closed, no first-wins. (A nologin alias is not a login
-    // identity and does not create that ambiguity; for
+    // closed, no first-wins. (A locked/nologin first row
+    // claims the uid, proof15; a later nologin alias after a
+    // valid first row does not create ambiguity. For
     // non-login uids like root there is no shell requirement.)
     // Scan every line (content is byte-bounded above): an
     // alias row past any line cap would otherwise hide the
     // ambiguity.
     let login_range = (1000..=59999).contains(&uid);
     let mut found: Option<&str> = None;
+    let mut claimed = false;
     for line in content.split('\n') {
         // Same row eligibility as parse_passwd_users (char cap
         // only): an extra byte cap here hid a multibyte-padded
         // alias row, making UID ambiguity order-dependent.
-        if line.chars().count() > 4096 {
+        if line.chars().count() > 4096 || line.contains('\r') {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() == 7
-            && !line.contains('\r')
-            && !f[1].is_empty()
+        if f.len() != 7
+            || parse_canonical_id(f[2]) != Some(uid)
+            || parse_canonical_id(f[3]).is_none()
+        {
+            continue;
+        }
+        if !claimed {
+            claimed = true;
+            // The first canonical row for this uid is the
+            // identity NSS resolves (proof15): if it is not
+            // a login-ready identity (invalid name, non-clean
+            // home, or for a login-range uid a
+            // locked/passwordless field or a non-login shell),
+            // no later row under another name may be resolved
+            // in its place.
+            if !is_valid_username(f[0])
+                || !f[5].starts_with('/')
+                || f[1].is_empty()
+                || f[1].starts_with('!')
+                || f[1].starts_with('*')
+                || (login_range && !is_login_shell(f[6]))
+            {
+                return None;
+            }
+        }
+        if !f[1].is_empty()
             && !f[1].starts_with('!')
             && !f[1].starts_with('*')
             && f[5].starts_with('/')
-            && parse_canonical_id(f[2]) == Some(uid)
-            && parse_canonical_id(f[3]).is_some()
             && is_valid_username(f[0])
             && (!login_range || is_login_shell(f[6]))
         {
@@ -1228,19 +1273,32 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             continue;
         }
         if let Some(&slot) = out_index.get(&id) {
+            // Sensitivity ORs across duplicates whatever
+            // their timestamps/order (proof15; proof14 was
+            // equal timestamps): a benign newer/older twin
+            // must not erase a sensitive row's classification,
+            // even when the newer row wins display.
+            let sensitive = out[slot].sensitive || note.sensitive;
             if created > out[slot].at_unix {
                 out[slot] = note;
+                out[slot].sensitive = sensitive;
             } else if created == out[slot].at_unix
                 && (note.app != out[slot].app
                     || note.title != out[slot].title
                     || note.body != out[slot].body
                     || note.sensitive != out[slot].sensitive)
+                && !sensitive
             {
                 // Equal-time conflicting duplicates are a splice:
                 // drop the id rather than last-wins content.
+                // (When either twin is sensitive, proof14 keeps
+                // one row with sensitivity ORed instead of
+                // dropping the sensitive classification.)
                 conflicted_ids.insert(id);
                 out.remove(slot);
                 out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+            } else {
+                out[slot].sensitive = sensitive;
             }
         } else if seen_ids.contains(&id) {
             continue; // a read row already claimed this id
@@ -1482,6 +1540,23 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items,
         _ => return None,
     };
+    // Duplicate known keys are ambiguous evidence (proof14,
+    // extending proof13 capability handling): first-wins
+    // status/metadata/volume/position is not a session.
+    let dup_known = |items: &[Value], keys: &[&str]| {
+        keys.iter().any(|key| {
+            items
+                .iter()
+                .filter(|item| {
+                    matches!(item, Value::DictEntry(k, _) if matches!(k.as_ref(), Value::String(name) if name == key))
+                })
+                .count()
+                > 1
+        })
+    };
+    if dup_known(items, &["PlaybackStatus", "Metadata", "Position", "Volume"]) {
+        return None;
+    }
     // Missing/invalid status is not a session at all; never
     // fabricate "Stopped" for a player we could not read.
     // Exact status vocabulary, judged on the raw string:
@@ -1497,6 +1572,11 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items.as_slice(),
         _ => &[],
     };
+    // Duplicate metadata keys poison that field only
+    // (main, proof171): dict_get returns None for a
+    // duplicated title/artist/album/length, so the field
+    // reads as unknown rather than first-wins, while the
+    // session itself stands.
     // Identity is the player's name, never a track title:
     // a missing title is "Unknown title", not fabricated
     // from the app name. (Identity is still accepted for
@@ -2860,11 +2940,13 @@ mod proof2_tests {
                        bob:x:1000:1000:Bob:/home/bob:/bin/bash\n\
                        carol:x:1001:1001:Carol:/home/carol:/bin/true\n\
                        dave:x:+1002:1002:Dave:/home/dave:/bin/bash\n";
+        // proof15: alice's nologin first row claims uid 1000,
+        // so bob's later valid row for that uid is neither
+        // listed nor resolved as the signed-in identity
+        // (supersedes the earlier bob-listed expectation).
         let users = parse_passwd_users(content, Some(1000));
-        assert_eq!(users.len(), 1);
-        assert_eq!(users[0].id, "bob");
-        assert!(users[0].signed_in);
-        assert_eq!(username_for_uid(content, 1000).as_deref(), Some("bob"));
+        assert!(users.is_empty(), "{users:?}");
+        assert_eq!(username_for_uid(content, 1000), None);
         // $USER never overrides a known uid.
         assert_eq!(
             current_username(Some(content), Some(4242), Some("alice")),
@@ -3552,5 +3634,111 @@ mod proof13_tests {
             status.kind == NetworkKind::Offline && accepted.is_empty(),
             "{status:?} accepted wireless: {accepted:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_equal_timestamp_duplicate_keeps_sensitivity() {
+        let text = "crabby-shell-notifications 1\n7\t1000\t1\t0\t0\tMail\tYour code is 123456\thello\t\t\t\n7\t1000\t1\t0\t0\tMail\tHi\thello\t\t\t\n";
+        let notes = parse_notifications_at(text, 2000);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].sensitive,
+            "equal-ts duplicate erased sensitivity: {notes:?}"
+        );
+    }
+    #[test]
+    fn proof14_mpris_duplicate_status_and_nonexact_spelling_refused() {
+        fn dict(pairs: Vec<(&str, Value)>) -> Value {
+            Value::dict(
+                "s",
+                "v",
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                    .collect(),
+            )
+        }
+        let dup = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("PlaybackStatus", Value::String("Stopped".into())),
+            ("CanPause", Value::Bool(true)),
+        ])];
+        assert!(
+            extract_mpris(&dup, None).is_none(),
+            "duplicate status first-wins"
+        );
+        for status in ["Play\u{200b}ing", " Playing "] {
+            let props = vec![dict(vec![("PlaybackStatus", Value::String(status.into()))])];
+            assert!(
+                extract_mpris(&props, None).is_none(),
+                "{status:?} sanitize-repaired into Playing"
+            );
+        }
+    }
+    #[test]
+    fn proof14_locked_or_passwordless_passwd_not_listed() {
+        for field in ["!", "*", "", "!!", "!$6$hash"] {
+            let text = format!("alice:{field}:1000:1000:Alice:/home/alice:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, None).is_empty(),
+                "field {field:?} listed as login-ready"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_locked_or_nologin_first_row_claims_uid() {
+        // getpwuid/NSS resolves the first row for a uid: a
+        // locked or nologin first row for uid 1000 must claim
+        // that uid, so a later valid row under another name
+        // is not listed or resolved as the signed-in identity.
+        for first in [
+            "alice:!:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n",
+            "alice:!:1000:1000:Alice:/home/alice:/bin/bash\n",
+            "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n",
+        ] {
+            let text = format!("{first}mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n");
+            let listed: Vec<String> = parse_passwd_users(&text, Some(1000))
+                .into_iter()
+                .map(|u| u.id)
+                .collect();
+            assert!(
+                listed.is_empty(),
+                "second row for claimed uid listed: {listed:?} from {text:?}"
+            );
+            assert_eq!(
+                username_for_uid(&text, 1000),
+                None,
+                "second row for claimed uid resolved: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof15_duplicate_notification_different_timestamps_ors_sensitivity() {
+        // Same id, conflicting content at different timestamps:
+        // whichever row wins display, sensitivity must OR, in
+        // either file order (cf. proof14 equal timestamps).
+        let sensitive_old = "7\t1000\t1\t0\t0\tMail\tYour code is 123456\thello\t\t\t\n";
+        let benign_new = "7\t2000\t1\t0\t0\tMail\tHi\thello\t\t\t\n";
+        for rows in [
+            format!("{sensitive_old}{benign_new}"),
+            format!("{benign_new}{sensitive_old}"),
+        ] {
+            let text = format!("crabby-shell-notifications 1\n{rows}");
+            let notes = parse_notifications_at(&text, 3000);
+            assert_eq!(notes.len(), 1);
+            assert!(
+                notes[0].sensitive,
+                "different-ts duplicate erased sensitivity: {rows:?}"
+            );
+        }
     }
 }

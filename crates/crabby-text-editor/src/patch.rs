@@ -643,9 +643,21 @@ fn split_doc(text: &str) -> (Vec<String>, bool) {
     } else {
         text
     };
-    let lines = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    // Strip CR only as part of a CRLF terminator: the final
+    // unterminated segment's trailing CR is content, and
+    // stripping it silently deleted it on rejoin (proof15).
+    let segments: Vec<&str> = body.split('\n').collect();
+    let last = segments.len() - 1;
+    let lines = segments
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if trailing || i < last {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
         .collect();
     (lines, trailing)
 }

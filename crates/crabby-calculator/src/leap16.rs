@@ -1247,16 +1247,25 @@ impl BSpline {
             if denom == 0.0 {
                 return None;
             }
-            // Halved form when the knot difference overflows.
-            let scale = if denom.is_finite() {
-                d as f64 / denom
+            // Halved form when the knot difference or the
+            // control difference overflows (the latter with
+            // a finite denom: 1e308 - (-1e308) over a 1e308
+            // span is a derivative of 2, not inf).
+            let diff = (
+                self.control[i + 1].0 - self.control[i].0,
+                self.control[i + 1].1 - self.control[i].1,
+            );
+            if denom.is_finite() && diff.0.is_finite() && diff.1.is_finite() {
+                let scale = d as f64 / denom;
+                control.push((scale * diff.0, scale * diff.1));
             } else {
-                (d as f64 / 2.0) / (self.knots[i + d + 1] / 2.0 - self.knots[i + 1] / 2.0)
-            };
-            control.push((
-                scale * (self.control[i + 1].0 - self.control[i].0),
-                scale * (self.control[i + 1].1 - self.control[i].1),
-            ));
+                let hd = self.knots[i + d + 1] / 2.0 - self.knots[i + 1] / 2.0;
+                let scale = d as f64 / hd;
+                control.push((
+                    scale * (self.control[i + 1].0 / 2.0 - self.control[i].0 / 2.0),
+                    scale * (self.control[i + 1].1 / 2.0 - self.control[i].1 / 2.0),
+                ));
+            }
         }
         let knots = self.knots[1..self.knots.len() - 1].to_vec();
         BSpline::new(d - 1, knots, control)
@@ -1275,8 +1284,11 @@ impl BSpline {
         }
         let p0 = self.control[span - 1];
         let p1 = self.control[span];
-        let v = if denom.is_finite() {
-            ((p1.0 - p0.0) / denom, (p1.1 - p0.1) / denom)
+        // Halved form also when the control difference
+        // overflows with a finite denom.
+        let diff = (p1.0 - p0.0, p1.1 - p0.1);
+        let v = if denom.is_finite() && diff.0.is_finite() && diff.1.is_finite() {
+            (diff.0 / denom, diff.1 / denom)
         } else {
             let hd = self.knots[span + 1] / 2.0 - self.knots[span] / 2.0;
             (
@@ -1638,7 +1650,21 @@ pub fn weighted_mean_variance(values: &[f64], weights: &[f64]) -> Option<(f64, f
     let weights: Vec<f64> = weights.iter().map(|w| w / weight_scale).collect();
     let values: Vec<f64> = values.iter().map(|v| v / value_scale).collect();
     let total: f64 = weights.iter().sum();
-    let mean: f64 = values.iter().zip(&weights).map(|(v, w)| v * w).sum::<f64>() / total;
+    // Neumaier-compensated scaled sum: 1e-154 + 1 - 1 read
+    // 0, erasing the mean of [1, 1e154, -1e154] (1/3).
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for (v, w) in values.iter().zip(&weights) {
+        let term = v * w;
+        let total_sum = sum + term;
+        if sum.abs() >= term.abs() {
+            comp += (sum - total_sum) + term;
+        } else {
+            comp += (term - total_sum) + sum;
+        }
+        sum = total_sum;
+    }
+    let mean: f64 = (sum + comp) / total;
     let variance: f64 = values
         .iter()
         .zip(&weights)

@@ -1125,8 +1125,12 @@ impl EcCurve {
 
 /// Hasse bound check: `|p + 1 - count| <= 2 sqrt(p)`.
 pub fn hasse_bound_holds(p: u64, count: u64) -> bool {
-    let t = (p as f64 + 1.0 - count as f64).abs();
-    t <= 2.0 * (p as f64).sqrt() + 1e-9
+    // Exact integer comparison: u64 as f64 casts erased an
+    // excess of 1 over 2 sqrt(p) at p = 2^62, certifying
+    // an out-of-bound count. |p + 1 - count| <= 2 sqrt(p)
+    // iff (p + 1 - count)^2 <= 4p in u128.
+    let diff = (p as i128 + 1 - count as i128).unsigned_abs();
+    diff * diff <= 4 * p as u128
 }
 
 // =====================================================================
@@ -2973,6 +2977,13 @@ pub fn least_squares_lipschitz(a: &[Vec<f64>]) -> Option<f64> {
     fin(l).then_some(l)
 }
 
+/// Largest |entry| of a design matrix (0 iff A = 0).
+fn design_scale(a: &[Vec<f64>]) -> f64 {
+    a.iter()
+        .flat_map(|r| r.iter())
+        .fold(0.0f64, |m, x| m.max(x.abs()))
+}
+
 fn lasso_objective(a: &[Vec<f64>], y: &[f64], x: &[f64], lambda: f64) -> f64 {
     let resid: Vec<f64> = mat_vec(a, x).iter().zip(y).map(|(p, t)| p - t).collect();
     0.5 * dot(&resid, &resid) + lambda * x.iter().map(|v| v.abs()).sum::<f64>()
@@ -3000,8 +3011,8 @@ pub fn lasso_ista_fista(
     if iterations.checked_mul(rows)?.checked_mul(cols)? > 200_000_000 {
         return None;
     }
-    let lipschitz = least_squares_lipschitz(a)?;
-    if lipschitz == 0.0 {
+    let scale = design_scale(a);
+    if scale == 0.0 {
         // A = 0: optimum is x = 0 for lambda > 0, anything
         // for lambda = 0; report 0. The objective must
         // still be finite to report a solution.
@@ -3012,6 +3023,41 @@ pub fn lasso_ista_fista(
             iterations: 0,
         });
     }
+    // L under/overflowed (A entries ~1e-200 / 1e200) is not
+    // A = 0: the zero iterate was certified optimal for
+    // min |1e-200 x - 1e-200|^2, whose optimum is x = 1.
+    // Rescale the problem by the entry scale (objective
+    // scales by scale^2, lambda by 1/scale^2) and solve
+    // that; report the objective in original units.
+    let lipschitz = least_squares_lipschitz(a);
+    if !matches!(lipschitz, Some(l) if l > 0.0) {
+        let a_scaled: Vec<Vec<f64>> = a
+            .iter()
+            .map(|r| r.iter().map(|v| v / scale).collect())
+            .collect();
+        let y_scaled: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        if !all_finite(&y_scaled) {
+            return None;
+        }
+        let lambda_scaled = (lambda / scale) / scale;
+        if !fin(lambda_scaled) {
+            // Penalty dominates at any representable x.
+            let objective = lasso_objective(a, y, &vec![0.0; cols], lambda);
+            return fin(objective).then_some(ConvexSolution {
+                x: vec![0.0; cols],
+                objective,
+                iterations: 0,
+            });
+        }
+        let sol = lasso_ista_fista(&a_scaled, &y_scaled, lambda_scaled, iterations, accelerated)?;
+        let objective = lasso_objective(a, y, &sol.x, lambda);
+        return fin(objective).then_some(ConvexSolution {
+            x: sol.x,
+            objective,
+            iterations: sol.iterations,
+        });
+    }
+    let lipschitz = lipschitz.unwrap();
     let step = 1.0 / lipschitz;
     let mut x = vec![0.0; cols];
     let mut z = x.clone();
@@ -3234,10 +3280,10 @@ pub fn box_least_squares(
     if iterations.checked_mul(rows)?.checked_mul(cols)? > 200_000_000 {
         return None;
     }
-    let lipschitz = least_squares_lipschitz(a)?;
     let start = 0.0f64.clamp(lo, hi);
     let mut x = vec![start; cols];
-    if lipschitz == 0.0 {
+    let scale = design_scale(a);
+    if scale == 0.0 {
         let objective = lasso_objective(a, y, &x, 0.0);
         return fin(objective).then_some(ConvexSolution {
             x,
@@ -3245,6 +3291,26 @@ pub fn box_least_squares(
             iterations: 0,
         });
     }
+    // As in lasso: L under/overflow is not A = 0; rescale.
+    let lipschitz = least_squares_lipschitz(a);
+    if !matches!(lipschitz, Some(l) if l > 0.0) {
+        let a_scaled: Vec<Vec<f64>> = a
+            .iter()
+            .map(|r| r.iter().map(|v| v / scale).collect())
+            .collect();
+        let y_scaled: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        if !all_finite(&y_scaled) {
+            return None;
+        }
+        let sol = box_least_squares(&a_scaled, &y_scaled, lo, hi, iterations)?;
+        let objective = lasso_objective(a, y, &sol.x, 0.0);
+        return fin(objective).then_some(ConvexSolution {
+            x: sol.x,
+            objective,
+            iterations: sol.iterations,
+        });
+    }
+    let lipschitz = lipschitz.unwrap();
     let step = 1.0 / lipschitz;
     for _ in 0..iterations {
         let resid: Vec<f64> = mat_vec(a, &x)

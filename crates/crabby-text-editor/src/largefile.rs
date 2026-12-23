@@ -26,8 +26,9 @@
 //!   binary suspicion) without materialising lines.
 //!
 //! Line semantics match the rest of the crate: `\n` terminates,
-//! a trailing `\r` is part of the line range's end trimming in
-//! `line_range` (CRLF files index identically to LF), a final
+//! a `\r` before it is trimmed in `line_range` (CRLF files
+//! index identically to LF; a lone trailing `\r` at EOF is
+//! content), a final
 //! line without a newline still counts, and empty input is one
 //! empty line. Hostile input: chunk feeds are capped, counts
 //! saturate, and lookups clamp instead of panicking.
@@ -149,12 +150,10 @@ impl LineIndexBuilder {
     }
 
     pub fn finish(self) -> LineIndex {
-        // A trailing lone CR is trimmed by `line_range`, so
-        // it must not inflate the final line's length here.
-        let final_len = self
-            .current_line_len
-            .saturating_sub(usize::from(self.pending_cr));
-        let longest = self.longest_line.max(final_len);
+        // A trailing lone CR at EOF is content, not half of
+        // a CRLF (proof15): it counts toward the final
+        // line's length, matching `line_range`.
+        let longest = self.longest_line.max(self.current_line_len);
         LineIndex {
             checkpoints: self.checkpoints,
             total_bytes: self.total_bytes,
@@ -257,7 +256,9 @@ impl LineIndex {
             .position(|&b| b == b'\n')
             .map(|off| start + off)
             .unwrap_or(bytes.len());
-        if end > start && bytes[end - 1] == b'\r' {
+        // Strip CR only as half of a CRLF terminator: a lone
+        // trailing CR at EOF is content (proof15).
+        if end < bytes.len() && end > start && bytes[end - 1] == b'\r' {
             end -= 1;
         }
         (start, end)
@@ -307,7 +308,8 @@ impl LineIndex {
                 .map(|off| at + off)
                 .unwrap_or(bytes.len());
             let next = if end < bytes.len() { end + 1 } else { end };
-            if end > at && bytes[end - 1] == b'\r' {
+            // CRLF's CR only; a lone CR at EOF is content.
+            if end < bytes.len() && end > at && bytes[end - 1] == b'\r' {
                 end -= 1;
             }
             out.push((line, at, end));
@@ -406,11 +408,14 @@ impl LargeFilePolicy {
         }
         LargeFilePolicy {
             is_large: large,
-            syntax_highlight: !large,
+            // NUL/binary-leaning content gets no highlighting
+            // or spell-check at any size (proof15: the reason
+            // was recorded but both stayed on for small files).
+            syntax_highlight: !large && !stats.saw_nul,
             word_wrap: !huge_line && !very_large,
             minimap: !very_large,
             outline: !very_large,
-            spell_check: !large,
+            spell_check: !large && !stats.saw_nul,
             folding: !very_large,
             undo_depth: if very_large {
                 20

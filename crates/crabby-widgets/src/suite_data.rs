@@ -333,17 +333,6 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
         updated_at: i64,
         title: String,
     }
-    // Canonical decimal only: signed/leading-zero spellings
-    // are a second identity/timestamp, not the writer's form.
-    let canonical = |v: &str| -> Option<u64> {
-        if v.is_empty()
-            || !v.bytes().all(|b| b.is_ascii_digit())
-            || (v.len() > 1 && v.starts_with('0'))
-        {
-            return None;
-        }
-        v.parse().ok()
-    };
     let mut rows: Vec<Row> = Vec::new();
     let mut seen_ids: Vec<u64> = Vec::new();
     let mut seen_notebooks: Vec<u64> = Vec::new();
@@ -926,6 +915,9 @@ pub fn parse_calendar_ics(
     let mut summary_seen = false;
     let mut status_seen = false;
     let mut rrule_seen = false;
+    // Subcomponent nesting inside a VEVENT (VALARM etc.):
+    // nested fields are the subcomponent's, not the event's.
+    let mut nested = 0usize;
     let mut ambiguous = false;
     for line in &logical {
         let line = line.trim();
@@ -942,13 +934,32 @@ pub fn parse_calendar_ics(
             summary_seen = false;
             status_seen = false;
             rrule_seen = false;
+            nested = 0;
             ambiguous = false;
+            continue;
+        }
+        if in_event && line.to_ascii_uppercase().starts_with("BEGIN:") {
+            nested += 1;
+            continue;
+        }
+        if in_event
+            && line.to_ascii_uppercase().starts_with("END:")
+            && !line.eq_ignore_ascii_case("END:VEVENT")
+            && !line.eq_ignore_ascii_case("END:VCALENDAR")
+        {
+            if nested == 0 {
+                return Err("ics: END of unopened subcomponent in VEVENT".into());
+            }
+            nested -= 1;
             continue;
         }
         if line.eq_ignore_ascii_case("END:VCALENDAR") && in_event {
             return Err("ics: VEVENT not closed before END:VCALENDAR".into());
         }
         if line.eq_ignore_ascii_case("END:VEVENT") {
+            if in_event && nested > 0 {
+                return Err("ics: VEVENT closed inside a subcomponent".into());
+            }
             if in_event && !cancelled {
                 total_events += 1;
                 if recurring && !ambiguous {
@@ -981,7 +992,7 @@ pub fn parse_calendar_ics(
             in_event = false;
             continue;
         }
-        if !in_event {
+        if !in_event || nested > 0 {
             continue;
         }
         let Some((name_params, value)) = line.split_once(':') else {
@@ -1032,6 +1043,12 @@ pub fn parse_calendar_ics(
                 // forged CANCELLED hide a confirmed event.
                 status_seen = true;
                 cancelled = value.trim().eq_ignore_ascii_case("CANCELLED");
+            }
+            // Duplicate STATUS is conflicting evidence: a
+            // later CANCELLED must not be hidden by
+            // first-wins (proof15). Drop the event.
+            "STATUS" => {
+                cancelled = true;
             }
             _ => {}
         }
@@ -1563,6 +1580,70 @@ mod proof13_tests {
             "notes={:?} clock={:?}",
             parse_notes_store(notes),
             parse_clock_alarms(clock, 1_797_372_330, -300)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_notes_aux_records_and_archived_escapes_validated() {
+        let base = "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t100\t100\t\tTitle\n";
+        for extra in [
+            "next-id\tjunk\n",
+            "next-id\t2\nnext-id\t3\n",
+            "body\n",
+            "note\t2\t-\t0\t1\t0\t100\t100\t\tBad\\qescape\n",
+        ] {
+            assert!(
+                parse_notes_store(&format!("{base}{extra}")).is_err(),
+                "{extra:?} accepted"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    // Same clock as the existing calendar tests:
+    // Tue 2026-12-15 17:05:30 at UTC-5.
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof15_ics_valarm_fields_and_duplicate_status_do_not_make_event() {
+        // Fields nested in a VALARM subcomponent are the
+        // alarm's, not the event's: they must not supply a
+        // summary/start for an event that has none.
+        let alarm_only = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nBEGIN:VALARM\n\
+            SUMMARY:Alarm title\nDTSTART:20261220T120000Z\nEND:VALARM\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(alarm_only, NOW, OFFSET);
+        assert!(
+            out.as_ref().map_or(true, |s| s.upcoming.is_empty()),
+            "VALARM fields supplied an upcoming event: {out:?}"
+        );
+        // Nor may VALARM fields shadow/block the event's own
+        // later fields.
+        let shadowed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nBEGIN:VALARM\n\
+            SUMMARY:Alarm title\nDTSTART:20200101T120000Z\nEND:VALARM\n\
+            SUMMARY:Real event\nDTSTART:20261220T120000Z\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(shadowed, NOW, OFFSET).expect("calendar");
+        assert_eq!(out.upcoming.len(), 1, "real event lost: {out:?}");
+        assert_eq!(out.upcoming[0].title, "Real event");
+        // Duplicate STATUS: a later CANCELLED is conflicting
+        // evidence, not a normal upcoming event (first-wins
+        // must not hide the cancellation).
+        let dup_status = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Maybe\n\
+            DTSTART:20261220T120000Z\nSTATUS:CONFIRMED\nSTATUS:CANCELLED\n\
+            END:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(dup_status, NOW, OFFSET);
+        assert!(
+            out.as_ref().map_or(true, |s| s.upcoming.is_empty()),
+            "CONFIRMED-then-CANCELLED yielded a normal upcoming event: {out:?}"
         );
     }
 }
