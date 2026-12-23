@@ -135,8 +135,17 @@ pub(crate) fn validate_windows(windows: Vec<GuestWindow>) -> Result<Vec<GuestWin
                 w.title.len()
             ));
         }
-        if w.title.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
-            return Err(format!("window {} title contains a feed separator", w.id));
+        if w.title.trim().is_empty() {
+            return Err(format!("window {} title is blank", w.id));
+        }
+        if w.title
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+        {
+            return Err(format!(
+                "window {} title contains control or bidi/format characters",
+                w.id
+            ));
         }
         if windows[..i].iter().any(|o| o.id == w.id) {
             return Err(format!("duplicate window id {}", w.id));
@@ -159,7 +168,7 @@ pub(crate) fn sanitize_title(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut last_space = true; // also trims the left edge
     for c in raw.chars() {
-        if c.is_control() || c == ' ' {
+        if c.is_control() || crate::textfmt::is_format_char(c) || c == ' ' {
             if !last_space {
                 out.push(' ');
                 last_space = true;
@@ -935,5 +944,30 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_feed_format_and_sanitize_format_chars() {
+        let evil = vec![GuestWindow {
+            id: 1,
+            title: "Evil\u{1b}[2K\u{202e}".into(),
+            focused: false,
+        }];
+        assert!(format_windows_feed(&evil).is_err());
+        let out = produce_windows(
+            FeedSource::Wmctrl,
+            "0x03e00003  0 host Evil\u{202e}\u{2060}Title\n",
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(
+            !out[0].title.contains('\u{202e}') && !out[0].title.contains('\u{2060}'),
+            "sanitized title kept format chars: {:?}",
+            out[0].title
+        );
     }
 }

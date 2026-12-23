@@ -422,9 +422,9 @@ impl MoveDrag {
                 (a.y, a.bottom())
             };
             stops.push(lo);
-            stops.push(hi - size);
+            stops.push(hi.saturating_sub(size));
             if cfg.snap_to_centers {
-                stops.push(lo + ((hi - lo) - size) / 2);
+                stops.push(lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2));
             }
         }
         if cfg.snap_to_windows {
@@ -435,11 +435,11 @@ impl MoveDrag {
                     (n.y, n.bottom())
                 };
                 stops.push(lo); // align near edges
-                stops.push(hi - size); // align far edges
-                stops.push(hi + 1); // abut neighbour
-                stops.push(lo - size - 1); // abut on other side
+                stops.push(hi.saturating_sub(size)); // align far edges
+                stops.push(hi.saturating_add(1)); // abut neighbour
+                stops.push(lo.saturating_sub(size).saturating_sub(1)); // abut on other side
                 if cfg.snap_to_centers {
-                    stops.push(lo + ((hi - lo) - size) / 2);
+                    stops.push(lo.saturating_add((hi.saturating_sub(lo).saturating_sub(size)) / 2));
                 }
             }
         }
@@ -555,20 +555,32 @@ impl ResizeDrag {
         let dy = py.saturating_sub(self.press.1);
         let (mut x, mut y, mut w, mut h) = (s.x, s.y, s.w, s.h);
         if self.handle.affects_right() {
-            w =
-                s.w.saturating_add(if self.from_center { dx * 2 } else { dx });
+            w = s.w.saturating_add(if self.from_center {
+                dx.saturating_mul(2)
+            } else {
+                dx
+            });
         }
         if self.handle.affects_left() {
-            w =
-                s.w.saturating_sub(if self.from_center { dx * 2 } else { dx });
+            w = s.w.saturating_sub(if self.from_center {
+                dx.saturating_mul(2)
+            } else {
+                dx
+            });
         }
         if self.handle.affects_bottom() {
-            h =
-                s.h.saturating_add(if self.from_center { dy * 2 } else { dy });
+            h = s.h.saturating_add(if self.from_center {
+                dy.saturating_mul(2)
+            } else {
+                dy
+            });
         }
         if self.handle.affects_top() {
-            h =
-                s.h.saturating_sub(if self.from_center { dy * 2 } else { dy });
+            h = s.h.saturating_sub(if self.from_center {
+                dy.saturating_mul(2)
+            } else {
+                dy
+            });
         }
         // Aspect: explicit constraint wins; Shift-lock derives
         // one from the starting rect for this drag only.
@@ -659,9 +671,17 @@ pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) ->
     let tb_h = titlebar_h.clamp(8, 128).min(rect.h.max(1));
     // Already grabbable somewhere?
     for a in work_areas {
-        let vis_w = (rect.right().min(a.right()) - rect.x.max(a.x)).max(0);
+        let vis_w = rect
+            .right()
+            .min(a.right())
+            .saturating_sub(rect.x.max(a.x))
+            .max(0);
         let titlebar = Geo::new(rect.x, rect.y, rect.w, tb_h);
-        let vis_h = (titlebar.bottom().min(a.bottom()) - titlebar.y.max(a.y)).max(0);
+        let vis_h = titlebar
+            .bottom()
+            .min(a.bottom())
+            .saturating_sub(titlebar.y.max(a.y))
+            .max(0);
         if vis_w >= min_visible && vis_h >= tb_h.min(16) {
             return rect;
         }
@@ -676,11 +696,16 @@ pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) ->
         })
         .copied()
         .unwrap_or(work_areas[0]);
-    let x = rect.x.clamp(
-        nearest.x - rect.w + min_visible,
-        nearest.right() - min_visible,
+    // Tiny/hostile work areas can invert the clamp range
+    // (area narrower than min_visible): order the bounds
+    // and saturate, never panic in i32::clamp.
+    let (x_lo, x_hi) = (
+        nearest.x.saturating_sub(rect.w).saturating_add(min_visible),
+        nearest.right().saturating_sub(min_visible),
     );
-    let y = rect.y.clamp(nearest.y, nearest.bottom() - tb_h);
+    let x = rect.x.clamp(x_lo.min(x_hi), x_lo.max(x_hi));
+    let (y_lo, y_hi) = (nearest.y, nearest.bottom().saturating_sub(tb_h));
+    let y = rect.y.clamp(y_lo.min(y_hi), y_lo.max(y_hi));
     Geo::new(x, y, rect.w, rect.h)
 }
 
@@ -688,8 +713,10 @@ pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) ->
 /// any work area)? Drives the "rescue off-screen windows"
 /// sweep after a monitor is unplugged.
 pub fn is_offscreen(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> bool {
-    clamp_titlebar_visible(rect, work_areas, titlebar_h) != rect
-        && !work_areas.iter().any(|a| rect.intersects(a))
+    // Titlebar grabbability is the criterion: a window hung
+    // above the screen with its body visible but titlebar
+    // hidden is still lost to the user.
+    !work_areas.is_empty() && clamp_titlebar_visible(rect, work_areas, titlebar_h) != rect
 }
 
 /// Rescue plan for windows stranded off-screen: each lost
@@ -1030,5 +1057,48 @@ mod tests {
             keyboard_resize(r, 1, 1, false, &c),
             Geo::new(100, 100, 810, 610)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn clamp_titlebar_tiny_work_area_never_panics() {
+        let out = clamp_titlebar_visible(Geo::new(500, 500, 64, 32), &[Geo::new(0, 0, 10, 10)], 32);
+        assert_eq!((out.w, out.h), (64, 32));
+        let out = clamp_titlebar_visible(
+            Geo::new(i32::MAX - 10, i32::MIN + 10, 800, 600),
+            &[Geo::new(0, 0, 1920, 1080)],
+            32,
+        );
+        assert!(out.x < 1920 && out.y < 1080);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_clamp_titlebar_opposite_extremes_no_overflow() {
+        let out = clamp_titlebar_visible(
+            Geo::new(0, 0, 800, 600),
+            &[Geo::new(i32::MIN, 0, 0, 1080)],
+            32,
+        );
+        let _ = out;
+    }
+    #[test]
+    fn proof7_titlebar_hidden_body_visible_is_offscreen() {
+        assert!(is_offscreen(
+            Geo::new(100, -100, 800, 600),
+            &[Geo::new(0, 0, 1920, 1080)],
+            32
+        ));
+        assert!(!is_offscreen(
+            Geo::new(100, 100, 800, 600),
+            &[Geo::new(0, 0, 1920, 1080)],
+            32
+        ));
     }
 }

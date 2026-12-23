@@ -327,9 +327,9 @@ impl Histogram {
     /// Lowest/highest luma bin with any counted pixel, or
     /// `None` when nothing was counted.
     pub fn luma_range(&self) -> Option<(u8, u8)> {
-        if self.counted == 0 {
-            return None;
-        }
+        // Derive from the bins, not the pub `counted` field:
+        // a forged histogram (counted disagreeing with the
+        // bins) must not hide or invent a range.
         let lo = self.luma.iter().position(|&c| c > 0)? as u8;
         let hi = 255 - self.luma.iter().rev().position(|&c| c > 0)? as u8;
         Some((lo, hi))
@@ -337,7 +337,11 @@ impl Histogram {
 
     /// Mean luma of counted pixels (0.0 when none).
     pub fn mean_luma(&self) -> f32 {
-        if self.counted == 0 {
+        // Denominator is the bin total, not the pub
+        // `counted` field: counted=1 beside a full 255 bin
+        // reported a mean luma near 1e9.
+        let total: u64 = self.luma.iter().map(|&c| c as u64).sum();
+        if total == 0 {
             return 0.0;
         }
         let sum: u64 = self
@@ -346,7 +350,7 @@ impl Histogram {
             .enumerate()
             .map(|(i, &c)| i as u64 * c as u64)
             .sum();
-        sum as f32 / self.counted as f32
+        sum as f32 / total as f32
     }
 }
 
@@ -625,10 +629,15 @@ impl Canvas {
         let Some(seed) = self.get(x, y) else {
             return 0;
         };
-        if seed == color {
-            return 0;
-        }
+        // Alpha-0 stored RGB is not a colour (proof round
+        // 12): canonicalise seed, candidates and the fill
+        // colour, as selection_mask::from_color does, so
+        // one transparent region is one region.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let seed = canon(seed);
+        let color = canon(color);
         let close = |px: u32| -> bool {
+            let px = canon(px);
             [24u32, 16, 8, 0].iter().all(|shift| {
                 let a = ((px >> shift) & 0xff) as i32;
                 let b = ((seed >> shift) & 0xff) as i32;
@@ -665,8 +674,10 @@ impl Canvas {
                     break;
                 }
                 visited[i] = true;
+                if self.pixels[i] != color {
+                    changed += 1;
+                }
                 self.pixels[i] = color;
-                changed += 1;
                 // Queue one seed per contiguous run above/below.
                 if sy > 0 {
                     let above = ((sy - 1) * w + cx) as usize;
@@ -732,17 +743,21 @@ impl Canvas {
         let width = width.clamp(1, MAX_CANVAS_DIM);
         let height = height.clamp(1, MAX_CANVAS_DIM);
         let mut next = Canvas::new(width, height, background);
-        for y in 0..self.height as i32 {
-            let dy = y + offset_y;
-            if dy < 0 || dy >= height as i32 {
+        // Iterate the destination and map back, in i64:
+        // iterating forged source dims (pub fields, e.g.
+        // 2e9 x 8192 over an empty buffer) hung for
+        // ~1e13 iterations despite the clamped destination.
+        for dy in 0..height as i64 {
+            let y = dy - offset_y as i64;
+            if y < 0 || y >= self.height as i64 {
                 continue;
             }
-            for x in 0..self.width as i32 {
-                let dx = x + offset_x;
-                if dx < 0 || dx >= width as i32 {
+            for dx in 0..width as i64 {
+                let x = dx - offset_x as i64;
+                if x < 0 || x >= self.width as i64 {
                     continue;
                 }
-                if let Some(src) = self.get(x, y) {
+                if let Some(src) = self.get(x as i32, y as i32) {
                     next.pixels[(dy as u32 * width + dx as u32) as usize] = src;
                 }
             }
@@ -890,7 +905,10 @@ impl Canvas {
         if !degrees.is_finite() || !self.is_consistent() {
             return Canvas::new(1, 1, 0);
         }
-        let rad = degrees.to_radians();
+        // Normalise first (proof round 12): a huge finite
+        // angle overflowed to_radians to inf, sin_cos to
+        // NaN, and dimensions collapsed to 1x1.
+        let rad = degrees.rem_euclid(360.0).to_radians();
         let (sin, cos) = rad.sin_cos();
         let (w, h) = (self.width as f32, self.height as f32);
         // The epsilon keeps exact multiples of 90 degrees
@@ -1013,12 +1031,24 @@ impl Canvas {
 
     pub fn invert(&mut self) {
         for px in &mut self.pixels {
-            *px = (*px & 0xff00_0000) | (!*px & 0x00ff_ffff);
+            // Fully transparent pixels stay canonical
+            // transparent black: stored RGB is invisible and
+            // must not be inverted into a visible-looking
+            // stored colour (proof round 5).
+            *px = if *px >> 24 == 0 {
+                0
+            } else {
+                (*px & 0xff00_0000) | (!*px & 0x00ff_ffff)
+            };
         }
     }
 
     pub fn grayscale(&mut self) {
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1060,7 +1090,9 @@ impl Canvas {
                     }
                 }
                 let a = (sums[0] + 4) / 9;
-                self.pixels[(y * w + x) as usize] = if sums[0] == 0 {
+                // Rounded alpha 0 is canonical transparent,
+                // not stored RGB under alpha 0 (proof 12).
+                self.pixels[(y * w + x) as usize] = if a == 0 {
                     0
                 } else {
                     let chan = |v: u32| ((v + sums[0] / 2) / sums[0]).min(255);
@@ -1453,7 +1485,7 @@ impl Canvas {
         // instead of refusing).
         let dest_dims: Option<(u32, u32)> = match transform {
             SelectionTransform::Rotate(degrees) if degrees.is_finite() && degrees != 180.0 => {
-                let rad = degrees.to_radians();
+                let rad = degrees.rem_euclid(360.0).to_radians();
                 let (sin, cos) = rad.sin_cos();
                 let (w, h) = (sel.width as f32, sel.height as f32);
                 Some((
@@ -1621,6 +1653,10 @@ impl Canvas {
         let brightness = brightness.clamp(-1.0, 1.0);
         let contrast = contrast.clamp(0.0, 3.0);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1638,6 +1674,10 @@ impl Canvas {
         }
         let scale = scale.clamp(0.0, 4.0);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1651,6 +1691,10 @@ impl Canvas {
 
     pub fn sepia(&mut self) {
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -1713,6 +1757,10 @@ impl Canvas {
         }
         let (black, white) = sanitize_levels(black, white);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1732,6 +1780,10 @@ impl Canvas {
         }
         let inv = 1.0 / sanitize_gamma(gamma);
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32 / 255.0;
@@ -1748,6 +1800,10 @@ impl Canvas {
         let levels = sanitize_posterize_levels(levels);
         let step = 255.0 / (levels - 1) as f32;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let mut out = *px & 0xff00_0000;
             for shift in [16u32, 8, 0] {
                 let v = ((*px >> shift) & 0xff) as f32;
@@ -1762,6 +1818,10 @@ impl Canvas {
     pub fn threshold(&mut self, level: u32) {
         let level = level.min(255) as f32;
         for px in &mut self.pixels {
+            if *px >> 24 == 0 {
+                *px = 0;
+                continue;
+            }
             let (r, g, b) = (
                 ((*px >> 16) & 0xff) as f32,
                 ((*px >> 8) & 0xff) as f32,
@@ -2196,10 +2256,10 @@ impl Canvas {
                         sums[4] += 1;
                     }
                 }
-                let fill = if sums[0] == 0 {
+                let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
+                let fill = if a == 0 {
                     0
                 } else {
-                    let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
                     let chan = |v: u64| ((v + sums[0] / 2) / sums[0]).min(255);
                     ((a as u32) << 24)
                         | ((chan(sums[1]) as u32) << 16)
@@ -4088,11 +4148,20 @@ mod tests {
                 assert_eq!(before >> 24, after >> 24, "alpha changed");
             }
         }
-        // Invert is an involution; grayscale is idempotent.
+        // Invert is an involution on visible pixels; fully
+        // transparent pixels canonicalise to transparent
+        // black on the first pass (proof round 5), so the
+        // round trip lands on the canonicalised base.
+        // Grayscale is idempotent.
         let mut c = base.clone();
         c.invert();
         c.invert();
-        assert_eq!(c.pixels, base.pixels);
+        let canonical: Vec<u32> = base
+            .pixels
+            .iter()
+            .map(|&px| if px >> 24 == 0 { 0 } else { px })
+            .collect();
+        assert_eq!(c.pixels, canonical);
         let mut c = base.clone();
         c.grayscale();
         let once = c.pixels.clone();

@@ -215,7 +215,10 @@ pub fn overlap_area(a: Geo, b: Geo) -> i64 {
 /// repeatedly, which correctly penalises burying the new
 /// window under a pile).
 pub fn total_overlap(candidate: Geo, existing: &[Geo]) -> i64 {
-    existing.iter().map(|e| overlap_area(candidate, *e)).sum()
+    existing
+        .iter()
+        .map(|e| overlap_area(candidate, *e))
+        .fold(0i64, i64::saturating_add)
 }
 
 /// How a new floating window chooses its starting rect.
@@ -300,27 +303,47 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
     let w = req.w.clamp(1, area.w.max(1));
     let h = req.h.clamp(1, area.h.max(1));
     let raw = match req.strategy {
-        PlacementStrategy::Center => {
-            Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
-        }
+        PlacementStrategy::Center => Geo::new(
+            area.x.saturating_add((area.w - w) / 2),
+            area.y.saturating_add((area.h - h) / 2),
+            w,
+            h,
+        ),
         PlacementStrategy::Cascade => cascade_rect(area, req.cascade_index, w, h),
         PlacementStrategy::Smart => smart_place(area, w, h, &req.existing),
         PlacementStrategy::UnderPointer => match req.pointer {
-            Some((px, py)) => Geo::new(px - w / 2, py - h / 2, w, h),
-            None => Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h),
+            Some((px, py)) => Geo::new(px.saturating_sub(w / 2), py.saturating_sub(h / 2), w, h),
+            None => Geo::new(
+                area.x.saturating_add((area.w - w) / 2),
+                area.y.saturating_add((area.h - h) / 2),
+                w,
+                h,
+            ),
         },
-        PlacementStrategy::TopLeft => Geo::new(area.x + 16, area.y + 16, w, h),
+        PlacementStrategy::TopLeft => {
+            Geo::new(area.x.saturating_add(16), area.y.saturating_add(16), w, h)
+        }
         PlacementStrategy::AppRequested => match req.requested {
             Some(r) => Geo::new(r.x, r.y, w, h),
-            None => Geo::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h),
+            None => Geo::new(
+                area.x.saturating_add((area.w - w) / 2),
+                area.y.saturating_add((area.h - h) / 2),
+                w,
+                h,
+            ),
         },
     };
     let clamped = raw.clamped_inside(area);
-    let rect = if req.struts.is_empty() {
+    let pushed = if req.struts.is_empty() {
         clamped
     } else {
         push_out_of_struts(clamped, req.monitor.unwrap_or(area), &req.struts)
     };
+    // The documented promise is "always inside the work
+    // area": a monitor disjoint from the work area (forged
+    // request) must not let strut-pushing place the window
+    // on the other monitor.
+    let rect = pushed.clamped_inside(area);
     PlacementOutcome {
         overlap: total_overlap(rect, &req.existing),
         adjusted: rect != raw,
@@ -338,6 +361,12 @@ pub fn place_window(req: &PlacementRequest) -> PlacementOutcome {
 /// are deterministic.
 pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     let area = area.sanitized();
+    // Sanitise and cap the existing set once: candidate
+    // generation and scoring both use this bounded set, so
+    // hostile rects (right() == i32::MAX) cannot overflow
+    // candidate arithmetic and scoring stays bounded.
+    let existing: Vec<Geo> = existing.iter().take(64).map(|e| e.sanitized()).collect();
+    let existing = &existing[..];
     let w = w.clamp(1, area.w.max(1));
     let h = h.clamp(1, area.h.max(1));
     let max_x = area.right() - w;
@@ -369,14 +398,20 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
     // Flush against existing windows (with a 1px breathing
     // gap so borders do not merge visually).
     for e in existing.iter().take(64) {
-        push(e.right() + 1, e.y);
-        push(e.x - w - 1, e.y);
-        push(e.x, e.bottom() + 1);
-        push(e.x, e.y - h - 1);
-        push(e.right() + 1, e.bottom() - h);
-        push(e.x - w - 1, e.bottom() - h);
-        push(e.right() - w, e.bottom() + 1);
-        push(e.right() - w, e.y - h - 1);
+        push(e.right().saturating_add(1), e.y);
+        push(e.x.saturating_sub(w).saturating_sub(1), e.y);
+        push(e.x, e.bottom().saturating_add(1));
+        push(e.x, e.y.saturating_sub(h).saturating_sub(1));
+        push(e.right().saturating_add(1), e.bottom().saturating_sub(h));
+        push(
+            e.x.saturating_sub(w).saturating_sub(1),
+            e.bottom().saturating_sub(h),
+        );
+        push(e.right().saturating_sub(w), e.bottom().saturating_add(1));
+        push(
+            e.right().saturating_sub(w),
+            e.y.saturating_sub(h).saturating_sub(1),
+        );
     }
     // Coarse grid fallback for crowded desktops.
     for gy in 0..4 {
@@ -453,10 +488,7 @@ impl StackLayer {
         StackLayer::Fullscreen,
     ];
     pub fn from_label(s: &str) -> Option<StackLayer> {
-        StackLayer::ALL
-            .iter()
-            .find(|l| l.label().eq_ignore_ascii_case(s) || format!("{l:?}").eq_ignore_ascii_case(s))
-            .copied()
+        StackLayer::ALL.iter().find(|l| l.label() == s).copied()
     }
 }
 
@@ -481,17 +513,30 @@ pub fn layer_of(window: &Window) -> StackLayer {
 /// top of their layer; ids in `current` that no longer exist
 /// are dropped. `overrides` pin explicit layers by id.
 pub fn restack(windows: &[Window], current: &[u64], overrides: &[(u64, StackLayer)]) -> Vec<u64> {
-    let layer = |w: &Window| {
-        overrides
-            .iter()
-            .find(|(id, _)| *id == w.id)
-            .map(|(_, l)| *l)
-            .unwrap_or_else(|| layer_of(w))
-    };
-    // Rank by position in current order; unknown = after all.
-    let rank = |id: u64| current.iter().position(|c| *c == id).unwrap_or(usize::MAX);
-    let mut order: Vec<&Window> = windows.iter().collect();
-    order.sort_by_key(|w| (layer(w), rank(w.id)));
+    // Index once: per-comparison linear searches over
+    // overrides/current made forged 30k-window inputs
+    // quadratic-plus. First occurrence wins for duplicates.
+    let mut override_map: std::collections::HashMap<u64, StackLayer> =
+        std::collections::HashMap::new();
+    for (id, l) in overrides {
+        override_map.entry(*id).or_insert(*l);
+    }
+    let mut rank_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (i, id) in current.iter().enumerate() {
+        rank_map.entry(*id).or_insert(i);
+    }
+    // Duplicate window ids appear once in the stacking order.
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut order: Vec<&Window> = windows.iter().filter(|w| seen.insert(w.id)).collect();
+    order.sort_by_key(|w| {
+        (
+            override_map
+                .get(&w.id)
+                .copied()
+                .unwrap_or_else(|| layer_of(w)),
+            rank_map.get(&w.id).copied().unwrap_or(usize::MAX),
+        )
+    });
     order.iter().map(|w| w.id).collect()
 }
 
@@ -677,6 +722,17 @@ pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_under_pointer_extreme_pointer_no_overflow() {
+        let mut r = request(PlacementStrategy::UnderPointer);
+        r.pointer = Some((i32::MIN, i32::MIN));
+        let out = place_window(&r);
+        assert_eq!((out.rect.x, out.rect.y), (0, 0));
+        r.pointer = Some((i32::MAX, i32::MAX));
+        let out = place_window(&r);
+        assert!(out.rect.right() <= 1920 && out.rect.bottom() <= 1080);
+    }
     use super::*;
     use crate::model::demo_wm;
 
@@ -924,5 +980,71 @@ mod tests {
         assert_eq!(occupying_rects(&wm, ws, Some(id)).len(), before - 1);
         wm.set_state(id, WindowState::Minimized).ok();
         assert_eq!(occupying_rects(&wm, ws, None).len(), before - 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn smart_place_hostile_existing_never_panics() {
+        let area = Geo::new(0, 0, 1920, 1080);
+        let existing = vec![Geo::new(i32::MAX - 10, i32::MIN + 10, 100, 100); 5000];
+        let out = smart_place(area, 800, 600, &existing);
+        assert!(out.x >= 0 && out.y >= 0 && out.right() <= 1920 && out.bottom() <= 1080);
+        assert_eq!(
+            total_overlap(area, &[Geo::new(0, 0, i32::MAX, i32::MAX); 4]),
+            4 * 1920 * 1080
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_place_window_stays_inside_work_area_with_disjoint_monitor() {
+        let req = PlacementRequest {
+            work_area: Geo::new(0, 0, 100, 100),
+            w: 50,
+            h: 50,
+            strategy: PlacementStrategy::Center,
+            existing: Vec::new(),
+            cascade_index: 0,
+            pointer: None,
+            requested: None,
+            struts: vec![Strut::full(Edge::Left, 10)],
+            monitor: Some(Geo::new(1000, 0, 100, 100)),
+        };
+        let out = place_window(&req);
+        assert!(
+            out.rect.x >= 0
+                && out.rect.right() <= 100
+                && out.rect.y >= 0
+                && out.rect.bottom() <= 100,
+            "placed outside work area: {:?}",
+            out.rect
+        );
+    }
+    #[test]
+    fn proof9_restack_dedupes_window_ids() {
+        let wm = crate::model::demo_wm();
+        let w = wm.windows[0].clone();
+        let order = restack(&[w.clone(), w.clone()], &[w.id, w.id], &[]);
+        assert_eq!(order, vec![w.id]);
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_stack_layer_label_exact() {
+        for bad in ["above", "Above", "fullscreen", "Desktop ", "Dock "] {
+            assert_eq!(StackLayer::from_label(bad), None, "{bad:?}");
+        }
+        for l in StackLayer::ALL {
+            assert_eq!(StackLayer::from_label(l.label()), Some(l));
+        }
     }
 }

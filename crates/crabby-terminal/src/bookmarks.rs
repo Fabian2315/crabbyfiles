@@ -42,17 +42,12 @@ pub struct Bookmark {
 pub fn sanitize_label(label: &str) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
-    for c in label.chars() {
+                               // Bounded examined input (proof14 late audit).
+    for c in label.chars().take(4096) {
         if out.chars().count() >= MAX_LABEL_CHARS {
             break;
         }
-        let hidden = c.is_control()
-            || matches!(c,
-                '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}');
+        let hidden = c.is_control() || crate::proof3::is_spoof_format(c);
         if hidden {
             continue;
         }

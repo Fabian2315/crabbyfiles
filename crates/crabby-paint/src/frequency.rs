@@ -84,6 +84,15 @@ pub fn fft_1d(data: &mut [(f64, f64)], inverse: bool) -> bool {
     if n == 0 || !n.is_power_of_two() || n > MAX_FFT_SIDE * MAX_FFT_SIDE {
         return false;
     }
+    if data
+        .iter()
+        .any(|(re, im)| !re.is_finite() || !im.is_finite())
+    {
+        return false; // refused untouched, not smeared
+    }
+    if n == 1 {
+        return true; // identity (and inverse scale is 1)
+    }
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
     for i in 0..n {
@@ -149,6 +158,10 @@ impl Spectrum {
             && self.source_height >= 1
             && self.source_width <= self.width
             && self.source_height <= self.height
+            && self
+                .bins
+                .iter()
+                .all(|(re, im)| re.is_finite() && im.is_finite())
     }
 
     /// Magnitude of one bin (0 out of range).
@@ -156,7 +169,13 @@ impl Spectrum {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let (re, im) = self.bins[y * self.width + x];
+        let Some(&(re, im)) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|i| self.bins.get(i))
+        else {
+            return 0.0;
+        };
         (re * re + im * im).sqrt()
     }
 
@@ -165,7 +184,13 @@ impl Spectrum {
         if x >= self.width || y >= self.height {
             return 0.0;
         }
-        let (re, im) = self.bins[y * self.width + x];
+        let Some(&(re, im)) = y
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|i| self.bins.get(i))
+        else {
+            return 0.0;
+        };
         im.atan2(re)
     }
 
@@ -414,17 +439,27 @@ pub fn frequency_filter(canvas: &Canvas, spec: &BandSpec) -> Option<Canvas> {
     }
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+        // Premultiplied by alpha: alpha-0 stored RGB
+        // must not enter the spectrum and tint visible
+        // neighbours (proof round 7).
         let field: Vec<f32> = canvas
             .pixels
             .iter()
-            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0)
+            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0 * ((px >> 24) as f32 / 255.0))
             .collect();
         channels[i] = filter_field(&field, canvas.width, canvas.height, spec)?;
     }
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
     for i in 0..canvas.pixels.len() {
-        let chan =
-            |c: usize| -> u32 { (sane(channels[c][i], 0.0, 1.0, 0.0) * 255.0).round() as u32 };
+        // Un-premultiply; alpha-0 outputs canonical.
+        let alpha = (canvas.pixels[i] >> 24) as f32 / 255.0;
+        if alpha == 0.0 {
+            pixels.push(0);
+            continue;
+        }
+        let chan = |c: usize| -> u32 {
+            (sane(channels[c][i] / alpha, 0.0, 1.0, 0.0) * 255.0).round() as u32
+        };
         pixels.push((canvas.pixels[i] & 0xff00_0000) | (chan(0) << 16) | (chan(1) << 8) | chan(2));
     }
     Canvas::from_pixels(canvas.width, canvas.height, pixels)
@@ -522,10 +557,13 @@ pub fn notch_filter(canvas: &Canvas, peaks: &[SpectralPeak], radius: f32) -> Opt
     let peaks: Vec<&SpectralPeak> = peaks.iter().take(MAX_SPECTRAL_PEAKS).collect();
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+        // Premultiplied by alpha: alpha-0 stored RGB
+        // must not enter the spectrum and tint visible
+        // neighbours (proof round 7).
         let field: Vec<f32> = canvas
             .pixels
             .iter()
-            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0)
+            .map(|px| ((px >> shift) & 0xff) as f32 / 255.0 * ((px >> 24) as f32 / 255.0))
             .collect();
         let mut spectrum = spectrum_of_field(&field, canvas.width, canvas.height)?;
         let (w, h) = (spectrum.width, spectrum.height);
@@ -558,8 +596,15 @@ pub fn notch_filter(canvas: &Canvas, peaks: &[SpectralPeak], radius: f32) -> Opt
     }
     let mut pixels = Vec::with_capacity(canvas.pixels.len());
     for i in 0..canvas.pixels.len() {
-        let chan =
-            |c: usize| -> u32 { (sane(channels[c][i], 0.0, 1.0, 0.0) * 255.0).round() as u32 };
+        // Un-premultiply; alpha-0 outputs canonical.
+        let alpha = (canvas.pixels[i] >> 24) as f32 / 255.0;
+        if alpha == 0.0 {
+            pixels.push(0);
+            continue;
+        }
+        let chan = |c: usize| -> u32 {
+            (sane(channels[c][i] / alpha, 0.0, 1.0, 0.0) * 255.0).round() as u32
+        };
         pixels.push((canvas.pixels[i] & 0xff00_0000) | (chan(0) << 16) | (chan(1) << 8) | chan(2));
     }
     Canvas::from_pixels(canvas.width, canvas.height, pixels)
