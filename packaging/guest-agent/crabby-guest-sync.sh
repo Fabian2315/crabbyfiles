@@ -120,9 +120,56 @@ CRABBY_GUEST_WL_COPY_BIN.
 EOF
 }
 
-die() { echo "crabby-guest-sync: $*" >&2; exit 1; }
-usage_die() { echo "crabby-guest-sync: $*" >&2; exit 2; }
-log() { echo "crabby-guest-sync: $*" >&2; }
+# Log text carries paths, CLI arguments, and bounded
+# excerpts of tool stderr: none of it may inject terminal
+# escapes or forged log lines into the journal.
+sanitize() { printf '%s' "$1" | tr '\000-\010\012-\037\177' '?'; }
+die() { echo "crabby-guest-sync: $(sanitize "$*")" >&2; exit 1; }
+usage_die() { echo "crabby-guest-sync: $(sanitize "$*")" >&2; exit 2; }
+log() { echo "crabby-guest-sync: $(sanitize "$*")" >&2; }
+
+# Canonical absolute paths only: empty, dot, and dot-dot
+# components let a named root escape to a different one
+# (/tmp/a/../state, //state), and a shallow root would
+# chmod a directory the operator never meant to privatize.
+path_die() {
+    if [ "$1" = usage ]; then usage_die "$2"; else die "$2"; fi
+}
+check_path_components() {
+    # $1 = path, $2 = label, $3 = min depth, $4 = usage|die
+    case $1 in /*) ;; *) path_die "$4" "$2 must be an absolute path" ;; esac
+    case $1 in */) path_die "$4" "$2 has a trailing slash: $1" ;; esac
+    rest=${1#/}; depth=0
+    while [ -n "$rest" ]; do
+        case $rest in
+            */*) comp=${rest%%/*}; rest=${rest#*/} ;;
+            *) comp=$rest; rest= ;;
+        esac
+        case $comp in
+            ''|.|..)
+                path_die "$4" "$2 has a non-canonical component: $1" ;;
+        esac
+        depth=$((depth + 1))
+    done
+    [ "$depth" -ge "$3" ] || path_die "$4" "$2 is too shallow: $1"
+}
+# No component may be a symlink: checking only the leaf
+# lets a planted parent link redirect the state dir or a
+# tool binary outside the named root.
+check_no_symlink_components() {
+    # $1 = path, $2 = label
+    rest=${1#/}; acc=
+    while [ -n "$rest" ]; do
+        case $rest in
+            */*) comp=${rest%%/*}; rest=${rest#*/} ;;
+            *) comp=$rest; rest= ;;
+        esac
+        acc=$acc/$comp
+        if [ -L "$acc" ]; then
+            die "$2 component $acc is a symlink; refusing"
+        fi
+    done
+}
 
 mode=once
 state_dir=
@@ -133,6 +180,7 @@ window_control=apply
 interval_ms=1000
 agent_bin=${CRABBY_GUEST_AGENT_BIN:-}
 execute=0
+help=0
 seen=
 while [ $# -gt 0 ]; do
     arg=$1; shift
@@ -144,7 +192,7 @@ while [ $# -gt 0 ]; do
                 --once) mode=once ;;
                 --loop) mode=loop ;;
                 --execute) execute=1 ;;
-                --help|-h) usage; exit 0 ;;
+                --help|-h) help=1 ;;
             esac
             ;;
         --state-dir|--feed|--clipboard|--drag-drop|--window-control|--interval-ms|--agent-bin)
@@ -168,8 +216,11 @@ case " $seen " in *" --once "*)
     case " $seen " in *" --loop "*) usage_die "--once and --loop are mutually exclusive" ;; esac ;;
 esac
 case $interval_ms in
-    ''|*[!0-9]*) usage_die "--interval-ms needs an integer 100..60000" ;;
+    ''|*[!0-9]*|0*)
+        usage_die "--interval-ms needs an integer 100..60000" ;;
 esac
+[ ${#interval_ms} -le 5 ] \
+    || usage_die "--interval-ms needs an integer 100..60000"
 [ "$interval_ms" -ge 100 ] && [ "$interval_ms" -le 60000 ] \
     || usage_die "--interval-ms needs an integer 100..60000"
 case $feed_src in ''|wayland|x11|wmctrl|sway|hyprland|none) ;; *)
@@ -180,6 +231,10 @@ case $drag_drop in watch|none) ;; *)
     usage_die "--drag-drop needs watch or none" ;; esac
 case $window_control in apply|none) ;; *)
     usage_die "--window-control needs apply or none" ;; esac
+# Help is honored only after every argument validated:
+# --help --bogus and --once --loop --help are usage errors,
+# not a successful help print masking them.
+if [ "$help" -eq 1 ]; then usage; exit 0; fi
 
 # Auto-detect from the session environment. Detection only
 # picks which fixed command runs; nothing from the
@@ -205,7 +260,7 @@ if [ -z "$state_dir" ]; then
         state_dir=/tmp/crabby-guest-${USER:-guest}
     fi
 fi
-case $state_dir in /*) ;; *) usage_die "--state-dir must be an absolute path" ;; esac
+check_path_components "$state_dir" "--state-dir" 2 usage
 if [ -z "$agent_bin" ]; then
     agent_bin=$(command -v crabby-guest-agent 2>/dev/null || true)
 fi
@@ -233,34 +288,30 @@ if [ "$execute" -eq 0 ]; then
 fi
 
 [ -n "$agent_bin" ] || die "crabby-guest-agent not found (pass --agent-bin)"
-case $agent_bin in /*) ;; *) die "--agent-bin must be an absolute path" ;; esac
+check_path_components "$agent_bin" "--agent-bin" 2 die
+check_no_symlink_components "$agent_bin" "agent binary"
 [ -f "$agent_bin" ] && [ -x "$agent_bin" ] \
     || die "agent binary $agent_bin is not an executable file"
-[ ! -L "$agent_bin" ] || die "agent binary $agent_bin is a symlink; refusing"
 
-# State dir: private, never through a symlink. Every existing
-# component check is the leaf plus its parent chain being
-# plain directories where they exist.
-if [ -L "$state_dir" ]; then
-    die "state dir $state_dir is a symlink; refusing"
+# State dir: private, never through a symlink. The
+# component walk runs before mkdir/chmod: creating and
+# privatizing a directory through a planted parent link
+# first and refusing afterwards still wrote outside the
+# named root.
+check_no_symlink_components "$state_dir" "state dir"
+if [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; then
+    die "state dir $state_dir is not a directory; refusing"
 fi
 if [ ! -d "$state_dir" ]; then
     mkdir -p "$state_dir" 2>/dev/null || die "cannot create state dir $state_dir"
-    [ ! -L "$state_dir" ] || die "state dir $state_dir became a symlink; refusing"
 fi
+check_no_symlink_components "$state_dir" "state dir"
 chmod 700 "$state_dir" 2>/dev/null || die "cannot chmod 700 $state_dir"
-# Refuse symlinked parent components too: the seam dir must
-# not be reachable through a planted link.
-rest=${state_dir#/}; acc=
-while [ -n "$rest" ]; do
-    case $rest in */*) comp=${rest%%/*}; rest=${rest#*/} ;; *) comp=$rest; rest= ;; esac
-    acc=$acc/$comp
-    if [ -L "$acc" ]; then die "state dir component $acc is a symlink; refusing"; fi
-done
 for f in "$feed_file" "$seam_file" "$applied_file" "$refused_file" "$intake_file" \
          "$state_dir/.feed.raw" "$state_dir/.feed.err" "$state_dir/.apply.err" \
          "$state_dir/.clip.raw" "$state_dir/.clip.err" \
          "$state_dir/.drag.err" "$control_file" "$control_applied_file" \
+         "$control_applied_file.tmp" "$state_dir/.control.snapshot" \
          "$state_dir/.serve.err"; do
     if [ -L "$f" ]; then die "$f is a symlink; refusing"; fi
     if [ -e "$f" ] && [ ! -f "$f" ]; then die "$f is not a regular file; refusing"; fi
@@ -292,8 +343,9 @@ tool_bin() {
     # be absolute executable regular files (never symlinks);
     # defaults resolve through PATH at exec time.
     if [ -n "$1" ]; then
-        case $1 in /*) ;; *) die "tool override $1 must be an absolute path" ;; esac
-        [ -f "$1" ] && [ -x "$1" ] && [ ! -L "$1" ] \
+        check_path_components "$1" "tool override" 2 die
+        check_no_symlink_components "$1" "tool override"
+        [ -f "$1" ] && [ -x "$1" ] \
             || die "tool override $1 is not an executable regular file"
         printf '%s' "$1"
     else
@@ -307,6 +359,65 @@ xclip_bin=$(tool_bin "${CRABBY_GUEST_XCLIP_BIN:-}" xclip)
 xsel_bin=$(tool_bin "${CRABBY_GUEST_XSEL_BIN:-}" xsel)
 wl_paste_bin=$(tool_bin "${CRABBY_GUEST_WL_PASTE_BIN:-}" wl-paste)
 wl_copy_bin=$(tool_bin "${CRABBY_GUEST_WL_COPY_BIN:-}" wl-copy)
+
+# Startup checks do not cover a loop: a seam/temp path
+# swapped for a symlink or FIFO mid-loop would be followed
+# by redirections, cp, and cmp (clipboard seam symlink =
+# file contents served to the host). Re-check every cycle
+# and refuse the cycle, keeping last state.
+check_seam_files() {
+    for f in "$feed_file" "$seam_file" "$applied_file" \
+             "$refused_file" "$intake_file" \
+             "$state_dir/.feed.raw" "$state_dir/.feed.err" \
+             "$state_dir/.apply.err" "$state_dir/.clip.raw" \
+             "$state_dir/.clip.err" "$state_dir/.drag.err" \
+             "$control_file" "$control_applied_file" \
+             "$control_applied_file.tmp" \
+             "$state_dir/.control.snapshot" \
+             "$state_dir/.serve.err"; do
+        if [ -L "$f" ]; then
+            log "$f is a symlink; refusing cycle"
+            return 1
+        fi
+        if [ -e "$f" ] && [ ! -f "$f" ]; then
+            log "$f is not a regular file; refusing cycle"
+            return 1
+        fi
+    done
+    if [ "$drag_drop" = watch ]; then
+        for d in "$drag_dir" "$drop_dir"; do
+            if [ -L "$d" ]; then
+                log "drag-drop dir $d is a symlink; refusing cycle"
+                return 1
+            fi
+            if [ -e "$d" ] && [ ! -d "$d" ]; then
+                log "drag-drop dir $d is not a directory; refusing cycle"
+                return 1
+            fi
+        done
+    fi
+    return 0
+}
+
+# Atomic private copy: cp onto a destination swapped for a
+# symlink truncates the link target, and a crash mid-cp
+# leaves a truncated echo-suppression copy. Copy to a
+# private temp, chmod, rename over the destination (a
+# symlink destination is replaced, never followed; a
+# directory destination is refused, not copied into).
+copy_private() {
+    if [ -L "$1" ] || [ ! -f "$1" ]; then return 1; fi
+    if [ -d "$2" ] && [ ! -L "$2" ]; then return 1; fi
+    copy_tmp=$2.tmp.$$
+    if [ -L "$copy_tmp" ]; then return 1; fi
+    if [ -e "$copy_tmp" ] && [ ! -f "$copy_tmp" ]; then
+        return 1
+    fi
+    rm -f "$copy_tmp" || return 1
+    cp "$1" "$copy_tmp" && chmod 600 "$copy_tmp" \
+        && mv "$copy_tmp" "$2" \
+        || { rm -f "$copy_tmp"; return 1; }
+}
 
 sync_feed() {
     [ "$feed_src" = none ] && return 0
@@ -372,7 +483,8 @@ apply_seam() {
             >/dev/null 2>"$state_dir/.apply.err"; then
         log "clipboard apply refused, seam kept: $(head -c 200 "$state_dir/.apply.err" 2>/dev/null)"
         rm -f "$state_dir/.apply.err"
-        cp "$seam_file" "$refused_file" && chmod 600 "$refused_file"
+        copy_private "$seam_file" "$refused_file" \
+            || log "cannot record refused seam; will retry"
         return 1
     fi
     rm -f "$state_dir/.apply.err"
@@ -420,7 +532,10 @@ apply_seam() {
         log "clipboard writer failed (rc=$rc); will retry next cycle"
         return 1
     fi
-    cp "$seam_file" "$applied_file" && chmod 600 "$applied_file"
+    copy_private "$seam_file" "$applied_file" || {
+        log "cannot record applied seam; will retry next cycle"
+        return 1
+    }
     rm -f "$refused_file"
     return 0
 }
@@ -436,18 +551,30 @@ publish_intake() {
         # The guest took the clipboard: our serve process
         # must release CLIPBOARD before the seam moves on.
         stop_serve
+        if [ -d "$seam_file" ] && [ ! -L "$seam_file" ]; then
+            log "clipboard seam is a directory; refusing publish"
+            rc=1
+            return 1
+        fi
         if [ "$clip_tool" = x11 ] || [ "$clip_tool" = wayland ]; then
             # Intake was already validated by the native
             # read; publish by rename within the state dir.
-            mv "$intake_file" "$seam_file" && chmod 600 "$seam_file" || rc=1
+            mv "$intake_file" "$seam_file" \
+                && chmod 600 "$seam_file" \
+                || { rc=1; return 1; }
         else
             "$agent_bin" clipboard --from "$clip_tool" \
                 --input "$intake_file" --out "$seam_file" --execute \
-                >/dev/null 2>&1 || rc=1
+                >/dev/null 2>&1 || { rc=1; return 1; }
         fi
-        # Our own intake is now the known seam content.
-        cp "$seam_file" "$applied_file" 2>/dev/null \
-            && chmod 600 "$applied_file"
+        # Our own intake is now the known seam content. A
+        # failed applied-copy loses echo suppression, so it
+        # is a cycle failure, never silent success.
+        copy_private "$seam_file" "$applied_file" || {
+            log "cannot record published seam as applied"
+            rc=1
+            return 1
+        }
         rm -f "$refused_file"
     fi
 }
@@ -459,7 +586,7 @@ native_intake() {
     if "$agent_bin" clipboard --from "$clip_tool" \
             --out "$intake_file" --execute \
             >/dev/null 2>"$state_dir/.clip.err"; then
-        publish_intake
+        publish_intake || rc=1
     elif grep -q "no CLIPBOARD\|no Wayland selection\|refused the conversion\|intake is empty" \
             "$state_dir/.clip.err" 2>/dev/null; then
         : # nothing copied / no owner: not an error
@@ -510,6 +637,18 @@ sync_clipboard() {
         xsel)  "$xsel_bin" --clipboard --output ;;
         wl)    "$wl_paste_bin" --no-newline ;;
     esac >"$state_dir/.clip.raw" 2>/dev/null
+    reader_rc=$?
+    if [ $reader_rc -ne 0 ]; then
+        if [ -s "$state_dir/.clip.raw" ] \
+                || [ $reader_rc -ge 126 ]; then
+            log "clipboard reader failed (rc=$reader_rc); seam kept"
+            rm -f "$state_dir/.clip.raw"
+            return 1
+        fi
+        # Empty + failure: no selection owner, not an error.
+        rm -f "$state_dir/.clip.raw"
+        return $rc
+    fi
     if [ ! -s "$state_dir/.clip.raw" ]; then
         rm -f "$state_dir/.clip.raw"
         return $rc
@@ -517,7 +656,7 @@ sync_clipboard() {
     if "$agent_bin" clipboard --from "$clip_tool" \
             --input "$state_dir/.clip.raw" --out "$intake_file" --execute \
             >/dev/null 2>"$state_dir/.clip.err"; then
-        publish_intake
+        publish_intake || rc=1
     else
         log "clipboard intake refused, seam kept: $(head -c 200 "$state_dir/.clip.err" 2>/dev/null)"
         rc=1
@@ -531,8 +670,9 @@ sync_drag_drop() {
     # Re-check per cycle: a seam/drop dir swapped for a
     # symlink mid-loop must not be followed; keep the last
     # offer and let the loop continue.
-    if [ -L "$drag_dir" ] || [ -L "$drop_dir" ]; then
-        log "drag-drop dir is a symlink; refusing, keeping last offer"
+    if [ -L "$drag_dir" ] || [ -L "$drop_dir" ] \
+            || [ ! -d "$drag_dir" ] || [ ! -d "$drop_dir" ]; then
+        log "drag-drop dir is not a plain directory; refusing, keeping last offer"
         return 1
     fi
     # One names-only pass in the Rust producer: drop dir
@@ -555,21 +695,87 @@ sync_drag_drop() {
 
 sync_window_control() {
     [ "$window_control" = apply ] || return 0
-    [ -f "$control_file" ] || return 0
-    if [ -L "$control_file" ]; then
+    if [ ! -e "$control_file" ] && [ ! -L "$control_file" ]; then
+        return 0
+    fi
+    # Present but not a plain regular file (symlink, FIFO,
+    # directory swapped in mid-loop) is not "absent".
+    if [ -L "$control_file" ] || [ ! -f "$control_file" ]; then
         log "window-control seam is a symlink; refusing"
         return 1
     fi
+    # Snapshot once, privately: validating pass 1 and
+    # applying pass 2 against the live file lets a rewrite
+    # between passes apply unvalidated requests, or apply
+    # a new session while recording the old one (replay).
+    snapshot_file=$state_dir/.control.snapshot
     size=$(wc -c <"$control_file" 2>/dev/null | tr -d ' ')
     case $size in ''|*[!0-9]*) log "window-control seam unreadable"; return 1 ;; esac
     if [ "$size" -gt 16384 ]; then
         log "window-control seam over size cap; refusing whole"
         return 1
     fi
+    copy_private "$control_file" "$snapshot_file" || {
+        log "window-control seam unreadable; refusing whole"
+        return 1
+    }
+    size=$(wc -c <"$snapshot_file" 2>/dev/null | tr -d ' ')
+    case $size in ''|*[!0-9]*) log "window-control seam unreadable"; rm -f "$snapshot_file"; return 1 ;; esac
+    if [ "$size" -gt 16384 ]; then
+        log "window-control seam over size cap; refusing whole"
+        rm -f "$snapshot_file"
+        return 1
+    fi
+    sync_window_control_snapshot "$snapshot_file"
+    snapshot_rc=$?
+    rm -f "$snapshot_file"
+    return $snapshot_rc
+}
+
+sync_window_control_snapshot() {
     applied_session=; applied_seq=0
-    if [ -f "$control_applied_file" ] && [ ! -L "$control_applied_file" ]; then
-        read -r applied_session applied_seq <"$control_applied_file" || true
-        case $applied_seq in ''|*[!0-9]*) applied_session=; applied_seq=0 ;; esac
+    if [ -e "$control_applied_file" ] \
+            || [ -L "$control_applied_file" ]; then
+        # Malformed applied state fails closed: resetting
+        # it to zero replays focus/close requests, and an
+        # oversized seq silently skips every request rc0.
+        applied_extra=; applied_extra_line=
+        if [ -L "$control_applied_file" ] \
+                || [ ! -f "$control_applied_file" ]; then
+            log "window-control applied state malformed; refusing whole"
+            return 1
+        fi
+        applied_size=$(wc -c <"$control_applied_file" 2>/dev/null | tr -d ' ')
+        case $applied_size in
+            ''|*[!0-9]*)
+                log "window-control applied state malformed; refusing whole"
+                return 1 ;;
+        esac
+        if [ "$applied_size" -gt 128 ]; then
+            log "window-control applied state malformed; refusing whole"
+            return 1
+        fi
+        { read -r applied_session applied_seq applied_extra || true
+          if read -r applied_extra_line; then
+              applied_extra=extra
+          fi
+        } <"$control_applied_file"
+        case $applied_session in
+            ''|*[!A-Za-z0-9-]*)
+                log "window-control applied state malformed; refusing whole"
+                return 1 ;;
+        esac
+        case $applied_seq in
+            ''|*[!0-9]*|0?*)
+                log "window-control applied state malformed; refusing whole"
+                return 1 ;;
+        esac
+        if [ -n "$applied_extra" ] \
+                || [ ${#applied_session} -gt 64 ] \
+                || [ ${#applied_seq} -gt 9 ]; then
+            log "window-control applied state malformed; refusing whole"
+            return 1
+        fi
     fi
     # Pass 1 validates the whole seam; nothing is applied
     # from a malformed file. Pass 2 applies new requests.
@@ -582,6 +788,7 @@ sync_window_control() {
                     [ -z "$seen_session" ] || { log "window-control seam malformed; refusing whole"; return 1; }
                     seen_session=${line#'#session '}
                     case $seen_session in ''|*[!A-Za-z0-9-]*) log "window-control seam malformed; refusing whole"; return 1 ;; esac
+                    [ ${#seen_session} -le 64 ] || { log "window-control seam malformed; refusing whole"; return 1; }
                     ;;
                 '')
                     log "window-control seam malformed; refusing whole"; return 1 ;;
@@ -589,8 +796,8 @@ sync_window_control() {
                     [ -n "$seen_session" ] || { log "window-control seam malformed; refusing whole"; return 1; }
                     seq=${line%%	*}; rest=${line#*	}
                     action=${rest%%	*}; wid=${rest#*	}
-                    case $seq in ''|*[!0-9]*) log "window-control seam malformed; refusing whole"; return 1 ;; esac
-                    case $wid in ''|*[!0-9]*|0) return 1 ;; esac
+                    case $seq in ''|*[!0-9]*|0*) log "window-control seam malformed; refusing whole"; return 1 ;; esac
+                    case $wid in ''|*[!0-9]*|0*) log "window-control seam malformed; refusing whole"; return 1 ;; esac
                     [ ${#seq} -le 9 ] && [ ${#wid} -le 10 ] || { log "window-control seam malformed; refusing whole"; return 1; }
                     [ "$wid" -le 4294967295 ] || { log "window-control seam malformed; refusing whole"; return 1; }
                     case $action in focus|close) ;; *) log "window-control seam malformed; refusing whole"; return 1 ;; esac
@@ -640,7 +847,7 @@ sync_window_control() {
                             title=
                             if [ -f "$feed_file" ] && [ ! -L "$feed_file" ]; then
                                 title=$(awk -F '\t' -v wid="$wid" \
-                                    '($1 "") == (wid "") { print $2; exit }' \
+                                    '($1 "") == (wid "") { count++; found = $2 } END { if (count == 1) print found }' \
                                     "$feed_file" 2>/dev/null)
                             fi
                             if [ -z "$title" ]; then
@@ -669,7 +876,7 @@ sync_window_control() {
                             title=
                             if [ -f "$feed_file" ] && [ ! -L "$feed_file" ]; then
                                 title=$(awk -F '\t' -v wid="$wid" \
-                                    '($1 "") == (wid "") { print $2; exit }' \
+                                    '($1 "") == (wid "") { count++; found = $2 } END { if (count == 1) print found }' \
                                     "$feed_file" 2>/dev/null)
                             fi
                             if [ -z "$title" ]; then
@@ -687,23 +894,36 @@ sync_window_control() {
                     fi
                     ;;
             esac
-        done <"$control_file"
+        done <"$1"
         [ -n "$seen_session" ] || { log "window-control seam malformed; refusing whole"; return 1; }
         if [ "$pass" -eq 1 ]; then
             session=$seen_session; last_seq=$seen_seq
             if [ "$session" != "$applied_session" ]; then
                 applied_seq=0
             fi
+        elif [ "$seen_session" != "$session" ] \
+                || [ "$seen_seq" -ne "$last_seq" ]; then
+            log "window-control seam changed during apply; refusing whole"
+            return 1
         fi
     done
     # Advance past everything seen this cycle (best effort:
     # failed/unapplied requests are counted and logged, not
     # retried forever; the host confirms via announcements).
     if [ "$session" != "$applied_session" ] || [ "$last_seq" -gt "$applied_seq" ]; then
-        printf '%s %s\n' "$session" "$last_seq" >"$control_applied_file.tmp" \
-            && chmod 600 "$control_applied_file.tmp" \
-            && mv "$control_applied_file.tmp" "$control_applied_file" \
-            || { rm -f "$control_applied_file.tmp"; log "window-control applied-state write failed"; return 1; }
+        applied_tmp=$control_applied_file.tmp.$$
+        if [ -L "$applied_tmp" ] \
+                || { [ -e "$applied_tmp" ] && [ ! -f "$applied_tmp" ]; } \
+                || { [ -d "$control_applied_file" ] \
+                     && [ ! -L "$control_applied_file" ]; }; then
+            log "window-control applied-state write failed"
+            return 1
+        fi
+        rm -f "$applied_tmp"
+        printf '%s %s\n' "$session" "$last_seq" >"$applied_tmp" \
+            && chmod 600 "$applied_tmp" \
+            && mv "$applied_tmp" "$control_applied_file" \
+            || { rm -f "$applied_tmp"; log "window-control applied-state write failed"; return 1; }
     fi
     if [ "$unapplied" -gt 0 ]; then
         log "window-control: $unapplied request(s) unapplied (feed $feed_src: id does not map to a control target)"
@@ -717,6 +937,7 @@ sync_window_control() {
 
 cycle() {
     rc=0
+    check_seam_files || return 1
     sync_feed || rc=1
     sync_clipboard || rc=1
     sync_drag_drop || rc=1

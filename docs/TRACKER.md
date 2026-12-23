@@ -77,6 +77,14 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Clock solar-time verification (2026-12-23)
+
+- Added 34 offline NOAA-derived reference cases. All cases meet the
+  two-minute target after correcting the seasonal solar terms and
+  refining the crossing times. The four polar cases report solar
+  noon with no sunrise or sunset.
+  [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+
 ## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
@@ -109,6 +117,20 @@ claim is made for current main.
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-23: **Files natural-sort corpus (#918).** Added offline
+  ordering-law and seeded-shuffle checks for path completion, plus
+  coverage of the directory listing's raw-name tie-break.
+- **Browser omnibox classification (#911).** Added a deterministic
+  97-case URL/search corpus beside the classifier in
+  `crates/crabby-browser/src/url.rs` and corrected the cases that
+  misclassified host, port, scheme, and IPv6 input.
+- 2026-12-23: **Calculator unit conversion accuracy (#920).** Added
+  independent definition checks and round trips across the unit catalog.
+  Corrected pressure and rounding errors, enforced absolute zero in the
+  input scale, and fixed intermediate overflow between fuel-economy units.
+- 2026-12-21: **Search reference tests (#822).** Added checks for
+  length, mass, temperature, data, time and compound arithmetic.
+  No changes to the overlay or providers.
 - 2026-12-17: **Search clipboard wiring (issue #13, Remy).**
   `--clipboard-store PATH` loads real Crabby Clipboard history
   into Search (read-only, sensitive entries excluded); no
@@ -313,6 +335,10 @@ claim is made for current main.
   **Code-only / untested:** real IM servers (ibus/fcitx), real
   Wayland compositor, Windows IMM/DPI runtime, macOS marked text
   and Retina; Wayland surrounding text sent empty.
+- **German catalog review (#856, part of #5).** Reviewed 1,725 German
+  strings and plural forms and revised 677 entries for idiomatic wording,
+  consistent terminology, and clearer messages. A native German speaker
+  spot-checked randomly selected entries.
 - 2026-12-13: **Slice 5 — deeper i18n dialogs.** New catalog module
   `crates/app/src/i18n_dialogs.rs` (829 keys, all 7 languages
   en/es/fr/de/ru/ja/ar; total catalog 965 keys with the existing

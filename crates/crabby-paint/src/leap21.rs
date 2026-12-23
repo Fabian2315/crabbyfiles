@@ -145,8 +145,11 @@ fn channels(color: u32) -> (u8, u8, u8, u8) {
 }
 
 fn luma(color: u32) -> f64 {
-    let (_, r, g, b) = channels(color);
-    0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
+    // Premultiplied: alpha-0 stored RGB is invisible and
+    // must not raise terrain / graph weights (proof 7).
+    let (a, r, g, b) = channels(color);
+    let a = a as f64 / 255.0;
+    a * (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64)
 }
 
 /// Deterministic xorshift64* generator; seed 0 is remapped.
@@ -575,6 +578,82 @@ pub struct Bvh {
     order: Vec<usize>,
     /// Indices of unbounded primitives (planes).
     unbounded: Vec<usize>,
+    /// Fingerprint of the scene this BVH was built from:
+    /// casting against a different scene silently missed
+    /// primitives the hierarchy never indexed
+    /// (proof round 13).
+    scene_fingerprint: u64,
+}
+
+/// FNV-1a over primitive count, kinds, geometry and
+/// material bits. Lights/background do not affect hits.
+fn scene_fingerprint(scene: &RayScene) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(scene.primitives.len() as u64);
+    for prim in &scene.primitives {
+        match prim {
+            RayPrimitive::Sphere {
+                center,
+                radius,
+                material,
+            } => {
+                mix(1);
+                for v in center {
+                    mix(v.to_bits());
+                }
+                mix(radius.to_bits());
+                mix_material(&mut mix, material);
+            }
+            RayPrimitive::Plane {
+                point,
+                normal,
+                material,
+            } => {
+                mix(2);
+                for v in point.iter().chain(normal.iter()) {
+                    mix(v.to_bits());
+                }
+                mix_material(&mut mix, material);
+            }
+            RayPrimitive::Triangle { a, b, c, material } => {
+                mix(3);
+                for v in a.iter().chain(b.iter()).chain(c.iter()) {
+                    mix(v.to_bits());
+                }
+                mix_material(&mut mix, material);
+            }
+        }
+    }
+    hash
+}
+
+fn mix_material(mix: &mut impl FnMut(u64), m: &RayMaterial) {
+    for v in m.color {
+        mix(v.to_bits());
+    }
+    for v in [
+        m.ambient,
+        m.diffuse,
+        m.specular,
+        m.shininess,
+        m.reflectivity,
+        m.checker_scale,
+    ] {
+        mix(v.to_bits());
+    }
+    match m.checker {
+        None => mix(0),
+        Some(c) => {
+            mix(1);
+            for v in c {
+                mix(v.to_bits());
+            }
+        }
+    }
 }
 
 const BVH_LEAF: usize = 4;
@@ -603,6 +682,7 @@ impl Bvh {
             nodes,
             order,
             unbounded,
+            scene_fingerprint: scene_fingerprint(scene),
         })
     }
 
@@ -619,13 +699,30 @@ impl Bvh {
             return None;
         }
         // The BVH indexes into the scene it was built from;
-        // refuse scenes it cannot describe.
+        // refuse any other scene, even a superset whose
+        // extra primitives would be silently missed.
+        if scene_fingerprint(scene) != self.scene_fingerprint {
+            return None;
+        }
         if self
             .order
             .iter()
             .chain(self.unbounded.iter())
             .any(|&i| i >= scene.primitives.len())
         {
+            return None;
+        }
+        self.cast_unchecked(scene, origin, dir)
+    }
+
+    /// Cast without revalidating the scene: render paths
+    /// validate once, then cast per pixel/light/depth —
+    /// revalidating every primitive per cast was ~1e11
+    /// validations at the caps (proof round 7). Callers
+    /// must have validated `scene` and built this BVH
+    /// from it.
+    fn cast_unchecked(&self, scene: &RayScene, origin: [f64; 3], dir: [f64; 3]) -> Option<RayHit> {
+        if !finite3(origin) {
             return None;
         }
         let dir = vnorm(dir)?;
@@ -690,8 +787,9 @@ impl Bvh {
     /// Any-hit query (shadow rays): true when something blocks
     /// the segment `origin + t*dir` for `t` in (eps, max_t).
     fn occluded(&self, scene: &RayScene, origin: [f64; 3], dir: [f64; 3], max_t: f64) -> bool {
-        // Reuse cast but stop at max_t by checking the hit.
-        match self.cast(scene, origin, dir) {
+        // Internal path: scene already validated by the
+        // renderer (see cast_unchecked).
+        match self.cast_unchecked(scene, origin, dir) {
             Some(hit) => hit.t < max_t,
             None => false,
         }
@@ -813,7 +911,7 @@ fn trace(
     max_depth: u32,
     stats: &mut (u64, f64),
 ) -> [f64; 3] {
-    let hit = match bvh.cast(scene, origin, dir) {
+    let hit = match bvh.cast_unchecked(scene, origin, dir) {
         Some(h) => h,
         None => return scene.background,
     };
@@ -900,12 +998,22 @@ pub fn render_raytraced(
     }
     let (forward, right, up) = camera.frame()?;
     let depth = max_depth.min(MAX_RAY_DEPTH);
-    // Charge pixels * samples * (lights + depth + 1) up front.
+    // Charge pixels * samples * casts: each reflection
+    // level casts a primary ray plus one shadow ray per
+    // light, so the factor is (depth + 1) * (lights + 1),
+    // not lights + depth + 1 (proof round 7). The
+    // per-cast factor also prices primitives (proof
+    // round 8): concentric/overlapping primitives defeat
+    // BVH pruning (65,536 spheres at one centre collapse
+    // to a single leaf tested by every ray), so assume
+    // at best ~2x pruning over a linear scan.
+    let prim_factor = (scene.primitives.len().div_ceil(2)).max(16);
     if !work_ok(&[
         n,
         samples as usize,
-        scene.lights.len() + depth as usize + 1,
-        16,
+        depth as usize + 1,
+        scene.lights.len() + 1,
+        prim_factor,
     ]) {
         return None;
     }
@@ -1142,7 +1250,14 @@ impl WfcResult {
             None => return false,
         };
         let (w, h) = (self.width as usize, self.height as usize);
-        if w.checked_mul(h).map_or(true, |n| n != self.grid.len()) {
+        // A 0x0 result, an over-cap grid, or a zero-weight
+        // tile can never come out of wfc_solve (proof 7).
+        if w == 0
+            || h == 0
+            || w.checked_mul(h)
+                .map_or(true, |n| n != self.grid.len() || n > MAX_WFC_CELLS)
+            || self.grid.iter().any(|&a| a >= t || tiles.weights[a] <= 0.0)
+        {
             return false;
         }
         for y in 0..h {
@@ -1162,9 +1277,15 @@ impl WfcResult {
         true
     }
 
-    /// Count of each tile id used (length = max id + 1).
+    /// Count of each tile id used (length = max id + 1,
+    /// capped at [`MAX_WFC_TILES`]: a forged grid holding
+    /// `usize::MAX` overflowed `m + 1` and panicked).
     pub fn histogram(&self) -> Vec<usize> {
-        let max = self.grid.iter().max().map_or(0, |&m| m + 1);
+        let max = self
+            .grid
+            .iter()
+            .max()
+            .map_or(0, |&m| m.saturating_add(1).min(MAX_WFC_TILES));
         let mut hist = vec![0usize; max];
         for &t in &self.grid {
             if let Some(c) = hist.get_mut(t) {
@@ -1271,6 +1392,17 @@ pub fn wfc_solve(
     if budget == 0 {
         return None;
     }
+    // Snapshot budget (proof round 7): every decision
+    // pushes a full clone of the possibility grid and
+    // frames stay retained until backtracking pops them,
+    // so depth (up to the cell count) x grid size was
+    // gigabytes inside every cap — even on a greedy
+    // no-backtrack solve. Refuse past a retained-bytes
+    // cap, and charge clone copying against the work
+    // budget, instead of OOMing/hanging.
+    const MAX_WFC_SNAPSHOT_BYTES: usize = 268_435_456;
+    let frame_bytes = n.saturating_mul(t + 24);
+    let mut clone_work: usize = 0;
     let mut rng = Rng::new(seed);
     // Zero-weight tiles start excluded.
     let initial: Vec<bool> = tiles.weights.iter().map(|&x| x > 0.0).collect();
@@ -1336,6 +1468,13 @@ pub fn wfc_solve(
             .collect();
         cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
         let candidates: Vec<usize> = cand.into_iter().map(|(_, i)| i).collect();
+        if (stack.len() + 1).saturating_mul(frame_bytes) > MAX_WFC_SNAPSHOT_BYTES {
+            return None;
+        }
+        clone_work = clone_work.saturating_add(frame_bytes);
+        if clone_work > MAX_LEAP21_WORK {
+            return None;
+        }
         stack.push(WfcFrame {
             possible: possible.clone(),
             cell,
@@ -1357,6 +1496,10 @@ pub fn wfc_solve(
             frame.next += 1;
             nodes += 1;
             if nodes > budget {
+                return None;
+            }
+            clone_work = clone_work.saturating_add(frame_bytes);
+            if clone_work > MAX_LEAP21_WORK {
                 return None;
             }
             possible = frame.possible.clone();
@@ -1494,13 +1637,15 @@ impl HeightField {
         self.dims()?;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        let mut sum = 0.0;
-        for &v in &self.heights {
+        // Incremental mean: summing [1e308, 1e308] overflowed
+        // to inf before the division (proof round 14).
+        let mut mean = 0.0;
+        for (i, &v) in self.heights.iter().enumerate() {
             lo = lo.min(v);
             hi = hi.max(v);
-            sum += v;
+            mean += (v - mean) / (i + 1) as f64;
         }
-        Some((lo, hi, sum / self.heights.len() as f64))
+        Some((lo, hi, mean))
     }
 
     /// Bilinear sample at fractional grid coordinates, clamped
@@ -1545,13 +1690,25 @@ pub struct TerrainStats {
 pub fn terrain_stats(field: &HeightField) -> Option<TerrainStats> {
     let (w, h, n) = field.dims()?;
     let (lo, hi, mean) = field.range()?;
-    let rms = (field
+    // Scaled RMS: squared deviations of extreme heights
+    // overflow f64 even when the RMS itself is finite.
+    let scale = field
         .heights
         .iter()
-        .map(|&v| (v - mean) * (v - mean))
-        .sum::<f64>()
-        / n as f64)
-        .sqrt();
+        .map(|&v| (v - mean).abs())
+        .fold(0.0f64, f64::max);
+    let rms = if scale == 0.0 {
+        0.0
+    } else {
+        scale
+            * (field
+                .heights
+                .iter()
+                .map(|&v| ((v - mean) / scale).powi(2))
+                .sum::<f64>()
+                / n as f64)
+                .sqrt()
+    };
     let mut slope_sum = 0.0;
     let mut slope_max = 0.0f64;
     let mut pits = 0usize;
@@ -1574,7 +1731,7 @@ pub fn terrain_stats(field: &HeightField) -> Option<TerrainStats> {
             }
         }
     }
-    Some(TerrainStats {
+    let stats = TerrainStats {
         min: lo,
         max: hi,
         mean,
@@ -1582,7 +1739,16 @@ pub fn terrain_stats(field: &HeightField) -> Option<TerrainStats> {
         mean_slope: slope_sum / n as f64,
         max_slope: slope_max,
         pit_fraction: pits as f64 / n as f64,
-    })
+    };
+    // Extreme opposing heights make slope differences
+    // overflow: refuse rather than report inf statistics.
+    if [stats.mean, stats.rms, stats.mean_slope, stats.max_slope]
+        .iter()
+        .any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    Some(stats)
 }
 
 fn neighbours8(w: usize, h: usize, x: usize, y: usize) -> Vec<(usize, usize)> {
@@ -2118,8 +2284,8 @@ impl ClothSpec {
             && self.dt.is_finite()
             && self.dt > 0.0
             && self.dt <= 0.1
-            && finite3(self.gravity)
-            && finite3(self.wind)
+            && self.gravity.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
+            && self.wind.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
             && self.damping.is_finite()
             && (0.0..=1.0).contains(&self.damping)
             && self.iterations >= 1
@@ -2271,6 +2437,15 @@ pub fn simulate_cloth(
             .sum::<f64>()
             / n as f64
     };
+    // Extreme-but-finite forces overflowed to inf/NaN
+    // positions reported as success (proof round 7).
+    if pos.iter().any(|p| !finite3(*p))
+        || !strain_sum.is_finite()
+        || !strain_max.is_finite()
+        || !mean_speed.is_finite()
+    {
+        return None;
+    }
     Some(ClothResult {
         width,
         height,
@@ -2320,6 +2495,58 @@ pub fn render_cloth(
     let project = |p: [f64; 3]| -> (f64, f64) {
         (4.0 + (p[0] - lo[0]) * scale, 4.0 + (hi[1] - p[1]) * scale)
     };
+    // Charge cumulative rasterisation (proof round 8):
+    // only particle count was charged, but a forged
+    // cloth whose particles alternate across the sheet
+    // makes every quad's triangles scan a full-canvas
+    // bbox (~2e12 iterations). Sum clipped triangle
+    // bbox areas (plus wireframe steps) before drawing.
+    {
+        let projected: Vec<(f64, f64)> = cloth.positions.iter().map(|&p| project(p)).collect();
+        let tri_area = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> u64 {
+            let min_x = a.0.min(b.0).min(c.0).floor().max(0.0);
+            let max_x = a.0.max(b.0).max(c.0).ceil().min(w as f64 - 1.0);
+            let min_y = a.1.min(b.1).min(c.1).floor().max(0.0);
+            let max_y = a.1.max(b.1).max(c.1).ceil().min(h as f64 - 1.0);
+            ((max_x - min_x + 1.0).max(0.0) * (max_y - min_y + 1.0).max(0.0)) as u64
+        };
+        let mut work = 0u64;
+        for y in 0..gh.saturating_sub(1) {
+            for x in 0..gw.saturating_sub(1) {
+                let a = projected[y * gw + x];
+                let b = projected[y * gw + x + 1];
+                let c = projected[(y + 1) * gw + x];
+                let d = projected[(y + 1) * gw + x + 1];
+                work = work
+                    .saturating_add(tri_area(a, b, d))
+                    .saturating_add(tri_area(a, d, c));
+                if work > MAX_LEAP21_WORK as u64 {
+                    return None;
+                }
+            }
+        }
+        if wireframe {
+            // Charge actual wireframe steps per grid edge
+            // (each clamped to 4096 in the draw loop).
+            let steps = |a: (f64, f64), b: (f64, f64)| -> u64 {
+                ((b.0 - a.0).abs().max((b.1 - a.1).abs()).ceil() as i64).clamp(1, 4096) as u64
+            };
+            for y in 0..gh {
+                for x in 0..gw {
+                    let i = y * gw + x;
+                    if x + 1 < gw {
+                        work = work.saturating_add(steps(projected[i], projected[i + 1]));
+                    }
+                    if y + 1 < gh {
+                        work = work.saturating_add(steps(projected[i], projected[i + gw]));
+                    }
+                    if work > MAX_LEAP21_WORK as u64 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
     let mut pixels = vec![pack_rgb(0.07, 0.08, 0.12); n];
     let light = vnorm([0.4, 0.6, 0.75]).unwrap_or([0.0, 0.0, 1.0]);
     // Filled triangles (two per quad), barycentric fill over
@@ -2448,14 +2675,21 @@ pub fn simulate_fountain(spec: &FountainSpec, seed: u64) -> Option<FountainResul
         || !spec.dt.is_finite()
         || spec.dt <= 0.0
         || spec.dt > 0.1
-        || !finite3(spec.origin)
-        || !finite3(spec.velocity)
+        || spec.origin.iter().any(|v| !v.is_finite() || v.abs() > 1e6)
+        || spec
+            .velocity
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 1e6)
         || !spec.spread.is_finite()
         || spec.spread < 0.0
+        || spec.spread > 1e6
         || !spec.gravity.is_finite()
+        || spec.gravity.abs() > 1e6
         || !spec.drag.is_finite()
         || spec.drag < 0.0
+        || spec.drag > 1e6
         || !spec.floor.is_finite()
+        || spec.floor.abs() > 1e9
         || !spec.restitution.is_finite()
         || !(0.0..=1.0).contains(&spec.restitution)
     {
@@ -2510,10 +2744,17 @@ pub fn simulate_fountain(spec: &FountainSpec, seed: u64) -> Option<FountainResul
         final_speed_sum += vlen(vel);
         trails.push(trail);
     }
+    let mean_final_speed = final_speed_sum / spec.particles as f64;
+    if !max_height.is_finite()
+        || !mean_final_speed.is_finite()
+        || trails.iter().flatten().any(|p| !finite3(*p))
+    {
+        return None;
+    }
     Some(FountainResult {
         trails,
         max_height,
-        mean_final_speed: final_speed_sum / spec.particles as f64,
+        mean_final_speed,
         bounces,
     })
 }
@@ -2638,6 +2879,12 @@ impl WeightedGraph {
             degree[b] += w;
             total += w;
         }
+        // Degree/total overflow: the producer returned a
+        // graph its own consumers reject as invalid
+        // (proof round 14).
+        if !total.is_finite() || degree.iter().any(|d| !d.is_finite()) {
+            return None;
+        }
         Some(WeightedGraph {
             nodes,
             adjacency,
@@ -2647,17 +2894,56 @@ impl WeightedGraph {
     }
 
     fn valid(&self) -> bool {
-        self.nodes >= 1
-            && self.nodes <= MAX_GRAPH_NODES
-            && self.adjacency.len() == self.nodes
-            && self.degree.len() == self.nodes
-            && self.total_weight.is_finite()
-            && self.total_weight >= 0.0
-            && self.adjacency.iter().enumerate().all(|(i, nbrs)| {
-                nbrs.iter()
-                    .all(|&(j, w)| j < self.nodes && j != i && w.is_finite() && w > 0.0)
-            })
-            && self.degree.iter().all(|d| d.is_finite() && *d >= 0.0)
+        if self.nodes < 1
+            || self.nodes > MAX_GRAPH_NODES
+            || self.adjacency.len() != self.nodes
+            || self.degree.len() != self.nodes
+            || !self.total_weight.is_finite()
+            || self.total_weight < 0.0
+        {
+            return false;
+        }
+        // Bound total adjacency before the quadratic
+        // duplicate/symmetry scans below.
+        if self
+            .adjacency
+            .iter()
+            .map(|n| n.len())
+            .fold(0usize, usize::saturating_add)
+            > MAX_GRAPH_EDGES * 2
+        {
+            return false;
+        }
+        // Degree/total must agree with the adjacency, and
+        // adjacency must be symmetric without duplicates:
+        // a forged degree of 1e-300 made PageRank return
+        // [inf, inf] (proof round 7).
+        let mut total = 0.0f64;
+        let mut edges = 0usize;
+        for (i, nbrs) in self.adjacency.iter().enumerate() {
+            let mut seen: Vec<usize> = Vec::with_capacity(nbrs.len());
+            let mut deg = 0.0f64;
+            for &(j, w) in nbrs {
+                if j >= self.nodes || j == i || !w.is_finite() || w <= 0.0 || seen.contains(&j) {
+                    return false;
+                }
+                seen.push(j);
+                deg += w;
+                edges += 1;
+                if i < j {
+                    total += w;
+                }
+                // Symmetry: j must list i with the same weight.
+                match self.adjacency[j].iter().find(|&&(k, _)| k == i) {
+                    Some(&(_, w2)) if (w2 - w).abs() <= 1e-9 * w.max(1.0) => {}
+                    _ => return false,
+                }
+            }
+            if !deg.is_finite() || (self.degree[i] - deg).abs() > 1e-6 * deg.max(1.0) {
+                return false;
+            }
+        }
+        edges <= MAX_GRAPH_EDGES * 2 && (self.total_weight - total).abs() <= 1e-6 * total.max(1.0)
     }
 
     /// Number of undirected edges.
@@ -2735,6 +3021,9 @@ pub fn pagerank(graph: &WeightedGraph, damping: f64, tolerance: f64) -> Option<V
         if delta < tolerance {
             break;
         }
+    }
+    if rank.iter().any(|r| !r.is_finite()) || (rank.iter().sum::<f64>() - 1.0).abs() > 1e-6 {
+        return None;
     }
     Some(rank)
 }
@@ -3196,6 +3485,14 @@ impl GpSpec {
     }
     fn kernel(&self, dist: f64) -> f64 {
         let r = dist / self.length_scale;
+        // A finite-but-huge query distance overflows to
+        // infinity; (1+inf)*exp(-inf) is NaN, which
+        // poisoned the posterior mean while .max(0.0)
+        // masked the variance as perfect confidence
+        // (proof round 11). Infinitely far is prior-only.
+        if !r.is_finite() {
+            return 0.0;
+        }
         match self.kernel {
             GpKernel::Rbf => self.signal_variance * (-0.5 * r * r).exp(),
             GpKernel::Matern32 => {
@@ -3245,7 +3542,9 @@ impl GpModel {
         {
             return None;
         }
-        if !work_ok(&[queries.len().max(1), n, 4]) {
+        // Forward substitution is O(n^2) per query, not
+        // O(n): charge queries * n * n (proof round 7).
+        if !work_ok(&[queries.len().max(1), n, n]) {
             return None;
         }
         let mut out = Vec::with_capacity(queries.len());
@@ -3277,6 +3576,9 @@ impl GpModel {
                 v[i] = s / diag;
             }
             let var = (self.spec.signal_variance - v.iter().map(|x| x * x).sum::<f64>()).max(0.0);
+            if !mean.is_finite() || !var.is_finite() {
+                return None;
+            }
             out.push((mean, var));
         }
         Some(out)
@@ -3493,6 +3795,12 @@ pub fn render_gp(
 /// the closed form mu_i = y_i - alpha_i / [K^-1]_ii. The
 /// inverse diagonal comes from the Cholesky factor.
 pub fn gp_loo_rmse(samples: &[[f64; 3]], spec: &GpSpec) -> Option<f64> {
+    // Leave-one-out with fewer than two samples validates
+    // nothing: the held-out point would be predicted from
+    // the prior alone (proof round 5).
+    if samples.len() < 2 {
+        return None;
+    }
     let model = gp_fit(samples, spec)?;
     let n = model.xs.len();
     // Invert L (lower triangular), then diag(K^-1) =

@@ -30,6 +30,337 @@ pub const MAX_POWER_EXPONENT: i32 = 64;
 /// Longest rational literal accepted by [`Rational::parse`].
 pub const MAX_RATIONAL_LITERAL_BYTES: usize = 128;
 
+// ---------- scaled (extended-exponent) arithmetic ----------
+//
+// Several operations below have finite true results even
+// though a naive f64 intermediate overflows: `1e308 + 1e308
+// - 1e308`, `(2e308) - 1e308` inside Horner, a determinant
+// whose pivots are `1e308, 1e308, 1e-308`, an integral whose
+// width or integrand sum overflows but whose product does
+// not. `ScaledFloat` carries a value as an f64 mantissa in
+// `[0.5, 1)` (sign included) times a power of two with an
+// `i64` exponent, so addition/multiplication round the
+// mantissa exactly as f64 arithmetic would, but the exponent
+// range is effectively unbounded for the bounded inputs
+// here. Converting back with [`ScaledFloat::to_f64`] is the
+// single place that decides finite-vs-overflow, so a result
+// is `None` only when the true value is out of f64 range
+// (underflow to zero/subnormal is a finite result).
+
+/// Split a finite nonzero f64 into `(mantissa, exponent)`
+/// with `v = mantissa * 2^exponent` and `|mantissa|` in
+/// `[0.5, 1)`. Exact: only the exponent field changes.
+fn frexp(v: f64) -> (f64, i64) {
+    if v == 0.0 || !v.is_finite() {
+        return (v, 0);
+    }
+    let mut x = v;
+    let mut adjust = 0i64;
+    if x.abs() < f64::MIN_POSITIVE {
+        // Subnormal: scale into the normal range first
+        // (exact, it only shifts the significand up).
+        x *= f64::from_bits((64 + 1023) << 52); // 2^64
+        adjust = -64;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i64 - 1022;
+    let mantissa = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1022u64 << 52));
+    (mantissa, exp + adjust)
+}
+
+/// `v * 2^e`, computed in exact power-of-two chunks so the
+/// only rounding is the final one (including subnormal
+/// underflow). Overflow yields infinity with `v`'s sign.
+fn scale_pow2(v: f64, mut e: i64) -> f64 {
+    if v == 0.0 || !v.is_finite() || e == 0 {
+        return v;
+    }
+    if e > 2200 {
+        return v.signum() * f64::INFINITY;
+    }
+    if e < -2200 {
+        return v.signum() * 0.0;
+    }
+    let mut v = v;
+    while e > 1023 {
+        v *= f64::from_bits(2046u64 << 52); // 2^1023
+        e -= 1023;
+    }
+    while e < -1022 {
+        v *= f64::from_bits(1u64 << 52); // 2^-1022
+        e += 1022;
+    }
+    v * f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScaledFloat {
+    mantissa: f64,
+    exponent: i64,
+}
+
+impl ScaledFloat {
+    pub(crate) fn from_f64(v: f64) -> ScaledFloat {
+        let (mantissa, exponent) = frexp(v);
+        ScaledFloat { mantissa, exponent }
+    }
+
+    pub(crate) fn zero() -> ScaledFloat {
+        ScaledFloat {
+            mantissa: 0.0,
+            exponent: 0,
+        }
+    }
+
+    fn normalized(mantissa: f64, exponent: i64) -> ScaledFloat {
+        if mantissa == 0.0 || !mantissa.is_finite() {
+            return ScaledFloat {
+                mantissa,
+                exponent: 0,
+            };
+        }
+        let (m, e) = frexp(mantissa);
+        ScaledFloat {
+            mantissa: m,
+            exponent: exponent + e,
+        }
+    }
+
+    /// Nearest f64, or `None` when the true magnitude
+    /// overflows the f64 range.
+    pub(crate) fn to_f64(self) -> Option<f64> {
+        let v = scale_pow2(self.mantissa, self.exponent);
+        v.is_finite().then_some(v)
+    }
+
+    pub(crate) fn is_finite(self) -> bool {
+        self.mantissa.is_finite()
+    }
+
+    pub(crate) fn is_zero(self) -> bool {
+        self.mantissa == 0.0
+    }
+
+    pub(crate) fn is_negative(self) -> bool {
+        self.mantissa < 0.0
+    }
+
+    pub(crate) fn abs(self) -> ScaledFloat {
+        ScaledFloat {
+            mantissa: self.mantissa.abs(),
+            exponent: self.exponent,
+        }
+    }
+
+    pub(crate) fn neg(self) -> ScaledFloat {
+        ScaledFloat {
+            mantissa: -self.mantissa,
+            exponent: self.exponent,
+        }
+    }
+
+    /// Multiply by `2^delta` (exact exponent shift).
+    pub(crate) fn shifted(self, delta: i64) -> ScaledFloat {
+        if self.is_zero() {
+            self
+        } else {
+            ScaledFloat {
+                mantissa: self.mantissa,
+                exponent: self.exponent + delta,
+            }
+        }
+    }
+
+    pub(crate) fn exponent(self) -> i64 {
+        self.exponent
+    }
+
+    /// Compare magnitudes: `|self|` vs `|other|`.
+    pub(crate) fn cmp_abs(self, other: ScaledFloat) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.is_zero(), other.is_zero()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self.exponent.cmp(&other.exponent).then_with(|| {
+                self.mantissa
+                    .abs()
+                    .partial_cmp(&other.mantissa.abs())
+                    .unwrap_or(Ordering::Equal)
+            }),
+        }
+    }
+
+    pub(crate) fn add(self, other: ScaledFloat) -> ScaledFloat {
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
+        // Align to the larger exponent. A term more than 64
+        // binades smaller cannot move the f64 mantissa.
+        let (big, small) = if self.exponent >= other.exponent {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let diff = small.exponent - big.exponent;
+        if diff < -64 {
+            return big;
+        }
+        let m = big.mantissa + scale_pow2(small.mantissa, diff);
+        ScaledFloat::normalized(m, big.exponent)
+    }
+
+    pub(crate) fn sub(self, other: ScaledFloat) -> ScaledFloat {
+        self.add(other.neg())
+    }
+
+    pub(crate) fn mul(self, other: ScaledFloat) -> ScaledFloat {
+        if self.is_zero() || other.is_zero() {
+            // Preserve the sign of zero as f64 multiplication
+            // would, unless the other side is non-finite.
+            let m = self.mantissa * other.mantissa;
+            return ScaledFloat {
+                mantissa: m,
+                exponent: 0,
+            };
+        }
+        ScaledFloat::normalized(
+            self.mantissa * other.mantissa,
+            self.exponent + other.exponent,
+        )
+    }
+
+    pub(crate) fn div(self, other: ScaledFloat) -> ScaledFloat {
+        if other.is_zero() {
+            return ScaledFloat {
+                mantissa: self.mantissa / other.mantissa,
+                exponent: 0,
+            };
+        }
+        if self.is_zero() {
+            return ScaledFloat {
+                mantissa: self.mantissa / other.mantissa,
+                exponent: 0,
+            };
+        }
+        ScaledFloat::normalized(
+            self.mantissa / other.mantissa,
+            self.exponent - other.exponent,
+        )
+    }
+
+    pub(crate) fn mul_f64(self, v: f64) -> ScaledFloat {
+        self.mul(ScaledFloat::from_f64(v))
+    }
+
+    pub(crate) fn div_f64(self, v: f64) -> ScaledFloat {
+        self.div(ScaledFloat::from_f64(v))
+    }
+
+    pub(crate) fn sqrt(self) -> ScaledFloat {
+        if self.is_zero() || self.mantissa < 0.0 {
+            return ScaledFloat {
+                mantissa: self.mantissa.sqrt(),
+                exponent: 0,
+            };
+        }
+        // Make the exponent even, folding a factor of two
+        // into the mantissa.
+        let (m, e) = if self.exponent % 2 != 0 {
+            (self.mantissa * 2.0, self.exponent - 1)
+        } else {
+            (self.mantissa, self.exponent)
+        };
+        ScaledFloat::normalized(m.sqrt(), e / 2)
+    }
+}
+
+/// Sum of scaled terms (empty sum is zero).
+fn scaled_sum(terms: impl IntoIterator<Item = ScaledFloat>) -> ScaledFloat {
+    terms
+        .into_iter()
+        .fold(ScaledFloat::zero(), |acc, t| acc.add(t))
+}
+
+impl ScaledFloat {
+    /// Signed 53-bit mantissa integer: `self = int *
+    /// 2^(exponent - 53)`, with `|int|` in `[2^52, 2^53)`
+    /// for nonzero values.
+    fn mantissa_int(self) -> i128 {
+        if self.mantissa == 0.0 {
+            return 0;
+        }
+        let bits = self.mantissa.to_bits();
+        let int = ((1u64 << 52) | (bits & ((1u64 << 52) - 1))) as i128;
+        if self.mantissa < 0.0 {
+            -int
+        } else {
+            int
+        }
+    }
+}
+
+/// Secant-line intercept `(b*fa - a*fb) / (b - a)` computed
+/// exactly enough that product rounding does not swamp the
+/// cancellation: each product of two 53-bit mantissas is an
+/// exact 106-bit integer in i128, the difference is formed
+/// in integers (aligning exponents, discarding only bits
+/// more than 120 binades below the larger term), and one
+/// final division rounds to f64. At magnitudes near 1e308
+/// the naive scaled products each round at ~1e292 absolute
+/// in the intercept, which is larger than the intercept
+/// tolerance such a tangent line can reasonably be held to.
+pub(crate) fn secant_intercept(a: f64, b: f64, fa: f64, fb: f64) -> ScaledFloat {
+    let term = |x: f64, y: f64| {
+        let (sx, sy) = (ScaledFloat::from_f64(x), ScaledFloat::from_f64(y));
+        (
+            sx.mantissa_int() * sy.mantissa_int(),
+            sx.exponent + sy.exponent - 106,
+        )
+    };
+    let (p1, q1) = term(b, fa);
+    let (p2, q2) = term(a, fb);
+    // Numerator n * 2^q_align = p1 * 2^q1 - p2 * 2^q2.
+    let q_align = q1.max(q2) - 20;
+    let shift_term = |p: i128, q: i64| {
+        let s = q - q_align;
+        if s >= 0 {
+            p << s
+        } else if s <= -127 {
+            0
+        } else {
+            p >> (-s)
+        }
+    };
+    let n = shift_term(p1, q1) - shift_term(p2, q2);
+    if n == 0 {
+        return ScaledFloat::zero();
+    }
+    let run = ScaledFloat::from_f64(b).sub(ScaledFloat::from_f64(a));
+    let mr = run.mantissa_int();
+    if mr == 0 {
+        return ScaledFloat::from_f64(f64::INFINITY);
+    }
+    let quotient = n / mr;
+    let remainder = n % mr;
+    let value = quotient as f64 + remainder as f64 / mr as f64;
+    ScaledFloat::from_f64(value).shifted(q_align - (run.exponent - 53))
+}
+
+/// Dot product `sum a_i * b_i` with no intermediate
+/// overflow; `None` only if the true result overflows.
+fn scaled_dot(a: &[f64], b: &[f64]) -> Option<f64> {
+    scaled_sum(
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| ScaledFloat::from_f64(*x).mul(ScaledFloat::from_f64(*y))),
+    )
+    .to_f64()
+}
+
 // ---------- directed rounding helpers ----------
 
 /// Next representable f64 strictly above `v` (toward +inf).
@@ -110,25 +441,51 @@ impl Interval {
         Interval::new(next_down(center - radius), next_up(center + radius))
     }
 
+    /// Fields are pub, so a forged literal can bypass
+    /// `new`; every operation re-checks validity rather
+    /// than laundering a reversed/NaN interval into a
+    /// plausible result.
+    fn is_valid(self) -> bool {
+        self.lo.is_finite() && self.hi.is_finite() && self.lo <= self.hi
+    }
+
+    fn nan() -> Interval {
+        Interval {
+            lo: f64::NAN,
+            hi: f64::NAN,
+        }
+    }
+
     pub fn width(self) -> f64 {
-        self.hi - self.lo
+        if self.is_valid() {
+            self.hi - self.lo
+        } else {
+            f64::NAN
+        }
     }
 
     /// Overflow-safe midpoint.
     pub fn mid(self) -> f64 {
-        self.lo / 2.0 + self.hi / 2.0
+        if self.is_valid() {
+            self.lo / 2.0 + self.hi / 2.0
+        } else {
+            f64::NAN
+        }
     }
 
     pub fn contains(self, v: f64) -> bool {
-        v.is_finite() && self.lo <= v && v <= self.hi
+        self.is_valid() && v.is_finite() && self.lo <= v && v <= self.hi
     }
 
     pub fn contains_zero(self) -> bool {
-        self.lo <= 0.0 && 0.0 <= self.hi
+        self.is_valid() && self.lo <= 0.0 && 0.0 <= self.hi
     }
 
     /// Smallest interval containing both operands.
     pub fn hull(self, other: Interval) -> Interval {
+        if !self.is_valid() || !other.is_valid() {
+            return Interval::nan();
+        }
         Interval {
             lo: self.lo.min(other.lo),
             hi: self.hi.max(other.hi),
@@ -137,6 +494,9 @@ impl Interval {
 
     /// Intersection, or `None` when disjoint.
     pub fn intersect(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         Interval::new(self.lo.max(other.lo), self.hi.min(other.hi))
     }
 
@@ -147,14 +507,23 @@ impl Interval {
     }
 
     pub fn add(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         Interval::bounded(self.lo + other.lo, self.hi + other.hi)
     }
 
     pub fn sub(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         Interval::bounded(self.lo - other.hi, self.hi - other.lo)
     }
 
     pub fn neg(self) -> Interval {
+        if !self.is_valid() {
+            return Interval::nan();
+        }
         Interval {
             lo: -self.hi,
             hi: -self.lo,
@@ -162,6 +531,9 @@ impl Interval {
     }
 
     pub fn mul(self, other: Interval) -> Option<Interval> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
         let products = [
             self.lo * other.lo,
             self.lo * other.hi,
@@ -186,13 +558,16 @@ impl Interval {
     }
 
     pub fn reciprocal(self) -> Option<Interval> {
-        if self.contains_zero() {
+        if !self.is_valid() || self.contains_zero() {
             return None;
         }
         Interval::bounded(1.0 / self.hi, 1.0 / self.lo)
     }
 
     pub fn abs(self) -> Interval {
+        if !self.is_valid() {
+            return Interval::nan();
+        }
         if self.contains_zero() {
             Interval {
                 lo: 0.0,
@@ -209,7 +584,7 @@ impl Interval {
     /// Integer power. Negative exponents go through the
     /// reciprocal, so a zero-containing base fails honestly.
     pub fn pow_int(self, n: i32) -> Option<Interval> {
-        if n.unsigned_abs() > MAX_POWER_EXPONENT as u32 {
+        if !self.is_valid() || n.unsigned_abs() > MAX_POWER_EXPONENT as u32 {
             return None;
         }
         if n == 0 {
@@ -232,19 +607,22 @@ impl Interval {
 
     /// `None` when any part of the interval is negative.
     pub fn sqrt(self) -> Option<Interval> {
-        if self.lo < 0.0 {
+        if !self.is_valid() || self.lo < 0.0 {
             return None;
         }
         Interval::new(widen_down(self.lo.sqrt(), 2), widen_up(self.hi.sqrt(), 2))
     }
 
     pub fn exp(self) -> Option<Interval> {
+        if !self.is_valid() {
+            return None;
+        }
         Interval::new(widen_down(self.lo.exp(), 2), widen_up(self.hi.exp(), 2))
     }
 
     /// `None` unless the whole interval is positive.
     pub fn ln(self) -> Option<Interval> {
-        if self.lo <= 0.0 {
+        if !self.is_valid() || self.lo <= 0.0 {
             return None;
         }
         Interval::new(widen_down(self.lo.ln(), 2), widen_up(self.hi.ln(), 2))
@@ -254,6 +632,9 @@ impl Interval {
     /// is NOT sound, so this is deliberately absent; see
     /// [`Interval::sin`] for the one periodic case we bound.
     pub fn sin(self) -> Option<Interval> {
+        if !self.is_valid() {
+            return None;
+        }
         // Width >= one full period covers the whole range.
         if self.width() >= std::f64::consts::TAU {
             return Interval::new(-1.0, 1.0);
@@ -309,6 +690,110 @@ pub struct Rational {
     den: i128,
 }
 
+// Minimal unsigned 256-bit arithmetic for exact Rational
+// add/mediant/cmp: cross products of i128 values overflow
+// i128 long before the reduced result does (MAX/2 + 1/2 =
+// 2^126 was refused; MAX/(MAX-1) vs (MAX-1)/(MAX-2)
+// compared Equal via an f64 fallback).
+type U256 = (u128, u128); // (hi, lo)
+
+fn mul_u128(a: u128, b: u128) -> U256 {
+    let (a_lo, a_hi) = (a as u64 as u128, a >> 64);
+    let (b_lo, b_hi) = (b as u64 as u128, b >> 64);
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+    let mid = (ll >> 64) + (lh as u64 as u128) + (hl as u64 as u128);
+    let lo = (mid << 64) | (ll as u64 as u128);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+fn cmp_u256(a: U256, b: U256) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+}
+
+fn sub_u256(a: U256, b: U256) -> U256 {
+    // Requires a >= b.
+    let (lo, borrow) = a.1.overflowing_sub(b.1);
+    (a.0 - b.0 - borrow as u128, lo)
+}
+
+fn add_u256(a: U256, b: U256) -> U256 {
+    let (lo, carry) = a.1.overflowing_add(b.1);
+    (a.0 + b.0 + carry as u128, lo)
+}
+
+fn divmod_u256(a: U256, b: U256) -> (U256, U256) {
+    // Bit long division; b != 0. 256 iterations, only on
+    // the exact-rational path.
+    let mut quotient: U256 = (0, 0);
+    let mut remainder: U256 = (0, 0);
+    for i in (0..256).rev() {
+        let bit = if i >= 128 {
+            (a.0 >> (i - 128)) & 1
+        } else {
+            (a.1 >> i) & 1
+        };
+        remainder = (
+            (remainder.0 << 1) | (remainder.1 >> 127),
+            (remainder.1 << 1) | bit,
+        );
+        if cmp_u256(remainder, b) != std::cmp::Ordering::Less {
+            remainder = sub_u256(remainder, b);
+            if i >= 128 {
+                quotient.0 |= 1 << (i - 128);
+            } else {
+                quotient.1 |= 1 << i;
+            }
+        }
+    }
+    (quotient, remainder)
+}
+
+fn gcd_u256(mut a: U256, mut b: U256) -> U256 {
+    while b != (0, 0) {
+        let r = divmod_u256(a, b).1;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Build a Rational from a signed 256-bit numerator
+/// magnitude and positive 256-bit denominator, reducing
+/// first; `None` only if the reduced pair does not fit.
+fn rational_from_u256(negative: bool, num: U256, den: U256) -> Option<Rational> {
+    if num == (0, 0) {
+        return Some(Rational { num: 0, den: 1 });
+    }
+    let g = gcd_u256(num, den);
+    let num = divmod_u256(num, g).0;
+    let den = divmod_u256(den, g).0;
+    if den.0 != 0 || den.1 > i128::MAX as u128 || num.0 != 0 {
+        return None;
+    }
+    let mag = num.1;
+    let signed = if negative {
+        if mag == (i128::MAX as u128) + 1 {
+            i128::MIN
+        } else if mag <= i128::MAX as u128 {
+            -(mag as i128)
+        } else {
+            return None;
+        }
+    } else if mag <= i128::MAX as u128 {
+        mag as i128
+    } else {
+        return None;
+    };
+    Some(Rational {
+        num: signed,
+        den: den.1 as i128,
+    })
+}
+
 impl Rational {
     pub fn new(num: i128, den: i128) -> Option<Rational> {
         if den == 0 {
@@ -352,20 +837,42 @@ impl Rational {
     /// the binary approximation. Input is length-capped and
     /// digit-capped; anything else returns `None`.
     pub fn parse(text: &str) -> Option<Rational> {
+        // Cap before trimming: whitespace padding must not
+        // bypass the bound (callers echo the literal into
+        // audit details).
+        if text.len() > MAX_RATIONAL_LITERAL_BYTES {
+            return None;
+        }
         let text = text.trim();
-        if text.is_empty() || text.len() > MAX_RATIONAL_LITERAL_BYTES {
+        if text.is_empty() {
             return None;
         }
         if let Some((p, q)) = text.split_once('/') {
-            let num: i128 = p.trim().parse().ok()?;
-            let den: i128 = q.trim().parse().ok()?;
+            // Strip zero padding before parsing: `000...01/2`
+            // is 1/2, not an i128 overflow.
+            let strip_zeros = |s: &str| -> String {
+                let s = s.trim();
+                let (sign, digits) = match s.strip_prefix('-') {
+                    Some(rest) => ("-", rest),
+                    None => ("", s.strip_prefix('+').unwrap_or(s)),
+                };
+                let digits = digits.trim_start_matches('0');
+                if digits.is_empty() {
+                    "0".to_string()
+                } else {
+                    format!("{sign}{digits}")
+                }
+            };
+            let num: i128 = strip_zeros(p).parse().ok()?;
+            let den: i128 = strip_zeros(q).parse().ok()?;
             return Rational::new(num, den);
         }
         let (mantissa, exp) = match text.split_once(['e', 'E']) {
             Some((m, e)) => (m, e.parse::<i32>().ok()?),
             None => (text, 0),
         };
-        if exp.abs() > 36 {
+        // unsigned_abs: i32::MIN.abs() panics/wraps.
+        if exp.unsigned_abs() > 36 {
             return None;
         }
         let (sign, digits_part) = match mantissa.strip_prefix('-') {
@@ -384,19 +891,47 @@ impl Rational {
         {
             return None;
         }
+        // Zero padding is spelling, not magnitude: strip
+        // leading zeros and trailing zeros (adjusting the
+        // scale) before the digit cap, so `000...01`,
+        // `1.000...0` and `1000...0e-36` parse to the small
+        // values they denote instead of refusing.
         let digits = format!("{int_part}{frac_part}");
+        let digits = digits.trim_start_matches('0');
+        let trailing_zeros = digits.len() - digits.trim_end_matches('0').len();
+        let digits = digits.trim_end_matches('0');
+        if digits.is_empty() {
+            return Rational::new(0, 1);
+        }
         if digits.len() > 38 {
             return None;
         }
         let mut num: i128 = digits.parse().ok()?;
         num = num.checked_mul(sign)?;
-        // value = num * 10^(exp - frac_len)
-        let scale = exp - frac_part.len() as i32;
+        // value = num * 10^(exp - frac_len + trailing_zeros)
+        let scale = exp - frac_part.len() as i32 + trailing_zeros as i32;
         if scale >= 0 {
             let mul = 10i128.checked_pow(scale as u32)?;
             Rational::new(num.checked_mul(mul)?, 1)
         } else {
-            let den = 10i128.checked_pow((-scale) as u32)?;
+            // Cancel factors of 2 and 5 against 10^k first:
+            // `625e-41` is 1/1.6e38, representable, although
+            // 10^41 itself is not.
+            let k = (-scale) as u32;
+            let mut num = num;
+            let mut twos = k;
+            while twos > 0 && num % 2 == 0 {
+                num /= 2;
+                twos -= 1;
+            }
+            let mut fives = k;
+            while fives > 0 && num % 5 == 0 {
+                num /= 5;
+                fives -= 1;
+            }
+            let den = 2i128
+                .checked_pow(twos)?
+                .checked_mul(5i128.checked_pow(fives)?)?;
             Rational::new(num, den)
         }
     }
@@ -426,19 +961,38 @@ impl Rational {
     }
 
     pub fn add(self, other: Rational) -> Option<Rational> {
-        // Add over the lcm of the denominators.
-        let g = gcd_i128(self.den, other.den);
-        let (d1, d2) = (self.den / g, other.den / g);
-        let num = self
-            .num
-            .checked_mul(d2)?
-            .checked_add(other.num.checked_mul(d1)?)?;
-        let den = d1.checked_mul(other.den)?;
-        Rational::new(num, den)
+        self.add_signed(other, false)
     }
 
     pub fn sub(self, other: Rational) -> Option<Rational> {
-        self.add(other.neg()?)
+        // Flip the sign in the 256-bit path instead of
+        // negating first: -1 - i128::MIN = i128::MAX is
+        // representable but neg(MIN) is not.
+        self.add_signed(other, true)
+    }
+
+    fn add_signed(self, other: Rational, negate_other: bool) -> Option<Rational> {
+        // Exact sum over the lcm of the denominators, in
+        // 256-bit: MAX/2 + 1/2 = 2^126 and MAX/2 + MAX/2 =
+        // MAX are representable but every i128 intermediate
+        // overflowed before reduction.
+        let g = gcd_i128(self.den, other.den);
+        let (d1, d2) = (self.den / g, other.den / g);
+        let t1 = mul_u128(self.num.unsigned_abs(), d2 as u128);
+        let t2 = mul_u128(other.num.unsigned_abs(), d1 as u128);
+        let neg1 = self.num < 0;
+        let neg2 = (other.num < 0) != negate_other;
+        let (negative, num) = if neg1 == neg2 {
+            (neg1, add_u256(t1, t2))
+        } else {
+            match cmp_u256(t1, t2) {
+                std::cmp::Ordering::Greater => (neg1, sub_u256(t1, t2)),
+                std::cmp::Ordering::Less => (neg2, sub_u256(t2, t1)),
+                std::cmp::Ordering::Equal => (false, (0, 0)),
+            }
+        };
+        let den = mul_u128(d1 as u128, other.den as u128);
+        rational_from_u256(negative, num, den)
     }
 
     pub fn mul(self, other: Rational) -> Option<Rational> {
@@ -487,10 +1041,21 @@ impl Rational {
     /// Mediant `(a+c)/(b+d)` — lies strictly between two
     /// distinct rationals; the Farey/Stern-Brocot step.
     pub fn mediant(self, other: Rational) -> Option<Rational> {
-        Rational::new(
-            self.num.checked_add(other.num)?,
-            self.den.checked_add(other.den)?,
-        )
+        // 256-bit sums: mediant(MAX, MAX) = MAX, but both
+        // i128 sums overflowed.
+        let t1: U256 = (0, self.num.unsigned_abs());
+        let t2: U256 = (0, other.num.unsigned_abs());
+        let (negative, num) = if (self.num < 0) == (other.num < 0) {
+            (self.num < 0, add_u256(t1, t2))
+        } else {
+            match cmp_u256(t1, t2) {
+                std::cmp::Ordering::Greater => (self.num < 0, sub_u256(t1, t2)),
+                std::cmp::Ordering::Less => (other.num < 0, sub_u256(t2, t1)),
+                std::cmp::Ordering::Equal => (false, (0, 0)),
+            }
+        };
+        let den = add_u256((0, self.den as u128), (0, other.den as u128));
+        rational_from_u256(negative, num, den)
     }
 
     /// Decimal expansion to `places` digits after the point,
@@ -501,17 +1066,35 @@ impl Rational {
             return None;
         }
         let sign = if self.num < 0 { "-" } else { "" };
-        let n = self.num.checked_abs()?;
-        let int_part = n / self.den;
-        let mut rem = n % self.den;
+        // Work in u128 so even `i128::MIN` has an absolute
+        // value, and never form `rem * 10`: with a denominator
+        // near `i128::MAX` that product overflows both i128
+        // and u128. Instead each digit is found by adding
+        // `rem` to an accumulator ten times, subtracting
+        // `den` whenever it fits; the subtraction count is
+        // the digit and the accumulator is the new remainder.
+        // Every intermediate stays below `2 * den <=
+        // 2 * i128::MAX < u128::MAX`.
+        let n = self.num.unsigned_abs();
+        let den = self.den as u128;
+        let int_part = n / den;
+        let mut rem = n % den;
         if places == 0 {
             return Some(format!("{sign}{int_part}"));
         }
         let mut frac = String::with_capacity(places);
         for _ in 0..places {
-            rem = rem.checked_mul(10)?;
-            frac.push(char::from_digit((rem / self.den) as u32, 10)?);
-            rem %= self.den;
+            let mut digit = 0u32;
+            let mut acc = 0u128;
+            for _ in 0..10 {
+                acc += rem;
+                if acc >= den {
+                    acc -= den;
+                    digit += 1;
+                }
+            }
+            frac.push(char::from_digit(digit, 10)?);
+            rem = acc;
         }
         Some(format!("{sign}{int_part}.{frac}"))
     }
@@ -525,22 +1108,17 @@ impl PartialOrd for Rational {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Compare a/b with c/d via a*d vs c*b, cancelling the
-        // shared denominator factor first to delay overflow.
-        // Denominators are positive. If the products still
-        // overflow i128, fall back to comparing via f64 with
-        // a tie-break on the exact cross difference sign of
-        // the reduced fractions (documented approximation in
-        // an unreachable-for-normalised-small-values corner).
-        let g = gcd_i128(self.den, other.den);
-        let lhs = self.num.checked_mul(other.den / g);
-        let rhs = other.num.checked_mul(self.den / g);
-        match (lhs, rhs) {
-            (Some(l), Some(r)) => l.cmp(&r),
-            _ => self
-                .to_f64()
-                .partial_cmp(&other.to_f64())
-                .unwrap_or(std::cmp::Ordering::Equal),
+        // Exact cross products in 256-bit. The previous
+        // i128 product with f64 fallback compared
+        // MAX/(MAX-1) and (MAX-1)/(MAX-2) Equal (both
+        // round to 1.0); they differ.
+        let lhs = mul_u128(self.num.unsigned_abs(), other.den as u128);
+        let rhs = mul_u128(other.num.unsigned_abs(), self.den as u128);
+        match (self.num < 0, other.num < 0) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => cmp_u256(lhs, rhs),
+            (true, true) => cmp_u256(rhs, lhs),
         }
     }
 }
@@ -591,28 +1169,45 @@ impl Complex {
     }
 
     pub fn mul(self, o: Complex) -> Option<Complex> {
+        // Scaled products: `s * s` for the square root of a
+        // huge value, or cancelling products like
+        // `1e308 * 2 - 1e308 * 2`, must not overflow through
+        // the individual terms when the component is finite.
+        let term = |a: f64, b: f64| ScaledFloat::from_f64(a).mul(ScaledFloat::from_f64(b));
         Complex::finite(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
+            term(self.re, o.re).sub(term(self.im, o.im)).to_f64()?,
+            term(self.re, o.im).add(term(self.im, o.re)).to_f64()?,
         )
     }
 
-    /// Division via Smith's algorithm (scales by the larger
-    /// denominator component) to avoid spurious overflow.
+    /// Division via Smith's algorithm, with numerator and
+    /// denominator first scaled by (separate) powers of two
+    /// so neither `o.re + o.im * r` nor the numerator sums
+    /// overflow: `z / z` is 1 even at `1e308 + 1e308i`, where
+    /// Smith's denominator alone is `2e308`.
     pub fn div(self, o: Complex) -> Option<Complex> {
         if o.re == 0.0 && o.im == 0.0 {
             return None;
         }
-        let (re, im) = if o.re.abs() >= o.im.abs() {
-            let r = o.im / o.re;
-            let d = o.re + o.im * r;
-            ((self.re + self.im * r) / d, (self.im - self.re * r) / d)
+        let scale_exp = |z: Complex| frexp(z.re.abs().max(z.im.abs())).1;
+        let (e_num, e_den) = (scale_exp(self), scale_exp(o));
+        let scaled = |v: f64, e: i64| ScaledFloat::from_f64(v).shifted(-e).to_f64().unwrap_or(0.0);
+        let (a, b) = (scaled(self.re, e_num), scaled(self.im, e_num));
+        let (c, d) = (scaled(o.re, e_den), scaled(o.im, e_den));
+        let (re, im) = if c.abs() >= d.abs() {
+            let r = d / c;
+            let denom = c + d * r;
+            ((a + b * r) / denom, (b - a * r) / denom)
         } else {
-            let r = o.re / o.im;
-            let d = o.im + o.re * r;
-            ((self.re * r + self.im) / d, (self.im * r - self.re) / d)
+            let r = c / d;
+            let denom = d + c * r;
+            ((a * r + b) / denom, (b * r - a) / denom)
         };
-        Complex::finite(re, im)
+        let shift = e_num - e_den;
+        Complex::finite(
+            ScaledFloat::from_f64(re).shifted(shift).to_f64()?,
+            ScaledFloat::from_f64(im).shifted(shift).to_f64()?,
+        )
     }
 
     pub fn conj(self) -> Complex {
@@ -659,39 +1254,109 @@ impl Complex {
     }
 
     pub fn exp(self) -> Option<Complex> {
-        let r = self.re.exp();
-        Complex::finite(r * self.im.cos(), r * self.im.sin())
+        if self.re < 710.0 {
+            let r = self.re.exp();
+            return Complex::finite(r * self.im.cos(), r * self.im.sin());
+        }
+        // `exp(re)` itself overflows past ~709.78, but a
+        // component can still be finite when cos/sin shrink
+        // it (exp(710 + i*pi/4) has components ~1.65e308).
+        // Factor out a power of two: exp(re) = exp(reduced)
+        // * 2^e with reduced in [0, ln 2), using a hi/lo
+        // split of ln 2 so the reduction stays accurate.
+        // Past re = 10000 even the smaller component (at
+        // least exp(re)/sqrt(2) in magnitude for the larger
+        // of cos/sin) is far out of range.
+        if self.re > 10_000.0 {
+            return None;
+        }
+        const LN2_HI: f64 = 6.931_471_803_691_238e-1;
+        const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+        let e = (self.re / std::f64::consts::LN_2).floor() as i64;
+        let reduced = (self.re - e as f64 * LN2_HI) - e as f64 * LN2_LO;
+        let r = reduced.exp();
+        Complex::finite(
+            ScaledFloat::from_f64(r * self.im.cos())
+                .shifted(e)
+                .to_f64()?,
+            ScaledFloat::from_f64(r * self.im.sin())
+                .shifted(e)
+                .to_f64()?,
+        )
+    }
+
+    /// `ln |z|` without forming `|z|`, which overflows for
+    /// components near 1e308 even though the logarithm is
+    /// only ~710. `None` at zero.
+    fn log_abs(self) -> Option<f64> {
+        let m = self.re.abs().max(self.im.abs());
+        if m == 0.0 {
+            return None;
+        }
+        let h = (self.re / m).hypot(self.im / m);
+        Some(m.ln() + h.ln())
     }
 
     /// Principal logarithm; `None` at zero.
     pub fn ln(self) -> Option<Complex> {
-        let r = self.abs();
-        if r == 0.0 {
-            return None;
-        }
-        Complex::finite(r.ln(), self.arg())
+        Complex::finite(self.log_abs()?, self.arg())
     }
 
-    /// Principal square root.
+    /// Principal square root. The value is scaled by an even
+    /// power of two first, so `|z|` never has to be formed:
+    /// sqrt(1.3e308 + 1.3e308i) is finite although `|z|`
+    /// overflows.
     pub fn sqrt(self) -> Option<Complex> {
-        let r = self.abs().sqrt();
+        let m = self.re.abs().max(self.im.abs());
+        if m == 0.0 {
+            return Complex::new(0.0, 0.0);
+        }
+        let mut e = frexp(m).1;
+        if e % 2 != 0 {
+            e -= 1;
+        }
+        let scaled = |v: f64| ScaledFloat::from_f64(v).shifted(-e).to_f64().unwrap_or(0.0);
+        let r = scaled(self.re).hypot(scaled(self.im)).sqrt();
         let half = self.arg() / 2.0;
-        Complex::finite(r * half.cos(), r * half.sin())
+        Complex::finite(
+            ScaledFloat::from_f64(r * half.cos())
+                .shifted(e / 2)
+                .to_f64()?,
+            ScaledFloat::from_f64(r * half.sin())
+                .shifted(e / 2)
+                .to_f64()?,
+        )
     }
 
     /// The `n` distinct n-th roots, principal root first.
     /// `n` capped at 360 (a full turn of roots is plenty for
-    /// a calculator display).
+    /// a calculator display). The root magnitude is built
+    /// from a scaled `|z|` (mantissa and exponent divided
+    /// separately), so huge and subnormal values root
+    /// correctly instead of through an overflowing `|z|`.
     pub fn nth_roots(self, n: u32) -> Option<Vec<Complex>> {
         if n == 0 || n > 360 {
             return None;
         }
-        let r = self.abs().powf(1.0 / n as f64);
-        let base = self.arg() / n as f64;
+        let m = self.re.abs().max(self.im.abs());
+        if m == 0.0 {
+            return Some(vec![Complex { re: 0.0, im: 0.0 }; n as usize]);
+        }
+        // |z| = base * 2^e with base in [0.5, sqrt(2)).
+        let (mantissa, e) = frexp(m);
+        let base = mantissa * (self.re / m).hypot(self.im / m);
+        let n_i = n as i64;
+        let (q, rem) = (e.div_euclid(n_i), e.rem_euclid(n_i));
+        let r = base.powf(1.0 / n as f64) * (rem as f64 / n as f64).exp2();
+        let angle = self.arg() / n as f64;
         let step = std::f64::consts::TAU / n as f64;
         let mut roots = Vec::with_capacity(n as usize);
         for k in 0..n {
-            roots.push(Complex::from_polar(r, base + step * k as f64)?);
+            let theta = angle + step * k as f64;
+            roots.push(Complex::finite(
+                ScaledFloat::from_f64(r * theta.cos()).shifted(q).to_f64()?,
+                ScaledFloat::from_f64(r * theta.sin()).shifted(q).to_f64()?,
+            )?);
         }
         Some(roots)
     }
@@ -808,19 +1473,19 @@ impl Matrix {
         if self.cols != other.rows {
             return None;
         }
+        // Each entry is a scaled dot product, so cancelling
+        // huge products do not overflow through the terms.
         let mut data = vec![0.0; self.rows * other.cols];
         for r in 0..self.rows {
-            for k in 0..self.cols {
-                let a = self.data[r * self.cols + k];
-                if a == 0.0 {
-                    continue;
-                }
-                for c in 0..other.cols {
-                    data[r * other.cols + c] += a * other.data[k * other.cols + c];
-                }
+            for c in 0..other.cols {
+                let column: Vec<f64> = (0..self.cols)
+                    .map(|k| other.data[k * other.cols + c])
+                    .collect();
+                data[r * other.cols + c] =
+                    scaled_dot(&self.data[r * self.cols..(r + 1) * self.cols], &column)?;
             }
         }
-        data.iter().all(|v| v.is_finite()).then_some(Matrix {
+        Some(Matrix {
             rows: self.rows,
             cols: other.cols,
             data,
@@ -831,16 +1496,12 @@ impl Matrix {
         if v.len() != self.cols || v.iter().any(|x| !x.is_finite()) {
             return None;
         }
-        let mut out = vec![0.0; self.rows];
+        let mut out = Vec::with_capacity(self.rows);
         for r in 0..self.rows {
-            let mut sum = 0.0;
-            for c in 0..self.cols {
-                sum += self.data[r * self.cols + c] * v[c];
-            }
-            if !sum.is_finite() {
-                return None;
-            }
-            out[r] = sum;
+            out.push(scaled_dot(
+                &self.data[r * self.cols..(r + 1) * self.cols],
+                v,
+            )?);
         }
         Some(out)
     }
@@ -849,31 +1510,84 @@ impl Matrix {
         if self.rows != self.cols {
             return None;
         }
-        let t: f64 = (0..self.rows).map(|i| self.data[i * self.cols + i]).sum();
-        t.is_finite().then_some(t)
+        // Scaled sum: diag(1e308, 1e308, -1e308) traces to
+        // 1e308, not infinity.
+        scaled_sum((0..self.rows).map(|i| ScaledFloat::from_f64(self.data[i * self.cols + i])))
+            .to_f64()
     }
 
     /// Gaussian elimination with partial pivoting on an
-    /// augmented copy. Returns (reduced matrix, pivot row
-    /// swaps parity, rank). A pivot is treated as zero when
-    /// it is negligible relative to the matrix scale, which
-    /// is what makes near-singular systems fail honestly
-    /// instead of returning garbage amplified by 1e-300.
-    fn eliminate(&self, rhs_cols: usize, rhs: &[f64]) -> Option<(Vec<f64>, f64, usize)> {
+    /// augmented copy, in scaled arithmetic after row and
+    /// column equilibration by powers of two.
+    ///
+    /// Equilibration is what makes the pivot tolerance
+    /// meaningful at extreme scales: a global tolerance
+    /// would call diag(1e308, 1e308, 1e-308) rank 2 (its
+    /// third pivot is negligible next to 1e308), and plain
+    /// f64 elimination overflows forming `-1e308 - 1e308`
+    /// for [[1e308, 1e308], [1e308, -1e308]] although the
+    /// solution is (0.5, 0.5). Each row is scaled so its
+    /// largest matrix entry is in [0.5, 1), then each column
+    /// likewise; the transformed system is
+    /// `D_row * A * D_col * y = D_row * b` with
+    /// `x = D_col * y`, and `det(A)` picks up the inverse
+    /// of both scalings. The returned exponents let callers
+    /// undo the transformation exactly. A pivot is treated
+    /// as zero when negligible relative to the equilibrated
+    /// scale (~1), which makes near-singular systems fail
+    /// honestly instead of returning garbage amplified by
+    /// 1e-300.
+    fn eliminate(&self, rhs_cols: usize, rhs: &[f64]) -> Elimination {
         let n = self.rows;
         let width = self.cols + rhs_cols;
-        let mut a = vec![0.0; n * width];
+        let mut a: Vec<ScaledFloat> = Vec::with_capacity(n * width);
         for r in 0..n {
-            a[r * width..r * width + self.cols]
-                .copy_from_slice(&self.data[r * self.cols..(r + 1) * self.cols]);
-            a[r * width + self.cols..(r + 1) * width]
-                .copy_from_slice(&rhs[r * rhs_cols..(r + 1) * rhs_cols]);
+            a.extend(
+                self.data[r * self.cols..(r + 1) * self.cols]
+                    .iter()
+                    .map(|v| ScaledFloat::from_f64(*v)),
+            );
+            a.extend(
+                rhs[r * rhs_cols..(r + 1) * rhs_cols]
+                    .iter()
+                    .map(|v| ScaledFloat::from_f64(*v)),
+            );
         }
-        let scale = self.data.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-        if scale == 0.0 {
-            return Some((a, 1.0, 0));
+        // Row equilibration (rhs entries scale with their
+        // equation; scaled arithmetic keeps them exact even
+        // when the shifted exponent leaves the f64 range).
+        let mut row_exp_sum = 0i64;
+        for r in 0..n {
+            let row_max = (0..self.cols)
+                .map(|c| a[r * width + c])
+                .max_by(|x, y| x.cmp_abs(*y))
+                .unwrap_or_else(ScaledFloat::zero);
+            if row_max.is_zero() {
+                continue;
+            }
+            let e = row_max.exponent();
+            row_exp_sum += e;
+            for c in 0..width {
+                a[r * width + c] = a[r * width + c].shifted(-e);
+            }
         }
-        let tol = scale * f64::EPSILON * (n.max(self.cols) as f64) * 4.0;
+        // Column equilibration (matrix columns only).
+        let mut col_exps = vec![0i64; self.cols];
+        for c in 0..self.cols {
+            let col_max = (0..n)
+                .map(|r| a[r * width + c])
+                .max_by(|x, y| x.cmp_abs(*y))
+                .unwrap_or_else(ScaledFloat::zero);
+            if col_max.is_zero() {
+                continue;
+            }
+            let e = col_max.exponent();
+            col_exps[c] = e;
+            for r in 0..n {
+                a[r * width + c] = a[r * width + c].shifted(-e);
+            }
+        }
+        let tol = ScaledFloat::from_f64(f64::EPSILON * (n.max(self.cols) as f64) * 4.0);
         let mut sign = 1.0;
         let mut rank = 0usize;
         for col in 0..self.cols {
@@ -883,11 +1597,12 @@ impl Matrix {
             // Partial pivot: largest magnitude in this column.
             let mut pivot = rank;
             for r in rank + 1..n {
-                if a[r * width + col].abs() > a[pivot * width + col].abs() {
+                if a[r * width + col].cmp_abs(a[pivot * width + col]) == std::cmp::Ordering::Greater
+                {
                     pivot = r;
                 }
             }
-            if a[pivot * width + col].abs() <= tol {
+            if a[pivot * width + col].cmp_abs(tol) != std::cmp::Ordering::Greater {
                 continue;
             }
             if pivot != rank {
@@ -898,43 +1613,52 @@ impl Matrix {
             }
             let piv = a[rank * width + col];
             for r in rank + 1..n {
-                let factor = a[r * width + col] / piv;
-                if factor == 0.0 {
+                let factor = a[r * width + col].div(piv);
+                if factor.is_zero() {
                     continue;
                 }
                 for c in col..width {
-                    a[r * width + c] -= factor * a[rank * width + c];
+                    let update = factor.mul(a[rank * width + c]);
+                    a[r * width + c] = a[r * width + c].sub(update);
                 }
             }
             rank += 1;
         }
-        a.iter().all(|v| v.is_finite()).then_some((a, sign, rank))
+        Elimination {
+            a,
+            width,
+            sign,
+            rank,
+            row_exp_sum,
+            col_exps,
+        }
     }
 
     /// Rank under the same relative pivot tolerance as solve.
     pub fn rank(&self) -> usize {
-        self.eliminate(0, &[]).map(|(_, _, r)| r).unwrap_or(0)
+        self.eliminate(0, &[]).rank
     }
 
     /// Determinant via elimination: sign times the product
-    /// of the pivots. `None` if non-square or non-finite.
+    /// of the pivots, with the equilibration exponents
+    /// restored. The pivot product is scaled, so pivots of
+    /// 1e308, 1e308 and 1e-308 multiply to 1e308 instead of
+    /// overflowing at the second factor. `None` if
+    /// non-square or the true determinant overflows.
     pub fn determinant(&self) -> Option<f64> {
         if self.rows != self.cols {
             return None;
         }
-        let (a, sign, rank) = self.eliminate(0, &[])?;
-        if rank < self.rows {
+        let elim = self.eliminate(0, &[]);
+        if elim.rank < self.rows {
             return Some(0.0);
         }
-        let width = self.cols;
-        let mut det = sign;
+        let mut det = ScaledFloat::from_f64(elim.sign);
         for i in 0..self.rows {
-            det *= a[i * width + i];
-            if !det.is_finite() {
-                return None;
-            }
+            det = det.mul(elim.a[i * elim.width + i]);
         }
-        Some(det)
+        let restore = elim.row_exp_sum + elim.col_exps.iter().sum::<i64>();
+        det.shifted(restore).to_f64()
     }
 
     /// Solve `A x = b` by Gaussian elimination with partial
@@ -949,23 +1673,25 @@ impl Matrix {
             return None;
         }
         let n = self.rows;
-        let (a, _, rank) = self.eliminate(1, b)?;
-        if rank < n {
+        let elim = self.eliminate(1, b);
+        if elim.rank < n {
             return None;
         }
-        let width = n + 1;
-        let mut x = vec![0.0; n];
+        let (a, width) = (&elim.a, elim.width);
+        // Back-substitution for the equilibrated variable
+        // y, then x_i = 2^(-col_exp_i) * y_i.
+        let mut y = vec![ScaledFloat::zero(); n];
         for i in (0..n).rev() {
             let mut sum = a[i * width + n];
             for c in i + 1..n {
-                sum -= a[i * width + c] * x[c];
+                sum = sum.sub(a[i * width + c].mul(y[c]));
             }
-            x[i] = sum / a[i * width + i];
-            if !x[i].is_finite() {
-                return None;
-            }
+            y[i] = sum.div(a[i * width + i]);
         }
-        Some(x)
+        y.iter()
+            .enumerate()
+            .map(|(i, yi)| yi.shifted(-elim.col_exps[i]).to_f64())
+            .collect()
     }
 
     /// Inverse via solving against each identity column.
@@ -999,15 +1725,27 @@ impl Matrix {
         let norm = |m: &Matrix| {
             (0..m.rows)
                 .map(|r| {
-                    (0..m.cols)
-                        .map(|c| m.data[r * m.cols + c].abs())
-                        .sum::<f64>()
+                    scaled_sum(
+                        (0..m.cols).map(|c| ScaledFloat::from_f64(m.data[r * m.cols + c]).abs()),
+                    )
                 })
-                .fold(0.0f64, f64::max)
+                .max_by(|x, y| x.cmp_abs(*y))
+                .unwrap_or_else(ScaledFloat::zero)
         };
-        let cond = norm(self) * norm(&inv);
-        cond.is_finite().then_some(cond)
+        norm(self).mul(norm(&inv)).to_f64()
     }
+}
+
+/// Result of [`Matrix::eliminate`]: the reduced augmented
+/// matrix in scaled form plus the equilibration exponents
+/// needed to undo the row/column scaling.
+struct Elimination {
+    a: Vec<ScaledFloat>,
+    width: usize,
+    sign: f64,
+    rank: usize,
+    row_exp_sum: i64,
+    col_exps: Vec<i64>,
 }
 
 // ---------- polynomials ----------
@@ -1026,14 +1764,16 @@ pub fn poly_eval(coeffs: &[f64], x: f64) -> Option<f64> {
     if !x.is_finite() {
         return None;
     }
-    let mut acc = 0.0;
+    // Scaled Horner: the running value may pass through
+    // magnitudes past the f64 range on its way to a finite
+    // result (`-1e308 + 1e308 x` at x = 2, or `1e308 - x^2`
+    // at x = 1e154), so overflow is judged only at the end.
+    let x = ScaledFloat::from_f64(x);
+    let mut acc = ScaledFloat::zero();
     for c in coeffs.iter().rev() {
-        acc = acc * x + c;
-        if !acc.is_finite() {
-            return None;
-        }
+        acc = acc.mul(x).add(ScaledFloat::from_f64(*c));
     }
-    Some(acc)
+    acc.to_f64()
 }
 
 /// Derivative coefficients (ascending order). The derivative
@@ -1098,78 +1838,127 @@ pub fn polynomial_regression(xs: &[f64], ys: &[f64], degree: usize) -> Option<Po
         return None;
     }
     let n = xs.len() as f64;
-    let mean_x = xs.iter().sum::<f64>() / n;
-    let scale = xs.iter().fold(0.0f64, |m, x| m.max((x - mean_x).abs()));
-    if degree > 0 && scale == 0.0 {
+    // Means and deviations in scaled arithmetic: the mean
+    // of [1e308, 1e308] is 1e308 (the plain sum overflows),
+    // and a deviation from the mean can itself exceed the
+    // f64 range when the data spans opposite extremes.
+    let mean_of =
+        |values: &[f64]| scaled_sum(values.iter().map(|v| ScaledFloat::from_f64(*v))).div_f64(n);
+    let mean_x = mean_of(xs);
+    let deviations: Vec<ScaledFloat> = xs
+        .iter()
+        .map(|x| ScaledFloat::from_f64(*x).sub(mean_x))
+        .collect();
+    let scale = deviations
+        .iter()
+        .copied()
+        .max_by(|a, b| a.cmp_abs(*b))
+        .unwrap_or_else(ScaledFloat::zero)
+        .abs();
+    if degree > 0 && scale.is_zero() {
         return None;
     }
-    let scale = if scale == 0.0 { 1.0 } else { scale };
+    let scale = if scale.is_zero() {
+        ScaledFloat::from_f64(1.0)
+    } else {
+        scale
+    };
     let p = degree + 1;
-    // Normal equations in u.
+    // Normal equations in u, where u in [-1, 1] by
+    // construction. `ata` entries are bounded by the point
+    // count; `aty` is accumulated scaled, since cancelling
+    // huge y values (or a huge mean y) overflow a plain sum
+    // although the fit coefficients are finite.
     let mut ata = vec![vec![0.0; p]; p];
-    let mut aty = vec![0.0; p];
-    for (x, y) in xs.iter().zip(ys) {
-        let u = (x - mean_x) / scale;
+    let mut aty = vec![ScaledFloat::zero(); p];
+    for (dev, y) in deviations.iter().zip(ys) {
+        let u = dev.div(scale).to_f64().unwrap_or(0.0);
         let mut powers = vec![1.0; 2 * degree + 1];
         for i in 1..powers.len() {
             powers[i] = powers[i - 1] * u;
         }
         for i in 0..p {
-            aty[i] += powers[i] * y;
+            aty[i] = aty[i].add(ScaledFloat::from_f64(*y).mul_f64(powers[i]));
             for j in 0..p {
                 ata[i][j] += powers[i + j];
             }
         }
     }
+    // Solve with `aty` scaled by a common power of two,
+    // then restore that factor on the coefficients.
+    let aty_exp = aty
+        .iter()
+        .copied()
+        .max_by(|a, b| a.cmp_abs(*b))
+        .map(|m| if m.is_zero() { 0 } else { m.exponent() })
+        .unwrap_or(0);
+    let aty_scaled: Vec<f64> = aty
+        .iter()
+        .map(|v| v.shifted(-aty_exp).to_f64().unwrap_or(0.0))
+        .collect();
     let ata_refs: Vec<&[f64]> = ata.iter().map(|r| r.as_slice()).collect();
-    let u_coeffs = Matrix::from_rows(&ata_refs)?.solve(&aty)?;
+    let u_coeffs: Vec<ScaledFloat> = Matrix::from_rows(&ata_refs)?
+        .solve(&aty_scaled)?
+        .iter()
+        .map(|c| ScaledFloat::from_f64(*c).shifted(aty_exp))
+        .collect();
     // Convert sum_k c_k ((x-m)/s)^k back to ascending x basis
-    // by repeated polynomial multiplication by (x-m)/s.
-    let mut coeffs = vec![0.0; p];
-    let mut basis = vec![1.0]; // ((x-m)/s)^0
+    // by repeated polynomial multiplication by (x-m)/s, all
+    // scaled: basis coefficients like (m/s)^k overflow f64
+    // for large-offset x at higher degrees even when the
+    // converted coefficients are finite.
+    let ratio = mean_x.div(scale); // m / s
+    let inv_scale = ScaledFloat::from_f64(1.0).div(scale);
+    let mut coeffs = vec![ScaledFloat::zero(); p];
+    let mut basis = vec![ScaledFloat::from_f64(1.0)]; // ((x-m)/s)^0
     for (k, c) in u_coeffs.iter().enumerate() {
         for (i, b) in basis.iter().enumerate() {
-            coeffs[i] += c * b;
+            coeffs[i] = coeffs[i].add(c.mul(*b));
         }
         if k < degree {
             // basis *= (x - m)/s
-            let mut next = vec![0.0; basis.len() + 1];
+            let mut next = vec![ScaledFloat::zero(); basis.len() + 1];
             for (i, b) in basis.iter().enumerate() {
-                next[i] += b * (-mean_x / scale);
-                next[i + 1] += b / scale;
+                next[i] = next[i].add(b.mul(ratio).neg());
+                next[i + 1] = next[i + 1].add(b.mul(inv_scale));
             }
             basis = next;
         }
     }
-    if coeffs.iter().any(|c| !c.is_finite()) {
-        return None;
-    }
-    let mean_y = ys.iter().sum::<f64>() / n;
-    let (mut ss_res, mut ss_tot, mut max_abs) = (0.0, 0.0, 0.0f64);
+    let coeffs: Vec<f64> = coeffs.iter().map(|c| c.to_f64()).collect::<Option<_>>()?;
+    // Residual sums of squares scaled: residuals near
+    // 1e308 square past the f64 range, but rmse and the
+    // r-squared ratio are still finite.
+    let mean_y = mean_of(ys);
+    let (mut ss_res, mut ss_tot) = (ScaledFloat::zero(), ScaledFloat::zero());
+    let mut max_abs = ScaledFloat::zero();
     for (x, y) in xs.iter().zip(ys) {
         let pred = poly_eval(&coeffs, *x)?;
-        let res = y - pred;
-        ss_res += res * res;
-        ss_tot += (y - mean_y) * (y - mean_y);
-        max_abs = max_abs.max(res.abs());
+        let res = ScaledFloat::from_f64(*y).sub(ScaledFloat::from_f64(pred));
+        ss_res = ss_res.add(res.mul(res));
+        let dev_y = ScaledFloat::from_f64(*y).sub(mean_y);
+        ss_tot = ss_tot.add(dev_y.mul(dev_y));
+        if res.cmp_abs(max_abs) == std::cmp::Ordering::Greater {
+            max_abs = res.abs();
+        }
     }
-    if !ss_res.is_finite() || !ss_tot.is_finite() {
-        return None;
-    }
-    let r_squared = if ss_tot == 0.0 {
-        if ss_res == 0.0 {
+    let r_squared = if ss_tot.is_zero() {
+        if ss_res.is_zero() {
             1.0
         } else {
             0.0
         }
     } else {
-        1.0 - ss_res / ss_tot
+        1.0 - ss_res.div(ss_tot).to_f64()?
     };
+    if !r_squared.is_finite() {
+        return None;
+    }
     Some(PolyFit {
         coeffs,
         r_squared,
-        rmse: (ss_res / n).sqrt(),
-        max_abs_residual: max_abs,
+        rmse: ss_res.div_f64(n).sqrt().to_f64()?,
+        max_abs_residual: max_abs.to_f64()?,
     })
 }
 
@@ -1253,7 +2042,16 @@ pub fn bisect_root(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<RootResult>
             b = mid;
         }
     }
+    // Iteration cap exhausted: only report the midpoint if
+    // the bracket actually shrank to tolerance. A huge
+    // bracket ([-1e308, 1e308]) needs ~1100 halvings, so 200
+    // iterations leave a ~1e248-wide bracket whose midpoint
+    // is not a root in any sense; refuse instead of dressing
+    // the unconverged iterate up as one.
     let mid = a / 2.0 + b / 2.0;
+    if (b - a) / 2.0 > tol.max(mid.abs() * f64::EPSILON * 4.0) {
+        return None;
+    }
     Some(RootResult {
         root: mid,
         residual: eval_expr(expr, mid)?,
@@ -1326,7 +2124,12 @@ pub fn illinois_root(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<RootResul
             });
         }
     }
+    // Same honesty rule as bisect_root: an unconverged
+    // bracket at the iteration cap is a refusal, not a root.
     let mid = a / 2.0 + b / 2.0;
+    if (b - a) > tol.max(mid.abs() * f64::EPSILON * 4.0) {
+        return None;
+    }
     Some(RootResult {
         root: mid,
         residual: eval_expr(expr, mid)?,
@@ -1403,6 +2206,12 @@ pub fn newton_root_bracketed(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<R
         };
         let _ = fhi;
     }
+    // Same honesty rule as bisect_root: refuse an
+    // unconverged bracket instead of reporting the last
+    // iterate as a root.
+    if (b - a) > tol.max(x.abs() * f64::EPSILON * 4.0) {
+        return None;
+    }
     Some(RootResult {
         root: x,
         residual: eval_expr(expr, x)?,
@@ -1423,18 +2232,35 @@ pub struct Quadrature {
     pub panels: usize,
 }
 
-fn simpson(expr: &str, lo: f64, hi: f64, panels: usize) -> Option<f64> {
-    let h = (hi - lo) / panels as f64;
-    let mut sum = eval_expr(expr, lo)? + eval_expr(expr, hi)?;
+/// Grid point `lo + (hi - lo) * t` in the overflow-safe
+/// interpolation form: the width itself overflows for
+/// opposite-signed huge bounds, the points do not.
+fn grid_point(lo: f64, hi: f64, i: usize, panels: usize) -> f64 {
+    if i == 0 {
+        lo
+    } else if i == panels {
+        hi
+    } else {
+        let t = i as f64 / panels as f64;
+        lo * (1.0 - t) + hi * t
+    }
+}
+
+fn simpson(expr: &str, lo: f64, hi: f64, panels: usize) -> Option<ScaledFloat> {
+    // Weighted sum and width both scaled: a tiny constant
+    // over [-1e308, 1e308] integrates to 2 although the
+    // width overflows, and a huge constant over a narrow
+    // range integrates finitely although the weighted sum
+    // overflows.
+    let mut sum = ScaledFloat::from_f64(eval_expr(expr, lo)?)
+        .add(ScaledFloat::from_f64(eval_expr(expr, hi)?));
     for i in 1..panels {
         let coeff = if i % 2 == 1 { 4.0 } else { 2.0 };
-        sum += coeff * eval_expr(expr, lo + h * i as f64)?;
-        if !sum.is_finite() {
-            return None;
-        }
+        let v = eval_expr(expr, grid_point(lo, hi, i, panels))?;
+        sum = sum.add(ScaledFloat::from_f64(v).mul_f64(coeff));
     }
-    let value = sum * h / 3.0;
-    value.is_finite().then_some(value)
+    let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+    Some(sum.mul(width).div_f64(3.0 * panels as f64))
 }
 
 pub fn simpson_integral(expr: &str, lo: f64, hi: f64, panels: usize) -> Option<Quadrature> {
@@ -1452,10 +2278,10 @@ pub fn simpson_integral(expr: &str, lo: f64, hi: f64, panels: usize) -> Option<Q
     let coarse = simpson(expr, lo, hi, panels)?;
     let fine = simpson(expr, lo, hi, panels * 2)?;
     // Simpson is 4th order: error(fine) ~= (fine-coarse)/15.
-    let error = (fine - coarse) / 15.0;
+    let error = fine.sub(coarse).div_f64(15.0);
     Some(Quadrature {
-        value: fine + error,
-        error_estimate: error.abs(),
+        value: fine.add(error).to_f64()?,
+        error_estimate: error.abs().to_f64()?,
         panels: panels * 2,
     })
 }
@@ -1474,24 +2300,23 @@ pub fn trapezoid_integral(expr: &str, lo: f64, hi: f64, panels: usize) -> Option
     {
         return None;
     }
-    let trap = |n: usize| -> Option<f64> {
-        let h = (hi - lo) / n as f64;
-        let mut sum = (eval_expr(expr, lo)? + eval_expr(expr, hi)?) / 2.0;
+    let trap = |n: usize| -> Option<ScaledFloat> {
+        let mut sum = ScaledFloat::from_f64(eval_expr(expr, lo)?)
+            .add(ScaledFloat::from_f64(eval_expr(expr, hi)?))
+            .mul_f64(0.5);
         for i in 1..n {
-            sum += eval_expr(expr, lo + h * i as f64)?;
-            if !sum.is_finite() {
-                return None;
-            }
+            let v = eval_expr(expr, grid_point(lo, hi, i, n))?;
+            sum = sum.add(ScaledFloat::from_f64(v));
         }
-        let v = sum * h;
-        v.is_finite().then_some(v)
+        let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+        Some(sum.mul(width).div_f64(n as f64))
     };
     let coarse = trap(panels)?;
     let fine = trap(panels * 2)?;
-    let error = (fine - coarse) / 3.0;
+    let error = fine.sub(coarse).div_f64(3.0);
     Some(Quadrature {
-        value: fine + error,
-        error_estimate: error.abs(),
+        value: fine.add(error).to_f64()?,
+        error_estimate: error.abs().to_f64()?,
         panels: panels * 2,
     })
 }
@@ -1704,7 +2529,19 @@ impl Matrix {
         if m < n {
             return None;
         }
-        let mut r = self.data.clone();
+        // Prescale by a power of two so the largest entry is
+        // O(1): unscaled, a column norm can overflow to inf,
+        // the reflector was skipped, and qr returned Q = I,
+        // R = A (not triangular) as a decomposition. Q is
+        // scale-invariant; R is scaled back at the end, and
+        // a true R entry past f64 range refuses honestly.
+        let max_abs = self.data.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let scale_exp = if max_abs > 0.0 { frexp(max_abs).1 } else { 0 };
+        let mut r: Vec<f64> = self
+            .data
+            .iter()
+            .map(|&x| scale_pow2(x, -scale_exp))
+            .collect();
         let mut q = vec![0.0; m * m];
         for i in 0..m {
             q[i * m + i] = 1.0;
@@ -1746,6 +2583,9 @@ impl Matrix {
             for i in k + 1..m {
                 r[i * n + k] = 0.0;
             }
+        }
+        for x in &mut r {
+            *x = scale_pow2(*x, scale_exp);
         }
         if r.iter().chain(&q).any(|v| !v.is_finite()) {
             return None;
@@ -1830,7 +2670,11 @@ impl Matrix {
         let mut a = self.data.clone();
         for r in 0..n {
             for c in r + 1..n {
-                let avg = (a[r * n + c] + a[c * n + r]) / 2.0;
+                // Halve before adding: (x + y) / 2 overflowed
+                // to inf for equal huge entries, which then
+                // made scale/tolerance inf and Jacobi
+                // "converged" on the diagonal.
+                let avg = a[r * n + c] / 2.0 + a[c * n + r] / 2.0;
                 a[r * n + c] = avg;
                 a[c * n + r] = avg;
             }
@@ -1850,6 +2694,16 @@ impl Matrix {
                 },
             });
         }
+        // Prescale by a power of two (exact): Jacobi's tau
+        // divides differences of diagonal entries, which
+        // overflow at extreme scale even though the
+        // eigenvalues are representable. Eigenvectors are
+        // unchanged; values are scaled back below.
+        let scale_exp = frexp(scale).1;
+        for x in &mut a {
+            *x = scale_pow2(*x, -scale_exp);
+        }
+        let scale = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         let tol = scale * 1e-15;
         let mut converged = false;
         for _sweep in 0..100 {
@@ -1909,7 +2763,10 @@ impl Matrix {
                 .partial_cmp(&a[i * n + i])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let values: Vec<f64> = order.iter().map(|&i| a[i * n + i]).collect();
+        let values: Vec<f64> = order
+            .iter()
+            .map(|&i| scale_pow2(a[i * n + i], scale_exp))
+            .collect();
         let mut vectors = vec![0.0; n * n];
         for (new_col, &old_col) in order.iter().enumerate() {
             // Sign-normalise: largest component positive.
@@ -2052,7 +2909,11 @@ pub fn poly_compose(outer: &[f64], inner: &[f64]) -> Option<Vec<f64>> {
 }
 
 fn poly_term_scale(coeffs: &[f64], x: f64) -> f64 {
-    let ax = x.abs().max(1.0);
+    // No |x| >= 1 floor: at a critical point near 0 the
+    // floor inflated the scale by the high-degree
+    // coefficients, mistaking (x^2 - 1e-12)(x - 10)'s
+    // critical point 0 for a tangential root.
+    let ax = x.abs();
     coeffs
         .iter()
         .enumerate()
@@ -2099,8 +2960,12 @@ fn poly_roots_rec(coeffs: &[f64]) -> Vec<f64> {
             let (c, b, a) = (coeffs[0], coeffs[1], coeffs[2]);
             let disc = b * b - 4.0 * a * c;
             if disc < 0.0 {
-                // Tolerate rounding dust on a double root.
-                if disc >= -1e-12 * (b * b + (4.0 * a * c).abs()) {
+                // Tolerate rounding dust on a double root:
+                // a few ulps, not 1e-12 relative — the loose
+                // tolerance fabricated a double root for
+                // (x-1)^2 + 1e-12, whose discriminant is
+                // genuinely negative.
+                if disc >= -8.0 * f64::EPSILON * (b * b + (4.0 * a * c).abs()) {
                     vec![-b / (2.0 * a)]
                 } else {
                     Vec::new()
@@ -2167,11 +3032,13 @@ fn poly_roots_rec(coeffs: &[f64]) -> Vec<f64> {
             roots.retain(|r| {
                 !tangential
                     .iter()
-                    .any(|c| (r - c).abs() <= 1e-6 * (1.0 + c.abs()))
+                    .any(|c| (r - c).abs() <= 1e-6 * c.abs().max(bound * 1e-6))
             });
             roots.extend(tangential);
             roots.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())));
+            // No absolute floor: it merged distinct roots
+            // 1e-12 apart. Bound-scaled like the retain above.
+            roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(bound * 1e-6));
             roots
         }
     }
@@ -2301,15 +3168,38 @@ pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
 /// `None`, because a spline extension is invention.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CubicSpline {
+    /// Nodes divided by `x_scale` (a power of two, 1.0 for
+    /// ordinary magnitudes).
     xs: Vec<f64>,
     ys: Vec<f64>,
     second: Vec<f64>,
+    /// Power-of-two node scaling. A node span like
+    /// [-1e308, 1e308] has h = inf in raw coordinates, which
+    /// poisoned every weight (0 * inf in the curvature
+    /// term) and refused the spline's own midpoint; in
+    /// scaled coordinates the span is ~2 and the spline is
+    /// exact. Power-of-two scaling is exact, and it only
+    /// engages past 2^500 so ordinary cases are untouched.
+    x_scale: f64,
+}
+
+/// Power-of-two scale bringing the largest |x| into
+/// [1, 2), or 1.0 when the nodes are already ordinary.
+fn node_x_scale(xs: &[f64]) -> f64 {
+    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs <= 2f64.powi(500) {
+        return 1.0;
+    }
+    let exp_field = (max_abs.to_bits() >> 52) & 0x7ff;
+    f64::from_bits(exp_field << 52)
 }
 
 impl CubicSpline {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<CubicSpline> {
         check_nodes(xs, ys)?;
         let n = xs.len();
+        let x_scale = node_x_scale(xs);
+        let xs: Vec<f64> = xs.iter().map(|x| x / x_scale).collect();
         let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
         // Tridiagonal system for interior second derivatives,
         // solved with the Thomas algorithm (diagonally
@@ -2347,14 +3237,20 @@ impl CubicSpline {
             second[1..n - 1].copy_from_slice(&interior);
         }
         Some(CubicSpline {
-            xs: xs.to_vec(),
+            xs,
             ys: ys.to_vec(),
             second,
+            x_scale,
         })
     }
 
     fn segment(&self, x: f64) -> Option<usize> {
-        if !x.is_finite() || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+        // `x` is in original coordinates; nodes are scaled.
+        if !x.is_finite() {
+            return None;
+        }
+        let x = x / self.x_scale;
+        if x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
             return None;
         }
         let idx = self.xs.partition_point(|&node| node <= x);
@@ -2363,6 +3259,7 @@ impl CubicSpline {
 
     pub fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
         let value = a * self.ys[i]
@@ -2374,11 +3271,16 @@ impl CubicSpline {
 
     pub fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
-        let value = (self.ys[i + 1] - self.ys[i]) / h
-            + ((3.0 * b * b - 1.0) * self.second[i + 1] - (3.0 * a * a - 1.0) * self.second[i]) * h
-                / 6.0;
+        // Derivative in scaled coordinates, divided by the
+        // scale to return to original coordinates.
+        let value = ((self.ys[i + 1] - self.ys[i]) / h
+            + ((3.0 * b * b - 1.0) * self.second[i + 1] - (3.0 * a * a - 1.0) * self.second[i])
+                * h
+                / 6.0)
+            / self.x_scale;
         value.is_finite().then_some(value)
     }
 
@@ -2401,6 +3303,10 @@ impl CubicSpline {
                         + self.second[i + 1] * (b.powi(4) / 4.0 - b * b / 2.0)))
         };
         let (first, last) = (self.segment(lo)?, self.segment(hi)?);
+        // Antiderivative is in scaled coordinates; segment
+        // bounds convert the same way, and the total is
+        // multiplied back by the scale at the end.
+        let (lo, hi) = (lo / self.x_scale, hi / self.x_scale);
         let mut total = 0.0;
         for i in first..=last {
             let seg_lo = if i == first { lo } else { self.xs[i] };
@@ -2410,7 +3316,8 @@ impl CubicSpline {
                 return None;
             }
         }
-        Some(total)
+        let total = total * self.x_scale;
+        total.is_finite().then_some(total)
     }
 }
 
@@ -2658,6 +3565,44 @@ fn check_complex_slice(values: &[Complex]) -> Option<()> {
         .then_some(())
 }
 
+/// Power-of-two down-scaling exponent for a transform of
+/// length `n` whose largest input component is `max_abs`:
+/// zero unless the unscaled sums/butterflies could overflow
+/// (so ordinary and subnormal inputs keep their exact old
+/// arithmetic), otherwise just enough that even a fully
+/// coherent sum of `n` terms stays inside f64 range. The
+/// caller scales the output back up by the same power of
+/// two, which is exact; a genuinely overflowing bin then
+/// still refuses instead of wrapping through infinity.
+/// This is what lets the inverse transform of
+/// `[1e308, 1e308]` return `[1e308, 0]` instead of
+/// overflowing in the butterfly before the `1/n` division.
+fn transform_scale_exp(max_abs: f64, n: usize) -> i64 {
+    if max_abs == 0.0 {
+        return 0;
+    }
+    // max_abs in [2^(e-1), 2^e); n <= 2^bits.
+    let e = frexp(max_abs).1;
+    let bits = (usize::BITS - (n - 1).leading_zeros()) as i64;
+    // Scaled terms are below 2^(1022-bits), so a coherent
+    // sum of n of them (with the sqrt(2) from a complex
+    // magnitude) stays below 2^1023.
+    (e + bits + 2 - 1024).max(0)
+}
+
+fn scaled_complex_slice(values: &[Complex], exp: i64) -> Vec<Complex> {
+    if exp == 0 {
+        return values.to_vec();
+    }
+    values
+        .iter()
+        .map(|z| Complex {
+            re: scale_pow2(z.re, -exp),
+            im: scale_pow2(z.im, -exp),
+        })
+        .collect()
+}
+
 /// Naive DFT for arbitrary lengths (capped); the reference
 /// the FFT is tested against, and the honest route for
 /// non-power-of-two lengths.
@@ -2667,6 +3612,11 @@ pub fn dft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
     }
     check_complex_slice(values)?;
     let n = values.len();
+    let max_abs = values
+        .iter()
+        .fold(0.0f64, |m, z| m.max(z.re.abs()).max(z.im.abs()));
+    let scale_exp = transform_scale_exp(max_abs, n);
+    let values = scaled_complex_slice(values, scale_exp);
     let sign = if inverse { 1.0 } else { -1.0 };
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
@@ -2681,7 +3631,10 @@ pub fn dft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
             re /= n as f64;
             im /= n as f64;
         }
-        out.push(Complex::new(re, im)?);
+        out.push(Complex::new(
+            scale_pow2(re, scale_exp),
+            scale_pow2(im, scale_exp),
+        )?);
     }
     Some(out)
 }
@@ -2696,14 +3649,20 @@ pub fn fft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
         return None;
     }
     check_complex_slice(values)?;
-    let mut a = values.to_vec();
+    let max_abs = values
+        .iter()
+        .fold(0.0f64, |m, z| m.max(z.re.abs()).max(z.im.abs()));
+    let scale_exp = transform_scale_exp(max_abs, n);
+    let mut a = scaled_complex_slice(values, scale_exp);
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
-    for i in 0..n {
-        let j = (i as u32).reverse_bits() >> (32 - bits);
-        let j = j as usize;
-        if j > i {
-            a.swap(i, j);
+    if bits > 0 {
+        for i in 0..n {
+            let j = (i as u32).reverse_bits() >> (32 - bits);
+            let j = j as usize;
+            if j > i {
+                a.swap(i, j);
+            }
         }
     }
     let sign = if inverse { 1.0 } else { -1.0 };
@@ -2729,13 +3688,26 @@ pub fn fft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
             z.im /= n as f64;
         }
     }
+    if scale_exp != 0 {
+        for z in &mut a {
+            z.re = scale_pow2(z.re, scale_exp);
+            z.im = scale_pow2(z.im, scale_exp);
+        }
+    }
     check_complex_slice(&a)?;
     Some(a)
 }
 
-/// Linear convolution of two real sequences via zero-padded
-/// FFT. `None` on empty/non-finite input or when the padded
-/// length would exceed [`MAX_FFT_LEN`].
+/// Linear convolution of two real sequences. Small inputs
+/// are summed directly in scaled arithmetic, so cancelling
+/// products such as `1e308 - 1e308` stay exact and never
+/// overflow through the individual terms; larger inputs
+/// use the zero-padded FFT with both sequences scaled by
+/// powers of two first, so transform bins and their
+/// products cannot overflow when the convolution itself is
+/// representable. `None` on empty/non-finite input, when
+/// the padded length would exceed [`MAX_FFT_LEN`], or when
+/// a true output value overflows f64.
 pub fn convolution(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     if a.is_empty() || b.is_empty() {
         return None;
@@ -2744,24 +3716,71 @@ pub fn convolution(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let need = a.len().checked_add(b.len())?.checked_sub(1)?;
-    let n = need.next_power_of_two();
-    if n > MAX_FFT_LEN {
+    if need > MAX_FFT_LEN {
         return None;
     }
-    let pad = |seq: &[f64]| -> Vec<Complex> {
-        let mut v: Vec<Complex> = seq.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+    let n = need.next_power_of_two();
+    // Direct route: exact where the FFT route only has
+    // relative accuracy (its rounding at 1e308 scale is
+    // ~1e292 absolute, so a cancelling middle term would
+    // not come out as the exact 0).
+    if a.len().checked_mul(b.len()).is_some_and(|p| p <= 262_144) {
+        let mut out = Vec::with_capacity(need);
+        for k in 0..need {
+            let lo = k.saturating_sub(b.len() - 1);
+            let hi = k.min(a.len() - 1);
+            let sum = scaled_sum(
+                (lo..=hi).map(|i| ScaledFloat::from_f64(a[i]).mul(ScaledFloat::from_f64(b[k - i]))),
+            );
+            out.push(sum.to_f64()?);
+        }
+        return Some(out);
+    }
+    // FFT route. Scale each sequence down by a power of
+    // two, but only by as much as the bin/product bound
+    // requires, so ordinary magnitudes are untouched.
+    let max_of = |seq: &[f64]| seq.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let (max_a, max_b) = (max_of(a), max_of(b));
+    let exp_of = |m: f64| if m == 0.0 { 0 } else { frexp(m).1 };
+    let (ea, eb) = (exp_of(max_a), exp_of(max_b));
+    let bits = n.trailing_zeros() as i64;
+    // Bins are bounded by n * max, so bin products by
+    // 2^(ea + eb + 2*bits); keep that below 2^1022.
+    let excess = ea + eb + 2 * bits + 2 - 1024;
+    let (scale_a, scale_b) = if excess <= 0 {
+        (0, 0)
+    } else {
+        // Split the down-scaling between the sequences
+        // without pushing either maximum into the
+        // subnormal range (which would flush it to zero).
+        let lo = (excess - (eb + 1000)).max(0);
+        let hi = excess.min(ea + 1000);
+        let scale_a = (excess / 2).clamp(lo, hi.max(lo));
+        (scale_a, excess - scale_a)
+    };
+    let pad = |seq: &[f64], scale_exp: i64| -> Vec<Complex> {
+        let mut v: Vec<Complex> = seq
+            .iter()
+            .map(|&re| Complex {
+                re: scale_pow2(re, -scale_exp),
+                im: 0.0,
+            })
+            .collect();
         v.resize(n, Complex { re: 0.0, im: 0.0 });
         v
     };
-    let fa = fft(&pad(a), false)?;
-    let fb = fft(&pad(b), false)?;
+    let fa = fft(&pad(a, scale_a), false)?;
+    let fb = fft(&pad(b, scale_b), false)?;
     let product: Vec<Complex> = fa
         .iter()
         .zip(&fb)
         .map(|(x, y)| x.mul(*y))
         .collect::<Option<_>>()?;
     let back = fft(&product, true)?;
-    let out: Vec<f64> = back[..need].iter().map(|z| z.re).collect();
+    let out: Vec<f64> = back[..need]
+        .iter()
+        .map(|z| scale_pow2(z.re, scale_a + scale_b))
+        .collect();
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 

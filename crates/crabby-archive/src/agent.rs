@@ -15,8 +15,10 @@
 //!   arbitrary paths or archive files from outside the grant
 //!   into it. Credential-named components (`.env`, `.ssh/…`)
 //!   are refused in destinations, entry names, and source trees:
-//!  archiving must not launder a secret under a benign name,
-//!  and extracting must not plant one (e.g. `.ssh/authorized_keys`).
+//!   archiving must not launder a secret under a benign name,
+//!   extracting must not plant one (e.g. `.ssh/authorized_keys`),
+//!   and reading one out of an archive is refused the same way
+//!   (a plain content grant must not expose credential entries).
 //! - `Overwrite::Replace` additionally needs the separate
 //!   `can_overwrite` grant. The default extract mode is `Skip`.
 //! - Underneath, `ArchiveDoc::extract` preflights everything
@@ -124,11 +126,13 @@ pub struct ListPage {
 }
 
 pub struct AgentApi {
-    pub doc: ArchiveDoc,
-    pub queue: DropQueue,
+    // Private: public fields let any holder re-grant
+    // itself permissions or call the model directly,
+    // unaudited and unconfined, bypassing the facade.
+    doc: ArchiveDoc,
     /// Host-granted root for extract/create destinations.
     allowed_root: Option<PathBuf>,
-    pub permissions: AgentPermissions,
+    permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
 }
@@ -189,12 +193,98 @@ fn resolve_lexical(p: &Path) -> PathBuf {
     resolved
 }
 
+/// One component judged as a credential name, with the
+/// spellings other surfaces normalize away judged too:
+/// Windows strips trailing dots/spaces per component, so
+/// `.env ` and `.ssh ` are the credential names there,
+/// and invisible-format characters do not launder them.
+fn sensitive_name(name: &str) -> bool {
+    let stripped: String = name
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .filter(|c| !crate::is_invisible_format(*c))
+        .collect();
+    // An NTFS alternate-data-stream spelling
+    // (`.env:evil`) names a stream of the credential
+    // file itself; judge the stem too.
+    let stem = stripped.split(':').next().unwrap_or(&stripped);
+    // Destination-fold spellings are the same name on
+    // case/normalization-insensitive filesystems: long-s
+    // folds to s (`.ſsh` is `.ssh`), Kelvin to k.
+    let folded = crate::analysis::destination_fold(&stripped);
+    let folded_stem = crate::analysis::destination_fold(stem);
+    // Drive-relative spelling (`C:.env`, `C:.ssh`): the
+    // ADS stem split judged only `C`; judge the remainder
+    // after the drive prefix too.
+    let drive_remainder = {
+        let bytes = stripped.as_bytes();
+        if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            Some(&stripped[2..])
+        } else {
+            None
+        }
+    };
+    crabby_agent_types::is_sensitive_file_name(&stripped)
+        || crabby_agent_types::is_sensitive_file_name(stem)
+        || crabby_agent_types::is_sensitive_file_name(name)
+        || crabby_agent_types::is_sensitive_file_name(&folded)
+        || crabby_agent_types::is_sensitive_file_name(&folded_stem)
+        || drive_remainder.is_some_and(|rest| {
+            crabby_agent_types::is_sensitive_file_name(rest)
+                || crabby_agent_types::is_sensitive_file_name(&crate::analysis::destination_fold(
+                    rest,
+                ))
+        })
+}
+
 /// First credential-named component of `rel`, if any.
 fn sensitive_component(rel: &Path) -> Option<String> {
     rel.components().find_map(|c| {
         let name = c.as_os_str().to_string_lossy();
-        crabby_agent_types::is_sensitive_file_name(&name).then(|| name.into_owned())
+        sensitive_name(&name).then(|| name.into_owned())
     })
+}
+
+/// Bounded index list for audit detail: first 16, tail
+/// counted (the log line itself is capped in `log`).
+fn audit_indices(indices: &[usize]) -> String {
+    let shown: Vec<String> = indices.iter().take(16).map(|i| i.to_string()).collect();
+    if indices.len() > shown.len() {
+        format!(
+            "[{}; +{} more]",
+            shown.join(","),
+            indices.len() - shown.len()
+        )
+    } else {
+        format!("[{}]", shown.join(","))
+    }
+}
+
+/// Bounded operation summary for edit audit detail.
+fn audit_ops(ops: &[AgentEditOp]) -> String {
+    let shown: Vec<String> = ops
+        .iter()
+        .take(16)
+        .map(|op| match op {
+            AgentEditOp::Rename { index, new_name } => {
+                format!("rename #{index} to {new_name:?}")
+            }
+            AgentEditOp::Delete { index } => format!("delete #{index}"),
+            AgentEditOp::Add { path } => format!("add {}", path.display()),
+            AgentEditOp::Replace { index, path } => {
+                format!("replace #{index} from {}", path.display())
+            }
+        })
+        .collect();
+    if ops.len() > shown.len() {
+        format!(
+            "{}; +{} more op(s)",
+            shown.join("; "),
+            ops.len() - shown.len()
+        )
+    } else {
+        shown.join("; ")
+    }
 }
 
 impl AgentApi {
@@ -205,7 +295,6 @@ impl AgentApi {
     ) -> Self {
         Self {
             doc,
-            queue: DropQueue::new(),
             allowed_root,
             permissions,
             audit: Vec::new(),
@@ -213,18 +302,26 @@ impl AgentApi {
         }
     }
 
+    /// Host-granted permissions (read-only snapshot).
+    pub fn permissions(&self) -> AgentPermissions {
+        self.permissions
+    }
+
+    /// Display name of the opened archive.
+    pub fn display_name(&self) -> &str {
+        &self.doc.display_name
+    }
+
+    /// Number of listed entries (names need `can_read`).
+    pub fn entry_count(&self) -> usize {
+        self.doc.entries.len()
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         // Audit detail carries archive-controlled entry names:
         // strip control characters (log-line injection) and cap
         // length, marking truncation instead of hiding it.
-        let mut clean: String = detail
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .take(512)
-            .collect();
-        if detail.chars().count() > 512 {
-            clean.push_str("...[truncated]");
-        }
+        let clean = crate::sanitize_metadata_line(&detail);
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
             self.audit.remove(0);
             self.audit_dropped += 1;
@@ -260,13 +357,18 @@ impl AgentApi {
         if query.len() > 4096 {
             return Err("query too long (4096 byte cap)".into());
         }
+        let prepared = crate::PreparedQuery::new(query);
         let mut entries = Vec::new();
         let mut total_matched = 0usize;
-        for entry in &self.doc.entries {
-            if crate::entry_matches_query(entry, query) {
+        for (pos, entry) in self.doc.entries.iter().enumerate() {
+            if prepared.matches(entry) {
                 total_matched += 1;
                 if entries.len() < MAX_AGENT_LIST_ENTRIES {
-                    entries.push(entry.clone());
+                    // Re-stamp: index is doc position, never
+                    // a forged/stale public field.
+                    let mut entry = entry.clone();
+                    entry.index = pos;
+                    entries.push(entry);
                 }
             }
         }
@@ -315,6 +417,16 @@ impl AgentApi {
 
     /// Read one entry's contents (capped, audited).
     pub fn read_entry(&mut self, index: usize, now: i64) -> Result<Vec<u8>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "read_entry",
+                "refused: can_read not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the archive".into());
+        }
         if !self.permissions.can_read_content {
             self.log(
                 now,
@@ -352,6 +464,22 @@ impl AgentApi {
                 "entry is {size} bytes; agent read cap is {MAX_AGENT_ENTRY_BYTES}"
             ));
         }
+        // Credential-named entries are refused here exactly
+        // as in extract/convert/edit: a content grant must
+        // not become a secret-read verb for `.env`/`id_rsa`
+        // entries inside an otherwise benign archive.
+        if let Some(sensitive) = sensitive_component(&PathBuf::from(name.replace('\\', "/"))) {
+            self.log(
+                now,
+                "read_entry",
+                format!("refused: entry {name:?} contains sensitive name {sensitive:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "entry {name:?} contains sensitive name {sensitive:?}; denied by default"
+            ));
+        }
         match self.doc.read_entry(index) {
             Ok(bytes) => {
                 self.log(
@@ -386,6 +514,16 @@ impl AgentApi {
         max_bytes: usize,
         now: i64,
     ) -> Result<EntryPreview, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "preview",
+                "refused: can_read not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the archive".into());
+        }
         if !self.permissions.can_read_content {
             self.log(
                 now,
@@ -411,6 +549,22 @@ impl AgentApi {
                 );
                 return Err(format!(
                     "entry is {size} bytes; agent preview cap is {MAX_AGENT_ENTRY_BYTES}"
+                ));
+            }
+        }
+        if let Some(entry_name) = self.doc.entries.get(index).map(|e| e.name.clone()) {
+            if let Some(sensitive) =
+                sensitive_component(&PathBuf::from(entry_name.replace('\\', "/")))
+            {
+                self.log(
+                    now,
+                    "preview",
+                    format!("refused: entry {entry_name:?} contains sensitive name {sensitive:?}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "entry {entry_name:?} contains sensitive name {sensitive:?}; denied by default"
                 ));
             }
         }
@@ -451,16 +605,99 @@ impl AgentApi {
         } else {
             "permission denied: agent may not read".to_string()
         };
+        // A root that is not an existing directory can
+        // hold no destinations; cataloguing control as
+        // allowed there is false-ready.
+        let root_is_directory = self
+            .allowed_root
+            .as_ref()
+            .is_some_and(|root| std::fs::metadata(root).is_ok_and(|m| m.is_dir()));
         let control_reason = if !self.permissions.can_control {
             "permission denied: agent has read-only access".to_string()
         } else if self.allowed_root.is_none() {
             "permission denied: no allowed_root granted by host".to_string()
+        } else if !root_is_directory {
+            "permission denied: allowed_root is not an existing directory".to_string()
         } else if self.permissions.require_confirmation {
             "allowed with explicit confirmation, inside allowed_root".to_string()
         } else {
             "allowed inside allowed_root".to_string()
         };
-        let control_allowed = self.permissions.can_control && self.allowed_root.is_some();
+        let control_allowed = self.permissions.can_control && root_is_directory;
+        // Extract/convert/edit disclose contents: they also
+        // need can_read, in catalog and verb alike.
+        let read_control_allowed = control_allowed && self.permissions.can_read;
+        let read_control_reason = if !self.permissions.can_read {
+            "permission denied: agent may not read".to_string()
+        } else {
+            control_reason.clone()
+        };
+        // Encrypted empty directories carry no data and do
+        // not block convert/edit (model rule). Sensitive
+        // entry names block convert/edit/extract verbs, so
+        // the catalog must not call them allowed either.
+        let sensitive = self
+            .doc
+            .entries
+            .iter()
+            .any(|e| sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_some());
+        let encrypted_blocked = self.doc.entries.iter().any(|e| {
+            !e.is_dir
+                && (e.encryption.is_encrypted()
+                    || matches!(e.encryption, crate::Encryption::Unknown(_)))
+        });
+        // Link/special entries refuse whole-archive
+        // extract/convert verbs; the catalog must not call
+        // them allowed either (edit may delete them, so it
+        // is not blocked on this alone).
+        let refused_kind = self.doc.entries.iter().any(|e| e.is_refused_kind());
+        let split_probe = self.doc.probe.needs_other_volumes();
+        let convert_blocked = encrypted_blocked
+            || sensitive
+            || refused_kind
+            || split_probe
+            || self.doc.entries.is_empty()
+            || self
+                .doc
+                .entries
+                .iter()
+                .any(|e| !self.doc.entry_method_readable(e) || e.dir_carries_payload());
+        let edit_blocked = encrypted_blocked || sensitive || split_probe;
+        // Agent extract holds no password: encrypted/
+        // unknown-encryption entries block it exactly as
+        // they block convert/edit.
+        let split_fragment = self
+            .doc
+            .entries
+            .iter()
+            .any(|e| e.split && self.doc.volume_count <= 1);
+        let extract_blocked = sensitive
+            || refused_kind
+            || encrypted_blocked
+            || split_fragment
+            || split_probe
+            || self.doc.entries.is_empty();
+        // Read/preview catalog honesty: allowed only when
+        // some entry can actually be read/previewed under
+        // the facade rules (kind, size cap, encryption,
+        // sensitivity, split fragment).
+        let entry_readable = |e: &crate::EntryView| {
+            !e.is_dir
+                && !e.is_refused_kind()
+                && self.doc.entry_method_readable(e)
+                && e.size <= MAX_AGENT_ENTRY_BYTES
+                && e.encryption == crate::Encryption::No
+                && !(e.split && self.doc.volume_count <= 1)
+                && sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_none()
+        };
+        let any_readable = self.doc.entries.iter().any(entry_readable);
+        let any_previewable = self.doc.entries.iter().any(|e| {
+            entry_readable(e)
+                || (e.is_dir
+                    && !e.is_refused_kind()
+                    && !e.dir_carries_payload()
+                    && sensitive_component(&PathBuf::from(e.name.replace('\\', "/"))).is_none())
+        });
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -507,39 +744,63 @@ impl AgentApi {
             mk(
                 "read_entry",
                 "Read entry contents (capped, audited)",
-                self.permissions.can_read_content,
+                self.permissions.can_read && self.permissions.can_read_content && any_readable,
                 false,
-                if self.permissions.can_read_content {
-                    "allowed, audited".into()
-                } else {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".into()
+                } else if !self.permissions.can_read_content {
                     "permission denied: needs can_read_content".into()
+                } else if !any_readable {
+                    "permission denied: no entry is readable under the agent rules".into()
+                } else {
+                    "allowed, audited".into()
                 },
             ),
             mk(
                 "preview",
                 "Preview entry contents (bounded head, audited)",
-                self.permissions.can_read_content,
+                self.permissions.can_read
+                    && self.permissions.can_read_content
+                    && any_previewable,
                 false,
-                if self.permissions.can_read_content {
-                    "allowed, audited".into()
-                } else {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".into()
+                } else if !self.permissions.can_read_content {
                     "permission denied: needs can_read_content".into()
+                } else if !any_previewable {
+                    "permission denied: no entry is previewable under the agent rules".into()
+                } else {
+                    "allowed, audited".into()
                 },
             ),
             mk(
                 "extract",
                 "Extract entries under allowed_root (Skip/Fail)",
-                control_allowed,
+                read_control_allowed && !extract_blocked,
                 self.permissions.require_confirmation,
-                control_reason.clone(),
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
+                } else if extract_blocked {
+                    "permission denied: sensitive, encrypted/unknown-encryption, link/special, split, or empty archive refuse agent extract"
+                        .to_string()
+                } else {
+                    read_control_reason.clone()
+                },
             ),
             mk(
                 "extract_replace",
                 "Extract replacing existing files",
-                control_allowed && self.permissions.can_overwrite,
+                read_control_allowed && self.permissions.can_overwrite && !extract_blocked,
                 self.permissions.require_confirmation,
-                if !self.permissions.can_overwrite {
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".into()
+                } else if !self.permissions.can_overwrite {
                     "permission denied: replacing needs can_overwrite".into()
+                } else if extract_blocked {
+                    "permission denied: sensitive, encrypted/unknown-encryption, link/special, split, or empty archive refuse agent extract"
+                        .to_string()
+                } else if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
                 } else {
                     control_reason.clone()
                 },
@@ -554,16 +815,34 @@ impl AgentApi {
             mk(
                 "edit",
                 "Rename/delete/add/replace entries into a new archive under allowed_root (never overwrites; encrypted entries refuse)",
-                control_allowed,
+                read_control_allowed && !edit_blocked,
                 self.permissions.require_confirmation,
-                control_reason.clone(),
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
+                } else if edit_blocked {
+                    "permission denied: encrypted/unknown-encryption or sensitive entries refuse agent edit (never strips encryption)"
+                        .to_string()
+                } else {
+                    read_control_reason.clone()
+                },
             ),
             mk(
                 "convert",
                 "Convert entries to a new archive under allowed_root (never overwrites; output is not encrypted)",
-                control_allowed,
+                // The facade refuses encrypted entries outright
+                // (it holds no password and must not strip
+                // protection), so the catalog must not call
+                // convert allowed on an encrypted archive.
+                read_control_allowed && !convert_blocked,
                 self.permissions.require_confirmation,
-                control_reason,
+                if !self.permissions.can_read {
+                    "permission denied: agent may not read".to_string()
+                } else if convert_blocked {
+                    "permission denied: encrypted/unknown-encryption, sensitive, or link/special entries refuse agent convert (never strips encryption)"
+                        .to_string()
+                } else {
+                    read_control_reason
+                },
             ),
         ]
     }
@@ -575,6 +854,30 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<PathBuf, String> {
+        self.gate_dest_read(action, dest, confirmed, now, false)
+    }
+
+    fn gate_dest_read(
+        &mut self,
+        action: &str,
+        dest: &Path,
+        confirmed: bool,
+        now: i64,
+        needs_read: bool,
+    ) -> Result<PathBuf, String> {
+        // Extract/convert/edit disclose full entry contents
+        // into the root: can_control alone (write-only
+        // automation) must not read the archive out.
+        if needs_read && !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: can_read not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the archive".into());
+        }
         if !self.permissions.can_control {
             self.log(
                 now,
@@ -660,7 +963,7 @@ impl AgentApi {
         root_abs: &Path,
         src: &Path,
         now: i64,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(PathBuf, u64, usize), String> {
         let refuse = |api: &mut Self, reason: String| -> String {
             api.log(
                 now,
@@ -699,6 +1002,7 @@ impl AgentApi {
         // is refused rather than walked forever.
         const MAX_SOURCE_ENTRIES: usize = 100_000;
         let mut seen = 0usize;
+        let mut total_bytes: u64 = 0;
         let mut stack = vec![canonical.clone()];
         while let Some(path) = stack.pop() {
             seen += 1;
@@ -710,7 +1014,7 @@ impl AgentApi {
             }
             if path != canonical {
                 if let Some(name) = path.file_name().map(|n| n.to_string_lossy()) {
-                    if crabby_agent_types::is_sensitive_file_name(&name) {
+                    if sensitive_name(&name) {
                         return Err(refuse(
                             self,
                             format!(
@@ -721,10 +1025,44 @@ impl AgentApi {
                     }
                 }
             }
+            // A hardlink inside the root to a file outside it
+            // canonicalizes inside the root; its content is
+            // nevertheless outside the grant. Multiply-linked
+            // regular files are refused as sources.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_file() && meta.nlink() > 1 {
+                        return Err(refuse(
+                            self,
+                            format!(
+                                "source {} is hardlinked ({} links); content may live outside the granted root",
+                                path.display(),
+                                meta.nlink()
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => match std::fs::read_dir(&path) {
                     Ok(items) => {
                         for item in items {
+                            // Bound the stack itself: one huge
+                            // directory must hit the entry cap
+                            // before it is materialized.
+                            if seen + stack.len() > MAX_SOURCE_ENTRIES {
+                                return Err(refuse(
+                                    self,
+                                    format!("source tree exceeds {MAX_SOURCE_ENTRIES} entries"),
+                                ));
+                            }
                             match item {
                                 Ok(item) => stack.push(item.path()),
                                 Err(e) => {
@@ -744,7 +1082,7 @@ impl AgentApi {
                 Err(e) => return Err(refuse(self, format!("cannot stat {}: {e}", path.display()))),
             }
         }
-        Ok(canonical)
+        Ok((canonical, total_bytes, seen))
     }
 
     /// Extract `indices` (or all when `None`) under `dest`,
@@ -763,7 +1101,7 @@ impl AgentApi {
         } else {
             "extract"
         };
-        let dest = self.gate_dest(action, dest, confirmed, now)?;
+        let dest = self.gate_dest_read(action, dest, confirmed, now, true)?;
         if overwrite == Overwrite::Replace && !self.permissions.can_overwrite {
             self.log(
                 now,
@@ -784,6 +1122,16 @@ impl AgentApi {
             );
             return Err("too many entry indices".into());
         }
+        if indices.is_some_and(|idxs| idxs.is_empty()) {
+            self.log(
+                now,
+                action,
+                "refused: empty selection".into(),
+                false,
+                "no state changed",
+            );
+            return Err("empty extract selection".into());
+        }
         // Entry names are agent/archive-controlled: extracting
         // `.ssh/authorized_keys` or `.env` under a benign dest
         // plants a credential the dest check cannot see.
@@ -791,6 +1139,16 @@ impl AgentApi {
             Some(idxs) => idxs.to_vec(),
             None => (0..self.doc.entries.len()).collect(),
         };
+        if selected.is_empty() {
+            self.log(
+                now,
+                action,
+                "refused: empty selection".into(),
+                false,
+                "no state changed",
+            );
+            return Err("empty extract selection".into());
+        }
         for idx in &selected {
             if let Some(entry_name) = self.doc.entries.get(*idx).map(|e| e.name.clone()) {
                 let rel = PathBuf::from(entry_name.replace('\\', "/"));
@@ -822,7 +1180,7 @@ impl AgentApi {
                     now,
                     action,
                     format!(
-                        "{} files ({} bytes) to {}, {} skipped, {} modification times restored{}",
+                        "{} files ({} bytes) to {}, {} skipped, {} modification times restored{}; indices {}, confirmed={confirmed}",
                         report.written.len(),
                         report.bytes_written,
                         dest.display(),
@@ -831,7 +1189,8 @@ impl AgentApi {
                         report
                             .mtime_warning_summary()
                             .map(|w| format!("; {w}"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        audit_indices(&selected)
                     ),
                     true,
                     "delete the extracted files to undo; replaced files cannot be restored",
@@ -875,20 +1234,157 @@ impl AgentApi {
                 .expect("gate_dest required a root"),
         );
         let mut confined = Vec::with_capacity(paths.len());
+        // Cumulative across sources, like agent edit: the
+        // per-source walk cap alone let 1000 trees each
+        // walk 100k entries before expand judged the total.
+        let mut cumulative_bytes: u64 = 0;
+        let mut cumulative_items: usize = 0;
         for src in paths {
-            confined.push(self.gate_source("create_archive", &root_abs, src, now)?);
+            let (path, src_bytes, src_items) =
+                self.gate_source("create_archive", &root_abs, src, now)?;
+            cumulative_bytes = cumulative_bytes.saturating_add(src_bytes);
+            cumulative_items = cumulative_items.saturating_add(src_items);
+            if cumulative_bytes > crate::MAX_CREATE_BYTES
+                || cumulative_items > crate::MAX_CREATE_ITEMS
+            {
+                let reason = format!(
+                    "cumulative create sources exceed the create cap ({} bytes, {} items)",
+                    cumulative_bytes, cumulative_items
+                );
+                self.log(
+                    now,
+                    "create_archive",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+            confined.push(path);
+        }
+        // Ancestor + descendant sources duplicate the
+        // subtree under two names silently; all-or-nothing
+        // means refusing the overlap by name.
+        for (i, a) in confined.iter().enumerate() {
+            for b in &confined[i + 1..] {
+                if a.starts_with(b) || b.starts_with(a) {
+                    let reason = format!(
+                        "overlapping source paths {} and {} (one is an ancestor of the other)",
+                        a.display(),
+                        b.display()
+                    );
+                    self.log(
+                        now,
+                        "create_archive",
+                        format!("refused: {reason}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(reason);
+                }
+            }
+        }
+        // No silent drops through this facade: a duplicate
+        // source, a duplicate-basename source the queue marks
+        // Duplicate, or a symlink/special descendant expansion
+        // would skip must refuse the whole create, not report
+        // success for a partial archive. (The GUI shows queue
+        // states and warnings; an agent caller sees only the
+        // result, so the result must be all-or-nothing.)
+        {
+            let mut unique = std::collections::HashSet::new();
+            if confined.iter().any(|path| !unique.insert(path.clone())) {
+                self.log(
+                    now,
+                    "create_archive",
+                    "refused: duplicate source path".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err("duplicate source path".into());
+            }
         }
         let mut queue = DropQueue::new();
         queue.add_paths(&confined);
-        match queue.create_file(spec, &out) {
+        if let Some(item) = queue
+            .items
+            .iter()
+            .find(|item| item.state != crate::QueueState::Ready)
+        {
+            let reason = format!(
+                "source {} is not archivable as-is ({:?}); refusing to drop it silently",
+                item.path.display(),
+                item.state
+            );
+            self.log(
+                now,
+                "create_archive",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let expanded = queue.expand().map_err(|e| e.to_string());
+        let (items, warnings) = match expanded {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.log(
+                    now,
+                    "create_archive",
+                    format!("{}: {e}", out.display()),
+                    false,
+                    "no file written (existing files are never overwritten)",
+                );
+                return Err(e);
+            }
+        };
+        if !warnings.is_empty() {
+            let reason = format!(
+                "expansion would skip entries ({}); refusing to drop them silently",
+                warnings.join("; ")
+            );
+            self.log(
+                now,
+                "create_archive",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let write_result = (|| -> Result<u64, String> {
+            let bytes = crate::create_archive(spec, &items).map_err(|e| e.to_string())?;
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&out);
+                return Err(e.to_string());
+            }
+            Ok(bytes.len() as u64)
+        })();
+        match write_result.map(|bytes| (bytes, warnings)) {
             Ok((bytes, warnings)) => {
                 self.log(
                     now,
                     "create_archive",
                     format!(
-                        "wrote {} ({bytes} bytes, {} warnings)",
+                        "wrote {} ({bytes} bytes, {} warnings) as {} from {} source(s) [{}], confirmed={confirmed}",
                         out.display(),
-                        warnings.len()
+                        warnings.len(),
+                        spec.format.label(),
+                        confined.len(),
+                        confined
+                            .iter()
+                            .take(16)
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                     true,
                     "delete the created archive to undo",
@@ -924,7 +1420,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<ConvertReport, String> {
-        let out = self.gate_dest("convert", out, confirmed, now)?;
+        let out = self.gate_dest_read("convert", out, confirmed, now, true)?;
         if indices.is_some_and(|idxs| idxs.len() > crate::MAX_LISTED_ENTRIES) {
             self.log(
                 now,
@@ -939,13 +1435,36 @@ impl AgentApi {
             Some(idxs) => idxs.to_vec(),
             None => (0..self.doc.entries.len()).collect(),
         };
+        if selected.is_empty() {
+            self.log(
+                now,
+                "convert",
+                "refused: empty selection".into(),
+                false,
+                "no state changed",
+            );
+            return Err("empty convert selection".into());
+        }
         for idx in &selected {
-            if let Some((entry_name, encrypted)) = self
-                .doc
-                .entries
-                .get(*idx)
-                .map(|e| (e.name.clone(), e.encryption.is_encrypted()))
-            {
+            if let Some((entry_name, encrypted, unknown)) = self.doc.entries.get(*idx).map(|e| {
+                (
+                    e.name.clone(),
+                    e.encryption.is_encrypted() && !e.is_dir,
+                    matches!(e.encryption, crate::Encryption::Unknown(_)) && !e.is_dir,
+                )
+            }) {
+                if unknown {
+                    self.log(
+                        now,
+                        "convert",
+                        format!("refused: entry {entry_name:?} encryption state unknown"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!(
+                        "entry {entry_name:?} encryption state unknown; refusing to convert as plain"
+                    ));
+                }
                 let rel = PathBuf::from(entry_name.replace('\\', "/"));
                 if let Some(name) = sensitive_component(&rel) {
                     self.log(
@@ -987,10 +1506,12 @@ impl AgentApi {
                     now,
                     "convert",
                     format!(
-                        "wrote {} ({} bytes, {} entries verified by reopening)",
+                        "wrote {} ({} bytes, {} entries verified by reopening) as {}; indices {}, confirmed={confirmed}",
                         out.display(),
                         report.bytes_out,
-                        report.verified_entries
+                        report.verified_entries,
+                        spec.format.label(),
+                        audit_indices(&selected)
                     ),
                     true,
                     "delete the converted archive to undo",
@@ -1029,7 +1550,7 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<EditReport, String> {
-        let out = self.gate_dest("edit", out, confirmed, now)?;
+        let out = self.gate_dest_read("edit", out, confirmed, now, true)?;
         if ops.is_empty() || ops.len() > 1000 {
             self.log(
                 now,
@@ -1053,14 +1574,14 @@ impl AgentApi {
                 if let Some(entry) = self.doc.entries.get(*index) {
                     deleted.insert(*index);
                     if entry.is_dir {
-                        let prefix = if entry.name.ends_with('/') {
-                            entry.name.clone()
-                        } else {
-                            format!("{}/", entry.name)
-                        };
-                        for other in &self.doc.entries {
-                            if other.name.starts_with(&prefix) {
-                                deleted.insert(other.index);
+                        // Same destination-fold subtree the
+                        // model edit deletes (`./docs/` and
+                        // `Docs/` both own `docs/a.txt`), so
+                        // the kept-entry refusals judge the
+                        // same set.
+                        for (other_pos, other) in self.doc.entries.iter().enumerate() {
+                            if crate::analysis::subtree_suffix(&entry.name, &other.name).is_some() {
+                                deleted.insert(other_pos);
                             }
                         }
                     }
@@ -1069,14 +1590,38 @@ impl AgentApi {
         }
         // Snapshot the kept-entry facts first: the refusal
         // path logs through &mut self.
-        let kept: Vec<(usize, String, bool)> = self
+        let kept: Vec<(usize, String, bool, bool)> = self
             .doc
             .entries
             .iter()
-            .filter(|e| !deleted.contains(&e.index))
-            .map(|e| (e.index, e.name.clone(), e.encryption.is_encrypted()))
+            .enumerate()
+            .filter(|(pos, _)| !deleted.contains(pos))
+            .map(|(pos, e)| {
+                (
+                    pos,
+                    e.name.clone(),
+                    e.encryption.is_encrypted() && !e.is_dir,
+                    matches!(e.encryption, crate::Encryption::Unknown(_)) && !e.is_dir,
+                )
+            })
             .collect();
-        for (entry_index, entry_name, entry_encrypted) in &kept {
+        for (entry_index, entry_name, entry_encrypted, entry_unknown) in &kept {
+            let replaced_early = ops
+                .iter()
+                .any(|op| matches!(op, AgentEditOp::Replace { index, .. } if index == entry_index));
+            if *entry_unknown && !replaced_early {
+                self.log(
+                    now,
+                    "edit",
+                    format!("refused: entry {:?} encryption state unknown", entry_name),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "entry {:?} encryption state unknown; refusing to edit as plain",
+                    entry_name
+                ));
+            }
             let rel = PathBuf::from(entry_name.replace('\\', "/"));
             if let Some(name) = sensitive_component(&rel) {
                 self.log(
@@ -1109,10 +1654,30 @@ impl AgentApi {
         }
         // Resolve ops into model ops, confining add/replace
         // sources and checking every resulting name.
+        // Cumulative caps across ops: each expansion used
+        // to get a fresh 512 MiB / 100k budget, so 1000 ops
+        // could materialize far past the edit cap before
+        // the plan judged the total.
+        let mut cumulative_bytes: u64 = 0;
+        let mut cumulative_items: usize = 0;
         let mut model_ops: Vec<EditOp> = Vec::new();
         for op in ops {
             match op {
                 AgentEditOp::Rename { index, new_name } => {
+                    if new_name.len() > 4096 {
+                        let reason = format!(
+                            "rename target is {} bytes, over the 4096-byte cap",
+                            new_name.len()
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let rel = PathBuf::from(new_name.replace('\\', "/"));
                     if let Some(name) = sensitive_component(&rel) {
                         self.log(
@@ -1133,28 +1698,155 @@ impl AgentApi {
                 }
                 AgentEditOp::Delete { index } => model_ops.push(EditOp::Delete { index: *index }),
                 AgentEditOp::Add { path } => {
-                    let confined = self.gate_source("edit", &root_abs, path, now)?;
+                    let (confined, src_bytes, src_items) =
+                        self.gate_source("edit", &root_abs, path, now)?;
+                    cumulative_bytes = cumulative_bytes.saturating_add(src_bytes);
+                    cumulative_items = cumulative_items.saturating_add(src_items);
+                    if cumulative_bytes > crate::MAX_CREATE_BYTES
+                        || cumulative_items > crate::MAX_CREATE_ITEMS
+                    {
+                        let reason = format!(
+                            "cumulative add/replace sources exceed the edit cap ({} bytes, {} items)",
+                            cumulative_bytes, cumulative_items
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let mut queue = DropQueue::new();
                     queue.add_paths(std::slice::from_ref(&confined));
-                    let (items, _warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let (items, warnings) = match queue.expand() {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let reason = e.to_string();
+                            self.log(
+                                now,
+                                "edit",
+                                format!("refused: {reason}"),
+                                false,
+                                "no state changed",
+                            );
+                            return Err(reason);
+                        }
+                    };
+                    if !warnings.is_empty() {
+                        // Same all-or-nothing rule as agent
+                        // create: skipped symlink/special
+                        // descendants refuse the edit.
+                        let reason = format!(
+                            "add source {} would skip entries ({}); refusing to drop them silently",
+                            path.display(),
+                            warnings.join("; ")
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     if items.is_empty() {
-                        return Err(format!("nothing to add from {}", path.display()));
+                        let reason = format!("nothing to add from {}", path.display());
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
                     }
                     for item in items {
                         model_ops.push(EditOp::Add(item));
                     }
                 }
                 AgentEditOp::Replace { index, path } => {
-                    let confined = self.gate_source("edit", &root_abs, path, now)?;
+                    let (confined, src_bytes, src_items) =
+                        self.gate_source("edit", &root_abs, path, now)?;
+                    cumulative_bytes = cumulative_bytes.saturating_add(src_bytes);
+                    cumulative_items = cumulative_items.saturating_add(src_items);
+                    if cumulative_bytes > crate::MAX_CREATE_BYTES
+                        || cumulative_items > crate::MAX_CREATE_ITEMS
+                    {
+                        let reason = format!(
+                            "cumulative add/replace sources exceed the edit cap ({} bytes, {} items)",
+                            cumulative_bytes, cumulative_items
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let mut queue = DropQueue::new();
                     queue.add_paths(std::slice::from_ref(&confined));
-                    let (items, _warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let (items, warnings) = match queue.expand() {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let reason = e.to_string();
+                            self.log(
+                                now,
+                                "edit",
+                                format!("refused: {reason}"),
+                                false,
+                                "no state changed",
+                            );
+                            return Err(reason);
+                        }
+                    };
+                    if !warnings.is_empty() {
+                        let reason = format!(
+                            "replace source {} would skip entries ({}); refusing to drop them silently",
+                            path.display(),
+                            warnings.join("; ")
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
+                    // Exactly one file item: a folder holding
+                    // one file plus subfolders would silently
+                    // drop the subfolders through this
+                    // all-or-nothing facade.
+                    if items.len() != 1 || items[0].is_dir {
+                        let reason =
+                            format!("replace source {} must be exactly one file", path.display());
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let files: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
                     if files.len() != 1 {
-                        return Err(format!(
-                            "replace source {} must be exactly one file",
-                            path.display()
-                        ));
+                        let reason =
+                            format!("replace source {} must be exactly one file", path.display());
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
                     }
                     let item = files.into_iter().next().unwrap();
                     model_ops.push(EditOp::Replace {
@@ -1171,9 +1863,11 @@ impl AgentApi {
                     now,
                     "edit",
                     format!(
-                        "wrote {} ({} bytes, {} entries verified by reopening; {} renamed, {} deleted, {} added, {} replaced)",
+                        "wrote {} ({} bytes, {} entries verified by reopening; {} renamed, {} deleted, {} added, {} replaced) as {}; ops: {}; confirmed={confirmed}",
                         out.display(), report.bytes_out, report.verified_entries,
-                        report.renamed, report.deleted, report.added, report.replaced
+                        report.renamed, report.deleted, report.added, report.replaced,
+                        spec.format.label(),
+                        audit_ops(ops)
                     ),
                     true,
                     "delete the edited archive to undo; the source archive is untouched",

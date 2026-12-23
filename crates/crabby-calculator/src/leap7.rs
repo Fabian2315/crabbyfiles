@@ -85,16 +85,21 @@ impl Quaternion {
         if !fin(angle_rad) || !axis.iter().all(|v| fin(*v)) {
             return None;
         }
-        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-        if n == 0.0 || !fin(n) {
+        // Scale the axis first: its squared norm over/
+        // underflows at 1e200 / 1e-200 though the unit axis
+        // is perfectly representable.
+        let scale = axis.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 {
             return None;
         }
+        let unit = [axis[0] / scale, axis[1] / scale, axis[2] / scale];
+        let n = (unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2]).sqrt();
         let s = (angle_rad / 2.0).sin() / n;
         Self::new(
             (angle_rad / 2.0).cos(),
-            axis[0] * s,
-            axis[1] * s,
-            axis[2] * s,
+            unit[0] * s,
+            unit[1] * s,
+            unit[2] * s,
         )
     }
 
@@ -185,24 +190,62 @@ impl Quaternion {
     }
 
     pub fn norm(self) -> f64 {
-        self.norm_sq().sqrt()
+        // Scaled: norm_sq over/underflows at extreme scale
+        // though the norm itself is representable.
+        let scale = [self.w, self.x, self.y, self.z]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || !fin(scale) {
+            return scale;
+        }
+        scale
+            * ((self.w / scale).powi(2)
+                + (self.x / scale).powi(2)
+                + (self.y / scale).powi(2)
+                + (self.z / scale).powi(2))
+            .sqrt()
     }
 
     pub fn normalized(self) -> Option<Self> {
-        let n = self.norm();
-        if n == 0.0 || !fin(n) {
+        let scale = [self.w, self.x, self.y, self.z]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || !fin(scale) {
             return None;
         }
-        self.scale(1.0 / n)
+        let unit = Self {
+            w: self.w / scale,
+            x: self.x / scale,
+            y: self.y / scale,
+            z: self.z / scale,
+        };
+        let n = unit.norm();
+        unit.scale(1.0 / n)
     }
 
     /// Multiplicative inverse `conj(q) / |q|²`.
     pub fn inverse(self) -> Option<Self> {
-        let ns = self.norm_sq();
-        if ns == 0.0 || !fin(ns) {
+        // conj(unit) / |q|, formed without |q|^2 (which
+        // over/underflows at extreme scale).
+        let scale = [self.w, self.x, self.y, self.z]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || !fin(scale) {
             return None;
         }
-        self.conjugate().scale(1.0 / ns)
+        let unit = Self {
+            w: self.w / scale,
+            x: self.x / scale,
+            y: self.y / scale,
+            z: self.z / scale,
+        };
+        let n = unit.norm();
+        // conj(q)/|q|^2 = conj(unit) / (scale * n^2); divide
+        // stepwise so no intermediate over/underflows.
+        unit.conjugate()
+            .scale(1.0 / n)?
+            .scale(1.0 / n)?
+            .scale(1.0 / scale)
     }
 
     pub fn dot(self, o: Self) -> f64 {
@@ -347,17 +390,20 @@ impl Quaternion {
     /// Integrate a constant body-frame angular velocity
     /// (rad/s) for `dt` seconds: `q' = q ⊗ Δq(ω·dt)`.
     pub fn integrate_angular_velocity(self, omega: [f64; 3], dt: f64) -> Option<Self> {
-        if !fin(dt) {
+        if !fin(dt) || !omega.iter().all(|v| fin(*v)) {
             return None;
         }
-        let speed = (omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]).sqrt();
-        if !fin(speed) {
-            return None;
-        }
-        if speed == 0.0 || dt == 0.0 {
+        // Scale before squaring: |omega|^2 underflowed for a
+        // tiny omega over a huge dt (a 1-radian rotation read
+        // as identity) and overflowed for the mirror case.
+        let scale = omega.iter().fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 || dt == 0.0 {
             return self.normalized();
         }
-        let dq = Self::from_axis_angle(omega, speed * dt)?;
+        let unit = [omega[0] / scale, omega[1] / scale, omega[2] / scale];
+        let speed_unit = (unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2]).sqrt();
+        let angle = scale * dt * speed_unit;
+        let dq = Self::from_axis_angle(omega, angle)?;
         self.normalized()?.mul(dq).normalized()
     }
 
@@ -436,9 +482,13 @@ impl Dual {
         if o.v == 0.0 {
             return None;
         }
+        // Quotient-rule form without o.v^2, which overflows
+        // (silently zeroing the derivative) at 1e200 and
+        // underflows to a refusal at 1e-200.
+        let v = self.v / o.v;
         Self {
-            v: self.v / o.v,
-            d: (self.d * o.v - self.v * o.d) / (o.v * o.v),
+            v,
+            d: (self.d - v * o.d) / o.v,
         }
         .ok()
     }
@@ -461,8 +511,15 @@ impl Dual {
             return None;
         }
         let v = self.v.powi(n);
+        // Direct v^(n-1): the v^n / v form was 0/0 at v = 0
+        // (refusing even x^1 there) and lost the derivative
+        // when v^n underflowed but v^(n-1) did not. Only
+        // n = i32::MIN needs the quotient form, since n - 1
+        // would overflow.
         let d = if n == 0 {
             0.0
+        } else if n == i32::MIN {
+            n as f64 * (v / self.v) * self.d
         } else {
             n as f64 * self.v.powi(n - 1) * self.d
         };
@@ -535,7 +592,8 @@ impl Dual {
         }
         Self {
             v: self.v.log10(),
-            d: self.d / (self.v * std::f64::consts::LN_10),
+            // (d/v)/ln10: v * ln10 overflowed at v = 1e308.
+            d: self.d / self.v / std::f64::consts::LN_10,
         }
         .ok()
     }
@@ -605,21 +663,36 @@ impl Dual {
     }
 
     pub fn atan(self) -> Option<Self> {
+        // d/(1+v^2) overflowed the denominator at |v| =
+        // 1e200, zeroing a representable derivative; divide
+        // through by v^2 there instead.
+        let d = if self.v.abs() <= 1.0 {
+            self.d / (1.0 + self.v * self.v)
+        } else {
+            ((self.d / self.v) / self.v) / (1.0 + 1.0 / (self.v * self.v))
+        };
         Self {
             v: self.v.atan(),
-            d: self.d / (1.0 + self.v * self.v),
+            d,
         }
         .ok()
     }
 
     pub fn atan2(self, x: Self) -> Option<Self> {
-        let denom = self.v * self.v + x.v * x.v;
-        if denom == 0.0 {
+        // Scale by the larger magnitude first: y^2 + x^2
+        // underflowed at 1e-200 (refusing a representable
+        // derivative) and overflowed at 1e200 (zeroing it).
+        // With ys = y/m, xs = x/m the derivative is
+        // ((xs*y' - ys*x') / (ys^2 + xs^2)) / m.
+        let m = self.v.abs().max(x.v.abs());
+        if m == 0.0 {
             return None;
         }
+        let (ys, xs) = (self.v / m, x.v / m);
+        let denom = ys * ys + xs * xs;
         Self {
             v: self.v.atan2(x.v),
-            d: (x.v * self.d - self.v * x.d) / denom,
+            d: ((xs * self.d - ys * x.d) / denom) / m,
         }
         .ok()
     }
@@ -669,7 +742,9 @@ impl Dual {
 /// Value and exact derivative of `f` at `x` by dual seeding.
 pub fn derivative_of<F: Fn(Dual) -> Option<Dual>>(f: F, x: f64) -> Option<(f64, f64)> {
     let y = f(Dual::variable(x)?)?;
-    Some((y.v, y.d))
+    // Same finite-result invariant as gradient_of: a closure
+    // can construct a Dual with non-finite fields directly.
+    (fin(y.v) && fin(y.d)).then_some((y.v, y.d))
 }
 
 /// Gradient of a scalar function of up to
@@ -775,6 +850,15 @@ pub fn mod_pow(base: u64, mut exp: u64, m: u64) -> Option<u64> {
         exp >>= 1;
     }
     Some(result as u64)
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 fn gcd_i128(a: i128, b: i128) -> i128 {
@@ -1087,7 +1171,12 @@ pub fn frobenius_number(a: u64, b: u64) -> Option<i128> {
     if a == 0 || b == 0 || gcd_i128(a as i128, b as i128) != 1 {
         return None;
     }
-    Some(a as i128 * b as i128 - a as i128 - b as i128)
+    // Checked: a*b overflows i128 for coprime u64 extremes
+    // (panic in debug, wrapped negative in release).
+    (a as i128)
+        .checked_mul(b as i128)?
+        .checked_sub(a as i128)?
+        .checked_sub(b as i128)
 }
 
 fn valid_denominations(denoms: &[u64]) -> Option<Vec<u64>> {
@@ -1180,10 +1269,29 @@ pub fn coin_system_is_canonical(denoms: &[u64]) -> Option<bool> {
     if bound > MAX_COIN_AMOUNT {
         return None;
     }
+    // One DP table for every amount, not optimal_change
+    // recomputed per amount (quadratic: ~6e10 cells at the
+    // bound cap), and greedy counted by division.
+    let bound = bound as usize;
+    const INF: u32 = u32::MAX;
+    let mut optimal = vec![INF; bound + 1];
+    optimal[0] = 0;
     for amount in 1..=bound {
-        let greedy = greedy_change(&denoms, amount)?.len();
-        let optimal = optimal_change(&denoms, amount)?.0;
-        if greedy != optimal {
+        for &d in &denoms {
+            let d = d as usize;
+            if d <= amount && optimal[amount - d] != INF {
+                optimal[amount] = optimal[amount].min(optimal[amount - d] + 1);
+            }
+        }
+    }
+    for amount in 1..=bound {
+        let mut rest = amount as u64;
+        let mut greedy = 0u64;
+        for &d in denoms.iter().rev() {
+            greedy += rest / d;
+            rest %= d;
+        }
+        if greedy != optimal[amount] as u64 {
             return Some(false);
         }
     }
@@ -1357,18 +1465,43 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     {
         return None;
     }
+    // Equilibrate before the tableau: the absolute pivot eps
+    // below read a 1e-12 constraint coefficient as no
+    // constraint (false Unbounded) and a 1e-12 objective as
+    // zero (false Optimal at x = 0). Scaling each row by
+    // its largest |a_ij| and the objective by max |c| does
+    // not change x; objective/shadow prices are unscaled at
+    // the end (shadow_i scales by c_scale / row_scale_i).
+    let c_scale = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let c_scale = if c_scale > 0.0 { c_scale } else { 1.0 };
+    let row_scale: Vec<f64> = a
+        .iter()
+        .map(|row| {
+            let s = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if s > 0.0 {
+                s
+            } else {
+                1.0
+            }
+        })
+        .collect();
     // Tableau rows: m constraint rows + 1 objective row.
     // Columns: n vars + m slacks + RHS.
     let cols = n + m + 1;
     let rhs = cols - 1;
     let mut t = vec![vec![0.0f64; cols]; m + 1];
     for i in 0..m {
-        t[i][..n].copy_from_slice(&a[i]);
+        for j in 0..n {
+            t[i][j] = a[i][j] / row_scale[i];
+        }
         t[i][n + i] = 1.0;
-        t[i][rhs] = b[i];
+        t[i][rhs] = b[i] / row_scale[i];
+        if !fin(t[i][rhs]) {
+            return None;
+        }
     }
     for j in 0..n {
-        t[m][j] = -c[j];
+        t[m][j] = -c[j] / c_scale;
     }
     // basis[i] = column index basic in row i.
     let mut basis: Vec<usize> = (0..m).map(|i| n + i).collect();
@@ -1441,10 +1574,10 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
     }
     let objective: f64 = c.iter().zip(&x).map(|(cj, xj)| cj * xj).sum();
     // Shadow prices are the objective-row entries under the
-    // slack columns at optimality.
+    // slack columns at optimality, unscaled (see above).
     let shadow_prices: Vec<f64> = (0..m)
         .map(|i| {
-            let v = t[m][n + i];
+            let v = t[m][n + i] * (c_scale / row_scale[i]);
             if v.abs() < 1e-12 {
                 0.0
             } else {
@@ -1452,7 +1585,13 @@ pub fn simplex_max(c: &[f64], a: &[Vec<f64>], b: &[f64]) -> Option<LpSolution> {
             }
         })
         .collect();
-    if !fin(objective) || !x.iter().all(|v| fin(*v)) {
+    // Every field finite: a shadow price past f64 range used
+    // to ride along as inf inside an Optimal solution.
+    if !fin(objective)
+        || !x.iter().all(|v| fin(*v))
+        || !slack.iter().all(|v| fin(*v))
+        || !shadow_prices.iter().all(|v| fin(*v))
+    {
         return None;
     }
     Some(LpSolution {
@@ -1490,28 +1629,48 @@ impl TriangularFuzzy {
         Self::new(v, v, v)
     }
 
+    fn valid(self) -> bool {
+        [self.a, self.b, self.c].iter().all(|v| fin(*v)) && self.a <= self.b && self.b <= self.c
+    }
+
     pub fn membership(self, x: f64) -> f64 {
-        if !fin(x) || x < self.a || x > self.c {
+        // Public fields: a forged NaN/inverted triangle
+        // must not certify membership.
+        if !self.valid() || !fin(x) || x < self.a || x > self.c {
             return 0.0;
         }
         if x == self.b {
             return 1.0;
         }
+        // Scale by the largest magnitude before
+        // subtracting: b - a overflows for opposite-signed
+        // extremes, and halving flushed subnormal endpoints
+        // to zero (membership read 0/0 = NaN).
+        let m = x
+            .abs()
+            .max(self.a.abs())
+            .max(self.b.abs())
+            .max(self.c.abs());
+        if m == 0.0 {
+            return 1.0;
+        }
         if x < self.b {
-            (x - self.a) / (self.b - self.a)
+            (x / m - self.a / m) / (self.b / m - self.a / m)
         } else {
-            (self.c - x) / (self.c - self.b)
+            (self.c / m - x / m) / (self.c / m - self.b / m)
         }
     }
 
     /// α-cut interval `[lo, hi]` for `α ∈ [0, 1]`.
     pub fn alpha_cut(self, alpha: f64) -> Option<(f64, f64)> {
-        if !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
+        if !self.valid() || !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
             return None;
         }
+        // Lerp form: a + alpha*(b - a) overflows when b - a
+        // does, returning an infinite endpoint.
         Some((
-            self.a + alpha * (self.b - self.a),
-            self.c - alpha * (self.c - self.b),
+            self.a * (1.0 - alpha) + self.b * alpha,
+            self.c * (1.0 - alpha) + self.b * alpha,
         ))
     }
 
@@ -1566,7 +1725,9 @@ impl TriangularFuzzy {
     /// Centroid (centre-of-gravity) defuzzification,
     /// `(a + b + c) / 3` for a triangle.
     pub fn centroid(self) -> f64 {
-        (self.a + self.b + self.c) / 3.0
+        // Divide first: a + b + c overflows for a crisp
+        // 1e308 triangle whose centroid is 1e308.
+        self.a / 3.0 + self.b / 3.0 + self.c / 3.0
     }
 
     /// Mean-of-maxima defuzzification (the core point).
@@ -1576,7 +1737,7 @@ impl TriangularFuzzy {
 
     /// Graded-mean integration value `(a + 4b + c) / 6`.
     pub fn graded_mean(self) -> f64 {
-        (self.a + 4.0 * self.b + self.c) / 6.0
+        self.a / 6.0 + self.b / 3.0 * 2.0 + self.c / 6.0
     }
 
     pub fn support_width(self) -> f64 {
@@ -1591,11 +1752,14 @@ impl TriangularFuzzy {
         if self.b >= o.b {
             return 1.0;
         }
-        let denom = (o.b - o.a) + (self.c - self.b);
+        // Halve before differencing: endpoint differences
+        // overflow at opposite extremes and the ratio was
+        // inf/inf = NaN handed back as the answer.
+        let denom = (o.b / 2.0 - o.a / 2.0) + (self.c / 2.0 - self.b / 2.0);
         if denom <= 0.0 {
             return 0.0;
         }
-        ((self.c - o.a) / denom).clamp(0.0, 1.0)
+        ((self.c / 2.0 - o.a / 2.0) / denom).clamp(0.0, 1.0)
     }
 }
 
@@ -1618,27 +1782,44 @@ impl TrapezoidalFuzzy {
         }
     }
 
+    fn valid(self) -> bool {
+        [self.a, self.b, self.c, self.d].iter().all(|v| fin(*v))
+            && self.a <= self.b
+            && self.b <= self.c
+            && self.c <= self.d
+    }
+
     pub fn membership(self, x: f64) -> f64 {
-        if !fin(x) || x < self.a || x > self.d {
+        if !self.valid() || !fin(x) || x < self.a || x > self.d {
             return 0.0;
         }
         if (self.b..=self.c).contains(&x) {
             return 1.0;
         }
+        // Scaled ratio, as in TriangularFuzzy::membership.
+        let m = x
+            .abs()
+            .max(self.a.abs())
+            .max(self.b.abs())
+            .max(self.c.abs())
+            .max(self.d.abs());
+        if m == 0.0 {
+            return 1.0;
+        }
         if x < self.b {
-            (x - self.a) / (self.b - self.a)
+            (x / m - self.a / m) / (self.b / m - self.a / m)
         } else {
-            (self.d - x) / (self.d - self.c)
+            (self.d / m - x / m) / (self.d / m - self.c / m)
         }
     }
 
     pub fn alpha_cut(self, alpha: f64) -> Option<(f64, f64)> {
-        if !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
+        if !self.valid() || !fin(alpha) || !(0.0..=1.0).contains(&alpha) {
             return None;
         }
         Some((
-            self.a + alpha * (self.b - self.a),
-            self.d - alpha * (self.d - self.c),
+            self.a * (1.0 - alpha) + self.b * alpha,
+            self.d * (1.0 - alpha) + self.c * alpha,
         ))
     }
 
@@ -1652,8 +1833,21 @@ impl TrapezoidalFuzzy {
 
     /// Exact centroid of the trapezoid membership polygon.
     pub fn centroid(self) -> f64 {
-        // Polygon (a,0) (b,1) (c,1) (d,0); shoelace centroid.
-        let pts = [(self.a, 0.0), (self.b, 1.0), (self.c, 1.0), (self.d, 0.0)];
+        // Polygon (a,0) (b,1) (c,1) (d,0); shoelace centroid,
+        // scaled by the largest endpoint: unscaled cross
+        // terms overflow to inf - inf = NaN at 1e308.
+        let scale = [self.a, self.b, self.c, self.d]
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        if scale == 0.0 {
+            return 0.0;
+        }
+        let pts = [
+            (self.a / scale, 0.0),
+            (self.b / scale, 1.0),
+            (self.c / scale, 1.0),
+            (self.d / scale, 0.0),
+        ];
         let mut area2 = 0.0;
         let mut cx = 0.0;
         for i in 0..4 {
@@ -1667,7 +1861,7 @@ impl TrapezoidalFuzzy {
             // Degenerate (crisp) trapezoid.
             return self.b;
         }
-        cx / (3.0 * area2)
+        cx / (3.0 * area2) * scale
     }
 }
 
@@ -1687,7 +1881,12 @@ pub fn stirling_second(n: u32, k: u32) -> Option<u128> {
     row[0] = 1;
     for i in 1..=n {
         let hi = i.min(k);
-        for j in (1..=hi).rev() {
+        // Only j that can still reach k in the remaining
+        // steps: smaller entries (huge near the diagonal,
+        // e.g. S(100, 50) while computing S(100, 99) = 4950)
+        // overflowed the whole computation.
+        let lo = k.saturating_sub(n - i).max(1);
+        for j in (lo..=hi).rev() {
             row[j as usize] = row[j as usize]
                 .checked_mul(j as u128)?
                 .checked_add(row[(j - 1) as usize])?;
@@ -1710,7 +1909,9 @@ pub fn stirling_first_unsigned(n: u32, k: u32) -> Option<u128> {
     row[0] = 1;
     for i in 1..=n {
         let hi = i.min(k);
-        for j in (1..=hi).rev() {
+        // Same near-diagonal pruning as stirling_second.
+        let lo = k.saturating_sub(n - i).max(1);
+        for j in (lo..=hi).rev() {
             row[j as usize] = row[j as usize]
                 .checked_mul((i - 1) as u128)?
                 .checked_add(row[(j - 1) as usize])?;
@@ -1750,7 +1951,19 @@ pub fn catalan_number(n: u32) -> Option<u128> {
     // stay integral: C(i) = C(i-1) * 2(2i-1) / (i+1).
     let mut c: u128 = 1;
     for i in 1..=n {
-        c = c.checked_mul(2 * (2 * i as u128 - 1))? / (i as u128 + 1);
+        // Divide out gcd factors before multiplying: the
+        // raw product overflows at n = 69 although C(69)
+        // itself fits in u128.
+        let mut num = 2 * (2 * i as u128 - 1);
+        let mut den = i as u128 + 1;
+        let g = gcd_u128(num, den);
+        num /= g;
+        den /= g;
+        let g = gcd_u128(c, den);
+        c /= g;
+        den /= g;
+        debug_assert_eq!(den, 1);
+        c = c.checked_mul(num)?;
     }
     Some(c)
 }
@@ -1804,15 +2017,21 @@ pub fn eulerian_number(n: u32, m: u32) -> Option<u128> {
     if m >= n {
         return None;
     }
+    // Symmetry A(n, m) = A(n, n-1-m), then prune the DP to
+    // columns that can still reach m: the full row's middle
+    // entries overflow around n = 35 even when the asked-for
+    // edge entry is 1.
+    let m = m.min(n - 1 - m);
     let mut row = vec![1u128]; // n = 1
     for i in 2..=n {
-        let mut next = vec![0u128; i as usize];
-        for j in 0..i as usize {
+        let hi = (i - 1).min(m) as usize;
+        let mut next = vec![0u128; hi + 1];
+        for j in 0..=hi {
             let mut v = 0u128;
             if j < row.len() {
                 v = v.checked_add((j as u128 + 1).checked_mul(row[j])?)?;
             }
-            if j > 0 {
+            if j > 0 && j - 1 < row.len() {
                 v = v.checked_add((i as u128 - j as u128).checked_mul(row[j - 1])?)?;
             }
             next[j] = v;
@@ -1844,7 +2063,10 @@ pub fn harmonic_fraction(n: u32) -> Option<(u128, u128)> {
 // ---------- String metrics ----------
 
 fn metric_chars(s: &str) -> Option<Vec<char>> {
-    let chars: Vec<char> = s.chars().collect();
+    // Collect at most cap + 1 chars: collecting the whole
+    // input first made a hostile megabyte string allocate
+    // 4 bytes per char just to be refused.
+    let chars: Vec<char> = s.chars().take(MAX_METRIC_CHARS + 1).collect();
     (chars.len() <= MAX_METRIC_CHARS).then_some(chars)
 }
 

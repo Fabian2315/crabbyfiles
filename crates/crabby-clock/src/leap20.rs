@@ -123,7 +123,18 @@ pub fn beta_from_rapidity20(rapidity: f64) -> Option<f64> {
     if !finite_in20(rapidity, -700.0, 700.0) {
         return None;
     }
-    Some(rapidity.tanh())
+    // tanh(20) rounds to exactly 1.0 in f64; a beta of
+    // exactly c is the one value every consumer refuses,
+    // so clamp to the largest representable beta below c
+    // (proof round 15).
+    Some(beta_below_c20(rapidity.tanh()))
+}
+
+/// Clamp a computed beta into the open interval (-1, 1):
+/// the largest f64 below 1 is `1 - EPSILON/2`.
+fn beta_below_c20(beta: f64) -> f64 {
+    let max = 1.0 - f64::EPSILON / 2.0;
+    beta.clamp(-max, max)
 }
 
 /// Proper time elapsed on a clock moving at `beta` while
@@ -154,7 +165,8 @@ pub fn twin_paradox20(beta: f64, distance_light_years: f64) -> Option<(f64, f64)
     }
     let gamma = lorentz_gamma20(beta)?;
     let home = 2.0 * distance_light_years / beta;
-    Some((home, home / gamma))
+    let traveller = home / gamma;
+    (home.is_finite() && traveller.is_finite()).then_some((home, traveller))
 }
 
 /// Relativistic velocity addition for collinear speeds, both
@@ -167,7 +179,9 @@ pub fn add_velocities20(beta_u: f64, beta_v: f64) -> Option<f64> {
     {
         return None;
     }
-    Some((beta_u + beta_v) / (1.0 + beta_u * beta_v))
+    // Two near-c speeds compose to a beta that rounds to
+    // exactly 1.0; keep it below c like beta_from_rapidity.
+    Some(beta_below_c20((beta_u + beta_v) / (1.0 + beta_u * beta_v)))
 }
 
 /// Relativistic longitudinal Doppler factor: observed over
@@ -211,15 +225,29 @@ pub fn rocket_after_proper20(accel_g: f64, proper_years: f64) -> Option<RocketFl
     if !positive20(accel_g, 1e6) || !finite_in20(proper_years, 0.0, 1e6) {
         return None;
     }
-    let c_over_a_years = SPEED_OF_LIGHT20 / (accel_g * STANDARD_GRAVITY20) / JULIAN_YEAR_SECS20;
-    let phi = proper_years / c_over_a_years;
+    // phi formed directly: c/a overflows for tiny accel,
+    // and inf * sinh(0) was NaN inside Some. Coordinate
+    // time and distance are proper * sinh(phi)/phi and
+    // proper * (cosh(phi)-1)/phi, finite in that limit.
+    let phi = proper_years * accel_g * STANDARD_GRAVITY20 * JULIAN_YEAR_SECS20 / SPEED_OF_LIGHT20;
     if phi > 700.0 {
+        return None;
+    }
+    let (coordinate_years, distance_ly) = if phi == 0.0 {
+        (proper_years, 0.0)
+    } else {
+        (
+            proper_years * phi.sinh() / phi,
+            proper_years * 2.0 * (0.5 * phi).sinh().powi(2) / phi,
+        )
+    };
+    if !coordinate_years.is_finite() || !distance_ly.is_finite() {
         return None;
     }
     Some(RocketFlight20 {
         proper_years,
-        coordinate_years: c_over_a_years * phi.sinh(),
-        distance_ly: c_over_a_years * (phi.cosh() - 1.0),
+        coordinate_years,
+        distance_ly,
         beta: phi.tanh(),
         gamma: phi.cosh(),
     })
@@ -234,9 +262,18 @@ pub fn rocket_to_beta20(accel_g: f64, beta: f64) -> Option<(f64, f64)> {
         return None;
     }
     let gamma = lorentz_gamma20(beta)?;
-    let c_over_a_years = SPEED_OF_LIGHT20 / (accel_g * STANDARD_GRAVITY20) / JULIAN_YEAR_SECS20;
-    let proper = c_over_a_years * beta.atanh();
-    Some((proper, c_over_a_years * (gamma - 1.0)))
+    // c/a in years at 1g, divided by accel: forming c/a
+    // first overflows for tiny accel. gamma - 1 in the
+    // factored form avoids cancellation at tiny beta.
+    let c_over_a_1g = SPEED_OF_LIGHT20 / STANDARD_GRAVITY20 / JULIAN_YEAR_SECS20;
+    let proper = c_over_a_1g * beta.atanh() / accel_g;
+    let gamma_minus_1 = gamma * gamma * beta * beta / (gamma + 1.0);
+    let distance = c_over_a_1g * gamma_minus_1 / accel_g;
+    if proper.is_finite() && distance.is_finite() {
+        Some((proper, distance))
+    } else {
+        None
+    }
 }
 
 /// Proper years for a flip-and-burn trip: accelerate at
@@ -249,18 +286,24 @@ pub fn rocket_flip_and_burn20(accel_g: f64, distance_ly: f64) -> Option<(f64, f6
     if !positive20(accel_g, 1e6) || !positive20(distance_ly, 1e15) {
         return None;
     }
-    let c_over_a_years = SPEED_OF_LIGHT20 / (accel_g * STANDARD_GRAVITY20) / JULIAN_YEAR_SECS20;
-    // Half-distance: d/2 = (c^2/a)(cosh(phi) - 1).
-    let cosh_phi = 1.0 + distance_ly / (2.0 * c_over_a_years);
-    if !cosh_phi.is_finite() {
+    // Half-distance: d/2 = (c^2/a)(cosh(phi) - 1), so with
+    // x = d * accel / (2 * c_over_a_1g), cosh(phi) = 1 + x
+    // and phi = 2 asinh(sqrt(x/2)) exactly -- the acosh
+    // form rounds cosh(phi) to 1 for tiny accel and
+    // reported a zero-time trip.
+    let c_over_a_1g = SPEED_OF_LIGHT20 / STANDARD_GRAVITY20 / JULIAN_YEAR_SECS20;
+    let x = distance_ly * accel_g / (2.0 * c_over_a_1g);
+    if !x.is_finite() {
         return None;
     }
-    let phi = cosh_phi.acosh();
-    Some((
-        2.0 * c_over_a_years * phi,
-        2.0 * c_over_a_years * phi.sinh(),
-        phi.tanh(),
-    ))
+    let phi = 2.0 * (0.5 * x).sqrt().asinh();
+    let proper = 2.0 * c_over_a_1g * phi / accel_g;
+    let coordinate = 2.0 * c_over_a_1g * phi.sinh() / accel_g;
+    if proper.is_finite() && coordinate.is_finite() {
+        Some((proper, coordinate, phi.tanh()))
+    } else {
+        None
+    }
 }
 
 /// Fractional rate of a stationary clock at Schwarzschild
@@ -285,11 +328,22 @@ pub fn schwarzschild_rate20(mu: f64, radius_m: f64) -> Option<f64> {
 /// tower on Earth (the Pound-Rebka setup) the weak-field
 /// value is about 2.45e-15.
 pub fn gravitational_redshift20(mu: f64, radius_m: f64) -> Option<f64> {
-    let rate = schwarzschild_rate20(mu, radius_m)?;
+    if !positive20(mu, 1e30) || !positive20(radius_m, 1e18) {
+        return None;
+    }
+    // Sequential division keeps the weak-field term from
+    // under/overflowing in `radius * c^2`, and
+    // z = (1 - rate)/rate = term / (rate (1 + rate))
+    // avoids the `1/rate - 1` cancellation at weak field.
+    let term = 2.0 * mu / radius_m / SPEED_OF_LIGHT20 / SPEED_OF_LIGHT20;
+    if term >= 1.0 {
+        return None;
+    }
+    let rate = (1.0 - term).sqrt();
     if rate <= 0.0 {
         return None;
     }
-    Some(1.0 / rate - 1.0)
+    Some(term / (rate * (1.0 + rate)))
 }
 
 /// Weak-field fractional rate difference between two
@@ -359,16 +413,20 @@ pub fn flown_clock_ns20(altitude_m: f64, speed_m_s: f64, eastward: bool) -> Opti
     const SURFACE_SPEED: f64 = 465.1;
     let radius = EARTH_RADIUS20 + altitude_m;
     let circumference = 2.0 * std::f64::consts::PI * radius;
-    let flight_secs = circumference / speed_m_s;
-    let flown_speed = if eastward {
-        SURFACE_SPEED + speed_m_s
-    } else {
-        SURFACE_SPEED - speed_m_s
-    };
     let c2 = SPEED_OF_LIGHT20 * SPEED_OF_LIGHT20;
-    let sr = -(flown_speed * flown_speed - SURFACE_SPEED * SURFACE_SPEED) / (2.0 * c2);
+    // SR rate difference per unit ground speed: forming
+    // flight_secs = circumference / speed first overflowed
+    // at tiny speed and 0 * inf was NaN, although the
+    // rate difference is proportional to speed and the
+    // product has a finite limit.
+    let sr_per_speed = if eastward {
+        -(2.0 * SURFACE_SPEED + speed_m_s) / (2.0 * c2)
+    } else {
+        (2.0 * SURFACE_SPEED - speed_m_s) / (2.0 * c2)
+    };
     let gr = EARTH_MU20 * (1.0 / EARTH_RADIUS20 - 1.0 / radius) / c2;
-    Some((sr + gr) * flight_secs * 1e9)
+    let total = circumference * 1e9 * (sr_per_speed + gr / speed_m_s);
+    total.is_finite().then_some(total)
 }
 
 /// Muon-style survival: fraction of particles with proper
@@ -496,7 +554,10 @@ pub fn bateman_chain20(lambdas: &[f64], initial: f64, years: f64) -> Option<Vec<
             return None;
         }
         for &other in &lambdas[..i] {
-            if (lambda - other).abs() <= 1e-15 * lambda.max(other).max(1e-300) {
+            // Near-equal lambdas cancel catastrophically in
+            // the Bateman sum (terms ~1/(lambda_i-lambda_j));
+            // refuse a wider band than exact equality.
+            if (lambda - other).abs() <= 1e-8 * lambda.max(other).max(1e-300) {
                 return None;
             }
         }
@@ -526,11 +587,18 @@ pub fn bateman_chain20(lambdas: &[f64], initial: f64, years: f64) -> Option<Vec<
         }
         // Round-off can give tiny negatives for a member that
         // has effectively not grown in yet; clamp those.
-        amounts.push(if amount < 0.0 && amount > -1e-9 * initial {
-            0.0
-        } else {
-            amount
-        });
+        if amount < -1e-9 * initial {
+            return None;
+        }
+        amounts.push(if amount < 0.0 { 0.0 } else { amount });
+    }
+    // With a stable final member mass is conserved; a sum
+    // far from the initial amount means cancellation won.
+    if lambdas.last() == Some(&0.0) {
+        let sum: f64 = amounts.iter().sum();
+        if (sum - initial).abs() > 1e-6 * initial {
+            return None;
+        }
     }
     Some(amounts)
 }
@@ -589,7 +657,9 @@ pub fn ingrowth_time20(daughter_half_life: f64, fraction: f64) -> Option<f64> {
         return None;
     }
     let lambda_d = std::f64::consts::LN_2 / daughter_half_life;
-    Some(-(1.0 - fraction).ln() / lambda_d)
+    // ln_1p form: (1 - fraction) rounds to 1 for tiny
+    // fractions and the time collapsed to 0.
+    Some(-(-fraction).ln_1p() / lambda_d)
 }
 
 /// One isochron measurement: `x` is parent/reference-isotope,
@@ -642,28 +712,51 @@ pub fn isochron_fit20(system: DecaySystem20, points: &[IsochronPoint20]) -> Opti
             return None;
         }
     }
-    let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    // Centered, weight-scaled normal equations. The raw
+    // sums cancel completely for large closely-spaced x
+    // (delta computed as exactly 0 for an exact line at
+    // x ~ 1e8) and 1/sigma^2 overflows for tiny sigma
+    // (proof round 7). Weights are scaled by the smallest
+    // sigma; slope variance rescales accordingly.
+    let sigma_min = points
+        .iter()
+        .map(|p| p.sigma_y)
+        .fold(f64::INFINITY, f64::min);
+    let (x_ref, y_ref) = (points[0].x, points[0].y);
+    let (mut sw, mut swdx, mut swdy, mut swdxdx, mut swdxdy) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for point in points {
-        let w = 1.0 / (point.sigma_y * point.sigma_y);
+        let ratio = sigma_min / point.sigma_y;
+        let w = ratio * ratio;
+        let (dx, dy) = (point.x - x_ref, point.y - y_ref);
         sw += w;
-        swx += w * point.x;
-        swy += w * point.y;
-        swxx += w * point.x * point.x;
-        swxy += w * point.x * point.y;
+        swdx += w * dx;
+        swdy += w * dy;
+        swdxdx += w * dx * dx;
+        swdxdy += w * dx * dy;
     }
-    let delta = sw * swxx - swx * swx;
-    if !(delta > 0.0) || !delta.is_finite() {
+    if !(sw > 0.0) || !sw.is_finite() {
         return None;
     }
-    let slope = (sw * swxy - swx * swy) / delta;
-    let intercept = (swxx * swy - swx * swxy) / delta;
+    let (dx_bar, dy_bar) = (swdx / sw, swdy / sw);
+    let sxx = swdxdx - sw * dx_bar * dx_bar;
+    let sxy = swdxdy - sw * dx_bar * dy_bar;
+    if !(sxx > 0.0) || !sxx.is_finite() || !sxy.is_finite() {
+        return None;
+    }
+    let slope = sxy / sxx;
+    let intercept = (y_ref + dy_bar) - slope * (x_ref + dx_bar);
     if !positive20(slope, 1e12) || !intercept.is_finite() {
         return None;
     }
-    let slope_var = sw / delta;
+    // Slope sigma without squaring first: sigma_min^2/sxx
+    // overflowed to inf for tiny x spreads although the
+    // sigma itself is representable.
+    let slope_sigma = sigma_min / sxx.sqrt();
+    let intercept_offset = dy_bar - slope * dx_bar;
     let mut chi2 = 0.0;
     for point in points {
-        let residual = (point.y - intercept - slope * point.x) / point.sigma_y;
+        let residual_y = (point.y - y_ref) - intercept_offset - slope * (point.x - x_ref);
+        let residual = residual_y / point.sigma_y;
         chi2 += residual * residual;
     }
     let dof = (points.len() - 2) as f64;
@@ -674,9 +767,12 @@ pub fn isochron_fit20(system: DecaySystem20, points: &[IsochronPoint20]) -> Opti
     let lambda = system.lambda_per_year20();
     let age = slope.ln_1p() / lambda;
     // d(age)/d(slope) = 1 / (lambda (1 + slope)).
-    let mut age_sigma = slope_var.sqrt() / (lambda * (1.0 + slope));
+    let mut age_sigma = slope_sigma / (lambda * (1.0 + slope));
     if mswd > 1.0 {
         age_sigma *= mswd.sqrt();
+    }
+    if !age.is_finite() || !age_sigma.is_finite() {
+        return None;
     }
     Some(IsochronFit20 {
         slope,
@@ -698,7 +794,8 @@ pub fn k_ar_age_years20(ar40_k40: f64) -> Option<f64> {
     }
     const LAMBDA_TOTAL: f64 = 5.543e-10;
     const LAMBDA_E: f64 = 0.581e-10;
-    Some((1.0 + (LAMBDA_TOTAL / LAMBDA_E) * ar40_k40).ln() / LAMBDA_TOTAL)
+    // ln_1p form: 1 + x rounds to 1 for tiny ratios.
+    Some(((LAMBDA_TOTAL / LAMBDA_E) * ar40_k40).ln_1p() / LAMBDA_TOTAL)
 }
 
 /// Radiogenic 40Ar/40K ratio a closed system grows in
@@ -1244,7 +1341,7 @@ pub fn kepler_eccentric_anomaly20(mean_anomaly_rad: f64, eccentricity: f64) -> O
         return None;
     }
     let m = wrap_pi20(mean_anomaly_rad);
-    if eccentricity == 0.0 {
+    if eccentricity == 0.0 || m == 0.0 {
         return Some(m);
     }
     // Newton with the standard starter; fall back to
@@ -1256,22 +1353,23 @@ pub fn kepler_eccentric_anomaly20(mean_anomaly_rad: f64, eccentricity: f64) -> O
     };
     for _ in 0..50 {
         let f = e_anom - eccentricity * e_anom.sin() - m;
-        if f.abs() < 1e-13 {
-            return Some(e_anom);
-        }
         let df = 1.0 - eccentricity * e_anom.cos();
-        e_anom -= f / df;
+        // Converge on the step, not the residual: at high
+        // eccentricity df ~ 1e-6 amplifies a 1e-13 residual
+        // into a 1e-7 error in E.
+        let step = f / df;
+        e_anom -= step;
         if !e_anom.is_finite() {
             break;
+        }
+        if step.abs() < 1e-14 {
+            return Some(e_anom);
         }
     }
     let (mut lo, mut hi) = (-std::f64::consts::PI, std::f64::consts::PI);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
         let f = mid - eccentricity * mid.sin() - m;
-        if f.abs() < 1e-14 {
-            return Some(mid);
-        }
         if f < 0.0 {
             lo = mid;
         } else {
@@ -1354,7 +1452,10 @@ pub fn orbital_period_secs20(mu: f64, semi_major_m: f64) -> Option<f64> {
     if !positive20(mu, 1e30) || !positive20(semi_major_m, 1e18) {
         return None;
     }
-    Some(2.0 * std::f64::consts::PI * (semi_major_m.powi(3) / mu).sqrt())
+    // a*sqrt(a/mu) factored to avoid a^3/mu overflowing
+    // for tiny mu (proof round 7); refuse non-finite.
+    let period = 2.0 * std::f64::consts::PI * (semi_major_m / mu.sqrt()) * semi_major_m.sqrt();
+    period.is_finite().then_some(period)
 }
 
 /// Mean motion in radians per second.
@@ -1362,7 +1463,16 @@ pub fn mean_motion20(mu: f64, semi_major_m: f64) -> Option<f64> {
     if !positive20(mu, 1e30) || !positive20(semi_major_m, 1e18) {
         return None;
     }
-    Some((mu / semi_major_m.powi(3)).sqrt())
+    // sqrt(mu/a)/a: a*sqrt(a) underflowed to 0 at tiny a
+    // (proof round 12); the ratio form also avoids mu/a^3
+    // overflow at the caps.
+    let motion = (mu / semi_major_m).sqrt() / semi_major_m;
+    if motion.is_finite() && motion > 0.0 {
+        return Some(motion);
+    }
+    // mu/a itself overflowed/underflowed: log domain.
+    let motion = (0.5 * (mu.ln() - 3.0 * semi_major_m.ln())).exp();
+    motion.is_finite().then_some(motion)
 }
 
 /// Time of flight in seconds between two true anomalies on
@@ -1403,11 +1513,14 @@ pub fn vis_viva_speed20(mu: f64, radius_m: f64, semi_major_m: f64) -> Option<f64
     {
         return None;
     }
-    let v2 = mu * (2.0 / radius_m - 1.0 / semi_major_m);
-    if v2 < 0.0 {
+    // sqrt(mu) * sqrt(term): mu * term overflowed although
+    // the speed is representable.
+    let term = 2.0 / radius_m - 1.0 / semi_major_m;
+    if term < 0.0 {
         return None;
     }
-    Some(v2.sqrt())
+    let speed = mu.sqrt() * term.sqrt();
+    speed.is_finite().then_some(speed)
 }
 
 /// Escape speed in m/s at `radius_m`: sqrt(2) times the
@@ -1416,7 +1529,8 @@ pub fn escape_speed20(mu: f64, radius_m: f64) -> Option<f64> {
     if !positive20(mu, 1e30) || !positive20(radius_m, 1e18) {
         return None;
     }
-    Some((2.0 * mu / radius_m).sqrt())
+    let speed = std::f64::consts::SQRT_2 * mu.sqrt() / radius_m.sqrt();
+    speed.is_finite().then_some(speed)
 }
 
 /// Solve the hyperbolic Kepler equation `M = e sinh H - H`
@@ -1473,7 +1587,11 @@ pub fn barker_time_secs20(mu: f64, periapsis_m: f64, true_anomaly_rad: f64) -> O
         return None;
     }
     let d = (0.5 * true_anomaly_rad).tan();
-    Some((2.0 * periapsis_m.powi(3) / mu).sqrt() * (d + d.powi(3) / 3.0))
+    // Factored so q^3/mu does not overflow (inf * 0 was
+    // NaN at nu = 0).
+    let coeff = std::f64::consts::SQRT_2 * periapsis_m.sqrt() * periapsis_m / mu.sqrt();
+    let t = coeff * (d + d.powi(3) / 3.0);
+    t.is_finite().then_some(t)
 }
 
 /// A Hohmann transfer between two circular coplanar orbits.
@@ -1510,20 +1628,28 @@ pub fn hohmann_transfer20(mu: f64, from_m: f64, to_m: f64) -> Option<HohmannTran
         return None;
     }
     let a_t = 0.5 * (from_m + to_m);
-    let tof = std::f64::consts::PI * (a_t.powi(3) / mu).sqrt();
-    let v_from_circ = (mu / from_m).sqrt();
-    let v_to_circ = (mu / to_m).sqrt();
+    // Factored forms: a_t^3/mu and mu/r overflowed for
+    // tiny mu although every result is representable.
+    let tof = std::f64::consts::PI * a_t.sqrt() * a_t / mu.sqrt();
+    let v_from_circ = mu.sqrt() / from_m.sqrt();
+    let v_to_circ = mu.sqrt() / to_m.sqrt();
     let v_depart = vis_viva_speed20(mu, from_m, a_t)?;
     let v_arrive = vis_viva_speed20(mu, to_m, a_t)?;
     let departure = (v_depart - v_from_circ).abs();
     let arrival = (v_to_circ - v_arrive).abs();
     // Target angular rate times flight time is how far the
     // target moves; it must start pi minus that ahead.
-    let target_travel = (mu / to_m.powi(3)).sqrt() * tof;
+    // pi * (a_t/to)^(3/2): the mean-motion-times-tof form
+    // was 0 * inf for tiny mu.
+    let ratio = a_t / to_m;
+    let target_travel = std::f64::consts::PI * ratio * ratio.sqrt();
     let mut phase = std::f64::consts::PI - target_travel;
     phase %= 2.0 * std::f64::consts::PI;
     if phase < 0.0 {
         phase += 2.0 * std::f64::consts::PI;
+    }
+    if !tof.is_finite() || !departure.is_finite() || !arrival.is_finite() || !phase.is_finite() {
+        return None;
     }
     Some(HohmannTransfer20 {
         semi_major_m: a_t,
@@ -1539,14 +1665,37 @@ pub fn hohmann_transfer20(mu: f64, from_m: f64, to_m: f64) -> Option<HohmannTran
 /// how often the same relative geometry recurs. Earth-Mars
 /// is about 780 days, which is why Mars windows come every
 /// 26 months.
+/// `n_a - n_b` for circular orbits, factored as
+/// `n_a (1 - (a/b)^(3/2))` through ln_1p/expm1: the direct
+/// difference of mean motions cancels almost completely
+/// for near-equal radii (28% error at 1 ulp separation).
+fn mean_motion_diff20(mu: f64, radius_a_m: f64, radius_b_m: f64) -> Option<f64> {
+    // Radii to 2e18 m here (mean_motion20 caps at 1e18):
+    // a pair straddling that cap by one ulp is exactly
+    // where the factored difference matters.
+    if !positive20(mu, 1e30) || !positive20(radius_a_m, 2e18) || !positive20(radius_b_m, 2e18) {
+        return None;
+    }
+    let n_a = mu.sqrt() / (radius_a_m * radius_a_m.sqrt());
+    if !n_a.is_finite() {
+        return None;
+    }
+    if radius_a_m == radius_b_m {
+        return Some(0.0);
+    }
+    let delta = (radius_b_m - radius_a_m) / radius_a_m;
+    let factor = -(-1.5 * delta.ln_1p()).exp_m1();
+    let diff = n_a * factor;
+    diff.is_finite().then_some(diff)
+}
+
 pub fn synodic_period_secs20(mu: f64, radius_a_m: f64, radius_b_m: f64) -> Option<f64> {
-    let n_a = mean_motion20(mu, radius_a_m)?;
-    let n_b = mean_motion20(mu, radius_b_m)?;
-    let relative = (n_a - n_b).abs();
+    let relative = mean_motion_diff20(mu, radius_a_m, radius_b_m)?.abs();
     if relative == 0.0 {
         return None;
     }
-    Some(2.0 * std::f64::consts::PI / relative)
+    let period = 2.0 * std::f64::consts::PI / relative;
+    period.is_finite().then_some(period)
 }
 
 /// Wait in seconds until the target's phase angle relative
@@ -1561,12 +1710,10 @@ pub fn phase_wait_secs20(
     current_phase_rad: f64,
     required_phase_rad: f64,
 ) -> Option<f64> {
-    let n_from = mean_motion20(mu, from_m)?;
-    let n_to = mean_motion20(mu, to_m)?;
     if !finite_in20(current_phase_rad, -1e9, 1e9) || !finite_in20(required_phase_rad, -1e9, 1e9) {
         return None;
     }
-    let rate = n_to - n_from;
+    let rate = -mean_motion_diff20(mu, from_m, to_m)?;
     if rate == 0.0 {
         return None;
     }
@@ -2320,7 +2467,7 @@ pub fn doomsday_weekday20(year: i64) -> Option<u32> {
 /// (0 = Sunday), independent of the day-count arithmetic in
 /// `time` — the two agreeing is a real cross-check.
 pub fn doomsday_weekday_of_date20(year: i64, month: u32, day: u32) -> Option<u32> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) || day == 0 || day > crate::time::days_in_month(year, month) {
         return None;
     }
     let leap = crate::time::is_leap_year(year);

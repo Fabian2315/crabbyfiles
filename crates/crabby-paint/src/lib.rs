@@ -276,6 +276,7 @@ pub mod agent;
 pub mod analyze;
 pub mod atlas;
 pub mod brush_engine;
+pub mod canonical;
 pub mod canvas;
 pub mod cmyk;
 pub mod codecs;
@@ -312,6 +313,20 @@ pub mod poisson;
 pub mod pro_tools;
 pub mod procedural;
 pub mod project;
+pub mod proof10;
+pub mod proof11;
+pub mod proof12;
+pub mod proof13;
+pub mod proof14;
+pub mod proof15;
+pub mod proof2;
+pub mod proof3;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
+pub mod proof8;
+pub mod proof9;
 pub mod pyramid;
 pub mod quantize;
 pub mod raster;
@@ -354,7 +369,7 @@ pub use imaging::{
 };
 pub use paint_ops::{
     gradient_color, gradient_fill, gradient_fill_ex, stroke_dynamic, BrushDynamics, GradientKind,
-    GradientRepeat, Stabilizer, StrokePoint, MAX_STROKE_STAMPS,
+    GradientRepeat, Stabilizer, StrokePoint, MAX_STROKE_STAMPS, MAX_STROKE_WORK,
 };
 pub use palette::{
     color_distance, extract_palette, format_hex_color, format_hex_color_argb, hsl_to_argb,
@@ -410,7 +425,7 @@ pub use analyze::{
     average_hash, canny_edges, clahe, difference_hash, equalize_histogram, hamming_distance,
     hash_similarity, laplacian_edges, perceptual_hash, plan_batch, plan_poster, plan_print,
     BatchInput, BatchItemPlan, BatchOp, BatchPlan, EdgeMap, PaperSize, PosterPlan, PrintFit,
-    PrintPlan, Similarity, MAX_BATCH_ITEMS, MAX_TEMPLATE_CHARS,
+    PrintPlan, Similarity, MAX_ANALYZE_PIXELS, MAX_BATCH_ITEMS, MAX_BATCH_OPS, MAX_TEMPLATE_CHARS,
 };
 pub use cmyk::{
     cmyk_to_argb, halftone_plate, halftone_preview, limit_total_ink, merge_channels,
@@ -424,8 +439,8 @@ pub use codecs::{
 };
 pub use effects::{
     apply_blend_if, apply_clipping_mask, apply_effects, drop_shadow, inner_shadow, outer_glow,
-    stroke_outline, BlendIf, LayerEffect, StrokePosition, MAX_EFFECT_OFFSET, MAX_EFFECT_RADIUS,
-    MAX_EFFECT_STACK,
+    stroke_outline, BlendIf, LayerEffect, StrokePosition, MAX_EFFECT_OFFSET, MAX_EFFECT_PIXELS,
+    MAX_EFFECT_RADIUS, MAX_EFFECT_STACK,
 };
 pub use filters::{
     anisotropic_diffusion, bilateral, box_kernel, convolve, convolve_separable, gaussian_kernel_1d,
@@ -461,8 +476,8 @@ pub use svg::{
 pub use atlas::{
     manifest_text, next_power_of_two, pack_sprites, parse_manifest, plan_batch_exports,
     render_atlas, sanitize_sprite_name, standard_batch_variants, AtlasPlan, BatchExportItem,
-    PlacedSprite, SpriteSpec, MAX_ATLAS_DIM, MAX_BATCH_VARIANTS, MAX_MANIFEST_BYTES, MAX_SPRITES,
-    MAX_SPRITE_NAME_CHARS,
+    PlacedSprite, SpriteSpec, MAX_ATLAS_DIM, MAX_ATLAS_PIXELS, MAX_BATCH_VARIANTS,
+    MAX_MANIFEST_BYTES, MAX_SPRITES, MAX_SPRITE_NAME_CHARS,
 };
 pub use brush_engine::{
     apply_stamps, paint_textured_stroke, plan_stroke, sanitize_preset_name, BrushPreset, Stamp,
@@ -545,6 +560,7 @@ pub use poisson::{
     alpha_matte, composite_matte, membrane_fill, seamless_clone, PoissonMode, PoissonReport,
     Trimap, MAX_POISSON_ITERATIONS, MAX_POISSON_PIXELS, MAX_POISSON_WORK,
 };
+pub use proof2::{audit_alpha, canonical_argb, canonicalize_canvas, is_canonical_argb, AlphaAudit};
 pub use tone_curve::{
     apply_channel_luts, apply_gains, estimate_white_balance, histogram_match_luts, match_histogram,
     tone_map_canvas, tone_map_rgb, transfer_color, ChannelCurves, ToneCurve, ToneMapOperator,
@@ -669,9 +685,9 @@ pub use leap18::{
     BooleanOp, Camera, ColourKey, ColourTrack, CopyMovePair, DirtyRect, Easing, ForensicReport,
     Mesh, MeshReport, MotionPath, NoiseReport, Oklab, Oklch, PerceptualReport, Polygon18,
     PolygonRegion, RenderOptions, ScalarKey, ScalarTrack, Shading, TrackLoopMode, Vec3, WhitePoint,
-    Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_FORENSIC_BLOCK,
-    MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK, MAX_MESH_FACES,
-    MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
+    Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_COPY_MOVE_WINDOWS,
+    MAX_FORENSIC_BLOCK, MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK,
+    MAX_MESH_FACES, MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
 };
 
 pub use leap19::{
@@ -700,7 +716,8 @@ pub use leap20::{
     ReactionReport, ScalarField, SdfShape, Sinogram, StereoReport, StereoSpec, MAX_CA_STEPS,
     MAX_CENSUS_RADIUS, MAX_CLUSTER_POINTS, MAX_DISPARITY, MAX_EIGEN_DIM, MAX_FACTOR_RANK,
     MAX_HIERARCHICAL_POINTS, MAX_LEAP20_PIXELS, MAX_LEAP20_WORK, MAX_MATRIX_ENTRIES,
-    MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_VOLUME_VOXELS,
+    MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_SGM_VOLUME_ENTRIES,
+    MAX_VOLUME_VOXELS,
 };
 
 pub use leap21::{

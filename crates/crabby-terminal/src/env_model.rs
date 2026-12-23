@@ -97,10 +97,15 @@ fn check_value(name: &str, value: &str) -> Result<(), EnvError> {
     // Newlines are legal in env values on POSIX; NUL never is,
     // and other C0 controls are a display/log injection risk
     // with no legitimate profile use. Tab is allowed.
-    if value
-        .chars()
-        .any(|c| (c.is_control() && c != '\t' && c != '\n') || c == '\u{7f}')
-    {
+    // Spoof-format characters (bidi overrides, tag characters,
+    // …) are the same injection in display form: a value shown
+    // in a profile editor or exported block must render as what
+    // it is (proof round 7).
+    if value.chars().any(|c| {
+        (c.is_control() && c != '\t' && c != '\n')
+            || c == '\u{7f}'
+            || crate::proof3::is_spoof_format(c)
+    }) {
         return Err(EnvError::ControlInValue {
             name: name.to_string(),
         });
@@ -108,10 +113,43 @@ fn check_value(name: &str, value: &str) -> Result<(), EnvError> {
     Ok(())
 }
 
+/// Name as stored in an [`EnvError::InvalidName`]: bounded and
+/// with control/spoof characters neutralised, so an error
+/// message can never echo hostile bytes into a log or status
+/// bar (proof round 7).
+fn error_name(name: &str) -> String {
+    name.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || crate::proof3::is_spoof_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Is this name secret-looking? Substring match on the
 /// uppercased name, the way every leak scanner does it.
 pub fn name_looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    // Whole `_`-separated segments: `KEY`, `DB_PASS` and
+    // `PGPASSWORD` (via the PASSWORD needle below) are the
+    // shapes the old `_KEY`/`KEY_` needles missed, while a
+    // segment check keeps `MONKEY`/`KEYBOARD` unredacted
+    // (proof round 7).
+    if upper.split('_').any(|segment| {
+        matches!(
+            segment,
+            "KEY" | "PASS" | "PWD" | "TOKEN" | "SECRET" | "SALT" | "DSN" | "BEARER"
+        )
+    }) {
+        return true;
+    }
+    if upper.ends_with("PASS") || upper.contains("PASS_") || upper.contains("_PASS") {
+        return true;
+    }
     [
         "TOKEN",
         "SECRET",
@@ -125,6 +163,10 @@ pub fn name_looks_secret(name: &str) -> bool {
         "SESSION",
         "COOKIE",
         "CERT",
+        "BEARER",
+        // Connection strings carry the password in the value
+        // even when the name says nothing about secrets.
+        "DATABASE_URL",
         "_KEY",
         "KEY_",
     ]
@@ -150,8 +192,40 @@ pub fn value_looks_secret(value: &str) -> bool {
         "-----BEGIN",
         "eyJ",
     ];
-    if PREFIXES.iter().any(|p| value.starts_with(p)) {
+    // Leading whitespace and prefix case are spelling, not a
+    // different value: `  ghp_…` and `SK-…` leaked past the
+    // exact-prefix check (proof round 7).
+    let trimmed = value.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(&p.to_ascii_lowercase()))
+    {
         return true;
+    }
+    // An Authorization header value pasted into a profile.
+    if lower
+        .strip_prefix("bearer ")
+        .is_some_and(|rest| rest.trim().len() >= 8)
+        || lower
+            .strip_prefix("basic ")
+            .is_some_and(|rest| rest.trim().len() >= 8)
+    {
+        return true;
+    }
+    // A URL with a password in the userinfo
+    // (`scheme://user:pass@host/…`) is a credential whatever
+    // the variable is called.
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(after_scheme);
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return true;
+            }
+        }
     }
     if value.len() < 32 || value.contains(char::is_whitespace) {
         return false;
@@ -182,13 +256,33 @@ pub fn mask_value(value: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvSet {
     // Insertion-ordered; lookup is linear but capped at 512.
     vars: Vec<(String, String)>,
     /// Names explicitly removed by an overlay layer (so a
     /// profile can *unset* an inherited variable).
     unsets: Vec<String>,
+}
+
+/// Debug shows names/counts only, never values
+/// (proof15): derived Debug printed every value,
+/// including secrets the module elsewhere masks, into
+/// any log/audit dump.
+impl std::fmt::Debug for EnvSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSet")
+            .field(
+                "vars",
+                &self
+                    .vars
+                    .iter()
+                    .map(|(k, v)| (k, mask_value(v)))
+                    .collect::<Vec<_>>(),
+            )
+            .field("unsets", &self.unsets)
+            .finish()
+    }
 }
 
 impl EnvSet {
@@ -241,26 +335,35 @@ impl EnvSet {
 
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), EnvError> {
         if !valid_env_name(name) {
-            return Err(EnvError::InvalidName(name.chars().take(64).collect()));
+            return Err(EnvError::InvalidName(error_name(name)));
         }
         check_value(name, value)?;
-        self.unsets.retain(|u| u != name);
         match self.position(name, false) {
             Some(i) => self.vars[i].1 = value.to_string(),
             None => {
                 if self.vars.len() >= MAX_ENV_VARS {
+                    // Refused before any state changes: the
+                    // old order cleared a recorded unset even
+                    // when the set itself was refused.
                     return Err(EnvError::TooManyVars);
                 }
                 self.vars.push((name.to_string(), value.to_string()));
             }
         }
+        self.unsets.retain(|u| u != name);
         Ok(())
     }
 
     /// Record an explicit removal (applied by `overlay`).
     pub fn unset(&mut self, name: &str) -> Result<(), EnvError> {
         if !valid_env_name(name) {
-            return Err(EnvError::InvalidName(name.chars().take(64).collect()));
+            return Err(EnvError::InvalidName(error_name(name)));
+        }
+        // The unset list is capped like the var list: a
+        // scripted unset loop grew it without limit (proof
+        // round 7). Refuse before mutating anything.
+        if !self.unsets.iter().any(|u| u == name) && self.unsets.len() >= MAX_ENV_VARS {
+            return Err(EnvError::TooManyVars);
         }
         self.vars.retain(|(k, _)| k != name);
         if !self.unsets.iter().any(|u| u == name) {
@@ -284,24 +387,53 @@ impl EnvSet {
                     k != name
                 }
             });
+            // Record the removal in our own unset list too:
+            // otherwise overlaying this result onto a base
+            // that still has the variable resurrects it
+            // (proof round 7). Bounded by the same cap.
+            let recorded = self.unsets.iter().any(|u| {
+                if case_insensitive {
+                    u.eq_ignore_ascii_case(name)
+                } else {
+                    u == name
+                }
+            });
+            if !recorded && self.unsets.len() < MAX_ENV_VARS {
+                self.unsets.push(name.clone());
+            }
             if self.vars.len() != before {
                 changed.push(name.clone());
             }
         }
         for (k, v) in &other.vars {
-            match self.position(k, case_insensitive) {
+            let applied = match self.position(k, case_insensitive) {
                 Some(i) => {
                     if self.vars[i].1 != *v || self.vars[i].0 != *k {
                         changed.push(k.clone());
                     }
                     self.vars[i] = (k.clone(), v.clone());
+                    true
                 }
                 None => {
                     if self.vars.len() < MAX_ENV_VARS {
                         self.vars.push((k.clone(), v.clone()));
                         changed.push(k.clone());
+                        true
+                    } else {
+                        false
                     }
                 }
+            };
+            if applied {
+                // A set in the overlay cancels an earlier
+                // recorded removal of the same name.
+                self.unsets.retain(|u| {
+                    if case_insensitive {
+                        !u.eq_ignore_ascii_case(k)
+                    } else {
+                        u != k
+                    }
+                });
             }
         }
         changed
@@ -395,8 +527,25 @@ impl EnvSet {
                 }
                 ShellDialect::Cmd => {
                     // `set "K=V"` is the only cmd form that
-                    // survives spaces/& in the value.
-                    let safe = shown.replace('"', "");
+                    // survives spaces/& in the value. It does
+                    // not survive a raw newline (second line
+                    // executes on paste) or %VAR% (cmd
+                    // expands it), and cmd has no inert
+                    // quoting for either: neutralise both
+                    // explicitly rather than emit a live
+                    // command (proof round 4).
+                    let safe: String = shown
+                        .chars()
+                        .map(|c| match c {
+                            '"' => '\'',
+                            '\n' | '\r' => ' ',
+                            // %VAR% and !VAR! (delayed
+                            // expansion) both expand inside
+                            // cmd quotes (proof 14).
+                            '%' | '!' => '_',
+                            _ => c,
+                        })
+                        .collect();
                     out.push_str(&format!("set \"{k}={safe}\"\n"));
                 }
             }
@@ -427,13 +576,23 @@ impl EnvSet {
         out
     }
 
-    /// dotenv serialisation (round-trips through `parse_dotenv`).
+    /// dotenv serialisation (round-trips through `parse_dotenv`,
+    /// including explicit unsets, written as
+    /// `# crabby-unset: NAME` comments — inert to other dotenv
+    /// readers, honoured by ours).
     pub fn to_dotenv(&self, redact_secrets: bool) -> String {
         let mut out = String::new();
+        for name in &self.unsets {
+            out.push_str(&format!("# crabby-unset: {name}\n"));
+        }
         for (k, v) in &self.vars {
             let secret = name_looks_secret(k) || value_looks_secret(v);
             if redact_secrets && secret {
-                out.push_str(&format!("{k}={}\n", mask_value(v)));
+                // Quoted: the mask contains spaces, and
+                // unquoted it was a line our own parser
+                // refuses — a redacted export was not a
+                // loadable file (proof round 7).
+                out.push_str(&format!("{k}=\"{}\"\n", mask_value(v)));
             } else if v.chars().all(|c| {
                 c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '+')
             }) && !v.is_empty()
@@ -481,13 +640,28 @@ pub fn parse_dotenv(text: &str) -> DotenvReport {
             .push((0, format!("input exceeds {MAX_DOTENV_BYTES} bytes")));
         return report;
     }
+    // A BOM from a Windows editor must not refuse the first
+    // variable (same rule as the session file).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
+        if let Some(name) = line.strip_prefix("# crabby-unset:") {
+            let name = name.trim();
+            if let Err(e) = report.set.unset(name) {
+                report.errors.push((line_no, e.to_string()));
+            }
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        // `export` followed by any whitespace (a tab is
+        // ordinary editor output), not just one space.
+        let line = match line.strip_prefix("export") {
+            Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+            _ => line,
+        };
         let Some(eq) = line.find('=') else {
             report.errors.push((line_no, "no '=' in line".to_string()));
             continue;
@@ -501,11 +675,18 @@ pub fn parse_dotenv(text: &str) -> DotenvReport {
                 continue;
             }
         };
-        if report.set.get(name).is_some() && !report.duplicates.iter().any(|d| d == name) {
-            report.duplicates.push(name.to_string());
-        }
-        if let Err(e) = report.set.set(name, &value) {
-            report.errors.push((line_no, e.to_string()));
+        // A duplicate is recorded only when the later
+        // definition actually applied: a refused redefinition
+        // (bad value, cap) is an error, not a successful
+        // duplicate (proof round 7).
+        let existed = report.set.get(name).is_some();
+        match report.set.set(name, &value) {
+            Ok(()) => {
+                if existed && !report.duplicates.iter().any(|d| d == name) {
+                    report.duplicates.push(name.to_string());
+                }
+            }
+            Err(e) => report.errors.push((line_no, e.to_string())),
         }
     }
     report
@@ -617,8 +798,17 @@ impl PathList {
         let before = self.entries.len();
         let mut seen: Vec<String> = Vec::new();
         self.entries.retain(|e| {
-            // Trailing slash does not make a new directory.
-            let key = e.trim_end_matches(['/', '\\']).to_string();
+            // Trailing slash does not make a new directory —
+            // except the root itself: "/" and "" both trimmed
+            // to the empty key, so dedupe kept the empty
+            // (cwd!) entry and dropped the root (proof
+            // round 7).
+            let trimmed = e.trim_end_matches(['/', '\\']);
+            let key = if trimmed.is_empty() && !e.is_empty() {
+                e.chars().next().unwrap_or('/').to_string()
+            } else {
+                trimmed.to_string()
+            };
             if seen.contains(&key) {
                 false
             } else {
@@ -628,11 +818,30 @@ impl PathList {
         });
         before - self.entries.len()
     }
+    /// An entry that cannot be one entry: empty (means cwd),
+    /// containing the separator (injects extra entries,
+    /// including an empty one, on render), or carrying
+    /// control/spoof characters. Refused silently here
+    /// because the editing API returns no `Result`; the list
+    /// is left unchanged (proof round 7).
+    fn entry_refused(&self, entry: &str) -> bool {
+        entry.is_empty()
+            || entry.contains(self.separator)
+            || entry
+                .chars()
+                .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+    }
     pub fn prepend(&mut self, entry: &str) {
+        if self.entry_refused(entry) {
+            return;
+        }
         self.entries.retain(|e| e != entry);
         self.entries.insert(0, entry.to_string());
     }
     pub fn append(&mut self, entry: &str) {
+        if self.entry_refused(entry) {
+            return;
+        }
         if !self.entries.iter().any(|e| e == entry) {
             self.entries.push(entry.to_string());
         }

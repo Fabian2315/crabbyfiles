@@ -23,16 +23,32 @@
 //! All parsers are pure over text / injected roots so they are
 //! unit-tested without touching the host.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use platform::dbus::Value;
-use platform::dbus_client::{parse_bus_addresses, session_bus_addresses, Connection};
+#[cfg(unix)]
+use platform::dbus_client::{parse_bus_addresses, session_bus_addresses};
+
+/// D-Bus connection handle for the MPRIS/logind calls below.
+/// On Unix this is the real `platform::dbus_client` connection;
+/// elsewhere D-Bus is unavailable, so this is an opaque
+/// placeholder that is never constructed (`session_bus` /
+/// `system_bus` return `Err`) and every call taking one fails
+/// with an honest unavailable error rather than faking success.
+#[cfg(unix)]
+pub use platform::dbus_client::Connection;
+#[cfg(not(unix))]
+pub struct Connection {
+    _private: (),
+}
 
 use crate::model::{
-    wipe_bytes, AuthContext, AuthOutcome, BatteryState, BatteryStatus, LockNotification,
-    MediaSession, NetworkKind, NetworkStatus, PlaybackState, SecureAuthenticator, UserAccount,
+    notification_is_sensitive, wipe_bytes, AuthContext, AuthOutcome, BatteryState, BatteryStatus,
+    LockNotification, MediaSession, NetworkKind, NetworkStatus, PlaybackState, SecureAuthenticator,
+    UserAccount,
 };
 use crate::shell::sanitize_display_text;
 
@@ -41,6 +57,7 @@ const MAX_USERS: usize = 512;
 const MAX_NOTIFICATION_BYTES: u64 = 1024 * 1024;
 const MAX_NOTIFICATIONS: usize = 20;
 const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Bounded regular-file read: a fifo/device planted at a feed
@@ -73,7 +90,9 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
             "file exceeds size cap",
         ));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
 }
 
 fn clean_error(e: &dyn std::fmt::Display) -> String {
@@ -129,8 +148,35 @@ fn is_login_shell(shell: &str) -> bool {
             || component == ".."
             || matches!(
                 component,
-                "nologin" | "false" | "sync" | "halt" | "shutdown"
+                "nologin"
+                    | "false"
+                    | "true"
+                    | "sync"
+                    | "halt"
+                    | "shutdown"
+                    | "git-shell"
+                    | "scponly"
+                    | "rssh"
+                    // env/loader/privilege wrappers (proof13,
+                    // mirroring crabby-login's denylist).
+                    | "env"
+                    | "sudo"
+                    | "sudoedit"
+                    | "doas"
+                    | "pkexec"
+                    | "su"
+                    | "runuser"
+                    | "systemd-run"
+                    | "nsenter"
+                    | "unshare"
+                    | "chroot"
+                    | "capsh"
+                    | "bwrap"
+                    | "ld.so"
             )
+            || component.starts_with("ld-linux")
+            || component.starts_with("ld.so.")
+            || (component.starts_with("ld-") && component.contains(".so"))
         {
             return false;
         }
@@ -145,6 +191,23 @@ fn is_login_shell(shell: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
 }
 
+/// Canonical passwd uid/gid spelling: plain decimal, no sign,
+/// whitespace, leading zeros or overflow, and never the
+/// `(uid_t)-1` sentinel. `"+1000"`/`"01000"` parse to 1000 in
+/// Rust but are not the spelling other passwd readers resolve,
+/// so accepting them could list/sign-in an identity the auth
+/// stack sees differently (or not at all).
+fn parse_canonical_id(s: &str) -> Option<u32> {
+    if s.is_empty()
+        || s.len() > 10
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|v| *v != u32::MAX)
+}
+
 /// Parse `/etc/passwd` into lock-screen users: uid 1000..=59999
 /// with a real login shell, capped, deduplicated, display names
 /// sanitised. The current uid (when known) is marked signed in
@@ -154,30 +217,131 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         return Vec::new();
     }
     let mut rows: Vec<(u32, UserAccount)> = Vec::new();
-    for line in content.lines() {
-        if rows.len() >= MAX_USERS {
-            break;
-        }
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > 4096 {
+    // First row for a name claims it, even when filtered
+    // (nologin/system uid): NSS resolves the first row, so
+    // a later same-name login row is a different identity
+    // than the credential check would use. Same for a uid
+    // (proof15): a locked/nologin first row for uid 1000
+    // claims that uid, so a later valid row under another
+    // name is not listed as the signed-in identity. Identity
+    // signatures (excluding GECOS) plus poisoned names/uids
+    // (proof171, login parity) additionally remove both rows
+    // when a differing duplicate reaches validation.
+    let mut claimed_names: HashSet<String> = HashSet::new();
+    let mut claimed_uids: HashSet<u32> = HashSet::new();
+    type Sig = (String, String, u32, String, String, String);
+    let mut sig_by_name: HashMap<String, Sig> = HashMap::new();
+    let mut sig_by_uid: HashMap<u32, Sig> = HashMap::new();
+    let mut poisoned_names: HashSet<String> = HashSet::new();
+    let mut poisoned_uids: HashSet<u32> = HashSet::new();
+    for line in content.split('\n') {
+        // No trimming: passwd fields are exact, and a
+        // whitespace-padded username/uid/shell is a different
+        // (unresolvable) identity, not this user. The cap is
+        // applied after sorting so filler rows cannot push
+        // the current user out of the list.
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.contains('\r')
+            || line.chars().count() > 4096
+        {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
         if f.len() != 7 {
             continue;
         }
-        let username = f[0].trim();
-        let Ok(uid) = f[2].trim().parse::<u32>() else {
+        // Claim the name before any filtering (proof8): a
+        // locked/nologin/system first row still shadows a
+        // later same-name login row. A duplicate is only
+        // carried through validation so a differing
+        // duplicate can poison both rows (main); it is
+        // never itself added below.
+        let duplicate_name = !claimed_names.insert(f[0].to_string());
+        // Claim the (canonical) uid independently too
+        // (proof15): a duplicate-name row still claims its
+        // uid, and a locked/nologin first row claims its uid
+        // so a later valid row under another name is not
+        // listed. A non-canonical uid/gid claims no uid: it
+        // is not the identity other passwd readers resolve
+        // and must not shadow the canonical row. A duplicate
+        // is carried through validation so a differing
+        // duplicate can still poison both rows (proof171).
+        let duplicate_uid = match (parse_canonical_id(f[2]), parse_canonical_id(f[3])) {
+            (Some(uid), Some(_gid)) => !claimed_uids.insert(uid),
+            _ => false,
+        };
+        // Login parity: locked/passwordless rows and a non-clean
+        // home are not sign-in targets, even for the current uid.
+        if f[1].is_empty()
+            || f[1].starts_with('!')
+            || f[1].starts_with('*')
+            || f[1]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            || !f[5].starts_with('/')
+            || f[5].len() > 256
+            || f[5]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            || f[5]
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        // No trim-canonicalisation: " alice :x:+1000:...:/bin/bash "
+        // is a malformed row, not alice. Fields are exact, and
+        // uid/gid must be canonical decimal spellings.
+        let username = f[0];
+        let (Some(uid), Some(_gid)) = (parse_canonical_id(f[2]), parse_canonical_id(f[3])) else {
             continue;
         };
-        let shell = f[6].trim();
+        let shell = f[6];
+        // Locked (`!`/`*`) or passwordless (empty) password
+        // field is not a login-ready account (proof14).
+        if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
+            continue;
+        }
         if !is_valid_username(username) || !(1000..=59999).contains(&uid) || !is_login_shell(shell)
         {
             continue;
         }
-        if rows.iter().any(|(_, u)| u.id == username) {
+        if poisoned_names.contains(username) || poisoned_uids.contains(&uid) {
             continue;
         }
+        let signature = (
+            username.to_string(),
+            f[1].to_string(),
+            uid,
+            f[3].to_string(),
+            f[5].to_string(),
+            shell.to_string(),
+        );
+        // A differing duplicate name/uid is ambiguous identity
+        // evidence: remove both rows instead of first-wins
+        // marking one signed-in/current. Identical/GECOS-only
+        // duplicates keep the first row.
+        let prior = sig_by_name.get(username).or_else(|| sig_by_uid.get(&uid));
+        if let Some(prior) = prior {
+            if *prior == signature {
+                continue;
+            }
+            poisoned_names.insert(prior.0.clone());
+            poisoned_uids.insert(prior.2);
+            poisoned_names.insert(username.to_string());
+            poisoned_uids.insert(uid);
+            continue;
+        }
+        if duplicate_name || duplicate_uid {
+            // First row claimed this name/uid but was filtered
+            // (no signature): the later login row is a
+            // different identity than NSS resolves.
+            continue;
+        }
+        sig_by_name.insert(username.to_string(), signature.clone());
+        sig_by_uid.insert(uid, signature);
         let gecos = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
         let display = if gecos.is_empty() {
             username.to_string()
@@ -199,25 +363,114 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             ),
         ));
     }
+    rows.retain(|(uid, u)| !poisoned_names.contains(&u.id) && !poisoned_uids.contains(uid));
     rows.sort_by(|a, b| {
         b.1.signed_in
             .cmp(&a.1.signed_in)
             .then(a.0.cmp(&b.0))
             .then(a.1.id.cmp(&b.1.id))
     });
+    rows.truncate(MAX_USERS);
     rows.into_iter().map(|(_, u)| u).collect()
 }
 
 /// Username for a uid from passwd text (any uid: the current
 /// user may be root in a greeter-like context).
 pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
-    for line in content.lines().take(8192) {
-        let f: Vec<&str> = line.trim().split(':').collect();
-        if f.len() == 7 && f[2].trim().parse::<u32>() == Ok(uid) && is_valid_username(f[0].trim()) {
-            return Some(f[0].trim().to_string());
+    if content.len() as u64 > MAX_PASSWD_BYTES {
+        return None;
+    }
+    // Canonical resolution, shared with parse_passwd_users: for
+    // a login-range uid the row must be the one the user list
+    // would show (valid username, real login shell) — otherwise
+    // the signed-in list and the auth identity can name
+    // different accounts for the same uid. Two distinct such
+    // names for one uid is ambiguous identity evidence: fail
+    // closed, no first-wins. (A locked/nologin first row
+    // claims the uid, proof15; a later nologin alias after a
+    // valid first row does not create ambiguity. For
+    // non-login uids like root there is no shell requirement.)
+    // Scan every line (content is byte-bounded above): an
+    // alias row past any line cap would otherwise hide the
+    // ambiguity.
+    let login_range = (1000..=59999).contains(&uid);
+    let mut found: Option<&str> = None;
+    let mut claimed = false;
+    for line in content.split('\n') {
+        // Same row eligibility as parse_passwd_users (char cap
+        // only): an extra byte cap here hid a multibyte-padded
+        // alias row, making UID ambiguity order-dependent.
+        if line.chars().count() > 4096 || line.contains('\r') {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7
+            || parse_canonical_id(f[2]) != Some(uid)
+            || parse_canonical_id(f[3]).is_none()
+        {
+            continue;
+        }
+        if !claimed {
+            claimed = true;
+            // The first canonical row for this uid is the
+            // identity NSS resolves (proof15): if it is not
+            // a login-ready identity (invalid name, non-clean
+            // home, or for a login-range uid a
+            // locked/passwordless field or a non-login shell),
+            // no later row under another name may be resolved
+            // in its place.
+            if !is_valid_username(f[0])
+                || !f[5].starts_with('/')
+                || f[1].is_empty()
+                || f[1].starts_with('!')
+                || f[1].starts_with('*')
+                || (login_range && !is_login_shell(f[6]))
+            {
+                return None;
+            }
+        }
+        if !f[1].is_empty()
+            && !f[1].starts_with('!')
+            && !f[1].starts_with('*')
+            && f[5].starts_with('/')
+            && is_valid_username(f[0])
+            && (!login_range || is_login_shell(f[6]))
+        {
+            match found {
+                Some(prev) if prev != f[0] => return None,
+                _ => found = Some(f[0]),
+            }
         }
     }
-    None
+    let found = found?;
+    if login_range {
+        // Must agree with the signed-in row the user list shows.
+        return parse_passwd_users(content, Some(uid))
+            .into_iter()
+            .find(|u| u.signed_in && u.id == found)
+            .map(|u| u.id);
+    }
+    Some(found.to_string())
+}
+
+/// Current username for auth identity: passwd resolution for
+/// the real uid only. `$USER` is spoofable environment, never
+/// an auth identity; it is consulted only when no uid is
+/// known at all (non-Unix), and even then only validated.
+fn current_username(
+    content: Option<&str>,
+    uid: Option<u32>,
+    env_user: Option<&str>,
+) -> Option<String> {
+    match (content, uid) {
+        (Some(content), Some(uid)) => username_for_uid(content, uid),
+        (_, Some(_)) => None,
+        // Exact $USER only: padded env is not an identity to
+        // trim-launder into the current user.
+        (_, None) => env_user
+            .filter(|u| is_valid_username(u))
+            .map(str::to_string),
+    }
 }
 
 /// Real users + source label + current username (from getuid via
@@ -227,34 +480,39 @@ pub fn discover_users() -> (Vec<UserAccount>, String, Option<String>) {
     match read_bounded(Path::new("/etc/passwd"), MAX_PASSWD_BYTES) {
         Ok(content) => {
             let users = parse_passwd_users(&content, uid);
-            let current = uid.and_then(|u| username_for_uid(&content, u)).or_else(|| {
-                std::env::var("USER")
-                    .ok()
-                    .filter(|u| is_valid_username(u.trim()))
-                    .map(|u| u.trim().to_string())
-            });
+            let current =
+                current_username(Some(&content), uid, std::env::var("USER").ok().as_deref());
             let label = format!("/etc/passwd: {} login user(s)", users.len());
             (users, label, current)
         }
         Err(e) => (
             Vec::new(),
             format!("/etc/passwd unreadable: {}", clean_error(&e)),
-            std::env::var("USER")
-                .ok()
-                .filter(|u| is_valid_username(u.trim()))
-                .map(|u| u.trim().to_string()),
+            current_username(None, uid, std::env::var("USER").ok().as_deref()),
         ),
     }
 }
 
 // ---------- battery from /sys/class/power_supply ----------
 
+/// Exact sysfs attribute spelling: the value, optionally with
+/// the single trailing newline sysfs emits. Padded, CRLF or
+/// doubled-newline text is not kernel output and must not be
+/// trim-laundered into a state/percent/scope claim.
+fn sysfs_exact(raw: &str) -> Option<&str> {
+    let v = raw.strip_suffix('\n').unwrap_or(raw);
+    if v.contains(['\n', '\r']) || v.trim() != v {
+        return None;
+    }
+    Some(v)
+}
+
 pub fn parse_battery_state(status: &str) -> BatteryState {
-    match status.trim() {
-        "Charging" => BatteryState::Charging,
-        "Discharging" => BatteryState::Discharging,
-        "Full" => BatteryState::Full,
-        "Not charging" => BatteryState::NotCharging,
+    match sysfs_exact(status) {
+        Some("Charging") => BatteryState::Charging,
+        Some("Discharging") => BatteryState::Discharging,
+        Some("Full") => BatteryState::Full,
+        Some("Not charging") => BatteryState::NotCharging,
         _ => BatteryState::Unknown,
     }
 }
@@ -273,7 +531,7 @@ pub fn battery_minutes(
     current_now: Option<i64>,
 ) -> Option<i64> {
     let estimate = |now: i64, full: i64, rate: i64| -> Option<i64> {
-        if rate <= 0 || now < 0 || full <= 0 || now > full.saturating_mul(2) {
+        if rate <= 0 || now < 0 || full <= 0 || now > full {
             return None;
         }
         let remaining = match state {
@@ -282,7 +540,10 @@ pub fn battery_minutes(
             _ => return None,
         };
         let mins = (remaining as i128 * 60) / rate as i128;
-        if (0..=7 * 24 * 60).contains(&(mins as i64)) {
+        // Range-check in i128: casting first could wrap a huge
+        // counter/estimate into a plausible-looking small
+        // minute count.
+        if (0..=7 * 24 * 60).contains(&mins) {
             Some(mins as i64)
         } else {
             None
@@ -300,12 +561,16 @@ pub fn battery_minutes(
 }
 
 fn read_sys_i64(dir: &Path, name: &str) -> Option<i64> {
-    read_bounded(&dir.join(name), 4096)
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|v| *v >= 0)
+    // Canonical sysfs decimal only: `+64`/`064`/` 64` are not
+    // spellings the kernel emits, so they mint no percent or
+    // counter instead of being trim/parse-laundered.
+    let raw = read_bounded(&dir.join(name), 4096).ok()?;
+    let v = sysfs_exact(&raw)?;
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
 /// Battery from a power-supply root (injectable for tests).
@@ -319,20 +584,72 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         );
     };
     let mut dirs: Vec<PathBuf> = entries
-        .take(64)
+        .take(1024)
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
     dirs.sort();
+    // Evaluate every system battery and keep the most
+    // informative: a peripheral (scope=Device) battery or a
+    // first entry with unreadable capacity/state must not
+    // shadow a real, readable system battery.
+    let mut best: Option<(
+        (bool, bool, bool, bool, bool, std::cmp::Reverse<i64>),
+        BatteryStatus,
+        String,
+    )> = None;
     for dir in dirs {
-        let kind = read_bounded(&dir.join("type"), 4096)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if kind != "Battery" {
+        // A planted symlink must not redirect the battery read
+        // outside the power-supply root. Real sysfs entries ARE
+        // symlinks (/sys/class/power_supply/BAT0 ->
+        // /sys/devices/...), so a link is honoured only when it
+        // resolves inside the root or inside /sys itself.
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            let inside = std::fs::canonicalize(&dir).is_ok_and(|target| {
+                target.starts_with("/sys")
+                    || std::fs::canonicalize(root).is_ok_and(|r| target.starts_with(r))
+            });
+            if !inside {
+                continue;
+            }
+        }
+        let kind = read_bounded(&dir.join("type"), 4096).unwrap_or_default();
+        if sysfs_exact(&kind) != Some("Battery") {
             continue;
         }
-        if read_sys_i64(&dir, "present") == Some(0) {
+        // A present-but-non-canonical scope/present/status file
+        // is spliced evidence: the candidate is not credible,
+        // rather than padded values being trimmed into System
+        // scope, present=1, or a discharging state.
+        let scope = match read_bounded(&dir.join("scope"), 4096) {
+            Ok(raw) => match sysfs_exact(&raw) {
+                Some(v @ ("System" | "Device")) => v.to_string(),
+                _ => continue,
+            },
+            Err(_) => String::new(),
+        };
+        if scope == "Device" {
             continue;
+        }
+        // Explicit system scope outranks missing/unreadable scope:
+        // treating absent scope as system let a lexicographically
+        // first full peripheral-looking battery shadow the real
+        // discharging system battery.
+        let explicit_system = scope == "System";
+        match read_bounded(&dir.join("present"), 4096) {
+            Ok(raw) => match sysfs_exact(&raw) {
+                Some("1") => {}
+                Some("0") => continue,
+                _ => continue,
+            },
+            Err(_) => {}
+        }
+        if let Ok(raw) = read_bounded(&dir.join("status"), 4096) {
+            if !matches!(
+                sysfs_exact(&raw),
+                Some("Charging" | "Discharging" | "Full" | "Not charging" | "Unknown")
+            ) {
+                continue;
+            }
         }
         let name = dir
             .file_name()
@@ -350,24 +667,37 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             read_sys_i64(&dir, "charge_full"),
             read_sys_i64(&dir, "current_now"),
         );
-        let status = match capacity {
-            Some(p) => BatteryStatus {
-                percent: Some(p as u8),
-                state,
-                minutes_remaining: minutes,
-            },
-            None => BatteryStatus {
-                percent: None,
-                state: BatteryState::Unknown,
-                minutes_remaining: None,
-            },
+        let status = BatteryStatus {
+            percent: capacity.map(|p| p as u8),
+            state,
+            minutes_remaining: minutes,
         };
-        return (status, format!("/sys/class/power_supply/{name}"));
+        // Explicit system scope outranks missing scope
+        // (main); within a scope class a low discharging
+        // battery outranks a full one (proof8): it is the
+        // one draining toward shutdown. Then prefer
+        // discharging, informative, known state, and finally
+        // lowest charge, so a full battery cannot hide a
+        // nearly-empty twin.
+        let score = (
+            explicit_system,
+            status.is_low(),
+            state == BatteryState::Discharging,
+            capacity.is_some(),
+            state != BatteryState::Unknown,
+            std::cmp::Reverse(capacity.unwrap_or(101)),
+        );
+        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+            best = Some((score, status, format!("/sys/class/power_supply/{name}")));
+        }
     }
-    (
-        BatteryStatus::no_battery(),
-        "/sys/class/power_supply: no battery".into(),
-    )
+    match best {
+        Some((_, status, label)) => (status, label),
+        None => (
+            BatteryStatus::no_battery(),
+            "/sys/class/power_supply: no battery".into(),
+        ),
+    }
 }
 
 pub fn read_battery() -> (BatteryStatus, String) {
@@ -378,19 +708,132 @@ pub fn read_battery() -> (BatteryStatus, String) {
 
 /// Default-route interface from `/proc/net/route` text.
 pub fn parse_default_route(content: &str) -> Option<String> {
-    for line in content.lines().skip(1).take(4096) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 {
+    // Canonical kernel spellings only, judged whole: the exact
+    // header, one row shape matching it, fixed-width uppercase
+    // hex destination/gateway/flags/mask, canonical decimal
+    // counters. A spliced row (short flags, lowercase gateway,
+    // signed/leading-zero counters, extra trailing fields,
+    // CRLF) is not a route the kernel printed.
+    let canonical_u32 = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
+    let hex8 = |v: &str| {
+        v.len() == 8
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    };
+    if content.contains('\r') {
+        return None;
+    }
+    let mut lines = content.lines();
+    let first = lines.next()?;
+    let header: Vec<&str> = first
+        .split(|c| c == ' ' || c == '\t')
+        .filter(|f| !f.is_empty())
+        .collect();
+    let base = [
+        "Iface",
+        "Destination",
+        "Gateway",
+        "Flags",
+        "RefCnt",
+        "Use",
+        "Metric",
+        "Mask",
+    ];
+    let full = [
+        "Iface",
+        "Destination",
+        "Gateway",
+        "Flags",
+        "RefCnt",
+        "Use",
+        "Metric",
+        "Mask",
+        "MTU",
+        "Window",
+        "IRTT",
+    ];
+    // A valid header is consumed; a headerless file whose
+    // first line is itself a full-width canonical route row
+    // keeps that row (proof9) instead of losing it as a
+    // header. Anything else first is not /proc shape (main).
+    let (header_len, first_row) = if header == base || header == full {
+        (header.len(), None)
+    } else if header.len() == full.len()
+        && is_valid_iface(header[0])
+        && hex8(header[1])
+        && hex8(header[2])
+        && header[3].len() == 4
+        && hex8(header[7])
+    {
+        (full.len(), Some(first))
+    } else {
+        return None;
+    };
+    let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
+    // Scan well past a junk prefix (junk must not hide the
+    // route), but bounded (proof9); every row still judged by
+    // main's canonical kernel shape below.
+    for line in first_row.into_iter().chain(lines).take(65_536) {
+        if line.is_empty() {
             continue;
         }
-        // Iface Destination Gateway Flags ...; destination
-        // 00000000 is the default route, flag 0x1 = up.
-        let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
-        if f[1] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
-            return Some(f[0].to_string());
+        let f: Vec<&str> = line
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|x| !x.is_empty())
+            .collect();
+        if f.len() != header_len
+            || !is_valid_iface(f[0])
+            || !hex8(f[1])
+            || !hex8(f[2])
+            || f[3].len() != 4
+            || !f[3]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            || !hex8(f[7])
+            || canonical_u32(f[4]).is_none()
+            || canonical_u32(f[5]).is_none()
+            || f[8..].iter().any(|v| canonical_u32(v).is_none())
+        {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(f[3], 16) else {
+            continue;
+        };
+        // Destination 0 with a non-zero mask is not a default
+        // route, and a present-but-non-canonical metric is not
+        // metric 0 and must not win lowest-metric selection.
+        if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 {
+            let Some(metric) = canonical_u32(f[6]) else {
+                continue;
+            };
+            match &best {
+                None => best = Some((metric, f[0].to_string())),
+                Some((m, _)) if metric < *m => {
+                    best = Some((metric, f[0].to_string()));
+                    ambiguous = false;
+                }
+                // Equal-metric defaults via different ifaces are
+                // ambiguous (ECMP/spliced): claim neither.
+                Some((m, iface)) if metric == *m && iface != f[0] => ambiguous = true,
+                _ => {}
+            }
         }
     }
-    None
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, iface)| iface)
+    }
 }
 
 fn is_valid_iface(name: &str) -> bool {
@@ -404,26 +847,76 @@ fn is_valid_iface(name: &str) -> bool {
 /// Wireless link quality per interface from `/proc/net/wireless`.
 /// The file carries no SSID, so none is ever produced here.
 pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
+    // Canonical /proc row judged whole: optional leading-space
+    // alignment before the iface, then status (4 hex), link,
+    // level, noise and discarded counters in kernel spellings.
+    // `49..`, `.5`, `049.`, junk status/level/noise or signed
+    // counters mint no signal claim.
+    let canonical_int = |v: &str, signed: bool| -> bool {
+        let digits = if signed {
+            v.strip_prefix('-').unwrap_or(v)
+        } else {
+            v
+        };
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'))
+            && digits != "0"
+            || v == "0"
+    };
+    let dotted = |v: &str, signed: bool| -> Option<f64> {
+        let core = v.strip_suffix('.').unwrap_or(v);
+        if core.contains('.') || !canonical_int(core, signed) {
+            return None;
+        }
+        core.parse::<f64>().ok().filter(|x| x.is_finite())
+    };
+    if content.contains('\r') {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, f64)> = Vec::new();
+    let mut conflicted: Vec<String> = Vec::new();
     for line in content.lines().take(4096) {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
-        let iface = iface.trim();
+        // Kernel right-aligns the iface with leading spaces;
+        // tabs/Unicode padding or a space before the colon are
+        // not that shape.
+        let iface = iface.trim_start_matches(' ');
         if !is_valid_iface(iface) {
             continue;
         }
-        // status link level noise ...
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 2 {
+        let fields: Vec<&str> = rest
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|x| !x.is_empty())
+            .collect();
+        if fields.len() < 7
+            || fields[0].len() != 4
+            || !fields[0].bytes().all(|b| b.is_ascii_hexdigit())
+            || dotted(fields[2], true).is_none()
+            || dotted(fields[3], true).is_none()
+            || fields[4..].iter().any(|v| !canonical_int(v, false))
+        {
             continue;
         }
-        if let Ok(link) = fields[1].trim_end_matches('.').parse::<f64>() {
-            if link.is_finite() && (0.0..=1000.0).contains(&link) {
-                out.push((iface.to_string(), link));
+        if let Some(link) = dotted(fields[1], false) {
+            if (0.0..=1000.0).contains(&link) {
+                match out.iter().find(|(n, _)| n == iface) {
+                    // Conflicting duplicate rows drop the iface:
+                    // the first row must not spoof full signal.
+                    Some((_, prev)) if *prev != link => {
+                        if !conflicted.iter().any(|n| n == iface) {
+                            conflicted.push(iface.to_string());
+                        }
+                    }
+                    Some(_) => {}
+                    None => out.push((iface.to_string(), link)),
+                }
             }
         }
     }
+    out.retain(|(n, _)| !conflicted.iter().any(|c| c == n));
     out
 }
 
@@ -441,9 +934,30 @@ pub fn signal_bars(link: f64) -> u8 {
 }
 
 fn is_vpn_iface(name: &str) -> bool {
-    ["tun", "wg", "tap", "ppp", "tailscale"]
-        .iter()
-        .any(|p| name.starts_with(p))
+    // Prefix plus a boundary (digit, '-', '_' or end): "wg0"
+    // is WireGuard, "wgate0"/"tunnel9" are just names.
+    [
+        "tun",
+        "wg",
+        "tap",
+        "ppp",
+        "tailscale",
+        "vpn",
+        "ovpn",
+        "nordlynx",
+        "utun",
+        "ipsec",
+        "wireguard",
+        "proton",
+        "mullvad",
+    ]
+    .iter()
+    .any(|p| {
+        name.strip_prefix(p).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '_')
+        })
+    })
 }
 
 /// Combine route/wireless/operstate into a status. No default
@@ -454,33 +968,62 @@ pub fn network_status(
     operstates: &[(String, String)],
 ) -> NetworkStatus {
     let wifi = parse_wireless(wireless);
-    let vpn_active = operstates
+    let iface = parse_default_route(route);
+    // "VPN on" is a privacy claim: it is only true when the
+    // default route actually goes through the tunnel. A
+    // tunnel interface merely being up while traffic routes
+    // via Ethernet must not claim protection it is not giving.
+    let vpn_active = iface.as_deref().is_some_and(is_vpn_iface);
+    let offline = NetworkStatus {
+        kind: NetworkKind::Offline,
+        ssid: None,
+        signal_bars: 0,
+        vpn_active: false,
+    };
+    let Some(iface) = iface else {
+        return offline;
+    };
+    // Missing operstate (truncated listing, read failure) is
+    // unknown, not online; present-and-down is offline.
+    // Every operstate row for the iface must agree it is up:
+    // a conflicting duplicate is unknown, not first-up online.
+    let mut states = operstates
         .iter()
-        .any(|(name, state)| is_vpn_iface(name) && matches!(state.trim(), "up" | "unknown"));
-    match parse_default_route(route) {
-        Some(iface) => {
-            if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
-                NetworkStatus {
-                    kind: NetworkKind::Wifi,
-                    ssid: None, // not readable from /proc; never invented
-                    signal_bars: signal_bars(*link),
-                    vpn_active,
-                }
-            } else {
-                NetworkStatus {
-                    kind: NetworkKind::Ethernet,
-                    ssid: None,
-                    signal_bars: 0,
-                    vpn_active,
-                }
-            }
+        .filter(|(name, _)| name == &iface)
+        .map(|(_, state)| state.as_str());
+    match states.next() {
+        Some(state @ ("up" | "unknown")) if states.all(|s| s == state) => {}
+        _ => return offline,
+    }
+    if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
+        if *link <= 0.0 {
+            // A wireless interface with no link is not Wi-Fi
+            // connectivity.
+            return offline;
         }
-        None => NetworkStatus {
-            kind: NetworkKind::Offline,
+        return NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: None, // not readable from /proc; never invented
+            signal_bars: signal_bars(*link),
+            vpn_active,
+        };
+    }
+    // A wl* interface absent from the wireless file is Wi-Fi
+    // with unknown signal, not Ethernet; a tunnel default
+    // route is likewise not Ethernet.
+    if iface.starts_with("wl") {
+        return NetworkStatus {
+            kind: NetworkKind::Wifi,
             ssid: None,
             signal_bars: 0,
             vpn_active,
-        },
+        };
+    }
+    NetworkStatus {
+        kind: NetworkKind::Ethernet,
+        ssid: None,
+        signal_bars: 0,
+        vpn_active,
     }
 }
 
@@ -496,10 +1039,10 @@ pub fn read_network() -> (NetworkStatus, String) {
             if !is_valid_iface(&name) {
                 continue;
             }
-            let state = read_bounded(&entry.path().join("operstate"), 4096)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let raw = read_bounded(&entry.path().join("operstate"), 4096).unwrap_or_default();
+            // Exact sysfs spelling (one trailing newline); a
+            // padded operstate stays padded and reads offline.
+            let state = sysfs_exact(&raw).unwrap_or(&raw).to_string();
             operstates.push((name, state));
         }
     }
@@ -517,22 +1060,34 @@ pub fn read_network() -> (NetworkStatus, String) {
 /// `$XDG_DATA_HOME/crabby-shell/notifications.txt`, else
 /// `~/.local/share/crabby-shell/notifications.txt`.
 pub fn notifications_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CRABBY_NOTIFICATIONS_FILE") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    notifications_path_from(
+        std::env::var("CRABBY_NOTIFICATIONS_FILE").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Path resolution with absolute-path discipline: a relative
+/// env/XDG/HOME value would resolve against the lock
+/// process's cwd, letting a planted relative history file be
+/// read as the user's notifications. XDG also requires
+/// absolute paths and says relative ones are ignored.
+fn notifications_path_from(
+    env_file: Option<&str>,
+    xdg_data: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = env_file.filter(|p| Path::new(p).is_absolute()) {
+        return PathBuf::from(p);
     }
-    let data = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let data = xdg_data
+        .filter(|s| Path::new(s).is_absolute())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .filter(|s| !s.is_empty())
+            home.filter(|h| Path::new(h).is_absolute())
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
-        .unwrap_or_else(|| PathBuf::from(".local/share"));
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/.local/share"));
     data.join("crabby-shell").join("notifications.txt")
 }
 
@@ -565,7 +1120,17 @@ fn unescape_field(s: &str) -> Option<String> {
 /// newest first, capped, deduplicated, fields sanitised/capped.
 /// Malformed rows are skipped, never guessed at.
 pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
-    if content.len() as u64 > MAX_NOTIFICATION_BYTES {
+    parse_notifications_at(content, crate::now_unix())
+}
+
+/// As [`parse_notifications`], with an injected clock so
+/// future-dated rows can be refused deterministically:
+/// rows created beyond small clock skew are hostile/stale
+/// and must not crowd real notifications out of the cap.
+pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotification> {
+    if content.len() as u64 > MAX_NOTIFICATION_BYTES || content.contains('\r') {
+        // LF writer grammar only: lines() stripping CR would
+        // launder a CRLF history into writer shape.
         return Vec::new();
     }
     let mut lines = content.lines();
@@ -573,43 +1138,177 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
         return Vec::new();
     }
     let mut out: Vec<LockNotification> = Vec::new();
-    for line in lines.take(4096) {
+    // Ids claimed by a read row or shown unread row: a read
+    // row suppresses an unread duplicate of the same id in
+    // either order (history appends the read row after the
+    // unread one, so suppression must also reach backwards),
+    // and for unread duplicates the newest row wins. Hash
+    // set/index, not Vec scans: rows are pub-input content,
+    // so per-row linear search made parsing O(rows^2).
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut conflicted_ids: HashSet<u64> = HashSet::new();
+    let mut out_index: HashMap<u64, usize> = HashMap::new();
+    // Pre-scan every line (content is byte-bounded) for read-row
+    // id claims: a read twin past the display cap, future-dated,
+    // or with malformed urgency must still suppress its unread
+    // twin. Conflicting read/unread evidence fails closed.
+    let all_lines: Vec<&str> = lines.collect();
+    let mut read_ids: HashSet<u64> = HashSet::new();
+    for line in &all_lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() == 11 && f[3] == "1" {
+            let v = f[0];
+            if !v.is_empty()
+                && v.len() <= 19
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+            {
+                if let Ok(id) = v.parse::<u64>() {
+                    read_ids.insert(id);
+                }
+            }
+        }
+    }
+    // Scan the whole byte-bounded file (proof6): a prefix cap
+    // froze append-order history, hiding every newer row past
+    // it. Hash sets/index keep this linear in file size, and
+    // output is still truncated to MAX_NOTIFICATIONS below.
+    for line in all_lines {
         if line.is_empty() || line.len() > 16384 {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 11 {
+        // A read row claims its id before any other
+        // validation (length, urgency, timestamp): a
+        // malformed read twin must not resurrect the unread
+        // row on the lock screen.
+        if f.len() >= 4 && f[3] == "1" {
+            if let Ok(id) = f[0].parse::<u64>() {
+                if f[0].bytes().all(|b| b.is_ascii_digit())
+                    && !(f[0].len() > 1 && f[0].starts_with('0'))
+                {
+                    seen_ids.insert(id);
+                    read_ids.insert(id);
+                }
+            }
+        }
+        if line.len() > 16384 || f.len() != 11 {
+            continue;
+        }
+        // Strict flag fields: urgency 0..=2, read/resident
+        // exactly 0/1. Garbage is malformed, not unread:
+        // malformed rows are skipped, not guessed into
+        // unread lock-screen content.
+        if !matches!(f[2], "0" | "1" | "2")
+            || !matches!(f[3], "0" | "1")
+            || !matches!(f[4], "0" | "1")
+        {
+            continue;
+        }
+        // Canonical spellings only: `+1`/`01` are not ids/times
+        // the history writer emits.
+        let canonical = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 19
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        };
+        if !canonical(f[0]) || !canonical(f[1]) {
             continue;
         }
         let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
             continue;
         };
-        if f[3] == "1" {
-            continue; // already read: not waiting on the lock screen
-        }
-        if out.iter().any(|n| n.id == id) {
+        // Created must be a plausible, not future-dated time.
+        if created < 0 || created > now_unix.saturating_add(300) {
             continue;
         }
-        let (Some(app), Some(title), Some(body)) = (
+        // A read row claims its id before field validation: an
+        // unread twin must not resurrect it on the lock screen.
+        // Unread duplicates are resolved below (newest wins).
+        if f[3] == "1" || read_ids.contains(&id) {
+            seen_ids.insert(id);
+            // A read row after its unread twin removes it: order
+            // must not resurrect read content on the lock screen.
+            if let Some(slot) = out_index.remove(&id) {
+                out.remove(slot);
+                out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+            }
+            continue; // already read: not waiting on the lock screen
+        }
+        // Every field must unescape cleanly — including
+        // category/icon/actions. A malformed category escape
+        // previously defaulted to "" and failed sensitivity
+        // open; now the row is malformed, full stop.
+        let (Some(app), Some(title), Some(body), Some(_icon), Some(category), Some(_actions)) = (
             unescape_field(f[5]),
             unescape_field(f[6]),
             unescape_field(f[7]),
+            unescape_field(f[8]),
+            unescape_field(f[9]),
+            unescape_field(f[10]),
         ) else {
             continue;
         };
-        let category = unescape_field(f[9]).unwrap_or_default().to_lowercase();
-        let sensitive = ["auth", "otp", "password", "verification", "security"]
-            .iter()
-            .any(|k| category.contains(k));
-        out.push(LockNotification {
+        let app = sanitize_display_text(&app, 64);
+        let title = sanitize_display_text(&title, 120);
+        let body = sanitize_display_text(&body, 240);
+        if title.is_empty() && body.is_empty() {
+            continue; // nothing to show; a blank row is not a notification
+        }
+        // Sensitivity is judged on the content with the shared
+        // normalising classifier (zero-width/homoglyph/leet/
+        // spaced obfuscation and bare digit codes included),
+        // not only the category an app chose.
+        let sensitive = notification_is_sensitive(&app, &title, &body, &category);
+        let note = LockNotification {
             id,
-            app: sanitize_display_text(&app, 64),
-            title: sanitize_display_text(&title, 120),
-            body: sanitize_display_text(&body, 240),
-            at_unix: created.clamp(0, 253_402_300_799),
+            app,
+            title,
+            body,
+            at_unix: created,
             sensitive,
-        });
+        };
+        if conflicted_ids.contains(&id) {
+            continue;
+        }
+        if let Some(&slot) = out_index.get(&id) {
+            // Sensitivity ORs across duplicates whatever
+            // their timestamps/order (proof15; proof14 was
+            // equal timestamps): a benign newer/older twin
+            // must not erase a sensitive row's classification,
+            // even when the newer row wins display.
+            let sensitive = out[slot].sensitive || note.sensitive;
+            if created > out[slot].at_unix {
+                out[slot] = note;
+                out[slot].sensitive = sensitive;
+            } else if created == out[slot].at_unix
+                && (note.app != out[slot].app
+                    || note.title != out[slot].title
+                    || note.body != out[slot].body
+                    || note.sensitive != out[slot].sensitive)
+                && !sensitive
+            {
+                // Equal-time conflicting duplicates are a splice:
+                // drop the id rather than last-wins content.
+                // (When either twin is sensitive, proof14 keeps
+                // one row with sensitivity ORed instead of
+                // dropping the sensitive classification.)
+                conflicted_ids.insert(id);
+                out.remove(slot);
+                out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+            } else {
+                out[slot].sensitive = sensitive;
+            }
+        } else if seen_ids.contains(&id) {
+            continue; // a read row already claimed this id
+        } else {
+            seen_ids.insert(id);
+            out_index.insert(id, out.len());
+            out.push(note);
+        }
     }
+    out.retain(|n| !read_ids.contains(&n.id));
     out.sort_by(|a, b| b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id)));
     out.truncate(MAX_NOTIFICATIONS);
     out
@@ -677,7 +1376,41 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
         // The helper can only verify the invoking user; refusing
         // anyone else here keeps a switched-to account from being
         // checked against the wrong password (or penalised).
-        if ctx.user_id != self.current_user || !self.helper.is_absolute() {
+        if ctx.user_id != self.current_user
+            || !self.helper.is_absolute()
+            || !is_valid_username(&self.current_user)
+            || secret.is_empty()
+            || secret.len() > 1024
+            || secret.contains(&0)
+        {
+            // A NUL in the secret would truncate it at the
+            // helper's C-string read ("pw\0junk" verifying as
+            // "pw"); an option-like username must never reach
+            // the helper argv. Fail closed, no lockout penalty.
+            return AuthOutcome::BackendUnavailable;
+        }
+        // The username reaches the helper as argv: an option-like
+        // or malformed name, and an empty/NUL/control secret,
+        // must never reach it (NUL would truncate the secret
+        // the helper checks).
+        let user_ok = !self.current_user.is_empty()
+            && self.current_user.len() <= 32
+            && self
+                .current_user
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false)
+            && self
+                .current_user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !user_ok
+            || secret.is_empty()
+            || secret.len() > 1024
+            || secret.iter().any(|b| *b == 0 || b.is_ascii_control())
+            || ctx.entry_len > 256
+        {
             return AuthOutcome::BackendUnavailable;
         }
         let mut child = match std::process::Command::new(&self.helper)
@@ -702,7 +1435,7 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
             }
             wipe_bytes(&mut payload);
         });
-        let deadline = std::time::Instant::now() + self.timeout;
+        let deadline = std::time::Instant::now() + self.timeout.min(Duration::from_secs(60));
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
@@ -728,11 +1461,19 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
 // ---------- MPRIS media over the session bus ----------
 
 fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
-    for item in items {
+    // Duplicate keys are ambiguous evidence, not first-wins:
+    // a second PlaybackStatus/CanControl/title must not be
+    // ignored into the first value's claim. (Callers that treat
+    // absence as a default check `dict_has_duplicate` first.)
+    let mut found: Option<&Value> = None;
+    for item in items.iter() {
         if let Value::DictEntry(k, v) = item {
             if let Value::String(name) = k.as_ref() {
                 if name == key {
-                    return Some(match v.as_ref() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(match v.as_ref() {
                         Value::Variant { value, .. } => value.as_ref(),
                         other => other,
                     });
@@ -740,18 +1481,44 @@ fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
             }
         }
     }
-    None
+    found
+}
+
+fn dict_has_duplicate(items: &[Value], key: &str) -> bool {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(item, Value::DictEntry(k, _) if matches!(k.as_ref(), Value::String(name) if name == key))
+        })
+        .count()
+        > 1
+}
+
+/// Capability boolean over every occurrence: a duplicate
+/// `CanControl=true` must not hide a later `false`, and a
+/// wrong-typed occurrence fails closed. `None` when absent.
+fn capability_value(items: &[Value], key: &str) -> Option<bool> {
+    let mut seen = false;
+    for item in items {
+        if let Value::DictEntry(k, v) = item {
+            if matches!(k.as_ref(), Value::String(name) if name == key) {
+                seen = true;
+                let value = match v.as_ref() {
+                    Value::Variant { value, .. } => value.as_ref(),
+                    other => other,
+                };
+                if !matches!(value, Value::Bool(true)) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    seen.then_some(true)
 }
 
 fn as_str(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) => Some(sanitize_display_text(s, 160)),
-        _ => None,
-    }
-}
-fn as_bool(v: Option<&Value>) -> Option<bool> {
-    match v {
-        Some(Value::Bool(b)) => Some(*b),
         _ => None,
     }
 }
@@ -773,22 +1540,55 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items,
         _ => return None,
     };
-    let state = match as_str(dict_get(items, "PlaybackStatus")).as_deref() {
-        Some("Playing") => PlaybackState::Playing,
-        Some("Paused") => PlaybackState::Paused,
-        _ => PlaybackState::Stopped,
+    // Duplicate known keys are ambiguous evidence (proof14,
+    // extending proof13 capability handling): first-wins
+    // status/metadata/volume/position is not a session.
+    let dup_known = |items: &[Value], keys: &[&str]| {
+        keys.iter().any(|key| {
+            items
+                .iter()
+                .filter(|item| {
+                    matches!(item, Value::DictEntry(k, _) if matches!(k.as_ref(), Value::String(name) if name == key))
+                })
+                .count()
+                > 1
+        })
+    };
+    if dup_known(items, &["PlaybackStatus", "Metadata", "Position", "Volume"]) {
+        return None;
+    }
+    // Missing/invalid status is not a session at all; never
+    // fabricate "Stopped" for a player we could not read.
+    // Exact status vocabulary, judged on the raw string:
+    // sanitising first would trim/format-launder " Playing"
+    // into a playing claim.
+    let state = match dict_get(items, "PlaybackStatus") {
+        Some(Value::String(s)) if s == "Playing" => PlaybackState::Playing,
+        Some(Value::String(s)) if s == "Paused" => PlaybackState::Paused,
+        Some(Value::String(s)) if s == "Stopped" => PlaybackState::Stopped,
+        _ => return None,
     };
     let metadata = match dict_get(items, "Metadata") {
         Some(Value::Array { items, .. }) => items.as_slice(),
         _ => &[],
     };
+    // Duplicate metadata keys poison that field only
+    // (main, proof171): dict_get returns None for a
+    // duplicated title/artist/album/length, so the field
+    // reads as unknown rather than first-wins, while the
+    // session itself stands.
+    // Identity is the player's name, never a track title:
+    // a missing title is "Unknown title", not fabricated
+    // from the app name. (Identity is still accepted for
+    // API compatibility but does not invent metadata.)
+    let _ = identity;
     let title = as_str(dict_get(metadata, "xesam:title"))
         .filter(|t| !t.is_empty())
-        .or_else(|| identity.map(|i| sanitize_display_text(i, 80)))
         .unwrap_or_else(|| "Unknown title".into());
     let artist = match dict_get(metadata, "xesam:artist") {
         Some(Value::Array { items, .. }) => items
             .iter()
+            .take(16)
             .filter_map(|v| as_str(Some(v)))
             .filter(|a| !a.is_empty())
             .take(4)
@@ -796,16 +1596,42 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
             .join(", "),
         other => as_str(other).unwrap_or_default(),
     };
+    let artist = sanitize_display_text(&artist, 160);
     let album = as_str(dict_get(metadata, "xesam:album")).unwrap_or_default();
+    // Out-of-range times are unknown (0), not clamped into
+    // plausible facts: a hostile length of i64::MAX is not a
+    // 7-day track, a negative position is not 0:00 of a real
+    // track, and a position past the duration is stale.
+    let plausible_secs = |us: i64| -> Option<i64> {
+        (0..=7 * 24 * 3600 * 1_000_000)
+            .contains(&us)
+            .then_some(us / 1_000_000)
+    };
     let duration_secs = as_i64(dict_get(metadata, "mpris:length"))
-        .map(|us| (us / 1_000_000).clamp(0, 7 * 24 * 3600))
+        .and_then(plausible_secs)
         .unwrap_or(0);
     let position_secs = as_i64(dict_get(items, "Position"))
-        .map(|us| (us / 1_000_000).clamp(0, duration_secs.max(0)))
+        .and_then(plausible_secs)
+        .filter(|pos| duration_secs == 0 || *pos <= duration_secs + 1)
         .unwrap_or(0);
+    // Volume is 0.0..=1.0 in MPRIS; outside that it is not a
+    // volume reading at all.
     let volume = match dict_get(items, "Volume") {
-        Some(Value::Double(v)) if v.is_finite() => Some((v.clamp(0.0, 1.0) * 100.0).round() as u8),
+        Some(Value::Double(v)) if v.is_finite() && (0.0..=1.0).contains(v) => {
+            Some((v * 100.0).round() as u8)
+        }
         _ => None,
+    };
+    // Capabilities are granted only when advertised, and
+    // CanControl=false (or a wrong-typed CanControl) disables
+    // transport entirely; absent defaults true per MPRIS.
+    let can_control = capability_value(items, "CanControl") != Some(false);
+    let cap = |key: &str| can_control && capability_value(items, key) == Some(true);
+    // PlayPause needs the transition away from the current
+    // state: Playing needs CanPause, Paused/Stopped CanPlay.
+    let can_play_pause = match state {
+        PlaybackState::Playing => cap("CanPause"),
+        PlaybackState::Paused | PlaybackState::Stopped => cap("CanPlay"),
     };
     Some(MediaSession {
         title,
@@ -815,10 +1641,12 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         position_secs,
         duration_secs,
         volume,
-        can_next: as_bool(dict_get(items, "CanGoNext")).unwrap_or(false),
-        can_previous: as_bool(dict_get(items, "CanGoPrevious")).unwrap_or(false),
-        can_play_pause: as_bool(dict_get(items, "CanPlay")).unwrap_or(true)
-            || as_bool(dict_get(items, "CanPause")).unwrap_or(true),
+        // Missing capability is not ready: `cap` defaults
+        // false and also honours CanControl=false.
+        can_next: cap("CanGoNext"),
+        can_previous: cap("CanGoPrevious"),
+        can_play_pause,
+        can_control,
     })
 }
 
@@ -829,6 +1657,11 @@ pub struct MprisPlayer {
 
 /// Find the best MPRIS player (playing first, then paused) and
 /// read its properties. `Ok(None)` = no player on the bus.
+#[cfg(not(unix))]
+pub fn mpris_refresh(_conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
 pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
     let names = conn
         .call_timeout(
@@ -844,7 +1677,7 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
     if let Some(Value::Array { items, .. }) = names.first() {
         for item in items.iter().take(512) {
             if let Value::String(name) = item {
-                if name.starts_with("org.mpris.MediaPlayer2.") && name.len() <= 256 {
+                if valid_mpris_bus_name(name) && !players.contains(name) {
                     players.push(name.clone());
                 }
             }
@@ -902,12 +1735,55 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
     Ok(best)
 }
 
-/// Drive a player: `PlayPause` / `Next` / `Previous`.
-pub fn mpris_control(conn: &mut Connection, bus_name: &str, method: &str) -> Result<(), String> {
-    if !matches!(method, "PlayPause" | "Next" | "Previous")
-        || !bus_name.starts_with("org.mpris.MediaPlayer2.")
-    {
-        return Err("refused: not an MPRIS transport method".into());
+fn valid_mpris_bus_name(name: &str) -> bool {
+    name.len() <= 255
+        && name.starts_with("org.mpris.MediaPlayer2.")
+        && name["org.mpris.MediaPlayer2.".len()..]
+            .split('.')
+            .all(|el| {
+                !el.is_empty()
+                    && (el.as_bytes()[0].is_ascii_alphabetic() || el.as_bytes()[0] == b'_')
+                    && el
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            })
+}
+
+/// Whether a transport method is advertised by this session.
+pub fn mpris_control_allowed(session: &MediaSession, method: &str) -> bool {
+    session.can_control
+        && match method {
+            "PlayPause" => session.can_play_pause,
+            "Next" => session.can_next,
+            "Previous" => session.can_previous,
+            _ => false,
+        }
+}
+
+/// Drive a player: `PlayPause` / `Next` / `Previous`. The
+/// session that advertised the capability is required — a
+/// bare bus name + method would bypass CanControl/Can*.
+#[cfg(not(unix))]
+pub fn mpris_control(
+    _conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    method: &str,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+        return Err("refused: transport not advertised by this player".into());
+    }
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
+pub fn mpris_control(
+    conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    method: &str,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+        return Err("refused: transport not advertised by this player".into());
     }
     conn.call_timeout(
         Some(bus_name),
@@ -922,12 +1798,39 @@ pub fn mpris_control(conn: &mut Connection, bus_name: &str, method: &str) -> Res
 }
 
 /// Set player volume (0..=100) via the `Volume` property.
-pub fn mpris_set_volume(conn: &mut Connection, bus_name: &str, percent: u8) -> Result<(), String> {
-    if !bus_name.starts_with("org.mpris.MediaPlayer2.") {
-        return Err("refused: not an MPRIS player".into());
+/// Requires a controllable session that reported a volume.
+#[cfg(not(unix))]
+pub fn mpris_set_volume(
+    _conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    percent: u8,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name)
+        || !session.can_control
+        || session.volume.is_none()
+        || percent > 100
+    {
+        return Err("refused: volume not controllable on this player".into());
     }
-    let value = Value::variant(Value::Double(percent.min(100) as f64 / 100.0))
-        .map_err(|e| clean_error(&e))?;
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
+pub fn mpris_set_volume(
+    conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    percent: u8,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name)
+        || !session.can_control
+        || session.volume.is_none()
+        || percent > 100
+    {
+        return Err("refused: volume not controllable on this player".into());
+    }
+    let value =
+        Value::variant(Value::Double(percent as f64 / 100.0)).map_err(|e| clean_error(&e))?;
     conn.call_timeout(
         Some(bus_name),
         "/org/mpris/MediaPlayer2",
@@ -944,6 +1847,11 @@ pub fn mpris_set_volume(conn: &mut Connection, bus_name: &str, percent: u8) -> R
     .map_err(|e| clean_error(&e))
 }
 
+#[cfg(not(unix))]
+pub fn session_bus() -> Result<Connection, String> {
+    Err("D-Bus session bus unavailable on this platform (Unix-only)".into())
+}
+#[cfg(unix)]
 pub fn session_bus() -> Result<Connection, String> {
     let addresses = session_bus_addresses().map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
@@ -951,11 +1859,16 @@ pub fn session_bus() -> Result<Connection, String> {
 
 // ---------- logind lock request (request-only) ----------
 
+#[cfg(not(unix))]
 pub fn system_bus() -> Result<Connection, String> {
-    let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
-        .ok()
-        .filter(|a| !a.is_empty())
-        .unwrap_or_else(|| "unix:path=/run/dbus/system_bus_socket".into());
+    Err("D-Bus system bus unavailable on this platform (Unix-only)".into())
+}
+#[cfg(unix)]
+pub fn system_bus() -> Result<Connection, String> {
+    // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
+    // the lock-screen environment point logind calls at a fake
+    // bus.
+    let address = "unix:path=/run/dbus/system_bus_socket".to_string();
     let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
 }
@@ -964,6 +1877,13 @@ pub fn system_bus() -> Result<Connection, String> {
 /// back to `Manager.LockSessions()`. This is a *request*: the OS
 /// owns the real lock surface, so the result is reported as a
 /// request outcome and never as "session locked by Crabby".
+#[cfg(not(unix))]
+pub fn request_system_lock() -> Result<String, String> {
+    Err("System lock request unavailable: logind is Unix-only; \
+         no lock was requested."
+        .into())
+}
+#[cfg(unix)]
 pub fn request_system_lock() -> Result<String, String> {
     let mut conn = system_bus()?;
     let pid = std::process::id();
@@ -978,7 +1898,14 @@ pub fn request_system_lock() -> Result<String, String> {
         )
         .ok()
         .and_then(|v| match v.first() {
-            Some(Value::ObjectPath(p)) if p.starts_with("/org/freedesktop/login1/session/") => {
+            Some(Value::ObjectPath(p))
+                if p.strip_prefix("/org/freedesktop/login1/session/")
+                    .is_some_and(|rest| {
+                        !rest.is_empty()
+                            && !rest.contains('/')
+                            && rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    }) =>
+            {
                 Some(p.clone())
             }
             _ => None,
@@ -1015,6 +1942,59 @@ pub fn request_system_lock() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proof8_filtered_passwd_row_shadows_later_identity() {
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       alice:x:1001:1001:Alice:/home/alice:/bin/bash\n";
+        assert!(parse_passwd_users(content, Some(1001)).is_empty());
+        assert_eq!(username_for_uid(content, 1001), None);
+    }
+
+    #[test]
+    fn proof8_malformed_read_row_still_suppresses_unread_twin() {
+        let now = 1_700_000_000;
+        let unread = format!("1\t{}\t1\t0\t0\tMail\tHello\tbody\t\t\t", now - 60);
+        // Read twin with a future timestamp / bad urgency /
+        // overlong line: each must still claim id 1.
+        for read in [
+            format!("1\t{}\t1\t1\t0\tMail\tHello\tbody\t\t\t", now + 10_000),
+            format!("1\t{}\t9\t1\t0\tMail\tHello\tbody\t\t\t", now - 30),
+            format!(
+                "1\t{}\t1\t1\t0\tMail\t{}\tbody\t\t\t",
+                now - 30,
+                "x".repeat(20_000)
+            ),
+        ] {
+            let content = format!("crabby-shell-notifications 1\n{unread}\n{read}\n");
+            assert!(
+                parse_notifications_at(&content, now).is_empty(),
+                "{read:.60}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof8_low_discharging_battery_not_hidden_by_full_one() {
+        let root = std::env::temp_dir().join(format!("crabby-lock-batt8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, status, cap) in [("BAT0", "Full", "100"), ("BAT1", "Discharging", "5")] {
+            let bat = root.join(dir);
+            std::fs::create_dir_all(&bat).unwrap();
+            for (name, value) in [
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", status),
+                ("capacity", cap),
+            ] {
+                std::fs::write(bat.join(name), value).unwrap();
+            }
+        }
+        let (status, _label) = read_battery_from(&root);
+        assert!(status.is_low(), "{status:?}");
+        assert_eq!(status.percent, Some(5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use super::*;
     use crate::model::CredentialKind;
 
@@ -1042,6 +2022,121 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         assert!(!format!("{users:?}").contains("/home/"));
         assert_eq!(username_for_uid(PASSWD, 1000).as_deref(), Some("roshan"));
         assert_eq!(username_for_uid(PASSWD, 4242), None);
+        // A second name for the same uid is ambiguous identity
+        // evidence (proof171): neither lists as signed-in.
+        let alias = parse_passwd_users(
+            "roshan:x:1000:1000:R:/home/r:/bin/bash\nalias:x:1000:1000:A:/home/a:/bin/bash\n",
+            Some(1000),
+        );
+        assert!(alias.is_empty(), "{alias:?}");
+    }
+
+    #[test]
+    fn passwd_uid_spelling_must_be_canonical() {
+        // Non-canonical uid/gid spellings are not the identity
+        // other passwd readers resolve: they must not list,
+        // must not claim signed-in, and must not shadow the
+        // canonical entry for the same uid.
+        for bad in [
+            "+1000",
+            "01000",
+            " 1000",
+            "1000 ",
+            "0001000",
+            "4294967296",
+            "99999999999999999999",
+            "4294967295",
+            "10_00",
+            "0x3e8",
+        ] {
+            let text = format!("evil:x:{bad}:1000:E:/home/e:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, Some(1000)).is_empty(),
+                "uid {bad:?}"
+            );
+            assert_eq!(username_for_uid(&text, 1000), None, "uid {bad:?}");
+        }
+        for bad in ["+0", "00", " 0", "0 "] {
+            let text = format!("evil:x:{bad}:0:E:/root:/bin/bash\n");
+            assert_eq!(username_for_uid(&text, 0), None, "uid {bad:?}");
+        }
+        // Gid is part of the identity record: malformed gid
+        // rejects the row instead of being ignored.
+        for bad_gid in ["+1000", "01000", "garbage", "", "4294967295"] {
+            let text = format!("roshan:x:1000:{bad_gid}:R:/home/r:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, Some(1000)).is_empty(),
+                "gid {bad_gid:?}"
+            );
+            assert_eq!(username_for_uid(&text, 1000), None, "gid {bad_gid:?}");
+        }
+        // Whitespace-trimmed username/shell are not canonical
+        // passwd fields either.
+        assert!(
+            parse_passwd_users(" roshan:x:1000:1000:R:/home/r:/bin/bash\n", Some(1000)).is_empty()
+        );
+        assert!(
+            parse_passwd_users("roshan:x:1000:1000:R:/home/r: /bin/bash\n", Some(1000)).is_empty()
+        );
+        // A non-canonical first row must not shadow the real
+        // canonical row for the current uid.
+        let text = "evil:x:+1000:1000:E:/home/e:/bin/bash\n\
+                    roshan:x:1000:1000:R:/home/r:/bin/bash\n";
+        let users = parse_passwd_users(text, Some(1000));
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "roshan");
+        assert!(users[0].signed_in);
+        assert_eq!(username_for_uid(text, 1000).as_deref(), Some("roshan"));
+        // Canonical edge uids still resolve.
+        assert_eq!(username_for_uid(PASSWD, 0).as_deref(), Some("root"));
+        assert_eq!(username_for_uid(PASSWD, 65534).as_deref(), Some("nobody"));
+    }
+
+    #[test]
+    fn username_for_uid_ambiguous_or_oversize_fails_closed() {
+        // Two distinct names claiming one uid: no first-wins
+        // identity guess. The same name repeated is unambiguous.
+        assert_eq!(
+            username_for_uid(
+                "evil:x:1000:1000:E:/home/e:/bin/bash\nroshan:x:1000:1000:R:/home/r:/bin/bash\n",
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            username_for_uid(
+                "roshan:x:1000:1000:R:/home/r:/bin/bash\nroshan:x:1000:1000:R:/home/r:/bin/bash\n",
+                1000
+            )
+            .as_deref(),
+            Some("roshan")
+        );
+        // Oversize passwd text is refused, not scanned.
+        let mut big = String::from("roshan:x:1000:1000:R:/home/r:/bin/bash\n");
+        while big.len() <= 1024 * 1024 {
+            big.push_str("# padding padding padding padding\n");
+        }
+        assert_eq!(username_for_uid(&big, 1000), None);
+    }
+
+    #[test]
+    fn passwd_current_user_survives_user_cap() {
+        // Filler rows must not push the current user out of
+        // the capped list.
+        let mut text = String::new();
+        for i in 0..512u32 {
+            text.push_str(&format!(
+                "u{}:x:{}:{}:U:/home/u:/bin/bash\n",
+                1000 + i,
+                1000 + i,
+                1000 + i
+            ));
+        }
+        text.push_str("roshan:x:2000:2000:R:/home/r:/bin/bash\n");
+        let users = parse_passwd_users(&text, Some(2000));
+        assert_eq!(users.len(), 512);
+        assert_eq!(users[0].id, "roshan");
+        assert!(users[0].signed_in);
     }
 
     #[test]
@@ -1153,9 +2248,11 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         assert_eq!(net.kind, NetworkKind::Wifi);
         assert_eq!(net.ssid, None, "SSID is never invented");
         assert_eq!(net.signal_bars, 3);
-        assert!(net.vpn_active);
+        // wg0 is up but the default route is via wlan0: traffic
+        // is not in the tunnel, so no VPN claim.
+        assert!(!net.vpn_active);
         // Ethernet default route.
-        let route_eth = "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003\n";
+        let route_eth = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 100 00000000\n";
         let net = network_status(route_eth, "", &[("eth0".into(), "up".into())]);
         assert_eq!(net.kind, NetworkKind::Ethernet);
         assert!(!net.vpn_active);
@@ -1182,7 +2279,8 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         let items = parse_notifications(text);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, 3);
-        assert_eq!(items[0].title, "Hello there");
+        // Unread duplicates: the newest row for an id wins.
+        assert_eq!(items[0].title, "Duplicate id");
         assert!(!items[0].sensitive);
         assert!(items[1].sensitive, "auth category marks sensitive");
         assert!(parse_notifications("nope\n").is_empty());
@@ -1319,8 +2417,1328 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         )])];
         let m = extract_mpris(&props, Some("VLC")).unwrap();
         assert_eq!(m.volume, None);
-        assert_eq!(m.title, "VLC");
+        // Player identity is not a track title.
+        assert_eq!(m.title, "Unknown title");
         assert_eq!(m.state, PlaybackState::Paused);
         assert!(extract_mpris(&[], None).is_none());
+    }
+
+    #[test]
+    fn proof5_notifications_reject_garbage_read_flag_and_extra_fields() {
+        let row = |read: &str, extra: &str| {
+            format!(
+            "crabby-shell-notifications 1\n1\t1000\t1\t{read}\t0\tMail\tTitle\tBody\t\t\t{extra}\n"
+        )
+        };
+        assert_eq!(parse_notifications(&row("0", "")).len(), 1);
+        assert!(parse_notifications(&row("garbage", "")).is_empty());
+        assert!(parse_notifications(&row("2", "")).is_empty());
+        assert!(
+            parse_notifications(&row("0", "\textra")).is_empty(),
+            "extra field"
+        );
+    }
+
+    #[test]
+    fn proof5_battery_minutes_never_wraps_and_down_iface_is_offline() {
+        // remaining*60/rate chosen so the i128 quotient wraps i64 to 60.
+        let mins = battery_minutes(
+            BatteryState::Discharging,
+            Some(i64::MAX / 2),
+            Some(i64::MAX / 2),
+            Some(1),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(mins, None);
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        let status = network_status(route, "", &[("eth0".into(), "down".into())]);
+        assert_eq!(
+            status.kind,
+            NetworkKind::Offline,
+            "default route on down iface"
+        );
+    }
+
+    #[test]
+    fn proof5_chkpwd_refuses_option_user_and_nul_secret() {
+        let mut auth = UnixChkpwdAuthenticator::with_helper(
+            std::path::PathBuf::from("/bin/true"),
+            "--help".into(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx("--help"), b"secret"),
+            AuthOutcome::BackendUnavailable
+        );
+        let mut auth = UnixChkpwdAuthenticator::with_helper(
+            std::path::PathBuf::from("/bin/true"),
+            "roshan".into(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx("roshan"), b"sec\0ret"),
+            AuthOutcome::BackendUnavailable
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx("roshan"), b""),
+            AuthOutcome::BackendUnavailable
+        );
+    }
+
+    #[test]
+    fn proof5_mpris_missing_can_play_pause_is_not_ready() {
+        let props = vec![dict(vec![(
+            "PlaybackStatus",
+            Value::String("Paused".into()),
+        )])];
+        let m = extract_mpris(&props, Some("VLC")).unwrap();
+        assert!(
+            !m.can_play_pause,
+            "missing CanPlay/CanPause must not claim ready"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn battery_minutes_huge_counters_do_not_wrap() {
+        // remaining*60/rate far beyond i64: casting i128 -> i64
+        // before the range check wraps into a plausible value.
+        for (now, full, rate) in [
+            (i64::MAX / 2, i64::MAX / 2, 1),
+            (i64::MAX, i64::MAX, 3),
+            (4_000_000_000_000_000_000, 4_000_000_000_000_000_000, 7),
+        ] {
+            assert_eq!(
+                battery_minutes(
+                    BatteryState::Discharging,
+                    Some(now),
+                    Some(full),
+                    Some(rate),
+                    None,
+                    None,
+                    None,
+                ),
+                None,
+                "now {now} full {full} rate {rate}"
+            );
+        }
+        // Sane values still estimate.
+        assert_eq!(
+            battery_minutes(
+                BatteryState::Discharging,
+                Some(30_000_000),
+                Some(60_000_000),
+                Some(10_000_000),
+                None,
+                None,
+                None,
+            ),
+            Some(180)
+        );
+    }
+
+    #[test]
+    fn notifications_sensitive_content_detected() {
+        let content = "crabby-shell-notifications 1\n\
+            1\t1700000000\t1\t0\t0\tMessages\tYour OTP is 123456\tDo not share\t\tchat\t\n\
+            2\t1700000001\t1\t0\t0\tBank\tPassword reset\tUse code 998877\t\tchat\t\n\
+            3\t1700000002\t1\t0\t0\tMail\tLunch tomorrow?\tSee you at noon\t\tchat\t\n";
+        let items = parse_notifications(content);
+        assert_eq!(items.len(), 3);
+        let by_id = |id: u64| items.iter().find(|n| n.id == id).unwrap();
+        assert!(by_id(1).sensitive, "OTP in title must be sensitive");
+        assert!(by_id(2).sensitive, "password in title must be sensitive");
+        assert!(!by_id(3).sensitive);
+    }
+
+    #[test]
+    fn notifications_category_only_security_verification_sensitive() {
+        // Regression: bare category terms must mark sensitive
+        // even when title/body contain no "... code" phrase.
+        let content = "crabby-shell-notifications 1\n\
+            1\t1700000000\t1\t0\t0\tAccounts\tSign-in attempt\tApprove on your phone\t\tsecurity\t\n\
+            2\t1700000001\t1\t0\t0\tAccounts\tConfirm it is you\tTap to continue\t\tverification\t\n\
+            3\t1700000002\t1\t0\t0\tMail\tLunch tomorrow?\tSee you at noon\t\tchat\t\n";
+        let items = parse_notifications(content);
+        assert_eq!(items.len(), 3);
+        let by_id = |id: u64| items.iter().find(|n| n.id == id).unwrap();
+        assert!(by_id(1).sensitive, "security category alone is sensitive");
+        assert!(
+            by_id(2).sensitive,
+            "verification category alone is sensitive"
+        );
+        assert!(!by_id(3).sensitive);
+    }
+
+    #[test]
+    fn notifications_malformed_fields_skipped() {
+        // read flag must be exactly 0/1, urgency/resident sane,
+        // exactly 11 fields, created not absurd.
+        let content = "crabby-shell-notifications 1\n\
+            1\t1700000000\t1\t2\t0\tApp\tTitle\tBody\t\tchat\t\n\
+            2\t1700000000\t9\t0\t0\tApp\tTitle\tBody\t\tchat\t\n\
+            3\t-5\t1\t0\t0\tApp\tTitle\tBody\t\tchat\t\n\
+            4\t1700000000\t1\t0\t0\tApp\tTitle\tBody\t\tchat\t\textra\n\
+            5\t1700000000\t1\t0\t0\tApp\tGood\tBody\t\tchat\t\n";
+        let items = parse_notifications(content);
+        assert_eq!(
+            items.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![5],
+            "only the well-formed row survives: {items:?}"
+        );
+    }
+
+    #[test]
+    fn passwd_duplicate_uid_not_both_current() {
+        let content = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+mallory:x:1000:1000:Alice:/home/mallory:/bin/bash
+bob:x:1001:1001:Bob:/home/bob:/bin/bash
+";
+        let users = parse_passwd_users(content, Some(1000));
+        // Differing duplicate uid poisons both (proof171).
+        assert_eq!(users.iter().filter(|u| u.signed_in).count(), 0);
+        assert_eq!(users.len(), 1, "duplicate uid rows: {users:?}");
+        assert_eq!(users[0].id, "bob");
+    }
+
+    #[test]
+    fn mpris_extract_invalid_status_and_capabilities() {
+        // No/invalid PlaybackStatus: no session, not "Stopped".
+        let props = vec![dict_for_test(vec![(
+            "Metadata",
+            Value::dict(
+                "s",
+                "v",
+                vec![(
+                    Value::String("xesam:title".into()),
+                    Value::variant(Value::String("Song".into())).unwrap(),
+                )],
+            ),
+        )])];
+        assert!(extract_mpris(&props, Some("Player")).is_none());
+        let props = vec![dict_for_test(vec![(
+            "PlaybackStatus",
+            Value::String("Exploding".into()),
+        )])];
+        assert!(extract_mpris(&props, Some("Player")).is_none());
+        // Missing CanPlay/CanPause must not default to allowed.
+        let props = vec![dict_for_test(vec![
+            ("PlaybackStatus", Value::String("Paused".into())),
+            (
+                "Metadata",
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("xesam:title".into()),
+                        Value::variant(Value::String("Song".into())).unwrap(),
+                    )],
+                ),
+            ),
+        ])];
+        let m = extract_mpris(&props, Some("Player")).unwrap();
+        assert!(!m.can_play_pause, "capability granted by default");
+        // CanControl=false disables transport even if Can* say yes.
+        let props = vec![dict_for_test(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanControl", Value::Bool(false)),
+            ("CanPlay", Value::Bool(true)),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+            ("CanGoPrevious", Value::Bool(true)),
+        ])];
+        let m = extract_mpris(&props, Some("Player")).unwrap();
+        assert!(!m.can_play_pause && !m.can_next && !m.can_previous);
+    }
+
+    fn dict_for_test(pairs: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn mpris_position_without_duration_not_zeroed() {
+        let props = vec![dict_for_test(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("Position", Value::Int64(84_000_000)),
+        ])];
+        let m = extract_mpris(&props, Some("Player")).unwrap();
+        assert_eq!(m.position_secs, 84, "position clamped to missing duration");
+        assert_eq!(m.duration_secs, 0);
+    }
+
+    #[test]
+    fn network_vpn_and_route_metric() {
+        // "wgate0" is not WireGuard; "wg0" is.
+        let status = network_status(
+            "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+             eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n",
+            "",
+            &[
+                ("eth0".into(), "up".into()),
+                ("wgate0".into(), "up".into()),
+                ("tunnel9".into(), "up".into()),
+            ],
+        );
+        assert!(!status.vpn_active, "prefix lookalikes counted as VPN");
+        // Default route via the tunnel itself: VPN claim true.
+        let status = network_status(
+            "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+             wg0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n",
+            "",
+            &[("wg0".into(), "up".into())],
+        );
+        assert!(status.vpn_active);
+        // Lowest metric default route wins, not the first line.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+            eth0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0\n\
+            wlan0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        assert_eq!(parse_default_route(route).as_deref(), Some("wlan0"));
+    }
+
+    #[test]
+    fn chkpwd_rejects_nul_secret_and_bad_user() {
+        // A secret containing NUL would be truncated by the
+        // helper's C-string read: "pw\0junk" must not verify as
+        // "pw". Fail closed without invoking the helper.
+        let mut auth = UnixChkpwdAuthenticator::with_helper(
+            PathBuf::from("/bin/true"),
+            "alice".into(),
+            Duration::from_secs(1),
+        );
+        let ctx = AuthContext {
+            user_id: "alice",
+            session_id: None,
+            kind: crate::model::CredentialKind::Password,
+            entry_len: 4,
+        };
+        assert_eq!(
+            auth.verify_secure(&ctx, b"pw\0junk"),
+            AuthOutcome::BackendUnavailable
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx, b""),
+            AuthOutcome::BackendUnavailable
+        );
+        // Option-like username must never reach the helper argv.
+        let mut auth = UnixChkpwdAuthenticator::with_helper(
+            PathBuf::from("/bin/true"),
+            "--help".into(),
+            Duration::from_secs(1),
+        );
+        let ctx = AuthContext {
+            user_id: "--help",
+            session_id: None,
+            kind: crate::model::CredentialKind::Password,
+            entry_len: 4,
+        };
+        assert_eq!(
+            auth.verify_secure(&ctx, b"pw"),
+            AuthOutcome::BackendUnavailable
+        );
+    }
+
+    #[test]
+    fn seeded_lock_parsers_invariants() {
+        let mut s = 0x5eed_10ccu64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..2000 {
+            let r = next();
+            let now = (r % 4_000_000_000) as i64;
+            let full = ((r >> 16) % 4_000_000_000) as i64;
+            let rate = ((r >> 32) % 1_000_000) as i64;
+            if let Some(mins) = battery_minutes(
+                if r % 2 == 0 {
+                    BatteryState::Charging
+                } else {
+                    BatteryState::Discharging
+                },
+                Some(now),
+                Some(full),
+                Some(rate),
+                None,
+                None,
+                None,
+            ) {
+                assert!((0..=7 * 24 * 60).contains(&mins));
+            }
+            let bars = signal_bars((r % 2000) as f64 - 500.0);
+            assert!(bars <= 4);
+            let content = format!(
+                "crabby-shell-notifications 1\n{}\t{}\t{}\t{}\t0\tApp{}\tTitle {}\tBody\t\tcat{}\t\n",
+                r % 100,
+                1_700_000_000 + (r % 100_000) as i64,
+                r % 4,
+                r % 2,
+                r % 10,
+                r % 10,
+                r % 10,
+            );
+            let items = parse_notifications(&content);
+            assert!(items.len() <= 20);
+            for n in &items {
+                assert!(n.title.chars().count() <= 120);
+                assert!(n.at_unix >= 0);
+            }
+        }
+    }
+    #[test]
+    fn proof16_notifications_duplicate_and_malformed_fields() {
+        // First row for an id wins even when read: a second unread
+        // twin must not resurrect it on the lock screen.
+        let text = "crabby-shell-notifications 1\n1\t100\t1\t1\t0\tMail\tRead\tBody\t\tchat\t\n1\t200\t1\t0\t0\tMail\tUnread twin\tBody\t\tchat\t\n";
+        assert!(parse_notifications(text).is_empty());
+        // Non-canonical id/created and malformed escapes in any
+        // field (incl. category/icon/actions) skip the row.
+        for row in [
+            "+1\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "01\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t+100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t0100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\\q\tchat\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\t\\q\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t\\q",
+        ] {
+            let text = format!("crabby-shell-notifications 1\n{row}\n");
+            assert!(parse_notifications(&text).is_empty(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn proof16_route_and_wireless_conflicts_are_unknown() {
+        // Equal-metric default routes via different ifaces: ambiguous.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 100 00000000\nwlan0 00000000 0101A8C0 0003 0 0 100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        // Non-canonical metric/flags are not kernel spellings.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 +3 0 0 100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 +100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        // Conflicting duplicate wireless rows drop the iface rather
+        // than letting the first spoof full signal.
+        let wireless = "wlan0: 0000 70. -40. -256 0 0 0\nwlan0: 0000 1. -90. -256 0 0 0\n";
+        assert!(
+            parse_wireless(wireless).is_empty(),
+            "{:?}",
+            parse_wireless(wireless)
+        );
+        // Scientific-notation / signed link values are not /proc spellings.
+        assert!(parse_wireless("wlan0: 0000 7e1 -40. -256 0 0 0\n").is_empty());
+        assert!(parse_wireless("wlan0: 0000 +70. -40. -256 0 0 0\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    use crate::model::NotificationPrivacy;
+
+    #[test]
+    fn sensitivity_obfuscation_and_bare_codes() {
+        for (title, body) in [
+            ("pass\u{200b}word: 123456", ""),
+            ("pаssword", ""), // Cyrillic а
+            ("ｐａｓｓｗｏｒｄ", ""),
+            ("p455w0rd", ""),
+            ("0tp", ""),
+            ("p a s s w o r d", ""),
+            ("Your code is 123456", ""),
+            ("Login PIN 123456", ""),
+            ("Approve sign-in", ""),
+            ("123456", ""),
+            ("1 2 3 4 5 6", ""),
+            ("Meeting", "Reset your credential"),
+        ] {
+            assert!(
+                notification_is_sensitive("Mail", title, body, ""),
+                "{title:?}/{body:?} must be sensitive"
+            );
+        }
+        for (title, body) in [
+            ("Author visit", "The codec shipped in 2026"),
+            ("Shipping update", "Arrives Tuesday"),
+            ("Invoice", "Balance due"),
+        ] {
+            assert!(
+                !notification_is_sensitive("Mail", title, body, ""),
+                "{title:?} must stay non-sensitive"
+            );
+        }
+        // Category-only bare terms remain sensitive (proof fix).
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Sign-in attempt",
+            "Approve on your phone",
+            "security"
+        ));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "",
+            "verification"
+        ));
+    }
+
+    #[test]
+    fn notifications_future_read_duplicate_and_bad_category() {
+        let now = 1_700_000_000;
+        let text = format!(
+            "crabby-shell-notifications 1\n\
+             1\t{}\t1\t0\t0\tMail\tFuture\tbody\t\t\t\n\
+             2\t{}\t1\t1\t0\tMail\tRead\tbody\t\t\t\n\
+             2\t{}\t1\t0\t0\tMail\tUnread duplicate\tbody\t\t\t\n\
+             3\t{}\t1\t0\t0\tMail\tHello\tbody\t\tsecu\\x72ity\t\n\
+             4\t{}\t1\t0\t0\tMail\tReal\tbody\t\t\t\n\
+             4\t{}\t1\t0\t0\tMail\tReal updated\tbody\t\t\t\n",
+            now + 100_000,
+            now - 10,
+            now - 5,
+            now - 4,
+            now - 30,
+            now - 20,
+        );
+        let notes = parse_notifications_at(&text, now);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].title, "Real updated", "newest duplicate wins");
+        // Preview reclassifies even when the flag lies, and
+        // hides a secret-carrying app field under HideBody.
+        let forged = LockNotification {
+            id: 9,
+            app: "Your code is 123456".into(),
+            title: "Hello".into(),
+            body: "123456".into(),
+            at_unix: now,
+            sensitive: false,
+        };
+        let preview = crate::model::preview_notification(&forged, NotificationPrivacy::HideBody);
+        assert_eq!(preview.app, None);
+        assert_eq!(preview.title, None);
+        assert_eq!(preview.body, None);
+    }
+
+    #[test]
+    fn passwd_identity_canonical_and_env_not_trusted() {
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       bob:x:1000:1000:Bob:/home/bob:/bin/bash\n\
+                       carol:x:1001:1001:Carol:/home/carol:/bin/true\n\
+                       dave:x:+1002:1002:Dave:/home/dave:/bin/bash\n";
+        // proof15: alice's nologin first row claims uid 1000,
+        // so bob's later valid row for that uid is neither
+        // listed nor resolved as the signed-in identity
+        // (supersedes the earlier bob-listed expectation).
+        let users = parse_passwd_users(content, Some(1000));
+        assert!(users.is_empty(), "{users:?}");
+        assert_eq!(username_for_uid(content, 1000), None);
+        // $USER never overrides a known uid.
+        assert_eq!(
+            current_username(Some(content), Some(4242), Some("alice")),
+            None
+        );
+        assert_eq!(current_username(None, Some(1000), Some("alice")), None);
+    }
+
+    #[test]
+    fn route_mask_metric_and_missing_operstate() {
+        let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask\n";
+        // Non-zero mask: not a default route.
+        assert_eq!(
+            parse_default_route(&format!(
+                "{header}eth0 00000000 0101A8C0 0003 0 0 100 FFFFFFFF\n"
+            )),
+            None
+        );
+        // Garbage metric must not win as metric 0.
+        let route = format!(
+            "{header}eth0 00000000 0101A8C0 0003 0 0 junk 00000000\n\
+             wlan0 00000000 0101A8C0 0003 0 0 600 00000000\n"
+        );
+        assert_eq!(parse_default_route(&route).as_deref(), Some("wlan0"));
+        // Missing operstate is offline, not online.
+        let route = format!("{header}eth0 00000000 0101A8C0 0003 0 0 100 00000000\n");
+        assert_eq!(network_status(&route, "", &[]).kind, NetworkKind::Offline);
+        // Tunnel up but default via Ethernet: no VPN claim.
+        let status = network_status(
+            &route,
+            "",
+            &[("eth0".into(), "up".into()), ("wg0".into(), "up".into())],
+        );
+        assert_eq!(status.kind, NetworkKind::Ethernet);
+        assert!(!status.vpn_active);
+        // Wireless link 0 is offline; wl* without wireless rows
+        // is Wi-Fi with unknown bars, not Ethernet.
+        let wroute = format!("{header}wlan0 00000000 0101A8C0 0003 0 0 100 00000000\n");
+        let wireless = "wlan0: 0000 0. -61. -256 0 0 0\n";
+        assert_eq!(
+            network_status(&wroute, wireless, &[("wlan0".into(), "up".into())]).kind,
+            NetworkKind::Offline
+        );
+        assert_eq!(
+            network_status(&wroute, "", &[("wlan0".into(), "up".into())]).kind,
+            NetworkKind::Wifi
+        );
+    }
+
+    #[test]
+    fn notifications_path_requires_absolute_bases() {
+        assert_eq!(
+            notifications_path_from(Some("relative.txt"), None, Some("/home/u")),
+            PathBuf::from("/home/u/.local/share/crabby-shell/notifications.txt")
+        );
+        assert_eq!(
+            notifications_path_from(None, Some("relative"), Some("/home/u")),
+            PathBuf::from("/home/u/.local/share/crabby-shell/notifications.txt")
+        );
+        assert_eq!(
+            notifications_path_from(Some("/tmp/n.txt"), None, None),
+            PathBuf::from("/tmp/n.txt")
+        );
+    }
+
+    fn mpris_props(state: &str, extra: Vec<(&str, Value)>) -> Vec<Value> {
+        let mut entries = vec![
+            (
+                Value::String("PlaybackStatus".into()),
+                Value::variant(Value::String(state.into())).unwrap(),
+            ),
+            (
+                Value::String("Metadata".into()),
+                Value::variant(Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("xesam:title".into()),
+                        Value::variant(Value::String("Song".into())).unwrap(),
+                    )],
+                ))
+                .unwrap(),
+            ),
+        ];
+        for (k, v) in extra {
+            entries.push((Value::String(k.into()), Value::variant(v).unwrap()));
+        }
+        vec![Value::dict("s", "v", entries)]
+    }
+
+    #[test]
+    fn mpris_state_gated_play_pause_and_hostile_values() {
+        // Playing + CanPlay but not CanPause: PlayPause refused.
+        let m = extract_mpris(
+            &mpris_props(
+                "Playing",
+                vec![
+                    ("CanPlay", Value::Bool(true)),
+                    ("CanPause", Value::Bool(false)),
+                    ("Volume", Value::Double(2.0)),
+                    ("Position", Value::Int64(-5_000_000)),
+                ],
+            ),
+            Some(""),
+        )
+        .unwrap();
+        assert!(!m.can_play_pause);
+        assert_eq!(m.volume, None, "out-of-range volume is unknown");
+        assert_eq!(m.position_secs, 0);
+        assert!(!mpris_control_allowed(&m, "PlayPause"));
+        // Wrong-typed CanControl disables everything.
+        let m = extract_mpris(
+            &mpris_props(
+                "Paused",
+                vec![
+                    ("CanControl", Value::Int32(0)),
+                    ("CanPlay", Value::Bool(true)),
+                ],
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(!m.can_control && !m.can_play_pause);
+        // No title + identity: title is not fabricated.
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            vec![(
+                Value::String("PlaybackStatus".into()),
+                Value::variant(Value::String("Paused".into())).unwrap(),
+            )],
+        )];
+        let m = extract_mpris(&props, Some("Spotify")).unwrap();
+        assert_eq!(m.title, "Unknown title");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_read_row_after_unread_suppresses_it() {
+        let now = 1_700_000_000;
+        // Natural append order: unread row first, read row later.
+        let text = format!(
+            "crabby-shell-notifications 1\n\
+             7\t{}\t1\t0\t0\tMail\tSecret title\tbody\t\t\t\n\
+             7\t{}\t1\t1\t0\tMail\tSecret title\tbody\t\t\t\n\
+             8\t{}\t1\t0\t0\tMail\tKeep\tbody\t\t\t\n",
+            now - 30,
+            now - 20,
+            now - 10
+        );
+        let notes = parse_notifications_at(&text, now);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].id, 8);
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_read_twin_after_unread_suppresses_it() {
+        let text = "crabby-shell-notifications 1\n1\t100\t1\t0\t0\tMail\tSecret\t123456\t\t\t\n1\t100\t1\t1\t0\tMail\tSecret\t123456\t\t\t\n2\t100\t1\t0\t0\tMail\tHi\tthere\t\t\t\n";
+        let out = parse_notifications_at(text, 1000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].id, 2);
+    }
+
+    #[test]
+    fn proof29_passwd_padded_alias_ambiguity_order_independent() {
+        let gecos = "é".repeat(2100);
+        let alice = "alice:x:1000:1000:Alice:/home/alice:/bin/bash";
+        let bob = format!("bob:x:1000:1000:{gecos}:/home/bob:/bin/bash");
+        for text in [format!("{alice}\n{bob}\n"), format!("{bob}\n{alice}\n")] {
+            assert_eq!(
+                username_for_uid(&text, 1000),
+                None,
+                "two login names for one uid must fail closed in either order"
+            );
+        }
+        assert_eq!(
+            username_for_uid(&format!("{alice}\n"), 1000).as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn proof29_battery_explicit_system_scope_outranks_missing_scope() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof29-battery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, scope, capacity, status) in [
+            ("AAA_Battery", None, "100", "Full"),
+            ("BAT1", Some("System"), "5", "Discharging"),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), "Battery").unwrap();
+            if let Some(scope) = scope {
+                std::fs::write(dir.join("scope"), scope).unwrap();
+            }
+            std::fs::write(dir.join("capacity"), capacity).unwrap();
+            std::fs::write(dir.join("status"), status).unwrap();
+        }
+        let (status, _label) = read_battery_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(status.percent, Some(5), "{status:?}");
+        assert!(status.is_low(), "{status:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_sysfs_battery_exact_shapes() {
+        // Pins: bare and single-trailing-newline sysfs spellings.
+        assert_eq!(parse_battery_state("Charging"), BatteryState::Charging);
+        assert_eq!(parse_battery_state("Charging\n"), BatteryState::Charging);
+        assert_eq!(
+            parse_battery_state("Not charging\n"),
+            BatteryState::NotCharging
+        );
+        // Padded / doubled-newline / Unicode-space spellings are
+        // not sysfs output and must not mint a state.
+        for bad in [
+            " Charging",
+            "Charging ",
+            "Charging\n\n",
+            "Charging\r\n",
+            "\tCharging\n",
+            "Charging\u{a0}",
+            "\u{a0}Charging",
+            "charging",
+        ] {
+            assert_eq!(parse_battery_state(bad), BatteryState::Unknown, "{bad:?}");
+        }
+        // Non-canonical sysfs values mint no percent/state/type.
+        let root = std::env::temp_dir().join(format!("crabby-lock-p134-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, ty, scope, capacity, status, present) in [
+            ("BAT0", " Battery ", "System", "64", "Discharging", "1"),
+            ("BAT1", "Battery", " System ", "64", "Discharging", "1"),
+            ("BAT2", "Battery", "System", "+64", "Discharging", "1"),
+            ("BAT3", "Battery", "System", "064", "Discharging", "1"),
+            ("BAT4", "Battery", "System", " 64\n", "Discharging", "1"),
+            ("BAT5", "Battery", "System", "64", " Discharging ", "1"),
+            ("BAT6", "Battery", "System", "64", "Discharging", "01"),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), ty).unwrap();
+            std::fs::write(dir.join("scope"), scope).unwrap();
+            std::fs::write(dir.join("capacity"), capacity).unwrap();
+            std::fs::write(dir.join("status"), status).unwrap();
+            std::fs::write(dir.join("present"), present).unwrap();
+        }
+        let (status, _) = read_battery_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        // BAT1 (padded scope) is not explicit-System, BAT2-4 mint
+        // no capacity, BAT5 no state, BAT6 present is not
+        // canonical 1/0 evidence; none may present 64% discharging.
+        assert_ne!(status.percent, Some(64), "{status:?}");
+    }
+
+    #[test]
+    fn proof134_route_wireless_operstate_canonical() {
+        let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+        let good = format!("{header}eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_route(&good).as_deref(), Some("eth0"));
+        for row in [
+            // Flags/gateway are fixed-width uppercase hex in /proc.
+            "eth0 00000000 0101A8C0 3 0 0 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 00003 0 0 100 00000000 0 0 0",
+            "eth0 00000000 101a8c0 0003 0 0 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C 0003 0 0 100 00000000 0 0 0",
+            // RefCnt/Use/MTU/Window/IRTT canonical decimal.
+            "eth0 00000000 0101A8C0 0003 +0 0 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 0003 0 00 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 0003 0 0 100 00000000 00 0 0",
+            // Field count must match the header; trailing junk is
+            // a spliced row, not this route.
+            "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0",
+            "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0 junk",
+        ] {
+            assert_eq!(
+                parse_default_route(&format!("{header}{row}\n")),
+                None,
+                "{row:?}"
+            );
+        }
+        // Missing/wrong header: first line is not silently skipped
+        // into a route, and a route row is not a header.
+        assert_eq!(
+            parse_default_route("eth0 00000000 0101A8C0 0003 0 0 100 00000000\n"),
+            None
+        );
+        assert_eq!(
+            parse_default_route(&format!(
+                "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003 0 0 100 00000000\n"
+            )),
+            None
+        );
+        // CRLF is not /proc shape.
+        assert_eq!(parse_default_route(&good.replace('\n', "\r\n")), None);
+        // Wireless: canonical status/link/level/noise/counters.
+        assert_eq!(
+            parse_wireless(" wlan0: 0000   49.  -61.  -256        0      0      0\n"),
+            vec![("wlan0".to_string(), 49.0)]
+        );
+        for bad in [
+            "wlan0: 0000 49.. -61. -256 0 0 0\n",
+            "wlan0: 0000 .5 -61. -256 0 0 0\n",
+            "wlan0: 0000 049. -61. -256 0 0 0\n",
+            "wlan0: junk 49. -61. -256 0 0 0\n",
+            "wlan0: 0000 49. junk -256 0 0 0\n",
+            "wlan0: 0000 49. -61. junk 0 0 0\n",
+            "wlan0: 0000 49. -61. -256 +0 0 0\n",
+            "wlan0 : 0000 49. -61. -256 0 0 0\n",
+            "\twlan0: 0000 49. -61. -256 0 0 0\n",
+            "wlan0: 0000 49.\n",
+        ] {
+            assert!(parse_wireless(bad).is_empty(), "{bad:?}");
+        }
+        // Operstate exact: padded is unknown, not online.
+        for state in [" up", "up ", "up\n\n", "UP", "\u{a0}up"] {
+            assert_eq!(
+                network_status(&good, "", &[("eth0".into(), state.into())]).kind,
+                NetworkKind::Offline,
+                "{state:?}"
+            );
+        }
+        assert_eq!(
+            network_status(&good, "", &[("eth0".into(), "up".into())]).kind,
+            NetworkKind::Ethernet
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof171_tests {
+    use super::*;
+
+    #[test]
+    fn proof171_passwd_parity_duplicate_poison_and_env_exact() {
+        // Locked/passwordless/traversing-home/CRLF rows are not
+        // sign-in targets (login parity), even for current uid.
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash\n\
+locked:!:1001:1001:Locked:/home/locked:/bin/bash\n\
+nopass::1002:1002:NP:/home/np:/bin/bash\n\
+star:*:1003:1003:Star:/home/star:/bin/bash\n\
+dotdot:x:1004:1004:DD:/home/../etc:/bin/bash\n\
+crlf:x:1005:1005:CR:/home/cr:/bin/bash\r\n";
+        let users = parse_passwd_users(content, Some(1001));
+        assert_eq!(
+            users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+            ["good"]
+        );
+        assert_eq!(username_for_uid(content, 1001), None);
+        // Differing duplicate name/uid poisons both identities;
+        // identical duplicate keeps one.
+        let dup = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+alice:x:1001:1001:Alice2:/home/alice2:/bin/zsh\n\
+bob:x:1002:1002:Bob:/home/bob:/bin/bash\n\
+carol:x:1002:1002:Carol:/home/carol:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n";
+        let users = parse_passwd_users(dup, Some(1000));
+        assert_eq!(
+            users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+            ["dave"]
+        );
+        // $USER fallback is exact, never trim-laundered.
+        assert_eq!(
+            current_username(None, None, Some("alice")).as_deref(),
+            Some("alice")
+        );
+        for env in [" alice", "alice ", "\u{a0}alice", "alice\n"] {
+            assert_eq!(current_username(None, None, Some(env)), None, "{env:?}");
+        }
+    }
+
+    #[test]
+    fn proof171_network_and_notifications_exact() {
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Conflicting duplicate operstate is unknown, not first-up.
+        assert_eq!(
+            network_status(
+                route,
+                "",
+                &[("eth0".into(), "up".into()), ("eth0".into(), "down".into())]
+            )
+            .kind,
+            NetworkKind::Offline
+        );
+        assert_eq!(
+            network_status(
+                route,
+                "",
+                &[("eth0".into(), "up".into()), ("eth0".into(), "up".into())]
+            )
+            .kind,
+            NetworkKind::Ethernet
+        );
+        // Wireless trailing fields are judged, not ignored junk.
+        assert!(parse_wireless("wlan0: 0000 49. -61. -256 0 0 0 junk\n").is_empty());
+        assert!(parse_wireless("wlan0: 0000 49. -61. -256 0 0 0 +1\n").is_empty());
+        assert_eq!(
+            parse_wireless("wlan0: 0000 49. -61. -256 0 0 0 0 0 0\n"),
+            vec![("wlan0".to_string(), 49.0)]
+        );
+        // Notification history is LF writer grammar; CRLF refuses
+        // whole instead of lines() laundering the last field.
+        let row = "1\t100\t1\t0\t0\tMail\tHi\tthere\t\t\t\n";
+        let lf = format!("crabby-shell-notifications 1\n{row}");
+        assert_eq!(parse_notifications_at(&lf, 1000).len(), 1);
+        assert!(parse_notifications_at(&lf.replace('\n', "\r\n"), 1000).is_empty());
+        // Equal-time conflicting unread duplicates drop the id;
+        // identical duplicate keeps one, newer still wins.
+        let conflict = format!(
+            "crabby-shell-notifications 1\n{row}1\t100\t1\t0\t0\tMail\tSpoofed\tthere\t\t\t\n2\t100\t1\t0\t0\tMail\tYo\tthere\t\t\t\n"
+        );
+        let out = parse_notifications_at(&conflict, 1000);
+        assert_eq!(out.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+        let same = format!("crabby-shell-notifications 1\n{row}{row}");
+        assert_eq!(parse_notifications_at(&same, 1000).len(), 1);
+    }
+
+    #[test]
+    fn proof171_mpris_duplicate_and_exact_status() {
+        let dict = |pairs: Vec<(&str, Value)>| {
+            vec![Value::dict(
+                "s",
+                "v",
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                    .collect(),
+            )]
+        };
+        // Exact status vocabulary: padding/format is not Playing.
+        for status in [" Playing", "Playing ", "\u{a0}Playing", "Play\u{200b}ing"] {
+            assert!(
+                extract_mpris(
+                    &dict(vec![("PlaybackStatus", Value::String(status.into()))]),
+                    None
+                )
+                .is_none(),
+                "{status:?}"
+            );
+        }
+        // Duplicate status is ambiguous evidence, not first-wins.
+        assert!(extract_mpris(
+            &dict(vec![
+                ("PlaybackStatus", Value::String("Playing".into())),
+                ("PlaybackStatus", Value::String("Stopped".into())),
+            ]),
+            None
+        )
+        .is_none());
+        // Duplicate CanControl true/false must not grant control.
+        let m = extract_mpris(
+            &dict(vec![
+                ("PlaybackStatus", Value::String("Paused".into())),
+                ("CanControl", Value::Bool(true)),
+                ("CanControl", Value::Bool(false)),
+                ("CanPlay", Value::Bool(true)),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert!(!m.can_control && !m.can_play_pause);
+        // Duplicate metadata title poisons that field only.
+        let metadata = Value::dict(
+            "s",
+            "v",
+            vec![
+                (
+                    Value::String("xesam:title".into()),
+                    Value::variant(Value::String("Real".into())).unwrap(),
+                ),
+                (
+                    Value::String("xesam:title".into()),
+                    Value::variant(Value::String("Spoofed".into())).unwrap(),
+                ),
+            ],
+        );
+        let m = extract_mpris(
+            &dict(vec![
+                ("PlaybackStatus", Value::String("Paused".into())),
+                ("Metadata", metadata),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(m.title, "Unknown title");
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_read_row_beyond_line_cap_still_suppresses() {
+        let now = 1_700_000_000i64;
+        let mut text = String::from("crabby-shell-notifications 1\n");
+        text.push_str(&format!(
+            "7\t{}\t1\t0\t0\tMail\tSecret\tbody\t\t\t\n",
+            now - 5000
+        ));
+        for i in 0..4095u64 {
+            text.push_str(&format!(
+                "{}\t{}\t1\t1\t0\tMail\tFiller\tbody\t\t\t\n",
+                1000 + i,
+                now - 4000
+            ));
+        }
+        // Data line 4097: the read row for id 7, then a fresh
+        // unread row. Neither may be frozen out by a prefix cap.
+        text.push_str(&format!(
+            "7\t{}\t1\t1\t0\tMail\tSecret\tbody\t\t\t\n",
+            now - 20
+        ));
+        text.push_str(&format!(
+            "99999\t{}\t1\t0\t0\tMail\tFresh\tbody\t\t\t\n",
+            now - 10
+        ));
+        let notes = parse_notifications_at(&text, now);
+        assert!(
+            !notes.iter().any(|n| n.id == 7),
+            "read row resurrects: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.id == 99999),
+            "newest row hidden: {notes:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_default_route_junk_prefix_and_bad_gateway() {
+        let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+        let route = "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Junk lines before the route must not hide it, and a
+        // headerless file must not lose its first route.
+        let mut junk = String::from(header);
+        for i in 0..5000 {
+            junk.push_str(&format!("junk{i} x x x x x x x\n"));
+        }
+        junk.push_str(route);
+        assert_eq!(parse_default_route(&junk).as_deref(), Some("eth0"));
+        assert_eq!(parse_default_route(route).as_deref(), Some("eth0"));
+        // Non-hex gateway is not a kernel route row.
+        let bad = format!("{header}eth0 00000000 ZZZZZZZZ 0003 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_route(&bad), None);
+        // Oversize flags field must not wrap into "up".
+        let big = format!("{header}eth0 00000000 0101A8C0 100000001 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_route(&big), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof9_battery_symlinked_device_dir_skipped() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof9-lock-bat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("type"), "Battery").unwrap();
+        std::fs::write(victim.join("status"), "Discharging").unwrap();
+        std::fs::write(victim.join("capacity"), "3").unwrap();
+        let root = dir.join("power_supply");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("BAT0")).unwrap();
+        let (status, _) = read_battery_from(&root);
+        assert_eq!(status.percent, None, "symlinked battery reported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_sysfs_numbers_canonical() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-proof11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (text, want) in [
+            ("73\n", Some(73)),
+            ("+73\n", None),
+            ("073\n", None),
+            ("-0\n", None),
+            (" 73\n", None),
+            ("73 \n", None),
+        ] {
+            std::fs::write(dir.join("capacity"), text).unwrap();
+            assert_eq!(read_sys_i64(&dir, "capacity"), want, "{text:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    fn dict(pairs: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn proof13_mpris_duplicate_and_crowded_cancontrol_fails_closed() {
+        // Duplicate CanControl: first true must not hide later false.
+        let props = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanControl", Value::Bool(true)),
+            ("CanControl", Value::Bool(false)),
+            ("CanPlay", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ])];
+        let m = extract_mpris(&props, None).expect("session");
+        let dup_ok = !m.can_control && !m.can_play_pause && !m.can_next;
+        // Junk entries crowding CanControl=false past the raw cap:
+        // absent must not read as the MPRIS default true.
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("PlaybackStatus".into(), Value::String("Playing".into())),
+            ("CanPlay".into(), Value::Bool(true)),
+        ];
+        for i in 0..160 {
+            pairs.push((format!("junk{i}"), Value::String("x".into())));
+        }
+        pairs.push(("CanControl".into(), Value::Bool(false)));
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::String(k), Value::variant(v).unwrap()))
+                .collect(),
+        )];
+        let m = extract_mpris(&props, None).expect("session");
+        assert!(dup_ok && !m.can_control, "dup_ok={dup_ok} crowded: {m:?}");
+    }
+
+    #[test]
+    fn proof13_network_conflicting_operstate_and_wireless_spelling() {
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+            eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Conflicting duplicate operstate rows: first up must not
+        // claim online over a later down.
+        let status = network_status(
+            route,
+            "",
+            &[("eth0".into(), "up".into()), ("eth0".into(), "down".into())],
+        );
+        // Non-canonical wireless link spellings are not readings.
+        let accepted: Vec<&str> = [
+            "wlan0: 0 0070. -50. -256 0 0 0 0 0 0\n",
+            "wlan0: 0 70... -50. -256 0 0 0 0 0 0\n",
+        ]
+        .into_iter()
+        .filter(|t| !parse_wireless(t).is_empty())
+        .collect();
+        assert!(
+            status.kind == NetworkKind::Offline && accepted.is_empty(),
+            "{status:?} accepted wireless: {accepted:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_equal_timestamp_duplicate_keeps_sensitivity() {
+        let text = "crabby-shell-notifications 1\n7\t1000\t1\t0\t0\tMail\tYour code is 123456\thello\t\t\t\n7\t1000\t1\t0\t0\tMail\tHi\thello\t\t\t\n";
+        let notes = parse_notifications_at(text, 2000);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].sensitive,
+            "equal-ts duplicate erased sensitivity: {notes:?}"
+        );
+    }
+    #[test]
+    fn proof14_mpris_duplicate_status_and_nonexact_spelling_refused() {
+        fn dict(pairs: Vec<(&str, Value)>) -> Value {
+            Value::dict(
+                "s",
+                "v",
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::String(k.into()), Value::variant(v).unwrap()))
+                    .collect(),
+            )
+        }
+        let dup = vec![dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("PlaybackStatus", Value::String("Stopped".into())),
+            ("CanPause", Value::Bool(true)),
+        ])];
+        assert!(
+            extract_mpris(&dup, None).is_none(),
+            "duplicate status first-wins"
+        );
+        for status in ["Play\u{200b}ing", " Playing "] {
+            let props = vec![dict(vec![("PlaybackStatus", Value::String(status.into()))])];
+            assert!(
+                extract_mpris(&props, None).is_none(),
+                "{status:?} sanitize-repaired into Playing"
+            );
+        }
+    }
+    #[test]
+    fn proof14_locked_or_passwordless_passwd_not_listed() {
+        for field in ["!", "*", "", "!!", "!$6$hash"] {
+            let text = format!("alice:{field}:1000:1000:Alice:/home/alice:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, None).is_empty(),
+                "field {field:?} listed as login-ready"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_locked_or_nologin_first_row_claims_uid() {
+        // getpwuid/NSS resolves the first row for a uid: a
+        // locked or nologin first row for uid 1000 must claim
+        // that uid, so a later valid row under another name
+        // is not listed or resolved as the signed-in identity.
+        for first in [
+            "alice:!:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n",
+            "alice:!:1000:1000:Alice:/home/alice:/bin/bash\n",
+            "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n",
+        ] {
+            let text = format!("{first}mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash\n");
+            let listed: Vec<String> = parse_passwd_users(&text, Some(1000))
+                .into_iter()
+                .map(|u| u.id)
+                .collect();
+            assert!(
+                listed.is_empty(),
+                "second row for claimed uid listed: {listed:?} from {text:?}"
+            );
+            assert_eq!(
+                username_for_uid(&text, 1000),
+                None,
+                "second row for claimed uid resolved: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof15_duplicate_notification_different_timestamps_ors_sensitivity() {
+        // Same id, conflicting content at different timestamps:
+        // whichever row wins display, sensitivity must OR, in
+        // either file order (cf. proof14 equal timestamps).
+        let sensitive_old = "7\t1000\t1\t0\t0\tMail\tYour code is 123456\thello\t\t\t\n";
+        let benign_new = "7\t2000\t1\t0\t0\tMail\tHi\thello\t\t\t\n";
+        for rows in [
+            format!("{sensitive_old}{benign_new}"),
+            format!("{benign_new}{sensitive_old}"),
+        ] {
+            let text = format!("crabby-shell-notifications 1\n{rows}");
+            let notes = parse_notifications_at(&text, 3000);
+            assert_eq!(notes.len(), 1);
+            assert!(
+                notes[0].sensitive,
+                "different-ts duplicate erased sensitivity: {rows:?}"
+            );
+        }
     }
 }

@@ -17,6 +17,17 @@
 //!   is the honest behavior (Crabby PDF can open it).
 //! - HTML and text/plain render as before.
 //!
+//! Leap-18 adds the streaming writer ([`PartDownload`]):
+//! bodies arrive in chunks and append to a stable `.part`
+//! file, a held `.part` resumes at its exact offset after a
+//! [`RangeVerdict`] check (206 appends, 200 restarts by
+//! truncation, anything else keeps the held bytes), and
+//! publish verifies size + SHA-256 before the no-clobber
+//! rename. The engine fetch above this layer is still
+//! whole-body synchronous (labeled in GAPS); the write /
+//! resume / verify layer no longer needs the body in memory
+//! as one buffer and never splices two versions.
+//!
 //! Writes are atomic: bytes go to `<name>.part`, fsync, then
 //! rename to a collision-free final name (`name (2).ext`).
 //! A failed write removes the `.part` file. Executable-looking
@@ -172,11 +183,21 @@ pub fn parse_content_disposition(value: &str) -> (bool, Option<String>) {
     let is_attachment = first.eq_ignore_ascii_case("attachment");
     let mut filename = None;
     let mut filename_star = None;
+    let mut seen_filename = false;
+    let mut seen_filename_star = false;
     for part in &parts[1..] {
         if let Some((name, raw)) = part.split_once('=') {
+            // First occurrence wins: a duplicate parameter
+            // must not swap the suggested name.
             match name.trim().to_ascii_lowercase().as_str() {
-                "filename" => filename = Some(unquote(raw)),
-                "filename*" => filename_star = decode_rfc5987(&unquote(raw)),
+                "filename" if !seen_filename => {
+                    seen_filename = true;
+                    filename = Some(unquote(raw));
+                }
+                "filename*" if !seen_filename_star => {
+                    seen_filename_star = true;
+                    filename_star = decode_rfc5987(&unquote(raw));
+                }
                 _ => {}
             }
         }
@@ -281,7 +302,14 @@ fn ensure_extension(filename: String, mime: &str) -> String {
 /// Names that can execute on some platform. The UI warns;
 /// the file is still saved under its real name.
 pub fn is_executable_name(filename: &str) -> bool {
+    // Windows strips trailing dots/spaces and treats
+    // name:stream as an alternate data stream, so
+    // "setup.exe.", "setup.exe " and "setup.exe::$DATA" all
+    // name the executable: judge the name Windows would use.
     let lower = filename.to_ascii_lowercase();
+    let lower = lower.trim_end_matches(['.', ' ']);
+    let lower = lower.split(':').next().unwrap_or(lower);
+    let lower = lower.trim_end_matches(['.', ' ']).to_string();
     let ext = lower.rsplit('.').next().unwrap_or("");
     if matches!(
         ext,
@@ -468,6 +496,266 @@ pub fn save_download(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Resul
     ))
 }
 
+/// Stable `.part` path for a download target: the same name
+/// across attempts, so a later resume finds the held bytes.
+/// (`save_download` uses attempt-suffixed parts because it
+/// never resumes; the streaming writer must not.)
+pub fn part_path_for(dir: &Path, filename: &str) -> PathBuf {
+    let clean = sanitize_filename(filename);
+    dir.join(format!("{clean}.part"))
+}
+
+/// Streaming download writer (Leap-18). One instance owns
+/// one `.part` file: chunks append at the held offset, the
+/// cap is enforced per chunk, and [`Self::finish`] verifies
+/// size + SHA-256 (streaming read) before publishing under a
+/// collision-free final name. Dropping without finishing
+/// keeps the `.part` for resume; [`Self::discard`] removes
+/// it. A planted symlink at the part path is never followed.
+pub struct PartDownload {
+    dir: PathBuf,
+    filename: String,
+    part_path: PathBuf,
+    file: std::fs::File,
+    held: u64,
+    cap: u64,
+}
+
+impl PartDownload {
+    /// Start fresh: any stale `.part` for this name is
+    /// removed first (a fresh download must not inherit
+    /// bytes from an unrelated earlier attempt).
+    pub fn begin(dir: &Path, filename: &str) -> std::io::Result<PartDownload> {
+        std::fs::create_dir_all(dir)?;
+        let part_path = part_path_for(dir, filename);
+        if let Ok(meta) = std::fs::symlink_metadata(&part_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write through a non-regular .part path",
+                ));
+            }
+            std::fs::remove_file(&part_path)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)?;
+        Ok(PartDownload {
+            dir: dir.to_path_buf(),
+            filename: sanitize_filename(filename),
+            part_path,
+            file,
+            held: 0,
+            cap: MAX_SAVE_BYTES as u64,
+        })
+    }
+
+    /// Resume a held `.part`. `expected_held` is what the
+    /// downloads model recorded; the file on disk is the
+    /// truth. Returns the writer and the on-disk held count.
+    /// A size mismatch is reported (not silently trusted):
+    /// the caller re-plans Range from the returned offset.
+    /// No part file yet = begin fresh at offset 0.
+    pub fn resume(
+        dir: &Path,
+        filename: &str,
+        expected_held: u64,
+    ) -> std::io::Result<(PartDownload, ResumeState)> {
+        std::fs::create_dir_all(dir)?;
+        let part_path = part_path_for(dir, filename);
+        let meta = match std::fs::symlink_metadata(&part_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::begin(dir, filename)?, ResumeState::Fresh));
+            }
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to resume through a non-regular .part path",
+            ));
+        }
+        let on_disk = meta.len();
+        if on_disk > MAX_SAVE_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "held .part exceeds the save limit; discard it",
+            ));
+        }
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&part_path)?;
+        file.seek(SeekFrom::End(0))?;
+        let state = if on_disk == expected_held && on_disk > 0 {
+            ResumeState::Resumed { held: on_disk }
+        } else if on_disk == 0 {
+            ResumeState::Fresh
+        } else {
+            ResumeState::SizeMismatch {
+                recorded: expected_held,
+                on_disk,
+            }
+        };
+        Ok((
+            PartDownload {
+                dir: dir.to_path_buf(),
+                filename: sanitize_filename(filename),
+                part_path,
+                file,
+                held: on_disk,
+                cap: MAX_SAVE_BYTES as u64,
+            },
+            state,
+        ))
+    }
+
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    pub fn part_path(&self) -> &Path {
+        &self.part_path
+    }
+
+    /// Append one chunk. Refuses (writing nothing) when the
+    /// chunk would cross the save cap, so a hostile or
+    /// endless body cannot fill the disk mid-stream.
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<u64> {
+        use std::io::Write;
+        if self.held.saturating_add(chunk.len() as u64) > self.cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "download exceeds the 32 MiB save limit; held bytes kept",
+            ));
+        }
+        self.file.write_all(chunk)?;
+        self.held += chunk.len() as u64;
+        Ok(self.held)
+    }
+
+    /// Apply the resume-response verdict before streaming
+    /// the new body: Append keeps held bytes, RestartFromBody
+    /// truncates to zero (the 200 body replaces, never
+    /// splices), Reject errors and keeps everything for a
+    /// later attempt.
+    pub fn apply_verdict(&mut self, verdict: RangeVerdict) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        match verdict {
+            RangeVerdict::Append => Ok(()),
+            RangeVerdict::RestartFromBody => {
+                self.file.set_len(0)?;
+                self.file.seek(SeekFrom::Start(0))?;
+                self.held = 0;
+                Ok(())
+            }
+            RangeVerdict::Reject => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "resume response rejected; held bytes kept for retry",
+            )),
+        }
+    }
+
+    /// Verify and publish: fsync, check the held size (and
+    /// SHA-256 when pinned) by streaming the part back, then
+    /// no-clobber publish like [`save_download`]. On a
+    /// verification failure the `.part` is kept and the
+    /// error says why -- nothing is renamed into place.
+    pub fn finish(
+        self,
+        expected_total: Option<u64>,
+        expected_sha256: Option<&str>,
+    ) -> std::io::Result<(PathBuf, String)> {
+        use std::io::Read;
+        self.file.sync_all()?;
+        drop(self.file);
+        if let Some(total) = expected_total {
+            if total != self.held {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "download size mismatch: held {} of {total} bytes; .part kept",
+                        self.held
+                    ),
+                ));
+            }
+        }
+        // Streaming hash: bounded reads into the incremental
+        // hasher, never whole-file in memory.
+        let mut hasher = foundation::crypto::Sha256::new();
+        let mut hashed: u64 = 0;
+        {
+            let mut file = std::fs::File::open(&self.part_path)?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hashed += n as u64;
+                if hashed > self.cap {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "held .part grew past the save limit; not published",
+                    ));
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if let Some(want) = expected_sha256 {
+            if !digest.eq_ignore_ascii_case(want) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "download SHA-256 mismatch; .part kept, nothing published",
+                ));
+            }
+        }
+        for _ in 0..100 {
+            let final_path = unique_path(&self.dir, &self.filename);
+            match std::fs::hard_link(&self.part_path, &final_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&self.part_path);
+                    return Ok((final_path, digest));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) if std::fs::symlink_metadata(&final_path).is_err() => {
+                    std::fs::rename(&self.part_path, &final_path)?;
+                    return Ok((final_path, digest));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not find a free download filename",
+        ))
+    }
+
+    /// Abandon: close and remove the `.part`.
+    pub fn discard(self) {
+        let path = self.part_path.clone();
+        drop(self.file);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// What [`PartDownload::resume`] found on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeState {
+    /// No held bytes; stream from byte 0.
+    Fresh,
+    /// Held bytes match the model; Range from `held`.
+    Resumed { held: u64 },
+    /// Disk and model disagree; re-plan from `on_disk`
+    /// (never append at the recorded offset blindly).
+    SizeMismatch { recorded: u64, on_disk: u64 },
+}
+
 /// SHA-256 of `bytes` as lowercase hex (audited RustCrypto
 /// via foundation; no new dependency).
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -484,10 +772,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn validators_from_headers(headers: &[(String, String)]) -> (Option<String>, Option<String>) {
     let mut etag = None;
     let mut last_modified = None;
+    let mut seen_etag = false;
+    let mut seen_last_modified = false;
     for (name, value) in headers {
-        if etag.is_none() && name.eq_ignore_ascii_case("etag") {
+        // First occurrence wins even when it cleans to
+        // nothing: a later duplicate must not swap in a
+        // validator the held bytes do not belong to.
+        if !seen_etag && name.eq_ignore_ascii_case("etag") {
+            seen_etag = true;
             etag = crate::library::clean_validator(Some(value));
-        } else if last_modified.is_none() && name.eq_ignore_ascii_case("last-modified") {
+        } else if !seen_last_modified && name.eq_ignore_ascii_case("last-modified") {
+            seen_last_modified = true;
             last_modified = crate::library::clean_validator(Some(value));
         }
     }
@@ -503,17 +798,29 @@ pub struct ContentRange {
 }
 
 pub fn parse_content_range(value: &str) -> Option<ContentRange> {
+    // Exact grammar: canonical decimal numbers (no sign, no
+    // leading zeros) and no interior padding repaired into a
+    // range the server did not quite send.
+    fn canonical_u64(s: &str) -> Option<u64> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        s.parse().ok()
+    }
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    let start: u64 = start.trim().parse().ok()?;
-    let end: u64 = end.trim().parse().ok()?;
+    let start = canonical_u64(start)?;
+    let end = canonical_u64(end)?;
     if end < start {
         return None;
     }
-    let total = match total.trim() {
+    let total = match total {
         "*" => None,
-        n => Some(n.parse().ok()?),
+        n => Some(canonical_u64(n)?),
     };
     if let Some(total) = total {
         if end >= total {
@@ -547,11 +854,20 @@ pub fn range_verdict(
     match status {
         200 => RangeVerdict::RestartFromBody,
         206 => {
-            let Some(cr) = headers
+            // Exactly one Content-Range: duplicates are
+            // ambiguous even when one of them lines up, and
+            // appending on an ambiguous answer can splice
+            // two versions.
+            let mut ranges = headers
                 .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("content-range"))
-                .and_then(|(_, v)| parse_content_range(v))
-            else {
+                .filter(|(n, _)| n.eq_ignore_ascii_case("content-range"));
+            let Some((_, value)) = ranges.next() else {
+                return RangeVerdict::Reject;
+            };
+            if ranges.next().is_some() {
+                return RangeVerdict::Reject;
+            }
+            let Some(cr) = parse_content_range(value) else {
                 return RangeVerdict::Reject;
             };
             if cr.start != held_bytes {
@@ -828,5 +1144,164 @@ mod tests {
             range_verdict(416, &[], 400, Some(1000)),
             RangeVerdict::Reject
         );
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-part-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn leap18_streaming_chunks_resume_and_publish() {
+        let dir = temp_dir("resume");
+        // First attempt: two chunks, then "crash" (drop).
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        {
+            let mut part = PartDownload::begin(&dir, "file.bin").unwrap();
+            part.write_chunk(&body[..80_000]).unwrap();
+            part.write_chunk(&body[80_000..120_000]).unwrap();
+            assert_eq!(part.held(), 120_000);
+        }
+        assert!(part_path_for(&dir, "file.bin").exists());
+        // Resume: model agrees, 206 verdict appends the rest.
+        let (mut part, state) = PartDownload::resume(&dir, "file.bin", 120_000).unwrap();
+        assert_eq!(state, ResumeState::Resumed { held: 120_000 });
+        part.apply_verdict(RangeVerdict::Append).unwrap();
+        for chunk in body[120_000..].chunks(16_384) {
+            part.write_chunk(chunk).unwrap();
+        }
+        let digest = sha256_hex(&body);
+        let (path, got) = part.finish(Some(body.len() as u64), Some(&digest)).unwrap();
+        assert_eq!(got, digest);
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert!(!part_path_for(&dir, "file.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap18_restart_verdict_truncates_reject_keeps() {
+        let dir = temp_dir("verdict");
+        let mut part = PartDownload::begin(&dir, "a.txt").unwrap();
+        part.write_chunk(b"old version bytes").unwrap();
+        // Reject: error, held bytes untouched.
+        assert!(part.apply_verdict(RangeVerdict::Reject).is_err());
+        assert_eq!(part.held(), 17);
+        // 200 restart: truncate, then the new body alone.
+        part.apply_verdict(RangeVerdict::RestartFromBody).unwrap();
+        assert_eq!(part.held(), 0);
+        part.write_chunk(b"new").unwrap();
+        let (path, _) = part.finish(Some(3), None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap18_mismatch_and_verify_failures_keep_part() {
+        let dir = temp_dir("mismatch");
+        {
+            let mut part = PartDownload::begin(&dir, "b.bin").unwrap();
+            part.write_chunk(b"12345").unwrap();
+        }
+        // Model recorded a different offset than disk.
+        let (part, state) = PartDownload::resume(&dir, "b.bin", 999).unwrap();
+        assert_eq!(
+            state,
+            ResumeState::SizeMismatch {
+                recorded: 999,
+                on_disk: 5
+            }
+        );
+        // Wrong pinned digest: publish refused, part kept.
+        assert!(part.finish(Some(5), Some(&"0".repeat(64))).is_err());
+        assert!(part_path_for(&dir, "b.bin").exists());
+        assert!(!dir.join("b.bin").exists());
+        // Wrong total likewise.
+        let (part, _) = PartDownload::resume(&dir, "b.bin", 5).unwrap();
+        assert!(part.finish(Some(6), None).is_err());
+        assert!(part_path_for(&dir, "b.bin").exists());
+        // Discard removes it; resume then starts fresh.
+        let (part, _) = PartDownload::resume(&dir, "b.bin", 5).unwrap();
+        part.discard();
+        let (_part, state) = PartDownload::resume(&dir, "b.bin", 5).unwrap();
+        assert_eq!(state, ResumeState::Fresh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leap18_symlinked_part_is_never_followed() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"precious").unwrap();
+        std::os::unix::fs::symlink(&target, part_path_for(&dir, "c.txt")).unwrap();
+        assert!(PartDownload::begin(&dir, "c.txt").is_err());
+        assert!(PartDownload::resume(&dir, "c.txt", 8).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0025_download_headers_hostile() {
+        // Content-Range numbers are canonical: no sign, no
+        // leading zeros, no interior padding repaired into a
+        // range the server did not quite send.
+        for bad in [
+            "bytes 0400-0999/01000",
+            "bytes +400-999/1000",
+            "bytes 400 - 999 / 1000",
+            "bytes\t400-999/1000",
+            "bytes 400-999/+1000",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad:?}");
+        }
+        // Duplicate Content-Range headers are ambiguous even
+        // when one of them lines up: never append on them.
+        let dup = headers(&[
+            ("content-range", "bytes 400-999/1000"),
+            ("content-range", "bytes 0-999/1000"),
+        ]);
+        assert_eq!(
+            range_verdict(206, &dup, 400, Some(1000)),
+            RangeVerdict::Reject
+        );
+        // First validator occurrence wins even when it cleans
+        // to nothing: a later header must not swap in the
+        // validator the held bytes belong to.
+        let h = headers(&[
+            ("etag", "\u{202e}"),
+            ("etag", "\"v2\""),
+            ("last-modified", ""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]);
+        assert_eq!(validators_from_headers(&h), (None, None));
+        // Duplicate filename parameters: the first wins, for
+        // both the plain and RFC 5987 spellings.
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename=\"first.pdf\"; filename=\"second.pdf\""
+            ),
+            (true, Some("first.pdf".to_string()))
+        );
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename*=UTF-8''first.pdf; filename*=UTF-8''second.pdf"
+            ),
+            (true, Some("first.pdf".to_string()))
+        );
+        // Windows strips trailing dots/spaces and treats
+        // name:stream as an alternate data stream: the
+        // executable warning must see through both.
+        for name in [
+            "setup.exe.",
+            "setup.exe ",
+            "setup.exe::$DATA",
+            "setup.exe:foo",
+        ] {
+            assert!(is_executable_name(name), "{name}");
+        }
+        assert!(!is_executable_name("setup.pdf."));
     }
 }

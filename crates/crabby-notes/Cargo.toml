@@ -17,3 +17,4 @@ crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
 crabby-agent-types = { path = "../crabby-agent-types" }
+crabby-notifications = { path = "../crabby-notifications" }

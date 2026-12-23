@@ -130,6 +130,12 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
@@ -220,8 +226,26 @@ fn box_mean(field: &[f32], w: usize, h: usize, radius: usize) -> Option<Vec<f32>
 
 /// Separable Gaussian blur of a field (edge-clamped), sigma
 /// in pixels. Radius is `ceil(3*sigma)`, capped.
+/// Kernel-tap budget for one separable blur (both
+/// passes). The pixel cap alone allowed 4M px x 2049
+/// taps x 2 passes per blur, and Retinex multiplies that
+/// by scales x channels (~4e11 taps at the caps).
+const MAX_BLUR_TAPS: u64 = 268_435_456;
+
+fn blur_taps(w: usize, h: usize, sigma: f32) -> u64 {
+    let sigma = sane(sigma, 0.05, 512.0, 1.0);
+    let radius = ((3.0 * sigma).ceil() as usize).clamp(1, 1024);
+    (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(2 * radius as u64 + 1)
+        .saturating_mul(2)
+}
+
 fn gaussian_blur_field(field: &[f32], w: usize, h: usize, sigma: f32) -> Option<Vec<f32>> {
     if !checked_field(field, w, h) {
+        return None;
+    }
+    if blur_taps(w, h, sigma) > MAX_BLUR_TAPS {
         return None;
     }
     let sigma = sane(sigma, 0.05, 512.0, 1.0);
@@ -573,11 +597,15 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
     seed: u64,
     radius_at: &F,
 ) -> Vec<SamplePoint> {
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || width > 16_384.0
+        || height > 16_384.0
+    {
         return Vec::new();
     }
-    let width = width.min(16_384.0);
-    let height = height.min(16_384.0);
     // Probe for a conservative minimum radius to size the grid.
     let mut r_min = f32::INFINITY;
     let mut r_max = 0f32;
@@ -590,23 +618,39 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
             }
         }
     }
-    if !r_min.is_finite() || r_min <= 0.0 {
+    // Refuse radii the grid cannot honour instead of
+    // clamping them into a different spacing request
+    // (proof round 15): below the cell floor, past the
+    // radius cap, or with a ratio the 64-cell scan reach
+    // cannot cover (r_max / cell > 64).
+    if !r_min.is_finite() || r_min < 0.25 || r_max > 4096.0 {
         return Vec::new();
     }
-    let r_min = r_min.clamp(0.25, 4096.0);
-    let r_max = r_max.clamp(r_min, 4096.0);
     let cell = r_min / std::f32::consts::SQRT_2;
+    if r_max / cell > 64.0 {
+        return Vec::new();
+    }
     let gw = ((width / cell).ceil() as usize).clamp(1, 8192);
     let gh = ((height / cell).ceil() as usize).clamp(1, 8192);
+    // The grid dimensions must cover the rectangle at
+    // this cell size; clamping them compresses the
+    // mapping and breaks the spacing scan.
+    if (gw as f32) * cell < width || (gh as f32) * cell < height {
+        return Vec::new();
+    }
     if gw.checked_mul(gh).is_none_or(|n| n > 16_777_216) {
         return Vec::new();
     }
+    // A candidate whose local radius is non-finite or
+    // outside the probed range cannot be spacing-checked
+    // against the grid; reject it (NaN sentinel) rather
+    // than clamping it into a different radius.
     let radius_of = |x: f32, y: f32| -> f32 {
         let r = radius_at(x, y);
-        if r.is_finite() && r > 0.0 {
-            r.clamp(r_min * 0.5, r_max)
+        if r.is_finite() && r >= r_min * 0.5 && r <= r_max {
+            r
         } else {
-            r_max
+            f32::NAN
         }
     };
     let mut grid: Vec<Option<usize>> = vec![None; gw * gh];
@@ -638,6 +682,9 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
         y: (rng.unit() as f32) * height,
     };
     let fr = radius_of(first.x, first.y);
+    if !fr.is_finite() {
+        return Vec::new();
+    }
     active.push(insert(&mut points, &mut radii, &mut grid, first, fr));
     // Neighbourhood reach in cells for the largest radius.
     let reach = ((r_max / cell).ceil() as i64).clamp(1, 64);
@@ -657,7 +704,16 @@ pub fn poisson_disk_variable<F: Fn(f32, f32) -> f32>(
             }
             let (x, y) = (x as f32, y as f32);
             let r = radius_of(x, y);
+            if !r.is_finite() {
+                continue;
+            }
             let (cx, cy) = cell_of(x, y);
+            // One point per grid cell: inserting into an
+            // occupied cell would evict the earlier point
+            // from every later spacing scan.
+            if grid[cy * gw + cx].is_some() {
+                continue;
+            }
             let mut ok = true;
             'scan: for gy in (cy as i64 - reach)..=(cy as i64 + reach) {
                 if gy < 0 || gy >= gh as i64 {
@@ -817,6 +873,18 @@ pub fn render_stipple(
         return None;
     }
     let radius = sane(radius, 0.1, 256.0, 1.0);
+    // Charge points x disc-window area: 8192 points at
+    // radius 32 on a 1x1 canvas scanned ~35M cells to
+    // paint one pixel (proof round 13).
+    let side = 2 * radius.ceil() as usize + 1;
+    if points
+        .len()
+        .checked_mul(side)
+        .and_then(|v| v.checked_mul(side))
+        .map_or(true, |work| work > 33_554_432)
+    {
+        return None;
+    }
     let mut pixels = vec![background; n];
     let r = radius.ceil() as i64;
     for p in points {
@@ -861,20 +929,26 @@ pub fn sample_report(
     height: f32,
     probe_radius: f32,
 ) -> Option<SampleReport> {
-    if points.is_empty() || points.len() > MAX_SAMPLE_POINTS {
+    // At least two finite points: a singleton has no
+    // neighbour distance, non-finite points must not be
+    // silently dropped, and the pairwise scan is charged
+    // (proof round 13).
+    if points.len() < 2
+        || points.len() > MAX_SAMPLE_POINTS
+        || points
+            .len()
+            .checked_mul(points.len())
+            .map_or(true, |work| work > 33_554_432)
+    {
         return None;
     }
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let clean: Vec<SamplePoint> = points
-        .iter()
-        .copied()
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .collect();
-    if clean.is_empty() {
+    if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
+    let clean: Vec<SamplePoint> = points.to_vec();
     let mut min_n = f64::INFINITY;
     let mut sum_n = 0f64;
     for (i, p) in clean.iter().enumerate() {
@@ -963,6 +1037,16 @@ pub fn retinex_msr(
     }
     let gain = sane(gain, -16.0, 16.0, 1.0) as f64;
     let offset = sane(offset, -4.0, 4.0, 0.5) as f64;
+    // Total tap budget across scales x channels: each
+    // blur is individually capped, but 8 scales x 3
+    // channels of near-cap blurs is still a hang.
+    let total_taps: u64 = sigmas
+        .iter()
+        .map(|&sigma| blur_taps(w, h, sane(sigma, 0.5, 512.0, 16.0)).saturating_mul(3))
+        .fold(0u64, u64::saturating_add);
+    if total_taps > MAX_BLUR_TAPS * 2 {
+        return None;
+    }
     let fields = channel_fields(canvas);
     let mut acc: [Vec<f64>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
     for &sigma in sigmas {
@@ -1085,12 +1169,17 @@ pub fn gabor_kernel(
     bandwidth: f32,
     aspect: f32,
 ) -> Option<GaborKernel> {
-    if !wavelength.is_finite() || !orientation.is_finite() {
+    // Refuse parameters outside the documented ranges
+    // instead of clamping/defaulting them into a
+    // different kernel (proof round 15).
+    if !(2.0..=512.0).contains(&wavelength)
+        || !orientation.is_finite()
+        || orientation.abs() > 64.0
+        || !(0.25..=4.0).contains(&bandwidth)
+        || !(0.05..=1.0).contains(&aspect)
+    {
         return None;
     }
-    let wavelength = wavelength.clamp(2.0, 512.0);
-    let bandwidth = sane(bandwidth, 0.25, 4.0, 1.0);
-    let aspect = sane(aspect, 0.05, 1.0, 0.5);
     // sigma from bandwidth (Kruizinga & Petkov relation).
     let ratio = ((2f32.powf(bandwidth) + 1.0) / (2f32.powf(bandwidth) - 1.0)).max(1.0);
     let sigma = wavelength / std::f32::consts::PI * (std::f32::consts::LN_2 / 2.0).sqrt() * ratio;
@@ -1147,7 +1236,7 @@ fn convolve_field(
     kernel: &[f32],
     side: usize,
 ) -> Option<Vec<f32>> {
-    if !checked_field(field, w, h) || side == 0 || kernel.len() != side * side {
+    if !checked_field(field, w, h) || side == 0 || side.checked_mul(side) != Some(kernel.len()) {
         return None;
     }
     let work = (w as u64)
@@ -1180,6 +1269,29 @@ fn convolve_field(
 /// Gabor response of a canvas luma: magnitude and phase
 /// fields for one kernel.
 pub fn gabor_response(canvas: &Canvas, kernel: &GaborKernel) -> Option<(Vec<f32>, Vec<f32>)> {
+    // Validate a possibly forged kernel against what
+    // gabor_kernel can emit: odd side within the cap,
+    // finite taps bounded by the normalisation, not
+    // both parts zero, wavelength/orientation in range.
+    if kernel.side < 3
+        || kernel.side > MAX_GABOR_KERNEL as usize
+        || kernel.side % 2 == 0
+        || !(2.0..=512.0).contains(&kernel.wavelength)
+        || !kernel.orientation.is_finite()
+        || kernel.orientation.abs() > 64.0
+        || kernel
+            .even
+            .iter()
+            .chain(kernel.odd.iter())
+            .any(|v| !v.is_finite() || v.abs() > 1.0)
+        || kernel
+            .even
+            .iter()
+            .chain(kernel.odd.iter())
+            .all(|v| *v == 0.0)
+    {
+        return None;
+    }
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
     let luma = luma_field(canvas);
     let re = convolve_field(&luma, w, h, &kernel.even, kernel.side)?;
@@ -1189,6 +1301,9 @@ pub fn gabor_response(canvas: &Canvas, kernel: &GaborKernel) -> Option<(Vec<f32>
     for i in 0..n {
         magnitude[i] = (re[i] * re[i] + im[i] * im[i]).sqrt();
         phase[i] = im[i].atan2(re[i]);
+    }
+    if magnitude.iter().chain(phase.iter()).any(|v| !v.is_finite()) {
+        return None;
     }
     Some((magnitude, phase))
 }
@@ -1227,6 +1342,26 @@ pub fn gabor_bank_report(
         || orientations > MAX_GABOR_ORIENTATIONS
     {
         return None;
+    }
+    // Charge the bank total (proof round 8): each
+    // convolution was capped at 2e9 taps, but 8 scales x
+    // 16 orientations x 2 convolutions ran ~5e11 taps
+    // with no total. Kernel side depends only on
+    // wavelength, so price the bank before running it.
+    let mut total_taps = 0u64;
+    for &wl in wavelengths {
+        let kernel = gabor_kernel(wl, 0.0, 1.0, 0.5)?;
+        let side = kernel.side as u64;
+        total_taps = total_taps.saturating_add(
+            (n as u64)
+                .saturating_mul(side)
+                .saturating_mul(side)
+                .saturating_mul(2)
+                .saturating_mul(orientations as u64),
+        );
+        if total_taps > 2_000_000_000 {
+            return None;
+        }
     }
     let mut energies = Vec::new();
     for &wl in wavelengths {
@@ -1297,15 +1432,26 @@ pub fn texture_distance(a: &[f32], b: &[f32]) -> Option<f64> {
         return None;
     }
     let mut sum = 0f64;
+    let (mut mass_a, mut mass_b) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
-        if !x.is_finite() || !y.is_finite() {
+        // Negative entries are not a histogram: they made
+        // the denominator <= 0 and reported opposites as
+        // identical (distance 0).
+        if !x.is_finite() || !y.is_finite() || *x < 0.0 || *y < 0.0 {
             return None;
         }
+        mass_a += *x as f64;
+        mass_b += *y as f64;
         let denom = *x as f64 + *y as f64;
         if denom > 0.0 {
             let d = *x as f64 - *y as f64;
             sum += d * d / denom;
         }
+    }
+    // Zero-mass histograms are no evidence, not a
+    // perfect match (proof round 11).
+    if mass_a <= 0.0 || mass_b <= 0.0 {
+        return None;
     }
     Some(sum)
 }
@@ -1422,7 +1568,14 @@ pub fn demosaic(
     if n > MAX_LEAP15_PIXELS || width > 8192 || height > 8192 {
         return None;
     }
-    let raw: Vec<f32> = raw.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect();
+    // A 1-wide/1-tall strip never samples one CFA
+    // channel, and raw samples outside 0..=1 are not
+    // sensor data: refuse instead of fabricating /
+    // sanitising (proof round 15).
+    if width < 2 || height < 2 || raw.iter().any(|v| !(0.0..=1.0).contains(v)) {
+        return None;
+    }
+    let raw: Vec<f32> = raw.to_vec();
     // Mirrored reflection (not clamping): reflection
     // preserves Bayer parity, clamping would sample the
     // wrong CFA channel at the borders.
@@ -2271,7 +2424,12 @@ pub fn poisson_disk_canvas(
         let darkness = 1.0 - luma[iy * w + ix].clamp(0.0, 1.0);
         hi + (lo - hi) * darkness
     };
-    Some(poisson_disk_variable(w as f32, h as f32, seed, &radius_at))
+    let points = poisson_disk_variable(w as f32, h as f32, seed, &radius_at);
+    if points.is_empty() {
+        None
+    } else {
+        Some(points)
+    }
 }
 
 /// Demosaicing quality report against a reference canvas:
@@ -2668,8 +2826,9 @@ mod tests {
         assert!(odd_sum.abs() < 0.02, "odd dc {odd_sum}");
         assert!(gabor_kernel(f32::NAN, 0.0, 1.0, 0.5).is_none());
         assert!(gabor_kernel(8.0, f32::INFINITY, 1.0, 0.5).is_none());
-        let clamped = gabor_kernel(1e9, 0.0, f32::NAN, f32::NAN).unwrap();
-        assert!(clamped.side <= MAX_GABOR_KERNEL as usize);
+        // Out-of-range parameters refuse instead of
+        // clamping into a different kernel (proof15).
+        assert!(gabor_kernel(1e9, 0.0, f32::NAN, f32::NAN).is_none());
     }
 
     #[test]
@@ -2772,6 +2931,7 @@ mod tests {
             DemosaicMethod::Bilinear
         )
         .is_none());
+        // Non-finite raw samples refuse (proof15).
         assert!(demosaic(
             &[f32::NAN; 16],
             4,
@@ -2779,7 +2939,7 @@ mod tests {
             BayerPattern::Rggb,
             DemosaicMethod::Malvar
         )
-        .is_some());
+        .is_none());
     }
 
     #[test]

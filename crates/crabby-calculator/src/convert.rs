@@ -179,10 +179,11 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilopascal", "kPa", 1000.0),
             u("Bar", "bar", 100_000.0),
             u("Atmosphere", "atm", 101_325.0),
-            u("Pounds / sq inch", "psi", 6894.757_293_168),
+            u("Pounds / sq inch", "psi", 6894.757_293_168_362),
             u("Millimetre of mercury", "mmHg", 133.322_387_415),
             u("Torr", "Torr", 133.322_368_421_052_63),
-            u("Inch of mercury", "inHg", 3386.389),
+            // Conventional mercury column: 25.4 mmHg exactly.
+            u("Inch of mercury", "inHg", 3386.388_640_341),
             u("Megapascal", "MPa", 1_000_000.0),
             u("Hectopascal", "hPa", 100.0),
             u("Millibar", "mbar", 100.0),
@@ -257,7 +258,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Pound-foot", "lbf·ft", 1.355_817_948_331_400_4),
             u("Kilogram-force metre", "kgf·m", 9.806_65),
             u("Dyne centimetre", "dyn·cm", 0.000_000_1),
-            u("Ounce-force inch", "ozf·in", 0.007_061_551_814_226_043),
+            u("Ounce-force inch", "ozf·in", 0.007_061_551_814_226_043_5),
         ],
     },
     Category {
@@ -276,7 +277,7 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilogram / cubic metre", "kg/m³", 1.0),
             u("Gram / cubic centimetre", "g/cm³", 1000.0),
             u("Gram / millilitre", "g/ml", 1000.0),
-            u("Pound / cubic foot", "lb/ft³", 16.018_463_373_960_14),
+            u("Pound / cubic foot", "lb/ft³", 16.018_463_373_960_138),
             u("Pound / US gallon", "lb/gal", 119.826_427_316_896_63),
         ],
     },
@@ -397,8 +398,8 @@ pub const CATEGORIES: &[Category] = &[
             u("Milliampere-hour", "mAh", 3.6),
             u("Millicoulomb", "mC", 0.001),
             u("Microcoulomb", "µC", 0.000_001),
-            // 1 statcoulomb = 1/(10c) coulombs exactly through c.
-            u("Statcoulomb", "statC", 3.335_640_951_981_520_4e-10),
+            // Historical fixed-permeability convention: 1/(10c) coulombs.
+            u("Statcoulomb", "statC", 3.335_640_951_981_520_7e-10),
         ],
     },
     Category {
@@ -484,34 +485,52 @@ pub fn category(name: &str) -> Option<&'static Category> {
         .find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
-fn to_celsius(value: f64, symbol: &str) -> f64 {
+/// Absolute-zero coordinates in each scale. Compare in the input
+/// scale so rounding through an offset cannot admit subzero inputs.
+fn absolute_zero(symbol: &str) -> Option<f64> {
     match symbol {
-        "°F" => (value - 32.0) * 5.0 / 9.0,
-        "K" => value - 273.15,
-        // Rankine is absolute Fahrenheit-sized degrees.
-        "°R" => value * 5.0 / 9.0 - 273.15,
-        _ => value,
+        "°C" => Some(-273.15),
+        "°F" => Some(-459.67),
+        "K" | "°R" => Some(0.0),
+        _ => None,
     }
 }
 
-fn from_celsius(value: f64, symbol: &str) -> f64 {
-    match symbol {
-        "°F" => value * 9.0 / 5.0 + 32.0,
-        "K" => value + 273.15,
-        "°R" => (value + 273.15) * 9.0 / 5.0,
-        _ => value,
+fn temperature_convert(value: f64, from: &str, to: &str) -> Option<f64> {
+    let source_zero = absolute_zero(from)?;
+    let target_zero = absolute_zero(to)?;
+    if value < source_zero {
+        return None;
     }
-}
+    if from == to {
+        return Some(value);
+    }
+    if value == source_zero {
+        return Some(target_zero);
+    }
 
-/// Absolute zero in Celsius. Temperatures below it do not
-/// exist, so converting one is refused instead of producing a
-/// negative Kelvin/Rankine value. A hair of tolerance keeps
-/// `-459.67 °F` (which is exactly 0 K, but rounds a few ulps
-/// under in binary) on the accepted side.
-const ABSOLUTE_ZERO_C: f64 = -273.15;
+    // Work directly between scales. Routing K through °C and back
+    // would discard small absolute temperatures, and routing °F
+    // through °C would rescale a value that only needs an offset in °R.
+    let result = match (from, to) {
+        ("°C", "°F") => value.mul_add(1.8, 32.0),
+        ("°C", "K") => value + 273.15,
+        ("°C", "°R") => (value + 273.15) * 1.8,
+        ("°F", "°C") => (value - 32.0) / 1.8,
+        ("°F", "K") => (value + 459.67) / 1.8,
+        ("°F", "°R") => value + 459.67,
+        ("K", "°C") => value - 273.15,
+        ("K", "°F") => value.mul_add(1.8, -459.67),
+        ("K", "°R") => value * 1.8,
+        ("°R", "°C") => value / 1.8 - 273.15,
+        ("°R", "°F") => value - 459.67,
+        ("°R", "K") => value / 1.8,
+        _ => return None,
+    };
 
-fn temperature_ok(celsius: f64) -> bool {
-    celsius >= ABSOLUTE_ZERO_C - 1e-9
+    // The source passed the domain check. Prevent offset rounding
+    // from putting the result below the destination minimum.
+    result.is_finite().then(|| result.max(target_zero))
 }
 
 /// Convert a temperature *difference* (a 10 °C rise is an
@@ -527,42 +546,67 @@ pub fn convert_temperature_difference(value: f64, from: &str, to: &str) -> Optio
         "°F" | "°R" => Some(5.0 / 9.0),
         _ => None,
     };
-    let result = value * scale(from)? / scale(to)?;
+    let (from_scale, to_scale) = (scale(from)?, scale(to)?);
+    // Equal scales are the identity, exactly: routing
+    // f64::MAX through *5/9 / (5/9) landed an ulp short.
+    if from_scale == to_scale {
+        return Some(value);
+    }
+    let result = value * from_scale / to_scale;
     result.is_finite().then_some(result)
 }
 
 /// Convert within a category by unit indices. Returns `None`
 /// for out-of-range indices, a non-finite value, a temperature
 /// below absolute zero, non-positive fuel economy, or a result
-/// that overflows the finite `f64` range (reported as
-/// undefined rather than shown as infinity).
+/// that overflows the finite `f64` range. A fuel economy that
+/// underflows to zero is also undefined.
 pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64> {
     let f = cat.units.get(from)?;
     let t = cat.units.get(to)?;
     if !value.is_finite() {
         return None;
     }
-    let result = if cat.name == "Temperature" {
-        let celsius = to_celsius(value, f.symbol);
-        if !temperature_ok(celsius) {
+    if cat.name.eq_ignore_ascii_case("Temperature") {
+        return temperature_convert(value, f.symbol, t.symbol);
+    }
+    if cat.name.eq_ignore_ascii_case("Fuel economy") {
+        if !matches!(f.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
+            || !matches!(t.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
+        {
             return None;
         }
-        // Clamp the tolerance hair so 0 K never prints as -0 K
-        // or a tiny negative Rankine.
-        from_celsius(celsius.max(ABSOLUTE_ZERO_C), t.symbol)
-    } else if cat.name == "Fuel economy" {
-        fuel_convert(value, f.symbol, t.symbol)?
+        return fuel_convert(value, f.symbol, t.symbol);
+    }
+    // Struct-literal categories bypass the catalog. Check the
+    // factors before granting an identity conversion.
+    if !(f.to_base.is_finite() && f.to_base > 0.0 && t.to_base.is_finite() && t.to_base > 0.0) {
+        return None;
+    }
+    if from == to {
+        return Some(value);
+    }
+    // Divide before multiplying when the target unit is the
+    // larger one, so e.g. 1e308 mm -> km stays finite
+    // instead of overflowing through the base unit.
+    let result = if t.to_base > f.to_base {
+        value / (t.to_base / f.to_base)
     } else {
-        // Divide before multiplying when the target unit is the
-        // larger one, so e.g. 1e308 mm -> km stays finite
-        // instead of overflowing through the base unit.
-        if t.to_base > f.to_base {
-            value / (t.to_base / f.to_base)
-        } else {
-            value * (f.to_base / t.to_base)
-        }
+        value * (f.to_base / t.to_base)
     };
     result.is_finite().then_some(result)
+}
+
+/// Caller text echoed into an error, bounded: a hostile
+/// 100 MB unit/category name must not become a 100 MB error
+/// string. Real names are far shorter than the cap.
+fn echo_bounded(text: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 64;
+    let mut out: String = text.chars().take(MAX_ECHO_CHARS).collect();
+    if text.chars().count() > MAX_ECHO_CHARS {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Normalise a typed unit for matching: case, spacing,
@@ -758,6 +802,12 @@ const UNIT_ALIASES: &[(&str, &str, &str)] = &[
 /// Find a unit inside one category by symbol, name, plural, or
 /// alias, case-insensitively.
 pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
+    // Bound before normalising: normalisation and the
+    // per-unit singular-form copies would otherwise churn
+    // copies of an unbounded caller string for every unit.
+    if want.len() > 256 {
+        return None;
+    }
     // Case-sensitive symbol first: `kN` is kilonewton, `kn`
     // is knot, and only case tells them apart.
     if let Some(idx) = cat.units.iter().position(|u| u.symbol == want.trim()) {
@@ -783,60 +833,64 @@ pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
 /// `convert_named("Length", 1.0, "mi", "km")` or
 /// `convert_named("Length", 5.0, "feet", "meters")`.
 pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> Result<f64, String> {
-    let cat =
-        category(category_name).ok_or_else(|| format!("unknown category {category_name:?}"))?;
+    let cat = category(category_name)
+        .ok_or_else(|| format!("unknown category {:?}", echo_bounded(category_name)))?;
     let find = |want: &str| {
-        find_unit(cat, want).ok_or_else(|| format!("unknown unit {want:?} in {}", cat.name))
+        find_unit(cat, want)
+            .ok_or_else(|| format!("unknown unit {:?} in {}", echo_bounded(want), cat.name))
     };
     let (from_idx, to_idx) = (find(from)?, find(to)?);
     if !value.is_finite() {
         return Err("value is not finite".into());
     }
-    if cat.name == "Temperature" && !temperature_ok(to_celsius(value, cat.units[from_idx].symbol)) {
+    if cat.name.eq_ignore_ascii_case("Temperature")
+        && absolute_zero(cat.units[from_idx].symbol).is_some_and(|minimum| value < minimum)
+    {
         return Err("temperature is below absolute zero".into());
     }
-    if cat.name == "Fuel economy" && value <= 0.0 {
+    if cat.name.eq_ignore_ascii_case("Fuel economy") && value <= 0.0 {
         return Err("fuel economy value must be positive".into());
     }
-    convert(cat, value, from_idx, to_idx)
-        .ok_or_else(|| "conversion overflows the finite range".into())
+    convert(cat, value, from_idx, to_idx).ok_or_else(|| {
+        if cat.name.eq_ignore_ascii_case("Fuel economy") {
+            "conversion is outside the representable fuel economy range".into()
+        } else {
+            "conversion overflows the finite range".into()
+        }
+    })
 }
 
-/// Fuel economy is reciprocal (consumption vs distance per
-/// volume), so it cannot use linear factors. Convert through
-/// litres per 100 km. Zero/negative consumption is rejected
-/// (it would mean infinite economy) rather than faked.
+/// Convert between consumption (L/100 km) and economy (distance per
+/// volume) with one division. Economy-to-economy is linear and
+/// does not need an intermediate reciprocal that could overflow.
 fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
-    if value <= 0.0 || !value.is_finite() {
+    if value <= 0.0 {
         return None;
     }
-    // Exact from 1 mi = 1.609344 km and the gallon definitions:
-    // 1 US mpg = 235.21458333… l/100km, imperial = 282.48093633…
-    const US_MPG_L100: f64 = 235.214_583_333_333_34;
-    const IMP_MPG_L100: f64 = 282.480_936_331_822_2;
-    let l_per_100 = match from {
-        "l/100km" => value,
-        "mpg" => US_MPG_L100 / value,
-        "mpg imp" => IMP_MPG_L100 / value,
-        "km/l" => 100.0 / value,
-        _ => return None,
+    let coefficient = |symbol| match symbol {
+        // 100 × litres per gallon / km per mile, from the exact
+        // gallon and international mile definitions.
+        "mpg" => Some(235.214_583_333_333_34),
+        "mpg imp" => Some(282.480_936_331_822_14),
+        "km/l" => Some(100.0),
+        // Consumption is already in L/100 km.
+        "l/100km" => Some(1.0),
+        _ => None,
     };
-    if !l_per_100.is_finite() {
-        return None;
-    }
-    Some(match to {
-        "l/100km" => l_per_100,
-        "mpg" => US_MPG_L100 / l_per_100,
-        "mpg imp" => IMP_MPG_L100 / l_per_100,
-        "km/l" => 100.0 / l_per_100,
-        _ => return None,
-    })
+    let (source, target) = (coefficient(from)?, coefficient(to)?);
+    let result = match (from, to) {
+        _ if from == to => value,
+        ("l/100km", _) => target / value,
+        (_, "l/100km") => source / value,
+        _ => value * (target / source),
+    };
+    (result.is_finite() && result > 0.0).then_some(result)
 }
 
 /// Every unit in a category converted from one value, in
 /// category order: (unit, converted value). Units whose
 /// conversion is undefined (fuel economy at zero, overflow,
-/// below absolute zero) are omitted.
+/// fuel economy underflow to zero, below absolute zero) are omitted.
 pub fn convert_all(cat: &Category, value: f64, from: usize) -> Vec<(&'static Unit, f64)> {
     cat.units
         .iter()
@@ -856,7 +910,7 @@ pub fn best_unit(cat: &Category, value: f64, from: usize) -> Option<(&'static Un
     let source = cat.units.get(from)?;
     // Validates finiteness / absolute zero / fuel positivity.
     convert(cat, value, from, from)?;
-    if cat.name == "Temperature" || cat.name == "Fuel economy" || value == 0.0 {
+    if cat.name.eq_ignore_ascii_case("Temperature") || cat.name.eq_ignore_ascii_case("Fuel economy") || value == 0.0 {
         return Some((source, value));
     }
     let all = convert_all(cat, value, from);
@@ -927,26 +981,36 @@ fn split_number(t: &str) -> Result<(f64, &str), String> {
 }
 
 /// Parse a compound feet/inches quantity: `5 ft 10 in`,
-/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres.
-/// The sign applies to the whole quantity.
-fn parse_feet_inches(t: &str) -> Option<f64> {
-    let (feet, rest) = split_number(t).ok()?;
+/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres, or
+/// `Ok(None)` when the text is not this shape (the generic
+/// path then handles it). A matched quantity whose metre
+/// value overflows the finite range is an error, never
+/// infinity handed back as a parsed value. The sign applies
+/// to the whole quantity.
+fn parse_feet_inches(t: &str) -> Result<Option<f64>, String> {
+    let Ok((feet, rest)) = split_number(t) else {
+        return Ok(None);
+    };
     let rest = rest.trim_start();
-    let after_feet = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
+    let Some(after_feet) = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
         let lower = rest.to_lowercase();
         lower.strip_prefix(mark).map(|_| &rest[mark.len()..])
-    })?;
+    }) else {
+        return Ok(None);
+    };
     // The feet marker must not run into another word (`5 ftx`).
     if after_feet.chars().next().is_some_and(|c| c.is_alphabetic()) {
-        return None;
+        return Ok(None);
     }
     let after_feet = after_feet.trim_start();
     if after_feet.is_empty() {
-        return None; // plain feet; the generic path handles it
+        return Ok(None); // plain feet; the generic path handles it
     }
-    let (inches, tail) = split_number(after_feet).ok()?;
+    let Ok((inches, tail)) = split_number(after_feet) else {
+        return Ok(None);
+    };
     if inches < 0.0 {
-        return None;
+        return Ok(None);
     }
     let tail = tail.trim();
     if !(tail.is_empty()
@@ -954,14 +1018,21 @@ fn parse_feet_inches(t: &str) -> Option<f64> {
             .iter()
             .any(|mark| tail.eq_ignore_ascii_case(mark)))
     {
-        return None;
+        return Ok(None);
     }
     // A bare trailing number only means inches after `5'`.
     if tail.is_empty() && !rest.starts_with('\'') {
-        return None;
+        return Ok(None);
     }
-    let sign = if feet < 0.0 { -1.0 } else { 1.0 };
-    Some(sign * feet_inches_to_metres(feet.abs(), inches))
+    // is_sign_negative, not `< 0.0`: `-0 ft 10 in` has
+    // feet = -0.0 and the typed sign must still apply.
+    let sign = if feet.is_sign_negative() { -1.0 } else { 1.0 };
+    let metres = sign * feet_inches_to_metres(feet.abs(), inches);
+    if metres.is_finite() {
+        Ok(Some(metres))
+    } else {
+        Err("feet/inches quantity overflows the finite range".into())
+    }
 }
 
 /// Parse a typed quantity like `1.5 km`, `72°F`, `5ft`,
@@ -973,12 +1044,18 @@ fn parse_feet_inches(t: &str) -> Option<f64> {
 /// (documented, deterministic). Compound feet/inches parse to
 /// metres in Length.
 pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), String> {
+    // Bound the input before scanning/echoing it: a typed
+    // quantity is a number plus a unit name, far shorter
+    // than this; the agent verb caps at the same order.
+    if text.len() > 1024 {
+        return Err("quantity is too long".into());
+    }
     let owned = text.replace('\u{2212}', "-");
     let t = owned.trim();
     if t.is_empty() {
         return Err("enter a quantity like 1.5 km".into());
     }
-    if let Some(metres) = parse_feet_inches(t) {
+    if let Some(metres) = parse_feet_inches(t)? {
         let cat = category("Length").expect("Length category exists");
         let idx = find_unit(cat, "m").expect("metre exists");
         return Ok((metres, cat, idx));
@@ -1024,7 +1101,11 @@ pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), Str
             return Ok((value, cat, idx));
         }
     }
-    Err(format!("unknown unit {want:?}"))
+    // Truncate the echo so a hostile unit string cannot
+    // flood the error message.
+    let shown: String = want.chars().take(32).collect();
+    let suffix = if want.chars().count() > 32 { "..." } else { "" };
+    Err(format!("unknown unit {shown:?}{suffix}"))
 }
 
 /// Exact symbol/name/plural match only (no aliases), so an
@@ -1040,20 +1121,35 @@ fn find_unit_exact(cat: &Category, want: &str) -> Option<usize> {
 
 /// Compound imperial length: `5 ft 10 in` style result for a
 /// metre value, and the inverse parse for feet/inches input.
-/// Returns (feet, inches) with inches in [0, 12).
+/// Returns the magnitude as (feet, inches) with feet >= 0
+/// and inches in [0, 12) — the caller keeps the sign, so
+/// `feet_inches_to_metres(feet, inches)` times the input's
+/// sign round-trips. Both parts are finite for every input:
+/// NaN gives (0, 0.0), and a magnitude past the `i64` feet
+/// range saturates the feet (with 0 inches, which is below
+/// the input's own f64 resolution at that scale) instead of
+/// producing infinite or out-of-range inches.
 pub fn metres_to_feet_inches(metres: f64) -> (i64, f64) {
-    let total_inches = metres / 0.0254;
-    let sign = if total_inches < 0.0 { -1 } else { 1 };
-    let abs = total_inches.abs();
-    let mut feet = (abs / 12.0).floor() as i64;
-    let mut inches = abs - feet as f64 * 12.0;
-    // Floating-point can land a hair under a whole foot as
-    // exactly 12 inches; carry it so inches stays in [0, 12).
-    if inches >= 12.0 {
-        feet += 1;
-        inches -= 12.0;
+    if metres.is_nan() {
+        return (0, 0.0);
     }
-    (sign * feet, inches)
+    // Feet beyond i64 cannot be represented; saturate before
+    // the division by the inch can overflow to infinity.
+    if metres.abs() >= i64::MAX as f64 * 0.3048 {
+        return (i64::MAX, 0.0);
+    }
+    let total_inches = metres.abs() / 0.0254;
+    let feet = (total_inches / 12.0).floor() as i64;
+    // The remainder is in [0, 12) by construction, unlike
+    // `total - feet * 12`, whose cancellation at large
+    // magnitudes lands outside that range.
+    let inches = total_inches % 12.0;
+    if !(0.0..12.0).contains(&inches) {
+        // Defensive: a remainder a hair under a whole foot
+        // must never surface as 12 inches.
+        return (feet.saturating_add(1), 0.0);
+    }
+    (feet, inches)
 }
 
 pub fn feet_inches_to_metres(feet: f64, inches: f64) -> f64 {
@@ -1181,40 +1277,71 @@ fn group_digits(digits: &str, group: usize, negative: bool) -> String {
 /// Parse an integer literal in a base (spaces/underscores ignored,
 /// optional leading `-` for decimal).
 pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> {
+    // Bound before copying into the cleaned string: the
+    // longest legitimate literal is 64 binary digits plus
+    // grouping separators and a sign.
+    if text.len() > 256 {
+        return Err("value is too long".into());
+    }
     // Separators are grouping only: single spaces/underscores
     // between digits (as format_int emits), never leading,
-    // trailing, doubled, or commas (`F,F` is not FF, `1,2,3`
-    // is not 123).
+    // trailing, doubled, after the sign (`- 5` is not -5), or
+    // commas (`F,F` is not FF, `1,2,3` is not 123).
     let trimmed = text.trim();
     let mut cleaned = String::with_capacity(trimmed.len());
-    let mut prev_sep = true; // leading separator is invalid
+    // A separator is invalid at the start, after another
+    // separator, and immediately after a sign.
+    let mut prev_sep = true;
     for c in trimmed.chars() {
         if matches!(c, ' ' | '_') {
             if prev_sep {
-                return Err(format!("invalid {} value {text:?}", base.label()));
+                return Err(format!(
+                    "invalid {} value {:?}",
+                    base.label(),
+                    echo_bounded(text)
+                ));
             }
             prev_sep = true;
         } else {
-            prev_sep = false;
+            prev_sep = matches!(c, '-' | '+');
             cleaned.push(c);
         }
     }
     if prev_sep && !cleaned.is_empty() {
-        return Err(format!("invalid {} value {text:?}", base.label()));
+        return Err(format!(
+            "invalid {} value {:?}",
+            base.label(),
+            echo_bounded(text)
+        ));
     }
     if cleaned.is_empty() {
         return Err("empty value".into());
+    }
+    // `from_str_radix` accepts a leading `+`; the documented
+    // grammar does not (`+5`, `-+5` are not spellings here).
+    if cleaned.starts_with('+') || cleaned.starts_with("-+") {
+        return Err(format!(
+            "invalid {} value {:?}",
+            base.label(),
+            echo_bounded(text)
+        ));
     }
     if let Some(rest) = cleaned.strip_prefix('-') {
         if base != Base::Dec {
             return Err("negative values are entered in DEC".into());
         }
-        let magnitude =
-            u64::from_str_radix(rest, 10).map_err(|_| format!("invalid decimal value {text:?}"))?;
-        return Ok(word.apply((magnitude as i64).wrapping_neg() as u64));
+        let magnitude = u64::from_str_radix(rest, 10)
+            .map_err(|_| format!("invalid decimal value {:?}", echo_bounded(text)))?;
+        // The signed value must fit i64: casting a larger
+        // magnitude through i64 wrapped its sign, so
+        // -18446744073709551615 silently became +1.
+        if magnitude > (1u64 << 63) {
+            return Err(format!("invalid decimal value {:?}", echo_bounded(text)));
+        }
+        return Ok(word.apply(0u64.wrapping_sub(magnitude)));
     }
     let v = u64::from_str_radix(&cleaned, base.radix())
-        .map_err(|_| format!("invalid {} value {text:?}", base.label()))?;
+        .map_err(|_| format!("invalid {} value {:?}", base.label(), echo_bounded(text)))?;
     Ok(word.apply(v))
 }
 
@@ -1469,25 +1596,94 @@ const COMPOUND_ATOMS: &[(&str, f64, [i32; 7])] = &[
 /// (`^2`, `^-2`, `²`, `⁻¹`) are supported; length, term count,
 /// exponent and dimension magnitudes are capped.
 pub fn parse_compound_unit(text: &str) -> Result<(f64, Dimension), String> {
-    let t = text.trim();
-    if t.is_empty() || t.len() > 128 {
+    let (factor, dim) = parse_compound_unit_scaled(text)?;
+    // The public factor is an f64: a factor outside that
+    // range is refused here, never reported as 0 or inf.
+    // (`convert_compound` uses the scaled form directly, so
+    // a conversion whose result is finite still works.)
+    match factor.to_f64() {
+        Some(f) if f != 0.0 => Ok((f, dim)),
+        _ => Err("unit factor out of range".into()),
+    }
+}
+
+fn parse_compound_unit_scaled(
+    text: &str,
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
+    // Cap before trimming: whitespace padding must not
+    // bypass the bound (the padded text was later echoed
+    // whole into dimension-mismatch errors).
+    if text.len() > 128 {
         return Err("unit expression is empty or too long".into());
     }
-    // Normalize middle dots and superscript exponents to ASCII.
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("unit expression is empty or too long".into());
+    }
+    // Normalize glyphs and superscript exponents to ASCII. A
+    // run of superscript characters is a single exponent
+    // (`m⁻²` is `m^-2`, `m²³` is `m^23`), not one exponent per
+    // character. Whitespace between two factors is
+    // multiplication (`m s` is metre-seconds, never
+    // milliseconds; `kg m/s^2` is a newton), while whitespace
+    // around an explicit operator is just spacing.
+    let superscript = |c: char| match c {
+        '⁰' => Some('0'),
+        '¹' => Some('1'),
+        '²' => Some('2'),
+        '³' => Some('3'),
+        '⁴' => Some('4'),
+        '⁵' => Some('5'),
+        '⁶' => Some('6'),
+        '⁷' => Some('7'),
+        '⁸' => Some('8'),
+        '⁹' => Some('9'),
+        '⁻' => Some('-'),
+        '⁺' => Some('+'),
+        _ => None,
+    };
+    let chars: Vec<char> = t.chars().collect();
     let mut normalized = String::new();
-    let mut chars = t.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '·' | '⋅' => normalized.push('*'),
-            '²' => normalized.push_str("^2"),
-            '³' => normalized.push_str("^3"),
-            '⁻' => {
-                normalized.push_str("^-");
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if superscript(c).is_some() {
+            normalized.push('^');
+            while i < chars.len() {
+                match superscript(chars[i]) {
+                    Some(mapped) => {
+                        normalized.push(mapped);
+                        i += 1;
+                    }
+                    None => break,
+                }
             }
-            '¹' => normalized.push_str("^1"),
-            ' ' | '\t' => {}
+            continue;
+        }
+        if c.is_whitespace() {
+            let prev = chars[..i].iter().rev().find(|ch| !ch.is_whitespace());
+            let next = chars[i..].iter().find(|ch| !ch.is_whitespace());
+            // A factor ends with a symbol, `)`, an exponent
+            // digit, or a superscript; it starts with a symbol
+            // or `(`. Only then is the gap a multiplication.
+            let ends_factor = matches!(prev, Some(p)
+                if p.is_alphanumeric() || *p == ')' || superscript(*p).is_some());
+            let starts_factor = matches!(next, Some(n) if n.is_alphabetic() || *n == '(');
+            if ends_factor && starts_factor {
+                normalized.push('*');
+            }
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '·' | '⋅' | '×' => normalized.push('*'),
+            '÷' => normalized.push('/'),
+            '−' => normalized.push('-'),
             _ => normalized.push(c),
         }
+        i += 1;
     }
     let bytes: Vec<char> = normalized.chars().collect();
     let mut pos = 0usize;
@@ -1504,7 +1700,7 @@ fn parse_compound_expr(
     pos: &mut usize,
     terms: &mut usize,
     depth: u32,
-) -> Result<(f64, Dimension), String> {
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     if depth > 8 {
         return Err("unit expression nested too deeply".into());
     }
@@ -1513,18 +1709,21 @@ fn parse_compound_expr(
         let divide = chars[*pos] == '/';
         *pos += 1;
         let (f, d) = parse_compound_factor(chars, pos, terms, depth)?;
+        // Scaled factor: (day^-24)/(GHz^24) is ~10^-335,
+        // outside f64, but conversions through it can land
+        // comfortably inside the range.
         if divide {
-            factor /= f;
+            factor = factor.div(f);
             dim = dim
                 .combine(d, -1)
                 .ok_or_else(|| "dimension exponent out of range".to_string())?;
         } else {
-            factor *= f;
+            factor = factor.mul(f);
             dim = dim
                 .combine(d, 1)
                 .ok_or_else(|| "dimension exponent out of range".to_string())?;
         }
-        if !factor.is_finite() || factor == 0.0 {
+        if factor.is_zero() {
             return Err("unit factor out of range".into());
         }
     }
@@ -1536,7 +1735,7 @@ fn parse_compound_factor(
     pos: &mut usize,
     terms: &mut usize,
     depth: u32,
-) -> Result<(f64, Dimension), String> {
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     *terms += 1;
     if *terms > 32 {
         return Err("too many unit terms".into());
@@ -1562,7 +1761,7 @@ fn parse_compound_factor(
             .iter()
             .find(|(name, _, _)| *name == symbol)
             .ok_or_else(|| format!("unknown unit symbol {symbol:?}"))?;
-        (*f, Dimension(*d))
+        (crate::numeric::ScaledFloat::from_f64(*f), Dimension(*d))
     };
     if *pos < chars.len() && chars[*pos] == '^' {
         *pos += 1;
@@ -1586,14 +1785,25 @@ fn parse_compound_factor(
             .parse()
             .map_err(|_| "bad unit exponent".to_string())?;
         let exponent = sign * exponent;
-        if exponent.abs() > 12 {
+        // Matches the dimension-magnitude cap in
+        // `Dimension::scaled`/`combine`, so `m²³` is legal
+        // while absurd exponents still refuse.
+        if exponent.abs() > 24 {
             return Err("unit exponent out of range".into());
         }
-        factor = factor.powi(exponent);
+        let base = factor;
+        factor = crate::numeric::ScaledFloat::from_f64(1.0);
+        for _ in 0..exponent.unsigned_abs() {
+            factor = if exponent >= 0 {
+                factor.mul(base)
+            } else {
+                factor.div(base)
+            };
+        }
         dim = dim
             .scaled(exponent)
             .ok_or_else(|| "dimension exponent out of range".to_string())?;
-        if !factor.is_finite() || factor == 0.0 {
+        if factor.is_zero() {
             return Err("unit factor out of range".into());
         }
     }
@@ -1607,22 +1817,27 @@ pub fn convert_compound(value: f64, from: &str, to: &str) -> Result<f64, String>
     if !value.is_finite() {
         return Err("value is not finite".into());
     }
-    let (from_factor, from_dim) = parse_compound_unit(from)?;
-    let (to_factor, to_dim) = parse_compound_unit(to)?;
+    let (from_factor, from_dim) = parse_compound_unit_scaled(from)?;
+    let (to_factor, to_dim) = parse_compound_unit_scaled(to)?;
     if from_dim != to_dim {
         return Err(format!(
             "incompatible dimensions: {} is {}, {} is {}",
-            from,
+            echo_bounded(from.trim()),
             from_dim.label(),
-            to,
+            echo_bounded(to.trim()),
             to_dim.label()
         ));
     }
-    let result = value * (from_factor / to_factor);
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err("conversion overflows the finite range".into())
+    // Scaled arithmetic: the bare factor ratio can underflow
+    // to 0 (day^-24 -> GHz^24, ratio ~10^-334) or overflow
+    // although value * ratio is comfortably finite.
+    let result = crate::numeric::ScaledFloat::from_f64(value)
+        .mul(from_factor)
+        .div(to_factor)
+        .to_f64();
+    match result {
+        Some(result) => Ok(result),
+        None => Err("conversion overflows the finite range".into()),
     }
 }
 
@@ -1635,7 +1850,9 @@ pub fn power_ratio_to_db(ratio: f64) -> Option<f64> {
 
 pub fn db_to_power_ratio(db: f64) -> Option<f64> {
     let v = 10f64.powf(db / 10.0);
-    (db.is_finite() && v.is_finite()).then_some(v)
+    // Underflow to 0 is not a ratio: 10^-1000 is positive
+    // but unrepresentable, like ph_to_hydrogen's guard.
+    (db.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
@@ -1644,17 +1861,23 @@ pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
 
 pub fn db_to_amplitude_ratio(db: f64) -> Option<f64> {
     let v = 10f64.powf(db / 20.0);
-    (db.is_finite() && v.is_finite()).then_some(v)
+    // Underflow to 0 is not a ratio: 10^-1000 is positive
+    // but unrepresentable, like ph_to_hydrogen's guard.
+    (db.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// dBm (decibels relative to 1 mW) <-> watts.
 pub fn dbm_to_watts(dbm: f64) -> Option<f64> {
-    let v = 1e-3 * 10f64.powf(dbm / 10.0);
-    (dbm.is_finite() && v.is_finite()).then_some(v)
+    // Fold the 1e-3 into the exponent: 3100 dBm is 1e307 W,
+    // but forming 10^310 first overflowed to inf.
+    let v = 10f64.powf((dbm - 30.0) / 10.0);
+    (dbm.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 pub fn watts_to_dbm(watts: f64) -> Option<f64> {
-    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts / 1e-3).log10())
+    // Log before scaling: watts / 1e-3 overflows for
+    // watts > ~1.8e305, yielding Some(inf) for a finite dBm.
+    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts.log10() + 3.0))
 }
 
 /// pH <-> hydrogen-ion concentration in mol/L. pH outside
@@ -2379,5 +2602,1074 @@ mod tests {
         close(hydrogen_to_ph(1e-7).unwrap(), 7.0);
         assert!(power_ratio_to_db(0.0).is_none());
         assert!(hydrogen_to_ph(-1.0).is_none());
+    }
+
+    // ---- #768 numeric correctness corpus for conversions.
+    // References are exact rational arithmetic in Python
+    // `decimal` (prec 50) from the unit definitions (1 rpm =
+    // 1/60 Hz, T_F = T_C*9/5 + 32, 1 mi = 1609.344 m, 1 nmi =
+    // 1852 m, 1 troy oz = 31.1034768 g, 1 oz = 28.349523125 g,
+    // 1 lb = 0.45359237 kg, 1 pc = 648000/pi au, 1 ly =
+    // 9460730472580800 m), rounded to the nearest f64. A
+    // conversion is a couple of f64 operations, so 4e-16
+    // relative (two ulps) is the tolerance, with no absolute
+    // floor (no reference here is 0).
+
+    fn ref_close(case: &str, got: f64, want: f64, source: &str) {
+        let err = (got - want).abs();
+        assert!(
+            got.is_finite() && err <= 4e-16 * want.abs(),
+            "{case}: got {got:e}, reference {want:e} [{source}], error {err:e}"
+        );
+    }
+
+    #[test]
+    fn reference_corpus_linear_and_frequency() {
+        let cases: &[(&str, f64, &str, &str, f64, &str)] = &[
+            (
+                "Frequency",
+                1.0,
+                "rpm",
+                "Hz",
+                0.016666666666666666,
+                "Decimal(1)/60",
+            ),
+            (
+                "Frequency",
+                7200.0,
+                "rpm",
+                "kHz",
+                0.12,
+                "Decimal(7200)/60/1000",
+            ),
+            (
+                "Frequency",
+                2.45,
+                "GHz",
+                "rpm",
+                147000000000.0,
+                "Decimal('2.45')*10**9*60",
+            ),
+            (
+                "Frequency",
+                33.333,
+                "rpm",
+                "Hz",
+                0.55555,
+                "Decimal('33.333')/60",
+            ),
+            ("Frequency", 1.0, "Hz", "rpm", 60.0, "Decimal(60)"),
+            (
+                "Length",
+                1.0,
+                "nmi",
+                "mi",
+                1.1507794480235425,
+                "Decimal(1852)/Decimal('1609.344')",
+            ),
+            (
+                "Length",
+                1.0,
+                "pc",
+                "ly",
+                3.2615637771674337,
+                "648000/pi*Decimal('149597870700')/Decimal('9460730472580800')",
+            ),
+            (
+                "Mass",
+                1.0,
+                "ozt",
+                "oz",
+                1.0971428571428572,
+                "Decimal('31.1034768')/Decimal('28.349523125')",
+            ),
+            (
+                "Mass",
+                1.0,
+                "long ton",
+                "lb",
+                2240.0,
+                "Decimal('1016.0469088')/Decimal('0.45359237')",
+            ),
+        ];
+        for &(cat, value, from, to, want, source) in cases {
+            let got = convert_named(cat, value, from, to).unwrap();
+            ref_close(&format!("{value} {from} -> {to}"), got, want, source);
+        }
+    }
+
+    #[test]
+    fn reference_corpus_temperature_absolute_and_difference() {
+        let absolute: &[(f64, &str, &str, f64, &str)] = &[
+            (98.6, "°F", "°C", 37.0, "(Decimal('98.6')-32)*5/9"),
+            (-40.0, "°C", "°F", -40.0, "Decimal(-40)*9/5+32"),
+            (0.0, "K", "°F", -459.67, "(0-Decimal('273.15'))*9/5+32"),
+            (300.0, "K", "°R", 540.0, "Decimal(300)*9/5"),
+            (
+                451.0,
+                "°F",
+                "K",
+                505.9277777777778,
+                "(Decimal(451)-32)*5/9+Decimal('273.15')",
+            ),
+            (
+                1000.0,
+                "°R",
+                "°C",
+                282.40555555555557,
+                "Decimal(1000)*5/9-Decimal('273.15')",
+            ),
+        ];
+        for &(value, from, to, want, source) in absolute {
+            let got = convert_named("Temperature", value, from, to).unwrap();
+            ref_close(&format!("{value} {from} -> {to}"), got, want, source);
+        }
+        let difference: &[(f64, &str, &str, f64, &str)] = &[
+            (1.0, "°F", "K", 0.5555555555555556, "Decimal(5)/9"),
+            (100.0, "K", "°F", 180.0, "Decimal(100)*9/5"),
+            (-3.6, "°R", "°C", -2.0, "Decimal('-3.6')*5/9"),
+            (37.0, "°C", "°R", 66.6, "Decimal(37)*9/5"),
+        ];
+        for &(value, from, to, want, source) in difference {
+            let got = convert_temperature_difference(value, from, to).unwrap();
+            ref_close(
+                &format!("difference {value} {from} -> {to}"),
+                got,
+                want,
+                source,
+            );
+        }
+        // Below absolute zero is refused, not converted.
+        assert!(convert_named("Temperature", -459.68, "°F", "K").is_err());
+        assert!(convert_named("Temperature", -0.001, "K", "°C").is_err());
+    }
+}
+
+#[cfg(test)]
+mod definition_checks {
+    use super::{category, convert, convert_named, Category, CATEGORIES};
+
+    // With binary64, rounding to nearest has unit roundoff EPSILON / 2.
+    // Two rounded factors and two arithmetic operations contribute at most
+    // about 2 EPSILON in one direction. Four EPSILON also covers rounding
+    // the reference arithmetic and a round trip, with no absolute floor.
+    const RELATIVE_TOLERANCE: f64 = 4.0 * f64::EPSILON;
+    // Offsets and cancellation dominate near zero. 1024 covers the largest
+    // offset (491.67) and its propagation through a 9/5 scale (885.006).
+    // The resulting absolute allowance covers the rounded offsets and up
+    // to two affine conversions. Above 1024 the usual relative bound applies.
+    const AFFINE_SCALE: f64 = 1024.0;
+
+    #[derive(Clone, Copy)]
+    enum Tolerance {
+        Exact,
+        Relative,
+        Affine,
+    }
+
+    struct Checks<'a> {
+        cat: &'a Category,
+        calls: usize,
+        anchors: usize,
+        trips: usize,
+        max_relative: f64,
+        max_near_zero: f64,
+    }
+
+    impl<'a> Checks<'a> {
+        fn new(cat: &'a Category) -> Self {
+            Self {
+                cat,
+                calls: 0,
+                anchors: 0,
+                trips: 0,
+                max_relative: 0.0,
+                max_near_zero: 0.0,
+            }
+        }
+
+        fn description(&self, from: usize, to: usize, input: f64) -> String {
+            let unit = |index| {
+                self.cat
+                    .units
+                    .get(index)
+                    .map_or("invalid index", |u: &super::Unit| u.symbol)
+            };
+            format!(
+                "{} {} ({from}) -> {} ({to}), input {input:e}",
+                self.cat.name,
+                unit(from),
+                unit(to)
+            )
+        }
+
+        fn finite(&mut self, from: usize, to: usize, input: f64) -> f64 {
+            self.calls += 1;
+            match convert(self.cat, input, from, to) {
+                Some(got) if got.is_finite() => got,
+                got => panic!(
+                    "{} expected a finite intermediate, got {got:?}",
+                    self.description(from, to, input)
+                ),
+            }
+        }
+
+        fn expect(
+            &mut self,
+            from: usize,
+            to: usize,
+            input: f64,
+            expected: f64,
+            tolerance: Tolerance,
+        ) -> f64 {
+            self.calls += 1;
+            let got = convert(self.cat, input, from, to).unwrap_or_else(|| {
+                panic!(
+                    "{} expected {expected:e}, got None",
+                    self.description(from, to, input)
+                )
+            });
+            let error = (got - expected).abs();
+            let limit = match tolerance {
+                Tolerance::Exact => 0.0,
+                Tolerance::Relative => RELATIVE_TOLERANCE * expected.abs(),
+                Tolerance::Affine => RELATIVE_TOLERANCE * expected.abs().max(AFFINE_SCALE),
+            };
+            let within = match tolerance {
+                Tolerance::Exact => got.to_bits() == expected.to_bits(),
+                Tolerance::Relative => error <= limit && (expected == 0.0 || got != 0.0),
+                Tolerance::Affine => error <= limit,
+            };
+            assert!(
+                got.is_finite() && within,
+                "{} expected {expected:e}, got {got:e}, absolute error {error:e}, tolerance {limit:e}",
+                self.description(from, to, input)
+            );
+            if matches!(tolerance, Tolerance::Affine) && expected.abs() < AFFINE_SCALE {
+                self.max_near_zero = self.max_near_zero.max(error);
+            } else if expected != 0.0 {
+                self.max_relative = self.max_relative.max(error / expected.abs());
+            }
+            got
+        }
+
+        fn refuse(&mut self, from: usize, to: usize, input: f64) {
+            self.calls += 1;
+            let got = convert(self.cat, input, from, to);
+            assert!(
+                got.is_none(),
+                "{} expected None, got {got:?}",
+                self.description(from, to, input)
+            );
+        }
+
+        fn recover(
+            &mut self,
+            from: usize,
+            to: usize,
+            original: f64,
+            intermediate: f64,
+            tolerance: Tolerance,
+        ) {
+            self.trips += 1;
+            self.expect(to, from, intermediate, original, tolerance);
+        }
+
+        fn inputs_and_indices(&mut self) {
+            let n = self.cat.units.len();
+            for index in 0..n {
+                for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    self.refuse(index, index, input);
+                    self.refuse(index, (index + 1) % n, input);
+                }
+                self.expect(index, index, 0.125, 0.125, Tolerance::Exact);
+                self.expect(index, index, f64::MAX, f64::MAX, Tolerance::Exact);
+                self.refuse(n, index, 1.0);
+                self.refuse(index, usize::MAX, 1.0);
+            }
+        }
+
+        fn report(&self, group: &str) {
+            eprintln!(
+                "conversion coverage\t{group}\t{}\t{}\t{}\t{}\t{}\t{:.17e}\t{:.17e}",
+                self.cat.name,
+                self.cat.units.len(),
+                self.anchors,
+                self.calls,
+                self.trips,
+                self.max_relative,
+                self.max_near_zero
+            );
+        }
+    }
+
+    // SI Brochure: https://www.bipm.org/en/publications/si-brochure
+    // NIST HB 44, Appendix C: https://doi.org/10.6028/NIST.HB.44-2026
+    // NIST SP 811, Appendix B: https://www.nist.gov/pml/special-publication-811/nist-guide-si-appendix-b-conversion-factors
+    // UK gallon: https://www.legislation.gov.uk/ukpga/1985/72/schedule/1
+    // IAU distance resolutions:
+    // https://www.iau.org/static/resolutions/IAU2012_English.pdf
+    // https://www.iau.org/static/resolutions/IAU2015_English.pdf
+    // Julian century: https://aa.usno.navy.mil/downloads/Circular_163.pdf
+    // IEC binary prefixes: https://www.iec.ch/prefixes-binary-multiples
+    // CGPM standard gravity/atmosphere: https://www.bipm.org/en/committees/cg/cgpm/3-1901/resolution-2
+    // https://www.bipm.org/en/committees/cg/cgpm/10-1954/resolution-4
+    // Standard Atmosphere (mercury column convention and sea-level sound speed):
+    // https://ntrs.nasa.gov/citations/19770009539
+    // CGS in the revised SI: https://www.nist.gov/publications/electromagnetic-units-giorgi-system-and-revised-international-system-units
+    //
+    // Each row gives the value of one named unit in a specified reference unit.
+    // Derived values were evaluated independently with Python Decimal (70 digits)
+    // from the definitions in the comments, then rounded to binary64.
+    type LinearDefinition = (&'static str, &'static str, &'static [(&'static str, f64)]);
+    const LINEAR: &[LinearDefinition] = &[
+        // BIPM SI prefixes. NIST HB 44 (international inch and nautical mile). IAU au, parsec and
+        // Julian light-year.
+        (
+            "Length",
+            "m",
+            &[
+                ("mm", 0.001),
+                ("cm", 0.01),
+                ("m", 1.0),
+                ("km", 1000.0),
+                ("in", 0.0254),
+                ("ft", 0.3048),
+                ("yd", 0.9144),
+                ("mi", 1609.344),
+                ("nmi", 1852.0),
+                ("µm", 1e-06),
+                ("au", 149597870700.0),
+                ("ly", 9460730472580800.0),
+                ("nm", 1e-09),
+                ("pc", 3.085677581491367e+16),
+            ],
+        ),
+        // BIPM SI prefixes. NIST HB 44 and UK Weights and Measures Act (avoirdupois, troy, carat).
+        (
+            "Mass",
+            "kg",
+            &[
+                ("mg", 1e-06),
+                ("g", 0.001),
+                ("kg", 1.0),
+                ("t", 1000.0),
+                ("oz", 0.028349523125),
+                ("lb", 0.45359237),
+                ("st", 6.35029318),
+                ("µg", 1e-09),
+                ("ct", 0.0002),
+                ("ozt", 0.0311034768),
+                ("ton", 907.18474),
+                ("long ton", 1016.0469088),
+                ("gr", 6.479891e-05),
+            ],
+        ),
+        // BIPM SI. NIST HB 44 (square the international lengths. acre = 43560 ft²).
+        (
+            "Area",
+            "m²",
+            &[
+                ("m²", 1.0),
+                ("km²", 1000000.0),
+                ("ha", 10000.0),
+                ("ac", 4046.8564224),
+                ("ft²", 0.09290304),
+                ("mi²", 2589988.110336),
+                ("cm²", 0.0001),
+                ("in²", 0.00064516),
+                ("yd²", 0.83612736),
+            ],
+        ),
+        // BIPM SI. NIST HB 44 (US liquid/household measures). UK Weights and Measures Act
+        // (imperial).
+        (
+            "Volume",
+            "l",
+            &[
+                ("ml", 0.001),
+                ("l", 1.0),
+                ("m³", 1000.0),
+                ("gal", 3.785411784),
+                ("fl oz", 0.0295735295625),
+                ("imp gal", 4.54609),
+                ("cm³", 0.001),
+                ("ft³", 28.316846592),
+                ("cup", 0.2365882365),
+                ("pt", 0.473176473),
+                ("tbsp", 0.01478676478125),
+                ("tsp", 0.00492892159375),
+                ("qt", 0.946352946),
+                ("imp pt", 0.56826125),
+                ("imp fl oz", 0.0284130625),
+            ],
+        ),
+        // NIST SP 811 (international distances per second or hour).
+        // U.S. Standard Atmosphere gives about 340.294 m/s at sea level
+        // and 288.15 K. The Mach model uses this rounded to 0.01 m/s.
+        (
+            "Speed",
+            "m/s",
+            &[
+                ("m/s", 1.0),
+                ("km/h", 0.2777777777777778),
+                ("mph", 0.44704),
+                ("kn", 0.5144444444444445),
+                ("ft/s", 0.3048),
+                ("Mach", 340.29),
+            ],
+        ),
+        // IEC binary multiples (2^10 per step, 8 bits per byte). BIPM SI decimal prefixes.
+        (
+            "Data",
+            "B",
+            &[
+                ("bit", 0.125),
+                ("B", 1.0),
+                ("KB", 1000.0),
+                ("MB", 1000000.0),
+                ("GB", 1000000000.0),
+                ("TB", 1000000000000.0),
+                ("KiB", 1024.0),
+                ("MiB", 1048576.0),
+                ("GiB", 1073741824.0),
+                ("PB", 1000000000000000.0),
+                ("TiB", 1099511627776.0),
+                ("Mbit", 125000.0),
+                ("Gbit", 125000000.0),
+                ("kbit", 125.0),
+                ("Tbit", 125000000000.0),
+                ("EB", 1e+18),
+                ("PiB", 1125899906842624.0),
+            ],
+        ),
+        // BIPM SI (60 s/min, 60 min/h, 24 h/d). IAU/USNO (365.25 d per Julian year).
+        (
+            "Time",
+            "s",
+            &[
+                ("ms", 0.001),
+                ("s", 1.0),
+                ("min", 60.0),
+                ("h", 3600.0),
+                ("d", 86400.0),
+                ("wk", 604800.0),
+                ("yr", 31557600.0),
+                ("µs", 1e-06),
+                ("ns", 1e-09),
+            ],
+        ),
+        // BIPM SI (J, W, eV). NIST SP 811 (thermochemical cal, IT BTU, foot-pound-force).
+        (
+            "Energy",
+            "J",
+            &[
+                ("J", 1.0),
+                ("kJ", 1000.0),
+                ("cal", 4.184),
+                ("kcal", 4184.0),
+                ("Wh", 3600.0),
+                ("kWh", 3600000.0),
+                ("BTU", 1055.05585262),
+                ("eV", 1.602176634e-19),
+                ("ft·lbf", 1.3558179483314003),
+            ],
+        ),
+        // BIPM CGPM (standard atmosphere and gravity). NIST SP 811
+        // (bar, psi, conventional mercury columns, Torr = atm/760).
+        // Standard Atmosphere uses 13595.1 kg/m³ for the conventional
+        // column. Multiply by standard gravity and column height.
+        (
+            "Pressure",
+            "Pa",
+            &[
+                ("Pa", 1.0),
+                ("kPa", 1000.0),
+                ("bar", 100000.0),
+                ("atm", 101325.0),
+                ("psi", 6894.757293168362),
+                ("mmHg", 133.322387415),
+                ("Torr", 133.32236842105263),
+                ("inHg", 3386.388640341),
+                ("MPa", 1000000.0),
+                ("hPa", 100.0),
+                ("mbar", 100.0),
+            ],
+        ),
+        // NIST SP 811 (mechanical hp = 550 ft·lbf/s. metric hp = 75 kgf·m/s. IT BTU per hour).
+        (
+            "Power",
+            "W",
+            &[
+                ("W", 1.0),
+                ("kW", 1000.0),
+                ("hp", 745.6998715822702),
+                ("BTU/h", 0.2930710701722222),
+                ("MW", 1000000.0),
+                ("PS", 735.49875),
+            ],
+        ),
+        // BIPM CGPM standard gravity. NIST SP 811 (lbf = lb·g₀. dyn = g·cm/s². kip = 1000 lbf).
+        (
+            "Force",
+            "N",
+            &[
+                ("N", 1.0),
+                ("kN", 1000.0),
+                ("lbf", 4.4482216152605),
+                ("kgf", 9.80665),
+                ("dyn", 1e-05),
+                ("kip", 4448.2216152605),
+            ],
+        ),
+        // BIPM SI and NIST SP 811 (360° = 2π rad = 400 gon, sexagesimal arcminutes/seconds).
+        (
+            "Angle",
+            "deg",
+            &[
+                ("deg", 1.0),
+                ("rad", 57.29577951308232),
+                ("grad", 0.9),
+                ("turn", 360.0),
+                ("arcmin", 0.016666666666666666),
+                ("arcsec", 0.0002777777777777778),
+                ("mrad", 0.05729577951308232),
+            ],
+        ),
+        // BIPM SI and NIST SP 811 (Hz = 1/s. rpm = revolutions per 60 seconds).
+        (
+            "Frequency",
+            "Hz",
+            &[
+                ("Hz", 1.0),
+                ("kHz", 1000.0),
+                ("MHz", 1000000.0),
+                ("GHz", 1000000000.0),
+                ("THz", 1000000000000.0),
+                ("rpm", 0.016666666666666666),
+            ],
+        ),
+        // NIST SP 811 (force times exact international length. ounce-force = lbf/16).
+        (
+            "Torque",
+            "N·m",
+            &[
+                ("N·m", 1.0),
+                ("lbf·ft", 1.3558179483314003),
+                ("kgf·m", 9.80665),
+                ("dyn·cm", 1e-07),
+                ("ozf·in", 0.0070615518142260435),
+            ],
+        ),
+        // BIPM CGPM standard gravity. NIST SP 811 (Gal = cm/s², international foot).
+        (
+            "Acceleration",
+            "m/s²",
+            &[
+                ("m/s²", 1.0),
+                ("g0", 9.80665),
+                ("ft/s²", 0.3048),
+                ("km/h/s", 0.2777777777777778),
+                ("cm/s²", 0.01),
+            ],
+        ),
+        // NIST HB 44 (international pound divided by cubic foot or US liquid gallon). BIPM SI
+        // prefixes.
+        (
+            "Density",
+            "kg/m³",
+            &[
+                ("kg/m³", 1.0),
+                ("g/cm³", 1000.0),
+                ("g/ml", 1000.0),
+                ("lb/ft³", 16.018463373960138),
+                ("lb/gal", 119.82642731689663),
+            ],
+        ),
+        // IEC binary multiples and 8 bits per byte. BIPM SI decimal prefixes and second.
+        (
+            "Data rate",
+            "bit/s",
+            &[
+                ("bit/s", 1.0),
+                ("kbit/s", 1000.0),
+                ("Mbit/s", 1000000.0),
+                ("Gbit/s", 1000000000.0),
+                ("B/s", 8.0),
+                ("KB/s", 8000.0),
+                ("MB/s", 8000000.0),
+                ("GiB/s", 8589934592.0),
+            ],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Voltage",
+            "V",
+            &[("V", 1.0), ("mV", 0.001), ("kV", 1000.0), ("µV", 1e-06)],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Current",
+            "A",
+            &[("A", 1.0), ("mA", 0.001), ("µA", 1e-06), ("kA", 1000.0)],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Resistance",
+            "Ω",
+            &[("Ω", 1.0), ("mΩ", 0.001), ("kΩ", 1000.0), ("MΩ", 1000000.0)],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Capacitance",
+            "F",
+            &[
+                ("F", 1.0),
+                ("mF", 0.001),
+                ("µF", 1e-06),
+                ("nF", 1e-09),
+                ("pF", 1e-12),
+            ],
+        ),
+        // BIPM SI (L = dm³ and time units). NIST HB 44 (US liquid gallon and cubic foot).
+        (
+            "Flow rate",
+            "m³/s",
+            &[
+                ("m³/s", 1.0),
+                ("l/s", 0.001),
+                ("l/min", 1.6666666666666667e-05),
+                ("m³/h", 0.0002777777777777778),
+                ("gal/min", 6.30901964e-05),
+                ("ft³/s", 0.028316846592),
+                ("ft³/min", 0.0004719474432),
+            ],
+        ),
+        // BIPM SI (lx = lm/m²). NIST SP 811 (foot-candle = lm/ft². phot = lm/cm²).
+        (
+            "Illuminance",
+            "lx",
+            &[
+                ("lx", 1.0),
+                ("klx", 1000.0),
+                ("mlx", 0.001),
+                ("fc", 10.763910416709722),
+                ("ph", 10000.0),
+            ],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Luminous flux",
+            "lm",
+            &[("lm", 1.0), ("klm", 1000.0), ("mlm", 0.001)],
+        ),
+        // NIST SP 811 (poise = 0.1 Pa·s). BIPM SI prefixes.
+        (
+            "Dynamic viscosity",
+            "Pa·s",
+            &[("Pa·s", 1.0), ("mPa·s", 0.001), ("P", 0.1), ("cP", 0.001)],
+        ),
+        // NIST SP 811 (stokes = cm²/s). BIPM SI prefixes.
+        (
+            "Kinematic viscosity",
+            "m²/s",
+            &[("m²/s", 1.0), ("mm²/s", 1e-06), ("cSt", 1e-06)],
+        ),
+        // BIPM SI (C = A·s). NIST on CGS and Revised SI (statC uses historical fixed-μ₀ convention,
+        // 1/(10c)).
+        (
+            "Electric charge",
+            "C",
+            &[
+                ("C", 1.0),
+                ("Ah", 3600.0),
+                ("mAh", 3.6),
+                ("mC", 0.001),
+                ("µC", 1e-06),
+                ("statC", 3.3356409519815207e-10),
+            ],
+        ),
+        // NIST SP 811 (maxwell = 10⁻⁸ Wb). BIPM SI prefixes.
+        (
+            "Magnetic flux",
+            "Wb",
+            &[("Wb", 1.0), ("mWb", 0.001), ("Mx", 1e-08)],
+        ),
+        // NIST SP 811 (gauss = 10⁻⁴ T). BIPM SI prefixes.
+        (
+            "Magnetic field",
+            "T",
+            &[
+                ("T", 1.0),
+                ("mT", 0.001),
+                ("µT", 1e-06),
+                ("nT", 1e-09),
+                ("G", 0.0001),
+            ],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Inductance",
+            "H",
+            &[("H", 1.0), ("mH", 0.001), ("µH", 1e-06), ("nH", 1e-09)],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Conductance",
+            "S",
+            &[("S", 1.0), ("mS", 0.001), ("µS", 1e-06), ("nS", 1e-09)],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Luminous intensity",
+            "cd",
+            &[("cd", 1.0), ("mcd", 0.001), ("kcd", 1000.0)],
+        ),
+        // NIST SP 811 (curie = 3.7×10¹⁰ Bq). BIPM SI (Bq = 1/s) and prefixes.
+        (
+            "Radiation activity",
+            "Bq",
+            &[
+                ("Bq", 1.0),
+                ("kBq", 1000.0),
+                ("MBq", 1000000.0),
+                ("GBq", 1000000000.0),
+                ("Ci", 37000000000.0),
+                ("mCi", 37000000.0),
+                ("µCi", 37000.0),
+                ("dpm", 0.016666666666666666),
+            ],
+        ),
+        // BIPM SI Brochure (powers of ten for SI prefixes).
+        (
+            "Absorbed dose",
+            "Gy",
+            &[("Gy", 1.0), ("mGy", 0.001), ("cGy", 0.01), ("kGy", 1000.0)],
+        ),
+        // NIST SP 811 (rem = 0.01 Sv). BIPM SI prefixes.
+        (
+            "Equivalent dose",
+            "Sv",
+            &[("Sv", 1.0), ("mSv", 0.001), ("µSv", 1e-06), ("rem", 0.01)],
+        ),
+    ];
+
+    #[test]
+    fn catalog_matches_reference_units() {
+        let special = [
+            ("Temperature", ["°C", "°F", "K", "°R"]),
+            ("Fuel economy", ["l/100km", "mpg", "mpg imp", "km/l"]),
+        ];
+        assert_eq!(CATEGORIES.len(), LINEAR.len() + special.len());
+        // Require unique categories and units on both sides. A catalog
+        // addition, removal, or change of meaning must update the reference.
+        for cat in CATEGORIES {
+            let linear = LINEAR.iter().filter(|(name, ..)| *name == cat.name).count();
+            let nonlinear = special.iter().filter(|(name, _)| *name == cat.name).count();
+            assert_eq!(linear + nonlinear, 1, "{}", cat.name);
+        }
+        for &(name, _, reference) in LINEAR {
+            let cat = category(name).unwrap();
+            assert_eq!(cat.units.len(), reference.len(), "{name}");
+            for unit in cat.units {
+                assert_eq!(
+                    reference
+                        .iter()
+                        .filter(|&&(symbol, _)| symbol == unit.symbol)
+                        .count(),
+                    1,
+                    "{name} {}",
+                    unit.symbol
+                );
+            }
+            for &(symbol, _) in reference {
+                assert_eq!(
+                    cat.units
+                        .iter()
+                        .filter(|unit| unit.symbol == symbol)
+                        .count(),
+                    1,
+                    "{name} {symbol}"
+                );
+            }
+        }
+        for (name, symbols) in special {
+            let cat = category(name).unwrap();
+            assert_eq!(
+                cat.units.iter().map(|u| u.symbol).collect::<Vec<_>>(),
+                symbols,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_catalog_factors_are_correctly_rounded() {
+        let mut errors = Vec::new();
+        for &(name, _, reference) in LINEAR {
+            let cat = category(name).unwrap();
+            for unit in cat.units {
+                let (_, expected) = reference
+                    .iter()
+                    .find(|&&(symbol, _)| symbol == unit.symbol)
+                    .unwrap();
+                // Includes the rounded model values where the unit itself
+                // is approximate, e.g. Mach at sea level.
+                if unit.to_base != *expected {
+                    let error = (unit.to_base - expected).abs();
+                    let ulps = unit.to_base.to_bits().abs_diff(expected.to_bits());
+                    errors.push(format!(
+                        "{name} {} -> reference unit, input 1, expected {expected:e}, got {:e}, absolute error {error:e}, {ulps} ULP, tolerance 0 ULP",
+                        unit.symbol, unit.to_base
+                    ));
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn linear_definitions_and_round_trips() {
+        use Tolerance::{Exact, Relative};
+        // Every intermediate in these samples is normal whenever the
+        // input is nonzero, even for the largest/smallest catalog ratio.
+        let samples = [
+            1.0, -1.0, 0.125, -123.456, 1e-12, 1e12, 1e-280, 1e280, 0.0, -0.0,
+        ];
+        for &(name, base, reference) in LINEAR {
+            let cat = category(name).unwrap();
+            let mut checks = Checks::new(cat);
+            let factor = |symbol| reference.iter().find(|&&(key, _)| key == symbol).unwrap().1;
+            let base_index = cat.units.iter().position(|u| u.symbol == base).unwrap();
+            for (from, source) in cat.units.iter().enumerate() {
+                let source_factor = factor(source.symbol);
+                if from != base_index {
+                    checks.expect(from, base_index, 1.0, source_factor, Relative);
+                    checks.anchors += 1;
+                }
+                for (to, target) in cat.units.iter().enumerate() {
+                    let target_factor = factor(target.symbol);
+                    if from == to {
+                        checks.expect(from, to, -0.0, -0.0, Exact);
+                        continue;
+                    }
+                    for value in samples {
+                        let expected = (value * source_factor) / target_factor;
+                        let tolerance = if value == 0.0 { Exact } else { Relative };
+                        let got = checks.expect(from, to, value, expected, tolerance);
+                        checks.recover(from, to, value, got, tolerance);
+                    }
+                    if source_factor > target_factor {
+                        checks.refuse(from, to, f64::MAX);
+                    } else {
+                        checks.expect(
+                            from,
+                            to,
+                            f64::MAX,
+                            f64::MAX * (source_factor / target_factor),
+                            Relative,
+                        );
+                    }
+                }
+            }
+            checks.inputs_and_indices();
+            checks.report("linear");
+        }
+    }
+
+    #[test]
+    fn linear_subnormal_results_and_underflow() {
+        use Tolerance::Exact;
+        let mut checks = Checks::new(category("Data").unwrap());
+        // A byte has eight bits (IEC). Subnormal multiples of 2^-1074
+        // are exact here. One eighth of the minimum rounds to signed zero.
+        let min = f64::from_bits(1);
+        let bit = checks
+            .cat
+            .units
+            .iter()
+            .position(|u| u.symbol == "bit")
+            .unwrap();
+        let byte = checks
+            .cat
+            .units
+            .iter()
+            .position(|u| u.symbol == "B")
+            .unwrap();
+        let got = checks.expect(byte, bit, min, f64::from_bits(8), Exact);
+        checks.recover(byte, bit, min, got, Exact);
+        checks.expect(bit, byte, min, 0.0, Exact);
+        checks.expect(bit, byte, -min, -0.0, Exact);
+        checks.report("subnormal");
+    }
+
+    #[test]
+    fn temperature_scale_anchors_and_round_trips() {
+        use Tolerance::{Affine, Exact};
+        let mut checks = Checks::new(category("Temperature").unwrap());
+        // BIPM SI Brochure and NIST SP 811 B.9. Conventional scale
+        // points in °C, °F, K, °R, with zero represented in every scale.
+        let anchors = [
+            [0.0, 32.0, 273.15, 491.67],
+            [100.0, 212.0, 373.15, 671.67],
+            [-273.15, -459.67, 0.0, 0.0],
+            [-40.0, -40.0, 233.15, 419.67],
+            [-17.777_777_777_777_78, 0.0, 255.372_222_222_222_23, 459.67],
+        ];
+        for from in 0..checks.cat.units.len() {
+            checks.expect(from, from, -0.0, -0.0, Exact);
+            for to in 0..checks.cat.units.len() {
+                if from == to {
+                    continue;
+                }
+                for point in anchors {
+                    checks.expect(from, to, point[from], point[to], Affine);
+                    checks.anchors += 1;
+                }
+                // Crossing an offset with a tiny input can erase it.
+                // The affine allowance reflects the scale of that offset.
+                for input in [0.0, -0.0, 1.0, 0.125, 1e-280, 1e-12, 1e12, 1e307] {
+                    let got = checks.finite(from, to, input);
+                    checks.recover(from, to, input, got, Affine);
+                }
+                if from < 2 {
+                    for input in [-1.0, -123.456] {
+                        let got = checks.finite(from, to, input);
+                        checks.recover(from, to, input, got, Affine);
+                    }
+                }
+            }
+        }
+        checks.inputs_and_indices();
+        checks.report("affine");
+    }
+
+    #[test]
+    fn temperature_absolute_zero_checks_the_input_scale() {
+        use Tolerance::Exact;
+        let mut checks = Checks::new(category("Temperature").unwrap());
+        // NIST SP 811 B.9. The next smaller binary64 number in
+        // each scale is outside the domain, even for identity.
+        let zero = [-273.15_f64, -459.67, 0.0, 0.0];
+        for (from, &minimum) in zero.iter().enumerate() {
+            for (to, &expected) in zero.iter().enumerate() {
+                checks.expect(from, to, minimum, expected, Exact);
+                checks.finite(from, to, minimum.next_up());
+                checks.refuse(from, to, minimum.next_down());
+                checks.refuse(from, to, minimum - 1.0);
+            }
+            let symbol = checks.cat.units[from].symbol;
+            checks.calls += 1;
+            assert_eq!(
+                convert_named("Temperature", minimum.next_down(), symbol, "K").unwrap_err(),
+                "temperature is below absolute zero",
+                "{symbol}, input {:e}",
+                minimum.next_down()
+            );
+        }
+        checks.report("absolute zero");
+    }
+
+    #[test]
+    fn temperature_absolute_scales_preserve_small_values() {
+        use Tolerance::{Exact, Relative};
+        let mut checks = Checks::new(category("Temperature").unwrap());
+        // NIST SP 811 B.9 gives 1 °R = 5/9 K for absolute scales.
+        // Neither scale has an offset, including for subnormals.
+        for (from, to, input, expected) in [(2, 3, 1e-280, 1.8e-280), (3, 2, 9e-280, 5e-280)] {
+            let got = checks.expect(from, to, input, expected, Relative);
+            checks.recover(from, to, input, got, Relative);
+        }
+        checks.expect(2, 3, f64::from_bits(1), f64::from_bits(2), Exact);
+        // Same degree size, with only a finite additive offset.
+        checks.expect(1, 3, f64::MAX, f64::MAX, Exact);
+        checks.expect(3, 1, f64::MAX, f64::MAX, Exact);
+        checks.expect(2, 0, f64::MAX, f64::MAX, Exact);
+        checks.refuse(2, 3, f64::MAX);
+        checks.report("absolute scales");
+    }
+
+    #[test]
+    fn fuel_economy_definitions_and_round_trips() {
+        use Tolerance::{Exact, Relative};
+        let mut checks = Checks::new(category("Fuel economy").unwrap());
+        // NIST SP 811 Appendix B, NIST HB 44 and UK Weights and
+        // Measures Act. One mile is 1.609344 km. US liquid gallon =
+        // 231 in³ = 3.785411784 L; imperial gallon = 4.54609 L.
+        // At input 1, the reciprocal coefficients are 100 times
+        // litres per gallon divided by km per mile (100 for km/L).
+        // Ratios of the coefficients convert between economy units.
+        // All of these anchors were evaluated in Decimal.
+        let anchors = [
+            [1.0, 235.214_583_333_333_34, 282.480_936_331_822_14, 100.0],
+            [
+                235.214_583_333_333_34,
+                1.0,
+                1.200_949_925_504_855,
+                0.425_143_707_430_272,
+            ],
+            [
+                282.480_936_331_822_14,
+                0.832_674_184_628_988_9,
+                1.0,
+                0.354_006_189_934_647_1,
+            ],
+            [100.0, 2.352_145_833_333_333, 2.824_809_363_318_221_4, 1.0],
+        ];
+        for (from, row) in anchors.iter().enumerate() {
+            for (to, &anchor) in row.iter().enumerate() {
+                for invalid in [0.0, -0.0, -1.0, -f64::from_bits(1)] {
+                    checks.refuse(from, to, invalid);
+                }
+                if from == to {
+                    let min = f64::from_bits(1);
+                    checks.expect(from, to, min, min, Exact);
+                    continue;
+                }
+                // A reciprocal at input 1 returns the coefficient
+                // itself, so its binary64 representation must match.
+                let tolerance = if from == 0 || to == 0 {
+                    Exact
+                } else {
+                    Relative
+                };
+                checks.expect(from, to, 1.0, anchor, tolerance);
+                checks.anchors += 1;
+                for input in [0.125, 1.0, 123.456, 1e-12, 1e12, 1e-305, 1e307] {
+                    let expected = if from == 0 || to == 0 {
+                        anchor / input
+                    } else {
+                        anchor * input
+                    };
+                    let got = checks.expect(from, to, input, expected, Relative);
+                    checks.recover(from, to, input, got, Relative);
+                }
+            }
+        }
+        checks.inputs_and_indices();
+        checks.report("fuel");
+    }
+
+    #[test]
+    fn fuel_economy_handles_extreme_economy_without_a_reciprocal() {
+        use Tolerance::{Exact, Relative};
+        let mut checks = Checks::new(category("Fuel economy").unwrap());
+        // The intermediate L/100 km would overflow for these inputs.
+        // Decimal references use the exact binary64 input and exact
+        // gallon/mile definitions, rounded only at the end.
+        let got = checks.expect(3, 1, 1e-308, 2.352_145_833_333_333e-308, Relative);
+        checks.recover(3, 1, 1e-308, got, Exact);
+        let subnormal = 1.200_949_925_504_86e-310;
+        let got = checks.expect(1, 2, 1e-310, subnormal, Exact);
+        checks.recover(1, 2, 1e-310, got, Exact);
+        checks.expect(3, 2, f64::from_bits(1), f64::from_bits(3), Exact);
+        checks.expect(1, 2, 1e308, 1.200_949_925_504_855e308, Relative);
+        checks.expect(0, 3, f64::MAX, 5.562_684_646_268_004e-307, Relative);
+        checks.refuse(1, 2, f64::MAX);
+        checks.refuse(3, 0, f64::from_bits(1));
+        checks.refuse(0, 1, f64::from_bits(1));
+        // The exact economy is positive but rounds to zero.
+        checks.refuse(1, 3, f64::from_bits(1));
+        checks.report("fuel extremes");
     }
 }

@@ -14,8 +14,14 @@
 //! A store written by a newer Clock (header version above
 //! the ones below) is refused outright, never treated as
 //! corruption: falling back to the older backup and then
-//! saving would overwrite the newer store. The load error
-//! leaves both files untouched and callers keep saving off.
+//! saving would overwrite the newer store. The same
+//! refusal covers a recognised kind token with a missing
+//! or unreadable version, a non-canonical or wrong-kind
+//! header, and a store file whose header cannot be
+//! verified at all (unreadable, or a header line past the
+//! byte cap) — only a missing file is no refusal. The
+//! load error leaves both files untouched and callers
+//! keep saving off.
 //!
 //! Recovery (Clipboard pattern): every save also writes the
 //! same serialised store to a last-good backup
@@ -35,7 +41,7 @@
 //! ```
 //! Labels may contain spaces but not newlines (sanitised on save).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,28 +76,226 @@ pub const MAX_UNIX_MS: i64 = 253_402_300_799_999;
 pub const MAX_UNIX_SECS: i64 = 253_402_300_799;
 
 const FUTURE_PREFIX: &str = "newer crabby-clock";
+const UNKNOWN_HEADER_PREFIX: &str = "unrecognised crabby-clock";
 
-/// Header version if `header` names a store/alarms format
-/// newer than this build writes, else `None`.
-fn future_version(header: &str) -> Option<u64> {
-    let (kind, version) = header.rsplit_once(' ')?;
-    let version: u64 = version.parse().ok()?;
-    let known = match kind {
-        "crabby-clock-alarms" => 1,
-        "crabby-clock-store" => 5,
-        _ => return None,
+/// Parse a header line loosely enough to recognise our own
+/// format family however a newer build (or a mangling copy)
+/// spelled it: BOM, any whitespace separator, any case, and
+/// version spellings like `v6`, `+6` or `6.0`. Returns
+/// `(is_store_kind, version)` for a recognised kind token;
+/// `version` is `None` when the version token is missing or
+/// carries no leading digits (`crabby-clock-store`,
+/// `... six`, `... -6`, `... .6`) — the caller must still
+/// refuse, since a recognised kind with an unreadable
+/// version is not generic corruption to fall back from and
+/// then overwrite. A version too large for u64 saturates to
+/// `u64::MAX` (still a future version). `None` overall only
+/// when the first token names neither kind.
+fn header_kind_version(header: &str) -> Option<(bool, Option<u64>)> {
+    let header = header.trim().trim_start_matches('\u{feff}').trim();
+    let mut parts = header.split_whitespace();
+    let kind = parts.next()?;
+    let is_store = if kind.eq_ignore_ascii_case("crabby-clock-store") {
+        true
+    } else if kind.eq_ignore_ascii_case("crabby-clock-alarms") {
+        false
+    } else {
+        return None;
     };
-    (version > known).then_some(version)
+    let version = parts.next().and_then(|version| {
+        let version = version.trim_start_matches(['v', 'V', '+']);
+        let digits: String = version.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            Some(digits.parse::<u64>().unwrap_or(u64::MAX))
+        }
+    });
+    Some((is_store, version))
+}
+
+/// A header as quoted in a refusal error, bounded: a
+/// mangled header line can be megabytes of padding or junk,
+/// and the error must not embed all of it.
+fn header_for_error(header: &str) -> String {
+    const MAX_CHARS: usize = 128;
+    let mut shown: String = header.chars().take(MAX_CHARS).collect();
+    if header.chars().count() > MAX_CHARS {
+        shown.push('\u{2026}');
+    }
+    shown
 }
 
 fn future_error(header: &str) -> String {
     format!(
-        "{FUTURE_PREFIX} store version in header {header:?};          refusing to load or overwrite it with this older build"
+        "{FUTURE_PREFIX} store version in header {:?}; \
+         refusing to load or overwrite it with this older build",
+        header_for_error(header)
     )
 }
 
+/// Refusal error for a header that names our format family
+/// but is not a header this build can load in this slot:
+/// a newer version, the wrong kind for the slot, a
+/// non-canonical spelling of a known version, or a
+/// recognised kind whose version is missing/unreadable.
+/// Such a file must never be treated as generic corruption:
+/// falling back to the older backup (or saving over it)
+/// would destroy a store this build merely cannot read.
+/// `None` for an exact known header for the slot, and for
+/// headers that do not name our family at all.
+fn header_refusal(header: &str, allow_store: bool, allow_alarms: bool) -> Option<String> {
+    let header = header.trim();
+    let known_here = (allow_store
+        && matches!(
+            header,
+            STORE_HEADER | STORE_HEADER_V3 | STORE_HEADER_V4 | STORE_HEADER_V5
+        ))
+        || (allow_alarms && header == HEADER);
+    if known_here {
+        return None;
+    }
+    let (is_store, version) = header_kind_version(header)?;
+    let known = if is_store { 5 } else { 1 };
+    if version.is_some_and(|version| version > known) {
+        return Some(future_error(header));
+    }
+    Some(format!(
+        "{UNKNOWN_HEADER_PREFIX} store header {:?}; \
+         refusing to load or overwrite it with this build",
+        header_for_error(header)
+    ))
+}
+
+/// Refusal for a store file whose header cannot be
+/// verified at all (unreadable, or a header line too long
+/// to see whole within the store cap): fail closed, with
+/// the unrecognised-header prefix so callers classify it
+/// as a refusal, never as corruption to recover over.
+/// Path and failure kind only, never store contents.
+fn unverifiable_error(path: &Path, why: &str) -> String {
+    format!(
+        "{UNKNOWN_HEADER_PREFIX} store at {}: {why}; \
+         refusing to load or overwrite it with this build",
+        path.display()
+    )
+}
+
+/// Whether a header-line prefix that [`header_refusal`]
+/// did not refuse could still be one of ours once the
+/// unseen remainder of an over-cap line is known: nothing
+/// but whitespace/BOM so far (the kind may follow), a
+/// partial kind token at the cut, or an exact known header
+/// followed only by padding (junk may follow). A complete
+/// first token naming neither kind is generic corruption,
+/// however long the line runs.
+fn truncated_header_may_be_ours(header: &str) -> bool {
+    let header = header.trim().trim_start_matches('\u{feff}').trim();
+    if header.is_empty()
+        || matches!(
+            header,
+            HEADER | STORE_HEADER | STORE_HEADER_V3 | STORE_HEADER_V4 | STORE_HEADER_V5
+        )
+    {
+        return true;
+    }
+    header.len() <= "crabby-clock-alarms".len()
+        && !header.contains(char::is_whitespace)
+        && ["crabby-clock-store", "crabby-clock-alarms"]
+            .iter()
+            .any(|kind| {
+                kind.to_ascii_lowercase()
+                    .starts_with(&header.to_ascii_lowercase())
+            })
+}
+
+/// Peek at a file's first line for a header refusal,
+/// without reading the whole store: the size/UTF-8 gates
+/// in [`read_store_text`] fire before the header is
+/// parsed, and a newer store that outgrew this build's
+/// cap or encoding is still a newer store, not corruption
+/// to recover over.
+///
+/// The peek reads the whole first line, bounded by the
+/// store byte cap (plus slack to tell a line that merely
+/// fills the cap from one that runs past it): separator
+/// or padding mangling of any length within the cap is
+/// recognised, and a header line running past the cap
+/// still refuses whenever the seen prefix could be ours
+/// ([`truncated_header_may_be_ours`]). Work and memory
+/// stay cap-bounded, and a normal store's first line is
+/// short, so the common case reads a few dozen bytes.
+///
+/// A missing file is no refusal (the normal first save,
+/// or backup recovery). Any other I/O failure — an
+/// unreadable primary or backup — refuses: treating it as
+/// "no refusal" let load fall back and the next save
+/// overwrite a store this build never verified. A
+/// non-regular file (directory, FIFO, device) carries no
+/// header to protect and is left to the caller's own
+/// regular-file refusal, as before.
+fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Option<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        options.custom_flags(0o4000); // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        options.custom_flags(0x0004); // O_NONBLOCK (macOS/BSD)
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(unverifiable_error(
+                path,
+                &format!("cannot verify its header ({e})"),
+            ))
+        }
+    };
+    let file_len = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => return None,
+        Err(e) => {
+            return Some(unverifiable_error(
+                path,
+                &format!("cannot verify its header ({e})"),
+            ))
+        }
+    };
+    // One byte past the cap plus one: a first line longer
+    // than this was truncated by the peek, not ended by
+    // EOF, so its unseen remainder must be accounted for.
+    let limit = MAX_STORE_BYTES + 2;
+    let mut bytes = Vec::new();
+    if let Err(e) = std::io::BufReader::new(file)
+        .take(limit)
+        .read_until(b'\n', &mut bytes)
+    {
+        return Some(unverifiable_error(
+            path,
+            &format!("cannot verify its header ({e})"),
+        ));
+    }
+    let truncated = bytes.len() as u64 == limit && !bytes.ends_with(b"\n") && file_len > limit;
+    let text = String::from_utf8_lossy(&bytes);
+    let header = text.lines().next().unwrap_or("");
+    if let Some(refusal) = header_refusal(header, allow_store, allow_alarms) {
+        return Some(refusal);
+    }
+    if truncated && truncated_header_may_be_ours(header) {
+        return Some(unverifiable_error(
+            path,
+            &format!("its header line exceeds the {MAX_STORE_BYTES}-byte store limit"),
+        ));
+    }
+    None
+}
+
 fn is_future_error(err: &str) -> bool {
-    err.starts_with(FUTURE_PREFIX)
+    err.starts_with(FUTURE_PREFIX) || err.starts_with(UNKNOWN_HEADER_PREFIX)
 }
 
 /// Ids share one allocation space across alarms and timers
@@ -129,10 +333,11 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
-        Some(h) if future_version(h.trim()).is_some() => {
-            return Err(future_error(h.trim()));
-        }
-        _ => return Err("not a crabby-clock alarms file (bad header)".into()),
+        Some(h) => match header_refusal(h, false, true) {
+            Some(refusal) => return Err(refusal),
+            None => return Err("not a crabby-clock alarms file (bad header)".into()),
+        },
+        None => return Err("not a crabby-clock alarms file (bad header)".into()),
     }
     let mut alarms: Vec<Alarm> = Vec::new();
     for (n, line) in lines.enumerate() {
@@ -196,11 +401,30 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
 }
 
 pub fn save_alarms(alarms: &[Alarm], path: &Path) -> Result<(), String> {
+    // Never overwrite a newer (or wrong-kind) file this
+    // build cannot read.
+    if let Some(refusal) = peek_header_refusal(path, false, true) {
+        return Err(refusal);
+    }
     validate_alarms(alarms)?;
+    // The legacy v1 alarm file has no snooze record (the v5
+    // store carries it separately): refuse rather than
+    // silently drop a pending snooze on save.
+    if alarms.iter().any(|a| a.snooze_until_unix.is_some()) {
+        return Err(
+            "alarm snooze cannot be stored in the legacy v1 alarm file; refusing to save".into(),
+        );
+    }
     write_store_file(path, &serialize_alarms(alarms))
 }
 
 pub fn load_alarms(path: &Path) -> Result<Vec<Alarm>, String> {
+    // A newer alarms file that is oversized or non-UTF-8
+    // fails the read gates before its header is parsed;
+    // name it as newer, not generic corruption.
+    if let Some(refusal) = peek_header_refusal(path, false, true) {
+        return Err(refusal);
+    }
     deserialize_alarms(&read_store_text(path)?)
 }
 
@@ -218,7 +442,13 @@ fn validate_alarms(alarms: &[Alarm]) -> Result<(), String> {
         if a.hour > 23 || a.minute > 59 {
             return Err("alarm time out of range; refusing to save".into());
         }
-        if clean_label(&a.label).chars().count() > MAX_LABEL_CHARS {
+        // An accepted save must reload as the same state:
+        // a blank or sanitiser-altered label would silently
+        // become a different label (proof round 12).
+        if a.label.is_empty() || clean_label(&a.label) != a.label {
+            return Err("alarm label would not round-trip; refusing to save".into());
+        }
+        if a.label.chars().count() > MAX_LABEL_CHARS {
             return Err(format!(
                 "alarm label over {MAX_LABEL_CHARS} chars; refusing to save"
             ));
@@ -355,17 +585,57 @@ fn clean_label(label: &str) -> String {
         .filter_map(|c| match c {
             '\n' | '\r' | '\t' => Some(' '),
             c if c.is_control() => None,
-            '\u{061c}'
+            '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => None,
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' => None,
             c => Some(c),
         })
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Whether a stopwatch's last lap total is impossible for
+/// its accumulated time plus the current run up to `now_ms`
+/// (a running stopwatch with ~0 elapsed cannot carry a
+/// ten-year lap). A running stopwatch gets the same one-day
+/// clock-skew allowance as its future-start check: a clock
+/// that moved backwards after the lap was recorded must not
+/// make a legitimately recorded lap unloadable. A stopped
+/// stopwatch's accumulated time is exact, so no allowance.
+fn lap_total_exceeds_elapsed(
+    accumulated_ms: i64,
+    started_at_ms: Option<i64>,
+    last_lap_total_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let run_ms = started_at_ms
+        .map(|s| now_ms.saturating_sub(s).max(0))
+        .unwrap_or(0);
+    let skew_ms: i128 = if started_at_ms.is_some() {
+        86_400_000
+    } else {
+        0
+    };
+    last_lap_total_ms as i128 > accumulated_ms as i128 + run_ms as i128 + skew_ms
 }
 
 fn state_key(state: TimerState) -> &'static str {
@@ -402,10 +672,17 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
         prefs.hour12 as u8,
         prefs.sort_by_offset as u8,
         prefs.custom_minutes.clamp(1, 24 * 60),
-        if prefs.locale.is_empty() {
-            "-"
-        } else {
-            prefs.locale.as_str()
+        // Only a known locale code is ever written: a hostile
+        // or unknown value (e.g. containing a newline) must
+        // not inject records into the store or make the
+        // serialised text unloadable. It serialises as "-"
+        // (not chosen), exactly what the loader accepts.
+        // `validate_store` still refuses unknown locales on
+        // the fallible save path; this infallible serialiser
+        // sanitises instead of emitting them.
+        match prefs.locale.as_str() {
+            "en" | "es" | "de" | "fr" | "pt" => prefs.locale.as_str(),
+            _ => "-",
         },
         prefs.show_seconds as u8,
         clean_label(prefs.selected_city.as_deref().unwrap_or(""))
@@ -507,6 +784,18 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
 /// rollover. Unknown or malformed records are errors naming
 /// the line, never guesses.
 pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<Store, String> {
+    // The offset derives the local day a finished focus
+    // phase is credited to; a forged offset would poison
+    // today_stamp into a state the next save refuses.
+    if !(-720..=840).contains(&offset_min) {
+        return Err("local UTC offset out of range".into());
+    }
+    // An extreme now_ms overflowed the finished-day
+    // arithmetic (panic in debug, wrap in release) even
+    // for an idle focus phase (proof round 12).
+    if !(0..=MAX_UNIX_MS).contains(&now_ms) {
+        return Err("load instant out of range".into());
+    }
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
             "clock store text is {} bytes; the limit is {MAX_STORE_BYTES}",
@@ -521,8 +810,8 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             ..Store::default()
         });
     }
-    if future_version(header).is_some() {
-        return Err(future_error(header));
+    if let Some(refusal) = header_refusal(header, true, true) {
+        return Err(refusal);
     }
     // Records are version-gated: a v2 store carrying v3
     // records (or a v3 store carrying the v4 focus shape, or
@@ -582,7 +871,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 .parse()
                 .map_err(|_| parse("timer remaining"))?;
             let ends: i64 = next("timer end")?.parse().map_err(|_| parse("timer end"))?;
-            if !(0..=MAX_TIMER_DURATION_MS).contains(&duration)
+            if !(1..=MAX_TIMER_DURATION_MS).contains(&duration)
                 || !(0..=duration).contains(&remaining)
                 || !(-1..=MAX_UNIX_MS).contains(&ends)
             {
@@ -592,7 +881,15 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             // them; a corrupt combination is refused, not repaired.
             let consistent = match state {
                 TimerState::Idle => remaining == duration && ends == -1,
-                TimerState::Running => ends >= 0,
+                // A running end further out than the duration
+                // (plus a day of clock skew, as the stopwatch
+                // start allows) is corrupt: restoring it made
+                // the next save write remaining > duration,
+                // which this loader refuses, poisoning both
+                // primary and backup (proof round 3).
+                TimerState::Running => {
+                    ends >= 0 && ends <= now_ms.saturating_add(duration).saturating_add(86_400_000)
+                }
                 TimerState::Paused => ends == -1,
                 TimerState::Finished => remaining == 0 && ends == -1,
             };
@@ -638,6 +935,17 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 "Timer".to_string()
             } else {
                 label
+            };
+            // Clamp the clock-skew allowance on load: a
+            // running end beyond now+duration (accepted above
+            // within a day) would restore remaining > duration,
+            // which the next save refuses, poisoning the store
+            // it just loaded from. The excess is skew, not
+            // extra countdown time.
+            let ends = if state == TimerState::Running {
+                ends.min(now_ms.saturating_add(duration))
+            } else {
+                ends
             };
             let mut timer = CountdownTimer::restore(
                 id,
@@ -801,6 +1109,9 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 || !(1..=12).contains(&cycles)
                 || completed_in_set < 0
                 || completed_in_set >= cycles
+                // completed_in_set may exceed completed_total:
+                // skipping advances the set without minting a
+                // completed session (proof round 12).
                 || completed_total < 0
                 || completed_total > u32::MAX as i64
                 || focused_ms_total < 0
@@ -830,6 +1141,10 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                     || completed_today > completed_total
                     || focused_ms_today < 0
                     || focused_ms_today > focused_ms_total
+                    // Daily analogue of the lifetime cap:
+                    // no more than 240 focused minutes per
+                    // session completed today.
+                    || focused_ms_today as i128 > completed_today as i128 * 240 * 60_000
                     || !(-100_000..=3_000_000).contains(&today_stamp)
                     || (today_stamp == 0 && (completed_today != 0 || focused_ms_today != 0))
                 {
@@ -844,7 +1159,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 let ends = num(10, "focus end")?;
                 let phase_ms = f.phase_duration_ms();
                 let consistent = match state {
-                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
+                    // Same far-future-end poison as timers.
+                    TimerState::Running => {
+                        ends >= 0
+                            && remaining <= phase_ms
+                            && ends <= now_ms.saturating_add(phase_ms).saturating_add(86_400_000)
+                    }
                     TimerState::Paused => ends == -1 && remaining <= phase_ms,
                     TimerState::Idle => ends == -1 && remaining == phase_ms,
                     TimerState::Finished => ends == -1 && remaining == 0,
@@ -855,12 +1175,22 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 {
                     return Err(parse("focus remaining/end"));
                 }
+                // Clamp the clock-skew allowance on load, as
+                // for timers: a running end beyond now+phase
+                // would restore remaining > phase and the next
+                // save would refuse the store it just loaded.
+                let ends = if state == TimerState::Running {
+                    ends.min(now_ms.saturating_add(phase_ms))
+                } else {
+                    ends
+                };
                 // Credit a phase that ended while closed to the
                 // local day it ended on (the caller's offset),
                 // not the UTC day or the reopening day.
                 let finished_ms = if ends >= 0 { ends } else { now_ms };
-                let finished_local_day =
-                    (finished_ms + offset_min as i64 * 60_000).div_euclid(86_400_000);
+                let finished_local_day = finished_ms
+                    .saturating_add(offset_min as i64 * 60_000)
+                    .div_euclid(86_400_000);
                 store.focus_finished_while_closed = f.restore_state_on_day(
                     state,
                     remaining,
@@ -877,7 +1207,29 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
         }
     }
     if let Some(accumulated) = sw_accumulated {
+        // The last lap's total cannot exceed the time the
+        // stopwatch has actually elapsed: accumulated plus
+        // the current run (proof round 3: a stopped
+        // stopwatch 0 with a 60s lap loaded and round-tripped
+        // forever; proof round 11: a running one with ~0
+        // elapsed carrying a ten-year lap). A running one
+        // legitimately banks less than its laps; the current
+        // run (plus the one-day skew allowance) makes up the
+        // rest.
+        if laps
+            .last()
+            .is_some_and(|l| lap_total_exceeds_elapsed(accumulated, sw_started, l.total_ms, now_ms))
+        {
+            return Err("stopwatch lap total exceeds elapsed time".into());
+        }
         store.stopwatch = Some(Stopwatch::restore(accumulated, sw_started, laps));
+    }
+    // The v5 writer always emits seen+prefs first; their
+    // absence is a truncated write, not an empty store.
+    // Loading it as ready also suppressed backup fallback
+    // and the next save overwrote both files (proof 12).
+    if version >= 5 && !(seen_seen && seen_prefs) {
+        return Err("truncated v5 store: missing seen/prefs records".into());
     }
     Ok(store)
 }
@@ -948,7 +1300,14 @@ fn parse_flag(value: &str) -> Option<bool> {
 /// Everything `deserialize_store` would refuse, checked on
 /// the in-memory store: counts, the shared alarm/timer id
 /// space, ranges and caps. Contents-free errors.
-fn validate_store(store: &Store) -> Result<(), String> {
+fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
+    // The seen stamp must satisfy the loader's range.
+    if !(0..=MAX_UNIX_SECS).contains(&(now_ms / 1000)) || now_ms < 0 {
+        return Err("save instant out of range; refusing to save".into());
+    }
+    if !(1..=24 * 60).contains(&store.prefs.custom_minutes) {
+        return Err("custom minutes out of range; refusing to save".into());
+    }
     validate_alarms(&store.alarms)?;
     if store.timers.len() > MAX_TIMERS {
         return Err(format!("too many timers to save (cap {MAX_TIMERS})"));
@@ -960,7 +1319,7 @@ fn validate_store(store: &Store) -> Result<(), String> {
         {
             return Err("timer id is zero, maximal or duplicated; refusing to save".into());
         }
-        if !(0..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
+        if !(1..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
             return Err("timer duration out of range; refusing to save".into());
         }
         if !(1..=999).contains(&t.cycles_total) || t.cycles_done > t.cycles_total {
@@ -973,10 +1332,18 @@ fn validate_store(store: &Store) -> Result<(), String> {
         if t.state != TimerState::Finished && t.cycles_done >= t.cycles_total {
             return Err("live timer has no cycles left; refusing to save".into());
         }
-        if clean_label(&t.label).chars().count() > MAX_LABEL_CHARS {
+        if t.label.is_empty() || clean_label(&t.label) != t.label {
+            return Err("timer label would not round-trip; refusing to save".into());
+        }
+        if t.label.chars().count() > MAX_LABEL_CHARS {
             return Err(format!(
                 "timer label over {MAX_LABEL_CHARS} chars; refusing to save"
             ));
+        }
+        // The serialised remaining must satisfy the loader's
+        // 0 <= remaining <= duration, whatever the end is.
+        if !(0..=t.duration_ms).contains(&t.remaining_ms(now_ms)) {
+            return Err("timer remaining exceeds its duration; refusing to save".into());
         }
         match (t.state, t.ends_at_ms()) {
             (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {}
@@ -999,8 +1366,18 @@ fn validate_store(store: &Store) -> Result<(), String> {
             || f.completed_today > f.completed_total
             || !(0..=f.focused_ms_total).contains(&f.focused_ms_today)
             || !(-100_000..=3_000_000).contains(&f.today_stamp)
+            // Mirror the loader's lifetime/daily invariants:
+            // focused time cannot exceed 240 min per
+            // completed session, and daily totals need a
+            // real day stamp.
+            || f.focused_ms_total as i128 > f.completed_total as i128 * 240 * 60_000
+            || f.focused_ms_today as i128 > f.completed_today as i128 * 240 * 60_000
+            || (f.today_stamp == 0 && (f.completed_today != 0 || f.focused_ms_today != 0))
         {
             return Err("focus session out of range; refusing to save".into());
+        }
+        if !(0..=f.phase_duration_ms()).contains(&f.remaining_ms(now_ms)) {
+            return Err("focus remaining exceeds its phase; refusing to save".into());
         }
         match (f.state, f.ends_at_ms()) {
             (TimerState::Running, Some(end)) if (0..=MAX_UNIX_MS).contains(&end) => {}
@@ -1013,22 +1390,31 @@ fn validate_store(store: &Store) -> Result<(), String> {
             }
         }
     }
-    let mut pins: Vec<String> = Vec::new();
+    // HashSet dedup with the distinct-count cap checked as
+    // soon as it is exceeded: a linear contains() scan over
+    // an uncapped pin list was quadratic before the cap was
+    // ever reached. Duplicates/empties still collapse exactly
+    // as the loader collapses them.
+    // Empty/duplicate/sanitiser-altered pins would silently
+    // collapse on reload; refuse instead (proof round 12).
+    let mut pins: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for name in &store.pinned_cities {
-        let name = clean_label(name);
+        if name.is_empty() || clean_label(name) != *name {
+            return Err("pinned city would not round-trip; refusing to save".into());
+        }
         if name.chars().count() > MAX_CITY_CHARS {
             return Err(format!(
                 "pinned city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
         }
-        if !name.is_empty() && !pins.contains(&name) {
-            pins.push(name);
+        if !pins.insert(name.as_str()) {
+            return Err("duplicate pinned city; refusing to save".into());
         }
-    }
-    if pins.len() > MAX_PINNED_CITIES {
-        return Err(format!(
-            "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
-        ));
+        if pins.len() > MAX_PINNED_CITIES {
+            return Err(format!(
+                "too many pinned cities to save (cap {MAX_PINNED_CITIES})"
+            ));
+        }
     }
     if !matches!(
         store.prefs.locale.as_str(),
@@ -1037,24 +1423,45 @@ fn validate_store(store: &Store) -> Result<(), String> {
         return Err("locale preference unknown; refusing to save".into());
     }
     if let Some(city) = &store.prefs.selected_city {
-        if clean_label(city).chars().count() > MAX_CITY_CHARS {
+        if city.is_empty() || clean_label(city) != *city {
+            return Err("selected city would not round-trip; refusing to save".into());
+        }
+        if city.chars().count() > MAX_CITY_CHARS {
             return Err(format!(
                 "selected city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
         }
     }
     if let Some(sw) = &store.stopwatch {
-        if !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms()) || sw.laps.len() > MAX_LAPS {
+        if !(0..=MAX_STOPWATCH_MS).contains(&sw.accumulated_ms())
+            || sw.laps.len() > MAX_LAPS
+            // Mirror the loader's lap/elapsed invariant, so a
+            // save never writes a store the loader refuses.
+            || sw.laps.last().is_some_and(|l| {
+                lap_total_exceeds_elapsed(
+                    sw.accumulated_ms(),
+                    sw.started_at_ms(),
+                    l.total_ms,
+                    now_ms,
+                )
+            })
+        {
             return Err("stopwatch out of range; refusing to save".into());
         }
         if let Some(started) = sw.started_at_ms() {
-            if !(0..=MAX_UNIX_MS).contains(&started) {
+            // Mirror the loader exactly, including its one-day
+            // clock-skew allowance for a future start: saving
+            // a start further out wrote a primary+backup pair
+            // the loader then refused both of.
+            if !(0..=MAX_UNIX_MS).contains(&started) || started > now_ms.saturating_add(86_400_000)
+            {
                 return Err("stopwatch start out of range; refusing to save".into());
             }
         }
         let mut prev_total = 0i64;
-        for lap in &sw.laps {
-            if lap.lap_ms <= 0
+        for (i, lap) in sw.laps.iter().enumerate() {
+            if lap.index != i + 1
+                || lap.lap_ms <= 0
                 || lap.total_ms > MAX_STOPWATCH_MS
                 || prev_total.checked_add(lap.lap_ms) != Some(lap.total_ms)
             {
@@ -1076,7 +1483,15 @@ pub fn save_store_full(store: &Store, now_ms: i64, path: &Path) -> Result<(), St
     // Refuse unloadable state before touching either file, so
     // a save can never replace a good store+backup pair with
     // text the loader (or its backup fallback) would reject.
-    validate_store(store)?;
+    validate_store(store, now_ms)?;
+    // Never overwrite a newer store (primary or backup)
+    // this build cannot read, even if the caller ignored
+    // the load refusal.
+    if let Some(refusal) = peek_header_refusal(path, true, true)
+        .or_else(|| peek_header_refusal(&backup_path(path), true, true))
+    {
+        return Err(refusal);
+    }
     let text = serialize_store_full(store, now_ms);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
@@ -1242,24 +1657,43 @@ pub fn load_store(path: &Path, now_ms: i64) -> Result<Store, String> {
 /// [`load_store`] with the caller's local UTC offset, for
 /// focus daily-totals attribution on restore.
 pub fn load_store_at(path: &Path, now_ms: i64, offset_min: i32) -> Result<Store, String> {
-    match load_one_store(path, now_ms, offset_min) {
-        Ok(store) => Ok(store),
-        // A newer-format primary is never "recovered" from the
-        // older backup: the next save would overwrite it.
-        Err(primary_error) if is_future_error(&primary_error) => Err(primary_error),
-        Err(primary_error) => match load_one_store(&backup_path(path), now_ms, offset_min) {
-            Ok(mut store) => {
-                store.recovered_from_backup = true;
-                store.primary_error = Some(primary_error);
-                Ok(store)
-            }
+    let primary_error = match load_one_store(path, now_ms, offset_min) {
+        Ok(store) => return Ok(store),
+        Err(primary_error) => primary_error,
+    };
+    // A newer-format primary is never "recovered" from the
+    // older backup: the next save would overwrite it.
+    if is_future_error(&primary_error) {
+        return Err(primary_error);
+    }
+    // Oversized/non-UTF-8 primaries fail before the header
+    // is parsed; peek so a newer store is not recovered
+    // over from the older backup. Bind the peek once: it
+    // re-opens the file, so a second peek in the arm could
+    // race a replaced/deleted/unreadable file and panic
+    // unwrapping a refusal that is no longer there.
+    if let Some(refusal) = peek_header_refusal(path, true, true) {
+        return Err(refusal);
+    }
+    match load_one_store(&backup_path(path), now_ms, offset_min) {
+        Ok(mut store) => {
+            store.recovered_from_backup = true;
+            store.primary_error = Some(primary_error);
+            Ok(store)
+        }
+        Err(backup_error) => {
             // Same for a newer-format backup behind a corrupt
             // primary: name it, so saving stays off.
-            Err(backup_error) if is_future_error(&backup_error) => Err(backup_error),
-            Err(backup_error) => Err(format!(
+            if is_future_error(&backup_error) {
+                return Err(backup_error);
+            }
+            if let Some(refusal) = peek_header_refusal(&backup_path(path), true, true) {
+                return Err(refusal);
+            }
+            Err(format!(
                 "{primary_error} (backup also unreadable: {backup_error})"
-            )),
-        },
+            ))
+        }
     }
 }
 

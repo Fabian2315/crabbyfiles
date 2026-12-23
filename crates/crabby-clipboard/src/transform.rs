@@ -251,20 +251,96 @@ impl Transform {
     }
 }
 
+/// Pure encoders: input is sensitivity-checked, output is
+/// not (an encoded form of ordinary text is a long blob
+/// that merely looks key-shaped; encoding a secret never
+/// happens because the input check refuses it).
+fn is_encoder(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::Base64Encode
+            | Transform::Base64UrlEncode
+            | Transform::HexEncode
+            | Transform::UrlEncode
+            | Transform::HtmlEscape
+    )
+}
+
+/// Decoders/cleaners: the carrier itself may look
+/// sensitive (a long base64/hex blob, ANSI gibberish), so
+/// the input is not checked; the decoded/cleaned output
+/// is, and a secret assignment coming out refuses.
+fn is_decoder(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::Base64Decode
+            | Transform::Base64UrlDecode
+            | Transform::HexDecode
+            | Transform::UrlDecode
+            | Transform::HtmlUnescape
+            | Transform::StripHtml
+            | Transform::StripAnsiEscapes
+            | Transform::Rot13
+    )
+}
+
 /// Apply to an entry, refusing sensitive entries (see module
 /// docs). Errors name the problem; nothing is mutated.
 pub fn apply(entry: &Entry, transform: Transform) -> Result<String, String> {
+    // Length first: an over-cap forged entry is refused
+    // from its size alone, never sensitivity-scanned
+    // (the error must not be a sensitivity oracle).
+    if entry.text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }
-    apply_text(&entry.text, transform)
+    let out = apply_text(&entry.text, transform)?;
+    // The output is checked too, exactly as in the pipeline
+    // path: an encoded secret (base64/hex/URL/HTML-entity/
+    // ROT13/reversed) does not look sensitive on the way
+    // in, and a single decode must not launder it into a
+    // fresh, persistable entry. The refusal names the
+    // transform, never the produced text. Pure encoders
+    // are exempt: their input was checked, and an encoded
+    // form of ordinary text is a long blob that merely
+    // looks key-shaped.
+    if !is_encoder(transform) && looks_sensitive(&out) {
+        return Err(format!(
+            "{} produced sensitive-looking text; refusing",
+            transform.name()
+        ));
+    }
+    Ok(out)
 }
 
 pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
+    // Proof round 2: the raw-text entry point carries the
+    // same privacy rule as `apply`. It previously decoded
+    // base64/hex/ROT13/HTML-entity/URL carriers straight
+    // into a secret assignment and returned it, and would
+    // slugify/snake-case a secret into a form the detector
+    // no longer recognises. Sensitive in, or sensitive
+    // out, refuses; the error names only the transform.
+    // Decoders/cleaners check only the output (their
+    // carrier may itself look key-shaped), encoders only
+    // the input (their output blob merely looks key-shaped).
+    // Length first, as in `apply`: no sensitivity scan
+    // (or oracle) for text too large to transform at all.
     if text.len() > MAX_TRANSFORM_INPUT_BYTES {
         return Err(format!(
             "input exceeds {} KiB transform cap",
             MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
+    if !is_decoder(transform) && looks_sensitive(text) {
+        return Err(format!(
+            "{} refused: sensitive text cannot be transformed",
+            transform.name()
         ));
     }
     let out = match transform {
@@ -426,6 +502,12 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
     if out.is_empty() && !text.trim().is_empty() {
         return Err(format!("{} found nothing to keep", transform.label()));
     }
+    if !is_encoder(transform) && looks_sensitive(&out) {
+        return Err(format!(
+            "{} produced sensitive-looking text; refusing",
+            transform.name()
+        ));
+    }
     Ok(out)
 }
 
@@ -474,7 +556,24 @@ pub fn pipeline_spec(steps: &[Transform]) -> String {
 /// how big its output is, whether it changed anything, and a
 /// bounded one-line preview. Previews are only ever built
 /// from non-sensitive text (see `preview_pipeline`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PipelineStepPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineStepPreview")
+            .field("transform", &self.transform)
+            .field("label", &self.label)
+            .field("input_bytes", &self.input_bytes)
+            .field("output_bytes", &self.output_bytes)
+            .field("output_chars", &self.output_chars)
+            .field("output_lines", &self.output_lines)
+            .field("changed", &self.changed)
+            .field("preview_bytes", &self.preview.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PipelineStepPreview {
     pub transform: Transform,
     pub label: &'static str,
@@ -491,7 +590,18 @@ pub struct PipelineStepPreview {
 /// Result of a pipeline dry-run: per-step previews plus the
 /// final text. Nothing is mutated or stored; the caller
 /// decides whether to add `output` as a new entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PipelinePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelinePreview")
+            .field("steps", &self.steps)
+            .field("output_bytes", &self.output.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PipelinePreview {
     pub steps: Vec<PipelineStepPreview>,
     pub output: String,
@@ -545,8 +655,10 @@ fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, Stri
         // Every intermediate is checked, not just the final
         // output: a secret that exists only mid-pipeline
         // (base64-decoded, then re-encoded) must not ride a
-        // step preview out of the dry-run.
-        if looks_sensitive(&next) {
+        // step preview out of the dry-run. Encoder steps
+        // are exempt as in apply_text (input was checked;
+        // the blob merely looks key-shaped).
+        if !is_encoder(*step) && looks_sensitive(&next) {
             return Err(format!(
                 "pipeline step {} ({}) produced sensitive-looking text; refusing",
                 index + 1,
@@ -569,7 +681,17 @@ fn run_pipeline(text: &str, steps: &[Transform]) -> Result<PipelinePreview, Stri
 /// audit log, or a persisted entry (e.g. base64-decoding an
 /// encoded token). The refusal names the step, never text.
 pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<PipelinePreview, String> {
-    if looks_sensitive(text) {
+    // A decoder first step may start from a carrier that
+    // itself looks key-shaped; its output is checked in
+    // run_pipeline, so a decoded secret still refuses at
+    // step 1.
+    if text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
+    if !steps.first().is_some_and(|step| is_decoder(*step)) && looks_sensitive(text) {
         return Err("sensitive text cannot be pipelined".into());
     }
     run_pipeline(text, steps)
@@ -579,6 +701,12 @@ pub fn preview_pipeline_text(text: &str, steps: &[Transform]) -> Result<Pipeline
 /// refused outright, exactly as in `apply` (re-detected from
 /// the text, never trusting the stored flag alone).
 pub fn preview_pipeline(entry: &Entry, steps: &[Transform]) -> Result<PipelinePreview, String> {
+    if entry.text.len() > MAX_TRANSFORM_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds {} KiB transform cap",
+            MAX_TRANSFORM_INPUT_BYTES / 1024
+        ));
+    }
     if entry.sensitive || looks_sensitive(&entry.text) {
         return Err("sensitive entries cannot be transformed".into());
     }
@@ -880,25 +1008,32 @@ fn strip_html(text: &str) -> String {
             // ASCII-lowercasing preserves byte length.
             let tag = text[i + 1..j].trim_start().to_ascii_lowercase();
             i = j + 1;
-            // Drop script/style bodies entirely.
+            // Drop script/style bodies entirely. Tag-name
+            // boundaries include CR and form feed (HTML tag
+            // whitespace), and a fake close (`</scriptx>`)
+            // inside the body does not end the drop.
             for name in ["script", "style"] {
-                if tag == name
-                    || tag.starts_with(&format!("{name} "))
-                    || tag.starts_with(&format!("{name}\t"))
-                    || tag.starts_with(&format!("{name}\n"))
-                    || tag.starts_with(&format!("{name}/"))
-                {
+                let is_drop_tag = tag == name
+                    || tag.strip_prefix(name).is_some_and(|rest| {
+                        rest.starts_with([' ', '\t', '\n', '\r', '\u{c}', '/'])
+                    });
+                if is_drop_tag {
                     let close = format!("</{name}");
-                    match find_ci(&bytes[i..], &close) {
-                        Some(end) => {
-                            i += end;
-                            if let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') {
-                                i += gt + 1;
-                            } else {
-                                i = bytes.len();
-                            }
+                    let mut search = i;
+                    i = bytes.len();
+                    while let Some(end) = find_ci(&bytes[search..], &close) {
+                        let at = search + end;
+                        let after = bytes.get(at + close.len());
+                        if after.is_none_or(|b| {
+                            matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>')
+                        }) {
+                            i = match bytes[at..].iter().position(|&b| b == b'>') {
+                                Some(gt) => at + gt + 1,
+                                None => bytes.len(),
+                            };
+                            break;
                         }
-                        None => i = bytes.len(),
+                        search = at + close.len();
                     }
                 }
             }
@@ -1351,6 +1486,61 @@ fn json_peek(bytes: &[u8], pos: usize) -> Result<u8, String> {
         .ok_or_else(|| "unexpected end of JSON input".to_string())
 }
 
+/// Decode a raw JSON string token (including quotes) for
+/// duplicate-key comparison. Invalid escapes were already
+/// refused by `json_string`; undecodable units compare as
+/// their raw spelling.
+fn decode_json_key(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let unit = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                if (0xd800..0xdc00).contains(&unit) {
+                    // High surrogate: try to pair.
+                    let rest: String = chars.by_ref().take(6).collect();
+                    if let Some(low_hex) = rest.strip_prefix("\\u") {
+                        let low = u32::from_str_radix(low_hex, 16).unwrap_or(0);
+                        if (0xdc00..0xe000).contains(&low) {
+                            let cp = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            continue;
+                        }
+                    }
+                    out.push('\u{fffd}');
+                    out.push_str(&rest);
+                } else {
+                    out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> Result<(), String> {
     if depth > JSON_MAX_DEPTH {
         return Err(format!("JSON nested deeper than {JSON_MAX_DEPTH} levels"));
@@ -1365,12 +1555,23 @@ fn json_value(bytes: &[u8], pos: &mut usize, depth: usize, out: &mut String) -> 
                 out.push('}');
                 return Ok(());
             }
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 json_skip_ws(bytes, pos);
                 if json_peek(bytes, *pos)? != b'"' {
                     return Err("object key must be a string".into());
                 }
+                // Duplicate keys are refused: pretty/minify
+                // have no duplicate-count signal, so keeping
+                // both (or either) would silently preserve
+                // an ambiguous document. Keys compare
+                // decoded (`"a"` vs `"\u0061"`).
+                let key_start = out.len();
                 json_string(bytes, pos, out)?;
+                let raw_key = out[key_start..].to_string();
+                if !seen_keys.insert(decode_json_key(&raw_key)) {
+                    return Err("duplicate object key in JSON".into());
+                }
                 json_skip_ws(bytes, pos);
                 if json_peek(bytes, *pos)? != b':' {
                     return Err("expected ':' after object key".into());
@@ -1644,7 +1845,18 @@ fn b64_val(b: u8, url_safe: bool) -> Result<u32, String> {
 /// (canonical encoding), so "Zg=a", "=Zg=" and "Zh==" are
 /// refused instead of silently reinterpreted.
 fn base64_decode_inner(text: &str, url_safe: bool) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    // Strict: embedded whitespace is refused, not
+    // filtered (hex_decode refuses "12 34" the same way);
+    // callers trim outer whitespace before decoding.
+    if text.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("base64 input contains whitespace".into());
+    }
+    let clean: Vec<u8> = text.bytes().collect();
+    if clean.is_empty() {
+        // Empty input is an error, not an empty success
+        // (hex_decode already refuses it; agree with it).
+        return Err("empty base64 input".into());
+    }
     let pad = clean.iter().rev().take_while(|b| **b == b'=').count();
     if pad > 2 {
         return Err("too much base64 padding".into());
@@ -2299,7 +2511,7 @@ mod tests {
         assert!(preview_pipeline(&entry, &[Transform::Uppercase]).is_err());
         // A secret that only appears mid-pipeline (decoded,
         // then would be re-encoded) is refused at that step.
-        let encoded = apply_text("token=abc", Transform::Base64Encode).unwrap();
+        let encoded = base64_encode("token=abc".as_bytes());
         let err = preview_pipeline_text(
             &encoded,
             &[Transform::Base64Decode, Transform::Base64Encode],
@@ -2311,5 +2523,293 @@ mod tests {
         let err = preview_pipeline_text("not json", &[Transform::Trim, Transform::JsonPretty])
             .unwrap_err();
         assert!(err.contains("step 2"), "{err}");
+    }
+}
+
+// ------------------------------------------------------------------
+// Proof/depth round: transform sensitivity laundering + EIP-55
+// seeded corpus. Each test names the bug it reproduces.
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::model::{EntryKind, Source};
+    use crate::vault::{eth_address_case, eth_checksum_valid, eth_checksummed, keccak256};
+
+    fn entry(text: &str) -> Entry {
+        Entry {
+            id: 88,
+            text: text.into(),
+            kind: EntryKind::Text,
+            pinned: false,
+            created_unix: 0,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: 1,
+        }
+    }
+
+    // Short enough that its encodings do not themselves trip
+    // the long-blob sensitivity rules; the decoded form is
+    // a recognised token shape.
+    const SECRET: &str = "ghp_123456789";
+
+    #[test]
+    fn proof_single_transform_cannot_launder_encoded_secret() {
+        // The pipeline path refuses sensitive-producing
+        // steps, but a single `apply` used to return the
+        // decoded secret: the encoded entry does not look
+        // sensitive, so the input check passes and nothing
+        // checked the output.
+        let cases: Vec<(String, Transform)> = vec![
+            (
+                // Wrapped base64: the unwrapped blob trips
+                // the long-token sensitivity rule on its own.
+                base64_encode(SECRET.as_bytes())
+                    .as_bytes()
+                    .chunks(8)
+                    .map(|c| std::str::from_utf8(c).unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Transform::Base64Decode,
+            ),
+            (
+                base64_encode(SECRET.as_bytes())
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string(),
+                Transform::Base64UrlDecode,
+            ),
+            (hex_encode(SECRET.as_bytes()), Transform::HexDecode),
+            ("ghp%5f123456789".to_string(), Transform::UrlDecode),
+            (SECRET.replace('_', "&#95;"), Transform::HtmlUnescape),
+            (
+                // Tag-split secret: the prefix is not
+                // followed by token characters until the
+                // tags are stripped.
+                "<p >ghp_</p >123456789".to_string(),
+                Transform::StripHtml,
+            ),
+            ("tuc_123456789".to_string(), Transform::Rot13),
+            (
+                // ReverseLines of a two-line secret carrier:
+                // neither line alone looks sensitive, the
+                // joined output is the assignment.
+                "hunter2x\npassword:".to_string(),
+                Transform::ReverseLines,
+            ),
+        ];
+        for (encoded, transform) in cases {
+            // Proof round 2 catches some carriers at input
+            // (encoded assignments, escaped prefixes); the
+            // rest are caught by the output check. Either
+            // way the secret must not come back.
+            let result = apply(&entry(&encoded), transform);
+            assert!(
+                result.is_err(),
+                "{transform:?} laundered a secret from {encoded:?}"
+            );
+            let err = result.unwrap_err();
+            assert!(!err.contains(SECRET), "error echoed secret: {err}");
+            assert!(!err.contains("hunter2x"), "error echoed secret: {err}");
+        }
+        // Ordinary decodes still work.
+        let e = entry(&base64_encode(b"hello world"));
+        assert_eq!(apply(&e, Transform::Base64Decode).unwrap(), "hello world");
+        let e = entry("uryyb");
+        assert_eq!(apply(&e, Transform::Rot13).unwrap(), "hello");
+    }
+
+    #[test]
+    fn proof_eip55_seeded_corpus() {
+        // EIP-55 specification vectors: checksummed form is
+        // a fixed point, any input case renders to it, and
+        // flipping any single letter's case breaks validity
+        // (unless the flip makes it all-one-case, which is
+        // unverifiable rather than valid).
+        let vectors = [
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            "0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB",
+            "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb",
+            "0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe",
+            "0x52908400098527886E0F7030069857D2E4169EE7",
+            "0x8617E340B3D01FA5F11F306F4090FD50E238070D",
+            "0xde709f2102306220921060314715629080e2fb77",
+            "0x27b1fdb04752bbc536007a920d24acb045561c26",
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            "0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB",
+            "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb",
+        ];
+        for v in vectors {
+            assert_eq!(eth_checksummed(v).as_deref(), Some(v), "{v}");
+            assert_eq!(eth_checksummed(&v.to_ascii_lowercase()).as_deref(), Some(v));
+            assert_eq!(
+                eth_checksummed(&format!("0x{}", v[2..].to_ascii_uppercase())).as_deref(),
+                Some(v)
+            );
+            let mixed = eth_address_case(v) == Some("mixed-case-claimed-checksum");
+            assert_eq!(eth_checksum_valid(v), mixed, "{v}");
+            // Flip each letter in turn.
+            for i in 2..42 {
+                let c = v.as_bytes()[i] as char;
+                if !c.is_ascii_alphabetic() {
+                    continue;
+                }
+                let mut flipped = v.to_string();
+                let replacement = if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                flipped.replace_range(i..i + 1, &replacement.to_string());
+                assert!(
+                    !eth_checksum_valid(&flipped),
+                    "case flip at {i} of {v} still valid: {flipped}"
+                );
+            }
+        }
+        // Seeded pseudo-random addresses: rendering is
+        // idempotent and case-insensitive on input; a
+        // rendered address with both cases present validates.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let mut hex = String::from("0x");
+            for _ in 0..40 {
+                hex.push_str(&format!("{:x}", rng() % 16));
+            }
+            let rendered = eth_checksummed(&hex).unwrap();
+            assert_eq!(
+                eth_checksummed(&rendered).as_deref(),
+                Some(rendered.as_str())
+            );
+            assert_eq!(
+                eth_checksummed(&rendered.to_ascii_lowercase()).as_deref(),
+                Some(rendered.as_str())
+            );
+            if eth_address_case(&rendered) == Some("mixed-case-claimed-checksum") {
+                assert!(eth_checksum_valid(&rendered), "{rendered}");
+            } else {
+                assert!(!eth_checksum_valid(&rendered), "{rendered}");
+            }
+        }
+        // Malformed shapes never render or validate.
+        for bad in [
+            "",
+            "0x",
+            "0x1234",
+            "de0b295669a9fd93d5f28d9ec85e40f4cb697bae",
+            "0Xde0b295669a9fd93d5f28d9ec85e40f4cb697bae",
+            "0xde0b295669a9fd93d5f28d9ec85e40f4cb697baeg",
+            "0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae00",
+            "0x de0b295669a9fd93d5f28d9ec85e40f4cb697bae",
+        ] {
+            assert_eq!(eth_checksummed(bad), None, "{bad:?}");
+            assert!(!eth_checksum_valid(bad), "{bad:?}");
+            assert_eq!(eth_address_case(bad), None, "{bad:?}");
+        }
+        // Digits-only address: renders as itself, carries no
+        // checksum, never validates.
+        let digits = "0x1234567890123456789012345678901234567890";
+        assert_eq!(eth_address_case(digits), Some("digits-only"));
+        assert_eq!(eth_checksummed(digits).as_deref(), Some(digits));
+        assert!(!eth_checksum_valid(digits));
+    }
+
+    #[test]
+    fn proof_keccak256_rate_boundaries() {
+        // Inputs around the 136-byte rate exercise the
+        // final-block padding paths (rest = 135 puts the
+        // domain byte and final bit in the same byte).
+        // Distinct lengths/contents must not collide in
+        // this corpus and hashing is deterministic.
+        let mut seen = std::collections::HashSet::new();
+        for len in [
+            0usize, 1, 31, 32, 33, 63, 64, 65, 134, 135, 136, 137, 271, 272, 273, 408,
+        ] {
+            for fill in [0u8, b'a', 0xff] {
+                if len == 0 && fill != 0 {
+                    continue;
+                }
+                let data = vec![fill; len];
+                let digest = keccak256(&data);
+                assert_eq!(digest, keccak256(&data.clone()));
+                assert!(seen.insert(digest), "collision at len {len} fill {fill}");
+            }
+        }
+    }
+
+    #[test]
+    fn proof_transform_seeded_roundtrips_and_hostile_inputs() {
+        // Seeded corpus: encode/decode round-trips, and
+        // hostile decoder inputs error instead of panicking
+        // or silently reinterpretating.
+        let mut state = 0xfeed_face_cafe_f00du64;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.,:;!?/@#";
+        for _ in 0..500 {
+            let len = (rng() % 200) as usize;
+            let text: String = (0..len)
+                .map(|_| alphabet[(rng() as usize) % alphabet.len()] as char)
+                .collect();
+            if text.trim().is_empty() || looks_sensitive(&text) {
+                // Round-trips are a property of ordinary
+                // text; sensitive-looking text is refused
+                // by design (proof round 2).
+                continue;
+            }
+            let encoded = apply_text(&text, Transform::Base64Encode).unwrap();
+            assert_eq!(apply_text(&encoded, Transform::Base64Decode).unwrap(), text);
+            let encoded = apply_text(&text, Transform::HexEncode).unwrap();
+            assert_eq!(apply_text(&encoded, Transform::HexDecode).unwrap(), text);
+            let encoded = apply_text(&text, Transform::UrlEncode).unwrap();
+            assert_eq!(apply_text(&encoded, Transform::UrlDecode).unwrap(), text);
+            let encoded = apply_text(&text, Transform::Base64UrlEncode).unwrap();
+            assert_eq!(
+                apply_text(&encoded, Transform::Base64UrlDecode).unwrap(),
+                text
+            );
+            let rot = apply_text(&text, Transform::Rot13).unwrap();
+            assert_eq!(apply_text(&rot, Transform::Rot13).unwrap(), text);
+        }
+        for bad in [
+            "Zg=a",
+            "=Zg=",
+            "Zh==",
+            "Zg",
+            "Z===",
+            "====",
+            "Zg==Zg==",
+            "Zm9v\n!bad",
+        ] {
+            assert!(base64_decode(bad).is_err(), "base64 must refuse {bad:?}");
+        }
+        for bad in ["0x12", "12 34", "123", "zz", ""] {
+            assert!(hex_decode(bad).is_err(), "hex must refuse {bad:?}");
+        }
+        for bad in ["%", "%2", "%zz", "%2g", "100%"] {
+            assert!(
+                apply_text(bad, Transform::UrlDecode).is_err(),
+                "url decode must refuse {bad:?}"
+            );
+        }
+        // Empty decodes are errors, not empty successes
+        // (hex already refused; base64 must agree).
+        assert!(apply_text("", Transform::Base64Decode).is_err());
+        assert!(apply_text("   ", Transform::Base64Decode).is_err());
+        assert!(apply_text("", Transform::Base64UrlDecode).is_err());
     }
 }

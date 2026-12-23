@@ -272,20 +272,54 @@ pub fn min_cost_flow(
         if u >= n
             || v >= n
             || !(0..=MAX_FLOW_MAGNITUDE).contains(&cap)
-            || cost.abs() > MAX_FLOW_MAGNITUDE
+            || !(-MAX_FLOW_MAGNITUDE..=MAX_FLOW_MAGNITUDE).contains(&cost)
         {
             return None;
         }
         net.add_edge(u, v, cap, cost);
     }
+    // Nodes that can lie on a source->sink residual path.
+    // A negative cycle outside this set cannot affect the
+    // flow; Bellman-Ford from a virtual source refused a
+    // trivial flow because of a disconnected cycle.
+    let relevant = {
+        let mut forward = vec![false; n];
+        let mut stack = vec![source];
+        forward[source] = true;
+        while let Some(u) = stack.pop() {
+            for e in &net.graph[u] {
+                if e.cap > 0 && !forward[e.to] {
+                    forward[e.to] = true;
+                    stack.push(e.to);
+                }
+            }
+        }
+        let mut backward = vec![false; n];
+        let mut stack = vec![sink];
+        backward[sink] = true;
+        while let Some(v) = stack.pop() {
+            for u in 0..n {
+                if !backward[u] && net.graph[u].iter().any(|e| e.to == v && e.cap > 0) {
+                    backward[u] = true;
+                    stack.push(u);
+                }
+            }
+        }
+        (0..n)
+            .map(|i| forward[i] && backward[i])
+            .collect::<Vec<_>>()
+    };
     // Initial potentials by Bellman–Ford (handles negative edges);
     // a still-relaxable edge afterwards means a negative cycle.
     let mut potential = vec![0i128; n];
     for i in 0..n {
         let mut updated = false;
         for u in 0..n {
+            if !relevant[u] {
+                continue;
+            }
             for e in &net.graph[u] {
-                if e.cap > 0 && potential[e.to] > potential[u] + e.cost as i128 {
+                if e.cap > 0 && relevant[e.to] && potential[e.to] > potential[u] + e.cost as i128 {
                     if i == n - 1 {
                         return None; // negative cycle
                     }
@@ -319,7 +353,7 @@ pub fn min_cost_flow(
                 continue;
             }
             for (idx, e) in net.graph[u].iter().enumerate() {
-                if e.cap <= 0 {
+                if e.cap <= 0 || !relevant[e.to] {
                     continue;
                 }
                 let reduced = e.cost as i128 + potential[u] - potential[e.to];
@@ -613,7 +647,6 @@ pub fn a_star_search(
     let adj = weighted_adjacency(n, edges, false)?;
     let mut g = vec![f64::INFINITY; n];
     let mut prev: Vec<Option<usize>> = vec![None; n];
-    let mut closed = vec![false; n];
     g[start] = 0.0;
     // (f, g, node); Reverse for min-heap behaviour.
     let mut heap: BinaryHeap<(
@@ -627,14 +660,19 @@ pub fn a_star_search(
         start,
     ));
     while let Some((_, std::cmp::Reverse(HeapF64(gu)), u)) = heap.pop() {
-        if closed[u] || gu.total_cmp(&g[u]) != Ordering::Equal {
+        // No closed set: with an admissible but inconsistent
+        // heuristic a node can be reached cheaper after first
+        // expansion, and it must be reopened — otherwise prev
+        // updates without re-expansion and the reported cost
+        // disagrees with the returned path. Stale heap
+        // entries are filtered by the g comparison.
+        if gu.total_cmp(&g[u]) != Ordering::Equal {
             continue;
         }
         if u == goal {
             let path = reconstruct_path(&prev, start, goal)?;
             return Some((g[goal], path));
         }
-        closed[u] = true;
         for &(v, w) in &adj[u] {
             let ng = gu + w;
             if ng < g[v] && ng.is_finite() {
@@ -835,11 +873,24 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         x
     }
     let mut chosen: Vec<usize> = Vec::new();
-    let mut total = 0.0f64;
     let mut components = n;
     // Borůvka at least halves the component count per phase.
     for _phase in 0..64 {
         if components == 1 {
+            // Sum in units of a power of two near the
+            // largest chosen weight: merge order added
+            // 1e308 + 1e308 before a -1.7e308 edge and
+            // refused a representable total of 3e307.
+            // A power-of-two scale is exact, so ordinary
+            // totals are unchanged.
+            let max_abs = chosen
+                .iter()
+                .fold(0.0f64, |acc, &i| acc.max(edges[i].2.abs()));
+            if max_abs == 0.0 {
+                return Some((0.0, chosen));
+            }
+            let scale = max_abs.log2().floor().exp2();
+            let total = chosen.iter().map(|&i| edges[i].2 / scale).sum::<f64>() * scale;
             return if total.is_finite() {
                 Some((total, chosen))
             } else {
@@ -872,12 +923,11 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         let mut merged_any = false;
         for r in 0..n {
             if let Some(i) = best[r] {
-                let (u, v, w) = edges[i];
+                let (u, v, _) = edges[i];
                 let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
                 if ru != rv {
                     parent[ru] = rv;
                     chosen.push(i);
-                    total += w;
                     components -= 1;
                     merged_any = true;
                 }
@@ -915,20 +965,67 @@ pub fn airy_bi_prime(x: f64) -> Option<f64> {
     Some(airy_bi_pair(x)?.1)
 }
 
-fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
+/// Double-double (two-f64) arithmetic for the Airy series:
+/// at |x| = 12 the series terms peak near 1e10 while Ai is
+/// ~1e-13, so plain f64 summation cancels to noise. DD
+/// keeps ~32 digits, enough for the cancellation. The
+/// initial constants are supplied in DD too, since their
+/// f64 rounding alone would swamp Ai(12).
+#[derive(Clone, Copy)]
+struct Dd {
+    hi: f64,
+    lo: f64,
+}
+
+impl Dd {
+    fn norm(hi: f64, lo: f64) -> Dd {
+        let s = hi + lo;
+        Dd {
+            hi: s,
+            lo: lo - (s - hi),
+        }
+    }
+    fn add(self, other: Dd) -> Dd {
+        let s = self.hi + other.hi;
+        let bb = s - self.hi;
+        let err = (self.hi - (s - bb)) + (other.hi - bb) + self.lo + other.lo;
+        Dd::norm(s, err)
+    }
+    fn mul_f64(self, b: f64) -> Dd {
+        let p = self.hi * b;
+        let err = self.hi.mul_add(b, -p) + self.lo * b;
+        Dd::norm(p, err)
+    }
+    fn div_f64(self, b: f64) -> Dd {
+        let q1 = self.hi / b;
+        let r = (-q1).mul_add(b, self.hi) + self.lo;
+        Dd::norm(q1, r / b)
+    }
+    fn mul(self, other: Dd) -> Dd {
+        let p = self.hi * other.hi;
+        let err = self.hi.mul_add(other.hi, -p) + self.hi * other.lo + self.lo * other.hi;
+        Dd::norm(p, err)
+    }
+    fn value(self) -> f64 {
+        self.hi + self.lo
+    }
+}
+
+fn airy_series(x: f64, a0: Dd, a1: Dd) -> Option<(f64, f64)> {
     // y = sum a_n x^n, a_{n+2} = a_{n-1} / ((n+2)(n+1)) for
-    // n >= 1, with a_2 = 0. Terms are generated in three
-    // interleaved subsequences (n mod 3); iterate n upward and
-    // stop when both the value and derivative tails are below
-    // 1e-17 relative to the running sums.
-    let mut coeffs = vec![a0, a1, 0.0];
-    let mut y = a0 + a1 * x;
+    // n >= 1, with a_2 = 0, summed in double-double.
+    let zero = Dd { hi: 0.0, lo: 0.0 };
+    let mut coeffs = vec![a0, a1, zero];
+    let mut y = a0.add(a1.mul_f64(x));
     let mut dy = a1;
-    let mut x_pow = x * x; // x^n for n = 2
+    let mut x_pow = Dd {
+        hi: x * x,
+        lo: x.mul_add(x, -(x * x)),
+    };
     let mut tiny_streak = 0usize;
     for n in 2..600usize {
         if n >= 3 {
-            let a = coeffs[n - 3] / ((n * (n - 1)) as f64);
+            let a = coeffs[n - 3].div_f64((n * (n - 1)) as f64);
             if n == coeffs.len() {
                 coeffs.push(a);
             } else {
@@ -936,19 +1033,15 @@ fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
             }
         }
         let a = coeffs[n];
-        let term = a * x_pow;
-        // Derivative term a_n * n * x^(n-1); x_pow currently x^n.
+        let term = a.mul(x_pow);
         let dterm = if x == 0.0 {
-            0.0
+            zero
         } else {
-            a * (n as f64) * x_pow / x
+            a.mul_f64(n as f64).mul(x_pow).div_f64(x)
         };
-        y += term;
-        dy += dterm;
-        // Every third coefficient is exactly zero, so require
-        // three consecutive tiny terms before stopping.
-        if n > 12 && term.abs() < 1e-18 * (1.0 + y.abs()) && dterm.abs() < 1e-18 * (1.0 + dy.abs())
-        {
+        y = y.add(term);
+        dy = dy.add(dterm);
+        if n > 12 && term.hi.abs() < 1e-35 && dterm.hi.abs() < 1e-35 {
             tiny_streak += 1;
             if tiny_streak >= 3 {
                 break;
@@ -956,11 +1049,12 @@ fn airy_series(x: f64, a0: f64, a1: f64) -> Option<(f64, f64)> {
         } else {
             tiny_streak = 0;
         }
-        x_pow *= x;
-        if !y.is_finite() || !dy.is_finite() {
+        x_pow = x_pow.mul_f64(x);
+        if !y.hi.is_finite() || !dy.hi.is_finite() {
             return None;
         }
     }
+    let (y, dy) = (y.value(), dy.value());
     if y.is_finite() && dy.is_finite() {
         Some((y, dy))
     } else {
@@ -973,7 +1067,17 @@ fn airy_pair(x: f64) -> Option<(f64, f64)> {
         return None;
     }
     // Ai(0) = 1 / (3^(2/3) Gamma(2/3)), Ai'(0) = -1 / (3^(1/3) Gamma(1/3)).
-    airy_series(x, 0.355_028_053_887_817_24, -0.258_819_403_792_806_8)
+    airy_series(
+        x,
+        Dd {
+            hi: 0.355_028_053_887_817_2,
+            lo: 2.052_336_324_362_12e-17,
+        },
+        Dd {
+            hi: -0.258_819_403_792_806_8,
+            lo: 2.522_243_111_610_832e-17,
+        },
+    )
 }
 
 fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
@@ -981,7 +1085,17 @@ fn airy_bi_pair(x: f64) -> Option<(f64, f64)> {
         return None;
     }
     // Bi(0) = 1 / (3^(1/6) Gamma(2/3)), Bi'(0) = 3^(1/6) / Gamma(1/3).
-    airy_series(x, 0.614_926_627_446_000_7, 0.448_288_357_353_826_36)
+    airy_series(
+        x,
+        Dd {
+            hi: 0.614_926_627_446_000_7,
+            lo: 5.089_920_779_489_141_6e-17,
+        },
+        Dd {
+            hi: 0.448_288_357_353_826_4,
+            lo: -2.536_323_777_441_730_5e-17,
+        },
+    )
 }
 
 /// Fresnel integral C(x) = ∫₀ˣ cos(π t²/2) dt, `|x| <= 20`,
@@ -1054,7 +1168,11 @@ pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
     if zeros > 1 {
         return None;
     }
-    let (mut x, mut y, mut z) = (x, y, z);
+    // Prescale by a power of two near the geometric mean:
+    // RF is homogeneous of degree -1/2, and the duplication
+    // squares overflow/underflow at representable extremes.
+    let (scaled, e) = carlson_prescale(x, y, z);
+    let (mut x, mut y, mut z) = scaled;
     for _ in 0..200 {
         let sx = x.sqrt();
         let sy = y.sqrt();
@@ -1071,16 +1189,37 @@ pub fn carlson_rf(x: f64, y: f64, z: f64) -> Option<f64> {
             .abs()
             .max(((mu - y) / mu).abs())
             .max(((mu - z) / mu).abs());
-        if dev < 1e-16 {
-            let result = 1.0 / mu.sqrt();
-            return if result.is_finite() {
-                Some(result)
-            } else {
-                None
-            };
+        if dev < 1e-15 {
+            return carlson_postscale(1.0 / mu.sqrt(), e, 1);
         }
     }
     None
+}
+
+/// Scale `(x, y, z)` by `2^-e` with `e` near the mean
+/// binary exponent of the nonzero entries.
+fn carlson_prescale(x: f64, y: f64, z: f64) -> ((f64, f64, f64), i64) {
+    use crate::numeric::ScaledFloat;
+    let exps: Vec<i64> = [x, y, z]
+        .iter()
+        .filter(|v| **v != 0.0)
+        .map(|v| ScaledFloat::from_f64(*v).exponent())
+        .collect();
+    let e = exps.iter().sum::<i64>() / exps.len() as i64;
+    let scale = |v: f64| ScaledFloat::from_f64(v).shifted(-e).to_f64().unwrap_or(0.0);
+    ((scale(x), scale(y), scale(z)), e)
+}
+
+/// Undo prescaling for a Carlson value homogeneous of
+/// degree `-p/2`: multiply by `2^(-p e / 2)`.
+fn carlson_postscale(value: f64, e: i64, p: i64) -> Option<f64> {
+    use crate::numeric::ScaledFloat;
+    let pe = p * e;
+    let mut result = ScaledFloat::from_f64(value).shifted(-pe.div_euclid(2));
+    if pe.rem_euclid(2) == 1 {
+        result = result.mul_f64(std::f64::consts::FRAC_1_SQRT_2);
+    }
+    result.to_f64()
 }
 
 /// Carlson symmetric elliptic integral RD(x, y, z), x,y >= 0,
@@ -1092,7 +1231,9 @@ pub fn carlson_rd(x: f64, y: f64, z: f64) -> Option<f64> {
     if x == 0.0 && y == 0.0 {
         return None;
     }
-    let (mut x, mut y, mut z) = (x, y, z);
+    // RD is homogeneous of degree -3/2; prescale as in RF.
+    let (scaled, e) = carlson_prescale(x, y, z);
+    let (mut x, mut y, mut z) = scaled;
     let mut sum = 0.0;
     let mut factor = 1.0;
     for _ in 0..200 {
@@ -1113,13 +1254,8 @@ pub fn carlson_rd(x: f64, y: f64, z: f64) -> Option<f64> {
             .abs()
             .max(((mu - y) / mu).abs())
             .max(((mu - z) / mu).abs());
-        if dev < 1e-16 {
-            let result = 3.0 * sum + factor / (mu * mu.sqrt());
-            return if result.is_finite() {
-                Some(result)
-            } else {
-                None
-            };
+        if dev < 1e-15 {
+            return carlson_postscale(3.0 * sum + factor / (mu * mu.sqrt()), e, 3);
         }
     }
     None
@@ -1300,12 +1436,45 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     }
     let sign = if x < 0.0 && n % 2 == 1 { -1.0 } else { 1.0 };
     let x = x.abs();
+    if x <= 1.0 {
+        // Power series j_n = x^n/(2n+1)!! * (1 - x^2/(2(2n+3))
+        // + ...): the closed forms cancel/overflow at tiny x
+        // (j_1(5e-324) was NaN, not ~0).
+        let mut lead = if n == 0 { 1.0 } else { x / 3.0 };
+        for k in 2..=n {
+            lead *= x / (2 * k + 1) as f64;
+        }
+        let mut factor = 1.0;
+        let mut term = 1.0;
+        for m in 1..100usize {
+            term *= -x * x / (2.0 * m as f64 * (2 * n + 2 * m + 1) as f64);
+            factor += term;
+            if term.abs() < 1e-18 {
+                break;
+            }
+        }
+        let result = sign * lead * factor;
+        return if result.is_finite() {
+            Some(result)
+        } else {
+            None
+        };
+    }
     if n == 0 {
         return Some(sign * x.sin() / x);
     }
+    if n == 1 {
+        // Closed form; Miller normalisation loses ~1e-8
+        // absolute at large x.
+        return Some(sign * (x.sin() / (x * x) - x.cos() / x));
+    }
     // Start well above n and x so the downward recurrence has
     // converged by the time it reaches n.
-    let start = n + 30 + (x as usize).min(200);
+    // Start above both n and x: capping the x term at 200
+    // left the recurrence unconverged for large x
+    // (j_5(500) had the wrong sign). x <= 1e4 by the guard
+    // above, so this is at most ~10k cheap steps.
+    let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)
     let mut j_n = 0.0;
@@ -1357,7 +1526,9 @@ pub fn spherical_bessel_y(n: usize, x: f64) -> Option<f64> {
     let x = x.abs();
     let mut y_prev = -x.cos() / x; // y_0
     if n == 0 {
-        return Some(sign * y_prev);
+        // y_0(5e-324) overflows: None, not Some(-inf).
+        let r = sign * y_prev;
+        return if r.is_finite() { Some(r) } else { None };
     }
     let mut y_cur = -x.cos() / (x * x) - x.sin() / x; // y_1
     if n == 1 {
@@ -1659,6 +1830,24 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
         return None;
     }
     charge(MAX_IP_WORK, m * n, n)?;
+    // Scale A and b by a common factor (x is unchanged,
+    // the residual norm scales back): the absolute gradient
+    // threshold and Gram squares otherwise refuse or
+    // overflow at tiny/huge scales.
+    let scale = a
+        .iter()
+        .flatten()
+        .chain(b.iter())
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if scale == 0.0 {
+        return Some((vec![0.0; n], 0.0));
+    }
+    let a_owned: Vec<Vec<f64>> = a
+        .iter()
+        .map(|row| row.iter().map(|v| v / scale).collect())
+        .collect();
+    let b_owned: Vec<f64> = b.iter().map(|v| v / scale).collect();
+    let (a, b) = (&a_owned[..], &b_owned[..]);
     let column = |j: usize| -> Vec<f64> { a.iter().map(|row| row[j]).collect() };
     let solve_passive = |passive: &[bool]| -> Option<Vec<f64>> {
         // Least squares on passive columns via normal equations.
@@ -1694,7 +1883,10 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
             .map(|i| b[i] - a[i].iter().zip(&x).map(|(aij, xj)| aij * xj).sum::<f64>())
             .collect();
         let mut best_j: Option<usize> = None;
-        let mut best_w = 1e-12;
+        let w_scale = (0..n)
+            .map(|j| (0..m).map(|i| a[i][j] * b[i]).sum::<f64>().abs())
+            .fold(0.0_f64, f64::max);
+        let mut best_w = 1e-12 * w_scale;
         for j in 0..n {
             if passive[j] {
                 continue;
@@ -1706,8 +1898,8 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
             }
         }
         let Some(j) = best_j else {
-            let norm = residual.iter().map(|r| r * r).sum::<f64>().sqrt();
-            return if norm.is_finite() {
+            let norm = residual.iter().fold(0.0_f64, |acc, r| acc.hypot(*r)) * scale;
+            return if norm.is_finite() && x.iter().all(|v| v.is_finite()) {
                 Some((x, norm))
             } else {
                 None
@@ -1728,9 +1920,10 @@ pub fn nnls(a: &[Vec<f64>], b: &[f64]) -> Option<(Vec<f64>, f64)> {
                     alpha = alpha.min(x[k] / (x[k] - z[k]));
                 }
             }
+            let x_scale = x.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             for k in 0..n {
                 x[k] += alpha * (z[k] - x[k]);
-                if passive[k] && x[k] <= 1e-14 {
+                if passive[k] && x[k] <= 1e-14 * x_scale {
                     x[k] = 0.0;
                     passive[k] = false;
                 }
@@ -1773,7 +1966,8 @@ fn bitset_contains(set: &[u64], v: usize) -> bool {
 /// than returning a suboptimal clique.
 pub fn maximum_clique(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
     if n == 0 {
-        return Some(Vec::new());
+        // Edges on an empty vertex set are invalid, not ignored.
+        return edges.is_empty().then_some(Vec::new());
     }
     let adj = adjacency_bitsets(n, edges)?;
     // Greedy colouring of a candidate list gives per-vertex
@@ -1855,26 +2049,45 @@ pub fn maximum_clique(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> 
 /// Returns the cover vertices (sorted).
 pub fn minimum_vertex_cover(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>> {
     if n == 0 {
-        return Some(Vec::new());
+        return edges.is_empty().then_some(Vec::new());
     }
     let adj = adjacency_bitsets(n, edges)?;
+    // A self-loop forces its vertex into every cover; the
+    // adjacency bitsets drop self-loops, so handle them
+    // explicitly instead of reporting a cover that leaves
+    // the loop uncovered.
+    let mut forced = vec![false; n];
+    for &(u, v) in edges {
+        if u == v {
+            forced[u] = true;
+        }
+    }
+    let remaining: Vec<usize> = (0..n).filter(|v| !forced[*v]).collect();
+    let mut remap = vec![usize::MAX; n];
+    for (new, &old) in remaining.iter().enumerate() {
+        remap[old] = new;
+    }
     let mut complement_edges = Vec::new();
-    for u in 0..n {
-        for v in (u + 1)..n {
+    for (i, &u) in remaining.iter().enumerate() {
+        for (j, &v) in remaining.iter().enumerate().skip(i + 1) {
             if !bitset_contains(&adj[u], v) {
-                complement_edges.push((u, v));
+                complement_edges.push((i, j));
             }
         }
     }
-    let independent = maximum_clique(n, &complement_edges)?;
-    let in_set: Vec<bool> = {
-        let mut flags = vec![false; n];
-        for v in independent {
-            flags[v] = true;
+    let independent = maximum_clique(remaining.len(), &complement_edges)?;
+    let mut in_independent = vec![false; remaining.len()];
+    for v in independent {
+        in_independent[v] = true;
+    }
+    let mut cover: Vec<usize> = (0..n).filter(|v| forced[*v]).collect();
+    for (i, &old) in remaining.iter().enumerate() {
+        if !in_independent[i] {
+            cover.push(old);
         }
-        flags
-    };
-    Some((0..n).filter(|v| !in_set[*v]).collect())
+    }
+    cover.sort_unstable();
+    Some(cover)
 }
 
 /// Exact chromatic number and a witnessing colouring, by DSATUR
@@ -1882,7 +2095,12 @@ pub fn minimum_vertex_cover(n: usize, edges: &[(usize, usize)]) -> Option<Vec<us
 /// `(chromatic_number, colours)` with colours in `0..chi`.
 pub fn chromatic_number(n: usize, edges: &[(usize, usize)]) -> Option<(usize, Vec<usize>)> {
     if n == 0 {
-        return Some((0, Vec::new()));
+        return edges.is_empty().then_some((0, Vec::new()));
+    }
+    // A self-loop is uncolourable; dropping it reported a
+    // colouring of a graph that has none.
+    if edges.iter().any(|&(u, v)| u == v) {
+        return None;
     }
     if n > 64 {
         return None; // exact colouring budget guard
@@ -2014,6 +2232,14 @@ pub fn minimum_set_cover(universe: usize, sets: &[Vec<usize>]) -> Option<Vec<usi
     if universe > MAX_EXACT_VERTICES || sets.len() > 256 {
         return None;
     }
+    // Charge every listed element, duplicates included: a
+    // single set repeating one element millions of times
+    // otherwise scans unboundedly under a universe*sets
+    // charge of almost nothing.
+    let listed: usize = sets.iter().map(|set| set.len()).sum();
+    if listed > MAX_GRAPH_WORK {
+        return None;
+    }
     charge(MAX_GRAPH_WORK, universe.max(1), sets.len().max(1))?;
     let words = universe.div_ceil(64).max(1);
     let mut bitsets: Vec<Vec<u64>> = Vec::with_capacity(sets.len());
@@ -2143,13 +2369,17 @@ fn bin_packing(items: &[f64], capacity: f64, first_fit: bool) -> Option<Vec<Vec<
     }
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| items[b].total_cmp(&items[a]));
+    // Slack for subtraction rounding in `remaining`, a few
+    // ulps per item: a flat 1e-12 relative slack packed
+    // items totalling 1 + 5e-13 into a unit bin.
+    let slack = (items.len() + 2) as f64 * f64::EPSILON * capacity;
     let mut bins: Vec<Vec<usize>> = Vec::new();
     let mut remaining: Vec<f64> = Vec::new();
     for item in order {
         let size = items[item];
         let mut target: Option<usize> = None;
         for (i, &rem) in remaining.iter().enumerate() {
-            if rem + 1e-12 >= size {
+            if rem + slack >= size {
                 if first_fit {
                     target = Some(i);
                     break;
@@ -2192,8 +2422,14 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
     }
     let mut sizes: Vec<f64> = items.to_vec();
     sizes.sort_by(|a, b| b.total_cmp(a));
-    let total: f64 = sizes.iter().sum();
-    let lower = (total / capacity).ceil() as usize;
+    // Total in units of capacity: the raw sum overflowed
+    // to inf, the lower bound became usize::MAX, and the
+    // FFD upper bound was returned as "exact". The small
+    // subtraction keeps rounding in the scaled sum from
+    // raising the bound past a feasible packing (an
+    // underestimated bound only costs a search round).
+    let total_scaled: f64 = sizes.iter().map(|size| size / capacity).sum();
+    let lower = ((total_scaled - (sizes.len() + 2) as f64 * f64::EPSILON).ceil() as usize).max(1);
     let upper = bin_packing_ffd(items, capacity)?.len();
     // Decision problem: can `k` bins hold everything?
     fn search(
@@ -2201,6 +2437,7 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         idx: usize,
         remaining: &mut [f64],
         capacity: f64,
+        slack: f64,
         nodes: &mut usize,
     ) -> Option<bool> {
         if idx == sizes.len() {
@@ -2213,16 +2450,16 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         let size = sizes[idx];
         let mut tried: Vec<f64> = Vec::new();
         for i in 0..remaining.len() {
-            if remaining[i] + 1e-12 < size {
+            if remaining[i] + slack < size {
                 continue;
             }
-            if tried.iter().any(|&r| (r - remaining[i]).abs() < 1e-12) {
+            if tried.iter().any(|&r| (r - remaining[i]).abs() <= slack) {
                 continue;
             }
             tried.push(remaining[i]);
-            let was_empty = (remaining[i] - capacity).abs() < 1e-12;
+            let was_empty = remaining[i] == capacity;
             remaining[i] -= size;
-            if search(sizes, idx + 1, remaining, capacity, nodes)? {
+            if search(sizes, idx + 1, remaining, capacity, slack, nodes)? {
                 return Some(true);
             }
             remaining[i] += size;
@@ -2232,10 +2469,11 @@ pub fn bin_packing_exact(items: &[f64], capacity: f64) -> Option<usize> {
         }
         Some(false)
     }
+    let slack = (sizes.len() + 2) as f64 * f64::EPSILON * capacity;
     for k in lower..=upper {
         let mut remaining = vec![capacity; k];
         let mut nodes = 0usize;
-        if search(&sizes, 0, &mut remaining, capacity, &mut nodes)? {
+        if search(&sizes, 0, &mut remaining, capacity, slack, &mut nodes)? {
             return Some(k);
         }
     }
@@ -2259,12 +2497,40 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
     order.sort_by(|&a, &b| jobs[a].1.total_cmp(&jobs[b].1));
     // Max-heap of processing times of scheduled jobs.
     let mut scheduled: Vec<usize> = Vec::new();
-    let mut total = 0.0;
     let mut late = 0usize;
+    // Recompute the total from the scheduled set (sorted,
+    // compensated) each step: a running total stuck at
+    // inf after a drop (inf - 1e308 = inf), judging even
+    // zero-time jobs late.
+    let total_of = |scheduled: &[usize]| -> f64 {
+        let mut times: Vec<f64> = scheduled.iter().map(|&j| jobs[j].0).collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        let (mut total, mut comp) = (0.0f64, 0.0f64);
+        for w in times {
+            let sum = total + w;
+            if !sum.is_finite() {
+                // All times are non-negative, so an infinite
+                // partial sum is a genuinely infinite total
+                // (compensation would turn it into NaN, and
+                // NaN > deadline is false: nothing dropped).
+                return f64::INFINITY;
+            }
+            if total.abs() >= w.abs() {
+                comp += (total - sum) + w;
+            } else {
+                comp += (w - sum) + total;
+            }
+            total = sum;
+        }
+        total + comp
+    };
     for job in order {
         scheduled.push(job);
-        total += jobs[job].0;
-        if total > jobs[job].1 + 1e-12 {
+        let total = total_of(&scheduled);
+        // Slack relative to the deadline: an absolute
+        // 1e-12 declared a 6e-13 job with a 5e-13
+        // deadline on-time.
+        if total > jobs[job].1 + 1e-12 * jobs[job].1 {
             // Drop the longest job scheduled so far.
             let mut worst = 0usize;
             for (i, &j) in scheduled.iter().enumerate() {
@@ -2272,7 +2538,6 @@ pub fn moore_hodgson(jobs: &[(f64, f64)]) -> Option<(Vec<usize>, usize)> {
                     worst = i;
                 }
             }
-            total -= jobs[scheduled[worst]].0;
             scheduled.remove(worst);
             late += 1;
         }
@@ -2407,7 +2672,10 @@ pub fn critical_path(
     // Walk one critical path: start at a zero-slack source, then
     // follow zero-slack successors that start exactly when this
     // task finishes.
-    let eps = 1e-9 * (1.0 + project);
+    // Relative to the project duration: the absolute
+    // floor read a task with slack equal to half a
+    // 1e-12 project as critical.
+    let eps = 1e-9 * project;
     let mut path: Vec<usize> = Vec::new();
     if let Some(start) = (0..n).find(|&u| slack[u].abs() <= eps && earliest[u].abs() <= eps) {
         let mut cur = start;
@@ -2788,6 +3056,36 @@ pub fn dawson_integral(x: f64) -> Option<f64> {
             term *= 2.0 * a * a / (2 * k + 3) as f64;
         }
         sum
+    } else if a < 6.0 {
+        // The asymptotic series' smallest term at a = 3 is
+        // ~2.4e-5, so switching there jumped by that much;
+        // it only reaches f64 accuracy near a = 6. In
+        // between, integrate F(a) = ∫₀ᵃ e^(u²-2au) du
+        // (substituting u = a - t) by adaptive Simpson:
+        // the integrand is smooth and decays from 1.
+        fn simpson(f: &dyn Fn(f64) -> f64, lo: f64, hi: f64) -> f64 {
+            (hi - lo) / 6.0 * (f(lo) + 4.0 * f(0.5 * (lo + hi)) + f(hi))
+        }
+        fn adapt(
+            f: &dyn Fn(f64) -> f64,
+            lo: f64,
+            hi: f64,
+            whole: f64,
+            tol: f64,
+            depth: u32,
+        ) -> f64 {
+            let mid = 0.5 * (lo + hi);
+            let left = simpson(f, lo, mid);
+            let right = simpson(f, mid, hi);
+            if depth == 0 || (left + right - whole).abs() <= 15.0 * tol {
+                left + right + (left + right - whole) / 15.0
+            } else {
+                adapt(f, lo, mid, left, tol / 2.0, depth - 1)
+                    + adapt(f, mid, hi, right, tol / 2.0, depth - 1)
+            }
+        }
+        let f = |u: f64| (u * u - 2.0 * a * u).exp();
+        adapt(&f, 0.0, a, simpson(&f, 0.0, a), 1e-15, 24)
     } else {
         // F(x) ~ 1/(2x) + 1/(4x³) + 3/(8x⁵) + 15/(16x⁷) + ...
         let mut sum = 0.0;
