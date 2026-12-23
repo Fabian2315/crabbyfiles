@@ -57,7 +57,33 @@ impl ColorInfo {
             Conversion::ConvertedToSrgb => "converted to sRGB for display",
             Conversion::NotConverted => "not converted (unsupported ICC profile)",
         };
-        format!("{} ({}) · {}", self.name, self.source, what)
+        // Forged name/source must not inject controls
+        // into the panel/agent summary.
+        let clean = |v: &str| {
+            v.chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(
+                            c,
+                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                        )
+                })
+                .take(512)
+                .collect::<String>()
+        };
+        let name = clean(&self.name);
+        let name = if name.trim().is_empty() {
+            "Unnamed ICC profile".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let source = clean(self.source);
+        let source = if source.trim().is_empty() {
+            "unknown source".to_string()
+        } else {
+            source.trim().to_string()
+        };
+        format!("{name} ({source}) · {what}")
     }
 }
 
@@ -65,7 +91,7 @@ const MAX_PROFILE: usize = 4 * 1024 * 1024;
 
 /// Extract the embedded ICC profile bytes + source label.
 pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
-    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+    let found = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         png_iccp(data).map(|p| (p, "PNG iCCP"))
     } else if data.starts_with(&[0xFF, 0xD8]) {
         jpeg_icc(data).map(|p| (p, "JPEG APP2"))
@@ -75,106 +101,117 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         tiff_icc(data).map(|p| (p, "TIFF 34675"))
     } else {
         None
-    }
+    }?;
+    // Bytes past the profile's declared size are not ICC:
+    // carrying them as "the profile" smuggled payload
+    // through extraction and ICC-keeping strips.
+    crate::metadata::profile_exact(&found.0).then_some(found)
 }
 
 fn png_crc32(kind: &[u8], body: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in kind.iter().chain(body.iter()) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    let mut buf = Vec::with_capacity(kind.len() + body.len());
+    buf.extend_from_slice(kind);
+    buf.extend_from_slice(body);
+    crate::hostile::crc32(&buf)
 }
 
 fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 8usize;
     let mut found: Option<Vec<u8>> = None;
+    let mut first = true;
+    let mut seen_srgb = false;
+    let mut seen_image = false;
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &data[pos + 4..pos + 8];
         let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
         let crc_at = pos + 8 + len;
         let stored_crc = u32::from_be_bytes(data.get(crc_at..crc_at + 4)?.try_into().ok()?);
+        if first && kind != b"IHDR" {
+            return None;
+        }
+        first = false;
+        if kind == b"sRGB" {
+            // sRGB and iCCP are mutually exclusive; both
+            // present makes the colour claim ambiguous —
+            // including an sRGB after IDAT, which the old
+            // early return never saw.
+            if found.is_some() || seen_srgb || seen_image {
+                return None;
+            }
+            seen_srgb = true;
+        }
         if kind == b"iCCP" {
+            if seen_srgb {
+                return None;
+            }
             // Exactly one iCCP, before PLTE/IDAT, with a
             // nonempty profile name and a valid CRC: a
             // second or late or corrupt iCCP makes which
             // profile describes the pixels ambiguous.
-            if found.is_some() || png_crc32(kind, body) != stored_crc {
+            if found.is_some() || seen_image || png_crc32(kind, body) != stored_crc {
                 return None;
             }
             let nul = body.iter().position(|&b| b == 0)?;
-            if nul == 0 {
+            // Spec-shaped name and exact zlib accounting:
+            // a 5 KB "name" or bytes past the Adler are
+            // payload, not a profile claim to trust.
+            if !crate::metadata::iccp_name_ok(&body[..nul]) {
                 return None;
             }
             // name, compression byte (0 = zlib), compressed profile
             if body.get(nul + 1) != Some(&0) {
                 return None;
             }
-            let raw = render::image::inflate_zlib_limited(&body[nul + 2..], MAX_PROFILE).ok()?;
+            let raw = crate::metadata::inflate_zlib_exact(&body[nul + 2..], MAX_PROFILE)?;
             if raw.len() > MAX_PROFILE {
                 return None;
             }
             found = Some(raw);
         }
-        if kind == b"PLTE" || kind == b"IDAT" || kind == b"IEND" {
-            // iCCP after PLTE is out of order; either way
-            // the search ends here so a late duplicate
-            // cannot replace the profile already found.
-            return found;
+        if kind == b"PLTE" || kind == b"IDAT" {
+            // iCCP/sRGB after PLTE/IDAT is out of order and
+            // ambiguous; keep walking so a late duplicate
+            // voids the claim instead of being invisible.
+            seen_image = true;
+        }
+        if kind == b"IEND" {
+            // Trailing bytes after IEND are appended data.
+            return if crc_at.checked_add(4)? == data.len() {
+                found
+            } else {
+                None
+            };
         }
         pos = crc_at.checked_add(4)?;
     }
-    found
+    None
 }
 
 fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
+    // Walk every segment, including between progressive
+    // scans: stopping at the first SOS made a second ICC
+    // profile after the scan (or appended after EOI)
+    // invisible while the first was trusted.
     let mut chunks: Vec<(u8, &[u8])> = Vec::new();
     let mut total = 0u8;
-    let mut pos = 2usize;
-    loop {
-        if data.get(pos) != Some(&0xFF) {
-            break;
+    let mut bad = false;
+    let ok = crate::metadata::walk_jpeg_segments_pub(data, &mut |marker, segment| {
+        if marker != 0xE2 || !segment.starts_with(b"ICC_PROFILE\0") {
+            return;
         }
-        // Skip 0xFF fill bytes before the marker code.
-        let mut marker_at = pos + 1;
-        while data.get(marker_at) == Some(&0xFF) {
-            marker_at += 1;
+        if segment.len() < 14 || chunks.len() >= 255 {
+            bad = true;
+            return;
         }
-        let marker = *data.get(marker_at)?;
-        pos = marker_at - 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
+        if total != 0 && segment[13] != total {
+            bad = true;
+            return;
         }
-        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            pos += 2;
-            continue;
-        }
-        let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
-        if len < 2 {
-            return None;
-        }
-        let segment = data.get(pos + 4..pos + 2 + len)?;
-        if marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0") && segment.len() >= 14 {
-            // Every chunk must agree on the total count; a
-            // later chunk overwriting it could make a partial
-            // or spliced profile look complete.
-            if total != 0 && segment[13] != total {
-                return None;
-            }
-            total = segment[13];
-            chunks.push((segment[12], &segment[14..]));
-        }
-        pos += 2 + len;
-    }
-    if chunks.is_empty() || total == 0 || chunks.len() != total as usize {
+        total = segment[13];
+        chunks.push((segment[12], &segment[14..]));
+    });
+    if !ok || bad || chunks.is_empty() || total == 0 || chunks.len() != total as usize {
         return None;
     }
     chunks.sort_by_key(|(seq, _)| *seq);
@@ -199,19 +236,14 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
     // The RIFF size field bounds the container: an ICCP chunk
     // appended past it is not part of this image, however
     // well-formed it looks.
-    let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
-    // A zero RIFF size is the streaming-writer placeholder;
-    // treat it as unbounded rather than empty. A nonzero
-    // size is a hard bound.
-    let end = if riff_len == 0 {
-        data.len()
-    } else {
-        8usize.checked_add(riff_len)?.min(data.len())
-    };
-    if (riff_len != 0 && riff_len < 4) || end < 12 {
+    let end = crate::metadata::webp_exact_end(data)?;
+    if end < 12 {
         return None;
     }
     let mut pos = 12usize;
+    let mut found: Option<Vec<u8>> = None;
+    let mut vp8x_icc_flag: Option<bool> = None;
+    let mut seen_image = false;
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
@@ -219,12 +251,34 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
         if pos + 8 + len > end {
             return None;
         }
-        if kind == b"ICCP" {
-            return (len <= MAX_PROFILE).then(|| body.to_vec());
+        match kind {
+            b"VP8X" => {
+                if vp8x_icc_flag.is_some() || len != 10 {
+                    return None;
+                }
+                vp8x_icc_flag = Some(body[0] & 0x20 != 0);
+            }
+            b"VP8 " | b"VP8L" | b"ANMF" => seen_image = true,
+            b"ICCP" => {
+                // Exactly one ICCP, before the image data,
+                // agreeing with the VP8X flag: order alone
+                // must not decide which profile converts.
+                if found.is_some() || seen_image || len > MAX_PROFILE {
+                    return None;
+                }
+                found = Some(body.to_vec());
+            }
+            _ => {}
         }
         pos = pos.checked_add(8 + len + (len & 1))?;
     }
-    None
+    if pos != end {
+        return None; // partial trailing chunk
+    }
+    if vp8x_icc_flag == Some(false) && found.is_some() {
+        return None;
+    }
+    found
 }
 
 fn tiff_icc(data: &[u8]) -> Option<Vec<u8>> {
@@ -246,6 +300,10 @@ struct Profile {
     primaries: Option<[[f64; 3]; 3]>, // rXYZ, gXYZ, bXYZ columns
     trc: Option<[Trc; 3]>,
     lut: Option<LutKind>,
+    /// An A2B0 tag is present even if unparseable: it is
+    /// the authoritative transform, so name/primaries
+    /// passthrough must not fire past it.
+    has_a2b0: bool,
 }
 
 /// Parsed A2B0 lut8/lut16. Table/CLUT values normalized 0..1;
@@ -713,21 +771,21 @@ impl Trc {
                     0 => v.powf(get(0, 1.0)),
                     1 => {
                         if v >= -get(2, 0.0) / get(1, 1.0).max(1e-9) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0))
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0))
                         } else {
                             0.0
                         }
                     }
                     2 => {
                         if v >= -get(2, 0.0) / get(1, 1.0).max(1e-9) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0)) + get(3, 0.0)
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0)) + get(3, 0.0)
                         } else {
                             get(3, 0.0)
                         }
                     }
                     3 => {
                         if v >= get(4, 0.0) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0))
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0))
                         } else {
                             get(3, 0.0) * v
                         }
@@ -736,7 +794,7 @@ impl Trc {
                         // Params [g,a,b,c,d,e,f]:
                         // Y=(aX+b)^g+e for X>=d, else Y=cX+f.
                         if v >= get(4, 0.0) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0)) + get(5, 0.0)
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0)) + get(5, 0.0)
                         } else {
                             get(3, 0.0) * v + get(6, 0.0)
                         }
@@ -785,7 +843,14 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             if &e[0..4] == sig {
                 let off = u32::from_be_bytes(e[4..8].try_into().ok()?) as usize;
                 let size = u32::from_be_bytes(e[8..12].try_into().ok()?) as usize;
-                return p.get(off..off + size);
+                // Tag data pointing into the header or tag
+                // table is forged geometry (the "profile"
+                // describing itself), and off+size must not
+                // overflow on 32-bit usize.
+                if off < 132 + count * 12 {
+                    return None;
+                }
+                return p.get(off..off.checked_add(size)?);
             }
         }
         None
@@ -801,7 +866,21 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         Some([s15(&t[8..])?, s15(&t[12..])?, s15(&t[16..])?])
     };
     let primaries = match (xyz(b"rXYZ"), xyz(b"gXYZ"), xyz(b"bXYZ")) {
-        (Some(r), Some(g), Some(b)) => Some([r, g, b]),
+        (Some(r), Some(g), Some(b)) => {
+            // Primaries are XYZ tristimulus values: each
+            // component is a modest non-negative number and
+            // the columns sum to roughly the D50 white.
+            // All-zero or +/-1000 "primaries" claimed a
+            // conversion and rendered black/saturated.
+            let cols = [r, g, b];
+            let sane = cols.iter().all(|c| {
+                c.iter().all(|v| v.is_finite() && (-0.25..=2.0).contains(v)) && c[1] > 0.001
+            }) && (0..3).all(|row| {
+                let sum: f64 = cols.iter().map(|c| c[row]).sum();
+                (0.25..=1.75).contains(&sum)
+            });
+            sane.then_some(cols)
+        }
         _ => None,
     };
     let trc = match (tag(b"rTRC"), tag(b"gTRC"), tag(b"bTRC")) {
@@ -812,6 +891,14 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         _ => None,
     };
     let pcs_lab = &pcs == b"Lab ";
+    // Presence is the tag-table entry, not a readable
+    // tag: a malformed A2B0 entry (forged offset/size)
+    // is still an authoritative LUT claim, and name-only
+    // sRGB passthrough must not fire over it.
+    let has_a2b0 = (0..count).any(|i| {
+        p.get(132 + i * 12..136 + i * 12)
+            .is_some_and(|sig| sig == b"A2B0")
+    });
     let lut = tag(b"A2B0").and_then(|t| {
         parse_lut(t, pcs_lab)
             .map(LutKind::Mft)
@@ -826,6 +913,7 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         primaries,
         trc,
         lut,
+        has_a2b0,
     })
 }
 
@@ -834,13 +922,17 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
 /// bidi overrides so a name cannot forge log lines or
 /// visually reorder the text around it.
 fn sanitize_profile_name(raw: &str) -> String {
+    // An interior NUL ends the name: filtering it out
+    // concatenated the tail ("Not\0sRGB" read as "NotsRGB",
+    // a name-only sRGB passthrough).
+    let raw = raw.split('\0').next().unwrap_or("");
     raw.trim()
         .trim_matches('\0')
         .trim()
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect()
@@ -851,17 +943,35 @@ fn parse_desc(t: &[u8]) -> Option<String> {
         b"desc" => {
             // textDescriptionType: ASCII count at 8, then string.
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
+            // The declared count (including the terminating
+            // NUL) must fit the tag: a desc declaring 100000
+            // bytes with 3000 present was read as its first
+            // 2048 and trusted as a name.
+            if n == 0 || 12usize.checked_add(n)? > t.len() {
+                return None;
+            }
             // Cap before allocating: a desc tag can declare
             // megabytes of "name" the UI would carry whole.
-            let s = t.get(12..12 + n.saturating_sub(1).min(2048))?;
+            let s = t.get(12..12 + (n - 1).min(2048))?;
             let s: String = sanitize_profile_name(&String::from_utf8_lossy(s));
             (!s.is_empty()).then_some(s)
         }
         b"mluc" => {
+            // Record count + record size must describe the
+            // record being read: count 0 with plausible
+            // bytes after it is not a name.
+            let records = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?);
+            let record_size = u32::from_be_bytes(t.get(12..16)?.try_into().ok()?);
+            if records == 0 || record_size != 12 {
+                return None;
+            }
             // First record: language/country, length, offset.
             let len = u32::from_be_bytes(t.get(24..28)?.try_into().ok()?) as usize;
             let off = u32::from_be_bytes(t.get(28..32)?.try_into().ok()?) as usize;
-            let raw = t.get(off..off + len.min(4096))?;
+            if off < 16 + 12 || len % 2 != 0 || off.checked_add(len)? > t.len() {
+                return None;
+            }
+            let raw = t.get(off..off.checked_add(len.min(4096))?)?;
             let units: Vec<u16> = raw
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -904,6 +1014,15 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
                     let v = u16::from_be_bytes(t.get(12 + i * 2..14 + i * 2)?.try_into().ok()?);
                     table.push(v as f64 / 65535.0);
                 }
+                // A tone curve is non-decreasing from ~0 to
+                // ~1; a reversed/constant table inverts or
+                // crushes the image while claiming conversion.
+                if table.first().is_some_and(|v| *v > 0.05)
+                    || table.last().is_some_and(|v| *v < 0.5)
+                    || table.windows(2).any(|w| w[1] < w[0] - 1.0 / 65535.0)
+                {
+                    return None;
+                }
                 Some(Trc::Table(table))
             }
         }
@@ -923,7 +1042,54 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
             {
                 return None;
             }
-            Some(Trc::Parametric(kind, params))
+            // Type 3/4 evaluate (aX+b)^g for X>=d: with a>0
+            // the base is smallest at the breakpoint, so a
+            // negative base there is a negative base on a
+            // whole band of device values. The probes below
+            // step over narrow bands (d=0.51, b=-0.54 hid
+            // between probes and linearize() was NaN there),
+            // so check the breakpoint analytically.
+            if kind >= 3 {
+                let d = params[4];
+                if d <= 1.0 && params[1] * d.clamp(0.0, 1.0) + params[2] < -1e-9 {
+                    return None;
+                }
+                // No downward discontinuity at the breakpoint:
+                // probes step over a collapse band just above
+                // d (0.45 -> 0 at d=0.53125 looked monotone at
+                // 1/16 probes). An upward step is still a
+                // non-decreasing curve; a collapse inverts a
+                // band of values.
+                if (0.0..=1.0).contains(&d) {
+                    let (g, a, b, c) = (params[0], params[1], params[2], params[3]);
+                    let (e, f) = if kind == 4 {
+                        (params[5], params[6])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let left = c * d + f;
+                    let right = (a * d + b).max(0.0).powf(g) + e;
+                    if !left.is_finite() || !right.is_finite() || right < left - 0.02 {
+                        return None;
+                    }
+                }
+            }
+            // Probe the curve: type 3/4 evaluate (aX+b)^g
+            // for X>=d with no base check, so b=-0.5, d=0
+            // passed validation and linearize(0) was NaN —
+            // a "converted" image rendered black. The curve
+            // must be finite, non-negative and roughly
+            // non-decreasing across the device range.
+            let trc = Trc::Parametric(kind, params);
+            let probes: Vec<f64> = (0..=16).map(|i| trc.linearize(i as f64 / 16.0)).collect();
+            if probes
+                .iter()
+                .any(|v| !v.is_finite() || *v < -0.01 || *v > 4.0)
+                || probes.windows(2).any(|w| w[1] < w[0] - 0.01)
+            {
+                return None;
+            }
+            Some(trc)
         }
         _ => None,
     }
@@ -961,17 +1127,42 @@ fn is_srgb(profile: &Profile) -> bool {
     // no transform data at all. sRGB primaries with a
     // linear TRC are linear-light, not sRGB, and an A2B0
     // LUT is authoritative over both name and primaries.
-    if profile.lut.is_some() {
+    if profile.lut.is_some() || profile.has_a2b0 {
         return false;
     }
     match (&profile.primaries, &profile.trc) {
         (Some(p), Some(trc)) => {
-            p.iter()
-                .zip(SRGB_PRIMARIES.iter())
-                .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01))
+            // sRGB primaries in a CMYK/GRAY data space do
+            // not make the pixels sRGB.
+            profile.space == *b"RGB "
+                && p.iter()
+                    .zip(SRGB_PRIMARIES.iter())
+                    .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01))
                 && trc.iter().all(trc_is_srgb_like)
         }
-        (None, None) => profile.name.to_ascii_lowercase().contains("srgb"),
+        (None, None) => {
+            // Name-only recognition still requires an RGB
+            // data space (a CMYK/GRAY profile named "sRGB"
+            // is not shown-as-is sRGB) and no negation.
+            // Tokenised name check: "Not  sRGB" (double
+            // space), "Anti-sRGB" and "Fake sRGB" bypassed
+            // the exact-substring negation list.
+            let tokens: Vec<String> = profile
+                .name
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect();
+            profile.space == *b"RGB "
+                && tokens.iter().any(|t| t == "srgb")
+                && !tokens.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "not" | "non" | "anti" | "fake" | "never" | "pseudo" | "like"
+                    )
+                })
+        }
         _ => false,
     }
 }
@@ -989,7 +1180,38 @@ fn profile_applicable(profile: &Profile) -> bool {
 /// Conversion reported is what `apply_color_profile` would do.
 pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
     if data.starts_with(b"qoif") {
-        // QOI colorspace byte: 0 = sRGB, 1 = linear.
+        // QOI colorspace byte: 0 = sRGB, 1 = linear. The
+        // claim needs a QOI header to attach to: magic +
+        // a colorspace byte on a stub (or zero dimensions)
+        // is not a linear image that was converted.
+        if data.len() < 14 + 8 {
+            return None;
+        }
+        let w = u32::from_be_bytes(data[4..8].try_into().ok()?);
+        let h = u32::from_be_bytes(data[8..12].try_into().ok()?);
+        if w == 0 || h == 0 || !matches!(data[12], 3 | 4) {
+            return None;
+        }
+        // The claim needs a stream the decoder could
+        // accept: end marker present and a pixel count
+        // the op stream can produce (RUN yields at most
+        // 62 pixels per body byte). A header stub claiming
+        // gigapixels is not a converted image.
+        if data[data.len() - 8..] != [0, 0, 0, 0, 0, 0, 0, 1] {
+            return None;
+        }
+        let pixels = w as u64 * h as u64;
+        let body = (data.len() - 14 - 8) as u64;
+        if pixels > 100_000_000 || pixels > body.saturating_mul(62) {
+            return None;
+        }
+        // The op stream itself must decode: a truncated
+        // RGB op or a run overrunning the image passed
+        // the plausibility checks and claimed converted.
+        match crate::formats::decode_qoi(data) {
+            Ok(img) if img.width == w && img.height == h => {}
+            _ => return None,
+        }
         return match data.get(13) {
             Some(1) => Some(ColorInfo {
                 name: "QOI linear".into(),
@@ -1534,6 +1756,8 @@ mod tests {
         // QOI linear reported + converted (mid linear -> brighter sRGB).
         let mut qoi = b"qoif".to_vec();
         qoi.extend([0, 0, 0, 1, 0, 0, 0, 1, 3, 1]);
+        qoi.push(0xC0); // RUN of 1 pixel
+        qoi.extend([0, 0, 0, 0, 0, 0, 0, 1]); // end marker
         let info = color_info(&qoi).unwrap();
         assert_eq!(info.conversion, Conversion::ConvertedToSrgb);
         let (out, _) = apply_color_profile(&qoi, Image::new(1, 1, vec![0xFF80_8080]));

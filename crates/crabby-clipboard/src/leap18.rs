@@ -286,6 +286,9 @@ pub enum PatchFindingKind {
     ExecutableModeChange,
     /// More files than the listing cap; totals still exact.
     FileListTruncated,
+    /// Input lines past the scan cap were not parsed;
+    /// totals/findings are partial, never clean.
+    TruncatedScan,
 }
 
 impl PatchFindingKind {
@@ -300,6 +303,7 @@ impl PatchFindingKind {
             PatchFindingKind::NoNewlineMarker => "no-newline-at-eof marker",
             PatchFindingKind::ExecutableModeChange => "executable mode change",
             PatchFindingKind::FileListTruncated => "file list truncated",
+            PatchFindingKind::TruncatedScan => "patch scan truncated at line cap",
         }
     }
 }
@@ -595,7 +599,25 @@ fn patch_report_unchecked(text: &str) -> PatchReport {
         }
     };
 
-    for line in text.lines().take(MAX_LEAP18_LINES) {
+    for (line_no, line) in text.lines().enumerate() {
+        if line_no >= MAX_LEAP18_LINES {
+            // Past the parse cap: flag partial, and still
+            // sniff file headers for traversal/absolute
+            // paths so a hostile tail cannot hide.
+            push_finding(&mut findings, PatchFindingKind::TruncatedScan);
+            if line.starts_with("diff --git ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ ")
+            {
+                if line.split('/').any(|part| part == "..") {
+                    push_finding(&mut findings, PatchFindingKind::TraversalPath);
+                }
+                if line.contains(" /") && !line.contains(" /dev/null") {
+                    push_finding(&mut findings, PatchFindingKind::AbsolutePath);
+                }
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             close_hunk(&mut hunk_expect, &mut hunk_seen, &mut findings);
             close_file(&mut cur, &mut files, &mut findings);

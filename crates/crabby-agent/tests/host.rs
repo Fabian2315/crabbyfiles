@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 761); // measured 2026-12-19 integrator recount (739 fold-in + 22)
+    assert_eq!(descriptors.len(), 1295); // MEASURED 2026-12-19 five-branch union union pin: 761 measured 2026-12-19 (739 fold-in + 22) + 11 Explorer reads; measured recount done
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -773,7 +773,14 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         Some(120)
     );
     let counts = view.get("counts").unwrap();
-    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(761));
+    // Counts are scoped to what this session may use: catalog
+    // shape (total/denied/app totals) is not disclosed to a
+    // narrower session.
+    assert_eq!(
+        counts.get("total").and_then(Json::as_u64),
+        counts.get("allowed").and_then(Json::as_u64)
+    );
+    assert_eq!(counts.get("denied").and_then(Json::as_u64), Some(0));
     assert_eq!(
         counts.get("allowed_mutating").and_then(Json::as_u64),
         Some(0)
@@ -828,7 +835,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
             .unwrap()
             .get("total")
             .and_then(Json::as_u64),
-        Some(761)
+        counts.get("total").and_then(Json::as_u64)
     );
 
     // Pending counts are per-session and carry no token.

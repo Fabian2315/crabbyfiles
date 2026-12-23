@@ -1283,7 +1283,10 @@ fn validate_component(part: &str, entry_name: &str) -> Result<()> {
         || part.ends_with(' ')
         || part
             .chars()
-            .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+            .any(|c| {
+                matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                    || crate::dup_detect::is_hostile_char(c)
+            })
         || is_windows_reserved(part)
     {
         return Err(ArchiveError::UnsafePath(entry_name.to_string()));
@@ -3175,6 +3178,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "emits fixtures for manual extraction with Python zipfile and tarfile"]
+    fn emit_zip_tar_interop_fixtures() {
+        let large: Vec<u8> = (0..=u8::MAX).cycle().take((1 << 20) + 257).collect();
+        let files = [
+            (
+                "nested/fixtures/café-雪.txt",
+                b"Hello from Crabby!\n".as_slice(),
+            ),
+            ("nested/fixtures/empty.txt", b"".as_slice()),
+            ("nested/fixtures/large.bin", large.as_slice()),
+        ];
+        let mut zip = ZipWriter::new();
+        let mut tar = crate::tar::TarWriter::new();
+        for name in ["nested", "nested/fixtures", "nested/fixtures/empty-dir"] {
+            zip.add_dir(name);
+            tar.add_dir(name, 0o755, 0);
+        }
+        for (name, bytes) in files {
+            zip.add_file(name, bytes, true);
+            tar.add_file(name, bytes, 0o644, 0);
+        }
+
+        let dir = tempdir("zip-tar-interop");
+        fs::write(dir.join("interop.zip"), zip.finish()).unwrap();
+        fs::write(dir.join("interop.tar"), tar.finish()).unwrap();
+        println!("ZIP/TAR fixtures: {}", dir.display());
+    }
+
+    #[test]
     fn zip64_forced_write_read_extract() {
         let mut w = ZipWriter::new();
         w.set_force_zip64(true);
@@ -3952,3 +3984,16 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_safe_join_rejects_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            assert!(safe_join(Path::new("/tmp/dest"), &format!("report{c}.txt")).is_err(), "{c:?} accepted");
+        }
+        assert!(safe_join(Path::new("/tmp/dest"), "report.txt").is_ok());
+    }
+}
+
