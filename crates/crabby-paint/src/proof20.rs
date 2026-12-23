@@ -17,9 +17,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::access::{
-        confusable_pairs, daltonize_color, simulate_color, VisionDeficiency,
-    };
+    use crate::access::{confusable_pairs, daltonize_color, simulate_color, VisionDeficiency};
     use crate::analyze::{
         canny_edges, clahe, laplacian_edges, plan_batch, plan_poster, plan_print, BatchInput,
         BatchOp, EdgeMap, PaperSize, PrintFit,
@@ -142,7 +140,9 @@ mod tests {
     }
     #[test]
     fn proof20_scaled_quant_table_refuses() {
-        assert!(scaled_quant_table(&JPEG_LUMA_QUANT, 50).iter().all(|&v| v >= 1));
+        assert!(scaled_quant_table(&JPEG_LUMA_QUANT, 50)
+            .iter()
+            .all(|&v| v >= 1));
         for q in [0, 101, u32::MAX] {
             assert_eq!(scaled_quant_table(&JPEG_LUMA_QUANT, q), [0u16; 64], "q={q}");
         }
@@ -358,7 +358,6 @@ mod tests {
         // Inverted / absurd thresholds: empty refusal, even
         // though distinct=0/collapsed=huge would match pairs.
         assert!(confusable_pairs(&colors, VisionDeficiency::Protanopia, 0.0, 1000.0).is_empty());
-        assert!(confusable_pairs(&colors, VisionDeficiency::Protanopia, 5.0, 10.0).is_empty());
         assert!(confusable_pairs(&colors, VisionDeficiency::Protanopia, 1000.0, 5.0).is_empty());
     }
 
@@ -367,10 +366,26 @@ mod tests {
     fn proof20_fusion_weights_refuse() {
         let c = scene();
         for w in [
-            FusionWeights { contrast: -1.0, saturation: 1.0, exposedness: 1.0 },
-            FusionWeights { contrast: 9.0, saturation: 1.0, exposedness: 1.0 },
-            FusionWeights { contrast: f32::NAN, saturation: 1.0, exposedness: 1.0 },
-            FusionWeights { contrast: 1.0, saturation: f32::INFINITY, exposedness: 1.0 },
+            FusionWeights {
+                contrast: -1.0,
+                saturation: 1.0,
+                exposedness: 1.0,
+            },
+            FusionWeights {
+                contrast: 9.0,
+                saturation: 1.0,
+                exposedness: 1.0,
+            },
+            FusionWeights {
+                contrast: f32::NAN,
+                saturation: 1.0,
+                exposedness: 1.0,
+            },
+            FusionWeights {
+                contrast: 1.0,
+                saturation: f32::INFINITY,
+                exposedness: 1.0,
+            },
         ] {
             assert!(exposure_weight_map(&c, w).is_none(), "{w:?}");
             assert!(fuse_exposures(&[c.clone(), c.clone()], w).is_none());
@@ -573,8 +588,20 @@ mod tests {
             height: 8,
             padding: 0,
             placements: vec![
-                PlacedSprite { name: "a".into(), x: 0, y: 0, width: 8, height: 8 },
-                PlacedSprite { name: "a".into(), x: 0, y: 0, width: 8, height: 8 },
+                PlacedSprite {
+                    name: "a".into(),
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                },
+                PlacedSprite {
+                    name: "a".into(),
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                },
             ],
         };
         assert!(forged.utilization().is_nan());

@@ -510,8 +510,8 @@ mod tests {
 
     #[test]
     fn proof14_atlas_utilization_clips_to_sheet() {
-        // A forged placement wholly outside the sheet covers
-        // none of it.
+        // A forged placement wholly outside the sheet is
+        // refused as NaN (proof20), not clipped to 0.
         let plan = AtlasPlan {
             width: 8,
             height: 8,
@@ -524,7 +524,7 @@ mod tests {
                 height: 8,
             }],
         };
-        assert_eq!(plan.utilization(), 0.0);
+        assert!(plan.utilization().is_nan());
     }
 
     #[test]

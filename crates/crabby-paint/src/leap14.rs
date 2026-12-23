@@ -931,9 +931,15 @@ pub const ZIGZAG: [usize; 64] = [
 ];
 
 /// Scale a base quantisation table by JPEG quality
-/// (`1..=100`, clamped; the usual libjpeg scaling law).
+/// (`1..=100`; the usual libjpeg scaling law). An
+/// out-of-range quality or a base entry outside `1..=255`
+/// yields the all-zero refusal table (no producer table
+/// contains 0), never a clamped quality (proof20).
 pub fn scaled_quant_table(base: &[u16; 64], quality: u32) -> [u16; 64] {
-    let q = quality.clamp(1, 100);
+    if !(1..=100).contains(&quality) || base.iter().any(|&b| !(1..=255).contains(&b)) {
+        return [0u16; 64];
+    }
+    let q = quality;
     let scale = if q < 50 { 5000 / q } else { 200 - q * 2 };
     let mut out = [1u16; 64];
     for (o, &b) in out.iter_mut().zip(base.iter()) {
