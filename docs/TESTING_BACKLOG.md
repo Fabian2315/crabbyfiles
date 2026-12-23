@@ -54,6 +54,29 @@ app, the testing still owed before the app can be called done.
       lane-5 tests cover the decision matrix, hint
       consumption/refusal, persistence/merge, CLI/agent/GUI
       toggles, and headless Light/Dark/Glass Apps renders.
+## Notifications sound engine owed (2026-12-22, chief lane 5)
+- [x] Sound engine honouring the recorded `SoundDecision`
+      landed (`src/sound.rs`): theme `sound-name` lookup
+      (strict grammar, root containment, size cap), pure-Rust
+      synthesised chime fallback, one allowlisted OS player
+      (Linux paplay/pw-cat/aplay, macOS afplay, Windows
+      fixed-script SoundPlayer), burst coalescing, GUI +
+      `--serve-dbus` + `--post` wiring, `--sound-test`
+      audition, `--no-sound`/env kill switch, D-Bus `sound`
+      capability only when a player exists. Offline tests
+      cover chime bounds, hostile names/theme escapes, plan
+      matrix per OS, silent/disabled/coalesce/no-player/
+      failure outcomes, D-Bus capability gating + Notify
+      playback, and CLI parsing.
+- [ ] Real-hardware playback proof: audible chime + theme
+      sound on a PipeWire/ALSA Linux desktop, macOS
+      (`afplay`), and Windows (SoundPlayer temp wav);
+      confirm sound-off apps, focus/quiet silencing, and
+      `suppress-sound` senders stay silent while allowed
+      banners sound once, and a flooding sender coalesces.
+- [ ] Volume / output-device selection for notification
+      sound (engine currently uses the player default sink
+      at a fixed amplitude cap).
 - [ ] Screen-reader announcement of the Apps Sound toggle
       and the details-dialog sound row (Orca/UIA/VoiceOver).
 ## Browser extension context-menu/command model owed (2026-12-22, chief lane 2)

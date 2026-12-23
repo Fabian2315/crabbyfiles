@@ -191,7 +191,7 @@ pub struct NewNotification {
     pub suppress_sound: bool,
     /// freedesktop `sound-name` hint: requested theme sound
     /// name (bounded/sanitised at post). Recorded with the
-    /// sound decision; no sound engine plays it yet.
+    /// sound decision; the sound engine honours it at the post site.
     pub sound_name: Option<String>,
 }
 
@@ -282,11 +282,12 @@ pub struct Notification {
     pub sound: SoundDecision,
 }
 
-/// What the center decided about sound for one post. There
-/// is no sound engine yet, so `Play` means "this post was
-/// allowed to make sound and a future engine / OS bridge
-/// should honour that", not that anything was heard. The UI
-/// and docs say so; nothing claims playback.
+/// What the center decided about sound for one post. `Play`
+/// means this post was allowed to make sound; the sound
+/// engine (`crate::sound`) honours the decision at the post
+/// site and reports its own outcome (played / coalesced /
+/// no player), so the decision label itself never claims
+/// anything was heard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoundDecision {
     /// Bannered, per-app sound on, sender did not suppress.
@@ -305,11 +306,9 @@ impl SoundDecision {
     pub fn label(&self) -> String {
         match self {
             SoundDecision::Play(Some(name)) => {
-                format!("Sound allowed ({name}); no sound engine yet, nothing played")
+                format!("Sound allowed ({name})")
             }
-            SoundDecision::Play(None) => {
-                "Sound allowed; no sound engine yet, nothing played".into()
-            }
+            SoundDecision::Play(None) => "Sound allowed".into(),
             SoundDecision::Silent(why) => format!("No sound ({why})"),
         }
     }
@@ -2066,7 +2065,7 @@ mod tests {
             SoundDecision::Play(Some("message-new-instant".into()))
         );
         assert_eq!(c.get(out.id.unwrap()).unwrap().sound, out.sound);
-        assert!(out.sound.label().contains("nothing played"));
+        assert_eq!(out.sound.label(), "Sound allowed (message-new-instant)");
         // Sender suppress-sound silences even a critical.
         let out = c
             .post(

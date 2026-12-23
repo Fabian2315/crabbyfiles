@@ -360,7 +360,14 @@ error.
   (reachable headlessly via `--serve-dbus` stdin commands),
   but the GUI center is not connected to the bus, so a GUI
   click does not reach the posting app.
-- No sound engine, so no per-app sound settings yet.
+- Sound: per-app settings + recorded decisions are played
+  by the sound engine (`src/sound.rs`: theme sound or
+  synthesised chime via one allowlisted OS player, burst
+  coalescing, `--sound-test` audition, `--no-sound` /
+  `CRABBY_NOTIFICATIONS_SOUND=off` kill switch; D-Bus
+  `sound` capability only when a player exists). No player
+  on the host means an honest no-sound outcome; real
+  Windows/macOS/PipeWire-desktop proof is still owed.
 - Quiet-hours/schedules use a DST-aware local clock
   (`crates/crabby-notifications/src/tz.rs`, pure-Rust TZif
   v1-v4 + POSIX footer rules): `--tz NAME` (host zoneinfo,
@@ -418,7 +425,7 @@ error.
   atomic 0600 unique-temp; corrupt stores are never clobbered.
 - Chrome i18n En/Fr/De/Es (`--locale`), content untranslated;
   semantic a11y tree (`--dump-a11y`, `inbox_tree`).
-- Still owed: GUI-to-bus action callbacks, sound,
+- Still owed: GUI-to-bus action callbacks,
   Windows/macOS transport, real AT bridge, shell tray reading
   unread from this center instead of its own list, and
   recorded live session-bus evidence (see honest limits).

@@ -25,10 +25,12 @@
 //! headlessly via the digest daemon / one-shot tick
 //! (`digest_daemon`; automatic delivery defers under focus,
 //! per-app opt-out on the permission row). Per-app sound
-//! preferences exist and gate a recorded sound decision at
-//! post time (freedesktop `suppress-sound`/`sound-name`
-//! honoured), but there is no sound engine yet, so nothing
-//! is actually played.
+//! preferences gate a recorded sound decision at post time
+//! (freedesktop `suppress-sound`/`sound-name` honoured), and
+//! the sound engine (`sound`) plays it: a theme sound when
+//! the sender named a resolvable one, else a synthesised
+//! chime, through one allowlisted OS player (no player on
+//! the host is an honest no-sound outcome).
 
 pub mod a11y;
 pub mod agent;
@@ -42,6 +44,7 @@ pub mod persist;
 pub mod platform_bridge;
 pub mod post;
 pub mod schedule;
+pub mod sound;
 pub mod tz;
 pub use crabby_suite_ui::png;
 
@@ -87,6 +90,13 @@ pub use post::{
 pub use schedule::{
     days_label, days_tag, discover_offset_min, parse_days, parse_env_offset_secs,
     parse_offset_hhmm, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+};
+pub use sound::{
+    chime_pcm, chime_wav, find_in_path, find_theme_sound, host_os, now_ms, plan_playback,
+    sound_enabled_for_env_value, sound_enabled_from_env, theme_sound_roots, valid_sound_name,
+    OsRunner, PlayPlan, SoundEngine, SoundOs, SoundOutcome, SoundRunner, CRITICAL_MIN_INTERVAL_MS,
+    MAX_SOUND_NAME_CHARS, MAX_THEME_SOUND_BYTES, MIN_INTERVAL_MS, PLAYER_TIMEOUT_MS,
+    SAMPLE_RATE as SOUND_SAMPLE_RATE, WINDOWS_PLAY_SCRIPT,
 };
 pub use tz::{
     discover_local_clock, discover_local_zone, format_utc_offset, load_zone_named, parse_posix_tz,

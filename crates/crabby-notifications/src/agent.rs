@@ -566,7 +566,8 @@ impl AgentApi {
     /// `banners`, `allow_in_focus`, `keep_history`, `digest`,
     /// `sound` (turning `digest` off also drops the app's
     /// queued digest entries; `sound` gates future posts'
-    /// recorded sound decision, nothing is played yet).
+    /// recorded sound decision, which the sound engine
+    /// plays at the post site).
     pub fn set_app_permission(
         &mut self,
         app_id: &str,

@@ -18,10 +18,13 @@
 //!   GNOME/KDE/mako daemon keeps the name and we report that
 //!   instead of stealing notifications from the user's desktop.
 //! - Icons/image-data hints are accepted and ignored; capabilities
-//!   do not advertise `icon-static`/`body-markup`/sound.
-//!   `suppress-sound`/`sound-name` hints are consumed into
-//!   the recorded per-app sound decision, but with no sound
-//!   engine the `sound` capability is still not advertised.
+//!   do not advertise `icon-static`/`body-markup`.
+//!   `suppress-sound`/`sound-name` hints feed the recorded
+//!   per-app sound decision, which the sound engine
+//!   (`crate::sound`) plays when one is attached
+//!   (`--serve-dbus` attaches it unless `--no-sound`); the
+//!   `sound` capability is advertised only then, and only
+//!   when an allowlisted player exists on the host.
 //! - A suppressed notification (per-app permission) returns id 0;
 //!   there is no live notification to close or invoke.
 //! - `resident` notifications stay live after a non-default action
@@ -442,6 +445,11 @@ pub struct NotificationServer {
     /// Human log lines (Notify/close/action) for the headless
     /// `--serve-dbus` CLI; drained by the caller.
     pub event_log: Vec<String>,
+    /// Sound engine honouring each post's recorded decision.
+    /// `None` (the default) plays nothing and does not
+    /// advertise the `sound` capability; `--serve-dbus`
+    /// attaches one unless `--no-sound`.
+    sound: Option<crate::sound::SoundEngine>,
 }
 
 impl Default for NotificationServer {
@@ -453,6 +461,7 @@ impl Default for NotificationServer {
             owners: HashMap::new(),
             credentials: HashMap::new(),
             event_log: Vec::new(),
+            sound: None,
         }
     }
 }
@@ -463,6 +472,21 @@ impl NotificationServer {
             center,
             ..Default::default()
         }
+    }
+
+    /// Attach the sound engine that plays each Notify post's
+    /// recorded sound decision (theme sound or chime).
+    pub fn with_sound(mut self, sound: crate::sound::SoundEngine) -> Self {
+        self.sound = Some(sound);
+        self
+    }
+
+    /// Whether the `sound` capability claim is honest here.
+    pub fn sound_capability(&self) -> bool {
+        self.sound
+            .as_ref()
+            .map(|engine| engine.capability_honest())
+            .unwrap_or(false)
     }
 
     pub fn drain_signals(&mut self) -> Vec<OutgoingSignal> {
@@ -777,8 +801,8 @@ impl NotificationServer {
         // Actually honor it: live only, never store/history.
         new.transient = transient;
         let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
-        // Sound hints are consumed into the recorded sound
-        // decision (no engine plays anything yet): the
+        // Sound hints feed the recorded sound decision,
+        // which the attached sound engine plays below: the
         // sender may ask for silence or name a theme sound,
         // the per-app setting and focus still win.
         new.suppress_sound = matches!(hint(hints, "suppress-sound"), Some(Value::Bool(true)));
@@ -795,8 +819,16 @@ impl NotificationServer {
                 new.replaces_id = None;
             }
         }
+        let urgency = new.urgency;
         match self.center.post(new, now_unix) {
             Ok(outcome) => {
+                // Honour the recorded sound decision. Silent
+                // decisions (per-app off, focus, suppress-sound)
+                // never reach a player; bursts coalesce in the
+                // engine. Outcome is logged counts/label only.
+                let sound_outcome = self.sound.as_mut().map(|engine| {
+                    engine.play_decision(&outcome.sound, urgency, crate::sound::now_ms())
+                });
                 let id = outcome.id.unwrap_or(0);
                 if id != 0 {
                     if let Some(item) = self.center.get(id) {
@@ -838,6 +870,9 @@ impl NotificationServer {
                         identity.label(),
                         if transient { " transient" } else { "" }
                     ));
+                    if let Some(sound_outcome) = &sound_outcome {
+                        self.push_log(format!("sound id={id} {}", sound_outcome.label()));
+                    }
                 } else {
                     self.push_log("notify suppressed".to_string());
                 }
@@ -940,7 +975,7 @@ impl NotificationServer {
             (DBUS_INTERFACE, "GetCapabilities") if args.is_empty() => {
                 Reply::Return(vec![Value::array(
                     "s",
-                    dbus_capabilities()
+                    dbus_capabilities(self.sound_capability())
                         .into_iter()
                         .map(|c| Value::String(c.to_string()))
                         .collect(),
@@ -1509,6 +1544,73 @@ mod tests {
             );
         }
         assert_eq!(server.center.items().len(), 1);
+    }
+
+    #[test]
+    fn sound_engine_plays_notify_and_gates_capability() {
+        use crate::sound::{PlayPlan, SoundEngine, SoundOs, SoundRunner};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CountingRunner(Arc<Mutex<Vec<PlayPlan>>>);
+        impl SoundRunner for CountingRunner {
+            fn start(&mut self, plan: PlayPlan) -> Result<String, String> {
+                let via = plan.via.clone();
+                self.0.lock().unwrap().push(plan);
+                Ok(via)
+            }
+        }
+
+        let caps_of = |server: &mut NotificationServer| -> Vec<String> {
+            match server.handle_message(&call("GetCapabilities", vec![]), 0) {
+                Reply::Return(values) => match &values[0] {
+                    Value::Array { items, .. } => items
+                        .iter()
+                        .filter_map(as_str)
+                        .map(|c| c.to_string())
+                        .collect(),
+                    other => panic!("capabilities not an array: {other:?}"),
+                },
+                other => panic!("unexpected reply {other:?}"),
+            }
+        };
+
+        // No engine attached: no sound capability claim.
+        let mut server = NotificationServer::default();
+        assert!(!caps_of(&mut server).contains(&"sound".to_string()));
+
+        let runner = CountingRunner::default();
+        let plans = runner.0.clone();
+        let engine = SoundEngine::with_parts(
+            true,
+            SoundOs::Linux,
+            Vec::new(),
+            Box::new(|p| p == "paplay"),
+            Box::new(runner),
+        );
+        let mut server = NotificationServer::default().with_sound(engine);
+        assert!(caps_of(&mut server).contains(&"sound".to_string()));
+
+        // A normal Notify plays the chime through paplay.
+        let reply = server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1000);
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        assert_eq!(plans.lock().unwrap().len(), 1);
+        assert_eq!(plans.lock().unwrap()[0].program, "paplay");
+        assert!(server
+            .event_log
+            .iter()
+            .any(|l| l.contains("sound played (chime via paplay)")));
+
+        // suppress-sound never reaches the player.
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(vec![], vec![hint_pair("suppress-sound", Value::Bool(true))]),
+            ),
+            1001,
+        );
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        assert_eq!(plans.lock().unwrap().len(), 1);
     }
 
     #[test]

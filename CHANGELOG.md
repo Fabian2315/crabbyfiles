@@ -111,6 +111,34 @@ version (currently 0.2.0, pre-release; packaging prep on
   Honest limits: `HYPGEOM.DIST` cumulative refuses past
   a bounded term count, Excel/LibreOffice recalculation
   unverified, no GUI function-picker entry.
+### Notifications: sound engine plays the recorded decision (2026-12-22)
+- **Notification sound is real** (AI-assisted, Roshan-directed;
+  chief lane 5), closing the documented "no sound engine yet"
+  gap left by the per-app sound settings bundle. New
+  `crates/crabby-notifications/src/sound.rs` honours the
+  recorded `SoundDecision` at every post site (GUI test post,
+  `--serve-dbus` Notify, one-shot `--post`): a freedesktop
+  theme sound when the sender named a resolvable one (strict
+  name grammar, theme-root containment incl. symlink-escape
+  refusal, 2 MiB cap; unresolvable names fall back to the
+  chime, never an arbitrary path), else a pure-Rust
+  synthesised chime (one/two/three tones by urgency,
+  amplitude-capped, click-free). Playback spawns one
+  allowlisted OS player with fixed argv and no shell — Linux
+  `paplay`/`pw-cat`/`aplay`, macOS `afplay`, Windows
+  fixed-script SoundPlayer with the path via environment —
+  coalesces bursts (900ms, 300ms critical), reaps/kills
+  wedged players, and reports honest outcomes (played via X /
+  coalesced / silent / disabled / no player / failed).
+  `--sound-test low|normal|critical [--sound-name NAME]`
+  auditions; `--no-sound` / `CRABBY_NOTIFICATIONS_SOUND=off`
+  disables per process; demo/render never play; the D-Bus
+  `sound` capability is advertised only when the engine is
+  enabled and a player exists. Honest limits: no player on
+  the host means no sound (labelled), theme files are handed
+  to the player undecoded, no volume/device selection yet,
+  and real Windows/macOS/PipeWire-desktop playback proof is
+  still owed (docs/TESTING_BACKLOG.md).
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
