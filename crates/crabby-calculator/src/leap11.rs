@@ -194,10 +194,8 @@ fn solve_dense(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
 }
 
 fn dot(a: &[f64], b: &[f64]) -> Option<f64> {
-    if a.len() != b.len() {
-        return None;
-    }
-    fin(a.iter().zip(b).map(|(x, y)| x * y).sum())
+    let (mantissa, exponent) = scaled_dot(a, b)?;
+    fin(scale_pow2(mantissa, exponent))
 }
 
 fn norm2(v: &[f64]) -> Option<f64> {
@@ -211,26 +209,6 @@ fn norm2(v: &[f64]) -> Option<f64> {
         return Some(0.0);
     }
     fin(m * v.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt())
-}
-
-/// Split a positive finite value into `(mantissa, exponent)`
-/// with `value = mantissa * 2^exponent` and the mantissa in
-/// `[0.5, 1)`, exactly (bit manipulation, subnormals first
-/// scaled into the normal range). Zero maps to `(0, 0)`.
-fn frexp(v: f64) -> (f64, i32) {
-    if v == 0.0 {
-        return (0.0, 0);
-    }
-    let mut v = v;
-    let mut adjust = 0i32;
-    if v < f64::MIN_POSITIVE {
-        v *= 2f64.powi(64);
-        adjust = -64;
-    }
-    let bits = v.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1022 + adjust;
-    let mantissa = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1022u64 << 52));
-    (mantissa, exponent)
 }
 
 /// Multiply by `2^e` in chunks, so exponents outside the
@@ -256,32 +234,43 @@ fn scale_pow2(v: f64, e: i32) -> f64 {
 /// `[0.5, 1)` (or zero): the value itself may underflow or
 /// overflow f64 (a residual of 1e-200 squares to 0), but
 /// ratios of such dots — CG's α and β — are representable.
+/// Terms are summed in BigFloat at spread-derived precision,
+/// largest first: dividing each side by its max (the old
+/// form) flushed disparate terms, so
+/// `[1e308, 1e-308] · [1e-308, 1e308]` read 0, not 2
+/// (proof21), poisoning matvec/residual/CG alike.
 fn scaled_dot(a: &[f64], b: &[f64]) -> Option<(f64, i32)> {
     if a.len() != b.len() {
         return None;
     }
-    let ma = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    let mb = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    if !ma.is_finite() || !mb.is_finite() {
+    if a.iter().chain(b).any(|v| !v.is_finite()) {
         return None;
     }
-    if ma == 0.0 || mb == 0.0 {
+    let mut terms: Vec<(i64, f64, f64)> = a
+        .iter()
+        .zip(b)
+        .filter(|(x, y)| **x != 0.0 && **y != 0.0)
+        .map(|(x, y)| {
+            (
+                crate::numeric::ScaledFloat::from_f64(*x).exponent()
+                    + crate::numeric::ScaledFloat::from_f64(*y).exponent(),
+                *x,
+                *y,
+            )
+        })
+        .collect();
+    if terms.is_empty() {
         return Some((0.0, 0));
     }
-    let s: f64 = a.iter().zip(b).map(|(x, y)| (x / ma) * (y / mb)).sum();
-    if s == 0.0 {
-        return Some((0.0, 0));
+    terms.sort_by(|u, v| v.0.cmp(&u.0));
+    let spread = terms.first().unwrap().0 - terms.last().unwrap().0;
+    let prec = (spread + 192).clamp(192, 2048) as usize;
+    use crate::leap14::BigFloat;
+    let mut sum = BigFloat::zero(prec)?;
+    for (_, x, y) in &terms {
+        sum = sum.add(&BigFloat::from_f64(*x, prec)?.mul(&BigFloat::from_f64(*y, prec)?)?)?;
     }
-    let (fa, ea) = frexp(ma);
-    let (fb, eb) = frexp(mb);
-    let (fs, es) = frexp(s.abs());
-    let mut mantissa = fa * fb * fs;
-    let mut exponent = ea + eb + es;
-    while mantissa < 0.5 {
-        mantissa *= 2.0;
-        exponent -= 1;
-    }
-    Some((s.signum() * mantissa, exponent))
+    Some(sum.frexp_pair())
 }
 
 /// Ratio of two `scaled_dot` values, refused when the ratio
@@ -297,6 +286,19 @@ fn scaled_ratio(num: (f64, i32), den: (f64, i32)) -> Option<f64> {
     // quotient is within a factor of two of 1 and only the
     // exponent difference can overflow the result.
     fin(scale_pow2(num.0 / den.0, num.1 - den.1))
+}
+
+/// Dot product of scaled vectors, largest terms first.
+fn dot_scaled_sf(
+    a: &[crate::numeric::ScaledFloat],
+    b: &[crate::numeric::ScaledFloat],
+) -> crate::numeric::ScaledFloat {
+    let mut terms: Vec<crate::numeric::ScaledFloat> =
+        a.iter().zip(b).map(|(x, y)| x.mul(*y)).collect();
+    terms.sort_by(|u, v| v.exponent().cmp(&u.exponent()));
+    terms
+        .into_iter()
+        .fold(crate::numeric::ScaledFloat::zero(), |acc, t| acc.add(t))
 }
 
 // ---------------------------------------------------------------------
@@ -1647,11 +1649,13 @@ pub fn rayleigh_quotient(a: &[Vec<f64>], x: &[f64]) -> Option<f64> {
         return None;
     }
     let ax = matvec(a, x)?;
-    let denom = dot(x, x)?;
-    if denom == 0.0 {
+    // Ratio of scaled dots: x^T x overflowed for
+    // x = [1e200, 1e-200] although the quotient is 1e-200.
+    let denom = scaled_dot(x, x)?;
+    if denom.0 == 0.0 {
         return None;
     }
-    fin(dot(x, &ax)? / denom)
+    scaled_ratio(scaled_dot(x, &ax)?, denom)
 }
 
 /// Strict diagonal dominance by rows (a sufficient condition
@@ -1751,15 +1755,23 @@ fn stationary_solve(
     for iter in 1..=max_iter {
         let old = x.clone();
         for i in 0..n {
-            let mut s = b[i];
+            // Scaled sum: a[i][j] * x[j] overflowed for
+            // cancelling huge terms although the target is
+            // ordinary (proof21).
+            use crate::numeric::ScaledFloat;
+            let mut s = ScaledFloat::from_f64(b[i]);
             for j in 0..n {
                 if j != i {
                     // Gauss–Seidel uses the freshest values;
                     // Jacobi uses only the previous sweep.
-                    s -= a[i][j] * if gauss_seidel { x[j] } else { old[j] };
+                    s = s.sub(ScaledFloat::from_f64(a[i][j]).mul_f64(if gauss_seidel {
+                        x[j]
+                    } else {
+                        old[j]
+                    }));
                 }
             }
-            let target = fin(s / a[i][i])?;
+            let target = s.div_f64(a[i][i]).to_f64()?;
             x[i] = fin(old[i] + omega * (target - old[i]))?;
         }
         let r = residual_norm(a, &x, b)?;
@@ -1810,54 +1822,93 @@ pub fn sor_solve(
 /// Conjugate-gradient solve for symmetric positive definite
 /// A (checked). Exact in ≤ n steps in exact arithmetic;
 /// refuses on non-SPD input or non-convergence.
+///
+/// The iteration runs in scaled arithmetic on the original
+/// system (proof21): diag(1e308, 1e-308) refused although
+/// x = [1, 1], because the first matvec overflowed f64, and
+/// symmetric equilibration instead made the iterate itself
+/// cancel ~660 bits on [[2e200, 1], [1, 2e-200]]. Scaled
+/// x/r/p with scaled alpha/beta has neither problem.
+/// Convergence is judged on the recursive residual against
+/// `tol` (the true residual of a disparate system cannot go
+/// below rounding in its large rows although x is exact);
+/// the reported `residual` field is the true residual.
 pub fn conjugate_gradient_solve(
     a: &[Vec<f64>],
     b: &[f64],
     tol: f64,
     max_iter: usize,
 ) -> Option<IterSolution> {
+    use crate::numeric::ScaledFloat;
     let n = check_system(a, b, tol, max_iter)?;
-    if !is_spd(a)? {
+    if (0..n).any(|i| a[i][i] <= 0.0) {
         return None;
     }
-    let mut x = vec![0.0; n];
-    let mut r: Vec<f64> = b.to_vec();
-    let mut p: Vec<f64> = b.to_vec();
-    // Convergence is judged on the scaled norm and α/β are
-    // ratios of exponent-scaled dots: dot(r, r) underflowed
-    // to 0 for ||b|| = 1e-200, reporting x = 0 converged
-    // with residual 0 although tol was 1e-300.
-    let mut rs = scaled_dot(&r, &r)?;
-    if norm2(&r)? <= tol {
+    // SPD check on the symmetrically equilibrated matrix
+    // (congruence preserves definiteness; Cholesky on the
+    // raw matrix over/underflows at disparate scales).
+    let shifts: Vec<i64> = (0..n)
+        .map(|i| -ScaledFloat::from_f64(a[i][i]).exponent() / 2)
+        .collect();
+    let a_eq: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    ScaledFloat::from_f64(a[i][j])
+                        .shifted(shifts[i] + shifts[j])
+                        .to_f64()
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        })
+        .collect();
+    if !is_spd(&a_eq)? {
+        return None;
+    }
+    if norm2(b)? <= tol {
         return Some(IterSolution {
-            x,
+            x: vec![0.0; n],
             iterations: 0,
-            residual: norm2(&r)?,
+            residual: norm2(b)?,
         });
     }
+    let tol_sq = ScaledFloat::from_f64(tol).mul_f64(tol);
+    let mut x = vec![ScaledFloat::zero(); n];
+    let mut r: Vec<ScaledFloat> = b.iter().map(|v| ScaledFloat::from_f64(*v)).collect();
+    let mut p = r.clone();
+    let mut rs = dot_scaled_sf(&r, &r);
     for iter in 1..=max_iter {
-        let ap = matvec(a, &p)?;
-        let pap = scaled_dot(&p, &ap)?;
-        if pap.0 <= 0.0 {
+        // Ap in scaled arithmetic (row dots via BigFloat).
+        let mut ap = Vec::with_capacity(n);
+        for row in a {
+            let row_sf: Vec<ScaledFloat> = row.iter().map(|v| ScaledFloat::from_f64(*v)).collect();
+            ap.push(dot_scaled_sf(&row_sf, &p));
+        }
+        let pap = dot_scaled_sf(&p, &ap);
+        if pap.is_zero() || pap.is_negative() || !pap.is_finite() {
             return None;
         }
-        let alpha = scaled_ratio(rs, pap)?;
+        let alpha = rs.div(pap);
         for i in 0..n {
-            x[i] = fin(x[i] + alpha * p[i])?;
-            r[i] = fin(r[i] - alpha * ap[i])?;
+            x[i] = x[i].add(alpha.mul(p[i]));
+            r[i] = r[i].sub(alpha.mul(ap[i]));
         }
-        let rs_new = scaled_dot(&r, &r)?;
-        if norm2(&r)? <= tol {
-            let residual = residual_norm(a, &x, b)?;
+        let rs_new = dot_scaled_sf(&r, &r);
+        if rs_new.cmp_abs(tol_sq) != std::cmp::Ordering::Greater {
+            let x_f64: Vec<f64> = x.iter().map(|v| v.to_f64()).collect::<Option<Vec<f64>>>()?;
+            let residual = residual_norm(a, &x_f64, b).unwrap_or(f64::INFINITY);
             return Some(IterSolution {
-                x,
+                x: x_f64,
                 iterations: iter,
                 residual,
             });
         }
-        let beta = scaled_ratio(rs_new, rs)?;
+        if rs_new.is_zero() {
+            return None;
+        }
+        let beta = rs_new.div(rs);
         for i in 0..n {
-            p[i] = fin(r[i] + beta * p[i])?;
+            p[i] = r[i].add(beta.mul(p[i]));
         }
         rs = rs_new;
     }
@@ -2170,11 +2221,16 @@ impl CsrMatrix {
         }
         let mut out = Vec::with_capacity(self.rows);
         for i in 0..self.rows {
-            let mut s = 0.0;
-            for k in self.row_ptr[i]..self.row_ptr[i + 1] {
-                s += self.values[k] * x[self.col_idx[k]];
-            }
-            out.push(fin(s)?);
+            // Scaled dot, as in the dense matvec: raw products
+            // overflowed/flushed for disparate terms (proof21).
+            let row_vals: Vec<f64> = (self.row_ptr[i]..self.row_ptr[i + 1])
+                .map(|k| self.values[k])
+                .collect();
+            let row_x: Vec<f64> = (self.row_ptr[i]..self.row_ptr[i + 1])
+                .map(|k| x[self.col_idx[k]])
+                .collect();
+            let (mantissa, exponent) = scaled_dot(&row_vals, &row_x)?;
+            out.push(fin(scale_pow2(mantissa, exponent))?);
         }
         Some(out)
     }
@@ -2238,14 +2294,18 @@ impl CsrMatrix {
 
 /// Conjugate gradient on a CSR matrix (SPD assumed; the
 /// pᵀAp > 0 check refuses indefinite breakdown, and the
-/// residual is verified before returning).
+/// residual is verified before returning). Scaled-arithmetic
+/// iteration like the dense CG (proof21); convergence judged
+/// on the recursive residual, reported residual is the true
+/// one.
 pub fn csr_conjugate_gradient(
     a: &CsrMatrix,
     b: &[f64],
     tol: f64,
     max_iter: usize,
 ) -> Option<IterSolution> {
-    if a.rows != a.cols || b.len() != a.rows || b.iter().any(|v| !v.is_finite()) {
+    use crate::numeric::ScaledFloat;
+    if !a.is_valid() || a.rows != a.cols || b.len() != a.rows || b.iter().any(|v| !v.is_finite()) {
         return None;
     }
     if !tol.is_finite() || tol <= 0.0 || max_iter == 0 || max_iter > MAX_ITER_SOLVER_ITERATIONS {
@@ -2255,44 +2315,64 @@ pub fn csr_conjugate_gradient(
         return None;
     }
     let n = a.rows;
-    let mut x = vec![0.0; n];
-    let mut r: Vec<f64> = b.to_vec();
-    let mut p: Vec<f64> = b.to_vec();
-    // Scaled dots/norm like conjugate_gradient_solve:
-    // dot(r, r) underflowed to 0 for ||b|| = 1e-200,
-    // reporting x = 0 converged with residual 0.
-    let mut rs = scaled_dot(&r, &r)?;
-    if norm2(&r)? <= tol {
+    let diag = a.diagonal()?;
+    if diag.iter().any(|d| *d <= 0.0) {
+        return None;
+    }
+    if norm2(b)? <= tol {
         return Some(IterSolution {
-            x,
+            x: vec![0.0; n],
             iterations: 0,
-            residual: norm2(&r)?,
+            residual: norm2(b)?,
         });
     }
+    let tol_sq = ScaledFloat::from_f64(tol).mul_f64(tol);
+    let mut x = vec![ScaledFloat::zero(); n];
+    let mut r: Vec<ScaledFloat> = b.iter().map(|v| ScaledFloat::from_f64(*v)).collect();
+    let mut p = r.clone();
+    let mut rs = dot_scaled_sf(&r, &r);
     for iter in 1..=max_iter {
-        let ap = a.matvec(&p)?;
-        let pap = scaled_dot(&p, &ap)?;
-        if pap.0 <= 0.0 {
+        let mut ap = vec![ScaledFloat::zero(); n];
+        for i in 0..n {
+            let mut terms: Vec<ScaledFloat> = (a.row_ptr[i]..a.row_ptr[i + 1])
+                .map(|k| ScaledFloat::from_f64(a.values[k]).mul(p[a.col_idx[k]]))
+                .collect();
+            terms.sort_by(|u, v| v.exponent().cmp(&u.exponent()));
+            ap[i] = terms
+                .into_iter()
+                .fold(ScaledFloat::zero(), |acc, t| acc.add(t));
+        }
+        let pap = dot_scaled_sf(&p, &ap);
+        if pap.is_zero() || pap.is_negative() || !pap.is_finite() {
             return None;
         }
-        let alpha = scaled_ratio(rs, pap)?;
+        let alpha = rs.div(pap);
         for i in 0..n {
-            x[i] = fin(x[i] + alpha * p[i])?;
-            r[i] = fin(r[i] - alpha * ap[i])?;
+            x[i] = x[i].add(alpha.mul(p[i]));
+            r[i] = r[i].sub(alpha.mul(ap[i]));
         }
-        let rs_new = scaled_dot(&r, &r)?;
-        if norm2(&r)? <= tol {
-            let ax = a.matvec(&x)?;
-            let res: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
+        let rs_new = dot_scaled_sf(&r, &r);
+        if rs_new.cmp_abs(tol_sq) != std::cmp::Ordering::Greater {
+            let x_f64: Vec<f64> = x.iter().map(|v| v.to_f64()).collect::<Option<Vec<f64>>>()?;
+            let residual = a
+                .matvec(&x_f64)
+                .and_then(|ax| {
+                    let res: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
+                    norm2(&res)
+                })
+                .unwrap_or(f64::INFINITY);
             return Some(IterSolution {
-                x,
+                x: x_f64,
                 iterations: iter,
-                residual: norm2(&res)?,
+                residual,
             });
         }
-        let beta = scaled_ratio(rs_new, rs)?;
+        if rs_new.is_zero() {
+            return None;
+        }
+        let beta = rs_new.div(rs);
         for i in 0..n {
-            p[i] = fin(r[i] + beta * p[i])?;
+            p[i] = r[i].add(beta.mul(p[i]));
         }
         rs = rs_new;
     }

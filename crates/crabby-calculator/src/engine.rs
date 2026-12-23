@@ -3643,9 +3643,10 @@ mod tests {
         assert_eq!(ev("kepler(0,0.5)"), 0.0);
         // Implicit multiplication and graphing x still work.
         assert!((ev("2airyai(0)") - 2.0 * 0.355_028_053_887_817).abs() < 1e-12);
+        // Fresnel past the old |x| <= 20 cap (proof21).
+        assert!((ev("fresnelc(100)") - 0.499_999_898_678_817_9).abs() < 1e-12);
         for bad in [
             "airyai(100)",
-            "fresnelc(100)",
             "expinte1(0)",
             "expinte1(-1)",
             "ci(0)",

@@ -746,6 +746,32 @@ impl BigFloat {
         }
     }
 
+    /// `(mantissa, exponent)` with `self = mantissa *
+    /// 2^exponent` and `|mantissa|` in `[0.5, 1)` (zero maps
+    /// to `(0, 0)`): the value may lie far outside f64 range
+    /// although ratios of such pairs are representable.
+    pub(crate) fn frexp_pair(&self) -> (f64, i32) {
+        if self.is_zero() {
+            return (0.0, 0);
+        }
+        let rounded = match self.round_to(53.max(MIN_FLOAT_PRECISION), FloatRounding::NearestEven) {
+            Some(v) => v,
+            None => return (0.0, 0),
+        };
+        let shift = rounded.prec.saturating_sub(53);
+        let top = rounded.mant.abs().shr(shift).to_i128().unwrap_or(0);
+        let mantissa = (top as f64) / 9_007_199_254_740_992.0; // 2^53
+        let exponent = (rounded.exp as i64 + shift as i64 + 53) as i32;
+        (
+            if self.signum() < 0 {
+                -mantissa
+            } else {
+                mantissa
+            },
+            exponent,
+        )
+    }
+
     /// Exact decimal rendering rounded half-even to
     /// `frac_digits` places after the point. The binary
     /// value has a finite decimal expansion, formed exactly
