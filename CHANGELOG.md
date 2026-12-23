@@ -222,6 +222,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   multiplexed/chained/sequence-gap/bad-CRC/truncated streams
   refuse rewrites (reads stay lenient); synthetic fixtures
   only, no encoder corpus or Windows/Finder proof yet.
+### Search: canonical default saved-searches + clipboard stores (2026-12-23)
+
+- **Saved searches and clipboard now work on a plain launch**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented "no canonical default store location" gap.
+  `crates/crabby-search/src/store_paths.rs` resolves per-OS
+  canonical stores (`$XDG_DATA_HOME/crabby/` on Linux,
+  `~/Library/Application Support/Crabby/` on macOS,
+  `%APPDATA%\Crabby\` on Windows; `saved-searches.crabby`
+  + `clipboard-history.crabby`): explicit flag wins, env
+  override next (`CRABBY_SEARCH_SAVED_SEARCHES`, the
+  Clipboard app's `CRABBY_CLIPBOARD_STORE`),
+  `--no-saved-searches` / `--no-clipboard-store` opt out,
+  hostile/relative bases refused with no cwd fallback (no
+  usable base stays honestly not wired). GUI and headless
+  `--saved-*` default to the resolved store; demo/render
+  never touch real stores. Honest limits: the Clipboard
+  app does not yet default to the canonical clipboard path
+  (its lane), so Search clipboard is live-but-empty until
+  it does or env/flag points at its store; suite agent-bus
+  saved-search verbs still unexposed; VM tests only.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 

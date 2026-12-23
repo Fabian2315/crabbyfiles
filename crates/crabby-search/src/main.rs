@@ -7,10 +7,17 @@
 //!                 [--query TEXT] [--select N] [--store PATH]
 //!                 [--scan-root PATH] [--clipboard-store PATH]
 //!                 [--saved-searches PATH]
+//!                 [--no-clipboard-store] [--no-saved-searches]
 //!                 [--index-maintain] [--index-state PATH]
 //!   Saved searches: --saved-list / --saved-add NAME QUERY /
 //!   --saved-remove NAME / --saved-run NAME run headlessly
-//!   against --saved-searches PATH and exit. In the overlay,
+//!   against the resolved saved-searches store (canonical
+//!   default, --saved-searches PATH, or
+//!   CRABBY_SEARCH_SAVED_SEARCHES) and exit. Clipboard
+//!   likewise defaults to its canonical store
+//!   (CRABBY_CLIPBOARD_STORE honoured); --no-clipboard-store
+//!   / --no-saved-searches opt out. Demo/render never touch
+//!   the real stores. In the overlay,
 //!   Enter on a saved search applies its query (recording
 //!   the run), Ctrl+S saves the current query under a name
 //!   typed in the search field, Delete removes the selected
@@ -50,7 +57,8 @@ use crabby_search::overlay_chips::{
 use crabby_search::{
     demo_history, demo_providers_with_saved, encode_png_argb,
     live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard_and_saved,
-    AgentApi, AgentPermissions, HostPlan, SavedSearches,
+    resolve_clipboard_store_path, resolve_saved_searches_path, AgentApi, AgentPermissions,
+    HostPlan, SavedSearches,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -190,7 +198,7 @@ impl App {
         } else if clipboard_store.is_some() {
             "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard is off (opted out, or no per-user data directory); pass --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         };
         Self {
             kind,
@@ -1087,9 +1095,9 @@ fn draw_list(
             ) + 8.0;
         }
         let hint = if chips.headline.is_some() || !chips.recovery.is_empty() {
-            "Click a suggestion or press its Alt+number to apply it. Prefixes scope results: file: clip: app: set: act: saved:, > for actions, = for calculator. Clipboard entries need --clipboard-store PATH and saved searches need --saved-searches PATH (or demo mode); sensitive entries are always hidden. Ctrl+S saves the current query."
+            "Click a suggestion or press its Alt+number to apply it. Prefixes scope results: file: clip: app: set: act: saved:, > for actions, = for calculator. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
         } else {
-            "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard entries need --clipboard-store PATH and saved searches need --saved-searches PATH (or demo mode); sensitive entries are always hidden. Ctrl+S saves the current query."
+            "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
         };
         for line in text.wrap(hint, 14.0, w - 44.0, 6) {
             if cy > y + h - 24.0 {
@@ -1680,7 +1688,9 @@ struct Args {
     select: usize,
     store: Option<PathBuf>,
     clipboard_store: Option<PathBuf>,
+    no_clipboard_store: bool,
     saved_searches: Option<PathBuf>,
+    no_saved_searches: bool,
     saved_op: Option<SavedOp>,
     scan_root: Option<PathBuf>,
     index: bool,
@@ -1689,8 +1699,8 @@ struct Args {
     index_state: Option<PathBuf>,
 }
 
-/// Headless saved-search operation (runs against
-/// `--saved-searches PATH`, prints, exits; no window).
+/// Headless saved-search operation (runs against the
+/// resolved saved-searches store, prints, exits; no window).
 enum SavedOp {
     List,
     Add { name: String, query: String },
@@ -1708,7 +1718,9 @@ fn parse_args() -> Result<Args, String> {
         select: 0,
         store: None,
         clipboard_store: None,
+        no_clipboard_store: false,
         saved_searches: None,
+        no_saved_searches: false,
         saved_op: None,
         scan_root: None,
         index: false,
@@ -1750,6 +1762,8 @@ fn parse_args() -> Result<Args, String> {
             "--clipboard-store" => {
                 a.clipboard_store = Some(PathBuf::from(value(&mut it, "--clipboard-store")?))
             }
+            "--no-clipboard-store" => a.no_clipboard_store = true,
+            "--no-saved-searches" => a.no_saved_searches = true,
             "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
             "--saved-searches" => {
                 a.saved_searches = Some(PathBuf::from(value(&mut it, "--saved-searches")?))
@@ -1795,6 +1809,15 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.no_clipboard_store && a.clipboard_store.is_some() {
+        return Err("--no-clipboard-store cannot combine with --clipboard-store".into());
+    }
+    if a.no_saved_searches && a.saved_searches.is_some() {
+        return Err("--no-saved-searches cannot combine with --saved-searches".into());
+    }
+    if a.no_saved_searches && a.saved_op.is_some() {
+        return Err("--no-saved-searches cannot combine with --saved-* operations".into());
+    }
     Ok(a)
 }
 
@@ -1804,8 +1827,8 @@ Crabby Search — Spotlight-like unified search overlay
 Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--query TEXT] [--select N]
                      [--store PATH] [--scan-root PATH]
-                     [--clipboard-store PATH]
-                     [--saved-searches PATH]
+                     [--clipboard-store PATH | --no-clipboard-store]
+                     [--saved-searches PATH | --no-saved-searches]
                      [--saved-list | --saved-add NAME QUERY |
                       --saved-remove NAME | --saved-run NAME]
                      [--index | --index-cache PATH]
@@ -1823,22 +1846,29 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
                    Read Crabby Clipboard history from this store
                    file (read-only, refreshes when the store
                    changes; sensitive entries are hidden).
-                   Without it,
-                   clipboard shows no entries: Crabby Clipboard
-                   has no default store path
+                   Default: the canonical clipboard store
+                   ($XDG_DATA_HOME/crabby/clipboard-history.crabby
+                   on Linux, ~/Library/Application Support/
+                   Crabby/ on macOS, %APPDATA%\\Crabby\\ on
+                   Windows), or $CRABBY_CLIPBOARD_STORE.
+  --no-clipboard-store
+                   Show no clipboard entries
   --saved-searches <path>
                    Store saved searches in this file (created
                    on first save, refreshes when it changes;
                    a foreign file is never overwritten).
-                   Without it, saved searches show no entries:
-                   there is no default store path yet.
+                   Default: the canonical saved-searches store
+                   (saved-searches.crabby beside the clipboard
+                   store above), or
+                   $CRABBY_SEARCH_SAVED_SEARCHES.
                    In the overlay: Enter on a saved search
                    applies its query and records the run,
                    Ctrl+S saves the current query under a
                    typed name, Delete removes the selected
                    saved search after a confirm press
-  --saved-list     Print saved searches and exit (needs
-                   --saved-searches)
+  --no-saved-searches
+                   Show/store no saved searches
+  --saved-list     Print saved searches and exit
   --saved-add <name> <query>
                    Save or replace a named search and exit
   --saved-remove <name>
@@ -1883,11 +1913,14 @@ default, or the persistent index with --index/--index-cache
 the overlay loop with a native watcher (polling fallback) and an armed
 next-run timer (--index-maintain for a one-shot pass);
 clipboard
-entries come from --clipboard-store and refresh when the
-store changes, with sensitive entries always hidden;
-saved searches come from --saved-searches and refresh the
-same way (demo fixture labelled, foreign files never
-overwritten, applying one only rewrites the query).
+entries come from the resolved clipboard store (canonical
+default unless opted out) and refresh when the store
+changes, with sensitive entries always hidden; saved
+searches come from the resolved saved-searches store and
+refresh the same way (demo fixture labelled, foreign files
+never overwritten, applying one only rewrites the query;
+with no usable per-user data directory both stay off and
+say so).
 ";
 
 /// Run one headless saved-search operation. Exit codes:
@@ -1985,10 +2018,12 @@ fn main() {
         args.query.clone()
     };
     let store = if demo { None } else { args.store.clone() };
+    // Demo/render never touch the real stores; a live launch
+    // resolves the canonical defaults unless opted out.
     let clipboard_store = if demo {
         None
     } else {
-        args.clipboard_store.clone()
+        resolve_clipboard_store_path(args.clipboard_store.clone(), args.no_clipboard_store)
     };
     let index_cache = if demo {
         None
@@ -2008,11 +2043,16 @@ fn main() {
             );
             std::process::exit(2);
         }
-        let Some(path) = &args.saved_searches else {
-            eprintln!("crabby-search: --saved-* operations need --saved-searches PATH");
+        let Some(path) =
+            resolve_saved_searches_path(args.saved_searches.clone(), args.no_saved_searches)
+        else {
+            eprintln!(
+                "crabby-search: no saved-searches store (no per-user data directory; \
+                 pass --saved-searches PATH or set CRABBY_SEARCH_SAVED_SEARCHES)"
+            );
             std::process::exit(2);
         };
-        std::process::exit(run_saved_op(op, path));
+        std::process::exit(run_saved_op(op, &path));
     }
     if args.index_maintain {
         let state_dir = args
@@ -2047,8 +2087,10 @@ fn main() {
     }
     let saved = if demo {
         SavedSearches::demo(DEMO_NOW_UNIX)
-    } else if let Some(path) = &args.saved_searches {
-        SavedSearches::from_path(path.clone(), crabby_search::now_unix())
+    } else if let Some(path) =
+        resolve_saved_searches_path(args.saved_searches.clone(), args.no_saved_searches)
+    {
+        SavedSearches::from_path(path, crabby_search::now_unix())
     } else {
         SavedSearches::not_wired(crabby_search::now_unix())
     };

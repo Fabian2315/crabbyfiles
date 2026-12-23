@@ -11,17 +11,18 @@
 //!   installed apps are enumerated read-only beside the
 //!   catalog (`crate::installed_apps`) and launched by the host.
 //! - Calculator is fully real (own evaluator, copy works).
-//! - Clipboard reads the real Crabby Clipboard store when
-//!   one is supplied (`--clipboard-store`), refreshing when
-//!   the store file changes; without it, it is honestly
+//! - Clipboard reads the real Crabby Clipboard store
+//!   (canonical default or `--clipboard-store`, see
+//!   `crate::store_paths`), refreshing when the store file
+//!   changes; opted out / no usable base, it is honestly
 //!   not wired. Demo/injected entries are labelled as
 //!   such. Sensitive-looking entries are excluded at the
 //!   provider boundary and never become search items.
 //! - Saved searches (`crate::saved_searches`) read the
-//!   saved-searches store when one is supplied
-//!   (`--saved-searches`), refreshing when it changes;
-//!   without a path they are honestly not wired, and demo
-//!   mode uses a labelled fixture.
+//!   saved-searches store (canonical default or
+//!   `--saved-searches`), refreshing when it changes;
+//!   opted out / no usable base they are honestly not
+//!   wired, and demo mode uses a labelled fixture.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -790,8 +791,9 @@ impl ClipboardProvider {
         Self::from_snapshot(
             Vec::new(),
             SourceStatus::NotWired,
-            "Not wired to Crabby Clipboard store yet; no entries shown \
-             (pass --clipboard-store PATH)"
+            "Not wired to a Crabby Clipboard store; no entries shown \
+             (opted out, or no per-user data directory; pass \
+             --clipboard-store PATH)"
                 .into(),
             0,
         )
@@ -1535,8 +1537,9 @@ pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn 
 /// Live providers with the clipboard provider wired to a
 /// Crabby Clipboard store file (read-only, refreshes when
 /// the store changes; sensitive entries excluded). `None`
-/// keeps clipboard honestly not wired: Crabby Clipboard
-/// has no canonical default store path, so this is opt-in.
+/// keeps clipboard honestly not wired; the binary resolves
+/// the canonical default (`crate::store_paths`) unless the
+/// user opted out, library hosts pass a path explicitly.
 pub fn live_providers_with_clipboard(
     now_unix: i64,
     scan_root: Option<PathBuf>,

@@ -1538,7 +1538,9 @@ impl AgentApi {
         }
         let Some(saved) = &self.saved else {
             return Err(
-                "saved searches are not wired: no store handle (pass --saved-searches PATH)".into(),
+                "saved searches are not wired: no store handle (host must wire \
+                 the canonical default or --saved-searches PATH)"
+                    .into(),
             );
         };
         Ok(SavedSearchesView {
@@ -1608,7 +1610,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err(
-                "saved searches are not wired: no store handle (pass --saved-searches PATH)".into(),
+                "saved searches are not wired: no store handle (host must wire \
+                 the canonical default or --saved-searches PATH)"
+                    .into(),
             );
         };
         let snapshot = saved.snapshot();
@@ -1693,7 +1697,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err(
-                "saved searches are not wired: no store handle (pass --saved-searches PATH)".into(),
+                "saved searches are not wired: no store handle (host must wire \
+                 the canonical default or --saved-searches PATH)"
+                    .into(),
             );
         };
         let snapshot = saved.snapshot();

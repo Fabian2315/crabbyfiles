@@ -183,10 +183,16 @@ app, the testing still owed before the app can be called done.
       unproven. Windows/macOS stamp identity and
       concurrent-writer races (no lock file) are unproven
       on hardware.
-- [ ] Canonical default saved-searches store location
-      shared by Search/shell (still opt-in via
-      `--saved-searches` only), and suite agent-bus
-      exposure of the saved-search verbs.
+- [x] Canonical default saved-searches store location
+      (2026-12-23, chief/1211-1223-lane5): per-OS canonical
+      path + env override + `--no-saved-searches` opt-out in
+      `crates/crabby-search/src/store_paths.rs`, GUI and
+      headless `--saved-*` default to it; offline chief1211
+      resolver tests (Linux/macOS/Windows spellings, hostile
+      bases refused, explicit/env/opt-out precedence).
+- [ ] Suite agent-bus exposure of the saved-search verbs,
+      and real-host proof the canonical default is created
+      on first Ctrl+S save on Linux/Windows/macOS.
 
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
@@ -230,9 +236,14 @@ app, the testing still owed before the app can be called done.
       exclusion on refresh, same-size atomic-rename on
       Unix); Windows/macOS stamp identity (creation time /
       inode) and live-writer races are unproven on hardware.
-- [ ] Canonical default clipboard store location shared by
-      Clipboard/Search/shell (still opt-in via
-      `--clipboard-store` only).
+- [x] Canonical default clipboard store location on the
+      Search side (2026-12-23, chief/1211-1223-lane5):
+      per-OS canonical path + `CRABBY_CLIPBOARD_STORE` +
+      `--no-clipboard-store` opt-out (`store_paths.rs`).
+- [ ] Crabby Clipboard app adopting the same canonical
+      default (Clipboard lane; until then Search is
+      live-but-empty unless env/flag points at its store),
+      and shell sharing the same store.
 
 ## Files multi-algorithm checksum manifests owed (2026-12-22 04:11 EST, chief/0411-lane1b)
 - [ ] Real-corpus proof: verify against producer manifests from

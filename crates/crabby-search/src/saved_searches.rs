@@ -10,10 +10,13 @@
 //! run), so every surface sees and mutates the same store.
 //!
 //! Honesty rules:
-//! - Store-backed only with an explicit path
-//!   (`--saved-searches PATH`): there is no canonical default
-//!   location yet, so without one the provider is labelled
-//!   not wired and shows nothing, exactly like clipboard.
+//! - Store-backed at the canonical default location
+//!   (`crate::store_paths`), an explicit
+//!   `--saved-searches PATH`, or the
+//!   `CRABBY_SEARCH_SAVED_SEARCHES` override; opted out
+//!   (`--no-saved-searches`) or with no usable per-user
+//!   data directory the provider is labelled not wired and
+//!   shows nothing, exactly like clipboard.
 //! - The store file is stamp-checked (identity + length +
 //!   mtime) on every read, like the clipboard store: edits
 //!   made by another Crabby Search process or by hand appear
@@ -217,9 +220,9 @@ impl Inner {
                 "Demo fixture saved searches ({} entries, not persisted)",
                 self.store.len()
             ),
-            SourceStatus::NotWired => {
-                "Saved searches need --saved-searches PATH; nothing is stored".into()
-            }
+            SourceStatus::NotWired => "Saved searches are off (opted out, or no per-user data \
+                 directory); nothing is stored"
+                .into(),
             _ if self.foreign => "Saved-searches file is not a Crabby saved-searches file; \
                  showing none and refusing to overwrite it"
                 .into(),
@@ -258,7 +261,9 @@ impl Inner {
     fn mutation_guard(&self) -> Result<(), String> {
         if self.status == SourceStatus::NotWired {
             return Err(
-                "saved searches are not wired: pass --saved-searches PATH to store them".into(),
+                "saved searches are not wired: no store path (opted out, or no \
+                 per-user data directory; pass --saved-searches PATH)"
+                    .into(),
             );
         }
         if self.foreign {
@@ -741,7 +746,7 @@ mod tests {
         let handle = SavedSearches::not_wired(NOW);
         assert!(!handle.is_wired());
         assert!(handle.is_empty());
-        assert!(handle.note().contains("--saved-searches"));
+        assert!(handle.note().contains("nothing is stored"));
         assert!(handle.save("X", "file:x", NOW).is_err());
         assert!(handle.delete("X").is_err());
 

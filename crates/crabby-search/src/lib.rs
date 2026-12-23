@@ -22,16 +22,18 @@
 //! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
-//! when one is supplied (`--clipboard-store`, read-only,
-//! refreshes when the store file changes, sensitive
-//! entries excluded) and is honestly
-//! not wired otherwise, saved searches read/write the
-//! saved-searches store when one is supplied
-//! (`--saved-searches`, refreshes when the store file
-//! changes, foreign files never overwritten; demo fixture
-//! labelled, not wired otherwise; Enter applies the saved
+//! (canonical default location or `--clipboard-store` /
+//! `CRABBY_CLIPBOARD_STORE`, `--no-clipboard-store` opts
+//! out; read-only, refreshes when the store file changes,
+//! sensitive entries excluded), saved searches read/write
+//! the saved-searches store (canonical default location or
+//! `--saved-searches` / `CRABBY_SEARCH_SAVED_SEARCHES`,
+//! `--no-saved-searches` opts out; refreshes when the store
+//! file changes, foreign files never overwritten; demo
+//! fixture labelled; with no usable per-user data directory
+//! both stay honestly not wired; Enter applies the saved
 //! query and records the run, Ctrl+S saves, Delete removes
-//! with confirmation), the global-hotkey chord/overlay model
+//! with confirmation; see `store_paths`), the global-hotkey chord/overlay model
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the
 //! agent API is a library facade, not a network endpoint.
@@ -53,6 +55,7 @@ pub mod query_recovery;
 pub mod saved_searches;
 pub mod settings_catalog;
 pub mod smart_folder;
+pub mod store_paths;
 pub mod unit_convert;
 
 pub use agent::{
@@ -119,6 +122,12 @@ pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,
     validate_smart_folder, Criterion, FileEntry, FileKind, MatchMode, SmartFolder,
     SmartFolderResult, SmartMatch, SmartSort,
+};
+pub use store_paths::{
+    default_clipboard_store_path, default_clipboard_store_path_from, default_saved_searches_path,
+    default_saved_searches_path_from, resolve_clipboard_store_path,
+    resolve_clipboard_store_path_from, resolve_saved_searches_path,
+    resolve_saved_searches_path_from, CLIPBOARD_STORE_ENV, SAVED_SEARCHES_ENV,
 };
 
 /// Wall-clock Unix seconds.
