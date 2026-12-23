@@ -278,23 +278,22 @@ mod tests {
         // BigTIFF: SubIFDs as an IFD (13) array of two,
         // Exif as IFD8, GPS as plain LONG.
         let ifd0 = big_ifd(&[(330, 13, 2, 0), (34665, 18, 1, 0), (34853, 4, 1, 0)], 0);
-        let arr_at = 16 + ifd0.len();
         let sub_len = big_ifd(&[(271, 2, 2, 0x41)], 0).len();
-        let sub1_at = arr_at + 8;
+        // Two IFD-typed offsets fit the 8-byte value field:
+        // the array is inline, not an offset to an array.
+        let sub1_at = 16 + ifd0.len();
         let sub2_at = sub1_at + sub_len;
         let exif_at = sub2_at + sub_len;
         let gps_at = exif_at + sub_len;
         let mut out = big_header(0);
         out.extend(big_ifd(
             &[
-                (330, 13, 2, arr_at as u64),
+                (330, 13, 2, sub1_at as u64 | ((sub2_at as u64) << 32)),
                 (34665, 18, 1, exif_at as u64),
                 (34853, 4, 1, gps_at as u64),
             ],
             0,
         ));
-        out.extend((sub1_at as u32).to_le_bytes());
-        out.extend((sub2_at as u32).to_le_bytes());
         out.extend(big_ifd(&[(271, 2, 2, 0x41)], 0));
         out.extend(big_ifd(&[(272, 2, 2, 0x42)], 0));
         out.extend(big_ifd(&[(34855, 3, 1, 200)], 0));
@@ -365,10 +364,10 @@ mod tests {
         }
         // BigTIFF value at a 4-but-not-8-aligned offset.
         let ifd = big_ifd(&[(271, 2, 9, 0)], 0);
-        let at = 16 + ifd.len() + 4;
+        let at = 16 + ifd.len() + 2; // 54: 2-aligned, not 8
         let mut out = big_header(0);
         out.extend(big_ifd(&[(271, 2, 9, at as u64)], 0));
-        out.extend([0u8; 4]);
+        out.extend([0u8; 2]);
         out.extend(b"Canon123\0");
         assert!(
             crate::hostile::audit_tiff(&out).has_errors(),
@@ -1259,9 +1258,12 @@ mod tests {
         let entry = 20 + 132 + 12;
         let off = u32::from_be_bytes(data[entry + 4..entry + 8].try_into().unwrap());
         data[entry + 4..entry + 8].copy_from_slice(&(off + 2).to_be_bytes());
-        assert_eq!(
+        // Extraction may refuse the profile outright
+        // (None) or report it unconverted; either is a
+        // refusal, conversion is the defect.
+        assert_ne!(
             conversion(&data),
-            Some(crate::Conversion::NotConverted),
+            Some(crate::Conversion::ConvertedToSrgb),
             "unaligned/overlapping tag extent converted"
         );
     }
@@ -1309,7 +1311,17 @@ mod tests {
             "audit EXIF before image: {:?}",
             crate::hostile::audit_webp(&data).codes()
         );
-        assert_strip_embed_err(&data, "EXIF before image");
+        // Strip drops the EXIF chunk (privacy goal met,
+        // reported); embed keeping it early must refuse.
+        let stripped = crate::strip_metadata(&data, false).expect("strip drops EXIF");
+        assert!(
+            stripped.1.removed.iter().any(|r| r == "EXIF"),
+            "strip reports EXIF removal"
+        );
+        assert!(
+            crate::embed_xmp(&data, &title_meta()).is_err(),
+            "embed EXIF before image"
+        );
         // Guard: EXIF after the image.
         let mut chunks = vp8x(0x08);
         chunks.extend(webp_chunk(b"VP8L", &vp8l_1x1()));

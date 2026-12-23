@@ -1867,8 +1867,26 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         if ambiguous.contains(&dataset) {
             continue;
         }
-        // An interior NUL ends the text; filtering it out
-        // would concatenate what follows onto the field.
+        // An interior NUL with non-zero bytes after it
+        // voids the field: truncating reported a partial
+        // value as the whole field (zero padding is fine).
+        if let Some(end) = value.iter().position(|&b| b == 0) {
+            if value[end..].iter().any(|&b| b != 0) {
+                ambiguous.insert(dataset);
+                match dataset {
+                    5 => out.headline = None,
+                    55 => out.date_created = None,
+                    80 => out.byline = None,
+                    90 => out.city = None,
+                    101 => out.country = None,
+                    110 => out.credit = None,
+                    116 => out.copyright = None,
+                    120 => out.caption = None,
+                    _ => {}
+                }
+                continue;
+            }
+        }
         let value = match value.iter().position(|&b| b == 0) {
             Some(end) => &value[..end],
             None => value,
@@ -2007,11 +2025,13 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
             if seg.len() < 6 || seg[5] == 0 || seg.len() != 6 + 3 * seg[5] as usize {
                 return bad("SOF");
             }
-            let (height, width) = (
+            let (_height, width) = (
                 u16::from_be_bytes([seg[1], seg[2]]),
                 u16::from_be_bytes([seg[3], seg[4]]),
             );
-            if !matches!(seg[0], 8 | 9 | 12) || height == 0 || width == 0 {
+            // Height 0 is the DNL-pending form; the coding
+            // state refuses it at finish if no DNL lands.
+            if !matches!(seg[0], 8 | 9 | 12) || width == 0 {
                 return Err(format!("{what}: malformed JPEG SOF geometry/precision"));
             }
             let mut ids = std::collections::HashSet::new();
@@ -2191,6 +2211,9 @@ struct JpegCodingState {
     dri: Option<u16>,
     seen_sos: bool,
     seen_dnl: bool,
+    scan_count: usize,
+    after_first_scan: bool,
+    first_scan_rst: Option<(u64, Vec<u8>)>,
     coverage: std::collections::HashMap<u8, [Option<u8>; 64]>,
 }
 
@@ -2209,6 +2232,8 @@ impl JpegCodingState {
     }
 
     fn observe(&mut self, marker: u8, seg: &[u8], what: &str) -> Result<(), String> {
+        let was_after_first_scan = self.after_first_scan;
+        self.after_first_scan = false;
         match marker {
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
                 self.sof_marker = Some(marker);
@@ -2304,10 +2329,36 @@ impl JpegCodingState {
             }
             0xDC if seg.len() == 2 => {
                 let value = u16::from_be_bytes([seg[0], seg[1]]);
-                if self.seen_dnl || !self.seen_sos || self.sof_height != 0 || value == 0 {
+                if self.seen_dnl || !was_after_first_scan || self.sof_height != 0 || value == 0 {
                     return Err(format!("{what}: JPEG DNL outside its one legal position"));
                 }
                 self.seen_dnl = true;
+                self.sof_height = value;
+                if self.sof_width as u64 * value as u64 > crate::hostile::AUDIT_MAX_PIXELS {
+                    return Err(format!(
+                        "{what}: JPEG DNL height claims {}x{value}, over the pixel cap",
+                        self.sof_width
+                    ));
+                }
+                // Retroactive RST-count check on scan 1.
+                if let (Some(interval), Some((rst_count, ids))) =
+                    (self.dri.filter(|v| *v > 0), &self.first_scan_rst)
+                {
+                    if let Some(mcus) = crate::hostile::jpeg_scan_mcus(
+                        self.sof_width as u64,
+                        value as u64,
+                        &self.sof_sampling,
+                        ids,
+                        self.lossless(),
+                    ) {
+                        let want = mcus.saturating_sub(1) / interval as u64;
+                        if *rst_count != want {
+                            return Err(format!(
+                                "{what}: JPEG first scan of {mcus} MCUs at DRI {interval} carries {rst_count} restart markers, not {want} (DNL height)"
+                            ));
+                        }
+                    }
+                }
             }
             0xDA if !seg.is_empty() => {
                 let n = seg[0] as usize;
@@ -2446,6 +2497,7 @@ impl JpegCodingState {
                     }
                 }
                 self.seen_sos = true;
+                self.scan_count += 1;
             }
             _ => {}
         }
@@ -2455,7 +2507,7 @@ impl JpegCodingState {
     /// Validate restart markers inside one scan's entropy
     /// data: they exist only under a nonzero DRI and cycle
     /// RST0..RST7 from RST0 at each scan.
-    fn observe_entropy(&self, entropy: &[u8], what: &str) -> Result<(), String> {
+    fn observe_entropy(&mut self, entropy: &[u8], what: &str) -> Result<(), String> {
         let mut expected = 0u8;
         let mut rst_count = 0u64;
         let mut i = 0usize;
@@ -2483,6 +2535,10 @@ impl JpegCodingState {
                 i += 1;
             }
         }
+        if self.scan_count == 1 {
+            self.after_first_scan = true;
+            self.first_scan_rst = Some((rst_count, self.last_scan_ids.clone()));
+        }
         // Restart-marker count is exact against MCU
         // geometry (audit parity): RSTn follows every
         // interval except the last.
@@ -2506,6 +2562,11 @@ impl JpegCodingState {
     }
 
     fn finish(&self, what: &str) -> Result<(), String> {
+        if self.sof_marker.is_some() && self.sof_height == 0 {
+            return Err(format!(
+                "{what}: JPEG SOF height is zero and no DNL defined it"
+            ));
+        }
         if self.progressive()
             && self.sof_ids.iter().any(|id| {
                 self.coverage
@@ -2893,7 +2954,7 @@ impl PngStreamCheck {
             .ihdr
             .ok_or_else(|| format!("{what}: PNG image data before IHDR"))?;
         let (w, h, interlace) = match (self.stream_is_fdat, self.frame) {
-            (Some(true), Some((fw, fh))) => (fw, fh, 0),
+            (Some(true), Some((fw, fh))) => (fw, fh, interlace),
             (Some(false), Some((fw, fh))) => (fw, fh, interlace),
             _ => (iw, ih, interlace),
         };
@@ -3197,6 +3258,156 @@ pub(crate) fn profile_exact(profile: &[u8]) -> bool {
         .all(|(i, &b)| b == 0 || ranges.iter().any(|&(start, end)| i >= start && i < end))
 }
 
+/// APNG semantics at parity with audit/player for
+/// strip/embed: acTL frame count, fcTL/fdAT sequence,
+/// dispose/blend range, frame rect on canvas, first
+/// fcTL-before-IDAT full canvas, every frame has data.
+/// Chunk lengths alone were checked, so dispose=99 and
+/// acTL count lies were certified and carried through.
+#[derive(Default)]
+struct ApngCheck {
+    actl_frames: Option<u32>,
+    fctl_count: u32,
+    seq_expected: u32,
+    seen_idat: bool,
+    seen_fdat: bool,
+    frame_has_data: bool,
+    prev_kind: [u8; 4],
+    splt_names: Vec<Vec<u8>>,
+}
+
+impl ApngCheck {
+    fn observe(
+        &mut self,
+        kind: &[u8],
+        body: &[u8],
+        canvas: Option<(u32, u32)>,
+        what: &str,
+    ) -> Result<(), String> {
+        let be32 = |at: usize| -> u32 {
+            body.get(at..at + 4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+                .unwrap_or(0)
+        };
+        match kind {
+            b"acTL" => {
+                if self.seen_idat {
+                    return Err(format!("{what}: PNG acTL after IDAT"));
+                }
+                if body.len() == 8 {
+                    let frames = be32(0);
+                    if frames == 0 {
+                        return Err(format!("{what}: PNG acTL declares zero frames"));
+                    }
+                    self.actl_frames = Some(frames);
+                }
+            }
+            b"fcTL" if body.len() == 26 => {
+                if self.actl_frames.is_none() {
+                    return Err(format!("{what}: PNG fcTL without acTL"));
+                }
+                if self.fctl_count > 0 && !self.frame_has_data {
+                    return Err(format!("{what}: PNG APNG frame has no data"));
+                }
+                self.frame_has_data = false;
+                self.fctl_count += 1;
+                if body.len() == 26 {
+                    if be32(0) != self.seq_expected {
+                        return Err(format!("{what}: PNG APNG sequence gap at fcTL"));
+                    }
+                    self.seq_expected = self.seq_expected.wrapping_add(1);
+                    let (w, h, x, y) = (be32(4), be32(8), be32(12), be32(16));
+                    if w == 0 || h == 0 {
+                        return Err(format!("{what}: PNG fcTL zero dimension"));
+                    }
+                    if let Some((cw, ch)) = canvas {
+                        if x as u64 + w as u64 > cw as u64 || y as u64 + h as u64 > ch as u64 {
+                            return Err(format!("{what}: PNG fcTL frame outside canvas"));
+                        }
+                        if self.fctl_count == 1
+                            && !self.seen_idat
+                            && (x != 0 || y != 0 || w != cw || h != ch)
+                        {
+                            return Err(format!(
+                                "{what}: PNG first fcTL before IDAT is not the full canvas"
+                            ));
+                        }
+                    }
+                    if body[24] > 2 || body[25] > 1 {
+                        return Err(format!("{what}: PNG fcTL dispose/blend out of range"));
+                    }
+                }
+            }
+            b"fdAT" if body.len() >= 4 => {
+                if self.actl_frames.is_none() || self.fctl_count == 0 {
+                    return Err(format!("{what}: PNG fdAT without acTL/fcTL"));
+                }
+                if self.seen_fdat && &self.prev_kind != b"fdAT" && &self.prev_kind != b"fcTL" {
+                    return Err(format!("{what}: PNG fdAT chunks are not consecutive"));
+                }
+                self.seen_fdat = true;
+                if body.len() > 4 {
+                    self.frame_has_data = true;
+                }
+                if body.len() >= 4 {
+                    if be32(0) != self.seq_expected {
+                        return Err(format!("{what}: PNG APNG sequence gap at fdAT"));
+                    }
+                    self.seq_expected = self.seq_expected.wrapping_add(1);
+                }
+            }
+            b"IDAT" => {
+                if self.fctl_count > 0 && !body.is_empty() {
+                    self.frame_has_data = true;
+                }
+                if !body.is_empty() {
+                    self.seen_idat = true;
+                }
+            }
+            b"sPLT" => {
+                if self.seen_idat {
+                    return Err(format!("{what}: PNG sPLT after IDAT"));
+                }
+                if let Some(nul) = body.iter().position(|&b| b == 0) {
+                    let name = body[..nul].to_vec();
+                    if self.splt_names.contains(&name) {
+                        return Err(format!("{what}: PNG duplicate sPLT palette name"));
+                    }
+                    self.splt_names.push(name);
+                }
+            }
+            b"oFFs" | b"pCAL" | b"sCAL" => {
+                if self.seen_idat {
+                    return Err(format!(
+                        "{what}: PNG {} after IDAT",
+                        String::from_utf8_lossy(kind)
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if kind.len() == 4 {
+            self.prev_kind = kind.try_into().unwrap();
+        }
+        Ok(())
+    }
+
+    fn finish(&self, what: &str) -> Result<(), String> {
+        if let Some(frames) = self.actl_frames {
+            if frames != self.fctl_count {
+                return Err(format!(
+                    "{what}: PNG acTL declares {frames} frames, {} fcTL present",
+                    self.fctl_count
+                ));
+            }
+            if self.fctl_count > 0 && !self.frame_has_data {
+                return Err(format!("{what}: PNG last APNG frame has no data"));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
     let mut out = data[..8].to_vec();
     let mut removed = Vec::new();
@@ -3209,6 +3420,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
+    let mut apng_check = ApngCheck::default();
     // IHDR facts the fixed-size ancillary chunks are checked
     // against, and the palette size hIST/tRNS must agree with.
     let (mut bit_depth, mut color_type) = (8u8, 2u8);
@@ -3236,6 +3448,12 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
             return Err("strip metadata: PNG chunk CRC mismatch".into());
         }
         let body = &data[pos + 8..end - 4];
+        apng_check.observe(
+            kind,
+            body,
+            stream_check.ihdr.map(|(w, h, _, _, _)| (w, h)),
+            "strip metadata",
+        )?;
         // Duplicate singleton chunks and split IDAT runs
         // were certified clean; the output was an ambiguous
         // or invalid PNG.
@@ -3317,7 +3535,8 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                 palette_entries = Some(len / 3);
                 false
             }
-            b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" => {
+            b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"sPLT" | b"oFFs" | b"gIFg"
+            | b"gIFt" | b"pCAL" | b"sCAL" | b"cLLI" | b"tIME" => {
                 !crate::hostile::png_ancillary_value_ok(kind, body)
             }
             b"sRGB" => len != 1 || body[0] > 3,
@@ -3336,14 +3555,24 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                     0 | 4 => 2,
                     2 | 6 => 6,
                     _ => usize::MAX,
-                }
+                } || (color_type != 3
+                    && bit_depth < 16
+                    && body.chunks_exact(2).any(|pair| {
+                        u16::from_be_bytes([pair[0], pair[1]]) as u32 >= (1u32 << bit_depth)
+                    }))
             }
-            b"tRNS" => match color_type {
-                3 => palette_entries.is_none_or(|n| len > n),
-                0 => len != 2,
-                2 => len != 6,
-                _ => true,
-            },
+            b"tRNS" => {
+                (match color_type {
+                    3 => palette_entries.is_none_or(|n| len > n),
+                    0 => len != 2,
+                    2 => len != 6,
+                    _ => true,
+                }) || (matches!(color_type, 0 | 2)
+                    && bit_depth < 16
+                    && body.chunks_exact(2).any(|pair| {
+                        u16::from_be_bytes([pair[0], pair[1]]) as u32 >= (1u32 << bit_depth)
+                    }))
+            }
             b"hIST" => palette_entries.is_none_or(|n| len != n * 2),
             _ => false,
         };
@@ -3452,6 +3681,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         }
         pos = end;
         if kind == b"IEND" {
+            apng_check.finish("strip metadata")?;
             stream_check.finish(data, "strip metadata")?;
             if pos < data.len() {
                 removed.push("trailing data after IEND".to_string());
@@ -4195,6 +4425,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
     let mut seen_idat = false;
     let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
+    let mut apng_check = ApngCheck::default();
     // IHDR facts the fixed-size ancillary shapes check
     // against, mirroring strip_png.
     let (mut bit_depth, mut color_type) = (8u8, 2u8);
@@ -4219,6 +4450,12 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             return Err("embed XMP: PNG chunk CRC mismatch".into());
         }
         let body = &data[pos + 8..end - 4];
+        apng_check.observe(
+            kind,
+            body,
+            stream_check.ihdr.map(|(w, h, _, _, _)| (w, h)),
+            "embed XMP",
+        )?;
         // Embed must not certify containers strip refuses:
         // duplicate singleton chunks and split IDAT runs
         // produced output that re-strip rejected.
@@ -4235,6 +4472,14 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
                 | b"PLTE"
                 | b"acTL"
                 | b"iCCP"
+                | b"cICP"
+                | b"mDCv"
+                | b"cLLI"
+                | b"tIME"
+                | b"eXIf"
+                | b"oFFs"
+                | b"pCAL"
+                | b"sCAL"
         ) {
             let key: [u8; 4] = kind.try_into().unwrap();
             if seen_singletons.contains(&key) {
@@ -4267,7 +4512,8 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             b"IEND" => len != 0,
             b"PLTE" => len == 0 || len % 3 != 0 || len > 768,
             b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"tEXt" | b"zTXt" | b"iTXt"
-            | b"iCCP" => !crate::hostile::png_ancillary_value_ok(kind, body),
+            | b"iCCP" | b"sPLT" | b"oFFs" | b"gIFg" | b"gIFt" | b"pCAL" | b"sCAL" | b"cLLI"
+            | b"tIME" => !crate::hostile::png_ancillary_value_ok(kind, body),
             b"sRGB" => len != 1 || body[0] > 3,
             b"acTL" => len != 8,
             b"fcTL" => len != 26,
@@ -4284,14 +4530,24 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
                     0 | 4 => 2,
                     2 | 6 => 6,
                     _ => usize::MAX,
-                }
+                } || (color_type != 3
+                    && bit_depth < 16
+                    && body.chunks_exact(2).any(|pair| {
+                        u16::from_be_bytes([pair[0], pair[1]]) as u32 >= (1u32 << bit_depth)
+                    }))
             }
-            b"tRNS" => match color_type {
-                3 => palette_entries.is_none_or(|n| len > n),
-                0 => len != 2,
-                2 => len != 6,
-                _ => true,
-            },
+            b"tRNS" => {
+                (match color_type {
+                    3 => palette_entries.is_none_or(|n| len > n),
+                    0 => len != 2,
+                    2 => len != 6,
+                    _ => true,
+                }) || (matches!(color_type, 0 | 2)
+                    && bit_depth < 16
+                    && body.chunks_exact(2).any(|pair| {
+                        u16::from_be_bytes([pair[0], pair[1]]) as u32 >= (1u32 << bit_depth)
+                    }))
+            }
             b"hIST" => palette_entries.is_none_or(|n| len != n * 2),
             _ => false,
         };
@@ -4377,6 +4633,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         }
         pos = end;
         if kind == b"IEND" {
+            apng_check.finish("embed XMP")?;
             stream_check.finish(data, "embed XMP")?;
             if pos < data.len() {
                 return Err("embed XMP: trailing data after PNG IEND".into());
@@ -4441,6 +4698,12 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                 ));
             }
             seen_singletons.push(key);
+        }
+        if kind == b"EXIF" && !seen_image {
+            // Spec order is after the image chunk; embed
+            // keeping it early certified a container audit
+            // refuses (strip drops it instead).
+            return Err("embed XMP: WebP EXIF chunk before the image chunk".into());
         }
         if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
             seen_image = true;
