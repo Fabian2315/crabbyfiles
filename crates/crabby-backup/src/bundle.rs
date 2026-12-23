@@ -44,7 +44,9 @@
 //! signature.
 //!
 //! Honest limits: a bundle is not encrypted (`.crabenc` is
-//! the encryption layer) and not compressed, and carries one
+//! the encryption layer) and not compressed (chunk records
+//! carry plain bytes; Leap-29 store compression is decoded
+//! on export and re-applied on import), and carries one
 //! snapshot only — its parent chain link stays a digest
 //! reference to a snapshot the destination may not have.
 
@@ -55,7 +57,10 @@ use std::path::{Path, PathBuf};
 
 use foundation::crypto::Sha256;
 
-use crate::dedup::{chunk_path, store_for_snapshot};
+use crate::dedup::{
+    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_for_snapshot,
+    CHUNK_MAX_LEN,
+};
 use crate::lock::JobLock;
 use crate::signing::{
     load_signature_text, verify_signature_text, SignatureVerdict, MAX_SIGNATURE_BYTES,
@@ -258,28 +263,18 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
         }
         let mut stored = 0u64;
         for (hash, len) in &chunks {
-            let path = chunk_path(&store, hash)?;
-            match fs::symlink_metadata(&path) {
-                Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
-                _ => {
-                    return invalid(format!(
-                        "chunk {hash} is not a regular file in the store; bundle not written"
-                    ))
-                }
-            }
-            let file = fs::File::open(&path).map_err(|e| {
-                BackupError::NotFound(format!("referenced chunk {hash} missing: {e}"))
+            // Leap-29: bundle records carry plain chunk bytes;
+            // a compressed store container is decoded (and
+            // hash-verified) here, so the bundle format and
+            // older readers are unaffected.
+            let bytes = read_chunk_plain(&store, hash, *len).ok_or_else(|| {
+                BackupError::NotFound(format!(
+                    "referenced chunk {hash} missing or corrupt in the store; bundle not written"
+                ))
             })?;
-            // Hash while copying; header first needs the hash,
-            // which is the chunk name itself, verified after.
             write_record_header(&mut out, b'C', hash, u64::from(*len), hash)?;
-            let (n, digest) = hash_stream(file, Some(&mut out))?;
-            if n != u64::from(*len) || digest != *hash {
-                return invalid(format!(
-                    "chunk {hash} on disk is {n} bytes hashing to {digest}; snapshot is corrupt, bundle not written"
-                ));
-            }
-            stored = stored.saturating_add(n);
+            out.write_all(&bytes)?;
+            stored = stored.saturating_add(bytes.len() as u64);
         }
         for f in &legacy {
             let path = snapshot_dir.join("files").join(&f.rel_path);
@@ -463,9 +458,15 @@ fn expected_records(
 }
 
 fn valid_component(id: &str) -> bool {
+    // Defense in depth (chief0025, salvaged from chief1725): a
+    // bundle job/snapshot id becomes a path component and a
+    // rendered identity, so control / invisible-format spoofs
+    // refuse here too, not only in the manifest header check.
     !id.is_empty()
         && id.len() <= 255
         && !id.contains(['/', '\\', '\0'])
+        && !id.chars().any(|c| c.is_control())
+        && !crate::has_invisible_format(id)
         && id != "."
         && id != ".."
         && !id.starts_with(".partial-")
@@ -804,70 +805,51 @@ pub fn execute_bundle_import_with_trust(
                     if !seen_chunks.insert(head.name.clone()) {
                         return invalid(format!("bundle carries chunk {} twice", head.name));
                     }
-                    let path = chunk_path(&store, &head.name)?;
-                    if let Ok(md) = fs::symlink_metadata(&path) {
-                        if md.file_type().is_symlink() || !md.is_file() || md.len() != head.len {
-                            return invalid(format!(
-                                "chunk store corrupt: {} exists but is not a {}-byte regular file",
-                                path.display(),
-                                head.len
-                            ));
-                        }
-                        // Present with the right size: still hash
-                        // the bundle payload (never trust either
-                        // side blindly), keep the stored chunk.
+                    // Leap-29: the bundle carries plain bytes;
+                    // the store re-applies compression. An
+                    // already-present chunk (plain or
+                    // compressed) is kept, but the bundle
+                    // payload is still hash-checked.
+                    // Swapped-bundle hardening: inspect already
+                    // cross-checked this record, but the file
+                    // may have changed since. Refuse a header
+                    // whose name is not its own digest or whose
+                    // plain length exceeds the chunk bound
+                    // before allocating or storing anything.
+                    if head.name != head.sha256_hex
+                        || !is_sha256_hex(&head.name)
+                        || head.len > CHUNK_MAX_LEN as u64
+                    {
+                        return invalid("bundle chunk record header is inconsistent");
+                    }
+                    let plain_len = u32::try_from(head.len).map_err(|_| {
+                        BackupError::Invalid("bundle chunk record is oversized".into())
+                    })?;
+                    if chunk_present(&store, &head.name, plain_len) {
                         let digest = reader.consume(head.len, None)?;
                         if digest != head.sha256_hex {
                             return invalid("bundle chunk payload digest mismatch");
                         }
                         report.reused_chunks += 1;
+                    } else if chunk_path(&store, &head.name)
+                        .map(|path| fs::symlink_metadata(&path).is_ok())
+                        .unwrap_or(false)
+                    {
+                        return invalid(format!(
+                            "chunk store corrupt: chunk {} exists but is not a plain or compressed {}-byte chunk",
+                            head.name, head.len
+                        ));
                     } else {
-                        let fanout = path.parent().expect("chunk path has a fanout parent");
-                        ensure_real_dir(fanout)?;
-                        let (tmp, mut file) = create_unique_temp(fanout, "chunk-partial")?;
-                        let digest = reader.consume(head.len, Some(&mut file))?;
-                        file.sync_all()?;
-                        drop(file);
+                        let mut bytes = Vec::with_capacity(head.len as usize);
+                        let digest = reader.consume(head.len, Some(&mut bytes))?;
                         if digest != head.sha256_hex {
-                            let _ = fs::remove_file(&tmp);
                             return invalid("bundle chunk payload digest mismatch");
                         }
-                        // Another job process may have landed the
-                        // same chunk meanwhile; rename would
-                        // replace identical content, but keep the
-                        // create-only discipline instead.
-                        match fs::hard_link(&tmp, &path) {
-                            Ok(()) => {
-                                let _ = fs::remove_file(&tmp);
-                                report.new_chunks += 1;
-                            }
-                            // Landed meanwhile as a regular file
-                            // of the right length: reused. A
-                            // symlink or wrong shape there is a
-                            // corrupt store, never "reused".
-                            Err(_)
-                                if fs::symlink_metadata(&path)
-                                    .map(|md| {
-                                        md.is_file()
-                                            && !md.file_type().is_symlink()
-                                            && md.len() == head.len
-                                    })
-                                    .unwrap_or(false) =>
-                            {
-                                let _ = fs::remove_file(&tmp);
-                                report.reused_chunks += 1;
-                            }
-                            // No hard links on this filesystem
-                            // and the chunk is still absent:
-                            // rename lands it.
-                            Err(_) if fs::symlink_metadata(&path).is_err() => {
-                                fs::rename(&tmp, &path)?;
-                                report.new_chunks += 1;
-                            }
-                            Err(e) => {
-                                let _ = fs::remove_file(&tmp);
-                                return Err(e.into());
-                            }
+                        let (is_new, _stored) = store_chunk_plain(&store, &bytes, &head.name)?;
+                        if is_new {
+                            report.new_chunks += 1;
+                        } else {
+                            report.reused_chunks += 1;
                         }
                     }
                 }
@@ -1429,5 +1411,30 @@ mod tests {
         assert!(export_bundle(&snap.dir, &bundle).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief0025_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_valid_component_refuses_format_and_control() {
+        for bad in [
+            "job\u{13430}",
+            "job\u{fdd0}",
+            "job\u{fff0}",
+            "job\u{10ffff}",
+            "job\u{200b}",
+            "job\u{202e}",
+            "job\u{0007}",
+            "job\u{001b}[31m",
+            "job\u{0085}",
+            "job\tname",
+            "job\nname",
+        ] {
+            assert!(!valid_component(bad), "{bad:?}");
+        }
+        assert!(valid_component("job-1_2.3"));
     }
 }

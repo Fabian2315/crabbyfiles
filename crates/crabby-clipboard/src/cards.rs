@@ -138,7 +138,19 @@ pub fn unfold_lines(text: &str) -> Result<Vec<String>, String> {
 
 /// One parsed property: uppercased name, parameters
 /// (name=value pairs, values unquoted), raw value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CardProperty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CardProperty")
+            .field("name_bytes", &self.name.len())
+            .field("params", &self.params.len())
+            .field("value_bytes", &self.value.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CardProperty {
     pub name: String,
     pub params: Vec<(String, String)>,
@@ -283,7 +295,24 @@ pub fn detect_card(text: &str) -> CardKind {
 }
 
 /// A parsed vCard (typed subset).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for VCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VCard")
+            .field("version", &self.version)
+            .field("full_name_bytes", &self.full_name.len())
+            .field("emails", &self.emails.len())
+            .field("phones", &self.phones.len())
+            .field("urls", &self.urls.len())
+            .field("note_bytes", &self.note.len())
+            .field("other_properties", &self.other_properties)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct VCard {
     pub version: String,
     pub full_name: String,
@@ -307,6 +336,8 @@ impl VCard {
             "{}: {} email(s), {} phone(s), {} url(s){}",
             if self.full_name.is_empty() {
                 "(unnamed)"
+            } else if looks_sensitive(&self.full_name) {
+                "(sensitive name withheld)"
             } else {
                 &self.full_name
             },
@@ -454,16 +485,26 @@ pub fn render_vcard(card: &VCard) -> Result<String, String> {
     if !card.title.is_empty() {
         lines.push(format!("TITLE:{}", escape_text(&card.title)));
     }
-    for email in card.emails.iter().take(MAX_CARD_CONTACT_POINTS) {
-        if looks_sensitive(email) {
-            return Err("card field refused (sensitivity)".into());
+    // Contact points get the same size/sensitivity checks
+    // as the named fields, before any escaping allocates;
+    // over-cap lists refuse instead of silently dropping.
+    for contacts in [&card.emails, &card.phones, &card.urls] {
+        if contacts.len() > MAX_CARD_CONTACT_POINTS {
+            return Err("card has too many contact points".into());
         }
+        for contact in contacts {
+            if contact.len() > MAX_CARD_FIELD_BYTES || looks_sensitive(contact) {
+                return Err("card field refused (size or sensitivity)".into());
+            }
+        }
+    }
+    for email in &card.emails {
         lines.push(format!("EMAIL:{}", escape_text(email)));
     }
-    for phone in card.phones.iter().take(MAX_CARD_CONTACT_POINTS) {
+    for phone in &card.phones {
         lines.push(format!("TEL:{}", escape_text(phone)));
     }
-    for url in card.urls.iter().take(MAX_CARD_CONTACT_POINTS) {
+    for url in &card.urls {
         if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("card URL refused (whitespace/control)".into());
         }
@@ -593,6 +634,16 @@ fn validate_date(year: i64, month: u32, day: u32) -> Result<(), String> {
 }
 
 impl CardDateTime {
+    /// Fields are pub, so a hand-built value can be
+    /// invalid; render/duration paths validate first.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_date(self.year, self.month, self.day)?;
+        if self.hour > 23 || self.minute > 59 || self.second > 60 {
+            return Err("time of day out of range".into());
+        }
+        Ok(())
+    }
+
     pub fn render(&self) -> String {
         if self.date_only {
             format!("{:04}{:02}{:02}", self.year, self.month, self.day)
@@ -612,17 +663,19 @@ impl CardDateTime {
     /// Days since a civil epoch (Howard Hinnant's
     /// algorithm), checked arithmetic throughout.
     fn days(&self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year - 1
+        // i128 throughout: pub fields can hold i64::MAX
+        // years / u32::MAX months, which overflowed i64.
+        let y: i128 = if self.month <= 2 {
+            self.year as i128 - 1
         } else {
-            self.year
+            self.year as i128
         };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
-        let mp = ((self.month + 9) % 12) as i64;
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
+        let mp = ((self.month as i128 + 9) % 12) as i128;
+        let doy = (153 * mp + 2) / 5 + self.day as i128 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        (era * 146_097 + doe - 719_468).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
     /// Signed seconds from `self` to `other` (wall-clock;
     /// meaningful when both share utc/date-only shape).
@@ -645,6 +698,26 @@ pub struct Recurrence {
     pub by_day: Vec<String>,
 }
 
+/// `MO`, `1MO`, `-1FR`, `20SU`: optional ordinal
+/// (-53..=-1 or 1..=53) plus a weekday code.
+fn valid_byday_item(item: &str) -> bool {
+    if item.len() < 2 {
+        return false;
+    }
+    // Hostile multibyte items (`€a`) must not panic on
+    // the split: a non-boundary is simply malformed.
+    let Some((ordinal, weekday)) = item.split_at_checked(item.len() - 2) else {
+        return false;
+    };
+    if !matches!(weekday, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU") {
+        return false;
+    }
+    ordinal.is_empty()
+        || ordinal
+            .parse::<i32>()
+            .is_ok_and(|n| (-53..=-1).contains(&n) || (1..=53).contains(&n))
+}
+
 /// Parse/validate an RRULE value. Unknown parts are
 /// counted in `by_day`-style tolerance: recognised keys
 /// only, anything else is an error so a mangled rule is
@@ -655,11 +728,17 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
     let mut count = None;
     let mut until = None;
     let mut by_day = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
     for part in value.split(';') {
         let Some((key, val)) = part.split_once('=') else {
             return Err("RRULE part without '='".into());
         };
-        match key.trim().to_ascii_uppercase().as_str() {
+        let key_upper = key.trim().to_ascii_uppercase();
+        if seen_keys.contains(&key_upper) {
+            return Err("RRULE part repeated".into());
+        }
+        seen_keys.push(key_upper.clone());
+        match key_upper.as_str() {
             "FREQ" => {
                 let f = val.trim().to_ascii_uppercase();
                 if !matches!(
@@ -691,14 +770,17 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
                 parse_card_datetime(val.trim())?;
                 until = Some(val.trim().to_string());
             }
-            "BYDAY" | "BYMONTHDAY" | "BYMONTH" => {
+            // BYMONTHDAY/BYMONTH are not modelled; folding
+            // them into by_day and re-emitting as BYDAY
+            // changed the rule's meaning, so refuse.
+            "BYDAY" => {
                 for item in val.split(',') {
                     if by_day.len() >= 64 {
                         return Err("RRULE list too long".into());
                     }
                     let item = item.trim().to_ascii_uppercase();
-                    if item.is_empty() || item.len() > 4 {
-                        return Err("RRULE list item malformed".into());
+                    if !valid_byday_item(&item) {
+                        return Err("RRULE BYDAY item malformed".into());
                     }
                     by_day.push(item);
                 }
@@ -722,7 +804,23 @@ pub fn parse_rrule(value: &str) -> Result<Recurrence, String> {
 }
 
 /// A parsed VEVENT (typed subset).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CalendarEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarEvent")
+            .field("uid_bytes", &self.uid.len())
+            .field("summary_bytes", &self.summary.len())
+            .field("location_bytes", &self.location.len())
+            .field("description_bytes", &self.description.len())
+            .field("status", &self.status)
+            .field("other_properties", &self.other_properties)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CalendarEvent {
     pub uid: String,
     pub summary: String,
@@ -741,7 +839,14 @@ impl CalendarEvent {
     /// share a shape; `None` otherwise.
     pub fn duration_secs(&self) -> Option<i64> {
         match (self.start, self.end) {
-            (Some(start), Some(end)) if start.utc == end.utc => Some(start.seconds_until(&end)),
+            (Some(start), Some(end))
+                if start.utc == end.utc
+                    && start.validate().is_ok()
+                    && end.validate().is_ok()
+                    && end >= start =>
+            {
+                Some(start.seconds_until(&end))
+            }
             _ => None,
         }
     }
@@ -754,6 +859,8 @@ impl CalendarEvent {
             "{} at {}{}",
             if self.summary.is_empty() {
                 "(untitled)"
+            } else if looks_sensitive(&self.summary) {
+                "(sensitive summary withheld)"
             } else {
                 &self.summary
             },
@@ -774,6 +881,8 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     let mut in_calendar = false;
     let mut in_event = false;
     let mut seen_event = false;
+    let mut closed_event = false;
+    let mut closed_calendar = false;
     let mut properties = 0usize;
     for line in &lines {
         let upper = line.trim().to_ascii_uppercase();
@@ -782,13 +891,24 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                 in_calendar = true;
                 continue;
             }
-            "END:VCALENDAR" => break,
+            "END:VCALENDAR" => {
+                closed_calendar = true;
+                break;
+            }
             "BEGIN:VEVENT" => {
-                in_event = true;
-                seen_event = true;
+                if in_calendar && !closed_event {
+                    in_event = true;
+                    seen_event = true;
+                }
                 continue;
             }
-            "END:VEVENT" => break,
+            "END:VEVENT" => {
+                if in_event {
+                    closed_event = true;
+                }
+                in_event = false;
+                continue;
+            }
             _ => {}
         }
         if !in_event {
@@ -811,15 +931,18 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
             _ => event.other_properties += 1,
         }
     }
-    if !in_calendar || !seen_event {
-        return Err("not an iCalendar payload with a VEVENT".into());
+    if !in_calendar || !seen_event || !closed_event || !closed_calendar {
+        return Err("not a complete iCalendar payload with a VEVENT".into());
     }
     if event.start.is_none() {
         event.warnings.push("event has no DTSTART".into());
     }
     if let (Some(start), Some(end)) = (event.start, event.end) {
         if end < start {
-            event.warnings.push("DTEND is before DTSTART".into());
+            // Refused, not warned-and-kept: a negative
+            // duration event is malformed, and every
+            // downstream consumer would have to guess.
+            return Err("DTEND is before DTSTART".into());
         }
     }
     if event.uid.is_empty() {
@@ -850,9 +973,11 @@ pub fn render_icalendar(event: &CalendarEvent) -> Result<String, String> {
         lines.push(format!("UID:{}", escape_text(&event.uid)));
     }
     if let Some(start) = event.start {
+        start.validate()?;
         lines.push(format!("DTSTART:{}", start.render()));
     }
     if let Some(end) = event.end {
+        end.validate()?;
         lines.push(format!("DTEND:{}", end.render()));
     }
     if !event.summary.is_empty() {

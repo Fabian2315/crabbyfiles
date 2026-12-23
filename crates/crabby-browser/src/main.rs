@@ -19,8 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
-//!       [--width PX] [--height PX] (render size, default 1280x800)
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry]//!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -523,6 +522,9 @@ enum Action {
     HistoryRemove(String),
     BookmarkRemove(u64),
     ReadingOpen(u64),
+    ReadingSnapshot(u64),
+    ReadingSnapshotExport(u64),
+    ReadingSnapshotClear(u64),
     ReadingToggleRead(u64),
     ReadingRemove(u64),
     ReadingEdit(u64),
@@ -588,8 +590,12 @@ struct App {
     reading_unread_only: bool,
     /// Open modal chrome editor (reading item / tab group).
     editor: Option<ChromeEditor>,
-    /// In-progress tab drag (Leap-16 drag-to-group), if any.
+    /// In-progress tab drag (Leap-16 drag-to-group; Leap-17
+    /// multi-select block / whole-group / tear-off), if any.
     tab_drag: Option<TabDrag>,
+    /// Leap-17 tab multi-selection (Ctrl/Cmd-click toggle,
+    /// Shift-click range). Painted only above one tab.
+    selection: TabSelection,
     /// Physical drop cells from the last strip paint, for
     /// drag target resolution between frames.
     strip_drop_cells: Vec<DropCell>,
@@ -605,6 +611,10 @@ struct App {
     menu_open: bool,
     clear_dialog: Option<ClearSelection>,
     reader_open: bool,
+    /// Offline snapshot open in the reader overlay (Leap-18):
+    /// (title, source label, paragraphs). Cleared on close /
+    /// navigate; the live page reader is used when None.
+    snapshot_reader: Option<(String, String, Vec<String>)>,
     autofill_open: bool,
     autofill: AutofillProfile,
     reader_prefs: ReaderPrefs,
@@ -640,9 +650,9 @@ struct App {
     script_dialogs: std::collections::VecDeque<String>,
     /// `location.href = ...` target waiting to be followed.
     pending_script_navigation: Option<String>,
-    /// Programmatic scroll waiting for the next page layout
-    /// (applied + clamped there, like `pending_anchor`).
-    pending_scroll_request: Option<ScrollRequest>,
+    /// Programmatic scrolls waiting for the next page layout
+    /// (applied in order + clamped there, like `pending_anchor`).
+    pending_scroll_requests: Vec<ScrollRequest>,
     /// Script-navigation chain for loop protection.
     script_nav_chain: Vec<String>,
     following_script_nav: bool,
@@ -846,6 +856,7 @@ impl App {
             reading_unread_only: false,
             editor: None,
             tab_drag: None,
+            selection: TabSelection::new(),
             strip_drop_cells: Vec::new(),
             site_permissions: SitePermissions::new(),
             downloads: Downloads::new(),
@@ -859,6 +870,7 @@ impl App {
             menu_open: false,
             clear_dialog: None,
             reader_open: false,
+            snapshot_reader: None,
             autofill_open: false,
             autofill: AutofillProfile::default(),
             reader_prefs: ReaderPrefs::default(),
@@ -879,7 +891,7 @@ impl App {
             pending_download_attr: None,
             script_dialogs: std::collections::VecDeque::new(),
             pending_script_navigation: None,
-            pending_scroll_request: None,
+            pending_scroll_requests: Vec::new(),
             script_nav_chain: Vec::new(),
             following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
@@ -941,14 +953,32 @@ impl App {
             .page_for_current()
             .map(|page| page.doc.reader_paragraphs())
             .unwrap_or_default();
+        // Leap-19: real favicon capture (discovery + fetch +
+        // decode + thumbnail) when the page is loaded. A
+        // failed capture keeps the generated tile; nothing
+        // is faked and saving never fails over an icon.
+        let favicon = self
+            .page_for_current()
+            .and_then(|page| fetch_favicon_for_document(&page.doc));
         match self.reading_list.save_with_metadata(
             &entry.url,
             &entry.title,
             &paragraphs,
             now_secs(),
         ) {
-            Some((_, meta)) => {
-                self.status = if meta.reading_minutes > 0 {
+            Some((id, meta)) => {
+                if favicon.is_some() {
+                    self.reading_list.set_favicon(id, favicon);
+                }
+                let has_snapshot = self.reading_list.snapshot_for(id).is_some();
+                self.status = if has_snapshot {
+                    format!(
+                        "{} \u{b7} {} {}",
+                        self.tr("snapshot_saved"),
+                        meta.reading_minutes.max(1),
+                        self.tr("min_read")
+                    )
+                } else if meta.reading_minutes > 0 {
                     format!(
                         "{} \u{b7} {} {} \u{b7} {}",
                         self.tr("saved_with_tags"),
@@ -982,11 +1012,16 @@ impl App {
 
     /// Finish a tab drag on pointer-up: apply the drop and
     /// report it in the status line. A click (no threshold
-    /// crossed) leaves the activation from mouse-down alone.
+    /// crossed) leaves the activation from mouse-down alone,
+    /// except a chip click toggles collapse here (Leap-17
+    /// defers it so the chip can also start a group drag)
+    /// and a plain click on a selected tab collapses the
+    /// multi-selection to that tab.
     fn finish_tab_drag(&mut self) {
         let Some(drag) = self.tab_drag.take() else {
             return;
         };
+        let payload = drag.payload_ids.clone();
         match apply_drop(&mut self.session, &drag) {
             DragEffect::Grouped(gid) => {
                 let label = self
@@ -994,24 +1029,120 @@ impl App {
                     .group(gid)
                     .map(|g| g.label())
                     .unwrap_or_default();
-                self.status = format!("{}: {label}", self.tr("tab_grouped"));
+                self.status = if payload.len() > 1 {
+                    format!("{} {}: {label}", payload.len(), self.tr("tabs_grouped"))
+                } else {
+                    format!("{}: {label}", self.tr("tab_grouped"))
+                };
+                self.selection.clear();
             }
             DragEffect::Reordered(_) => self.status = self.tr("tab_moved"),
             DragEffect::UngroupedToEnd => self.status = self.tr("group_removed"),
-            DragEffect::Click | DragEffect::NoChange => {}
+            DragEffect::MovedBlock { count, .. } => {
+                self.status = format!("{count} {}", self.tr("tabs_moved"));
+            }
+            DragEffect::GroupMoved { .. } => {
+                self.status = self.tr("group_moved");
+            }
+            DragEffect::TearOff(plan) => {
+                self.spawn_tear_off(&plan, &payload);
+            }
+            DragEffect::Click => {
+                if let Some(gid) = drag.group_drag {
+                    // Chip click: collapse/expand, as before.
+                    self.apply(Action::GroupChip(gid));
+                } else if self.selection.len() > 1 && self.selection.contains(drag.tab_id) {
+                    let session = &self.session;
+                    self.selection.select_single(session, drag.tab_id);
+                }
+            }
+            DragEffect::NoChange => {}
         }
+        self.selection.prune(&self.session);
         self.sync_address();
     }
 
-    /// Ctrl+Shift+Left/Right: move the active tab visually.
-    /// The logical delta flips in RTL so the tab follows the
-    /// arrow key on screen; pinned/group rules match drag.
+    /// Leap-17 tear-off: write the bounded handoff file,
+    /// spawn this binary with `--tearoff <file>`, and only
+    /// then remove the payload from this window. Any failure
+    /// before the spawn leaves the session untouched and
+    /// says so; the child deletes the handoff after reading.
+    fn spawn_tear_off(&mut self, plan: &TearOffPlan, payload: &[u64]) -> bool {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "crabby-browser-tearoff-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        let spawned = std::fs::write(&path, plan.encode()).and_then(|()| {
+            let exe = std::env::current_exe()?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--tearoff").arg(&path);
+            cmd.arg("--lang").arg(self.locale.tag());
+            cmd.spawn()
+        });
+        match spawned {
+            Ok(_child) => {
+                let left = remove_torn_tabs(&mut self.session, payload);
+                self.selection.clear();
+                self.status = format!("{left} {}", self.tr("torn_off"));
+                self.sync_address();
+                true
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                self.status = self.tr("tear_off_failed");
+                false
+            }
+        }
+    }
+
+    /// Menu/keyboard tear-off of the current selection, or
+    /// the active tab's whole group, or just the active tab.
+    fn tear_off_current(&mut self) {
+        let (payload, group_drag) = if self.selection.len() > 1 {
+            (self.selection.ordered_ids(&self.session), None)
+        } else if let Some(gid) = self.session.active().group_id {
+            (
+                self.session
+                    .group_members(gid)
+                    .iter()
+                    .map(|i| self.session.tabs()[*i].id)
+                    .collect(),
+                Some(gid),
+            )
+        } else {
+            (vec![self.session.active().id], None)
+        };
+        match plan_tear_off(&self.session, &payload, group_drag) {
+            Some(plan) => {
+                self.spawn_tear_off(&plan, &payload);
+            }
+            None => self.status = self.tr("tear_off_failed"),
+        }
+    }
+
+    /// Ctrl+Shift+Left/Right: move the active tab visually,
+    /// or the whole multi-selection / active group as a block
+    /// (Leap-17). The logical delta flips in RTL so the tabs
+    /// follow the arrow key on screen; pinned/group rules
+    /// match drag.
     fn move_active_tab_visual(&mut self, visual_delta: isize) {
         let delta = if self.rtl() {
             -visual_delta
         } else {
             visual_delta
         };
+        if self.selection.len() > 1 {
+            let payload = self.selection.ordered_ids(&self.session);
+            if move_block_keyboard(&mut self.session, &payload, None, delta).is_some() {
+                self.status = format!("{} {}", payload.len(), self.tr("tabs_moved"));
+                self.sync_address();
+            }
+            return;
+        }
         let index = self.session.active_index();
         if move_tab_keyboard(&mut self.session, index, delta).is_some() {
             self.status = self.tr("tab_moved");
@@ -1169,6 +1300,7 @@ impl App {
         self.page_scroll_boxes.clear();
         self.scroll_drag = None;
         self.reader_open = false;
+        self.snapshot_reader = None;
         self.page_scroll = 0.0;
         self.page_scroll_x = 0.0;
         self.menu_open = false;
@@ -1237,7 +1369,19 @@ impl App {
         let override_dir =
             std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
         let dir = downloads_dir(override_dir.as_deref());
-        match save_download(&dir, &filename, &fetched.bytes) {
+        // Leap-18 streaming writer: chunked append to the
+        // stable .part, size+SHA-256 verified at publish.
+        // (The fetch above is still whole-body; the write /
+        // resume layer streams -- see GAPS.)
+        let streamed = (|| -> std::io::Result<std::path::PathBuf> {
+            let mut part = PartDownload::begin(&dir, &filename)?;
+            for chunk in fetched.bytes.chunks(64 * 1024) {
+                part.write_chunk(chunk)?;
+            }
+            let (path, _digest) = part.finish(Some(total), Some(&digest))?;
+            Ok(path)
+        })();
+        match streamed {
             Ok(path) => {
                 self.downloads
                     .complete_verified(id, total, &path.to_string_lossy(), Some(&digest));
@@ -1255,12 +1399,279 @@ impl App {
                 );
             }
             Err(e) => {
-                let msg = format!("Download failed: could not save {filename}: {e}");
+                // Leap-19: the .part stays for ranged resume;
+                // record its exact size so Resume re-plans
+                // from disk truth.
+                let held = self.held_part_bytes(&filename);
+                self.downloads.note_held(id, held);
+                let msg = format!(
+                    "Download failed: could not save {filename}: {e}; {} held for retry",
+                    human_bytes(held)
+                );
                 self.downloads.fail(id, msg.clone());
                 self.status = msg;
             }
         }
         self.sync_stores();
+    }
+
+    /// Downloads directory honoring the QA override env.
+    fn downloads_dir_now(&self) -> std::path::PathBuf {
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
+        downloads_dir(override_dir.as_deref())
+    }
+
+    /// Held `.part` size on disk for one download (regular
+    /// file only; a planted symlink counts as nothing held).
+    fn held_part_bytes(&self, filename: &str) -> u64 {
+        let part = part_path_for(&self.downloads_dir_now(), filename);
+        match std::fs::symlink_metadata(&part) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => meta.len(),
+            _ => 0,
+        }
+    }
+
+    /// Pause/resume/retry wiring (Leap-19). Pause records
+    /// the exact held `.part` size and holds the row Paused
+    /// (the fetch itself is synchronous, so pause cannot
+    /// interrupt an in-flight body -- labeled in GAPS);
+    /// Resume/Retry issues a real ranged request through
+    /// `fetch_range` and feeds the streaming writer.
+    fn pause_or_resume_download(&mut self, id: u64) {
+        let Some(row) = self.downloads.get(id).cloned() else {
+            return;
+        };
+        match row.state {
+            DownloadState::Active | DownloadState::Queued => {
+                let held = self.held_part_bytes(&row.filename).max(row.received_bytes);
+                self.downloads.hold_paused(id, held);
+                self.status = format!(
+                    "Paused {} - {} held; Resume continues with a ranged request",
+                    row.filename,
+                    human_bytes(held)
+                );
+                self.save_profile();
+            }
+            DownloadState::Paused | DownloadState::Failed => self.resume_download(id),
+            _ => {}
+        }
+    }
+
+    fn resume_download(&mut self, id: u64) {
+        let Some(plan) = self.downloads.retry(id) else {
+            let reason = match self.downloads.resume_plan(id) {
+                Some(ResumePlan::NotResumable { reason }) => reason,
+                _ => "not resumable",
+            };
+            self.status = format!("Download cannot resume: {reason}");
+            return;
+        };
+        self.downloads.activate(id);
+        let Some(row) = self.downloads.get(id).cloned() else {
+            return;
+        };
+        let dir = self.downloads_dir_now();
+        let fail = |app: &mut App, msg: String| {
+            app.downloads.fail(id, msg.clone());
+            app.status = msg;
+            app.save_profile();
+        };
+        match plan {
+            ResumePlan::VerifyOnly => {
+                // All bytes held: verify + publish, no fetch.
+                let held = self.held_part_bytes(&row.filename);
+                match PartDownload::resume(&dir, &row.filename, held) {
+                    Ok((part, _)) => {
+                        match part.finish(row.total_bytes, row.expected_sha256.as_deref()) {
+                            Ok((path, digest)) => {
+                                let total = row.total_bytes.unwrap_or(held);
+                                self.downloads.complete_verified(
+                                    id,
+                                    total,
+                                    &path.to_string_lossy(),
+                                    Some(&digest),
+                                );
+                                self.status = format!(
+                                    "Downloaded {} ({}) to {} - verified held bytes, no fetch needed",
+                                    row.filename,
+                                    human_bytes(total),
+                                    path.display()
+                                );
+                                self.save_profile();
+                            }
+                            Err(e) => fail(self, format!("Download failed: {e}")),
+                        }
+                    }
+                    Err(e) => fail(self, format!("Download failed: {e}")),
+                }
+            }
+            ResumePlan::Fresh { reason } => {
+                self.status = format!("Restarting {} from byte 0 ({reason})", row.filename);
+                match fetch(&row.source_url) {
+                    Ok(fetched) => self.finish_resumed_body(id, &row, fetched, None),
+                    Err(e) => fail(
+                        self,
+                        format!("Download failed: could not fetch {}: {e}", row.filename),
+                    ),
+                }
+            }
+            ResumePlan::Range { from, if_range } => {
+                // The disk is the truth: re-plan from the
+                // exact held offset, never the recorded one.
+                let held = self.held_part_bytes(&row.filename);
+                if held == 0 {
+                    self.status = format!(
+                        "Restarting {} from byte 0 (no held .part on disk)",
+                        row.filename
+                    );
+                    match fetch(&row.source_url) {
+                        Ok(fetched) => self.finish_resumed_body(id, &row, fetched, None),
+                        Err(e) => fail(
+                            self,
+                            format!("Download failed: could not fetch {}: {e}", row.filename),
+                        ),
+                    }
+                    return;
+                }
+                let _ = from;
+                self.status = format!(
+                    "Resuming {} at {} with Range + If-Range",
+                    row.filename,
+                    human_bytes(held)
+                );
+                match fetch_range(&row.source_url, held, Some(&if_range)) {
+                    Ok(fetched) => {
+                        self.finish_resumed_body(id, &row, fetched, Some(held));
+                    }
+                    Err(e) => {
+                        self.downloads.note_held(id, held);
+                        fail(
+                            self,
+                            format!(
+                                "Download failed: ranged resume of {} failed ({e}); {} held for retry",
+                                row.filename,
+                                human_bytes(held)
+                            ),
+                        );
+                    }
+                }
+            }
+            ResumePlan::NotResumable { reason } => {
+                self.status = format!("Download cannot resume: {reason}");
+            }
+        }
+    }
+
+    /// Feed a resume/restart response into the streaming
+    /// writer: verdict first (206 append / 200 restart /
+    /// reject keeps held bytes), then chunked writes,
+    /// size+SHA-256 verification and no-clobber publish.
+    /// `held` is Some(offset) for a ranged response, None
+    /// for a fresh whole-body restart.
+    fn finish_resumed_body(
+        &mut self,
+        id: u64,
+        row: &Download,
+        fetched: Fetched,
+        held: Option<u64>,
+    ) {
+        let dir = self.downloads_dir_now();
+        if fetched.truncated {
+            self.downloads.fail(
+                id,
+                "Download failed: response is larger than the 32 MiB download limit; held bytes kept",
+            );
+            self.status =
+                "Download failed: larger than the 32 MiB download limit; held bytes kept".into();
+            self.save_profile();
+            return;
+        }
+        let verdict = match held {
+            Some(offset) => {
+                range_verdict(fetched.status, &fetched.headers, offset, row.total_bytes)
+            }
+            None => {
+                if (200..300).contains(&fetched.status) {
+                    RangeVerdict::RestartFromBody
+                } else {
+                    RangeVerdict::Reject
+                }
+            }
+        };
+        if verdict == RangeVerdict::Reject {
+            if let Some(offset) = held {
+                self.downloads.note_held(id, offset);
+            }
+            let msg = format!(
+                "Download failed: resume response {} {} was rejected; {} held for retry",
+                fetched.status,
+                fetched.status_text,
+                human_bytes(held.unwrap_or(0))
+            );
+            self.downloads.fail(id, msg.clone());
+            self.status = msg;
+            self.save_profile();
+            return;
+        }
+        // Total: Content-Range total on append, body length
+        // on restart, recorded total otherwise.
+        let range_total = fetched
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-range"))
+            .and_then(|(_, v)| parse_content_range(v))
+            .and_then(|cr| cr.total);
+        let total = match verdict {
+            RangeVerdict::Append => range_total
+                .or(row.total_bytes)
+                .unwrap_or_else(|| held.unwrap_or(0) + fetched.bytes.len() as u64),
+            _ => fetched.bytes.len() as u64,
+        };
+        let (etag, last_modified) = validators_from_headers(&fetched.headers);
+        self.downloads
+            .note_response(id, Some(total), etag.as_deref(), last_modified.as_deref());
+        let streamed = (|| -> std::io::Result<(std::path::PathBuf, String)> {
+            let mut part = match held {
+                Some(offset) => PartDownload::resume(&dir, &row.filename, offset)?.0,
+                None => PartDownload::begin(&dir, &row.filename)?,
+            };
+            part.apply_verdict(verdict)?;
+            for chunk in fetched.bytes.chunks(64 * 1024) {
+                part.write_chunk(chunk)?;
+            }
+            part.finish(Some(total), row.expected_sha256.as_deref())
+        })();
+        match streamed {
+            Ok((path, digest)) => {
+                self.downloads
+                    .complete_verified(id, total, &path.to_string_lossy(), Some(&digest));
+                let how = match verdict {
+                    RangeVerdict::Append => {
+                        format!("resumed at {} (206 append)", human_bytes(held.unwrap_or(0)))
+                    }
+                    _ => "restarted from byte 0 (server sent the full body)".to_string(),
+                };
+                self.status = format!(
+                    "Downloaded {} ({}) to {} - {how}",
+                    row.filename,
+                    human_bytes(total),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                let held_now = self.held_part_bytes(&row.filename);
+                self.downloads.note_held(id, held_now);
+                let msg = format!(
+                    "Download failed: could not save {}: {e}; {} held for retry",
+                    row.filename,
+                    human_bytes(held_now)
+                );
+                self.downloads.fail(id, msg.clone());
+                self.status = msg;
+            }
+        }
+        self.save_profile();
     }
 
     /// Parse + present an already-fetched response (navigation
@@ -1316,7 +1727,7 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
-                let mut script_scroll = None;
+                let mut script_scroll = Vec::new();
                 let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
@@ -1332,7 +1743,7 @@ impl App {
                     let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
-                    script_scroll = report.scroll_request;
+                    script_scroll = report.scroll_requests;
                     self.script_dialogs.extend(report.alert_messages);
                     runtime = Some(page_runtime);
                 } else if is_image {
@@ -1373,9 +1784,7 @@ impl App {
                     self.pending_script_navigation =
                         resolve_url(&fetched.final_url, &target).or(Some(target));
                 }
-                if script_scroll.is_some() {
-                    self.pending_scroll_request = script_scroll;
-                }
+                self.pending_scroll_requests.extend(script_scroll);
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage::new(
                     fetched.final_url,
@@ -1658,9 +2067,7 @@ impl App {
         doc.load_webfonts();
         let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
         self.script_dialogs.extend(report.alert_messages);
-        if report.scroll_request.is_some() {
-            self.pending_scroll_request = report.scroll_request;
-        }
+        self.pending_scroll_requests.extend(report.scroll_requests);
         doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage::new(url.to_string(), doc, false, Some(runtime)));
@@ -1782,12 +2189,49 @@ impl App {
                 .as_ref()
                 .map(|page| page.doc.referrer_policy)
                 .unwrap_or_default();
-            self.pending_initiator =
-                Some((self.session.active().current.url.clone(), policy));
+            self.pending_initiator = Some((self.session.active().current.url.clone(), policy));
             self.following_script_nav = true;
             self.navigate_input(&target);
             self.following_script_nav = false;
             self.pending_initiator = None;
+        }
+    }
+
+    /// Fire coalesced `scroll`/`scrollend` events queued by
+    /// shell scrolls (wheel/drag/keyboard/layout clamp) synced
+    /// into the realm during draw. Called from the event loop
+    /// after input handling, never during draw. Handler scroll
+    /// requests queue for the next layout like any dispatch.
+    fn dispatch_pending_scroll_events(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        if !page
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.has_pending_scroll_events())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(runtime) = page.runtime.take() else {
+            return;
+        };
+        let (outcome, runtime) = dispatch_scroll_events(&mut page.doc, runtime);
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+        if self.pending_script_navigation.is_some() {
+            self.follow_script_navigation();
         }
     }
 
@@ -1817,9 +2261,8 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
-        if outcome.scroll_request.is_some() {
-            self.pending_scroll_request = outcome.scroll_request.clone();
-        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -1947,9 +2390,8 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
-        if outcome.scroll_request.is_some() {
-            self.pending_scroll_request = outcome.scroll_request.clone();
-        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -1983,9 +2425,8 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
-        if outcome.scroll_request.is_some() {
-            self.pending_scroll_request = outcome.scroll_request.clone();
-        }
+        self.pending_scroll_requests
+            .extend(outcome.scroll_requests.iter().cloned());
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -2099,8 +2540,7 @@ impl App {
                 .map(|page| page.doc.referrer_policy)
                 .unwrap_or_default()
         });
-        self.pending_initiator =
-            Some((self.session.active().current.url.clone(), policy));
+        self.pending_initiator = Some((self.session.active().current.url.clone(), policy));
         self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
@@ -2116,6 +2556,7 @@ impl App {
         };
         if let Some(url) = moved {
             self.reader_open = false;
+            self.snapshot_reader = None;
             self.page_scroll = 0.0;
             self.page_scroll_x = 0.0;
             if url.starts_with("crabby://") {
@@ -2843,8 +3284,7 @@ impl App {
         }
         match submission.method {
             FormMethod::Get => {
-                self.pending_initiator =
-                    Some((document_url.clone(), document_policy));
+                self.pending_initiator = Some((document_url.clone(), document_policy));
                 self.navigate_input(&submission.url);
                 self.pending_initiator = None;
             }
@@ -2861,13 +3301,17 @@ impl App {
                 request.credentials = CredentialsMode::Include;
                 request.referrer_url = Some(document_url.clone());
                 request.referrer_policy = Some(document_policy);
-                self.pending_document_referrer = referrer_header(
-                    document_policy,
-                    &document_url,
+                self.pending_document_referrer =
+                    referrer_header(document_policy, &document_url, &submission.url)
+                        .unwrap_or_default();
+                // Form POST navigation: SameSite compares
+                // against the submitting document.
+                let fetched = fetch_request_from(
                     &submission.url,
-                )
-                .unwrap_or_default();
-                let fetched = fetch_request(&submission.url, &request);
+                    &request,
+                    &document_url,
+                    document_policy,
+                );
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
                 {
@@ -3007,6 +3451,34 @@ impl App {
         }
     }
 
+    /// Export one item's offline snapshot as a standalone
+    /// HTML archive in Downloads (Leap-19), atomically and
+    /// collision-free via the download save path.
+    fn export_reading_snapshot(&mut self, id: u64) {
+        let item = self
+            .reading_list
+            .items()
+            .iter()
+            .find(|i| i.id == id)
+            .cloned();
+        let (Some(item), Some(html)) = (item, self.reading_list.export_snapshot_html(id)) else {
+            self.status = "No offline snapshot for this item".into();
+            return;
+        };
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
+        let dir = downloads_dir(override_dir.as_deref());
+        let filename = snapshot_export_filename(&item);
+        match save_download(&dir, &filename, html.as_bytes()) {
+            Ok(path) => {
+                self.status = format!("{}: {}", self.tr("export_snapshot"), path.display());
+            }
+            Err(e) => {
+                self.status = format!("Snapshot export failed: {e}");
+            }
+        }
+    }
+
     /// Import a Netscape HTML file (our export or a Chrome /
     /// Firefox bookmark file) chosen in the file picker. The
     /// read is capped; parsing/merging is the backend's
@@ -3068,6 +3540,7 @@ impl App {
                 self.session.activate(i);
                 self.restore_scroll();
                 self.reader_open = false;
+                self.snapshot_reader = None;
                 self.sync_address();
                 self.refresh_find();
             }
@@ -3222,6 +3695,53 @@ impl App {
                                     .into();
                         }
                     },
+                    "group-selected" => {
+                        let indices: Vec<usize> = self
+                            .session
+                            .tabs()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| self.selection.contains(t.id))
+                            .map(|(i, _)| i)
+                            .collect();
+                        if indices.len() >= 2 {
+                            let color = self.session.next_group_color();
+                            if self.session.create_group(&indices, "", color).is_some() {
+                                self.status =
+                                    format!("{} {}", indices.len(), self.tr("tabs_grouped"));
+                                self.selection.clear();
+                            }
+                        } else {
+                            self.status = self.tr("select_tabs_hint");
+                        }
+                    }
+                    "tear-off" => self.tear_off_current(),
+                    "close-selected" => {
+                        self.stash_scroll();
+                        let mut ids = self.selection.ordered_ids(&self.session);
+                        ids.sort_by_key(|id| {
+                            std::cmp::Reverse(
+                                self.session
+                                    .tabs()
+                                    .iter()
+                                    .position(|t| t.id == *id)
+                                    .unwrap_or(0),
+                            )
+                        });
+                        let mut closed = 0;
+                        for id in &ids {
+                            if let Some(i) = self.session.tabs().iter().position(|t| t.id == *id) {
+                                if self.session.close_tab(i).is_some() {
+                                    closed += 1;
+                                }
+                            }
+                        }
+                        self.selection.clear();
+                        self.restore_scroll();
+                        self.status =
+                            format!("Closed {closed} selected tab(s) - Ctrl+Shift+T restores");
+                        self.sync_address();
+                    }
                     "close-others" => {
                         self.stash_scroll();
                         let keep = self.session.active_index();
@@ -3328,10 +3848,14 @@ impl App {
                 self.find.clear();
             }
             Action::ReaderOpen => {
+                self.snapshot_reader = None;
                 self.reader_open = true;
                 self.reader_scroll = 0.0;
             }
-            Action::ReaderClose => self.reader_open = false,
+            Action::ReaderClose => {
+                self.reader_open = false;
+                self.snapshot_reader = None;
+            }
             Action::AutofillClose => self.autofill_open = false,
             Action::PrintOpen => {
                 self.print_open = true;
@@ -3453,6 +3977,45 @@ impl App {
                 let n = self.reading_list.clear_read();
                 self.status = format!("Cleared {n} read item(s) from the reading list");
             }
+            Action::ReadingSnapshot(id) => {
+                // Leap-18: reopen the captured article offline
+                // in the reader overlay; no fetch happens.
+                let opened = self
+                    .reading_list
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .and_then(|item| {
+                        item.snapshot.as_ref().map(|snap| {
+                            (
+                                item.title.clone(),
+                                format!("{} \u{b7} {}", self.tr("offline_snapshot"), item.host()),
+                                snap.paragraphs.clone(),
+                            )
+                        })
+                    });
+                match opened {
+                    Some(reader) => {
+                        self.snapshot_reader = Some(reader);
+                        self.reader_open = true;
+                        self.reader_scroll = 0.0;
+                        self.reading_list.mark_read(id, now_secs());
+                        self.status = self.tr("offline_snapshot");
+                    }
+                    None => {
+                        self.status = "No offline snapshot for this item".into();
+                    }
+                }
+            }
+            Action::ReadingSnapshotExport(id) => self.export_reading_snapshot(id),
+            Action::ReadingSnapshotClear(id) => {
+                if self.reading_list.clear_snapshot(id) {
+                    self.status = self.tr("snapshot_deleted");
+                    self.save_profile();
+                } else {
+                    self.status = "No offline snapshot for this item".into();
+                }
+            }
             Action::ReadingEdit(id) => self.open_reading_editor(id),
             Action::GroupEdit(id) => self.open_group_editor(id),
             Action::EditorField(index) => {
@@ -3488,11 +4051,7 @@ impl App {
             }
             Action::ReadingImport => self.open_reading_import_picker(),
             Action::ReadingExport => self.export_reading_list(),
-            Action::DownloadPauseResume(id) => {
-                if !self.downloads.pause(id) {
-                    self.downloads.resume(id);
-                }
-            }
+            Action::DownloadPauseResume(id) => self.pause_or_resume_download(id),
             Action::DownloadCancel(id) => {
                 self.downloads.cancel(id);
             }
@@ -3695,10 +4254,19 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                 .get(*i)
                 .map(|t| t.title().to_string())
                 .unwrap_or_default();
-            let label = match app.session.group_of_tab(*i) {
+            let mut label = match app.session.group_of_tab(*i) {
                 Some(group) => format!("{title} ({}: {})", app.tr("tab_group"), group.label()),
                 None => title,
             };
+            if app.selection.len() > 1
+                && app
+                    .session
+                    .tabs()
+                    .get(*i)
+                    .is_some_and(|t| app.selection.contains(t.id))
+            {
+                label = format!("{label} ({})", app.tr("tabs_selected"));
+            }
             (label, Role::Tab)
         }
         Action::CloseTab(_) => (app.tr("close_tab"), Role::Button),
@@ -3714,7 +4282,7 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                         app.session.group_members(*id).len(),
                         "tabs",
                         if g.collapsed { "collapsed" } else { "expanded" },
-                        app.tr("drag_tab_hint")
+                        app.tr("drag_group_hint")
                     )
                 })
                 .unwrap_or_else(|| app.tr("tab_group"));
@@ -3815,6 +4383,9 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                 .unwrap_or_else(|| app.tr("all_tags")),
             Role::ToggleButton,
         ),
+        Action::ReadingSnapshot(_) => (app.tr("read_offline"), Role::Button),
+        Action::ReadingSnapshotExport(_) => (app.tr("export_snapshot"), Role::Button),
+        Action::ReadingSnapshotClear(_) => (app.tr("delete_snapshot"), Role::Button),
         Action::ReadingImport => (app.tr("import"), Role::Button),
         Action::ReadingExport => (app.tr("export"), Role::Button),
         Action::SuggestionRow(index) => (
@@ -3957,19 +4528,21 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 28.0, app.rtl()),
         &app.tr("page_dialog"),
-        rect.x() + 28.0,
         rect.y() + 40.0,
         17.0,
         t.text,
     );
     let host_label = text.fit(&host, 12.0, rect.width() - 56.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 28.0, app.rtl()),
         &host_label,
-        rect.x() + 28.0,
         rect.y() + 62.0,
         12.0,
         t.text_muted,
@@ -4001,26 +4574,28 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
     }
     for (i, line) in lines.iter().enumerate() {
         let shown = text.fit(line, 14.0, rect.width() - 56.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &shown,
-            rect.x() + 28.0,
             rect.y() + 96.0 + i as f32 * 22.0,
             14.0,
             t.text,
         );
     }
     if queued > 1 {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &format!("{} more dialog(s) queued", queued - 1),
-            rect.x() + 28.0,
             rect.bottom() - 28.0,
             12.0,
             t.text_muted,
         );
     }
-    let ok = Rect::new(rect.right() - 140.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let ok = rm(dialog_buttons(mr(rect), app.rtl()).primary);
     button(
         app,
         text,
@@ -4047,18 +4622,23 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    text.draw(
+    // Leap-19: preview leading, settings trailing (swap in
+    // RTL); labels start-aligned. Page content unmirrored.
+    let layout = print_layout(mr(rect), app.rtl());
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &app.tr("print"),
-        rect.x() + 28.0,
         rect.y() + 42.0,
         20.0,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.note,
         &app.tr("print_note"),
-        rect.x() + 28.0,
         rect.y() + 66.0,
         12.5,
         t.text_muted,
@@ -4068,7 +4648,7 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pages = paginate(&settings, &title, &paras);
     let selected = parse_page_range(&settings.range_text, pages.len());
     // Preview sheet.
-    let sheet = Rect::new(rect.x() + 28.0, rect.y() + 88.0, 500.0, 452.0);
+    let sheet = rm(layout.sheet);
     p.fill_rect(sheet, Color::rgb(0x8a, 0x90, 0x9c));
     let (pw, ph) = settings.page_points();
     let scale = ((sheet.width() - 48.0) / pw).min((sheet.height() - 48.0) / ph);
@@ -4151,16 +4731,17 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Ok(sel) => format!("{} page(s) total, {} selected", pages.len(), sel.len()),
         Err(e) => e.clone(),
     };
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.page_note,
         &page_note,
-        rect.x() + 28.0,
         rect.bottom() - 24.0,
         12.5,
         t.text_muted,
     );
     // Settings column.
-    let col = Rect::new(rect.x() + 556.0, rect.y() + 88.0, 336.0, 452.0);
+    let col = rm(layout.settings);
     let rows: [(String, String, &'static str); 4] = [
         (
             app.tr("paper_size"),
@@ -4189,13 +4770,30 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     ];
     let mut y = col.y();
     for (label, value, key) in rows {
-        text.draw(p, &label, col.x(), y + 16.0, 13.0, t.text_muted);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(col), 0.0, app.rtl()),
+            &label,
+            y + 16.0,
+            13.0,
+            t.text_muted,
+        );
         let btn = Rect::new(col.x(), y + 24.0, col.width(), 40.0);
         button(app, text, p, btn, &value, false, Action::PrintCycle(key));
         y += 76.0;
     }
-    text.draw(p, &app.tr("scale"), col.x(), y + 16.0, 13.0, t.text_muted);
-    let minus = Rect::new(col.x(), y + 24.0, 64.0, 40.0);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 0.0, app.rtl()),
+        &app.tr("scale"),
+        y + 16.0,
+        13.0,
+        t.text_muted,
+    );
+    let (minus_m, plus_m) = print_scale_buttons(mr(col), y + 24.0, app.rtl());
+    let minus = rm(minus_m);
     button(app, text, p, minus, "-", false, Action::PrintScale(-10));
     text.draw_center(
         p,
@@ -4205,13 +4803,14 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         15.0,
         t.text,
     );
-    let plus = Rect::new(col.right() - 64.0, y + 24.0, 64.0, 40.0);
+    let plus = rm(plus_m);
     button(app, text, p, plus, "+", false, Action::PrintScale(10));
     y += 76.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(col), 0.0, app.rtl()),
         &app.tr("pages_range"),
-        col.x(),
         y + 16.0,
         13.0,
         t.text_muted,
@@ -4224,15 +4823,16 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         (settings.range_text.clone(), t.text)
     };
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(range_rect), 14.0, app.rtl()),
         &range_shown,
-        range_rect.x() + 14.0,
         range_rect.center().y + 5.0,
         14.0,
         range_color,
     );
-    let save = Rect::new(col.x(), rect.bottom() - 64.0, 196.0, 44.0);
+    let save = rm(layout.save);
     button(
         app,
         text,
@@ -4242,7 +4842,7 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         true,
         Action::PrintSavePdf,
     );
-    let cancel = Rect::new(col.right() - 124.0, rect.bottom() - 64.0, 124.0, 44.0);
+    let cancel = rm(layout.cancel);
     button(
         app,
         text,
@@ -4286,9 +4886,11 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             color: Color,
             collapsed: bool,
             members: usize,
+            first_index: usize,
         },
         Tab {
             index: usize,
+            id: u64,
             title: String,
             pinned: bool,
             internal: bool,
@@ -4307,10 +4909,12 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                     color: Color::rgb(r, gr, b),
                     collapsed: g.collapsed,
                     members: app.session.group_members(*id).len(),
+                    first_index: app.session.group_members(*id).first().copied().unwrap_or(0),
                 }
             }),
             StripItem::Tab(i) => app.session.tabs().get(*i).map(|tab| Cell::Tab {
                 index: *i,
+                id: tab.id,
                 title: tab.title().to_string(),
                 pinned: tab.pinned,
                 internal: tab.current.url.starts_with("crabby://"),
@@ -4359,6 +4963,17 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         .filter(|d| d.active && !d.is_cancelled())
         .map(|d| d.target);
     let dragged_id = app.tab_drag.as_ref().filter(|d| d.active).map(|d| d.tab_id);
+    let dragged_payload: Vec<u64> = app
+        .tab_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .map(|d| d.payload_ids.clone())
+        .unwrap_or_default();
+    let dragged_group = app
+        .tab_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .and_then(|d| d.group_drag);
     let mut drop_cells: Vec<DropCell> = Vec::new();
     let mut x = LEADING_W;
     for (cell, cell_w) in cells.iter().zip(plan.widths.iter()) {
@@ -4370,12 +4985,28 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 color,
                 collapsed,
                 members,
+                first_index,
             } => {
                 let logical = Rect::new(x, 10.0, cell_w, tab_bar_h() - 13.0);
                 let rect = mrect(logical);
                 p.rounded_rect(rect, 9.0, *color);
                 // Drag hover: a white ring + the drop hint in
                 // the status line (set by the move handler).
+                if dragged_group == Some(*id) {
+                    // The chip being dragged as a whole group.
+                    p.border(rect, 9.0, 2.5, Color::rgb(0xff, 0xff, 0xff));
+                    p.border(
+                        Rect::new(
+                            rect.x() - 2.0,
+                            rect.y() - 2.0,
+                            rect.width() + 4.0,
+                            rect.height() + 4.0,
+                        ),
+                        11.0,
+                        1.5,
+                        CRAB,
+                    );
+                }
                 if drag_target == Some(DropTarget::Group(*id)) {
                     p.border(rect, 9.0, 2.5, Color::rgb(0xff, 0xff, 0xff));
                     p.border(
@@ -4434,12 +5065,14 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 hit(app, edit, Action::GroupEdit(*id));
                 drop_cells.push(DropCell::Chip {
                     group_id: *id,
+                    first_index: *first_index,
                     rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
                 });
                 x += cell_w + CELL_GAP;
             }
             Cell::Tab {
                 index: i,
+                id: tab_id,
                 title,
                 pinned,
                 internal,
@@ -4449,10 +5082,16 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 let logical = Rect::new(x, 7.0, cell_w, tab_bar_h() - 7.0);
                 let rect = mrect(logical);
                 let is_active = *i == active;
-                let is_dragged = dragged_id
-                    .is_some_and(|id| app.session.tabs().get(*i).is_some_and(|tab| tab.id == id));
+                let is_dragged =
+                    dragged_payload.contains(tab_id) || dragged_id.is_some_and(|id| id == *tab_id);
+                let is_selected = app.selection.len() > 1 && app.selection.contains(*tab_id);
                 let fill = if is_active {
                     content_bg(app)
+                } else if is_selected {
+                    // Selected tabs read at a glance in every
+                    // theme: crab-tinted fill plus the ring
+                    // below, never color alone.
+                    Color::rgba(0xf0, 0x64, 0x23, 52)
                 } else if rect.contains(app.hover) {
                     t.surface_hover
                 } else {
@@ -4461,7 +5100,10 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 p.rounded_rect(rect, 9.0, fill);
                 if is_dragged {
                     p.border(rect, 9.0, 2.0, CRAB);
-                } else if is_active {
+                } else if is_selected {
+                    p.border(rect, 9.0, 1.8, CRAB);
+                }
+                if is_active && !is_dragged {
                     p.fill_rect(
                         Rect::new(
                             rect.x() + 12.0,
@@ -4543,6 +5185,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 }
                 drop_cells.push(DropCell::Tab {
                     index: *i,
+                    id: *tab_id,
                     group_id: *group_id,
                     pinned: *pinned,
                     rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
@@ -4595,13 +5238,23 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
     let t = app.theme;
-    // Drag ghost: the dragged tab follows the pointer so the
-    // drop target reads clearly in every theme.
+    // Drag ghost: the payload follows the pointer so the drop
+    // target reads clearly in every theme. Leap-17 payloads
+    // label themselves: a group ghost carries the group name
+    // and color, a multi-selection its count, and a tear-off
+    // hover says releasing opens a new window.
     if let Some(drag) = app.tab_drag.as_ref().filter(|d| d.active) {
         if let Some(tab) = app.session.tabs().iter().find(|tab| tab.id == drag.tab_id) {
+            let tear_off = drag.target == DropTarget::TearOff && !drag.is_cancelled();
+            let ghost_w = if tear_off { 252.0 } else { 176.0 };
             // Ghost hangs below the pointer so the drop target
             // (chip ring / insertion bar) stays visible.
-            let ghost = Rect::new(app.hover.x - 80.0, app.hover.y + 14.0, 160.0, 32.0);
+            let ghost = Rect::new(
+                app.hover.x - ghost_w / 2.0,
+                app.hover.y + 14.0,
+                ghost_w,
+                32.0,
+            );
             p.shadow(
                 ghost,
                 9.0,
@@ -4611,21 +5264,36 @@ fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
             );
             p.rounded_rect(ghost, 9.0, content_bg(app));
             p.border(ghost, 9.0, 1.5, CRAB);
-            if let Some(gid) = tab.group_id {
-                if let Some(group) = app.session.group(gid) {
-                    let (r, g, b) = group.color.rgb();
-                    p.fill_rect(
-                        Rect::new(
-                            ghost.x() + 10.0,
-                            ghost.bottom() - 4.0,
-                            ghost.width() - 20.0,
-                            3.0,
-                        ),
-                        Color::rgb(r, g, b),
-                    );
-                }
+            let group = drag
+                .group_drag
+                .or(tab.group_id)
+                .and_then(|gid| app.session.group(gid));
+            if let Some(group) = group {
+                let (r, g, b) = group.color.rgb();
+                p.fill_rect(
+                    Rect::new(
+                        ghost.x() + 10.0,
+                        ghost.bottom() - 4.0,
+                        ghost.width() - 20.0,
+                        3.0,
+                    ),
+                    Color::rgb(r, g, b),
+                );
             }
-            let label = text.fit(tab.title(), 13.0, 128.0);
+            let label = if tear_off {
+                app.tr("tear_off_hint")
+            } else if let Some(group) = drag.group_drag.and_then(|gid| app.session.group(gid)) {
+                format!(
+                    "{} ({})",
+                    group.label(),
+                    crabby_browser::i18n::tabs_label(&app.locale, drag.payload_ids.len())
+                )
+            } else if drag.payload_ids.len() > 1 {
+                format!("{} {}", drag.payload_ids.len(), app.tr("tabs_selected"))
+            } else {
+                tab.title().to_string()
+            };
+            let label = text.fit(&label, 13.0, ghost_w - 48.0);
             text.draw(
                 p,
                 &label,
@@ -4634,6 +5302,19 @@ fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
                 13.0,
                 t.text,
             );
+            // Count badge for block payloads.
+            if drag.payload_ids.len() > 1 {
+                let badge = Rect::new(ghost.right() - 30.0, ghost.y() + 6.0, 22.0, 20.0);
+                p.rounded_rect(badge, 10.0, CRAB);
+                text.draw_center(
+                    p,
+                    &drag.payload_ids.len().to_string(),
+                    badge.center().x,
+                    badge.center().y + 4.5,
+                    12.0,
+                    Color::rgb(0xff, 0xff, 0xff),
+                );
+            }
         }
     }
 }
@@ -5018,10 +5699,67 @@ fn column(content: Rect, max_w: f32) -> Rect {
     )
 }
 
+// ----- Leap-18 RTL mirroring helpers (pure planner in
+// `mirror.rs`; LTR resolution is the old coordinates) -----
+fn mr(r: Rect) -> MRect {
+    MRect::new(r.x(), r.y(), r.width(), r.height())
+}
+fn rm(m: MRect) -> Rect {
+    Rect::new(m.x, m.y, m.w, m.h)
+}
+/// Rect anchored to the trailing edge (`inset` from it).
+fn trailing_rect(container: Rect, inset: f32, y: f32, w: f32, h: f32, rtl: bool) -> Rect {
+    rm(mirror_trailing(mr(container), inset, y, w, h, rtl))
+}
+/// Rect anchored to the leading edge (`inset` from it).
+fn leading_rect(container: Rect, inset: f32, y: f32, w: f32, h: f32, rtl: bool) -> Rect {
+    rm(mirror_leading(mr(container), inset, y, w, h, rtl))
+}
+/// Draw text at a logical anchor (start- or end-aligned).
+fn draw_anchor(
+    text: &Text,
+    p: &mut Painter,
+    anchor: TextAnchor,
+    s: &str,
+    baseline: f32,
+    size: f32,
+    color: Color,
+) {
+    if anchor.align_right {
+        text.draw_right(p, s, anchor.x, baseline, size, color);
+    } else {
+        text.draw(p, s, anchor.x, baseline, size, color);
+    }
+}
+
+/// Thumbnail tile color from a hue (Leap-18): muted HSL so
+/// tiles read as site marks in Light/Dark/Glass alike.
+fn hue_color(hue: u16) -> Color {
+    let h = (hue % 360) as f32 / 60.0;
+    let (s_, l) = (0.45f32, 0.42f32);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s_;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    Color::rgb(
+        ((r + m) * 255.0) as u8,
+        ((g + m) * 255.0) as u8,
+        ((b + m) * 255.0) as u8,
+    )
+}
+
 fn page_title(app: &App, text: &Text, p: &mut Painter, col: Rect, title: &str, sub: &str) -> f32 {
     let t = app.theme;
-    text.draw(p, title, col.x(), col.y() + 52.0, 28.0, t.text);
-    text.draw(p, sub, col.x(), col.y() + 78.0, 13.5, t.text_muted);
+    let anchor = text_start(mr(col), 0.0, app.rtl());
+    draw_anchor(text, p, anchor, title, col.y() + 52.0, 28.0, t.text);
+    draw_anchor(text, p, anchor, sub, col.y() + 78.0, 13.5, t.text_muted);
     col.y() + 98.0
 }
 
@@ -5029,42 +5767,52 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 980.0);
     // Hero band: navy in every theme, paper text, crab mark.
+    // Leap-19: the whole body mirrors in RTL through the
+    // mirror planner (hero leading, tiles flow, status
+    // cards swap); LTR coordinates are unchanged.
     let hero = Rect::new(col.x(), content.y() + 28.0, col.width(), 168.0);
+    let tiles_y = hero.bottom() + 26.0;
+    let cards_y = tiles_y + 140.0;
+    let layout = start_layout(mr(col), mr(hero), cards_y, app.rtl());
     p.rounded_rect_gradient(hero, 16.0, NAVY2, NAVY);
-    draw_crab(p, hero.x() + 84.0, hero.center().y + 6.0, 42.0, CRAB);
-    text.draw(
+    draw_crab(p, layout.hero_mark_cx, hero.center().y + 6.0, 42.0, CRAB);
+    draw_anchor(
+        text,
         p,
+        layout.hero_title,
         "Crabby Browser",
-        hero.x() + 168.0,
         hero.y() + 66.0,
         34.0,
         Color::WHITE,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.hero_subtitle,
         &app.tr("start_subtitle"),
-        hero.x() + 170.0,
         hero.y() + 94.0,
         14.5,
         Color::rgb(0xc9, 0xd6, 0xe8),
     );
     // Search pill inside the hero (focuses the address bar).
-    let pill = Rect::new(
-        hero.x() + 168.0,
-        hero.y() + 112.0,
-        (hero.width() - 200.0).min(620.0),
-        40.0,
-    );
+    let pill = rm(layout.search_pill);
     p.rounded_rect(pill, 20.0, Color::WHITE);
-    icon_search(p, Point::new(pill.x() + 24.0, pill.center().y), 9.0, NAVY2);
+    icon_search(
+        p,
+        Point::new(layout.search_icon_cx, pill.center().y),
+        9.0,
+        NAVY2,
+    );
     let hint = format!(
         "Search with {} or enter a web address",
         app.privacy.search_engine.label()
     );
-    text.draw(
+    let hint = text.fit(&hint, 14.0, pill.width() - 60.0);
+    draw_anchor(
+        text,
         p,
+        layout.search_hint,
         &hint,
-        pill.x() + 44.0,
         pill.center().y + 5.0,
         14.0,
         Color::rgb(0x5d, 0x6b, 0x80),
@@ -5072,6 +5820,8 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     hit(app, pill, Action::AddressFocus);
 
     // Shortcut tiles: bookmarks first, then top history sites.
+    // Leap-19: a tile paints the real captured favicon when
+    // the reading list holds one for that URL.
     let mut tiles: Vec<(String, String)> = app
         .bookmarks
         .items()
@@ -5084,43 +5834,61 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         }
     }
     tiles.truncate(6);
-    let tiles_y = hero.bottom() + 26.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.shortcuts_title,
         &app.tr("shortcuts"),
-        col.x(),
         tiles_y + 4.0,
         15.0,
         t.text,
     );
-    let tile_count = tiles.len().max(1) as f32;
-    let tile_w = (col.width() - (tile_count - 1.0) * 14.0) / tile_count;
+    let tile_count = tiles.len().max(1);
     for (i, (title, url)) in tiles.iter().enumerate() {
-        let rect = Rect::new(
-            col.x() + i as f32 * (tile_w + 14.0),
+        let rect = rm(start_tile(
+            mr(col),
+            i,
+            tile_count,
             tiles_y + 16.0,
-            tile_w,
-            104.0,
-        );
+            app.rtl(),
+        ));
+        let tile_w = rect.width();
         card(p, app, rect);
         if rect.contains(app.hover) {
             p.border(rect, 12.0, 2.0, CRAB);
         }
-        let initial = title
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
-        p.circle(Point::new(rect.center().x, rect.y() + 36.0), 21.0, NAVY2);
-        text.draw_center(
-            p,
-            &initial,
-            rect.center().x,
-            rect.y() + 43.0,
-            19.0,
-            Color::WHITE,
-        );
+        let favicon = app
+            .reading_list
+            .items()
+            .iter()
+            .find(|item| &item.url == url)
+            .and_then(|item| item.favicon.as_ref())
+            .and_then(|fav| fav.image());
+        match favicon {
+            Some(img) => {
+                let box_rect = Rect::new(rect.center().x - 21.0, rect.y() + 15.0, 42.0, 42.0);
+                p.rounded_rect(box_rect, 10.0, card_fill(app));
+                p.border(box_rect, 10.0, 1.0, t.border);
+                p.image_rect(&img, box_rect.inset(5.0, 5.0, 5.0, 5.0));
+            }
+            None => {
+                let initial = title
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                p.circle(Point::new(rect.center().x, rect.y() + 36.0), 21.0, NAVY2);
+                text.draw_center(
+                    p,
+                    &initial,
+                    rect.center().x,
+                    rect.y() + 43.0,
+                    19.0,
+                    Color::WHITE,
+                );
+            }
+        }
         let label = text.fit(title, 12.5, tile_w - 16.0);
         text.draw_center(p, &label, rect.center().x, rect.y() + 78.0, 12.5, t.text);
         let host = parse_absolute(url)
@@ -5138,16 +5906,23 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         hit(app, rect, Action::Tile(url.clone()));
     }
 
-    // Two honest-status cards.
-    let cards_y = tiles_y + 140.0;
+    // Two honest-status cards (Engine leading, Privacy
+    // trailing; they swap sides in RTL).
     let card_w = (col.width() - 14.0) / 2.0;
-    let left = Rect::new(col.x(), cards_y, card_w, 132.0);
+    let left = rm(layout.engine_card);
+    let left_layout = status_card_layout(mr(left), app.rtl());
     card(p, app, left);
-    icon_globe(p, Point::new(left.x() + 26.0, left.y() + 28.0), 10.0, CRAB);
-    text.draw(
+    icon_globe(
         p,
+        Point::new(left_layout.icon_cx, left.y() + 28.0),
+        10.0,
+        CRAB,
+    );
+    draw_anchor(
+        text,
+        p,
+        left_layout.heading,
         "Engine status",
-        left.x() + 46.0,
         left.y() + 33.0,
         15.0,
         t.text,
@@ -5159,22 +5934,24 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 Limits are labeled in-page.";
     let mut ly = left.y() + 58.0;
     for line in text.wrap(body, 13.0, card_w - 36.0) {
-        text.draw(p, &line, left.x() + 18.0, ly, 13.0, t.text_muted);
+        draw_anchor(text, p, left_layout.body, &line, ly, 13.0, t.text_muted);
         ly += 19.0;
     }
 
-    let right = Rect::new(col.x() + card_w + 14.0, cards_y, card_w, 132.0);
+    let right = rm(layout.privacy_card);
+    let right_layout = status_card_layout(mr(right), app.rtl());
     card(p, app, right);
     icon_shield(
         p,
-        Point::new(right.x() + 26.0, right.y() + 28.0),
+        Point::new(right_layout.icon_cx, right.y() + 28.0),
         10.0,
         GREEN,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        right_layout.heading,
         &app.tr("privacy"),
-        right.x() + 46.0,
         right.y() + 33.0,
         15.0,
         t.text,
@@ -5192,15 +5969,14 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     let mut ry = right.y() + 58.0;
     for line in text.wrap(&body, 13.0, card_w - 36.0) {
-        text.draw(p, &line, right.x() + 18.0, ry, 13.0, t.text_muted);
+        draw_anchor(text, p, right_layout.body, &line, ry, 13.0, t.text_muted);
         ry += 19.0;
     }
-    let btn = Rect::new(right.x() + 18.0, right.bottom() - 44.0, 168.0, 32.0);
     button(
         app,
         text,
         p,
-        btn,
+        rm(right_layout.button),
         &app.tr("privacy_settings"),
         false,
         Action::SettingsPage,
@@ -5227,34 +6003,39 @@ fn list_row(
         rect.contains(app.hover),
         false,
     );
+    // Leap-18: icon/title/meta mirror as one logical row.
+    let layout = mirror_row_layout(mr(rect), reserve_right, app.rtl());
     icon_globe(
         p,
-        Point::new(rect.x() + 24.0, rect.center().y),
+        Point::new(layout.icon_cx, rect.center().y),
         9.0,
         t.text_muted,
     );
-    let title = text.fit(title, 14.0, rect.width() - reserve_right);
-    text.draw(
+    let title = text.fit(title, 14.0, layout.text_w);
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &title,
-        rect.x() + 44.0,
         rect.center().y - 2.0,
         14.0,
         t.text,
     );
-    let sub = text.fit(sub, 12.0, rect.width() - reserve_right);
-    text.draw(
+    let sub = text.fit(sub, 12.0, layout.text_w);
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &sub,
-        rect.x() + 44.0,
         rect.center().y + 16.0,
         12.0,
         t.text_faint,
     );
-    text.draw_right(
+    draw_anchor(
+        text,
         p,
+        layout.meta,
         meta,
-        rect.right() - 52.0,
         rect.center().y + 4.5,
         12.0,
         t.text_muted,
@@ -5282,9 +6063,10 @@ fn manager_search(
         if app.manager_focused { 2.0 } else { 1.0 },
         if app.manager_focused { CRAB } else { t.border },
     );
+    let rtl = app.rtl();
     icon_search(
         p,
-        Point::new(rect.x() + 22.0, rect.center().y),
+        Point::new(leading_icon_cx(mr(rect), 22.0, rtl), rect.center().y),
         8.0,
         t.text_muted,
     );
@@ -5294,19 +6076,21 @@ fn manager_search(
         (app.manager_query.clone(), t.text)
     };
     let fitted = text.fit(&shown_text, 14.0, rect.width() - 220.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 42.0, rtl),
         &fitted,
-        rect.x() + 42.0,
         rect.center().y + 5.0,
         14.0,
         color,
     );
     if !app.manager_query.is_empty() {
-        text.draw_right(
+        draw_anchor(
+            text,
             p,
+            text_end(mr(rect), 16.0, rtl),
             &format!("{shown} of {total}"),
-            rect.right() - 16.0,
             rect.center().y + 5.0,
             12.5,
             t.text_muted,
@@ -5321,7 +6105,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let col = column(content, 920.0);
     let title = app.tr("history");
     let mut y = page_title(app, text, p, col, &title, &app.tr("history_note"));
-    let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
+    let clear_btn = trailing_rect(col, 0.0, content.y() + 30.0, 170.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5407,7 +6191,15 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     for (title, url, visits, visited) in rows {
         let label = history_day_label(visited, now);
         if label != last_label {
-            text.draw(p, label, col.x() + 18.0, y + 20.0, 12.5, t.text_muted);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(col), 18.0, app.rtl()),
+                label,
+                y + 20.0,
+                12.5,
+                t.text_muted,
+            );
             y += 30.0;
             last_label = label;
         }
@@ -5418,10 +6210,10 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             format!("{visits} visits")
         };
         list_row(app, text, p, rect, &title, &url, &meta, 260.0);
-        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        let remove = trailing_rect(rect, 14.0, rect.center().y - 13.0, 26.0, 26.0, app.rtl());
         icon_x(p, remove.center(), 5.0, t.text_faint);
-        hit(app, remove, Action::HistoryRemove(url.clone()));
-        hit(app, rect, Action::HistoryOpen(url));
+        hit(app, rect, Action::HistoryOpen(url.clone()));
+        hit(app, remove, Action::HistoryRemove(url));
         y += 56.0;
     }
 }
@@ -5486,10 +6278,10 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
             folder
         };
         list_row(app, text, p, rect, &title, &url, &meta, 260.0);
-        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        let remove = trailing_rect(rect, 14.0, rect.center().y - 13.0, 26.0, 26.0, app.rtl());
         icon_x(p, remove.center(), 5.0, t.text_faint);
-        hit(app, remove, Action::BookmarkRemove(id));
         hit(app, rect, Action::Bookmark(url));
+        hit(app, remove, Action::BookmarkRemove(id));
         y += 56.0;
     }
 }
@@ -5500,7 +6292,8 @@ fn filter_chip(
     app: &mut App,
     text: &Text,
     p: &mut Painter,
-    x: f32,
+    col: Rect,
+    cursor: f32,
     y: f32,
     label: &str,
     selected: bool,
@@ -5508,7 +6301,8 @@ fn filter_chip(
 ) -> f32 {
     let t = app.theme;
     let width = text.width(label, 12.5) + 28.0;
-    let rect = Rect::new(x, y, width, 32.0);
+    // Leap-18: chips flow from the leading edge.
+    let rect = rm(mirror_flow(mr(col), cursor, y, width, 32.0, app.rtl()));
     if selected {
         p.rounded_rect(rect, 16.0, CRAB);
         text.draw_center(
@@ -5549,7 +6343,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let title = app.tr("reading_list");
     let mut y = page_title(app, text, p, col, &title, &app.tr("reading_note"));
     // Header actions: import/export (Netscape HTML) + clear read.
-    let clear_btn = Rect::new(col.right() - 150.0, content.y() + 30.0, 150.0, 36.0);
+    let clear_btn = trailing_rect(col, 0.0, content.y() + 30.0, 150.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5559,7 +6353,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         false,
         Action::ClearReadReading,
     );
-    let export_btn = Rect::new(col.right() - 246.0, content.y() + 30.0, 88.0, 36.0);
+    let export_btn = trailing_rect(col, 158.0, content.y() + 30.0, 88.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5569,7 +6363,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         false,
         Action::ReadingExport,
     );
-    let import_btn = Rect::new(col.right() - 342.0, content.y() + 30.0, 88.0, 36.0);
+    let import_btn = trailing_rect(col, 254.0, content.y() + 30.0, 88.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5583,7 +6377,17 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let unread = app.reading_list.unread_count();
     // One composed query: search + tag chip + unread toggle +
     // sort order (backend, Leap-15).
-    let filtered: Vec<(u64, String, String, Vec<String>, bool, String)> = app
+    let filtered: Vec<(
+        u64,
+        String,
+        String,
+        Vec<String>,
+        bool,
+        String,
+        Thumbnail,
+        Option<usize>,
+        Option<render::Image>,
+    )> = app
         .reading_list
         .search_filtered_sorted(
             &app.manager_query.clone(),
@@ -5600,6 +6404,9 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 i.tags.clone(),
                 i.is_unread(),
                 i.note.clone(),
+                thumbnail_for(i),
+                i.snapshot.as_ref().map(|snap| snap.reading_minutes()),
+                i.favicon.as_ref().and_then(|fav| fav.image()),
             )
         })
         .collect();
@@ -5616,12 +6423,13 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     // Filter bar: sort cycle, unread-only toggle, tag chips
     // (All + the most-used tags; the selected tag filters).
     {
-        let mut x = col.x();
+        let mut x = 0.0f32; // logical cursor from the leading edge
         let sort_label = format!("{}: {}", app.tr("sort"), app.reading_sort.label());
         x += filter_chip(
             app,
             text,
             p,
+            col,
             x,
             y,
             &sort_label,
@@ -5632,6 +6440,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             app,
             text,
             p,
+            col,
             x,
             y,
             &app.tr("unread_only"),
@@ -5642,6 +6451,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             app,
             text,
             p,
+            col,
             x,
             y,
             &app.tr("all_tags"),
@@ -5663,7 +6473,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         for (tag, count) in tags.into_iter().take(6) {
             let label = format!("#{tag} ({count})");
             let width = text.width(&label, 12.5) + 28.0;
-            if x + width > col.right() {
+            if x + width > col.width() {
                 break;
             }
             let selected = app.reading_tag.as_deref() == Some(tag.as_str());
@@ -5671,6 +6481,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 app,
                 text,
                 p,
+                col,
                 x,
                 y,
                 &label,
@@ -5706,10 +6517,11 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         return;
     }
     if unread > 0 {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(col), 4.0, app.rtl()),
             &format!("{unread} {}", app.tr("unread").to_lowercase()),
-            col.x() + 4.0,
             y + 16.0,
             12.5,
             t.text_muted,
@@ -5717,12 +6529,11 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         y += 26.0;
     }
     let max_rows = (((content.bottom() - y - 24.0) / 56.0) as usize).clamp(1, 12);
-    let rows: Vec<(u64, String, String, Vec<String>, bool, String)> =
-        filtered.into_iter().take(max_rows).collect();
+    let rows: Vec<_> = filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
     card(p, app, list);
     y += 6.0;
-    for (id, title, url, tags, is_unread, note) in rows {
+    for (id, title, url, tags, is_unread, note, thumb, snap_minutes, favicon_img) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
         let mut sub = if tags.is_empty() {
             url.clone()
@@ -5734,6 +6545,15 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 .join(" ");
             format!("{url}  \u{b7}  {tag_text}")
         };
+        // Snapshot state before the note: it must survive
+        // truncation on long-note rows.
+        if let Some(minutes) = snap_minutes {
+            sub = format!(
+                "{sub}  \u{b7}  {} \u{b7} {minutes} {}",
+                app.tr("offline_snapshot"),
+                app.tr("min_read")
+            );
+        }
         if !note.is_empty() {
             sub = format!("{sub}  \u{b7}  {note}");
         }
@@ -5741,9 +6561,76 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             sub = format!("{sub}  \u{b7}  {}", app.tr("unread"));
         }
         // No meta column: the toggle button occupies that space
-        // and already labels the read state.
-        list_row(app, text, p, rect, &title, &sub, "", 340.0);
-        let edit = Rect::new(rect.right() - 274.0, rect.center().y - 15.0, 70.0, 30.0);
+        // and already labels the read state. Row hit registers
+        // first so the buttons painted over it win clicks.
+        let reserve = if snap_minutes.is_some() { 600.0 } else { 340.0 };
+        list_row(app, text, p, rect, &title, &sub, "", reserve);
+        hit(app, rect, Action::ReadingOpen(id));
+        // Leap-18/19 thumbnail tile over the row icon: the
+        // real captured favicon when held, else the generated
+        // site tile (initial + host hue); dot = snapshot held.
+        let tile = leading_rect(rect, 7.0, rect.center().y - 17.0, 34.0, 34.0, app.rtl());
+        match &favicon_img {
+            Some(img) => {
+                p.rounded_rect(tile, 9.0, card_fill(app));
+                p.border(tile, 9.0, 1.0, t.border);
+                p.image_rect(img, tile.inset(4.0, 4.0, 4.0, 4.0));
+            }
+            None => {
+                p.rounded_rect(tile, 9.0, hue_color(thumb.hue));
+                text.draw_center(
+                    p,
+                    &thumb.initial.to_string(),
+                    tile.center().x,
+                    tile.center().y + 6.0,
+                    16.0,
+                    Color::WHITE,
+                );
+            }
+        }
+        if thumb.has_snapshot {
+            p.circle(Point::new(tile.right() - 4.0, tile.y() + 4.0), 4.0, GREEN);
+            p.circle_border(
+                Point::new(tile.right() - 4.0, tile.y() + 4.0),
+                4.0,
+                1.5,
+                Color::WHITE,
+            );
+        }
+        if snap_minutes.is_some() {
+            let offline = trailing_rect(rect, 282.0, rect.center().y - 15.0, 96.0, 30.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                offline,
+                &app.tr("read_offline"),
+                false,
+                Action::ReadingSnapshot(id),
+            );
+            // Leap-19: per-item snapshot export + delete.
+            let export = trailing_rect(rect, 386.0, rect.center().y - 15.0, 76.0, 30.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                export,
+                &app.tr("export"),
+                false,
+                Action::ReadingSnapshotExport(id),
+            );
+            let delete = trailing_rect(rect, 470.0, rect.center().y - 15.0, 76.0, 30.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                delete,
+                &app.tr("delete_snapshot"),
+                false,
+                Action::ReadingSnapshotClear(id),
+            );
+        }
+        let edit = trailing_rect(rect, 204.0, rect.center().y - 15.0, 70.0, 30.0, app.rtl());
         button(
             app,
             text,
@@ -5753,7 +6640,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             false,
             Action::ReadingEdit(id),
         );
-        let toggle = Rect::new(rect.right() - 196.0, rect.center().y - 15.0, 140.0, 30.0);
+        let toggle = trailing_rect(rect, 56.0, rect.center().y - 15.0, 140.0, 30.0, app.rtl());
         let toggle_label = if is_unread {
             app.tr("mark_read")
         } else {
@@ -5768,10 +6655,9 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
             false,
             Action::ReadingToggleRead(id),
         );
-        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        let remove = trailing_rect(rect, 14.0, rect.center().y - 13.0, 26.0, 26.0, app.rtl());
         icon_x(p, remove.center(), 5.0, t.text_faint);
         hit(app, remove, Action::ReadingRemove(id));
-        hit(app, rect, Action::ReadingOpen(id));
         y += 56.0;
     }
 }
@@ -5781,7 +6667,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let col = column(content, 920.0);
     let title = app.tr("downloads");
     let mut y = page_title(app, text, p, col, &title, &app.tr("downloads_note"));
-    let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
+    let clear_btn = trailing_rect(col, 0.0, content.y() + 30.0, 190.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -5874,12 +6760,20 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         icon_download(
             p,
-            Point::new(rect.x() + 24.0, rect.y() + 26.0),
+            Point::new(leading_icon_cx(mr(rect), 24.0, app.rtl()), rect.y() + 26.0),
             10.0,
             t.text_muted,
         );
         let name = text.fit(&filename, 14.0, rect.width() - 340.0);
-        text.draw(p, &name, rect.x() + 44.0, rect.y() + 24.0, 14.0, t.text);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(rect), 44.0, app.rtl()),
+            &name,
+            rect.y() + 24.0,
+            14.0,
+            t.text,
+        );
         let warn = if is_executable_name(&filename) {
             "  ·  can run programs - only open if you trust the source"
         } else {
@@ -5890,20 +6784,23 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             None => format!("{size}  ·  {source}{warn}"),
         };
         let sub = text.fit(&sub_text, 12.0, rect.width() - 340.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 44.0, app.rtl()),
             &sub,
-            rect.x() + 44.0,
             rect.y() + 43.0,
             12.0,
             t.text_faint,
         );
-        // Progress bar.
-        let bar = Rect::new(
-            rect.x() + 44.0,
+        // Progress bar (fills from the leading edge).
+        let bar = leading_rect(
+            rect,
+            44.0,
             rect.y() + 54.0,
             (rect.width() - 380.0).max(120.0),
             6.0,
+            app.rtl(),
         );
         p.rounded_rect(bar, 3.0, t.control_hover);
         if let Some(frac) = progress {
@@ -5913,32 +6810,37 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 DownloadState::Paused => t.text_faint,
                 _ => CRAB,
             };
-            p.rounded_rect(
-                Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(6.0), 6.0),
-                3.0,
-                color,
-            );
+            let fill_w = (bar.width() * frac).max(6.0);
+            let fill_x = if app.rtl() {
+                bar.right() - fill_w
+            } else {
+                bar.x()
+            };
+            p.rounded_rect(Rect::new(fill_x, bar.y(), fill_w, 6.0), 3.0, color);
         }
         let state_color = match state {
             DownloadState::Complete => GREEN,
             DownloadState::Failed => t.danger,
             _ => t.text_muted,
         };
-        text.draw_right(
+        draw_anchor(
+            text,
             p,
+            text_end(mr(rect), 176.0, app.rtl()),
             state.label(),
-            rect.right() - 176.0,
             rect.y() + 30.0,
             13.0,
             state_color,
         );
-        if !state.is_finished() {
-            let pause_label = app.tr(if state == DownloadState::Paused {
-                "resume"
-            } else {
-                "pause"
+        if !matches!(state, DownloadState::Complete | DownloadState::Cancelled) {
+            // Leap-19: Failed rows get Retry (ranged resume
+            // when validators allow), Paused get Resume.
+            let pause_label = app.tr(match state {
+                DownloadState::Paused => "resume",
+                DownloadState::Failed => "retry",
+                _ => "pause",
             });
-            let pause_btn = Rect::new(rect.right() - 160.0, rect.y() + 18.0, 72.0, 32.0);
+            let pause_btn = trailing_rect(rect, 88.0, rect.y() + 18.0, 72.0, 32.0, app.rtl());
             button(
                 app,
                 text,
@@ -5948,16 +6850,18 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 false,
                 Action::DownloadPauseResume(id),
             );
-            let cancel_btn = Rect::new(rect.right() - 80.0, rect.y() + 18.0, 68.0, 32.0);
-            button(
-                app,
-                text,
-                p,
-                cancel_btn,
-                &app.tr("cancel"),
-                false,
-                Action::DownloadCancel(id),
-            );
+            if !state.is_finished() {
+                let cancel_btn = trailing_rect(rect, 12.0, rect.y() + 18.0, 68.0, 32.0, app.rtl());
+                button(
+                    app,
+                    text,
+                    p,
+                    cancel_btn,
+                    &app.tr("cancel"),
+                    false,
+                    Action::DownloadCancel(id),
+                );
+            }
         }
         y += 72.0;
     }
@@ -5974,18 +6878,16 @@ fn toggle_row(
     action: Action,
 ) {
     let t = app.theme;
+    let rtl = app.rtl();
+    let anchor = text_start(mr(rect), 0.0, rtl);
     let label = text.fit(label, 14.0, rect.width() - 110.0);
-    text.draw(p, &label, rect.x(), rect.y() + 20.0, 14.0, t.text);
+    draw_anchor(text, p, anchor, &label, rect.y() + 20.0, 14.0, t.text);
     let sub = text.fit(sub, 12.0, rect.width() - 110.0);
-    text.draw(p, &sub, rect.x(), rect.y() + 39.0, 12.0, t.text_muted);
-    let track = Rect::new(rect.right() - 52.0, rect.center().y - 12.0, 48.0, 24.0);
+    draw_anchor(text, p, anchor, &sub, rect.y() + 39.0, 12.0, t.text_muted);
+    let track = trailing_rect(rect, 4.0, rect.center().y - 12.0, 48.0, 24.0, rtl);
     p.rounded_rect(track, 12.0, if on { CRAB } else { t.control_hover });
     p.border(track, 12.0, 1.0, t.border);
-    let knob_x = if on {
-        track.right() - 13.0
-    } else {
-        track.x() + 13.0
-    };
+    let knob_x = toggle_knob_cx(mr(track), on, rtl);
     p.circle(Point::new(knob_x, track.center().y), 9.0, Color::WHITE);
     hit(app, rect, action);
 }
@@ -6002,9 +6904,8 @@ fn segmented<T: Copy + PartialEq>(
     let t = app.theme;
     p.rounded_rect(rect, 9.0, t.control);
     p.border(rect, 9.0, 1.0, t.border);
-    let seg_w = rect.width() / options.len() as f32;
     for (i, (value, label)) in options.iter().enumerate() {
-        let seg = Rect::new(rect.x() + i as f32 * seg_w, rect.y(), seg_w, rect.height());
+        let seg = rm(segment_rect(mr(rect), i, options.len(), app.rtl()));
         if *value == selected {
             suite::button_surface(
                 p,
@@ -6046,27 +6947,32 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     card(p, app, card1);
     icon_shield(
         p,
-        Point::new(card1.x() + 28.0, card1.y() + 30.0),
+        Point::new(
+            leading_icon_cx(mr(card1), 28.0, app.rtl()),
+            card1.y() + 30.0,
+        ),
         11.0,
         GREEN,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card1), 50.0, app.rtl()),
         &app.tr("tracking_protection"),
-        card1.x() + 50.0,
         card1.y() + 35.0,
         15.5,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card1), 50.0, app.rtl()),
         app.privacy.tracking_protection.description(),
-        card1.x() + 50.0,
         card1.y() + 56.0,
         13.0,
         t.text_muted,
     );
-    let seg = Rect::new(card1.right() - 356.0, card1.y() + 66.0, 332.0, 36.0);
+    let seg = trailing_rect(card1, 24.0, card1.y() + 66.0, 332.0, 36.0, app.rtl());
     segmented(
         app,
         text,
@@ -6137,23 +7043,25 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // Search engine + clear data row.
     let card3 = Rect::new(col.x(), y, col.width(), 164.0);
     card(p, app, card3);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("search_engine"),
-        card3.x() + 24.0,
         card3.y() + 32.0,
         15.5,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("search_engine_desc"),
-        card3.x() + 24.0,
         card3.y() + 53.0,
         13.0,
         t.text_muted,
     );
-    let seg = Rect::new(card3.right() - 356.0, card3.y() + 28.0, 332.0, 36.0);
+    let seg = trailing_rect(card3, 24.0, card3.y() + 28.0, 332.0, 36.0, app.rtl());
     segmented(
         app,
         text,
@@ -6168,25 +7076,27 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::Engine,
     );
     // Language row: cycles en/es/fr/de/ar, persisted.
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &app.tr("language"),
-        card3.x() + 24.0,
         card3.y() + 104.0,
         15.5,
         t.text,
     );
     let language_note = app.tr("language_note");
     let language_note = text.fit(&language_note, 13.0, card3.width() - 400.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card3), 24.0, app.rtl()),
         &language_note,
-        card3.x() + 24.0,
         card3.y() + 125.0,
         13.0,
         t.text_muted,
     );
-    let lang_btn = Rect::new(card3.right() - 356.0, card3.y() + 100.0, 332.0, 36.0);
+    let lang_btn = trailing_rect(card3, 24.0, card3.y() + 100.0, 332.0, 36.0, app.rtl());
     button(
         app,
         text,
@@ -6197,7 +7107,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::LanguageCycle,
     );
     y += 180.0;
-    let clear_btn = Rect::new(col.x(), y, 220.0, 38.0);
+    let clear_btn = leading_rect(col, 0.0, y, 220.0, 38.0, app.rtl());
     button(
         app,
         text,
@@ -6207,7 +7117,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         true,
         Action::ClearOpen,
     );
-    let perm_btn = Rect::new(col.x() + 236.0, y, 220.0, 38.0);
+    let perm_btn = leading_rect(col, 236.0, y, 220.0, 38.0, app.rtl());
     button(
         app,
         text,
@@ -6222,7 +7132,15 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         app.stores.cookie_count,
         human_bytes(app.stores.cache_bytes)
     );
-    text.draw(p, &stores, col.x() + 472.0, y + 24.0, 12.5, t.text_faint);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 472.0, app.rtl()),
+        &stores,
+        y + 24.0,
+        12.5,
+        t.text_faint,
+    );
 }
 
 /// Site permissions (Leap-9): per-kind defaults a new site
@@ -6260,31 +7178,44 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
     card(p, app, card1);
     icon_shield(
         p,
-        Point::new(card1.x() + 28.0, card1.y() + 24.0),
+        Point::new(
+            leading_icon_cx(mr(card1), 28.0, app.rtl()),
+            card1.y() + 24.0,
+        ),
         10.0,
         GREEN,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(card1), 48.0, app.rtl()),
         &app.tr("perm_defaults"),
-        card1.x() + 48.0,
         card1.y() + 29.0,
         15.0,
         t.text,
     );
     for (i, row) in defaults.iter().enumerate() {
         let ry = card1.y() + 36.0 + i as f32 * 37.0;
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(card1), 24.0, app.rtl()),
             &app.tr(row.kind.i18n_key()),
-            card1.x() + 24.0,
             ry + 24.0,
             14.0,
             t.text,
         );
         let desc = text.fit(row.kind.description(), 12.0, card1.width() - 560.0);
-        text.draw(p, &desc, card1.x() + 190.0, ry + 24.0, 12.0, t.text_muted);
-        let seg = Rect::new(card1.right() - 356.0, ry + 2.0, 332.0, 33.0);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(card1), 190.0, app.rtl()),
+            &desc,
+            ry + 24.0,
+            12.0,
+            t.text_muted,
+        );
+        let seg = trailing_rect(card1, 24.0, ry + 2.0, 332.0, 33.0, app.rtl());
         segmented(app, text, p, seg, &options, row.decision, |d| {
             Action::PermDefault(row.kind, d)
         });
@@ -6292,9 +7223,17 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
     y += card1.height() + 14.0;
 
     // Sites card header + reset-all.
-    text.draw(p, &app.tr("perm_sites"), col.x(), y + 20.0, 15.0, t.text);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 0.0, app.rtl()),
+        &app.tr("perm_sites"),
+        y + 20.0,
+        15.0,
+        t.text,
+    );
     if !app.site_permissions.is_empty() {
-        let reset = Rect::new(col.right() - 190.0, y - 4.0, 190.0, 34.0);
+        let reset = trailing_rect(col, 0.0, y - 4.0, 190.0, 34.0, app.rtl());
         button(
             app,
             text,
@@ -6372,12 +7311,20 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
         );
         icon_globe(
             p,
-            Point::new(rect.x() + 22.0, rect.center().y),
+            Point::new(leading_icon_cx(mr(rect), 22.0, app.rtl()), rect.center().y),
             9.0,
             t.text_muted,
         );
         let origin = text.fit(&row.origin, 13.5, rect.width() - 640.0);
-        text.draw(p, &origin, rect.x() + 40.0, rect.y() + 21.0, 13.5, t.text);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(rect), 40.0, app.rtl()),
+            &origin,
+            rect.y() + 21.0,
+            13.5,
+            t.text,
+        );
         let entry = app.site_permissions.entry(&row.origin, row.kind).cloned();
         let sub = match &entry {
             Some(e) => format!(
@@ -6388,21 +7335,22 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
             None => app.tr(row.kind.i18n_key()),
         };
         let sub = text.fit(&sub, 12.0, rect.width() - 640.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 40.0, app.rtl()),
             &sub,
-            rect.x() + 40.0,
             rect.y() + 38.0,
             12.0,
             if row.expired { t.danger } else { t.text_faint },
         );
-        let seg = Rect::new(rect.right() - 452.0, rect.y() + 7.0, 332.0, 34.0);
+        let seg = trailing_rect(rect, 120.0, rect.y() + 7.0, 332.0, 34.0, app.rtl());
         let origin_key = row.origin.clone();
         let kind = row.kind;
         segmented(app, text, p, seg, &options, row.decision, |d| {
             Action::PermSite(origin_key.clone(), kind, d)
         });
-        let reset = Rect::new(rect.right() - 108.0, rect.y() + 8.0, 96.0, 32.0);
+        let reset = trailing_rect(rect, 12.0, rect.y() + 8.0, 96.0, 32.0, app.rtl());
         button(
             app,
             text,
@@ -6839,7 +7787,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // events before layout, so this frame paints sampled
     // values and handler mutations together.
     let anim_now_ms = app.tick_animations();
-    let (layout, webfonts) = {
+    let (mut layout, webfonts) = {
         let page = app.page_for_current().unwrap();
         let layout = layout_document_animated(
             &page.doc,
@@ -6857,6 +7805,51 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         (layout, page.doc.webfonts.clone())
     };
+    // Programmatic element scrolls resolve against this layout
+    // (path -> scroll box), then one relayout paints the content
+    // at the new offset in the same frame and the sync below
+    // reports the clamped position -- never a stale one.
+    {
+        let mut applied = false;
+        let mut rest = Vec::new();
+        for request in std::mem::take(&mut app.pending_scroll_requests) {
+            match request {
+                ScrollRequest::Element { path, x, y } => {
+                    if let Some(b) = layout.scroll_box_for_path(&path) {
+                        let key = b.key.clone();
+                        let (max_x, max_y) = (b.max_x(), b.max_y());
+                        app.scroll_state.set(
+                            &key,
+                            (x as f32 * zoom).clamp(0.0, max_x),
+                            (y as f32 * zoom).clamp(0.0, max_y),
+                        );
+                        applied = true;
+                    }
+                    // No scroll box at that path (not a scroller
+                    // or not laid out): no-op, as in browsers.
+                }
+                other => rest.push(other),
+            }
+        }
+        app.pending_scroll_requests = rest;
+        if applied {
+            let page = app.page_for_current().unwrap();
+            layout = layout_document_animated(
+                &page.doc,
+                canvas.width(),
+                canvas.height(),
+                zoom,
+                &|s, size, bold, webfont| match webfont {
+                    Some(font) => font.measure(s, size * crabby_suite_ui::current_density().text()),
+                    None => text.width(s, size) * if bold { 1.03 } else { 1.0 },
+                },
+                &app.form_state,
+                &app.scroll_state,
+                &page.anim,
+                anim_now_ms,
+            );
+        }
+    }
     let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
     if layout.viewport_radii.is_zero() {
         p.fill_rect(canvas, bg);
@@ -6880,11 +7873,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // scrollTop=) applies against this layout, then the same
     // clamp below bounds it -- a propagated `hidden` axis
     // locks at 0, exactly as browsers refuse the scroll.
-    if let Some(request) = app.pending_scroll_request.take() {
+    for request in std::mem::take(&mut app.pending_scroll_requests) {
         match request {
             ScrollRequest::To { x, y } => {
                 app.page_scroll_x = x as f32 * zoom;
                 app.page_scroll = y as f32 * zoom;
+            }
+            ScrollRequest::Element { .. } => {
+                // Element requests are applied (and relaid out)
+                // above, before painting; none reach here.
             }
             ScrollRequest::IntoView { path, block } => {
                 if let Some(y) = layout.element_y(&path) {
@@ -6921,6 +7918,29 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     if let Some(page) = &mut app.page {
         if let Some(runtime) = &mut page.runtime {
             runtime.set_scroll((scroll_x / zoom) as f64, (scroll / zoom) as f64);
+            // Element scroll boxes: sync metrics (client/scroll
+            // sizes) and the applied (clamped) position so
+            // `el.scrollTop`/`scrollHeight` read layout truth
+            // and wheel/drag scrolls queue their scroll events.
+            for b in &layout.scroll_boxes {
+                if b.path.is_empty() {
+                    continue;
+                }
+                runtime.set_element_scroll_metrics(
+                    &b.path,
+                    ElementScrollMetrics {
+                        client_width: (b.w / zoom) as f64,
+                        client_height: (b.h / zoom) as f64,
+                        scroll_width: (b.content_w / zoom) as f64,
+                        scroll_height: (b.content_h / zoom) as f64,
+                    },
+                );
+                runtime.set_element_scroll(
+                    &b.path,
+                    (b.scroll_x / zoom) as f64,
+                    (b.scroll_y / zoom) as f64,
+                );
+            }
         }
     }
     let ox = canvas.x() - scroll_x;
@@ -7255,24 +8275,30 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 760.0);
     let rect = Rect::new(col.x(), content.y() + 48.0, col.width(), 440.0);
+    // Leap-19: mark/title stay centered; version + body are
+    // start-aligned (right in RTL) through the planner.
+    let layout = about_layout(mr(rect), app.rtl());
     card(p, app, rect);
-    draw_crab(p, rect.center().x, rect.y() + 84.0, 44.0, CRAB);
+    draw_crab(p, layout.mark_cx, rect.y() + 84.0, 44.0, CRAB);
     text.draw_center(
         p,
         "Crabby Browser",
-        rect.center().x,
+        layout.title_cx,
         rect.y() + 166.0,
         28.0,
         t.text,
     );
-    text.draw_center(
+    let version = format!(
+        "{} {}  ·  Pure Rust  ·  Own UI engine  ·  No webview",
+        app.tr("about_version"),
+        env!("CARGO_PKG_VERSION")
+    );
+    let version = text.fit(&version, 13.5, layout.body_w);
+    draw_anchor(
+        text,
         p,
-        &format!(
-            "{} {}  ·  Pure Rust  ·  Own UI engine  ·  No webview",
-            app.tr("about_version"),
-            env!("CARGO_PKG_VERSION")
-        ),
-        rect.center().x,
+        layout.version,
+        &version,
         rect.y() + 192.0,
         13.5,
         t.text_muted,
@@ -7291,7 +8317,8 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let mut ly = rect.y() + 232.0;
     for line in lines {
         if !line.is_empty() {
-            text.draw_center(p, line, rect.center().x, ly, 14.0, t.text_muted);
+            let fitted = text.fit(line, 14.0, layout.body_w);
+            draw_anchor(text, p, layout.body, &fitted, ly, 14.0, t.text_muted);
         }
         ly += 22.0;
     }
@@ -7333,26 +8360,40 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     p.border(rect, 16.0, 1.0, t.border);
     // Reader fallback: from the loaded page when there is one,
     // otherwise the labeled sample article.
-    let (title, paragraphs, source_label) = match app.page_for_current() {
-        Some(page) => (
-            page.doc.title.clone(),
-            page.doc.reader_paragraphs(),
-            "From loaded page",
-        ),
-        None => {
-            let doc = extract_reader(SAMPLE_ARTICLE);
-            (doc.title.clone(), doc.paragraphs.clone(), "Sample article")
-        }
+    let (title, paragraphs, source_label) = match &app.snapshot_reader {
+        // Leap-18 offline snapshot: captured paragraphs, no fetch.
+        Some((title, source, paragraphs)) => (title.clone(), paragraphs.clone(), source.clone()),
+        None => match app.page_for_current() {
+            Some(page) => (
+                page.doc.title.clone(),
+                page.doc.reader_paragraphs(),
+                "From loaded page".to_string(),
+            ),
+            None => {
+                let doc = extract_reader(SAMPLE_ARTICLE);
+                (
+                    doc.title.clone(),
+                    doc.paragraphs.clone(),
+                    "Sample article".to_string(),
+                )
+            }
+        },
     };
     let word_count: usize = paragraphs
         .iter()
         .map(|p| p.split_whitespace().count())
         .sum();
-    icon_book(p, Point::new(rect.x() + 34.0, rect.y() + 36.0), 11.0, CRAB);
-    text.draw(
+    icon_book(
         p,
+        Point::new(leading_icon_cx(mr(rect), 34.0, app.rtl()), rect.y() + 36.0),
+        11.0,
+        CRAB,
+    );
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(rect), 54.0, app.rtl()),
         "Reader view",
-        rect.x() + 54.0,
         rect.y() + 41.0,
         15.0,
         reader_fg,
@@ -7363,10 +8404,11 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         word_count,
         (word_count / 200).max(1)
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 54.0, app.rtl()),
         &meta,
-        rect.x() + 54.0,
         rect.y() + 62.0,
         12.0,
         reader_muted,
@@ -7379,13 +8421,20 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         ("Wider", "width+", 76.0),
         (prefs.theme.label(), "theme", 84.0),
     ];
-    let mut tx = rect.x() + 54.0;
+    let mut tx = 54.0f32;
     for (label, key, width) in tools {
-        let btn = Rect::new(tx, rect.y() + 74.0, width, 34.0);
+        let btn = rm(mirror_flow(
+            mr(rect),
+            tx,
+            rect.y() + 74.0,
+            width,
+            34.0,
+            app.rtl(),
+        ));
         button(app, text, p, btn, label, false, Action::ReaderAdjust(key));
         tx += width + 10.0;
     }
-    let close = Rect::new(rect.right() - 48.0, rect.y() + 18.0, 32.0, 32.0);
+    let close = trailing_rect(rect, 16.0, rect.y() + 18.0, 32.0, 32.0, app.rtl());
     if close.contains(app.hover) {
         p.rounded_rect(close, 8.0, t.surface_hover);
     }
@@ -7409,7 +8458,15 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     };
     let head_size = prefs.font_px * 1.6;
     for line in text.wrap(heading, head_size, inner.width()) {
-        text.draw(p, &line, inner.x(), y, head_size, reader_fg);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(inner), 0.0, app.rtl()),
+            &line,
+            y,
+            head_size,
+            reader_fg,
+        );
         y += head_size * 1.3;
     }
     y += 10.0;
@@ -7418,7 +8475,15 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             continue;
         }
         for line in text.wrap(para, prefs.font_px, inner.width()) {
-            text.draw(p, &line, inner.x(), y, prefs.font_px, reader_fg);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(inner), 0.0, app.rtl()),
+                &line,
+                y,
+                prefs.font_px,
+                reader_fg,
+            );
             y += prefs.font_px * 1.55;
         }
         y += 14.0;
@@ -7428,7 +8493,11 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
 
 fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    let rect = Rect::new(w - 564.0, chrome_h() + 12.0, 548.0, 48.0);
+    // Leap-18: the whole bar mirrors in RTL (planner in
+    // mirror.rs) -- bar hugs the left, query at the right
+    // end, chips/prev/next/close in logical order.
+    let layout = find_bar_layout(w, chrome_h() + 12.0, app.rtl());
+    let rect = rm(layout.bar);
     p.shadow(
         rect,
         12.0,
@@ -7440,7 +8509,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     p.border(rect, 12.0, 1.0, t.border);
     icon_search(
         p,
-        Point::new(rect.x() + 22.0, rect.center().y),
+        Point::new(layout.icon_cx, rect.center().y),
         8.0,
         t.text_muted,
     );
@@ -7450,10 +8519,11 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         (app.find.query.clone(), t.text)
     };
     let shown = text.fit(&shown, 14.0, 190.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.query,
         &shown,
-        rect.x() + 40.0,
         rect.center().y + 5.0,
         14.0,
         color,
@@ -7467,10 +8537,11 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         label
     };
     if !label.is_empty() {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            layout.count,
             &label,
-            rect.x() + 244.0,
             rect.center().y + 5.0,
             12.5,
             t.text_muted,
@@ -7484,12 +8555,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     .into_iter()
     .enumerate()
     {
-        let chip = Rect::new(
-            rect.right() - 108.0 - (2 - i) as f32 * 58.0,
-            rect.center().y - 15.0,
-            52.0,
-            30.0,
-        );
+        let chip = rm(layout.chips[i]);
         if on {
             p.rounded_rect(chip, 8.0, CRAB);
         } else if chip.contains(app.hover) {
@@ -7506,9 +8572,9 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         );
         hit(app, chip, action);
     }
-    let prev = Rect::new(rect.right() - 108.0, rect.center().y - 15.0, 30.0, 30.0);
-    let next = Rect::new(rect.right() - 74.0, rect.center().y - 15.0, 30.0, 30.0);
-    let close = Rect::new(rect.right() - 40.0, rect.center().y - 15.0, 30.0, 30.0);
+    let prev = rm(layout.prev);
+    let next = rm(layout.next);
+    let close = rm(layout.close);
     for (r, action) in [
         (prev, Action::FindPrev),
         (next, Action::FindNext),
@@ -7519,7 +8585,8 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         }
         hit(app, r, action);
     }
-    // Up/down chevrons.
+    // Up/down chevrons (find direction is vertical in both
+    // locales, so these do not mirror).
     p.line(
         Point::new(prev.center().x - 6.0, prev.center().y + 3.0),
         Point::new(prev.center().x, prev.center().y - 4.0),
@@ -7549,8 +8616,10 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    // (action key, i18n label key, shortcut)
-    let items: [(&str, &str, &str); 17] = [
+    // (action key, i18n label key, shortcut). Leap-17 adds
+    // selection actions only while a multi-selection exists,
+    // so the menu never promises bulk actions on one tab.
+    let mut items: Vec<(&str, &str, &str)> = vec![
         ("history", "history", "Ctrl+H"),
         ("bookmarks", "bookmarks", "Ctrl+D"),
         ("reading-list", "reading_list", "Ctrl+Shift+L"),
@@ -7569,6 +8638,21 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("site-permissions", "site_permissions", ""),
         ("settings", "settings", ""),
     ];
+    if app.selection.len() > 1 {
+        let at = items
+            .iter()
+            .position(|(key, _, _)| *key == "close-others")
+            .unwrap_or(items.len());
+        items.insert(at, ("group-selected", "group_selected", ""));
+        items.insert(at + 1, ("tear-off", "move_to_new_window", "Ctrl+Shift+N"));
+        items.insert(at + 2, ("close-selected", "close_selected", ""));
+    } else if app.session.active().group_id.is_some() {
+        let at = items
+            .iter()
+            .position(|(key, _, _)| *key == "close-others")
+            .unwrap_or(items.len());
+        items.insert(at, ("tear-off", "move_to_new_window", "Ctrl+Shift+N"));
+    }
     let rtl = app.rtl();
     // Menu hangs from the trailing edge: right in LTR, left
     // in RTL (under the mirrored menu button).
@@ -7576,7 +8660,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         if rtl { 16.0 } else { w - 272.0 },
         tab_bar_h() + toolbar_h() - 4.0,
         256.0,
-        items.len() as f32 * 38.0 + 16.0 + 46.0,
+        items.len() as f32 * 36.0 + 16.0 + 46.0,
     );
     p.shadow(
         rect,
@@ -7590,9 +8674,9 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     for (i, (key, label, shortcut)) in items.iter().enumerate() {
         let row = Rect::new(
             rect.x() + 6.0,
-            rect.y() + 8.0 + i as f32 * 38.0,
+            rect.y() + 8.0 + i as f32 * 36.0,
             rect.width() - 12.0,
-            38.0,
+            36.0,
         );
         if row.contains(app.hover) {
             p.rounded_rect(row, 8.0, t.surface_hover);
@@ -7661,7 +8745,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         hit(app, row, Action::MenuItem(key));
     }
     // Zoom row: per-site memory, standard ladder.
-    let zy = rect.y() + 8.0 + items.len() as f32 * 38.0 + 4.0;
+    let zy = rect.y() + 8.0 + items.len() as f32 * 36.0 + 4.0;
     p.fill_rect(
         Rect::new(rect.x() + 12.0, zy - 2.0, rect.width() - 24.0, 1.0),
         t.border,
@@ -7716,12 +8800,15 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     // Dim the page so the panel reads as a modal sheet; the card
     // itself is opaque in every theme, Glass included.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
-    let rect = Rect::new(
-        w - 462.0,
+    // Leap-19: sheet hugs the trailing edge (left in RTL);
+    // header/rows/chips mirror through the planner.
+    let layout = autofill_layout(
+        w,
         chrome_h() + 18.0,
-        430.0,
         (h - chrome_h() - 64.0).min(584.0),
+        app.rtl(),
     );
+    let rect = rm(layout.panel);
     p.shadow(
         rect,
         16.0,
@@ -7743,28 +8830,31 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0),
         CRAB,
     );
-    draw_crab(p, rect.x() + 38.0, rect.y() + 40.0, 14.0, CRAB);
-    text.draw(
+    draw_crab(p, layout.mark_cx, rect.y() + 40.0, 14.0, CRAB);
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &app.tr("autofill_profile"),
-        rect.x() + 66.0,
         rect.y() + 38.0,
         19.0,
         Color::rgb(0xe8, 0xef, 0xf7),
     );
     let preview = text.fit(&app.autofill.masked_preview(), 12.5, rect.width() - 96.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.preview,
         &preview,
-        rect.x() + 66.0,
         rect.y() + 60.0,
         12.5,
         Color::rgb(0xa8, 0xbd, 0xd6),
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "FILLED ONLY WHEN YOU CONFIRM",
-        rect.x() + 28.0,
         rect.y() + 116.0,
         11.0,
         CRAB,
@@ -7811,74 +8901,92 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         }
         // Status dot: green when a value is saved, faint otherwise.
         let saved = !values[i].trim().is_empty();
+        let row_layout = autofill_row_layout(mr(row), app.rtl());
         p.circle(
-            Point::new(row.x() + 16.0, row.center().y),
+            Point::new(row_layout.dot_cx, row.center().y),
             4.5,
             if saved { GREEN } else { t.text_faint },
         );
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            row_layout.label,
             label,
-            row.x() + 32.0,
             row.center().y + 4.5,
             13.0,
             t.text_muted,
         );
         let shown = if saved { values[i] } else { "Not saved" };
         let shown = text.fit(shown, 13.5, 210.0);
-        text.draw_right(
+        draw_anchor(
+            text,
             p,
+            row_layout.value,
             &shown,
-            row.right() - 14.0,
             row.center().y + 4.5,
             13.5,
             if saved { t.text } else { t.text_faint },
         );
     }
     let never_y = rect.y() + 128.0 + 6.0 * 44.0 + 16.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "NEVER STORED OR FILLED",
-        rect.x() + 28.0,
         never_y,
         11.0,
         CRAB,
     );
     let never = ["Passwords", "One-time codes", "Payment cards"];
     for (i, label) in never.iter().enumerate() {
-        let x = rect.x() + 28.0 + i as f32 * 132.0;
-        let chip = Rect::new(x, never_y + 12.0, 124.0, 34.0);
+        let chip = rm(mirror_flow(
+            mr(rect),
+            28.0 + i as f32 * 132.0,
+            never_y + 12.0,
+            124.0,
+            34.0,
+            app.rtl(),
+        ));
         p.rounded_rect(chip, 17.0, t.control);
         p.border(chip, 17.0, 1.0, t.border);
-        icon_shield(p, Point::new(chip.x() + 18.0, chip.center().y), 7.0, CRAB);
-        let label = text.fit(label, 11.5, 88.0);
-        text.draw(
+        icon_shield(
             p,
+            Point::new(leading_icon_cx(mr(chip), 18.0, app.rtl()), chip.center().y),
+            7.0,
+            CRAB,
+        );
+        let label = text.fit(label, 11.5, 88.0);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(chip), 30.0, app.rtl()),
             &label,
-            chip.x() + 30.0,
             chip.center().y + 4.0,
             11.5,
             t.text,
         );
     }
     let note_y = never_y + 64.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "No credential vault yet, so Crabby cannot fill secrets.",
-        rect.x() + 28.0,
         note_y,
         12.5,
         t.text_muted,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "Nothing is filled on plaintext http pages or hidden fields.",
-        rect.x() + 28.0,
         note_y + 19.0,
         12.5,
         t.text_muted,
     );
-    let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
+    let done = rm(layout.done);
     button(
         app,
         text,
@@ -8407,7 +9515,7 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 hit(app, r, Action::PickerOption(idx));
             }
             if multiple {
-                let done = Rect::new(rect.right() - 132.0, rect.bottom() - 52.0, 112.0, 38.0);
+                let done = trailing_rect(rect, 20.0, rect.bottom() - 52.0, 112.0, 38.0, app.rtl());
                 button(
                     app,
                     text,
@@ -8500,9 +9608,9 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 12.0,
                 t.text_muted,
             );
-            let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
             button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
-            let apply = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let apply = rm(dialog_buttons(mr(rect), app.rtl()).primary);
             button(app, text, p, apply, "Apply", true, Action::PickerConfirm);
         }
         Some(Picker::File {
@@ -8669,9 +9777,9 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_muted,
                 );
             }
-            let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
             button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
-            let choose = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+            let choose = rm(dialog_buttons(mr(rect), app.rtl()).primary);
             let choose_label = match purpose {
                 FilePurpose::FormUpload => "Choose".to_string(),
                 FilePurpose::ReadingImport => app.tr("import"),
@@ -8736,35 +9844,50 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if let Some(color) = editor.color {
             let (r, g, b) = color.rgb();
             p.circle(
-                Point::new(rect.x() + 40.0, rect.y() + 38.0),
+                Point::new(leading_icon_cx(mr(rect), 40.0, app.rtl()), rect.y() + 38.0),
                 11.0,
                 Color::rgb(r, g, b),
             );
         }
     } else {
-        icon_book(p, Point::new(rect.x() + 40.0, rect.y() + 38.0), 12.0, CRAB);
+        icon_book(
+            p,
+            Point::new(leading_icon_cx(mr(rect), 40.0, app.rtl()), rect.y() + 38.0),
+            12.0,
+            CRAB,
+        );
     }
     let heading = if editor.is_group() {
         app.tr("edit_tab_group")
     } else {
         app.tr("edit_reading_item")
     };
-    text.draw(p, &heading, rect.x() + 64.0, rect.y() + 44.0, 19.0, t.text);
-    let subtitle = text.fit(&editor.subtitle, 12.5, rect.width() - 92.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 64.0, app.rtl()),
+        &heading,
+        rect.y() + 44.0,
+        19.0,
+        t.text,
+    );
+    let subtitle = text.fit(&editor.subtitle, 12.5, rect.width() - 92.0);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(rect), 64.0, app.rtl()),
         &subtitle,
-        rect.x() + 64.0,
         rect.y() + 66.0,
         12.5,
         t.text_muted,
     );
     let mut y = rect.y() + 92.0;
     for (index, field) in editor.fields.iter().enumerate() {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &app.tr(field.key),
-            rect.x() + 28.0,
             y + 14.0,
             12.5,
             t.text_muted,
@@ -8779,36 +9902,39 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if focused { CRAB } else { t.border },
         );
         let shown = fit_tail(text, &field.value, 14.5, input.width() - 36.0);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(input), 14.0, app.rtl()),
             &shown,
-            input.x() + 14.0,
             input.center().y + 5.0,
             14.5,
             t.text,
         );
         if focused {
-            let caret_x = input.x() + 16.0 + text.width(&shown, 14.5);
-            p.fill_rect(
-                Rect::new(caret_x.min(input.right() - 8.0), input.y() + 9.0, 1.6, 24.0),
-                CRAB,
-            );
+            let caret_x = if app.rtl() {
+                (input.right() - 16.0 - text.width(&shown, 14.5)).max(input.x() + 8.0)
+            } else {
+                (input.x() + 16.0 + text.width(&shown, 14.5)).min(input.right() - 8.0)
+            };
+            p.fill_rect(Rect::new(caret_x, input.y() + 9.0, 1.6, 24.0), CRAB);
         }
         hit(app, input, Action::EditorField(index));
         y += 76.0;
     }
     if let Some(selected) = editor.color {
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(rect), 28.0, app.rtl()),
             &app.tr("group_color"),
-            rect.x() + 28.0,
             y + 14.0,
             12.5,
             t.text_muted,
         );
-        let mut x = rect.x() + 28.0;
+        let mut x = 28.0f32;
         for color in GroupColor::ALL {
-            let swatch = Rect::new(x, y + 22.0, 40.0, 40.0);
+            let swatch = rm(mirror_flow(mr(rect), x, y + 22.0, 40.0, 40.0, app.rtl()));
             let (r, g, b) = color.rgb();
             p.rounded_rect(swatch, 10.0, Color::rgb(r, g, b));
             if color == selected {
@@ -8834,27 +9960,44 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             x += 52.0;
         }
         // Selected color name beside the swatches.
-        text.draw(p, selected.name(), x + 6.0, y + 47.0, 13.0, t.text_muted);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(rect), x + 6.0, app.rtl()),
+            selected.name(),
+            y + 47.0,
+            13.0,
+            t.text_muted,
+        );
         y += color_row_h;
     }
     // Error (validation) or the keyboard hint.
     match &editor.error {
         Some(error) => {
             let shown = text.fit(error, 12.5, rect.width() - 56.0);
-            text.draw(p, &shown, rect.x() + 28.0, y + 18.0, 12.5, CRAB);
+            draw_anchor(
+                text,
+                p,
+                text_start(mr(rect), 28.0, app.rtl()),
+                &shown,
+                y + 18.0,
+                12.5,
+                CRAB,
+            );
         }
         None => {
-            text.draw(
+            draw_anchor(
+                text,
                 p,
+                text_start(mr(rect), 28.0, app.rtl()),
                 &app.tr("editor_hint"),
-                rect.x() + 28.0,
                 y + 18.0,
                 12.5,
                 t.text_faint,
             );
         }
     }
-    let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
     button(
         app,
         text,
@@ -8864,7 +10007,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         false,
         Action::EditorCancel,
     );
-    let save = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let save = rm(dialog_buttons(mr(rect), app.rtl()).primary);
     button(
         app,
         text,
@@ -8891,19 +10034,26 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     // Opaque dialog surface in every theme, Glass included.
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    icon_shield(p, Point::new(rect.x() + 34.0, rect.y() + 38.0), 12.0, CRAB);
-    text.draw(
+    icon_shield(
         p,
+        Point::new(leading_icon_cx(mr(rect), 34.0, app.rtl()), rect.y() + 38.0),
+        12.0,
+        CRAB,
+    );
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(rect), 56.0, app.rtl()),
         &app.tr("clear_data"),
-        rect.x() + 56.0,
         rect.y() + 44.0,
         19.0,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(rect), 56.0, app.rtl()),
         "Bookmarks and the reading list are never cleared here.",
-        rect.x() + 56.0,
         rect.y() + 66.0,
         13.0,
         t.text_muted,
@@ -8962,8 +10112,8 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         if row.contains(app.hover) {
             p.rounded_rect(row, 10.0, t.surface_hover);
         }
-        // Checkbox.
-        let box_rect = Rect::new(row.x() + 4.0, row.center().y - 11.0, 22.0, 22.0);
+        // Checkbox at the leading edge.
+        let box_rect = leading_rect(row, 4.0, row.center().y - 11.0, 22.0, 22.0, app.rtl());
         p.rounded_rect(box_rect, 6.0, if *on { CRAB } else { t.control });
         p.border(box_rect, 6.0, 1.0, t.border);
         if *on {
@@ -8980,18 +10130,27 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
                 Color::WHITE,
             );
         }
-        text.draw(p, label, row.x() + 42.0, row.center().y - 2.0, 14.5, t.text);
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            text_start(mr(row), 42.0, app.rtl()),
+            label,
+            row.center().y - 2.0,
+            14.5,
+            t.text,
+        );
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(row), 42.0, app.rtl()),
             sub,
-            row.x() + 42.0,
             row.center().y + 16.0,
             12.0,
             t.text_muted,
         );
         hit(app, row, Action::ClearToggle(name));
     }
-    let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let cancel = rm(dialog_buttons(mr(rect), app.rtl()).secondary);
     button(
         app,
         text,
@@ -9001,7 +10160,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         false,
         Action::ClearCancel,
     );
-    let confirm = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+    let confirm = rm(dialog_buttons(mr(rect), app.rtl()).primary);
     button(
         app,
         text,
@@ -9023,6 +10182,7 @@ struct Args {
     height: Option<u32>,
     demo: bool,
     once: bool,
+    tearoff: Option<String>,
     help: bool,
     version: bool,
     url: Option<String>,
@@ -9031,11 +10191,12 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
-      Ctrl+Shift+L reading list, Ctrl+Shift+Left/Right move tab,\n\
+      Ctrl+Shift+L reading list, Ctrl+Shift+Left/Right move tab/selection,\n\
+      Ctrl+click select tabs, Shift+click range, drag below strip = new window,\n\
       Alt+Left/Right back/forward, Ctrl +/-/0 zoom (per-site), Ctrl+P print/PDF, F5 reload.\n";
 
 fn parse_theme(s: &str) -> Option<ThemeKind> {
@@ -9057,6 +10218,7 @@ fn parse_args() -> Args {
         height: None,
         demo: false,
         once: false,
+        tearoff: None,
         help: false,
         version: false,
         url: None,
@@ -9068,6 +10230,7 @@ fn parse_args() -> Args {
             "--version" | "-V" => args.version = true,
             "--lang" => args.lang = it.next(),
             "--once" => args.once = true,
+            "--tearoff" => args.tearoff = it.next(),
             "--demo" => args.demo = true,
             "--theme" => args.theme = it.next().and_then(|v| parse_theme(&v)),
             "--render" => args.render = it.next(),
@@ -9079,6 +10242,9 @@ fn parse_args() -> Args {
             }
             other if other.starts_with("--render=") => {
                 args.render = Some(other["--render=".len()..].to_string())
+            }
+            other if other.starts_with("--tearoff=") => {
+                args.tearoff = Some(other["--tearoff=".len()..].to_string())
             }
             other if other.starts_with("--page=") => {
                 args.page = Some(other["--page=".len()..].to_string())
@@ -9459,6 +10625,96 @@ fn apply_page(app: &mut App, page: &str) {
             apply_page(app, "tabgroups");
             app.status = app.tr("drag_tab_hint");
         }
+        "tabselect" => {
+            // Leap-17 screenshot seed: three tabs multi-selected
+            // and being dragged as one block over the Rust chip
+            // (selection rings, count badge, drop hint).
+            apply_page(app, "tabgroups");
+            let ids: Vec<u64> = [0usize, 2, 5]
+                .iter()
+                .filter_map(|i| app.session.tabs().get(*i).map(|t| t.id))
+                .collect();
+            for id in &ids {
+                app.selection.toggle(&app.session, *id);
+            }
+            if let Some(group) = app
+                .session
+                .groups()
+                .iter()
+                .find(|g| g.name == "Rust")
+                .cloned()
+            {
+                if let Some(mut drag) = TabDrag::begin_multi(5, ids[2], &ids, 1050.0, 24.0) {
+                    drag.active = true;
+                    drag.current = (338.0, 24.0);
+                    drag.target = DropTarget::Group(group.id);
+                    app.tab_drag = Some(drag);
+                }
+                app.hover = Point::new(338.0, 24.0);
+                app.status = format!(
+                    "{} {} - {}: {}",
+                    ids.len(),
+                    app.tr("tabs_selected"),
+                    app.tr("drop_to_group"),
+                    group.label()
+                );
+            }
+        }
+        "groupdrag" => {
+            // Leap-17 screenshot seed: the whole Rust group
+            // dragged by its chip toward the end of the strip
+            // (chip ring, group ghost, insertion bar).
+            apply_page(app, "tabgroups");
+            if let Some(group) = app
+                .session
+                .groups()
+                .iter()
+                .find(|g| g.name == "Rust")
+                .cloned()
+            {
+                let members: Vec<u64> = app
+                    .session
+                    .group_members(group.id)
+                    .iter()
+                    .map(|i| app.session.tabs()[*i].id)
+                    .collect();
+                let first = app.session.group_members(group.id)[0];
+                if let Some(mut drag) = TabDrag::begin_group(group.id, first, &members, 338.0, 24.0)
+                {
+                    drag.active = true;
+                    drag.current = (980.0, 24.0);
+                    let last = app.session.tabs().len() - 1;
+                    drag.target = DropTarget::Reorder {
+                        target: last,
+                        before: false,
+                    };
+                    app.tab_drag = Some(drag);
+                }
+                app.hover = Point::new(980.0, 24.0);
+                app.status = app.tr("drag_group_hint");
+            }
+        }
+        "tearoff" => {
+            // Leap-17 screenshot seed: a multi-selection dragged
+            // below the strip; releasing would open a new
+            // window (tear-off ghost + status).
+            apply_page(app, "tabgroups");
+            let ids: Vec<u64> = [0usize, 5]
+                .iter()
+                .filter_map(|i| app.session.tabs().get(*i).map(|t| t.id))
+                .collect();
+            for id in &ids {
+                app.selection.toggle(&app.session, *id);
+            }
+            if let Some(mut drag) = TabDrag::begin_multi(5, ids[1], &ids, 1050.0, 24.0) {
+                drag.active = true;
+                drag.current = (640.0, 210.0);
+                drag.target = DropTarget::TearOff;
+                app.tab_drag = Some(drag);
+            }
+            app.hover = Point::new(640.0, 210.0);
+            app.status = app.tr("tear_off_hint");
+        }
         "reading-meta" => {
             // Leap-16 screenshot seed: reading list whose front
             // item was saved with derived metadata (site/length
@@ -9477,6 +10733,95 @@ fn apply_page(app: &mut App, page: &str) {
             );
             app.navigate_input(InternalPage::ReadingList.url());
             app.status = app.tr("saved_with_tags");
+        }
+        "reading-snapshot" => {
+            // Leap-18 screenshot seed: reading list with an
+            // offline snapshot + thumbnail tile, opened in the
+            // reader overlay exactly as Read offline does.
+            apply_page(app, "reading-meta");
+            if let Some(item) = app.reading_list.items().first().cloned() {
+                app.apply(Action::ReadingSnapshot(item.id));
+            }
+        }
+        "rtl-internal" => {
+            // Leap-18 screenshot seed: Arabic reading list --
+            // mirrored title, header buttons, search, filter
+            // chips, rows, thumbnail and row buttons.
+            apply_page(app, "reading-meta");
+            app.set_language("ar");
+            app.status = app.tr("offline_snapshot");
+        }
+        "rtl-find" => {
+            // Leap-18 screenshot seed: Arabic find bar over the
+            // history page (mirrored bar + internal rows).
+            app.set_language("ar");
+            app.navigate_input(InternalPage::History.url());
+            app.find_open = true;
+            let text = app.page_text();
+            app.find.search(&text, "crab");
+        }
+        "rtl-dialog" => {
+            // Leap-18 screenshot seed: Arabic chrome editor
+            // dialog (mirrored heading, fields, buttons).
+            apply_page(app, "reading-edit");
+            app.set_language("ar");
+        }
+
+        "rtl-start" => {
+            // Leap-19: Arabic start body (hero, tiles, cards).
+            app.navigate_input(InternalPage::Start.url());
+            app.set_language("ar");
+        }
+        "rtl-about" => {
+            app.navigate_input(InternalPage::About.url());
+            app.set_language("ar");
+        }
+        "rtl-print" => {
+            apply_page(app, "print");
+            app.set_language("ar");
+        }
+        "rtl-autofill" => {
+            apply_page(app, "autofill");
+            app.set_language("ar");
+        }
+        "favicon" => {
+            // Leap-19: reading list with a real captured
+            // favicon tile + snapshot export/delete buttons.
+            apply_page(app, "reading-meta");
+            let mut pixels = vec![0xff12_2238u32; 48 * 48];
+            for y in 12..36 {
+                for x in 12..36 {
+                    pixels[y * 48 + x] = 0xfff0_6423;
+                }
+            }
+            let png = encode_png_argb(&pixels, 48, 48);
+            if let (Some(item), Some(fav)) = (
+                app.reading_list.items().first().cloned(),
+                capture_favicon("https://www.rust-lang.org/favicon.png", &png),
+            ) {
+                app.reading_list.set_favicon(item.id, Some(fav));
+            }
+            app.status = app.tr("offline_snapshot");
+        }
+        "download-retry" => {
+            // Leap-19: downloads page with a failed row that
+            // can ranged-retry (validators + held bytes) and
+            // a paused row, exactly as Resume sees them.
+            let id = app.downloads.start_named(
+                "https://example.com/files/field-guide.pdf",
+                "field-guide.pdf",
+                Some(18_874_368),
+                now_secs(),
+            );
+            app.downloads
+                .note_response(id, Some(18_874_368), Some("\"guide-v3\""), None);
+            app.downloads.hold_paused(id, 7_340_032);
+            app.downloads.fail(
+                id,
+                "Download failed: connection reset; 7.0 MB held for retry",
+            );
+            app.navigate_input(InternalPage::Downloads.url());
+            app.status = app.tr("retry");
         }
         _ => {}
     }
@@ -9531,6 +10876,25 @@ fn main() {
         // Explicit --theme wins over the saved theme.
         if args.theme.is_some() {
             app.theme = theme_for(kind);
+        }
+    }
+    if let Some(path) = &args.tearoff {
+        // Leap-17 tear-off child: read the bounded handoff
+        // once, delete it, and open the torn tabs. A missing
+        // or hostile file opens a normal window and says so.
+        let plan = std::fs::read(path)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_TEAROFF_BYTES)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| TearOffPlan::decode(&text));
+        let _ = std::fs::remove_file(path);
+        match plan {
+            Some(plan) => {
+                let arrived = import_tear_off(&mut app.session, &plan);
+                app.status = format!("{arrived} {}", app.tr("torn_off"));
+                app.sync_address();
+            }
+            None => app.status = app.tr("tear_off_failed"),
         }
     }
     if let Some(url) = &args.url {
@@ -9641,16 +11005,34 @@ fn main() {
                         (active, drag.target)
                     };
                     if active && !was_active {
-                        app.status = app.tr("drag_tab_hint");
+                        let drag = app.tab_drag.as_ref().unwrap();
+                        app.status = if drag.is_group_drag() {
+                            app.tr("drag_group_hint")
+                        } else if drag.is_multi() {
+                            format!(
+                                "{} {} - {}",
+                                drag.payload_ids.len(),
+                                app.tr("tabs_selected"),
+                                app.tr("drag_tab_hint")
+                            )
+                        } else {
+                            app.tr("drag_tab_hint")
+                        };
                     }
                     if active {
-                        if let DropTarget::Group(gid) = target {
-                            let label = app
-                                .session
-                                .group(gid)
-                                .map(|g| g.label())
-                                .unwrap_or_default();
-                            app.status = format!("{}: {label}", app.tr("drop_to_group"));
+                        match target {
+                            DropTarget::Group(gid) => {
+                                let label = app
+                                    .session
+                                    .group(gid)
+                                    .map(|g| g.label())
+                                    .unwrap_or_default();
+                                app.status = format!("{}: {label}", app.tr("drop_to_group"));
+                            }
+                            DropTarget::TearOff => {
+                                app.status = app.tr("tear_off_hint");
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -9706,7 +11088,7 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
                 let pt = Point::new(x as f32, y as f32);
                 if app.editor.is_some() {
@@ -9780,21 +11162,85 @@ fn main() {
                         .map(|(_, a)| a.clone());
                     match action {
                         Some(action) => {
-                            // Leap-16: a tab press may become a
-                            // drag; activation still happens now
-                            // (Chrome behavior), the drop applies
-                            // on pointer-up past the threshold.
-                            if let Action::Tab(i) = action {
-                                if let Some(tab) = app.session.tabs().get(i) {
-                                    app.tab_drag =
-                                        TabDrag::begin(i, tab.id, tab.pinned, pt.x, pt.y);
+                            // Leap-16/17: a tab or chip press may
+                            // become a drag; tab activation still
+                            // happens now (Chrome behavior), the
+                            // drop applies on pointer-up past the
+                            // threshold. Ctrl/Cmd-click toggles
+                            // multi-selection, Shift-click ranges
+                            // from the anchor; pressing an already
+                            // selected tab drags the whole block
+                            // (a plain click collapses it on
+                            // release, in finish_tab_drag). A chip
+                            // press starts a whole-group drag and
+                            // defers collapse-toggle to release.
+                            let mut defer_apply = false;
+                            match action {
+                                Action::Tab(i) => {
+                                    if let Some(tab) = app.session.tabs().get(i).cloned() {
+                                        if modifiers.primary() && !tab.pinned {
+                                            let now_selected =
+                                                app.selection.toggle(&app.session, tab.id);
+                                            app.status = if app.selection.len() > 1 {
+                                                format!(
+                                                    "{} {}",
+                                                    app.selection.len(),
+                                                    app.tr("tabs_selected")
+                                                )
+                                            } else if now_selected {
+                                                app.tr("select_tabs_hint")
+                                            } else {
+                                                app.tr("drag_tab_hint")
+                                            };
+                                            defer_apply = !now_selected;
+                                        } else if modifiers.shift && !tab.pinned {
+                                            let n =
+                                                app.selection.select_range(&app.session, tab.id);
+                                            app.status = format!("{n} {}", app.tr("tabs_selected"));
+                                        } else if !(app.selection.len() > 1
+                                            && app.selection.contains(tab.id))
+                                        {
+                                            app.selection.select_single(&app.session, tab.id);
+                                        }
+                                        let payload = app.selection.ordered_ids(&app.session);
+                                        app.tab_drag = if payload.len() > 1
+                                            && payload.contains(&tab.id)
+                                        {
+                                            TabDrag::begin_multi(i, tab.id, &payload, pt.x, pt.y)
+                                        } else {
+                                            TabDrag::begin(i, tab.id, tab.pinned, pt.x, pt.y)
+                                        };
+                                        if let Some(drag) = &mut app.tab_drag {
+                                            drag.strip_bottom = tab_bar_h();
+                                        }
+                                    }
                                 }
+                                Action::GroupChip(gid) => {
+                                    let members: Vec<u64> = app
+                                        .session
+                                        .group_members(gid)
+                                        .iter()
+                                        .map(|i| app.session.tabs()[*i].id)
+                                        .collect();
+                                    let first = app.session.group_members(gid).first().copied();
+                                    if let Some(first) = first {
+                                        app.tab_drag =
+                                            TabDrag::begin_group(gid, first, &members, pt.x, pt.y);
+                                        if let Some(drag) = &mut app.tab_drag {
+                                            drag.strip_bottom = tab_bar_h();
+                                        }
+                                        defer_apply = app.tab_drag.is_some();
+                                    }
+                                }
+                                _ => {}
                             }
                             let was_menu = matches!(
                                 action,
                                 Action::MenuToggle | Action::ZoomStep(_) | Action::ZoomReset
                             );
-                            app.apply(action);
+                            if !defer_apply {
+                                app.apply(action);
+                            }
                             if !was_menu && app.menu_open {
                                 // Clicking elsewhere closes the menu.
                                 app.menu_open = false;
@@ -9950,6 +11396,7 @@ fn main() {
                                 app.menu_open = false;
                             } else if app.reader_open {
                                 app.reader_open = false;
+                                app.snapshot_reader = None;
                             } else if app.find_open {
                                 app.apply(Action::FindClose);
                             } else if app.address_focused && app.omnibox.is_open() {
@@ -9958,6 +11405,9 @@ fn main() {
                                 app.address_focused = false;
                                 app.omnibox.close();
                                 app.sync_address();
+                            } else if app.selection.len() > 1 {
+                                app.selection.clear();
+                                app.status = app.tr("drag_tab_hint");
                             }
                         }
                         Key::Enter => {
@@ -10004,6 +11454,8 @@ fn main() {
                         Key::Up if app.address_focused => {
                             app.omnibox.move_previous();
                         }
+                        Key::Left if primary && modifiers.shift => app.move_active_tab_visual(-1),
+                        Key::Right if primary && modifiers.shift => app.move_active_tab_visual(1),
                         Key::PageDown => app.page_scroll += 520.0,
                         Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
                         Key::Home if !app.address_focused => {
@@ -10029,8 +11481,6 @@ fn main() {
                             app.restore_scroll();
                             app.sync_address();
                         }
-                        Key::Left if primary && modifiers.shift => app.move_active_tab_visual(-1),
-                        Key::Right if primary && modifiers.shift => app.move_active_tab_visual(1),
                         Key::Left if modifiers.alt => app.go(-1),
                         Key::Right if modifiers.alt => app.go(1),
                         Key::F(5) => app.apply(Action::Reload),
@@ -10043,6 +11493,11 @@ fn main() {
                             if primary && modifiers.shift && c.eq_ignore_ascii_case(&'l') =>
                         {
                             app.navigate_input(InternalPage::ReadingList.url());
+                        }
+                        Key::Char(c)
+                            if primary && modifiers.shift && c.eq_ignore_ascii_case(&'n') =>
+                        {
+                            app.tear_off_current();
                         }
                         Key::Char(c) if primary => match c.to_ascii_lowercase() {
                             't' => app.apply(Action::NewTab),
@@ -10091,9 +11546,18 @@ fn main() {
                 ((w as f32 * scale) as u32).max(1),
                 ((h as f32 * scale) as u32).max(1),
             );
-            let mut fb = Framebuffer::new(pw, ph);
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            // Draw, then fire scroll events the draw's sync
+            // queued (wheel/drag/keyboard/clamp); handlers that
+            // scroll or navigate get a bounded redraw round.
+            for _ in 0..4 {
+                let mut fb = Framebuffer::new(pw, ph);
+                draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+                app.dispatch_pending_scroll_events();
+                if app.pending_scroll_requests.is_empty() {
+                    break;
+                }
+            }
             dirty = false;
         }
     }

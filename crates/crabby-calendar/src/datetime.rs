@@ -487,6 +487,18 @@ impl TimeZone {
         if id == "UTC" || id == "Etc/UTC" {
             return TimeZone::utc();
         }
+        // The Etc/GMT family is fixed-offset by definition and
+        // never observes DST (unlike Europe/London, which it
+        // used to alias to, shifting summer times by an hour).
+        // IANA signs are inverted: Etc/GMT+5 is UTC-05:00.
+        if let Some(offset) = etc_gmt_offset_minutes(&id) {
+            return TimeZone {
+                id,
+                offset_minutes: offset,
+                kind: TzKind::FixedOffset,
+                vtimezone: None,
+            };
+        }
         if let Some(rule) = crate::tz::zone_rule(&id) {
             return TimeZone {
                 id: rule.id.to_string(),
@@ -507,6 +519,14 @@ impl TimeZone {
     /// CalDAV). The definition travels with the zone so recurrence
     /// expansion, export, and persistence keep resolving it.
     pub fn vtimezone_defined(definition: crate::vtimezone::VTimeZone) -> TimeZone {
+        // Leap-29 canonicalization: a definition identical to
+        // the one Crabby generates for a built-in zone collapses
+        // back to the named zone, so export->import round-trips
+        // are stable. Foreign definitions that differ in any
+        // observance stay attached verbatim.
+        if crate::tz_generate::generate_vtimezone(&definition.tzid).as_ref() == Some(&definition) {
+            return TimeZone::named(definition.tzid.clone());
+        }
         let offset_minutes = definition
             .standard_offset_seconds()
             .map(|secs| secs.div_euclid(60))
@@ -764,6 +784,35 @@ impl Default for TimeZone {
     }
 }
 
+/// Fixed offset for the `Etc/GMT` family and its zero-offset
+/// synonyms (`GMT`, `Greenwich`, `Universal`, `Zulu`), minutes
+/// east of UTC. IANA defines `Etc/GMT+12` .. `Etc/GMT-14` with
+/// the sign inverted relative to ISO 8601 (`Etc/GMT+5` is
+/// UTC-05:00); anything outside that range, or with minutes,
+/// is not an IANA Etc zone and returns `None`.
+pub fn etc_gmt_offset_minutes(id: &str) -> Option<i32> {
+    match id {
+        "GMT" | "Etc/GMT" | "GMT0" | "Etc/GMT0" | "Greenwich" | "Etc/Greenwich" | "Universal"
+        | "Etc/Universal" | "Zulu" | "Etc/Zulu" => return Some(0),
+        _ => {}
+    }
+    let rest = id.strip_prefix("Etc/GMT")?;
+    let (sign, digits) = match rest.strip_prefix('+') {
+        Some(d) => (-1, d), // Etc/GMT+5 == UTC-05:00
+        None => (1, rest.strip_prefix('-')?),
+    };
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = digits.parse().ok()?;
+    // IANA range: Etc/GMT+12 (UTC-12) through Etc/GMT-14 (UTC+14).
+    let offset = sign * hours * 60;
+    if !(-12 * 60..=14 * 60).contains(&offset) {
+        return None;
+    }
+    Some(offset)
+}
+
 /// `UTC+05:30` / `UTC-04:00` / `UTC+00:00`
 pub fn format_offset_id(offset_minutes: i32) -> String {
     let sign = if offset_minutes < 0 { '-' } else { '+' };
@@ -917,5 +966,87 @@ mod tests {
         let tue = Date::new(2026, 12, 15).unwrap();
         assert_eq!(tue.start_of_week(Weekday::Mon).iso(), "2026-12-14");
         assert_eq!(tue.start_of_week(Weekday::Sun).iso(), "2026-12-13");
+    }
+}
+
+#[cfg(test)]
+mod etc_gmt_and_windows_tests {
+    use super::*;
+
+    fn wall(y: i32, m: u32, d: u32, h: u32) -> DateTime {
+        DateTime::at(Date::new(y, m, d).unwrap(), h, 0)
+    }
+
+    #[test]
+    fn gmt_never_observes_dst() {
+        // Regression: GMT/Etc/GMT used to alias Europe/London,
+        // shifting summer wall times by an hour.
+        for id in ["GMT", "Etc/GMT", "GMT0", "Etc/Zulu", "Greenwich"] {
+            let z = TimeZone::named(id);
+            assert_eq!(z.offset_minutes, 0, "{id}");
+            assert_eq!(
+                z.wall_to_utc(wall(2026, 7, 1, 9)).unwrap().iso(),
+                "2026-07-01 09:00",
+                "{id} in July"
+            );
+        }
+        // London itself still springs forward.
+        assert_eq!(
+            TimeZone::named("Europe/London")
+                .wall_to_utc(wall(2026, 7, 1, 9))
+                .unwrap()
+                .iso(),
+            "2026-07-01 08:00"
+        );
+    }
+
+    #[test]
+    fn etc_gmt_sign_is_inverted_and_range_bounded() {
+        // zoneinfo reference: Etc/GMT+5 is UTC-05:00 year-round.
+        let z = TimeZone::named("Etc/GMT+5");
+        assert_eq!(z.id, "Etc/GMT+5");
+        assert_eq!(z.offset_minutes, -300);
+        assert_eq!(
+            z.wall_to_utc(wall(2026, 7, 1, 9)).unwrap().iso(),
+            "2026-07-01 14:00"
+        );
+        assert_eq!(TimeZone::named("Etc/GMT-14").offset_minutes, 840);
+        assert_eq!(TimeZone::named("Etc/GMT+12").offset_minutes, -720);
+        // Outside the IANA Etc range: unresolved, not guessed.
+        for id in ["Etc/GMT+13", "Etc/GMT-15", "Etc/GMT+5:30", "Etc/GMT+"] {
+            assert_eq!(TimeZone::named(id).kind, TzKind::NamedUnresolved, "{id}");
+        }
+    }
+
+    #[test]
+    fn windows_tzids_resolve_with_dst() {
+        let eastern = TimeZone::named("Eastern Standard Time");
+        assert_eq!(eastern.id, "America/New_York");
+        assert_eq!(
+            eastern.wall_to_utc(wall(2026, 1, 15, 9)).unwrap().iso(),
+            "2026-01-15 14:00"
+        );
+        assert_eq!(
+            eastern.wall_to_utc(wall(2026, 7, 15, 9)).unwrap().iso(),
+            "2026-07-15 13:00"
+        );
+        // GMT Standard Time is Windows' name for London (DST),
+        // unlike plain GMT above.
+        assert_eq!(
+            TimeZone::named("GMT Standard Time")
+                .wall_to_utc(wall(2026, 7, 1, 9))
+                .unwrap()
+                .iso(),
+            "2026-07-01 08:00"
+        );
+        assert_eq!(TimeZone::named("India Standard Time").offset_minutes, 330);
+        assert_eq!(
+            TimeZone::named("AUS Eastern Standard Time")
+                .wall_to_utc(wall(2026, 1, 15, 9))
+                .unwrap()
+                .iso(),
+            "2026-01-14 22:00",
+            "Sydney is on AEDT (+11) in January"
+        );
     }
 }

@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use crate::backend::{execute_and_apply, CommandRunner, SystemRunner};
 use crate::model::{
     AccessNode, Change, MutationPlan, PowerProfile, QuickState, ScheduleStatus, Slider, Toggle,
+    UndoEntry,
 };
 use crate::tray::{TrayItem, TrayRegistry};
 
@@ -93,7 +94,7 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
-    undo_stack: Vec<Change>,
+    undo_stack: Vec<UndoEntry>,
     runner: Box<dyn CommandRunner + Send>,
     sysfs_root: PathBuf,
     dry_run: bool,
@@ -141,9 +142,7 @@ impl AgentApi {
             raw.chars()
                 .take(max.saturating_mul(4).saturating_add(64))
                 .map(|c| {
-                    if c.is_control()
-                        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                    {
+                    if crate::tray::is_format_spoof(c) {
                         ' '
                     } else {
                         c
@@ -188,11 +187,11 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            brightness: self.state.brightness,
-            volume: self.state.volume,
+            brightness: self.state.slider(Slider::Brightness),
+            volume: self.state.slider(Slider::Volume),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),
-            battery_percent: self.state.battery.as_ref().map(|b| b.percent),
+            battery_percent: self.state.battery.as_ref().map(|b| b.percent.min(100)),
             battery_label: self.state.battery.as_ref().map(|b| b.label()),
             tray_items: self.tray.len(),
             tray_attention: self.tray.attention_count(),
@@ -283,7 +282,12 @@ impl AgentApi {
                 read,
                 false,
             ),
-            mk("undo", "Undo the last applied change", control, false),
+            mk(
+                "undo",
+                "Undo the last applied change (system changes need confirmation)",
+                control,
+                confirm,
+            ),
         ]
     }
 
@@ -291,6 +295,18 @@ impl AgentApi {
     pub fn plan_change(&self, change: Change) -> Result<Option<MutationPlan>, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
+        }
+        // Preview refuses out-of-range like set_slider
+        // (proof14): a clamped preview confirms a different
+        // change than requested.
+        if let Change::Slider(s, v) = change {
+            if v < s.floor() || v > 100 {
+                return Err(format!(
+                    "slider {} value {v} out of range {}..=100",
+                    s.id(),
+                    s.floor()
+                ));
+            }
         }
         Ok(self.state.plan(change))
     }
@@ -330,6 +346,7 @@ impl AgentApi {
             self.log(now, action, note.clone(), true, "");
             return Ok(note);
         };
+        let prior = self.state.clone();
         let (outcome, inverse) = execute_and_apply(
             &mut self.state,
             &plan,
@@ -342,14 +359,14 @@ impl AgentApi {
                 if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
                     self.undo_stack.remove(0);
                 }
-                self.undo_stack.push(inverse);
+                self.undo_stack.push(UndoEntry { inverse, prior });
                 let note = format!("{desc} ({})", outcome.label());
                 self.log(
                     now,
                     action,
                     note.clone(),
                     true,
-                    "undo() runs the inverse through the same backend",
+                    "undo runs the inverse through the same backend (confirmation for system changes)",
                 );
                 Ok(note)
             }
@@ -401,12 +418,20 @@ impl AgentApi {
                 return Err(msg);
             }
         };
-        self.apply_change(
-            now,
-            "set_slider",
-            Change::Slider(s, s.clamp(value)),
-            confirmed,
-        )
+        // Out-of-range values refuse, never clamp-and-apply
+        // (proof13): the caller asked for 250% / -5%, and
+        // silently running 100% / the floor is a different
+        // change than the one confirmed.
+        if value < i32::from(s.floor()) || value > 100 {
+            let msg = format!(
+                "slider {} value {value} out of range {}..=100",
+                s.id(),
+                s.floor()
+            );
+            self.log(now, "set_slider", msg.clone(), false, "");
+            return Err(msg);
+        }
+        self.apply_change(now, "set_slider", Change::Slider(s, value as u8), confirmed)
     }
     pub fn set_muted(&mut self, now: i64, muted: bool, confirmed: bool) -> Result<String, String> {
         self.apply_change(now, "set_muted", Change::Muted(muted), confirmed)
@@ -435,7 +460,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
         }
-        Ok(self.tray.ordered().into_iter().cloned().collect())
+        // Icon dimensions only: pixel bytes never cross the
+        // agent boundary.
+        Ok(self
+            .tray
+            .ordered()
+            .into_iter()
+            .map(|i| i.without_pixels())
+            .collect())
     }
 
     /// Bar-visible vs overflow tray items for `capacity`
@@ -446,8 +478,8 @@ impl AgentApi {
         }
         let (visible, overflow) = self.tray.split_visible(capacity);
         Ok((
-            visible.into_iter().cloned().collect(),
-            overflow.into_iter().cloned().collect(),
+            visible.into_iter().map(|i| i.without_pixels()).collect(),
+            overflow.into_iter().map(|i| i.without_pixels()).collect(),
         ))
     }
 
@@ -502,6 +534,12 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read quick settings".into());
         }
+        // Out-of-range minute is a broken clock, not midnight:
+        // wrapping it would report schedules active on a
+        // reading that never happened (reconcile agrees).
+        if minute_of_day >= 24 * 60 {
+            return Err(format!("minute_of_day {minute_of_day} out of range"));
+        }
         Ok(self.state.schedule_status(minute_of_day))
     }
 
@@ -513,21 +551,48 @@ impl AgentApi {
         Ok(self.state.accessibility_tree())
     }
 
+    /// Undo without confirmation. Reversing a system change
+    /// is itself a system change, so when confirmation is
+    /// required this refuses (keeping the entry) and the
+    /// caller retries via [`AgentApi::undo_confirmed`].
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
+        self.undo_confirmed(now, false)
+    }
+
+    pub fn undo_confirmed(&mut self, now: i64, confirmed: bool) -> Result<String, String> {
         if !self.permissions.can_control {
             let msg = "permission denied: agent may not control quick settings".to_string();
             self.log(now, "undo", String::new(), false, "");
             return Err(msg);
         }
+        // Confirmation gate, checked against the pending
+        // inverse before popping it: a refused undo changes
+        // no state and keeps its entry for a confirmed retry.
+        if let Some(entry) = self.undo_stack.last() {
+            let inverse = &entry.inverse;
+            let is_system = match inverse {
+                Change::Toggle(t, _) => t.is_system(),
+                _ => true,
+            };
+            if is_system && self.permissions.require_confirmation && !confirmed {
+                let detail = format!("undo of {} - confirmation required", inverse.describe());
+                self.log(now, "undo", detail.clone(), false, "");
+                return Err(detail);
+            }
+        }
         match self.undo_stack.pop() {
-            Some(inverse) => {
+            Some(entry) => {
+                let UndoEntry { inverse, prior } = entry;
                 let desc = inverse.describe();
-                // The inverse goes through the same backend;
-                // a failed undo keeps its stack entry so the
-                // user can retry instead of losing the restore.
-                let Some(plan) = self.state.plan(inverse.clone()) else {
-                    self.log(now, "undo", format!("Already restored: {desc}"), true, "");
-                    return Ok(format!("Undone: {desc} (already in that state)"));
+                // The inverse goes through the same backend,
+                // forced: the model may already equal the
+                // inverse while side-effect fields (saved
+                // radios, mute) still need restoring, and
+                // hardware may differ from both. A failed undo
+                // keeps its stack entry for retry.
+                let Some(plan) = self.state.plan_forced(inverse.clone()) else {
+                    self.undo_stack.push(UndoEntry { inverse, prior });
+                    return Err(format!("undo of {desc} could not be planned; entry kept"));
                 };
                 let (outcome, applied) = execute_and_apply(
                     &mut self.state,
@@ -538,12 +603,13 @@ impl AgentApi {
                 );
                 match applied {
                     Some(_) => {
+                        self.state.restore_undo_fields(&prior);
                         let note = format!("Restored: {desc} ({})", outcome.label());
                         self.log(now, "undo", note, true, "");
                         Ok(format!("Undone: {desc} ({})", outcome.label()))
                     }
                     None => {
-                        self.undo_stack.push(inverse);
+                        self.undo_stack.push(UndoEntry { inverse, prior });
                         let note = format!(
                             "undo of {desc} not applied: {}; entry kept for retry",
                             outcome.label()
@@ -616,9 +682,11 @@ mod tests {
         assert_eq!(a.state.brightness, 30);
         a.set_power_profile(11, "performance", true).unwrap();
         assert_eq!(a.undo_depth(), 2);
-        a.undo(12).unwrap();
+        // Both inverses reverse system changes, so undoing
+        // them needs the same confirmation applying them did.
+        a.undo_confirmed(12, true).unwrap();
         assert_eq!(a.state.power_profile, PowerProfile::Balanced);
-        a.undo(13).unwrap();
+        a.undo_confirmed(13, true).unwrap();
         assert_eq!(a.state.brightness, 70);
         assert!(a.undo(14).is_err());
         assert_eq!(a.audit().len(), 5);
@@ -728,5 +796,201 @@ mod tests {
         assert_eq!(a.undo_depth(), MAX_UNDO_ENTRIES);
         // Undo still works at the cap.
         assert!(a.undo(9999).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof5_agent_undo_of_system_change_needs_confirmation() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"));
+        a.set_toggle(0, "wifi", false, true).unwrap();
+        assert!(!a.state.wifi);
+        // Undo reverses a system change: unconfirmed undo refuses
+        // and keeps the entry for a confirmed retry.
+        assert!(a.undo(1).is_err(), "unconfirmed system undo must refuse");
+        assert!(!a.state.wifi, "refused undo must not change state");
+        assert_eq!(a.undo_depth(), 1);
+    }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    fn api() -> AgentApi {
+        AgentApi::new(
+            QuickState::default(),
+            demo_registry(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+        .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"))
+    }
+    #[test]
+    fn proof7_undo_restores_side_effects() {
+        let mut a = api(); // wifi on, bt off, airplane off
+        let initial = a.state.clone();
+        a.set_toggle(0, "airplane", true, true).unwrap();
+        a.set_toggle(1, "wifi", true, true).unwrap(); // exits airplane, clears saved
+        a.undo_confirmed(2, true).unwrap();
+        a.undo_confirmed(3, true).unwrap();
+        assert_eq!(a.state.wifi, initial.wifi);
+        assert_eq!(a.state.bluetooth, initial.bluetooth);
+        assert_eq!(a.state.airplane, initial.airplane);
+        assert_eq!(a.state.saved_radios(), initial.saved_radios());
+    }
+    #[test]
+    fn proof7_undo_restores_mute_side_effect() {
+        let mut a = api();
+        a.set_muted(0, true, true).unwrap();
+        a.set_slider(1, "volume", 60, true).unwrap(); // clears mute
+        assert!(!a.state.muted);
+        a.undo_confirmed(2, true).unwrap();
+        assert!(a.state.muted, "undo of volume did not restore mute");
+        assert_eq!(a.state.volume, 45);
+    }
+    #[test]
+    fn proof7_schedule_status_rejects_out_of_range_minute() {
+        let mut a = api();
+        a.state.night_schedule = Some(crate::model::DaySchedule::new(19 * 60, 7 * 60));
+        assert!(a.schedule_status(1440).is_err());
+        assert!(a.schedule_status(u32::MAX).is_err());
+        assert!(a.schedule_status(0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof13_agent_slider_out_of_range_refused_not_clamped() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"));
+        assert!(
+            a.set_slider(0, "volume", 250, true).is_err(),
+            "250 clamped and applied"
+        );
+        assert!(
+            a.set_slider(1, "brightness", -5, true).is_err(),
+            "-5 clamped and applied"
+        );
+        assert_eq!(
+            (a.state.volume, a.state.brightness, a.undo_depth()),
+            (45, 70, 0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_plan_change_refuses_out_of_range_slider() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let a = AgentApi::new(
+            QuickState::default(),
+            crate::tray::TrayRegistry::default(),
+            perms,
+        );
+        assert!(
+            a.plan_change(Change::Slider(Slider::Brightness, 0))
+                .is_err(),
+            "brightness 0 clamp-planned"
+        );
+        assert!(
+            a.plan_change(Change::Slider(Slider::Volume, 255)).is_err(),
+            "volume 255 clamp-planned"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_snapshot_and_audit_coherence() {
+        let mut state = QuickState::default();
+        state.brightness = 200;
+        state.volume = 200;
+        state.battery = Some(crate::model::Battery {
+            percent: 200,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "x".into(),
+        });
+        let mut a = AgentApi::new(
+            state,
+            TrayRegistry::new(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let snap = a.get_state().unwrap();
+        assert_eq!(
+            (snap.brightness, snap.volume, snap.battery_percent),
+            (100, 100, Some(100))
+        );
+        // Audit text strips the full invisible-format set, not
+        // only bidi controls.
+        assert!(a
+            .set_tray_pinned(
+                0,
+                "org\u{200b}.example\u{fe0f}.App",
+                "/StatusNotifierItem",
+                true
+            )
+            .is_err());
+        assert!(
+            !a.audit()[0]
+                .detail
+                .chars()
+                .any(|c| matches!(c, '\u{200b}' | '\u{fe0f}')),
+            "{:?}",
+            a.audit()[0].detail
+        );
     }
 }

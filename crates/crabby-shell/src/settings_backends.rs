@@ -303,6 +303,12 @@ pub fn execute_plan(
     }
     let mut last_reason = String::new();
     for (via, steps) in &plan.alternatives {
+        // A vacuous alternative ran no backend at all; it can
+        // never count as applied.
+        if steps.is_empty() || steps.iter().any(|step| step.is_empty()) {
+            last_reason = format!("{via} plan has no steps; nothing ran");
+            continue;
+        }
         let mut ok = true;
         for step in steps {
             match runner.run(step) {
@@ -359,34 +365,102 @@ impl AudioState {
 /// `wpctl get-volume @DEFAULT_AUDIO_SINK@` -> "Volume: 0.60" or
 /// "Volume: 0.60 [MUTED]".
 pub fn parse_wpctl_volume(text: &str) -> Option<(u8, bool)> {
-    let muted = text.contains("[MUTED]");
-    let frac: f64 = text
-        .split_whitespace()
-        .find_map(|t| t.parse::<f64>().ok())?;
-    Some((((frac * 100.0).round()).clamp(0.0, 100.0) as u8, muted))
+    // Exact readback shape: `Volume: 0.60` / `Volume: 0.60
+    // [MUTED]` (optional trailing newline). Over-range is
+    // refused, never clamped into a false 100%.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let (value, muted) = match text.strip_suffix(" [MUTED]") {
+        Some(v) => (v, true),
+        None => (text, false),
+    };
+    let frac = value.strip_prefix("Volume: ")?;
+    let (whole, digits) = frac.split_once('.')?;
+    if !matches!(whole, "0" | "1")
+        || digits.is_empty()
+        || digits.len() > 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: f64 = frac.parse().ok()?;
+    if !(0.0..=1.0).contains(&value) {
+        return None;
+    }
+    Some((((value * 100.0).round()) as u8, muted))
 }
 
-/// `pactl get-sink-volume @DEFAULT_SINK@` first "NN%" and
+/// `pactl get-sink-volume @DEFAULT_SINK@` "NN%" and
 /// `pactl get-sink-mute` "Mute: yes|no".
 pub fn parse_pactl_volume(volume_text: &str, mute_text: &str) -> Option<(u8, bool)> {
-    let pct = volume_text.split_whitespace().find_map(|t| {
-        t.trim_end_matches('%')
-            .parse::<i64>()
-            .ok()
-            .filter(|_| t.ends_with('%'))
-    })?;
-    let muted = mute_text.to_ascii_lowercase().contains("mute: yes");
-    Some((pct.clamp(0, 100) as u8, muted))
+    let muted = match mute_text.strip_suffix('\n').unwrap_or(mute_text) {
+        "Mute: yes" => true,
+        "Mute: no" => false,
+        _ => return None,
+    };
+    if !volume_text.starts_with("Volume: ") {
+        return None;
+    }
+    // Every channel percent must agree and be in range;
+    // an over-range or conflicting channel is not a readout.
+    let mut pct: Option<u8> = None;
+    for token in volume_text.split_whitespace() {
+        if let Some(num) = token.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > 100 {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pct?, muted))
 }
 
 /// `amixer sget Master` -> "... [60%] [on]" / "[off]" when muted.
 pub fn parse_amixer_volume(text: &str) -> Option<(u8, bool)> {
-    let pct = text.split('[').find_map(|seg| {
-        let inner = seg.split(']').next()?;
-        inner.strip_suffix('%').and_then(|v| v.parse::<i64>().ok())
-    })?;
-    let muted = text.contains("[off]") && !text.contains("[on]");
-    Some((pct.clamp(0, 100) as u8, muted))
+    // Exactly one percent and exactly one on/off marker:
+    // both markers (or an over-range percent) is ambiguous.
+    let mut pct: Option<u8> = None;
+    let mut state: Option<bool> = None; // muted
+    for seg in text.split('[').skip(1) {
+        let Some(inner) = seg.split(']').next() else {
+            continue;
+        };
+        if let Some(num) = inner.strip_suffix('%') {
+            if num.is_empty()
+                || !num.bytes().all(|b| b.is_ascii_digit())
+                || (num.len() > 1 && num.starts_with('0'))
+            {
+                return None;
+            }
+            let value: u32 = num.parse().ok()?;
+            if value > 100 {
+                return None;
+            }
+            match pct {
+                None => pct = Some(value as u8),
+                Some(prev) if prev != value as u8 => return None,
+                _ => {}
+            }
+        } else if inner == "on" || inner == "off" {
+            let muted = inner == "off";
+            match state {
+                None => state = Some(muted),
+                Some(prev) if prev != muted => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((pct?, state?))
 }
 
 /// Read live volume/mute from the first backend that answers.
@@ -615,11 +689,25 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
     if lines.len() >= 2 && lines[0].contains("WIFI") {
         let heads: Vec<&str> = lines[0].split_whitespace().collect();
         let vals: Vec<&str> = lines[1].split_whitespace().collect();
+        let mut seen_wifi = false;
+        let mut seen_wwan = false;
         for (h, v) in heads.iter().zip(vals.iter()) {
-            let on = *v == "enabled";
+            // Only the tool's own vocabulary is definite state;
+            // any other value is unknown, never read as "off".
+            let on = match *v {
+                "enabled" => Some(true),
+                "disabled" => Some(false),
+                _ => None,
+            };
             match *h {
-                "WIFI" => st.wifi = Some(on),
-                "WWAN" => st.wwan = Some(on),
+                "WIFI" if !seen_wifi => {
+                    seen_wifi = true;
+                    st.wifi = on;
+                }
+                "WWAN" if !seen_wwan => {
+                    seen_wwan = true;
+                    st.wwan = on;
+                }
                 _ => {}
             }
         }
@@ -631,27 +719,66 @@ pub fn parse_nmcli_radio(text: &str) -> RadioState {
 }
 
 /// `rfkill list` blocks; reports whether any wlan/bluetooth device
-/// is soft-blocked (first match per type wins).
+/// is soft-blocked (first block per type wins). Only `yes`/`no`
+/// are definite: a garbage soft/hard value is unknown state, and
+/// a hard-blocked wlan never reads as on.
 pub fn parse_rfkill(text: &str) -> RadioState {
-    let mut st = RadioState::default();
+    // Outer None = not seen yet; inner None = seen but garbage.
+    let mut wlan_soft: Option<Option<bool>> = None;
+    let mut wlan_hard: Option<Option<bool>> = None;
+    let mut bt_soft: Option<Option<bool>> = None;
     let mut kind = "";
+    let mut kind_is_first_block = false;
+    let mut seen_kinds: Vec<&str> = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
-            kind = "wlan";
+        let header = if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            Some("wlan")
         } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
-            kind = "bluetooth";
-        } else if let Some(v) = l.strip_prefix("Soft blocked:") {
-            let blocked = v.trim() == "yes";
+            Some("bluetooth")
+        } else {
+            None
+        };
+        if let Some(k) = header {
+            kind = k;
+            kind_is_first_block = !seen_kinds.contains(&k);
+            if kind_is_first_block {
+                seen_kinds.push(k);
+            }
+            continue;
+        }
+        if !kind_is_first_block {
+            continue;
+        }
+        let parse_blocked = |v: &str| match v.trim() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        };
+        if let Some(v) = l.strip_prefix("Soft blocked:") {
             match kind {
-                "wlan" if st.wifi.is_none() => st.wifi = Some(!blocked),
-                "bluetooth" if st.bluetooth_soft_blocked.is_none() => {
-                    st.bluetooth_soft_blocked = Some(blocked)
-                }
+                "wlan" if wlan_soft.is_none() => wlan_soft = Some(parse_blocked(v)),
+                "bluetooth" if bt_soft.is_none() => bt_soft = Some(parse_blocked(v)),
                 _ => {}
+            }
+        } else if let Some(v) = l.strip_prefix("Hard blocked:") {
+            if kind == "wlan" && wlan_hard.is_none() {
+                wlan_hard = Some(parse_blocked(v));
             }
         }
     }
+    let mut st = RadioState::default();
+    st.wifi = match (wlan_soft, wlan_hard) {
+        // Hard-blocked is definitely off whatever soft says.
+        (_, Some(Some(true))) => Some(false),
+        (Some(Some(soft)), Some(Some(false))) => Some(!soft),
+        // Soft known but hard state missing/garbage: the radio
+        // could still be hard-blocked, so "on" is not definite;
+        // soft-blocked alone is definitely off.
+        (Some(Some(true)), _) => Some(false),
+        _ => None,
+    };
+    st.bluetooth_soft_blocked = bt_soft.flatten();
     st
 }
 
@@ -2101,5 +2228,87 @@ mod host_core_tests {
         assert!(valid_host_path("/home/ros/Documents"));
         assert!(!valid_host_path("relative/path"));
         assert!(!valid_host_path("/tmp/it's"));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn proof10_volume_readback_exact_shape() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.60\n"), Some((60, false)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 1.50"),
+            None,
+            "over-range clamped"
+        );
+        assert_eq!(parse_wpctl_volume("junk 1.0 [MUTED] Volume: 0.10"), None);
+        assert_eq!(parse_wpctl_volume("Volume: 0.60 [MUTED] extra"), None);
+        assert_eq!(parse_wpctl_volume("Volume: nan"), None);
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 1 / 150% / 0 dB", "Mute: no"),
+            None,
+            "pactl over-range clamped"
+        );
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 1 / 60% / 0 dB", "junk Mute: yes"),
+            None
+        );
+        assert_eq!(
+            parse_amixer_volume("Front Left: Playback 1 [150%] [off] [on]"),
+            None
+        );
+        assert_eq!(
+            parse_amixer_volume("Front Left: Playback 1 [60%] [off] [on]"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    #[test]
+    fn proof15_vacuous_plan_must_not_report_applied() {
+        // An alternative with no steps ran no backend at all; it
+        // must not report Applied (the verified-success outcome).
+        let plan = BackendPlan {
+            id: "proof15.vacuous",
+            label: "vacuous".into(),
+            alternatives: vec![("nmcli", Vec::new())],
+            confirmation_required: false,
+        };
+        let outcome = execute_plan(&MockRunner::new(), &plan, true);
+        assert!(
+            !outcome.applied(),
+            "empty-steps alternative reported applied: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn proof15_radio_parsers_garbage_values_not_definite() {
+        // Garbage tool values are unknown state, never a definite
+        // on/off: nmcli "bogus" is neither enabled nor disabled.
+        let st = parse_nmcli_radio(
+            "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  bogus    enabled  bogus\n",
+        );
+        assert_eq!(st.wifi, None, "nmcli bogus wifi read as definite: {st:?}");
+        assert_eq!(st.wwan, None, "nmcli bogus wwan read as definite: {st:?}");
+        assert_eq!(st.airplane, None, "airplane derived from garbage: {st:?}");
+        // rfkill "Soft blocked: maybe" is likewise unknown.
+        let st = parse_rfkill(
+            "0: phy0: Wireless LAN\n\tSoft blocked: maybe\n\tHard blocked: no\n\
+             1: hci0: Bluetooth\n\tSoft blocked: maybe\n\tHard blocked: no\n",
+        );
+        assert_eq!(st.wifi, None, "rfkill maybe wifi read as definite: {st:?}");
+        assert_eq!(
+            st.bluetooth_soft_blocked, None,
+            "rfkill maybe bluetooth read as definite: {st:?}"
+        );
+        // Soft-unblocked but hard-blocked must not read as on.
+        let st = parse_rfkill("0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: yes\n");
+        assert_ne!(st.wifi, Some(true), "hard-blocked wifi read as on: {st:?}");
     }
 }

@@ -192,6 +192,20 @@ pub mod mime;
 pub mod model;
 pub mod paste;
 pub mod persist;
+pub mod proof10;
+pub mod proof11;
+pub mod proof12;
+pub mod proof13;
+pub mod proof14;
+pub mod proof15;
+pub mod proof2;
+pub mod proof3;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
+pub mod proof8;
+pub mod proof9;
 pub mod query;
 pub mod ranksearch;
 pub mod rich;
@@ -281,7 +295,7 @@ pub use codec::{
     ascii85_decode, ascii85_encode, base32_decode, base32_encode, base32hex_decode,
     base32hex_encode, base58_decode, base58_encode, decode_looks_sensitive, html_entities_decode,
     html_entities_encode, idna_label_decode, idna_label_encode, punycode_decode, punycode_encode,
-    quoted_printable_decode, quoted_printable_encode, MAX_CODEC_INPUT_BYTES,
+    quoted_printable_decode, quoted_printable_encode, MAX_BASE58_BYTES, MAX_CODEC_INPUT_BYTES,
     MAX_CODEC_OUTPUT_BYTES,
 };
 pub use collections::{

@@ -144,6 +144,10 @@ pub struct BrowserHealth {
     pub bookmarks: usize,
     pub reading_items: usize,
     pub reading_unread: usize,
+    /// Offline reading snapshots + captured favicons
+    /// (Leap-18/19), counts only.
+    pub reading_snapshots: usize,
+    pub reading_favicons: usize,
     pub session_snapshots: usize,
     pub snapshot_tabs: usize,
     /// Memory saver (Leap-11), counts/estimates only.
@@ -276,6 +280,23 @@ pub struct SnapshotView {
     pub windows: usize,
     pub tabs: usize,
     pub tab_groups: usize,
+}
+
+/// What an agent sees of one offline reading snapshot
+/// (Leap-19): the captured reader paragraphs are user-saved
+/// page content, so reads are read-gated and audited by
+/// counts only (never paragraph text in the audit).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadingSnapshotView {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub captured_unix: u64,
+    pub word_count: usize,
+    pub reading_minutes: usize,
+    pub sha256: String,
+    pub has_favicon: bool,
+    pub paragraphs: Vec<String>,
 }
 
 /// Outcome of an agent session restore: counts only, with
@@ -577,6 +598,8 @@ impl AgentApi {
             bookmarks: self.bookmarks.len(),
             reading_items: self.reading_list.len(),
             reading_unread: self.reading_list.unread_count(),
+            reading_snapshots: self.reading_list.snapshot_count(),
+            reading_favicons: self.reading_list.favicon_count(),
             discarded_tabs: self.memory_saver.discarded_tab_ids().len(),
             discard_exceptions: self.memory_saver.exceptions().len(),
             memory_saver_enabled: self.memory_saver.policy.enabled(),
@@ -1103,6 +1126,27 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "reading_snapshot",
+                "Read one offline reading snapshot by id (audited, counts only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "export_reading_snapshot",
+                "Export one offline snapshot as standalone HTML, or all when id is omitted (audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "clear_reading_snapshot",
+                "Delete one item's offline snapshot, keeping the item (always confirmed)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
             ),
             info(
                 "import_reading_list",
@@ -2465,6 +2509,150 @@ impl AgentApi {
             "read-only",
         );
         Ok(html)
+    }
+
+    /// One offline snapshot's captured text (Leap-19).
+    /// Read grant plus audit by counts; paragraph text never
+    /// enters the audit detail.
+    pub fn reading_snapshot(&mut self, id: u64, now: i64) -> Result<ReadingSnapshotView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "reading_snapshot",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let item = self
+            .reading_list
+            .items()
+            .iter()
+            .find(|i| i.id == id)
+            .cloned();
+        match item {
+            Some(item) => match &item.snapshot {
+                Some(snap) => {
+                    let view = ReadingSnapshotView {
+                        id: item.id,
+                        title: item.title.clone(),
+                        url: item.url.clone(),
+                        captured_unix: snap.captured_unix,
+                        word_count: snap.word_count,
+                        reading_minutes: snap.reading_minutes(),
+                        sha256: snap.sha256.clone(),
+                        has_favicon: item.favicon.is_some(),
+                        paragraphs: snap.paragraphs.clone(),
+                    };
+                    self.log(
+                        now,
+                        "reading_snapshot",
+                        format!(
+                            "snapshot {id}: {} paragraph(s), {} word(s)",
+                            view.paragraphs.len(),
+                            view.word_count
+                        ),
+                        true,
+                        "read-only",
+                    );
+                    Ok(view)
+                }
+                None => {
+                    self.log(
+                        now,
+                        "reading_snapshot",
+                        format!("no snapshot for item {id}"),
+                        false,
+                        "no state changed",
+                    );
+                    Err(format!("reading-list item {id} has no offline snapshot"))
+                }
+            },
+            None => {
+                self.log(
+                    now,
+                    "reading_snapshot",
+                    format!("no item {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no reading-list item with id {id}"))
+            }
+        }
+    }
+
+    /// Standalone HTML archive of one snapshot (`Some(id)`)
+    /// or every held snapshot (`None`). Audited bulk read,
+    /// counts/bytes only.
+    pub fn export_reading_snapshot(&mut self, id: Option<u64>, now: i64) -> Result<String, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "export_reading_snapshot",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let (html, count) = match id {
+            Some(id) => match self.reading_list.export_snapshot_html(id) {
+                Some(html) => (html, 1),
+                None => {
+                    self.log(
+                        now,
+                        "export_reading_snapshot",
+                        format!("no snapshot for item {id}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!("reading-list item {id} has no offline snapshot"));
+                }
+            },
+            None => (
+                self.reading_list.export_snapshots_html(),
+                self.reading_list.snapshot_count(),
+            ),
+        };
+        self.log(
+            now,
+            "export_reading_snapshot",
+            format!("exported {count} snapshot(s), {} bytes", html.len()),
+            true,
+            "read-only",
+        );
+        Ok(html)
+    }
+
+    /// Delete one item's offline snapshot (the item, tags,
+    /// note and favicon stay). Erasure: always confirmed.
+    pub fn clear_reading_snapshot(
+        &mut self,
+        id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate_destructive("clear_reading_snapshot", confirmed, now)?;
+        if self.reading_list.clear_snapshot(id) {
+            self.log(
+                now,
+                "clear_reading_snapshot",
+                format!("snapshot for item {id} deleted"),
+                true,
+                "re-save the loaded page to capture a new snapshot",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "clear_reading_snapshot",
+                format!("no snapshot for item {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("reading-list item {id} has no offline snapshot"))
+        }
     }
 
     /// Bulk merge from a Netscape file. Always confirmed
@@ -5038,5 +5226,69 @@ mod tests {
             .unwrap()
             .iter()
             .all(|v| v.scope != "https://agent-sw.example/app/"));
+    }
+    #[test]
+    fn leap19_reading_snapshot_verbs_gated_audited_counts_only() {
+        let now = 1_700_000_300;
+        let paras = vec![
+            "The tide pools below the lighthouse are busy again, and every rock pool holds a small tenant that keeps its neighbours honest.".to_string(),
+            "Visitors are asked to look without lifting, because a turned rock is a roof removed.".to_string(),
+        ];
+        // Read-only grant: snapshot read/export allowed and
+        // audited, clear refused.
+        let mut api = demo_api(AgentPermissions::default());
+        let (id, _) = api
+            .reading_list
+            .save_with_metadata("https://example.com/tides", "Tides", &paras, 100)
+            .unwrap();
+        let view = api.reading_snapshot(id, now).unwrap();
+        assert_eq!(view.paragraphs.len(), 2);
+        assert!(view.word_count >= 20);
+        let html = api.export_reading_snapshot(Some(id), now).unwrap();
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(api
+            .export_reading_snapshot(None, now)
+            .unwrap()
+            .contains("Tides"));
+        assert!(api.clear_reading_snapshot(id, true, now).is_err());
+        assert_eq!(api.health().unwrap().reading_snapshots, 1);
+        // Audit never carries paragraph text.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("lighthouse")));
+        // Missing snapshot/item errors are explicit.
+        let bare = api
+            .reading_list
+            .save("https://example.org/b", "B", &[], "", 101)
+            .unwrap();
+        assert!(api.reading_snapshot(bare, now).is_err());
+        assert!(api.reading_snapshot(9999, now).is_err());
+        // Clear needs confirmation even with ordinary
+        // confirmation disabled, then removes only the snapshot.
+        let mut api2 = demo_api(AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..AgentPermissions::default()
+        });
+        let (id2, _) = api2
+            .reading_list
+            .save_with_metadata("https://example.com/tides", "Tides", &paras, 100)
+            .unwrap();
+        assert!(api2.clear_reading_snapshot(id2, false, now).is_err());
+        api2.clear_reading_snapshot(id2, true, now).unwrap();
+        assert!(api2.reading_snapshot(id2, now).is_err());
+        assert_eq!(api2.reading_list.len(), 1);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "reading_snapshot",
+            "export_reading_snapshot",
+            "clear_reading_snapshot",
+        ] {
+            assert!(names.contains(&verb), "{verb}");
+        }
+        let clear = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "clear_reading_snapshot")
+            .unwrap();
+        assert!(clear.requires_confirmation);
     }
 }

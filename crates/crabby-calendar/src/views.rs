@@ -365,6 +365,77 @@ pub fn year_view(
     YearView { year, months }
 }
 
+/// Leap-24 timeline drag move/resize planning. Pure: the
+/// GUI converts pointer position to (date, minute of day)
+/// and this decides the honest result. Snapping is 15
+/// minutes; results clamp to the visible day window so a
+/// drop never silently lands outside what the user saw.
+/// Recurring occurrences and all-day events are refused
+/// by the GUI by name (the editor owns series/exception
+/// semantics); this planner only moves plain timed events.
+pub const DRAG_SNAP_MINUTES: i64 = 15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragMode {
+    Move,
+    ResizeEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragPlan {
+    pub start: DateTime,
+    pub end: DateTime,
+}
+
+pub fn snap_drag_minutes(minute: i64) -> i64 {
+    ((minute + DRAG_SNAP_MINUTES / 2) / DRAG_SNAP_MINUTES) * DRAG_SNAP_MINUTES
+}
+
+/// Plan a drag drop. `target_minute` is minutes from
+/// midnight of `target_date` for Move (the desired new
+/// start), or of the original start date for ResizeEnd
+/// (the desired new end). `window_start`/`window_end` are
+/// the visible day bounds in minutes from midnight.
+pub fn plan_drag(
+    orig_start: DateTime,
+    orig_end: DateTime,
+    mode: DragMode,
+    target_date: Date,
+    target_minute: i64,
+    window_start: i64,
+    window_end: i64,
+) -> DragPlan {
+    let duration = (orig_end.epoch_seconds_as_utc() - orig_start.epoch_seconds_as_utc()) / 60;
+    match mode {
+        DragMode::Move => {
+            let latest_start = (window_end - duration).max(window_start);
+            let minute = snap_drag_minutes(target_minute).clamp(window_start, latest_start);
+            let start = DateTime::at(
+                target_date,
+                (minute / 60).clamp(0, 23) as u32,
+                (minute % 60) as u32,
+            );
+            DragPlan {
+                start,
+                end: start.add_minutes(duration),
+            }
+        }
+        DragMode::ResizeEnd => {
+            let start_minute = orig_start.time.minutes_since_midnight();
+            let minute = snap_drag_minutes(target_minute)
+                .clamp(start_minute + DRAG_SNAP_MINUTES, window_end);
+            DragPlan {
+                start: orig_start,
+                end: DateTime::at(
+                    orig_start.date,
+                    (minute / 60).clamp(0, 23) as u32,
+                    (minute % 60) as u32,
+                ),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +625,78 @@ mod tests {
             .find(|c| c.date == d(2026, 12, 16))
             .unwrap();
         assert!(today.is_today && today.is_selected);
+    }
+
+    #[test]
+    fn drag_move_snaps_preserves_duration_and_changes_day() {
+        let start = DateTime::at(d(2026, 12, 16), 9, 0);
+        let end = DateTime::at(d(2026, 12, 16), 10, 30);
+        let plan = plan_drag(
+            start,
+            end,
+            DragMode::Move,
+            d(2026, 12, 17),
+            13 * 60 + 7,
+            360,
+            1320,
+        );
+        assert_eq!(plan.start, DateTime::at(d(2026, 12, 17), 13, 0));
+        assert_eq!(plan.end, DateTime::at(d(2026, 12, 17), 14, 30));
+    }
+
+    #[test]
+    fn drag_move_clamps_to_visible_window() {
+        let start = DateTime::at(d(2026, 12, 16), 9, 0);
+        let end = DateTime::at(d(2026, 12, 16), 10, 0);
+        let early = plan_drag(start, end, DragMode::Move, d(2026, 12, 16), 0, 360, 1320);
+        assert_eq!(early.start, DateTime::at(d(2026, 12, 16), 6, 0));
+        let late = plan_drag(
+            start,
+            end,
+            DragMode::Move,
+            d(2026, 12, 16),
+            23 * 60,
+            360,
+            1320,
+        );
+        assert_eq!(late.start, DateTime::at(d(2026, 12, 16), 21, 0));
+        assert_eq!(late.end, DateTime::at(d(2026, 12, 16), 22, 0));
+    }
+
+    #[test]
+    fn drag_resize_snaps_and_keeps_minimum() {
+        let start = DateTime::at(d(2026, 12, 16), 9, 0);
+        let end = DateTime::at(d(2026, 12, 16), 10, 0);
+        let plan = plan_drag(
+            start,
+            end,
+            DragMode::ResizeEnd,
+            d(2026, 12, 16),
+            11 * 60 + 8,
+            360,
+            1320,
+        );
+        assert_eq!(plan.start, start);
+        assert_eq!(plan.end, DateTime::at(d(2026, 12, 16), 11, 15));
+        let tiny = plan_drag(
+            start,
+            end,
+            DragMode::ResizeEnd,
+            d(2026, 12, 16),
+            9 * 60,
+            360,
+            1320,
+        );
+        assert_eq!(tiny.end, DateTime::at(d(2026, 12, 16), 9, 15));
+        let huge = plan_drag(
+            start,
+            end,
+            DragMode::ResizeEnd,
+            d(2026, 12, 16),
+            23 * 60 + 59,
+            360,
+            1320,
+        );
+        assert_eq!(huge.end, DateTime::at(d(2026, 12, 16), 22, 0));
     }
 }

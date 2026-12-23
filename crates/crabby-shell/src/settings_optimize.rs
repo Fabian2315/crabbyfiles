@@ -259,9 +259,17 @@ impl OptimizeSettings {
         }
         if entry.success {
             if let Some(d) = self.drives.iter_mut().find(|d| d.id == entry.drive_id) {
-                d.last_optimized_day = Some(entry.day);
-                if entry.action == OptimizeAction::Defrag {
-                    d.fragmentation_pct = Some(0);
+                // Only the media-appropriate action, not stale
+                // (proof14): a Defrag/None success on an SSD, or
+                // an older entry, rewrote readiness/fragmentation.
+                let appropriate =
+                    entry.action == d.action() && !matches!(entry.action, OptimizeAction::None(_));
+                let fresh = d.last_optimized_day.is_none_or(|last| entry.day >= last);
+                if appropriate && fresh {
+                    d.last_optimized_day = Some(entry.day);
+                    if entry.action == OptimizeAction::Defrag {
+                        d.fragmentation_pct = Some(0);
+                    }
                 }
             }
         }
@@ -421,19 +429,18 @@ impl OptimizeSettings {
             };
             let drive = (|| {
                 let media = MediaKind::from_slug(&get("media")?)?;
-                let label = get("label").unwrap_or_else(|| {
-                    // Long mount paths still need a bounded
-                    // display label when none was recorded.
-                    let mut end = id.len().min(MAX_DRIVE_LABEL_LEN);
-                    while end > 0 && !id.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    id[..end].to_string()
-                });
-                let size_bytes = match get("size_bytes") {
-                    Some(v) => v.parse::<u64>().ok()?,
-                    None => 0,
-                };
+                // media+label+size_bytes+excluded are the
+                // record: a partial drive must not be guessed
+                // into a due TRIM/defrag target with invented
+                // label/size/exclusion.
+                let label = get("label")?;
+                if label.is_empty() || label.chars().count() > MAX_DRIVE_LABEL_LEN {
+                    return None;
+                }
+                let size_bytes: u64 = get("size_bytes")?.parse().ok()?;
+                if size_bytes == 0 {
+                    return None;
+                }
                 let last_optimized_day = match get("last_optimized_day") {
                     Some(v) => Some(v.parse::<i64>().ok()?),
                     None => None,
@@ -448,10 +455,7 @@ impl OptimizeSettings {
                     }
                     None => None,
                 };
-                let excluded = match get("excluded") {
-                    Some(v) => parse_bool(&v)?,
-                    None => false,
-                };
+                let excluded = parse_bool(&get("excluded")?)?;
                 Some(Drive {
                     label,
                     id: id.clone(),
@@ -844,6 +848,66 @@ mod integrity_tests {
         assert_eq!(
             due_decision(&future, &OptimizeSchedule::default(), 20_000),
             DueDecision::NotDue("last optimized day is in the future; check the clock or record")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_incomplete_drive_not_planned() {
+        let (s, skipped) =
+            OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\n").unwrap();
+        assert!(
+            s.drives.is_empty(),
+            "incomplete drive guessed into plan: {:?}",
+            s.drives
+        );
+        assert!(skipped >= 1);
+        let (s, _) = OptimizeSettings::from_text_counted("drive./dev/sda.media=ssd\ndrive./dev/sda.label=SSD\ndrive./dev/sda.size_bytes=0\ndrive./dev/sda.excluded=false\n").unwrap();
+        assert!(s.drives.is_empty(), "zero-size drive accepted");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_wrong_or_stale_success_does_not_rewrite_readiness() {
+        let mut s = OptimizeSettings::default();
+        assert!(s.upsert_drive(Drive {
+            id: "/dev/sda".into(),
+            label: "SSD".into(),
+            media: MediaKind::Ssd,
+            size_bytes: 1 << 30,
+            last_optimized_day: Some(100),
+            fragmentation_pct: Some(80),
+            excluded: false
+        }));
+        for (day, action) in [
+            (10, OptimizeAction::Defrag),
+            (200, OptimizeAction::None("nope")),
+            (50, OptimizeAction::Trim),
+        ] {
+            s.record(HistoryEntry {
+                drive_id: "/dev/sda".into(),
+                day,
+                action,
+                success: true,
+                bytes_affected: None,
+            });
+        }
+        let d = &s.drives[0];
+        assert_eq!(
+            d.last_optimized_day,
+            Some(100),
+            "wrong/stale success rewrote day"
+        );
+        assert_eq!(
+            d.fragmentation_pct,
+            Some(80),
+            "defrag-on-SSD zeroed fragmentation"
         );
     }
 }

@@ -31,11 +31,39 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
     if tag.is_empty() {
         return None;
     }
-    // Strip a POSIX modifier (`@euro`) and encoding
-    // (`.UTF-8`); what remains must be subtags joined by
-    // `-`/`_`, each 1-8 ASCII alphanumerics, none empty.
-    let core = tag.split('@').next().unwrap_or("");
-    let core = core.split('.').next().unwrap_or("");
+    // POSIX form is `core[.encoding][@modifier]`: at most
+    // one of each suffix, encoding before modifier.
+    // Repeated/reordered suffixes (`fr@a@b`, `fr@euro.UTF-8`)
+    // were silently accepted (proof11).
+    let (before_modifier, modifier) = match tag.split_once('@') {
+        Some((before, modifier)) => (before, Some(modifier)),
+        None => (tag, None),
+    };
+    if modifier.is_some_and(|m| m.contains('@') || m.contains('.')) {
+        return None;
+    }
+    let (core, encoding) = match before_modifier.split_once('.') {
+        Some((core, encoding)) => (core, Some(encoding)),
+        None => (before_modifier, None),
+    };
+    if encoding.is_some_and(|e| e.contains('.')) {
+        return None;
+    }
+    for suffix in [encoding, modifier].into_iter().flatten() {
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return None;
+        }
+    }
+    // One separator family per tag (proof15): BCP-47 uses
+    // `-`, POSIX uses `_`; `fr_FR-FR` / `fr-FR_FR` are
+    // neither and were silently accepted as French.
+    if core.contains('-') && core.contains('_') {
+        return None;
+    }
     let mut parts = core.split(['-', '_']);
     let primary = parts.next().unwrap_or("");
     if primary.len() != 2 || !primary.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -43,17 +71,6 @@ pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
     }
     for part in parts {
         if part.is_empty() || part.len() > 8 || !part.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return None;
-        }
-    }
-    // A modifier/encoding suffix, when present, must also be
-    // well-formed (`fr@`, `fr.` are malformed).
-    for suffix in tag[core.len()..].split(['@', '.']).skip(1) {
-        if suffix.is_empty()
-            || !suffix
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
             return None;
         }
     }
@@ -839,5 +856,32 @@ mod tests {
         );
         assert_eq!(resolve_language(None, env(&[("LANG", "C")])).unwrap(), "en");
         assert_eq!(resolve_language(None, env(&[])).unwrap(), "en");
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_locale_suffixes_not_repeated_or_reordered() {
+        assert_eq!(parse_supported_locale("fr_FR.UTF-8"), Some("fr"));
+        assert_eq!(parse_supported_locale("de_DE@euro"), Some("de"));
+        assert_eq!(
+            parse_supported_locale("fr@a@b"),
+            None,
+            "repeated modifier accepted"
+        );
+        assert_eq!(
+            parse_supported_locale("fr.UTF-8.UTF-8"),
+            None,
+            "repeated encoding accepted"
+        );
+        assert_eq!(
+            parse_supported_locale("fr@euro.UTF-8"),
+            None,
+            "modifier before encoding accepted"
+        );
+        assert_eq!(parse_supported_locale("fr.UTF-8@euro"), Some("fr"));
+        assert_eq!(parse_supported_locale("fr@"), None);
     }
 }

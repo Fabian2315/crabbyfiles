@@ -129,9 +129,19 @@ pub fn whitespace_marks(
     let mut marks = Vec::new();
     let mut truncated = false;
     let mut offset = 0usize;
-    for (line_no, line) in text.split('\n').enumerate() {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    for (line_no, raw_line) in raw_lines.iter().enumerate() {
+        // A CR that is part of a CRLF terminator is not
+        // content: it hid trailing whitespace before it
+        // (proof14). A lone CR on the final unterminated
+        // line stays content.
+        let line = if line_no + 1 < raw_lines.len() {
+            raw_line.strip_suffix('\r').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let line_start = offset;
-        offset += line.len() + 1;
+        offset += raw_line.len() + 1;
         if line_no < start_line {
             continue;
         }
@@ -192,7 +202,7 @@ pub fn whitespace_marks(
             col += width;
         }
         // Line-ending mark for all but the phantom final line.
-        if mode == WhitespaceMode::All && line_start + line.len() < text.len() {
+        if mode == WhitespaceMode::All && line_start + raw_line.len() < text.len() {
             if marks.len() >= MAX_MARKS {
                 truncated = true;
                 return (marks, truncated);
@@ -265,36 +275,60 @@ pub fn indent_guides(
 ) -> Vec<LineGuides> {
     let tab = tab_width.clamp(1, 16);
     let unit = indent_unit.clamp(1, 16);
-    let lines: Vec<&str> = text.split('\n').collect();
-    let indents: Vec<(usize, bool)> = lines.iter().map(|l| indent_of(l, tab)).collect();
+    if count == 0 {
+        return Vec::new();
+    }
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let indents: Vec<(usize, bool)> = raw_lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // CRLF blank lines are blank (proof14).
+            let l = if i + 1 < raw_lines.len() {
+                l.strip_suffix('\r').unwrap_or(l)
+            } else {
+                l
+            };
+            indent_of(l, tab)
+        })
+        .collect();
     // Effective indent per line: blanks inherit min(above, below)
     // non-blank indent so guides pass through empty rows at the
     // shallower level instead of vanishing or overreaching.
-    let effective = |i: usize| -> usize {
-        let (indent, blank) = indents[i];
-        if !blank {
-            return indent;
+    // Two linear sweeps precompute the neighbours: searching
+    // above+below per blank line was quadratic on a blank
+    // flood (and on every viewport frame inside one).
+    let mut effective = vec![0usize; indents.len()];
+    let mut above: Option<usize> = None;
+    for (i, &(indent, blank)) in indents.iter().enumerate() {
+        if blank {
+            effective[i] = above.unwrap_or(usize::MAX);
+        } else {
+            effective[i] = indent;
+            above = Some(indent);
         }
-        let above = (0..i).rev().find(|&j| !indents[j].1).map(|j| indents[j].0);
-        let below = (i + 1..lines.len())
-            .find(|&j| !indents[j].1)
-            .map(|j| indents[j].0);
-        match (above, below) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => 0,
+    }
+    let mut below: Option<usize> = None;
+    for (i, &(indent, blank)) in indents.iter().enumerate().rev() {
+        if blank {
+            effective[i] = match below {
+                Some(b) => effective[i].min(b),
+                None if effective[i] == usize::MAX => 0,
+                None => effective[i],
+            };
+        } else {
+            below = Some(indent);
         }
-    };
+    }
     let caret_indent = caret_line
-        .filter(|&c| c < lines.len())
-        .map(|c| effective(c));
+        .filter(|&c| c < indents.len())
+        .map(|c| effective[c]);
     let mut out = Vec::new();
     for line_no in start_line..start_line.saturating_add(count) {
-        if line_no >= lines.len() {
+        if line_no >= indents.len() {
             break;
         }
-        let indent = effective(line_no);
+        let indent = effective[line_no];
         let columns = guide_columns(indent, unit);
         // Active guide: on the caret line and lines of its block,
         // the guide at the caret's indent level (deepest guide
@@ -370,6 +404,11 @@ pub fn bracket_pairs(text: &str, lang: Language) -> (Vec<BracketMark>, bool) {
     let bytes = text.as_bytes();
     let mut marks: Vec<BracketMark> = Vec::new();
     let mut stack: Vec<usize> = Vec::new(); // indices into marks
+                                            // Opens past MAX_BRACKET_DEPTH are marked but not stacked
+                                            // (bounded stack); their kinds are kept here so a close
+                                            // pairs with the innermost overflow open instead of
+                                            // mispairing with an ancestor (proof11).
+    let mut overflow: Vec<usize> = Vec::new(); // indices into marks
     let mut truncated = false;
     let mut i = 0usize;
     let push = |marks: &mut Vec<BracketMark>, mark: BracketMark| -> bool {
@@ -414,7 +453,7 @@ pub fn bracket_pairs(text: &str, lang: Language) -> (Vec<BracketMark>, bool) {
             continue;
         }
         if let Some(kind) = BracketKind::open(ch) {
-            let depth = stack.len();
+            let depth = stack.len() + overflow.len();
             let mark = BracketMark {
                 offset: i,
                 kind,
@@ -429,20 +468,37 @@ pub fn bracket_pairs(text: &str, lang: Language) -> (Vec<BracketMark>, bool) {
             }
             if stack.len() < MAX_BRACKET_DEPTH {
                 stack.push(marks.len() - 1);
+            } else {
+                overflow.push(marks.len() - 1);
             }
             i += 1;
             continue;
         }
         if let Some(kind) = BracketKind::close(ch) {
-            let partner = match stack.last() {
+            // Check capacity before mutating partner state: a
+            // close that will not be emitted must not leave a
+            // dangling partner on its opener (proof11).
+            if marks.len() >= MAX_PAIRS {
+                truncated = true;
+                break;
+            }
+            let partner = match overflow.last() {
                 Some(&top) if marks[top].kind == kind => {
-                    stack.pop();
+                    overflow.pop();
                     marks[top].partner = Some(i);
                     Some(marks[top].offset)
                 }
-                _ => None,
+                Some(_) => None, // mismatched overflow open: unmatched, do not pop
+                None => match stack.last() {
+                    Some(&top) if marks[top].kind == kind => {
+                        stack.pop();
+                        marks[top].partner = Some(i);
+                        Some(marks[top].offset)
+                    }
+                    _ => None,
+                },
             };
-            let depth = partner.map(|_| stack.len()).unwrap_or(stack.len());
+            let depth = stack.len() + overflow.len();
             let mark = BracketMark {
                 offset: i,
                 kind,
@@ -599,5 +655,56 @@ mod tests {
             assert_eq!(WhitespaceMode::from_name(mode.name()), Some(mode));
         }
         assert_eq!(WhitespaceMode::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn proof6_indent_guides_blank_flood_linear() {
+        // Effective-indent lookup rescanned above+below for
+        // every blank line: quadratic on a blank flood.
+        let text = "\n".repeat(100_000);
+        let guides = indent_guides(&text, 0, 100_000, 4, 4, None);
+        assert_eq!(guides.len(), 100_000);
+        assert!(guides.iter().all(|g| g.blank && g.columns.is_empty()));
+        // Neighbour inheritance still works.
+        let guides = indent_guides("    a\n\n  b", 0, 3, 2, 4, None);
+        assert_eq!(guides[1].columns, vec![0]);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_depth_cap_close_pairs_with_overflow_open() {
+        let text = format!("{})", "(".repeat(MAX_BRACKET_DEPTH + 1));
+        let (marks, _) = bracket_pairs(&text, Language::Rust);
+        let close = marks.last().unwrap();
+        assert!(!close.opening);
+        // The close pairs with the innermost (overflow) open, not an ancestor.
+        assert_eq!(close.partner, Some(MAX_BRACKET_DEPTH));
+        let innermost = &marks[MAX_BRACKET_DEPTH];
+        assert_eq!(innermost.partner, Some(MAX_BRACKET_DEPTH + 1));
+        // Pair cap: no emitted mark may point at a partner that was never emitted.
+        let text = format!("{})", "(".repeat(MAX_PAIRS));
+        let (marks, truncated) = bracket_pairs(&text, Language::Rust);
+        assert!(truncated);
+        assert!(
+            marks.iter().all(|m| m.partner.is_none()),
+            "dangling partner past pair cap"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_crlf_lines_in_guides_and_marks() {
+        let (marks, _) = whitespace_marks("a \r\n", 0, 1, WhitespaceMode::Trailing, None, 4);
+        assert_eq!(marks.len(), 1, "marks {marks:?}");
+        assert!(marks[0].trailing);
+        let guides = indent_guides("    a\r\n\r\n    b\r\n", 0, 3, 4, 4, None);
+        assert!(guides[1].blank, "guides {guides:?}");
+        assert_eq!(guides[1].columns, guides[0].columns);
     }
 }

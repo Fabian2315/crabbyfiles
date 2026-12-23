@@ -217,7 +217,11 @@ pub fn max_flow(nodes: usize, edges: &[FlowEdge], source: usize, sink: usize) ->
             edge: usize::MAX,
         });
     }
-    let eps = 1e-12;
+    // Relative to the largest capacity: an absolute 1e-12
+    // erased tiny-capacity arcs entirely and the reachable
+    // set then falsely certified a minimum cut.
+    let max_cap = edges.iter().map(|e| e.capacity).fold(0.0f64, f64::max);
+    let eps = max_cap * f64::EPSILON * 4.0;
     let mut value = 0.0f64;
     // Edmonds-Karp needs at most O(VE) augmentations.
     let max_augmentations = nodes.saturating_mul(edges.len().max(1)).min(4_000_000);
@@ -498,7 +502,10 @@ fn directed_adjacency(nodes: usize, edges: &[(usize, usize)]) -> Option<Vec<Vec<
 /// L1 change is below 1e-13 (bounded budget; refusal instead
 /// of an unconverged vector).
 pub fn pagerank(nodes: usize, edges: &[(usize, usize)], damping: f64) -> Option<Vec<f64>> {
-    if nodes == 0 {
+    // Cap before allocating the teleport vector: a hostile
+    // node count must be refused, not allocated (usize::MAX
+    // panicked on capacity overflow).
+    if nodes == 0 || nodes > MAX_FLOW_NODES {
         return None;
     }
     let teleport = vec![1.0 / nodes as f64; nodes];
@@ -1111,7 +1118,12 @@ pub fn markov_absorbing_analysis(p: &[Vec<f64>]) -> Option<AbsorbingChain> {
         return None;
     }
     let n = p.len();
-    let absorbing: Vec<usize> = (0..n).filter(|&i| (p[i][i] - 1.0).abs() <= 1e-12).collect();
+    // Absorbing means no escape probability at all: a
+    // 1e-12 tolerance on P[i][i] swallowed a genuine
+    // 1e-13 escape and misclassified the state.
+    let absorbing: Vec<usize> = (0..n)
+        .filter(|&i| (0..n).all(|j| j == i || p[i][j] == 0.0) && p[i][i] > 0.0)
+        .collect();
     let transient: Vec<usize> = (0..n).filter(|i| !absorbing.contains(i)).collect();
     if absorbing.is_empty() {
         return None;
@@ -1211,21 +1223,31 @@ pub fn markov_hit_probability_before(
         return None;
     }
     let n = p.len();
-    if good.iter().chain(bad).any(|&s| s >= n)
-        || good.iter().any(|s| bad.contains(s))
-        || good.is_empty()
-    {
+    // Deduplicate via state flags first: the overlap check
+    // was good x bad `contains`, quadratic on duplicate-
+    // padded lists (1e10 comparisons for a 2-state chain).
+    if good.is_empty() || good.iter().chain(bad).any(|&s| s >= n) {
         return None;
     }
-    if good.contains(&start) {
+    let mut is_good = vec![false; n];
+    let mut is_bad = vec![false; n];
+    for &s in good {
+        is_good[s] = true;
+    }
+    for &s in bad {
+        if is_good[s] {
+            return None;
+        }
+        is_bad[s] = true;
+    }
+    let good: Vec<usize> = (0..n).filter(|&s| is_good[s]).collect();
+    if is_good[start] {
         return Some(1.0);
     }
-    if bad.contains(&start) {
+    if is_bad[start] {
         return Some(0.0);
     }
-    let interior: Vec<usize> = (0..n)
-        .filter(|s| !good.contains(s) && !bad.contains(s))
-        .collect();
+    let interior: Vec<usize> = (0..n).filter(|s| !is_good[*s] && !is_bad[*s]).collect();
     let m = interior.len();
     let a: Vec<Vec<f64>> = (0..m)
         .map(|i| {
@@ -1269,18 +1291,27 @@ pub fn markov_entropy_rate(p: &[Vec<f64>], stationary: &[f64]) -> Option<f64> {
 }
 
 /// Validate a CTMC generator: square, off-diagonal entries
-/// ≥ 0, diagonal ≤ 0, rows summing to 0 within 1e-9.
+/// ≥ 0, diagonal ≤ 0, rows summing to 0 within a tolerance
+/// relative to the row scale. An absolute 1e-9 tolerance
+/// accepted a mass-leaking generator whose entries were
+/// themselves ~1e-12.
 fn generator_ok(q: &[Vec<f64>]) -> bool {
     let n = q.len();
     n >= 1
         && n <= MAX_MARKOV_STATES
         && q.iter().enumerate().all(|(i, row)| {
-            row.len() == n
-                && row
-                    .iter()
-                    .enumerate()
-                    .all(|(j, v)| fin(*v) && if i == j { *v <= 1e-12 } else { *v >= 0.0 })
-                && row.iter().sum::<f64>().abs() <= 1e-9
+            if row.len() != n {
+                return false;
+            }
+            let scale = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            row.iter().enumerate().all(|(j, v)| {
+                fin(*v)
+                    && if i == j {
+                        *v <= 1e-12 * scale
+                    } else {
+                        *v >= 0.0
+                    }
+            }) && row.iter().sum::<f64>().abs() <= 1e-9 * scale
         })
 }
 
@@ -1476,9 +1507,14 @@ pub fn erlang_b(offered_load: f64, servers: u32) -> Option<f64> {
     if !fin(offered_load) || offered_load < 0.0 || servers == 0 || servers > MAX_SERVERS {
         return None;
     }
+    if offered_load == 0.0 {
+        return Some(0.0);
+    }
+    // Stable form b = 1 / (1 + k/(a*b)): a*b overflowed to
+    // inf/inf at huge offered load although B -> 1.
     let mut b = 1.0f64;
     for k in 1..=servers {
-        b = offered_load * b / (k as f64 + offered_load * b);
+        b = 1.0 / (1.0 + (k as f64 / offered_load) / b);
     }
     some_fin(b)
 }
@@ -1512,7 +1548,9 @@ pub fn mm1_queue(lambda: f64, mu: f64) -> Option<QueueMetrics> {
         prob_blocked: 0.0,
         prob_empty: 1.0 - rho,
         mean_in_system: mean_system,
-        mean_in_queue: mean_system - rho,
+        // rho^2/(1-rho) directly: mean_system - rho
+        // cancelled to 0 for tiny rho.
+        mean_in_queue: mean_system * rho,
         mean_sojourn: 1.0 / (mu - lambda),
         mean_wait: rho / (mu - lambda),
     };
@@ -1534,22 +1572,38 @@ pub fn mmc_queue(lambda: f64, mu: f64, servers: u32) -> Option<QueueMetrics> {
         return None;
     }
     let prob_wait = erlang_c(a, servers)?;
-    let mean_wait = prob_wait / (c * mu - lambda);
-    let mean_queue = lambda * mean_wait;
-    // P(empty): from the normalising sum, computed by recurrence.
+    // Scale-invariant forms: c*mu overflowed to inf at huge
+    // rates, zeroing the wait/queue of a stable queue.
+    // mean_queue = a*C/(c-a); mean_wait = mean_queue/lambda
+    // formed as (C/(c-a))/mu to avoid the same overflow.
+    let mean_queue = a * prob_wait / (c - a);
+    let mean_wait = (prob_wait / (c - a)) / mu;
+    // P(empty): from the normalising sum, computed by
+    // recurrence with periodic rescaling. The terms peak
+    // near e^a, which overflows for a >~ 710 although
+    // P(empty) itself is still representable (subnormal)
+    // up to a ~ 744; the rescale exponent is carried in
+    // log space and folded back at the end.
     let mut term = 1.0f64;
     let mut sum = 1.0f64;
+    let mut log_scale = 0.0f64;
     for k in 1..servers {
         term *= a / k as f64;
         sum += term;
+        if term > 1e200 {
+            term *= 1e-200;
+            sum *= 1e-200;
+            log_scale += 200.0 * std::f64::consts::LN_10;
+        }
     }
     term *= a / c; // a^c / c!
     sum += term / (1.0 - a / c);
+    let prob_empty = (-sum.ln() - log_scale).exp();
     let m = QueueMetrics {
         utilization: a / c,
         prob_wait,
         prob_blocked: 0.0,
-        prob_empty: 1.0 / sum,
+        prob_empty,
         mean_in_system: mean_queue + a,
         mean_in_queue: mean_queue,
         mean_sojourn: mean_wait + 1.0 / mu,
@@ -1578,51 +1632,67 @@ pub fn mmck_queue(lambda: f64, mu: f64, servers: u32, capacity: u32) -> Option<Q
     }
     let a = lambda / mu;
     // Unnormalised weights w_n = a^n / n! (n <= c),
-    // a^n / (c! c^(n-c)) (n > c), rescaled periodically.
-    let mut weights = Vec::with_capacity(capacity as usize + 1);
+    // a^n / (c! c^(n-c)) (n > c), built relative to the peak
+    // weight. The ratios w_n / w_{n-1} = a / min(n, c) fall
+    // monotonically, so the peak is at capacity when a >= c
+    // and near n = a otherwise; walking outward from it
+    // every weight is <= 1 and the aggregates accumulate in
+    // one O(K) pass. (Rescaling the stored weights whenever
+    // w overflowed rescanned all of them per step at high
+    // load: O(K^2), and w stayed infinite anyway.)
+    let servers = servers as usize;
+    let capacity = capacity as usize;
+    let peak = if a >= servers as f64 {
+        capacity
+    } else {
+        (a.floor() as usize).min(capacity)
+    };
+    let (mut total, mut system_sum, mut busy_sum, mut wait_sum) = (0.0, 0.0, 0.0, 0.0);
+    let (mut empty_weight, mut blocked_weight) = (0.0, 0.0);
+    let mut add = |n: usize, w: f64| {
+        total += w;
+        system_sum += n as f64 * w;
+        busy_sum += n.min(servers) as f64 * w;
+        if n >= servers {
+            wait_sum += w;
+        }
+        if n == 0 {
+            empty_weight = w;
+        }
+        if n == capacity {
+            blocked_weight = w;
+        }
+    };
     let mut w = 1.0f64;
-    weights.push(w);
-    for n in 1..=capacity {
-        let denom = (n.min(servers)) as f64;
-        w *= a / denom;
-        if !fin(w) || w > 1e250 {
-            // Rescale everything so far; ratios are preserved.
-            for x in weights.iter_mut() {
-                *x *= 1e-250;
-            }
-            w *= 1e-250;
+    for n in (0..=peak).rev() {
+        add(n, w);
+        if n > 0 {
+            w *= n.min(servers) as f64 / a;
         }
-        if w == 0.0 && a > 0.0 {
-            // Underflowed tail: remaining weights are negligible
-            // only if the ratio a/c < 1 keeps shrinking them.
-            if a >= servers as f64 {
-                return None;
-            }
-            weights.resize(capacity as usize + 1, 0.0);
-            break;
-        }
-        weights.push(w);
     }
-    let total: f64 = weights.iter().sum();
+    let mut w = 1.0f64;
+    for n in (peak + 1)..=capacity {
+        w *= a / n.min(servers) as f64;
+        add(n, w);
+    }
     if !fin(total) || total <= 0.0 {
         return None;
     }
-    let probs: Vec<f64> = weights.iter().map(|x| x / total).collect();
-    let prob_blocked = probs[capacity as usize];
-    let lambda_eff = lambda * (1.0 - prob_blocked);
-    let mean_system: f64 = probs.iter().enumerate().map(|(n, p)| n as f64 * p).sum();
-    let mean_busy: f64 = probs
-        .iter()
-        .enumerate()
-        .map(|(n, p)| (n.min(servers as usize)) as f64 * p)
-        .sum();
+    let prob_blocked = blocked_weight / total;
+    let mean_system = system_sum / total;
+    let mean_busy = busy_sum / total;
+    // Throughput = mu * mean busy servers. The textbook
+    // lambda * (1 - prob_blocked) cancels to exactly 0
+    // when blocking rounds to 1 at high load, reporting
+    // zero sojourn/wait for a permanently full system.
+    let lambda_eff = mu * mean_busy;
     let mean_queue = mean_system - mean_busy;
-    let prob_wait: f64 = probs[servers as usize..].iter().sum();
+    let prob_wait = wait_sum / total;
     let m = QueueMetrics {
         utilization: a / servers as f64,
         prob_wait,
         prob_blocked,
-        prob_empty: probs[0],
+        prob_empty: empty_weight / total,
         mean_in_system: mean_system,
         mean_in_queue: mean_queue,
         mean_sojourn: if lambda_eff > 0.0 {
@@ -1656,7 +1726,10 @@ pub fn mg1_queue(
         || !fin(mean_service)
         || mean_service <= 0.0
         || !fin(second_moment_service)
-        || second_moment_service < mean_service * mean_service * (1.0 - 1e-12)
+        // E[S^2] >= E[S]^2 compared as a ratio: mean^2
+        // underflowed to 0 for tiny mean_service, accepting
+        // an impossible E[S^2] = 0.
+        || second_moment_service / mean_service < mean_service * (1.0 - 1e-12)
     {
         return None;
     }
@@ -1664,7 +1737,9 @@ pub fn mg1_queue(
     if rho >= 1.0 {
         return None;
     }
-    let mean_queue = lambda * lambda * second_moment_service / (2.0 * (1.0 - rho));
+    // (lambda * E[S^2]) * lambda: lambda^2 overflowed
+    // before a tiny second moment could shrink it.
+    let mean_queue = (lambda * second_moment_service) * lambda / (2.0 * (1.0 - rho));
     let mean_wait = mean_queue / lambda;
     let m = QueueMetrics {
         utilization: rho,
@@ -1716,7 +1791,7 @@ pub fn priority_queue_waits(classes: &[PriorityClass]) -> Option<Vec<f64>> {
             || !fin(c.mean_service)
             || c.mean_service <= 0.0
             || !fin(c.second_moment_service)
-            || c.second_moment_service < c.mean_service * c.mean_service * (1.0 - 1e-12)
+            || c.second_moment_service / c.mean_service < c.mean_service * (1.0 - 1e-12)
         {
             return None;
         }
@@ -1750,22 +1825,28 @@ pub fn birth_death_stationary(birth: &[f64], death: &[f64]) -> Option<Vec<f64>> 
     if birth.iter().chain(death).any(|v| !fin(*v) || *v <= 0.0) {
         return None;
     }
-    let mut weights = Vec::with_capacity(k + 1);
-    let mut w = 1.0f64;
-    weights.push(w);
+    // Log weights, shifted by their max before
+    // exponentiating: the plain recurrence underflowed to
+    // 0 in a deep valley and never recovered when later
+    // ratios climbed back (weights 1, 1e-200, 1e-400,
+    // 1e-200, 1 reported the last state as impossible).
+    // Kahan summation keeps the log-weight accurate when
+    // large positive and negative log-ratios cancel.
+    let mut log_weights = Vec::with_capacity(k + 1);
+    let (mut log_w, mut compensation) = (0.0f64, 0.0f64);
+    log_weights.push(log_w);
     for n in 0..k {
-        w *= birth[n] / death[n];
-        if !fin(w) || w > 1e250 {
-            for x in weights.iter_mut() {
-                *x *= 1e-250;
-            }
-            w *= 1e-250;
-            if !fin(w) {
-                return None;
-            }
+        let step = birth[n].ln() - death[n].ln() - compensation;
+        let next = log_w + step;
+        compensation = (next - log_w) - step;
+        log_w = next;
+        if !fin(log_w) {
+            return None;
         }
-        weights.push(w);
+        log_weights.push(log_w);
     }
+    let max_log = log_weights.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
+    let weights: Vec<f64> = log_weights.iter().map(|v| (v - max_log).exp()).collect();
     let total: f64 = weights.iter().sum();
     if !fin(total) || total <= 0.0 {
         return None;
@@ -1778,7 +1859,8 @@ pub fn mm1_sojourn_cdf(lambda: f64, mu: f64, t: f64) -> Option<f64> {
     if !queue_rates_ok(lambda, mu) || lambda >= mu || !fin(t) || t < 0.0 {
         return None;
     }
-    some_fin(1.0 - (-(mu - lambda) * t).exp())
+    // -expm1: 1 - exp(-tiny) cancelled to 0.
+    some_fin(-(-(mu - lambda) * t).exp_m1())
 }
 
 /// M/M/1 waiting-time (in queue) CDF:
@@ -1787,7 +1869,10 @@ pub fn mm1_wait_cdf(lambda: f64, mu: f64, t: f64) -> Option<f64> {
     if !queue_rates_ok(lambda, mu) || lambda >= mu || !fin(t) || t < 0.0 {
         return None;
     }
-    some_fin(1.0 - (lambda / mu) * (-(mu - lambda) * t).exp())
+    // (1 - rho) - rho*expm1(-x): the direct form lost the
+    // increment over the atom at 0 for tiny t.
+    let rho = lambda / mu;
+    some_fin((1.0 - rho) - rho * (-(mu - lambda) * t).exp_m1())
 }
 
 /// Smallest server count `c` (searched up to [`MAX_SERVERS`])
@@ -1959,15 +2044,18 @@ impl QuadraticIrrational {
     }
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    // unsigned_abs: i128::MIN has no positive i128 absolute
+    // value. The gcd itself only reaches 2^127 when both
+    // inputs are i128::MIN/0, where saturating is the honest
+    // i128 answer and callers' checked divisions refuse.
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
         let r = a % b;
         a = b;
         b = r;
     }
-    a
+    i128::try_from(a).unwrap_or(i128::MAX)
 }
 
 /// Exact value of a purely periodic continued fraction
@@ -2152,17 +2240,21 @@ pub fn sqrt_best_approximation(d: u64, max_denominator: u64) -> Option<(i128, i1
         return None;
     }
     let (a0, period) = sqrt_continued_fraction(d)?;
-    let target = (d as f64).sqrt();
-    let mut best: Option<(i128, i128, f64)> = None;
-    let consider = |p: i128, q: i128, best: &mut Option<(i128, i128, f64)>| {
+    let mut best: Option<(i128, i128)> = None;
+    let consider = |p: i128, q: i128, best: &mut Option<(i128, i128)>| {
         if q >= 1 && q <= max_denominator as i128 {
-            let err = (p as f64 / q as f64 - target).abs();
+            // Exact error comparison: once p/q rounds to
+            // sqrt(d) in f64, every better candidate ties at
+            // err 0 and the smaller denominator wrongly won.
             let better = match best {
                 None => true,
-                Some((_, bq, be)) => err < *be - 1e-18 || ((err - *be).abs() <= 1e-18 && q < *bq),
+                Some((bp, bq)) => {
+                    sqrt_approx_error_cmp(d, p, q, *bp, *bq) == std::cmp::Ordering::Less
+                        || (p == *bp && q < *bq)
+                }
             };
             if better {
-                *best = Some((p, q, err));
+                *best = Some((p, q));
             }
         }
     };
@@ -2196,7 +2288,81 @@ pub fn sqrt_best_approximation(d: u64, max_denominator: u64) -> Option<(i128, i1
             break;
         }
     }
-    best.map(|(p, q, _)| (p, q))
+    best
+}
+
+/// Compare `|p1/q1 - sqrt(d)|` with `|p2/q2 - sqrt(d)|`
+/// exactly. With `A = |p^2 - d q^2|` the error is
+/// `A / (q (p + q sqrt(d)))`; cross-multiplying gives a
+/// comparison of `X1 + Y1 sqrt(d)` against `X2 + Y2 sqrt(d)`
+/// in integers, decided with [`crate::leap12::BigInt`]
+/// (the products overflow i128 at the denominator cap).
+fn sqrt_approx_error_cmp(d: u64, p1: i128, q1: i128, p2: i128, q2: i128) -> std::cmp::Ordering {
+    use crate::leap12::BigInt;
+    use std::cmp::Ordering;
+    let a = |p: i128, q: i128| -> BigInt {
+        let v = p.checked_mul(p).and_then(|pp| {
+            (d as i128)
+                .checked_mul(q)
+                .and_then(|dq| dq.checked_mul(q))
+                .map(|dqq| pp - dqq)
+        });
+        match v {
+            Some(v) => BigInt::from_i128(v).abs(),
+            None => BigInt::from_i128(p)
+                .mul(&BigInt::from_i128(p))
+                .and_then(|pp| {
+                    BigInt::from_u64(d)
+                        .mul(&BigInt::from_i128(q))
+                        .and_then(|dq| dq.mul(&BigInt::from_i128(q)))
+                        .and_then(|dqq| pp.sub(&dqq))
+                })
+                .map(|v| v.abs())
+                .unwrap_or_else(BigInt::zero),
+        }
+    };
+    let (a1, a2) = (a(p1, q1), a(p2, q2));
+    // X_i = A_i * q_j * p_j, Y_i = A_i * q_j^2 (j = other).
+    let xy = |a: &BigInt, q: i128, p: i128| -> (BigInt, BigInt) {
+        let aq = a.mul(&BigInt::from_i128(q)).unwrap_or_else(BigInt::zero);
+        (
+            aq.mul(&BigInt::from_i128(p)).unwrap_or_else(BigInt::zero),
+            aq.mul(&BigInt::from_i128(q)).unwrap_or_else(BigInt::zero),
+        )
+    };
+    let (x1, y1) = xy(&a1, q2, p2);
+    let (x2, y2) = xy(&a2, q1, p1);
+    let u = x1.sub(&x2).unwrap_or_else(BigInt::zero);
+    let v = y1.sub(&y2).unwrap_or_else(BigInt::zero);
+    // Sign of u + v*sqrt(d).
+    let (su, sv) = (u.signum(), v.signum());
+    if su == 0 {
+        return sv.cmp(&0);
+    }
+    if sv == 0 || su == sv {
+        return su.cmp(&0);
+    }
+    // Opposite signs: compare u^2 with d*v^2.
+    let lhs = u.mul(&u).unwrap_or_else(BigInt::zero);
+    let rhs = v
+        .mul(&v)
+        .and_then(|vv| vv.mul(&BigInt::from_u64(d)))
+        .unwrap_or_else(BigInt::zero);
+    let ord = lhs.sub(&rhs).map(|diff| diff.signum()).unwrap_or(0);
+    if ord == 0 {
+        Ordering::Equal
+    } else if su > 0 {
+        // u > 0 > v: positive iff u^2 > d v^2.
+        if ord > 0 {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    } else if ord > 0 {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
 }
 
 /// All solutions of `x² − d·y² = n` with `0 ≤ y ≤ y_max` by
@@ -2276,11 +2442,21 @@ pub fn level_payment(principal: f64, annual_rate_percent: f64, months: u32) -> O
     if r == 0.0 {
         return some_fin(principal / months as f64);
     }
-    let factor = (1.0 + r).powi(months as i32);
-    if !fin(factor) || factor <= 1.0 {
+    // expm1(months * log1p(r)) keeps factor - 1 accurate for
+    // tiny r, where (1 + r)^months rounds to exactly 1.0 and
+    // the payment was refused. Payment = P*r*(1 + 1/(f-1)).
+    // For large exponents growth overflows although the
+    // payment tends to P*r: use the discount form
+    // P*r / (1 - exp(-months*log1p(r))) there.
+    let exponent = months as f64 * r.ln_1p();
+    if exponent > 700.0 {
+        return some_fin(principal * r / (1.0 - (-exponent).exp()));
+    }
+    let growth = exponent.exp_m1();
+    if !fin(growth) || growth <= 0.0 {
         return None;
     }
-    some_fin(principal * r * factor / (factor - 1.0))
+    some_fin(principal * r * (1.0 + 1.0 / growth))
 }
 
 fn schedule_totals(rows: &[ExtendedAmortRow]) -> Option<(f64, f64)> {
@@ -2333,7 +2509,9 @@ pub fn amortization_with_extra(
         }
         extra = extra.min(balance);
         balance -= extra;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2377,7 +2555,9 @@ fn amortization_with_extra_baseline(
         let interest = balance * r;
         interest_total += interest;
         balance -= payment.min(balance + interest) - interest;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             break;
         }
     }
@@ -2403,8 +2583,12 @@ pub fn balance_after_payments(
     if r == 0.0 {
         return some_fin(principal - payment * paid_months as f64);
     }
-    let growth = (1.0 + r).powi(paid_months as i32);
-    let balance = principal * growth - payment * (growth - 1.0) / r;
+    // Discounted form: payment * (1 - (1+r)^-remaining)/r.
+    // The growth form rounded (1+r)^paid to exactly 1 for
+    // tiny r (balance read as the full principal halfway
+    // through) and overflowed for large exponents.
+    let remaining = (months - paid_months) as f64;
+    let balance = payment * (-(-remaining * r.ln_1p()).exp_m1()) / r;
     if fin(balance) {
         Some(balance.max(0.0))
     } else {
@@ -2555,7 +2739,9 @@ pub fn graduated_schedule(
         };
         let principal_paid = pay - interest;
         balance -= principal_paid;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2630,7 +2816,9 @@ pub fn adjustable_rate_schedule(
         };
         let principal_paid = pay - interest;
         balance -= principal_paid;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2690,7 +2878,9 @@ pub fn interest_only_schedule(
         };
         let principal_paid = pay - interest;
         balance -= principal_paid;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         rows.push(ExtendedAmortRow {
@@ -2746,7 +2936,10 @@ pub fn apr_with_fees(
         if monthly == 0.0 {
             payment * months as f64
         } else {
-            payment * (1.0 - (1.0 + monthly).powi(-(months as i32))) / monthly
+            // -expm1(-months ln1p(r)): 1 - (1+r)^-months
+            // cancelled for the tiny monthly rates a tiny
+            // fee implies, walking bisection to a wrong APR.
+            payment * (-(-(months as f64) * monthly.ln_1p()).exp_m1()) / monthly
         }
     };
     // PV decreases in the rate; bracket and bisect.
@@ -2790,7 +2983,9 @@ pub fn biweekly_payoff(
         total_interest += interest;
         let pay = half.min(balance + interest);
         balance -= pay - interest;
-        if balance < 1e-9 {
+        // Relative snap: an absolute 1e-9 repaid a
+        // 1e-12 loan in month 1.
+        if balance <= principal * 1e-12 {
             balance = 0.0;
         }
         periods += 1;
