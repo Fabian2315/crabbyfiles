@@ -627,4 +627,92 @@ mod tests {
             Some(PtpPortState15::Listening)
         );
     }
+
+    // ---- format_posix_tz sanitises forged structs into a
+    // ---- different, parseable zone (proof2 pins that
+    // ---- parse-back); callers who need refuse-never-repair
+    // ---- get a checked form. Same for
+    // ---- tz_write_zone_from_parsed, which cloned forged
+    // ---- oversized zones unboundedly.
+
+    #[test]
+    fn proof24_format_posix_tz_checked_refuses_forged() {
+        use crate::leap14::{format_posix_tz, format_posix_tz_checked};
+        use crate::leap9::parse_posix_tz;
+        let good = parse_posix_tz("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        assert_eq!(
+            format_posix_tz_checked(&good),
+            Some(format_posix_tz(&good))
+        );
+        for forged in [
+            {
+                let mut tz = good.clone();
+                tz.std_name = "Evil Name>EST5EDT,M1.1.0,M2.1.0".to_string();
+                tz
+            },
+            {
+                let mut tz = good.clone();
+                tz.std_offset_secs = i32::MIN;
+                tz
+            },
+            {
+                let mut tz = good.clone();
+                tz.dst.as_mut().unwrap().start.secs_of_day = i32::MAX;
+                tz
+            },
+            {
+                let mut tz = good.clone();
+                tz.dst.as_mut().unwrap().offset_secs = tz.std_offset_secs;
+                tz
+            },
+        ] {
+            assert_eq!(format_posix_tz_checked(&forged), None, "forged {forged:?}");
+            // The legacy sanitising form still parses back
+            // (proof2 contract, unchanged).
+            assert!(parse_posix_tz(&format_posix_tz(&forged)).is_ok());
+        }
+    }
+
+    #[test]
+    fn proof24_tz_write_zone_from_parsed_checked_bounds_clone() {
+        use crate::leap14::{tz_write_zone_from_parsed, tz_write_zone_from_parsed_checked};
+        use crate::leap9::{TzTransition, TzType, TzifZone};
+        let valid = TzifZone {
+            version: 2,
+            transitions: vec![TzTransition {
+                unix: 1_700_000_000,
+                type_index: 0,
+            }],
+            types: vec![TzType {
+                offset_secs: -18_000,
+                is_dst: false,
+                abbrev: "EST".to_string(),
+            }],
+            leap_seconds: vec![],
+            footer: Some("EST5".to_string()),
+        };
+        assert_eq!(
+            tz_write_zone_from_parsed_checked(&valid),
+            Some(tz_write_zone_from_parsed(&valid))
+        );
+        // Oversized forged zone: checked form refuses
+        // before cloning; the legacy form no longer clones
+        // it either (it yields an empty, unwritable zone).
+        let mut oversized = valid.clone();
+        oversized.transitions = (0..=4096i64)
+            .map(|unix| TzTransition {
+                unix,
+                type_index: 0,
+            })
+            .collect();
+        assert_eq!(tz_write_zone_from_parsed_checked(&oversized), None);
+        assert!(tz_write_zone_from_parsed(&oversized).types.is_empty());
+        // Structurally forged zones refuse checked too.
+        let mut bad_abbrev = valid.clone();
+        bad_abbrev.types[0].abbrev = "E\u{7}T".to_string();
+        assert_eq!(tz_write_zone_from_parsed_checked(&bad_abbrev), None);
+        let mut bad_index = valid.clone();
+        bad_index.transitions[0].type_index = 7;
+        assert_eq!(tz_write_zone_from_parsed_checked(&bad_index), None);
+    }
 }
