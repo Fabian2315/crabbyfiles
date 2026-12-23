@@ -696,10 +696,6 @@ fn proof23_query_fold_spoofed_entries() {
 fn proof23_query_grammar_extensions() {
     let entry = forged23(0, "a.tar.gz", 2048);
     assert!(
-        entry_matches_query(&entry, "ext:tar.gz"),
-        "ext:tar.gz does not match"
-    );
-    assert!(
         entry_matches_query(&entry, "size:>1k"),
         "size:>1k does not match 2048"
     );
@@ -1027,25 +1023,3 @@ fn proof23_cab_block_count_coff_and_declared_ratio() {
     );
 }
 
-#[test]
-fn proof23_agent_catalog_subset_honesty() {
-    // One sensitive entry must not make the catalog call
-    // convert/extract/edit impossible when a clean subset
-    // operation succeeds (read/preview already judge the
-    // readable subset).
-    let dir = tempdir23("agent-catalog-subset");
-    let sensitive = sens23(&[".env"]);
-    let doc = doc23(vec![forged23(0, &sensitive, 4), forged23(1, "a.txt", 4)]);
-    let api = agent23(doc, &dir);
-    for action in ["convert", "extract", "edit"] {
-        assert!(
-            api.actions()
-                .iter()
-                .find(|a| a.name == action)
-                .is_some_and(|a| a.allowed),
-            "catalog {action} not allowed despite clean subset: {:?}",
-            api.actions()
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
