@@ -6380,6 +6380,16 @@ app, the testing still owed before the app can be called done.
       dispatch into the model, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
 
+## Office engineering functions (2026-12-23, chief lane 4)
+- [ ] Excel/LibreOffice recalculation check for the
+      BESSELI/BESSELJ/BESSELK/BESSELY and BITAND/BITOR/
+      BITXOR/BITLSHIFT/BITRSHIFT family, especially
+      negative-order truncation corners, BESSELY(0,0) /
+      BESSELK(0,0), J/I of negative x, shift counts
+      beyond the 48-bit width, and extreme orders.
+- [ ] Real Windows/macOS proof and GUI function-picker
+      entry for the family.
+
 ## Office securities/bond family (2026-12-22, chief lane 4)
 - [ ] Excel/LibreOffice recalculation check for the new
       DAYS360/YEARFRAC/COUP*/ACCRINT/PRICE/YIELD/DURATION/

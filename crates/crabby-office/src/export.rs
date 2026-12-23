@@ -1652,6 +1652,14 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "CONFIDENCE.T"
                         | "ERF.PRECISE"
                         | "ERFC.PRECISE"
+                        // 2013 bitwise family (chief lane 4,
+                        // 2026-12-23); BESSEL* are legacy and
+                        // stay bare.
+                        | "BITAND"
+                        | "BITOR"
+                        | "BITXOR"
+                        | "BITLSHIFT"
+                        | "BITRSHIFT"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2188,6 +2196,13 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "CONFIDENCE.T" => "COM.MICROSOFT.CONFIDENCE.T",
                         "ERF.PRECISE" => "COM.MICROSOFT.ERF.PRECISE",
                         "ERFC.PRECISE" => "COM.MICROSOFT.ERFC.PRECISE",
+                        // 2013 bitwise family, same rule
+                        // (recalculation unverified).
+                        "BITAND" => "COM.MICROSOFT.BITAND",
+                        "BITOR" => "COM.MICROSOFT.BITOR",
+                        "BITXOR" => "COM.MICROSOFT.BITXOR",
+                        "BITLSHIFT" => "COM.MICROSOFT.BITLSHIFT",
+                        "BITRSHIFT" => "COM.MICROSOFT.BITRSHIFT",
                         _ => &upper,
                     });
                     i = next;

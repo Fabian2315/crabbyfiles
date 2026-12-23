@@ -6760,6 +6760,15 @@ fn is_elementwise_function(name: &str) -> bool {
             | "OCT2DEC"
             | "OCT2HEX"
             | "CONVERT"
+            | "BESSELI"
+            | "BESSELJ"
+            | "BESSELK"
+            | "BESSELY"
+            | "BITAND"
+            | "BITOR"
+            | "BITXOR"
+            | "BITLSHIFT"
+            | "BITRSHIFT"
             | "DAYS360"
             | "YEARFRAC"
             | "COUPDAYBS"
@@ -10050,6 +10059,22 @@ impl Sheet {
                 } else {
                     Err("#NUM!".into())
                 };
+            }
+            "BESSELI" | "BESSELJ" | "BESSELK" | "BESSELY" | "BITAND" | "BITOR" | "BITXOR"
+            | "BITLSHIFT" | "BITRSHIFT" => {
+                // Engineering completion (chief lane 4,
+                // 2026-12-23): Bessel + bitwise families in
+                // `eng_funcs`; broadcasts elementwise.
+                // Missing (,,) arguments stay missing so
+                // arity refuses honestly.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::eng_funcs::eval_eng_family(name, &values);
             }
             "DAYS360" | "YEARFRAC" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD"
             | "COUPNUM" | "COUPPCD" | "ACCRINT" | "ACCRINTM" | "PRICE" | "PRICEDISC"
@@ -18797,6 +18822,37 @@ mod tests {
         assert_eq!(s.display(addr("F1")), "330");
         assert_eq!(s.display(addr("F2")), "776");
         assert_eq!(s.display(addr("F3")), "0");
+    }
+
+    #[test]
+    fn bessel_bitwise_engineering_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        // Microsoft's documented examples (chief lane 4,
+        // 2026-12-23).
+        assert_eq!(put(&mut s, "A1", "=ROUND(BESSELI(1.5,1),9)"), "0.981666429");
+        assert_eq!(put(&mut s, "A2", "=ROUND(BESSELJ(1.9,2),9)"), "0.329925728");
+        assert_eq!(put(&mut s, "A3", "=ROUND(BESSELK(1.5,1),9)"), "0.2773878");
+        assert_eq!(put(&mut s, "A4", "=ROUND(BESSELY(2.5,1),9)"), "0.145918138");
+        assert_eq!(
+            put(&mut s, "A5", "=BITAND(1,5)+BITOR(23,10)+BITXOR(5,3)"),
+            "38"
+        );
+        assert_eq!(put(&mut s, "A6", "=BITLSHIFT(4,2)+BITRSHIFT(13,2)"), "19");
+        assert_eq!(put(&mut s, "A7", "=BESSELK(0,0)"), "#NUM!");
+        assert_eq!(put(&mut s, "A8", "=BITLSHIFT(1,48)"), "#NUM!");
+        // Broadcast over a column of orders spills, error
+        // cells included.
+        s.set(addr("H1"), "0");
+        s.set(addr("H2"), "1");
+        s.set(addr("H3"), "-1");
+        s.set(addr("C1"), "=ROUND(BESSELJ(1,H1:H3),6)");
+        assert_eq!(s.display(addr("C1")), "0.765198");
+        assert_eq!(s.display(addr("C2")), "0.440051");
+        assert_eq!(s.display(addr("C3")), "#NUM!");
     }
 
     #[test]

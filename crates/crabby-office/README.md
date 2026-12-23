@@ -17,6 +17,9 @@ WEIBULL/BINOM/POISSON/HYPGEOM/NEGBINOM/GAMMA/BETA/
 CHISQ/F/T distributions with inverses, CONFIDENCE.*,
 ERF/ERFC, plus legacy NORMSDIST/CHIDIST/TDIST-style
 names),
+odd-coupon, AMORLINC/AMORDEGRC), the Bessel +
+bitwise engineering family (BESSELI/J/K/Y,
+BITAND/BITOR/BITXOR/BITLSHIFT/BITRSHIFT),
 and decks with layouts,
 REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the
 COMPLEX/IM* complex-number family, and decks with layouts,

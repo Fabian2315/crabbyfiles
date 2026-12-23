@@ -8,6 +8,22 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets engineering functions (2026-12-23, chief lane 4)
+
+- Closed: `BESSELI`/`BESSELJ`/`BESSELK`/`BESSELY` and
+  `BITAND`/`BITOR`/`BITXOR`/`BITLSHIFT`/`BITRSHIFT`
+  were absent (zero occurrences), completing Excel's
+  engineering category beside COMPLEX/IM*, base
+  conversions, CONVERT, DELTA and GESTEP. Now real
+  evaluated functions (`eng_funcs.rs`): Miller
+  recurrence / log-space series / Hankel asymptotics,
+  Excel domain refusals, elementwise broadcast,
+  BESSEL* bare and BIT* `_xlfn.`/`COM.MICROSOFT.`
+  spellings. VM tests only.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry,
+  no real Windows/macOS proof.
+
 ## Office/Sheets securities/bond family (2026-12-22, chief lane 4)
 
 - Closed: `DAYS360`/`YEARFRAC`, `COUP*`, `ACCRINT`/

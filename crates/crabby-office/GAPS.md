@@ -1285,3 +1285,31 @@ semantics (endpoint densities, `CONFIDENCE.T` size 1,
 extreme-tail underflow) unverified (testing backlog);
 no GUI function-picker entry; no real Windows/macOS
 proof.
+- Engineering completion (chief lane 4, 2026-12-23):
+  `BESSELI`/`BESSELJ`/`BESSELK`/`BESSELY` and
+  `BITAND`/`BITOR`/`BITXOR`/`BITLSHIFT`/`BITRSHIFT`
+  as real evaluated functions (previously absent;
+  with COMPLEX/IM*, base conversions, CONVERT, DELTA
+  and GESTEP this completes Excel's engineering
+  category). `src/eng_funcs.rs`: J by Miller backward
+  recurrence normalised by J0+2*sum J2k=1 (Hankel
+  asymptotics for very large x at small order), I by
+  positive series summed in log space, Y/K from
+  logarithmic Y0/Y1/K0/K1 series at small x and
+  Hankel asymptotics at large x plus stable forward
+  recurrence. Order truncates, negative order and
+  K/Y of non-positive x refuse `#NUM!`, J/I of
+  negative x take parity sign, overflow `#NUM!`,
+  underflow 0; order and x both beyond 2,000,000 in
+  the transition region refuse `#NUM!` rather than
+  guess. Bitwise operands truncate into 0..=2^48-1
+  (`#NUM!` outside), negative shift reverses, left
+  shift past the ceiling `#NUM!`, right shift past
+  the width 0. Elementwise broadcast; BESSEL* bare
+  .xlsx/.ods, BIT* `_xlfn.`/`COM.MICROSOFT.` stripped
+  back on import. Still open: Excel/LibreOffice
+  recalculation of edge semantics (negative-order
+  truncation corner, BESSELY(0,0), oversize shifts,
+  extreme orders) unverified (testing backlog); no
+  GUI function-picker entry; no real Windows/macOS
+  proof.

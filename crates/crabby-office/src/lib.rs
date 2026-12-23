@@ -54,6 +54,7 @@ pub mod defined_names;
 pub mod dist_funcs;
 pub mod doc_properties;
 pub mod dv_manager;
+pub mod eng_funcs;
 pub mod equations;
 pub mod export;
 pub mod external_links;

@@ -272,6 +272,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   extracted/resolved, absolute-path icons deliberately stay
   badge-only, VM tests only, no real-Windows/Dolphin proof
   yet (TESTING_BACKLOG).
+### Office: Bessel + bitwise engineering functions (2026-12-23)
+- **Engineering category completed** (AI-assisted,
+  Roshan-directed; chief lane 4): `BESSELI`/`BESSELJ`/
+  `BESSELK`/`BESSELY` and `BITAND`/`BITOR`/`BITXOR`/
+  `BITLSHIFT`/`BITRSHIFT` were entirely absent. New
+  `crates/crabby-office/src/eng_funcs.rs` (pure Rust, no
+  dependencies): J by Miller backward recurrence
+  (Hankel asymptotics at very large x), I by log-space
+  positive series, Y/K from logarithmic seed series or
+  Hankel asymptotics plus forward recurrence; order
+  truncation, negative order and K/Y non-positive x
+  `#NUM!`, J/I parity sign, overflow `#NUM!`. Bitwise
+  operands truncated to `0..=2^48-1`, negative shift
+  reverses, left shift past the ceiling `#NUM!`.
+  Elementwise broadcast; BESSEL* bare .xlsx/.ods,
+  BIT* `_xlfn.`/`COM.MICROSOFT.` spellings stripped
+  back on import. Honest limits: Excel/LibreOffice
+  recalculation of edge semantics unverified (testing
+  backlog); no GUI function-picker entry.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
