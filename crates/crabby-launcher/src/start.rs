@@ -34,6 +34,28 @@ pub struct StartLayout {
     pub groups: Vec<PinGroup>,
 }
 
+fn valid_group_name(name: &str) -> Result<&str, String> {
+    // ASCII-space padding only: Unicode whitespace (NBSP etc.)
+    // is not trimmed into a name and never lives inside one,
+    // so a group cannot spoof another by invisible spacing.
+    let name = name.trim_matches(' ');
+    if name.is_empty() {
+        return Err("group name is empty".into());
+    }
+    if name.chars().count() > MAX_GROUP_NAME_CHARS {
+        return Err(format!(
+            "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c))
+    {
+        return Err("group name contains control or format characters".into());
+    }
+    Ok(name)
+}
+
 impl StartLayout {
     pub fn new() -> Self {
         Self::default()
@@ -46,18 +68,7 @@ impl StartLayout {
     }
 
     pub fn create_group(&mut self, name: &str) -> Result<usize, String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("group name is empty".into());
-        }
-        if name.chars().count() > MAX_GROUP_NAME_CHARS {
-            return Err(format!(
-                "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
-            ));
-        }
-        if name.chars().any(|c| c.is_control()) {
-            return Err("group name contains control characters".into());
-        }
+        let name = valid_group_name(name)?;
         if self.groups.len() >= MAX_PIN_GROUPS {
             return Err(format!("at most {MAX_PIN_GROUPS} pin groups"));
         }
@@ -76,10 +87,9 @@ impl StartLayout {
     }
 
     pub fn rename_group(&mut self, index: usize, name: &str) -> Result<(), String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("group name is empty".into());
-        }
+        // Same validation as create: a rename must not smuggle
+        // in a name persistence would silently drop.
+        let name = valid_group_name(name)?;
         if self
             .groups
             .iter()
@@ -109,6 +119,9 @@ impl StartLayout {
     /// `None`). Removes it from its previous group first, so
     /// the one-group invariant always holds.
     pub fn move_app(&mut self, app_id: &str, group: Option<usize>) -> Result<(), String> {
+        if crate::persist::clean_app_id(app_id).is_none() {
+            return Err(format!("invalid app id {app_id:?}"));
+        }
         if let Some(g) = group {
             if g >= self.groups.len() {
                 return Err(format!("no pin group {g}"));
@@ -178,27 +191,36 @@ impl StartLayout {
         if parts.next()? != "group" {
             return None;
         }
-        let name = unescape(parts.next()?);
-        let name = name.trim();
-        if name.is_empty()
-            || name.chars().count() > MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| c.is_control())
-        {
-            return None;
-        }
-        let ids = parts.next().unwrap_or("");
+        // Exactly the writer shape: group, escaped name, ids
+        // (ids may be empty, but the field must be present).
+        let name = unescape(parts.next()?)?;
+        let ids = parts.next()?;
         if parts.next().is_some() {
             return None; // extra field: not a line we wrote
+        }
+        if name.is_empty()
+            || name != name.trim_matches(' ')
+            || name.chars().count() > MAX_GROUP_NAME_CHARS
+            || name.chars().any(|c| {
+                c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
+            })
+        {
+            return None;
         }
         let app_ids = if ids.is_empty() {
             Vec::new()
         } else {
-            ids.split(',').map(str::to_string).collect()
+            let mut v: Vec<String> = Vec::new();
+            for id in ids.split(',') {
+                let id = crate::persist::clean_app_id(id)?;
+                if v.contains(&id) {
+                    return None; // duplicate id: not a line we wrote
+                }
+                v.push(id);
+            }
+            v
         };
-        Some(PinGroup {
-            name: name.to_string(),
-            app_ids,
-        })
+        Some(PinGroup { name, app_ids })
     }
 }
 
@@ -206,19 +228,41 @@ fn escape(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
+        .replace('\r', "%0D")
         .replace(',', "%2C")
 }
 
-fn unescape(s: &str) -> String {
-    s.replace("%2C", ",")
-        .replace("%0A", "\n")
-        .replace("%09", "\t")
-        .replace("%25", "%")
+/// Strict inverse of `escape`: only the five uppercase escapes
+/// the writer emits; a bare/lowercase/unknown `%` escape or a
+/// raw comma (which the writer always escapes) is refused
+/// rather than repaired into a different group name.
+fn unescape(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => {
+                let a = chars.next()?;
+                let b = chars.next()?;
+                out.push(match (a, b) {
+                    ('2', '5') => '%',
+                    ('0', '9') => '\t',
+                    ('0', 'A') => '\n',
+                    ('0', 'D') => '\r',
+                    ('2', 'C') => ',',
+                    _ => return None,
+                });
+            }
+            ',' | '\t' | '\n' | '\r' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 // ---------- Recommended ----------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecommendedKind {
     App,
     File,
@@ -278,7 +322,12 @@ pub fn recommended(
         });
     }
     for f in recent_files {
-        if f.path.trim().is_empty() {
+        if f.path.trim().is_empty()
+            || f.opened_unix <= 0
+            || f.path
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
+        {
             continue;
         }
         let at = f.opened_unix.min(now_unix);
@@ -299,7 +348,10 @@ pub fn recommended(
         });
     }
     out.sort_by(|a, b| b.score.cmp(&a.score).then(a.title.cmp(&b.title)));
-    out.dedup_by(|a, b| a.kind == b.kind && a.id == b.id);
+    // Duplicates need not be adjacent after sorting (same file
+    // opened at different times); keep the newest of each.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|item| seen.insert((item.kind, item.id.clone())));
     out.truncate(limit);
     out
 }
@@ -313,10 +365,11 @@ pub fn letter_index(names: &[&str]) -> Vec<(char, usize)> {
     let mut out: Vec<(char, usize)> = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let key = name
+            .trim_start()
             .chars()
             .next()
-            .map(|c| c.to_ascii_uppercase())
-            .filter(|c| c.is_ascii_alphabetic())
+            .filter(|c| c.is_alphabetic())
+            .and_then(|c| c.to_uppercase().next())
             .unwrap_or('#');
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, i));
@@ -396,9 +449,11 @@ impl StartFocus {
 
     pub fn move_right(&mut self) -> usize {
         let n = self.count(self.section);
-        if n > 0 {
-            self.index = (self.index + 1).min(n - 1);
-        }
+        self.index = if n > 0 {
+            self.index.saturating_add(1).min(n - 1)
+        } else {
+            0
+        };
         self.index
     }
     pub fn move_left(&mut self) -> usize {
@@ -407,8 +462,12 @@ impl StartFocus {
     }
     pub fn move_down(&mut self) -> usize {
         let n = self.count(self.section);
-        if n > 0 && self.index + self.cols < n {
-            self.index += self.cols;
+        if n == 0 {
+            self.index = 0;
+        } else if self.index.saturating_add(self.cols) < n {
+            self.index = self.index.saturating_add(self.cols);
+        } else {
+            self.index = self.index.min(n - 1);
         }
         self.index
     }
@@ -598,5 +657,94 @@ mod tests {
                 .requires_confirm
         );
         assert_eq!(power_menu(false).len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_group_validation_and_recommended_dedupe() {
+        let mut layout = StartLayout::new();
+        assert!(layout.create_group("Work\u{202e}evil").is_err());
+        let work = layout.create_group("Work").unwrap();
+        assert!(layout
+            .rename_group(work, &"x".repeat(MAX_GROUP_NAME_CHARS + 1))
+            .is_err());
+        assert!(layout.rename_group(work, "Bad\u{1b}[31m").is_err());
+        assert!(layout.rename_group(work, "Bad\u{202e}name").is_err());
+        assert_eq!(layout.groups[work].name, "Work");
+        for bad_id in ["", "a,b", "a b", "a\u{202e}b"] {
+            assert!(layout.move_app(bad_id, Some(work)).is_err(), "{bad_id:?}");
+        }
+        assert!(layout.groups[work].app_ids.is_empty());
+
+        let reg = Registry::with_suite();
+        let files = vec![
+            RecentFile {
+                path: "/docs/report.pdf".into(),
+                opened_unix: 2_000,
+            },
+            RecentFile {
+                path: "/docs/other.pdf".into(),
+                opened_unix: 1_500,
+            },
+            RecentFile {
+                path: "/docs/report.pdf".into(),
+                opened_unix: 1_000,
+            },
+            RecentFile {
+                path: "/docs/epoch.pdf".into(),
+                opened_unix: 0,
+            },
+            RecentFile {
+                path: "/docs/negative.pdf".into(),
+                opened_unix: -5,
+            },
+        ];
+        let rec = recommended(&reg, &files, 10_000, 10, false);
+        assert_eq!(rec.len(), 2, "{rec:?}");
+        assert_eq!(rec[0].id, "/docs/report.pdf");
+        assert_eq!(rec[0].at_unix, 2_000);
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_group_line_exact_escape_and_name() {
+        assert!(
+            StartLayout::parse_line("group\tWork").is_none(),
+            "ids field required"
+        );
+        assert!(
+            StartLayout::parse_line("group\tWork\ta,a").is_none(),
+            "dup id"
+        );
+        assert!(StartLayout::parse_line("group\tWo%ZZrk\ta").is_none());
+        assert!(
+            StartLayout::parse_line("group\tWo%2crk\ta").is_none(),
+            "lowercase escape"
+        );
+        assert!(
+            StartLayout::parse_line("group\tWo,rk\ta").is_none(),
+            "raw comma"
+        );
+        assert!(StartLayout::parse_line("group\t\u{a0}Work\ta").is_none());
+        assert!(StartLayout::parse_line("group\tMy\u{a0}Work\ta").is_none());
+        assert!(StartLayout::parse_line("group\t Work \ta").is_none());
+        assert!(
+            StartLayout::parse_line("group\tMy%2C Work%\ta,b").is_none(),
+            "trailing bare %"
+        );
+        let ok = StartLayout::parse_line("group\tMy%2C Work\ta,b").unwrap();
+        assert_eq!(ok.name, "My, Work");
+        assert_eq!(ok.app_ids, vec!["a", "b"]);
+        let mut layout = StartLayout::new();
+        assert!(layout.create_group("\u{a0}Work").is_err());
+        assert!(layout.create_group("My\u{a0}Work").is_err());
+        assert!(layout.create_group(" Work ").is_ok());
     }
 }

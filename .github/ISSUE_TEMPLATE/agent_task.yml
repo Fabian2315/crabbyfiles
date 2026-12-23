@@ -1,0 +1,68 @@
+name: Agent-ready task
+description: A scoped work order a human, LLM-assisted, or LLM-only contributor can execute cold
+title: "[app] "
+labels: ["agent-ready", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Maintainers: fill every section so this issue is executable
+        without extra explanation. Contributors: comment "claiming"
+        before starting; one claim per issue, stale after 7 days.
+        See AGENTS.md for rules and the claim protocol.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One or two sentences — what changes, and why it matters to users.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Exact files/crates to touch, and an explicit do-not-touch list.
+      placeholder: |
+        Touch: crates/crabby-<app>/src/...
+        Do not touch: shared engine crates, other apps, workflows
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Testable checklist. A PR is done when every box is checked.
+      placeholder: |
+        - [ ] ...
+        - [ ] Tests added/updated and passing
+        - [ ] Honest limits stated in PR (untested/partial parts)
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: Verify
+      description: Exact commands to run and paste results from into the PR.
+      placeholder: |
+        cargo test -p crabby-<app>
+        cargo fmt --all -- --check
+    validations:
+      required: true
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      options:
+        - "S — under an hour"
+        - "M — a few hours"
+        - "L — a day or more"
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        Constraints (always): pure-Rust deps only, no new dependency
+        without written justification; no telemetry; parsers need
+        mutation/truncation tests that never panic; UI changes need
+        Light/Dark/Glass screenshots; disclose AI assistance level
+        in the PR. Full rules: AGENTS.md.

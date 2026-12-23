@@ -2072,18 +2072,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             Color::rgb(0x4c, 0xc2, 0xff).with_alpha(12),
         );
     }
-    // Tab bar: navy chrome in every theme.
-    suite::panel_gradient(
+    // Tab bar: flat shared chrome + hairline divider.
+    let pal = suite::palette(t.kind);
+    suite::panel(
         &mut p,
         Rect::new(0.0, 0.0, w, tab_bar_h()),
-        suite::palette(t.kind).chrome_top,
-        suite::palette(t.kind).chrome_bottom,
+        pal.chrome,
         t.is_glass(),
     );
-    p.fill_rect(
-        Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0),
-        suite::palette(t.kind).accent,
-    );
+    p.fill_rect(Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0), pal.divider);
     for (i, tab) in app
         .tabs
         .iter()
@@ -2096,7 +2093,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if active {
             p.rounded_rect(r, 8.0, pane_bg(app));
         } else {
-            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
+            p.rounded_rect(r, 6.0, if hov { pal.hover } else { pal.chip });
         }
         if active {
             p.fill_rect(
@@ -2172,9 +2169,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.center().y + 5.0,
             13.5,
             if active {
+                // Active tab merges with the dark pane below.
                 Color::rgb(0xe6, 0xed, 0xf3)
             } else {
-                Color::rgb(0xc9, 0xd6, 0xe6)
+                pal.on_chrome_muted
             },
         );
         let mut meta = HitMeta::button(format!(
@@ -3031,18 +3029,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 t.text_muted,
             );
         }
-        // Status bar: navy chrome, focused pane's session.
-        suite::panel_gradient(
+        // Status bar: flat chrome, focused pane's session.
+        let pal = suite::palette(t.kind);
+        suite::panel(
             &mut p,
             Rect::new(0.0, h - status_h(), w, status_h()),
-            suite::palette(t.kind).chrome_top,
-            suite::palette(t.kind).chrome_bottom,
+            pal.chrome,
             t.is_glass(),
         );
-        p.fill_rect(
-            Rect::new(0.0, h - status_h(), w, 1.0),
-            suite::palette(t.kind).accent,
-        );
+        p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), pal.divider);
         let (status_text, cols, rows, focus_label) = match &app.split {
             Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => (
                 secondary.status.clone(),
@@ -3066,14 +3061,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             12.0,
             (w - 560.0).max(80.0),
         );
-        text.draw(
-            &mut p,
-            &status,
-            12.0,
-            h - 9.0,
-            12.0,
-            Color::rgb(0xc9, 0xd6, 0xe6),
-        );
+        text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, pal.on_chrome);
         let focused_tab = match &app.split {
             Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => secondary,
             _ => tab,
@@ -3125,7 +3113,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - rw - 18.0,
             h - 9.0,
             12.0,
-            Color::rgb(0x9d, 0xb0, 0xc6),
+            pal.on_chrome_muted,
         );
         app.hits.push_semantic(
             Rect::new(0.0, h - status_h(), w, status_h()),

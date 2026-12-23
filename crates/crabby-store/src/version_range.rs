@@ -59,6 +59,12 @@ pub const MAX_RANGE_COMPARATORS: usize = 32;
 pub const MAX_OPTIONAL_RELATIONS: usize = 4_096;
 /// Most apps one optional plan will include.
 pub const MAX_OPTIONAL_APPS: usize = 1_024;
+/// Deepest dependency chain one optional plan will walk
+/// (#823). The walk is recursive, so without a depth bound a
+/// chain inside the relation/app caps could still exhaust
+/// the stack instead of refusing by name; the batch resolver
+/// caps chains at 64, this planner at twice that.
+pub const MAX_OPTIONAL_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -343,7 +349,12 @@ fn make_version(parts: [u64; 3], prerelease: Vec<String>) -> Version {
 /// `1.2.3-beta.1`. Returns (parts, specified count, prerelease);
 /// unspecified/wildcard parts are 0.
 fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
-    let text = text.trim().trim_start_matches('v');
+    let text = text.trim();
+    // One optional leading v, never a run of them.
+    let text = text.strip_prefix('v').unwrap_or(text);
+    if text.starts_with('v') {
+        return None;
+    }
     if text.is_empty() || text.len() > 64 {
         return None;
     }
@@ -353,12 +364,19 @@ fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
     };
     let mut parts = [0u64; 3];
     let mut specified = 0usize;
+    let mut wildcard = false;
     for (i, piece) in core.split('.').enumerate() {
         if i >= 3 {
             return None;
         }
         if matches!(piece, "x" | "X" | "*") {
-            break;
+            wildcard = true;
+            continue;
+        }
+        if wildcard {
+            // "1.x.999": a numeric part after a wildcard is
+            // not silently truncated away.
+            return None;
         }
         if piece.is_empty()
             || !piece.bytes().all(|b| b.is_ascii_digit())
@@ -384,7 +402,11 @@ fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
             }
             let ids: Vec<String> = p.split('.').map(|s| s.to_string()).collect();
             if ids.iter().any(|id| {
-                id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                id.is_empty()
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || (id.len() > 1
+                        && id.starts_with('0')
+                        && id.bytes().all(|b| b.is_ascii_digit()))
             }) {
                 return None;
             }
@@ -531,7 +553,20 @@ fn parse_comparator(token: &str) -> Option<Vec<Comparator>> {
 
 impl VersionRange {
     pub fn parse(text: &str) -> Option<Self> {
+        // Range syntax is ASCII. Refuse anything else up front:
+        // `trim`/`split_whitespace` honour Unicode whitespace, so
+        // "\u{3000}*" would otherwise silently become `*`.
+        if !text.is_ascii() {
+            return None;
+        }
         let raw = text.trim().to_string();
+        // Space/tab are the only separators inside the range:
+        // control characters (CR/LF/VT/FF/NUL/DEL) must not
+        // act as comparator whitespace or ride along in
+        // `raw`. Outer padding is trimmed above (corpus pin).
+        if raw.chars().any(|c| c.is_control() && c != '\t') {
+            return None;
+        }
         if raw.is_empty() || raw.len() > MAX_RANGE_TEXT_LEN {
             return None;
         }
@@ -569,14 +604,24 @@ impl VersionRange {
                     });
                 }
             } else {
-                for token in alt.split(|c: char| c.is_whitespace() || c == ',') {
-                    if token.is_empty() {
-                        continue;
-                    }
-                    comparators.extend(parse_comparator(token)?);
-                    if comparators.len() > MAX_RANGE_COMPARATORS {
+                // Commas separate comparators; an empty segment
+                // ("," / ",," / trailing comma) is malformed,
+                // not the any-range.
+                for segment in alt.split(',') {
+                    if segment.trim().is_empty() {
                         return None;
                     }
+                    for token in segment.split_whitespace() {
+                        comparators.extend(parse_comparator(token)?);
+                        if comparators.len() > MAX_RANGE_COMPARATORS {
+                            return None;
+                        }
+                    }
+                }
+                if comparators.is_empty()
+                    && !matches!(alt, "*" | "x" | "X" | "^*" | "~*" | "^x" | "~x")
+                {
+                    return None;
                 }
             }
             alternatives.push(RangeSet::parsed(comparators));
@@ -1147,6 +1192,39 @@ pub fn plan_optional(
         ));
         return plan;
     }
+    // Duplicate offered/installed records (case-insensitively)
+    // are inconsistent facts, not last-wins: a revoked offer
+    // followed by a clean duplicate must not resolve clean.
+    for (label, ids) in [
+        (
+            "offered",
+            offered
+                .iter()
+                .map(|o| o.app_id.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "installed",
+            installed
+                .iter()
+                .map(|(id, _)| id.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        let mut seen: Vec<&String> = Vec::new();
+        for id in &ids {
+            if seen.contains(&id) {
+                plan.blockers.push(format!(
+                    "duplicate {label} record for {id}; refusing to guess"
+                ));
+            } else {
+                seen.push(id);
+            }
+        }
+    }
+    if !plan.blockers.is_empty() {
+        return plan;
+    }
     let offered_map: HashMap<&str, &OfferedApp> =
         offered.iter().map(|o| (o.app_id.as_str(), o)).collect();
     let installed_map: HashMap<&str, &Version> =
@@ -1163,51 +1241,59 @@ pub fn plan_optional(
     // bytes)) or Err(reason). Installed-in-range wins over a
     // download; an offered build must be in range, unrevoked,
     // and not a downgrade of an installed build.
-    let resolve =
-        |app: &str, range: &VersionRange| -> Result<(Version, InclusionAction, u64), String> {
-            if range.is_empty() {
-                return Err(format!(
-                    "{app} range {} admits no version at all",
-                    range.canonical()
-                ));
+    let resolve = |app: &str,
+                   range: &VersionRange,
+                   explicit: bool|
+     -> Result<(Version, InclusionAction, u64), String> {
+        // An explicitly requested app is wanted as offered
+        // (#823): the synthetic any-range must not apply
+        // the prerelease gate, or a prerelease-only app
+        // could never be requested even though the plain
+        // resolver installs it. Declared ranges keep their
+        // exact semantics, `*` prerelease gate included.
+        if !explicit && range.is_empty() {
+            return Err(format!(
+                "{app} range {} admits no version at all",
+                range.canonical()
+            ));
+        }
+        if let Some(version) = installed_map.get(app) {
+            if explicit || range.matches(version) {
+                return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
             }
-            if let Some(version) = installed_map.get(app) {
-                if range.matches(version) {
-                    return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
-                }
-            }
-            let Some(offer) = offered_map.get(app) else {
-                return Err(format!("{app} is not offered and not installed in range"));
-            };
-            if offer.revoked {
-                return Err(format!("{app} {} is revoked", offer.version.raw));
-            }
-            if !range.matches(&offer.version) {
-                return Err(format!(
-                    "{app} {} is outside range {}",
-                    offer.version.raw,
-                    range.raw()
-                ));
-            }
-            if let Some(version) = installed_map.get(app) {
-                if offer.version < **version {
-                    return Err(format!(
-                        "{app} offered {} would downgrade installed {}",
-                        offer.version.raw, version.raw
-                    ));
-                }
-                return Ok((
-                    offer.version.clone(),
-                    InclusionAction::Update,
-                    offer.size_bytes,
-                ));
-            }
-            Ok((
-                offer.version.clone(),
-                InclusionAction::Install,
-                offer.size_bytes,
-            ))
+        }
+        let Some(offer) = offered_map.get(app) else {
+            return Err(format!("{app} is not offered and not installed in range"));
         };
+        if offer.revoked {
+            return Err(format!("{app} {} is revoked", offer.version.raw));
+        }
+        if !explicit && !range.matches(&offer.version) {
+            return Err(format!(
+                "{app} {} is outside range {}",
+                offer.version.raw,
+                range.raw()
+            ));
+        }
+        if let Some(version) = installed_map.get(app) {
+            if offer.version < **version {
+                return Err(format!(
+                    "{app} offered {} would downgrade installed {}",
+                    offer.version.raw, version.raw
+                ));
+            }
+            return Ok((
+                offer.version.clone(),
+                InclusionAction::Update,
+                offer.size_bytes,
+            ));
+        }
+        Ok((
+            offer.version.clone(),
+            InclusionAction::Install,
+            offer.size_bytes,
+        ))
+    };
 
     // Worklist of (app, kind, reason, range). Required edges
     // are processed first by sorting each expansion round.
@@ -1217,10 +1303,17 @@ pub fn plan_optional(
         kind: RelationKind,
         reason: String,
         range: VersionRange,
+        /// Directly requested by the caller: no range gate.
+        explicit: bool,
     }
     let mut included: BTreeMap<String, IncludedApp> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut visiting: Vec<String> = Vec::new();
+    // Every range an included app was wanted under, so a later
+    // required range can re-resolve against all of them (#823)
+    // instead of only the range that happened to pin it first.
+    let mut wanted_ranges: BTreeMap<String, Vec<(RelationKind, VersionRange, String)>> =
+        BTreeMap::new();
 
     fn visit(
         want: Want,
@@ -1228,27 +1321,100 @@ pub fn plan_optional(
         offered_map: &HashMap<&str, &OfferedApp>,
         installed_map: &HashMap<&str, &Version>,
         policy: &OptionalPolicy,
-        resolve: &dyn Fn(&str, &VersionRange) -> Result<(Version, InclusionAction, u64), String>,
+        resolve: &dyn Fn(
+            &str,
+            &VersionRange,
+            bool,
+        ) -> Result<(Version, InclusionAction, u64), String>,
         included: &mut BTreeMap<String, IncludedApp>,
         order: &mut Vec<String>,
         visiting: &mut Vec<String>,
+        wanted_ranges: &mut BTreeMap<String, Vec<(RelationKind, VersionRange, String)>>,
         plan: &mut OptionalPlan,
     ) {
-        if let Some(existing) = included.get_mut(&want.app) {
-            // Already in: strengthen the recorded kind, and a
+        if included.contains_key(&want.app) {
+            if want.explicit {
+                // Already in for a relation; the explicit
+                // request adds no range constraint of its own.
+                let existing = included.get_mut(&want.app).expect("checked above");
+                if want.kind < existing.kind {
+                    existing.kind = want.kind;
+                }
+                return;
+            }
+            let ranges = wanted_ranges.entry(want.app.clone()).or_default();
+            if !ranges
+                .iter()
+                .any(|(kind, range, _)| *kind == want.kind && range.raw() == want.range.raw())
+            {
+                ranges.push((want.kind, want.range.clone(), want.reason.clone()));
+            }
+            let existing = included.get_mut(&want.app).expect("checked above");
+            // Already in: strengthen the recorded kind. A
             // required range the included version violates is
-            // a blocker (two requirers disagree).
+            // not automatically a blocker (#823): the first
+            // requirer may have pinned the installed build
+            // while the offered build satisfies every required
+            // range, in which case the plan updates to it.
+            // Only when no candidate satisfies all required
+            // ranges do the requirers truly disagree.
             if want.kind < existing.kind {
                 existing.kind = want.kind;
             }
             if want.kind == RelationKind::Required && !want.range.matches(&existing.version) {
-                plan.blockers.push(format!(
-                    "{} {} does not satisfy required range {} ({})",
-                    want.app,
-                    existing.version.raw,
-                    want.range.raw(),
-                    want.reason
-                ));
+                let required: Vec<&VersionRange> = wanted_ranges[&want.app]
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == RelationKind::Required)
+                    .map(|(_, range, _)| range)
+                    .collect();
+                let upgrade = offered_map.get(want.app.as_str()).filter(|offer| {
+                    !offer.revoked
+                        && required.iter().all(|range| range.matches(&offer.version))
+                        && installed_map
+                            .get(want.app.as_str())
+                            .is_none_or(|have| offer.version > **have)
+                });
+                match upgrade {
+                    Some(offer) => {
+                        let soft_missed: Vec<(RelationKind, String)> = wanted_ranges[&want.app]
+                            .iter()
+                            .filter(|(kind, range, _)| {
+                                *kind != RelationKind::Required
+                                    && !range.matches(&offer.version)
+                            })
+                            .map(|(kind, _, reason)| (*kind, reason.clone()))
+                            .collect();
+                        existing.version = offer.version.clone();
+                        existing.action = if installed_map.contains_key(want.app.as_str()) {
+                            InclusionAction::Update
+                        } else {
+                            InclusionAction::Install
+                        };
+                        existing.download_bytes = offer.size_bytes;
+                        existing.reason = format!(
+                            "{}; moved to {} to satisfy every required range",
+                            existing.reason, offer.version.raw
+                        );
+                        for (kind, reason) in soft_missed {
+                            plan.skipped.push(SkippedApp {
+                                app_id: want.app.clone(),
+                                kind,
+                                reason: format!(
+                                    "present at {} for a required relation; {} not met",
+                                    offer.version.raw, reason
+                                ),
+                            });
+                        }
+                    }
+                    None => plan.blockers.push(format!(
+                        "{} {} does not satisfy required range {} ({}), and no offered build satisfies every required range on {}",
+                        want.app,
+                        existing.version.raw,
+                        want.range.raw(),
+                        want.reason,
+                        want.app
+                    )),
+                }
             }
             return;
         }
@@ -1264,12 +1430,27 @@ pub fn plan_optional(
             }
             return;
         }
+        if visiting.len() >= MAX_OPTIONAL_DEPTH {
+            let deep = format!(
+                "dependency chain deeper than {MAX_OPTIONAL_DEPTH} at {}",
+                want.app
+            );
+            match want.kind {
+                RelationKind::Required => plan.blockers.push(deep),
+                kind => plan.skipped.push(SkippedApp {
+                    app_id: want.app.clone(),
+                    kind,
+                    reason: deep,
+                }),
+            }
+            return;
+        }
         if included.len() >= MAX_OPTIONAL_APPS {
             plan.blockers
                 .push(format!("plan exceeds the {MAX_OPTIONAL_APPS} app cap"));
             return;
         }
-        let (version, action, bytes) = match resolve(&want.app, &want.range) {
+        let (version, action, bytes) = match resolve(&want.app, &want.range, want.explicit) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 match want.kind {
@@ -1286,12 +1467,31 @@ pub fn plan_optional(
         // Conflict gate: a non-required app conflicting with
         // anything already included or installed is skipped;
         // a required conflict blocks.
-        let conflicts: Vec<String> = offered_map
+        let mut conflicts: Vec<String> = offered_map
             .get(want.app.as_str())
             .map(|o| o.conflicts_with.clone())
             .unwrap_or_default();
+        // Conflicts are symmetric: an already-included,
+        // visiting, or installed app that declares a conflict
+        // with this one blocks/skips it too, whatever the
+        // request order. Self-conflict is a conflict.
+        for other in included
+            .keys()
+            .map(String::as_str)
+            .chain(visiting.iter().map(String::as_str))
+            .chain(installed_map.keys().copied())
+        {
+            if offered_map
+                .get(other)
+                .is_some_and(|o| o.conflicts_with.iter().any(|c| c == &want.app))
+                && !conflicts.iter().any(|c| c == other)
+            {
+                conflicts.push(other.to_string());
+            }
+        }
         for other in &conflicts {
-            if included.contains_key(other)
+            if other == &want.app
+                || included.contains_key(other)
                 || visiting.contains(other)
                 || installed_map.contains_key(other.as_str())
             {
@@ -1364,6 +1564,7 @@ pub fn plan_optional(
                         edge.range
                     ),
                     range,
+                    explicit: false,
                 },
                 relations_by_app,
                 offered_map,
@@ -1373,10 +1574,18 @@ pub fn plan_optional(
                 included,
                 order,
                 visiting,
+                wanted_ranges,
                 plan,
             );
         }
         visiting.pop();
+        if !want.explicit {
+            wanted_ranges.entry(want.app.clone()).or_default().push((
+                want.kind,
+                want.range.clone(),
+                want.reason.clone(),
+            ));
+        }
         included.insert(
             want.app.clone(),
             IncludedApp {
@@ -1398,6 +1607,7 @@ pub fn plan_optional(
                 kind: RelationKind::Required,
                 reason: format!("requested {app}"),
                 range: VersionRange::any(),
+                explicit: true,
             },
             &relations_by_app,
             &offered_map,
@@ -1407,6 +1617,7 @@ pub fn plan_optional(
             &mut included,
             &mut order,
             &mut visiting,
+            &mut wanted_ranges,
             &mut plan,
         );
     }
@@ -1566,6 +1777,79 @@ mod tests {
             kind,
             range: range.into(),
         }
+    }
+
+    #[test]
+    fn proof51_duplicate_offered_or_installed_is_a_blocker_not_last_wins() {
+        // A revoked offer followed by a clean duplicate must
+        // not silently resolve to the clean one.
+        let mut revoked = offer("editor", "2.0.0", 100);
+        revoked.revoked = true;
+        let offered = vec![revoked, offer("editor", "2.0.0", 100)];
+        let plan = plan_optional(
+            &["editor".into()],
+            &[],
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("duplicate")),
+            "{:?}",
+            plan.blockers
+        );
+        // Conflicting duplicate installed records likewise.
+        let offered = vec![offer("editor", "2.0.0", 100)];
+        let plan = plan_optional(
+            &["editor".into()],
+            &[],
+            &offered,
+            &[("editor".into(), v("1.0.0")), ("editor".into(), v("3.0.0"))],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
+        // Case-variant duplicates are the same app.
+        let offered = vec![offer("editor", "2.0.0", 100), offer("EDITOR", "2.0.0", 100)];
+        let plan = plan_optional(
+            &["editor".into()],
+            &[],
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
+    }
+
+    #[test]
+    fn proof51_range_syntax_and_conflicts_are_not_false_ready() {
+        // Comma-only is not `*`; trailing components after a
+        // wildcard are not silently truncated.
+        assert!(VersionRange::parse(",").is_none());
+        assert!(VersionRange::parse(",,").is_none());
+        assert!(VersionRange::parse(">=1.0.0,").is_none());
+        assert!(VersionRange::parse("1.x.999").is_none());
+        assert!(VersionRange::parse("1.2.x.4").is_none());
+        assert!(VersionRange::parse("vvv1.2.3").is_none());
+        // Conflicts are symmetric and self-conflict blocks,
+        // regardless of request order.
+        let mut a = offer("a", "1.0.0", 10);
+        a.conflicts_with = vec!["b".into()];
+        let offered = vec![a, offer("b", "1.0.0", 10)];
+        for requested in [["a", "b"], ["b", "a"]] {
+            let plan = plan_optional(
+                &requested.map(String::from),
+                &[],
+                &offered,
+                &[],
+                &OptionalPolicy::new(),
+            );
+            assert!(!plan.can_proceed(), "{requested:?}: {}", plan.summary());
+        }
+        let mut selfish = offer("a", "1.0.0", 10);
+        selfish.conflicts_with = vec!["a".into()];
+        let plan = plan_optional(&["a".into()], &[], &[selfish], &[], &OptionalPolicy::new());
+        assert!(!plan.can_proceed(), "{}", plan.summary());
     }
 
     #[test]
@@ -1968,5 +2252,412 @@ mod tests {
             a.union(&empty).unwrap().canonical(),
             a.simplify().canonical()
         );
+    }
+}
+
+/// Issue #772: an edge corpus pinning `VersionRange` parsing and
+/// matching — prerelease ordering, caret/tilde/wildcard forms,
+/// empty and whitespace input, overflowing components and
+/// non-ASCII input — plus total-order sanity for `Version`.
+#[cfg(test)]
+mod edge_corpus {
+    use super::*;
+
+    const MAX: &str = "18446744073709551615";
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap_or_else(|| panic!("test version {s:?} must parse"))
+    }
+
+    /// The only spellings that may produce the any-range.
+    const ANY_SPELLINGS: [&str; 7] = ["*", "x", "X", "^*", "~*", "^x", "~x"];
+
+    /// Deterministic xorshift64*; no wall clock, no OS entropy.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    /// (range, version, expected match).
+    const MATCH_CASES: &[(&str, &str, bool)] = &[
+        // Prerelease ordering (semver 2.0 section 11 chain).
+        (">=1.0.0-alpha <1.0.0", "1.0.0-alpha.1", true),
+        (">=1.0.0-alpha.1 <1.0.0", "1.0.0-alpha", false),
+        (">1.0.0-alpha.1", "1.0.0-alpha.beta", true),
+        (">1.0.0-alpha.beta", "1.0.0-beta", true),
+        (">1.0.0-beta.2", "1.0.0-beta.11", true),
+        ("<1.0.0-beta.11", "1.0.0-beta.2", true),
+        (">1.0.0-rc.1", "1.0.0", true),
+        ("<1.0.0-rc.1", "1.0.0-beta", true),
+        (">=1.0.0-0", "1.0.0-alpha", true),
+        (">1.0.0-alpha", "1.0.0-0", false),
+        (
+            ">1.0.0-99999999999999999999",
+            "1.0.0-100000000000000000000",
+            true,
+        ),
+        // Prerelease gate: only a set naming the same triple.
+        ("<1.0.0", "1.0.0-rc.1", false),
+        ("*", "0.0.0-0", false),
+        (">=0.0.0", "0.0.1-alpha", false),
+        ("^1.2.3-beta.2", "1.2.3-beta.10", true),
+        ("^1.2.3-beta.2", "1.2.4-beta", false),
+        ("^1.2.3-beta.2", "1.2.4", true),
+        ("~1.2.3-rc.1", "1.2.3-rc.0", false),
+        ("1.2.3-beta", "1.2.3-beta", true),
+        ("=1.2.3-beta", "1.2.3-beta.0", false),
+        ("1.0.0-alpha - 1.0.0", "1.0.0-beta", true),
+        // Caret, tilde and wildcard forms.
+        ("^0.0", "0.0.9", true),
+        ("^0.0", "0.1.0", false),
+        ("^0", "0.9.9", true),
+        ("^0", "1.0.0", false),
+        ("^1.x", "1.9.0", true),
+        ("^1.x", "2.0.0", false),
+        ("~1.2", "1.2.99", true),
+        ("~1.2", "1.3.0", false),
+        ("~0.0.1", "0.0.9", true),
+        ("~1.2.x", "1.2.5", true),
+        ("1.*", "1.0.0", true),
+        ("1.*", "2.0.0", false),
+        ("1.2.X", "1.2.7", true),
+        ("X", "3.0.0", true),
+        ("=1.2", "1.2.5", true),
+        ("=1.2", "1.3.0", false),
+        ("<=1", "1.99.0", true),
+        ("<=1", "2.0.0", false),
+        (">1", "2.0.0", true),
+        (">1", "1.99.99", false),
+        ("v1.2.3", "1.2.3", true),
+        ("1.2.3 - 2", "2.99.0", true),
+        ("1.2.3 - 2", "3.0.0", false),
+        (">=1.0.0, <2.0.0", "1.5.0", true),
+        ("!=1.0.0 >=1.0.0", "1.0.0", false),
+        // Surrounding and repeated ASCII whitespace.
+        ("  \t^1.0.0\n ", "1.4.0", true),
+        (">=1.0.0    <2.0.0", "1.0.0", true),
+        // Components at the u64 edge stay exact.
+        ("18446744073709551615.0.0", "18446744073709551615.0.0", true),
+        (
+            ">=18446744073709551615.18446744073709551615.18446744073709551615",
+            "18446744073709551615.18446744073709551615.18446744073709551615",
+            true,
+        ),
+        ("^18446744073709551614", "18446744073709551614.5.0", true),
+        ("^18446744073709551614", "18446744073709551615.0.0", false),
+    ];
+
+    #[test]
+    fn match_corpus_pins_expected_results() {
+        for (range, version, expected) in MATCH_CASES {
+            let parsed =
+                VersionRange::parse(range).unwrap_or_else(|| panic!("{range:?} must parse"));
+            assert_eq!(
+                parsed.matches(&v(version)),
+                *expected,
+                "{range:?} vs {version} (canonical {})",
+                parsed.canonical()
+            );
+        }
+    }
+
+    /// Inputs that must be refused (`None`), never a range.
+    fn error_cases() -> Vec<String> {
+        let mut cases: Vec<String> = [
+            // Empty and whitespace-only.
+            "",
+            " ",
+            "\t\n\r",
+            // Structural junk.
+            "||",
+            "1.0.0 ||",
+            "|| 1.0.0",
+            "1.0.0 || || 2.0.0",
+            "=",
+            ">=",
+            "^",
+            "~",
+            ">= 1.0.0",
+            "!=1.2",
+            "!=*",
+            "<x",
+            "1.0.0 - ",
+            "* - 2.0.0",
+            "1.0.0 - *",
+            "1.0.0 -2.0.0",
+            "1 .0.0",
+            // Wildcards that are not one of the explicit spellings.
+            "x.x",
+            "*.*.*",
+            "v*",
+            "*,*",
+            "* *",
+            "^*,",
+            // Malformed versions.
+            "vv1.0.0",
+            "V1.0.0",
+            "-1.0.0",
+            "1.2-beta",
+            "1.2.x-beta",
+            "1.2.3-",
+            "1.2.3-beta..1",
+            "1.2.3-01",
+            "01.2.3",
+            "1.02.3",
+            "1.2.3.4",
+            "1.2.3+build",
+            "1.2.3-beta+exp",
+            // Overflowing components and bumps past u64::MAX.
+            "18446744073709551616.0.0",
+            "1.18446744073709551616",
+            "^18446744073709551615",
+            "~1.18446744073709551615.0",
+            ">18446744073709551615",
+            "<=1.18446744073709551615",
+            "=18446744073709551615.18446744073709551615",
+            "1.0.0 - 18446744073709551615",
+            "18446744073709551615.x",
+            // Non-ASCII: digits, operators, identifiers, marks.
+            "\u{FF11}.\u{FF12}.\u{FF13}",
+            "\u{0661}.\u{0662}.\u{0663}",
+            "1.2.3-\u{03B2}eta",
+            "\u{2265}1.0.0",
+            "^1.0.0\u{0301}",
+            "\u{FEFF}1.0.0",
+            "*\u{200B}",
+            "1.0.0 \u{2013} 2.0.0",
+            // Non-ASCII whitespace must not be trimmed or split
+            // into a valid (or match-everything) range.
+            "\u{3000}*",
+            "\u{A0}*\u{A0}",
+            "x\u{85}",
+            "1.0.0\u{3000}",
+            ">=1.0.0\u{2003}<2.0.0",
+            "^1.0.0\u{A0}||\u{A0}^2.0.0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Length and count caps.
+        cases.push("1".repeat(65));
+        cases.push(format!(">=1.0.0{}", " ".repeat(MAX_RANGE_TEXT_LEN)) + "<2.0.0");
+        cases.push(
+            (0..=MAX_RANGE_ALTERNATIVES)
+                .map(|i| format!("={i}.0.0"))
+                .collect::<Vec<_>>()
+                .join(" || "),
+        );
+        cases.push(
+            (0..=MAX_RANGE_COMPARATORS)
+                .map(|i| format!("!={i}.0.0"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        cases
+    }
+
+    #[test]
+    fn error_corpus_is_refused() {
+        let accepted: Vec<(String, String)> = error_cases()
+            .into_iter()
+            .filter_map(|text| VersionRange::parse(&text).map(|r| (text, r.canonical())))
+            .collect();
+        assert!(accepted.is_empty(), "must be refused: {accepted:?}");
+    }
+
+    #[test]
+    fn corpus_meets_the_size_floor() {
+        assert!(MATCH_CASES.len() + error_cases().len() >= 40);
+    }
+
+    #[test]
+    fn caps_are_inclusive_limits_not_off_by_one() {
+        let alts = (0..MAX_RANGE_ALTERNATIVES)
+            .map(|i| format!("={i}.0.0"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        assert!(VersionRange::parse(&alts).is_some());
+        let comps = (0..MAX_RANGE_COMPARATORS)
+            .map(|i| format!("!={i}.0.0"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(VersionRange::parse(&comps).is_some());
+    }
+
+    #[test]
+    fn match_everything_needs_an_explicit_spelling() {
+        // Each explicit spelling really is the any-range.
+        for text in ANY_SPELLINGS {
+            assert!(VersionRange::parse(text).unwrap().is_any(), "{text}");
+        }
+        // Near misses that a typo or a stripped field could
+        // produce are errors, not `*`.
+        for text in [
+            "",
+            " ",
+            ",",
+            ",,",
+            "||",
+            "^",
+            "~",
+            "v",
+            "*.*",
+            "x.x.x",
+            "**",
+            "^^*",
+            "~^*",
+            "\u{3000}",
+            "\u{3000}*",
+            "* ,",
+            "=*",
+            ">=*",
+            "<*",
+        ] {
+            let parsed = VersionRange::parse(text);
+            assert!(
+                parsed.as_ref().is_none_or(|r| !r.is_any()),
+                "{text:?} silently became {:?}",
+                parsed.map(|r| r.canonical())
+            );
+        }
+        // Seeded fuzz over near-miss fragments: whatever parses
+        // to the any-range is spelled, alternative by
+        // alternative, as one of the explicit forms; nothing
+        // non-ASCII parses at all; nothing panics.
+        let fragments = [
+            "*", "x", "X", "^", "~", ">=", "<", "<=", ">", "=", "!=", "v", "0", "1", "2", ".", "-",
+            " ", " ", "||", ",", " - ", "beta", "0", MAX, "\u{3000}", "\u{A0}", "\t", "\u{FF11}",
+        ];
+        let probes: Vec<Version> = ["0.0.0", "1.0.0", "1.2.3-beta", "2.5.0"]
+            .iter()
+            .map(|t| v(t))
+            .collect();
+        let mut rng = Rng(0x772_0772_0772_0772);
+        let mut parsed_count = 0;
+        for _ in 0..20_000 {
+            let len = 1 + rng.next() % 6;
+            let text: String = (0..len).map(|_| rng.pick(&fragments)).collect();
+            let Some(range) = VersionRange::parse(&text) else {
+                continue;
+            };
+            parsed_count += 1;
+            assert!(text.is_ascii(), "non-ASCII {text:?} parsed");
+            if range.is_any() {
+                for alt in text.trim().split("||") {
+                    assert!(
+                        ANY_SPELLINGS.contains(&alt.trim()),
+                        "{text:?} is the any-range without an explicit spelling"
+                    );
+                }
+            }
+            // Every API stays total on whatever parsed.
+            let _ = range.canonical();
+            let _ = range.signed_text();
+            let _ = range.is_empty();
+            let simplified = range.simplify();
+            for probe in &probes {
+                assert_eq!(simplified.matches(probe), range.matches(probe), "{text:?}");
+                let _ = range.explain_mismatch(probe);
+            }
+        }
+        assert!(parsed_count > 100, "fuzz too narrow: {parsed_count}");
+    }
+
+    fn random_version(rng: &mut Rng) -> String {
+        let parts = ["0", "1", "2", MAX];
+        let ids = [
+            "alpha",
+            "beta",
+            "rc",
+            "0",
+            "1",
+            "2",
+            "11",
+            "a-b",
+            "99999999999999999999",
+        ];
+        let mut text = format!(
+            "{}.{}.{}",
+            rng.pick(&parts),
+            rng.pick(&parts),
+            rng.pick(&parts)
+        );
+        let pre = rng.next() % 4;
+        for i in 0..pre {
+            text.push(if i == 0 { '-' } else { '.' });
+            text.push_str(rng.pick(&ids));
+        }
+        text
+    }
+
+    /// `n` distinct-draw versions that fit `Version`'s 64-byte cap.
+    fn random_versions(rng: &mut Rng, n: usize) -> Vec<Version> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            if let Some(version) = Version::parse(&random_version(rng)) {
+                out.push(version);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn version_order_is_a_total_order() {
+        let mut rng = Rng(0x0000_0772_dead_beef);
+        let versions = random_versions(&mut rng, 60);
+        for a in &versions {
+            assert_eq!(a.cmp(a), std::cmp::Ordering::Equal, "{a}");
+            for b in &versions {
+                // Antisymmetry, and Eq agrees with Ord.
+                assert_eq!(a.cmp(b), b.cmp(a).reverse(), "{a} vs {b}");
+                assert_eq!(a == b, a.cmp(b) == std::cmp::Ordering::Equal);
+                for c in &versions {
+                    // Transitivity.
+                    if a <= b && b <= c {
+                        assert!(a <= c, "{a} <= {b} <= {c} but not {a} <= {c}");
+                    }
+                }
+            }
+        }
+        let mut sorted = versions.clone();
+        sorted.sort();
+        assert!(sorted.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn comparator_matching_agrees_with_version_order() {
+        let mut rng = Rng(0x0772_cafe_f00d_0001);
+        let versions = random_versions(&mut rng, 40);
+        for bound in &versions {
+            for (op, holds) in [
+                (
+                    ">=",
+                    std::cmp::Ordering::is_ge as fn(std::cmp::Ordering) -> bool,
+                ),
+                (">", std::cmp::Ordering::is_gt),
+                ("<=", std::cmp::Ordering::is_le),
+                ("<", std::cmp::Ordering::is_lt),
+                ("=", std::cmp::Ordering::is_eq),
+            ] {
+                let range = VersionRange::parse(&format!("{op}{}", bound.raw)).unwrap();
+                for candidate in &versions {
+                    let gated = candidate.prerelease.is_empty()
+                        || (!bound.prerelease.is_empty() && candidate.parts == bound.parts);
+                    assert_eq!(
+                        range.matches(candidate),
+                        holds(candidate.cmp(bound)) && gated,
+                        "{op}{bound} vs {candidate}"
+                    );
+                }
+            }
+        }
     }
 }

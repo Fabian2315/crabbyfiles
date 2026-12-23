@@ -152,8 +152,11 @@ def main():
         # Also: element assignment (sha256sums[0]=...), and
         # mutation after a command separator (true; depends+=)
         # or in a subshell -- none is a second ^name= line.
+        # Conditional/indented forms too: `if true; then
+        # depends=(...)` and a leading-space assignment execute
+        # in bash but matched neither ^name= nor a separator.
         mutations = len(re.findall(
-            rf"(?:^|[;&|({{]\s*)"
+            rf"(?:^\s*|[;&|({{]\s*|\b(?:then|do|else)\s+)"
             rf"(?:export\s+|declare\s+(?:-\w+\s+)*|"
             rf"typeset\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
             rf"{name}(?:\[[^\]]*\])?\+?=",
@@ -162,6 +165,27 @@ def main():
             err(f"{name} mutated by an append/indented/export/"
                 "element assignment in PKGBUILD (checker reads "
                 "only the plain top-level assignment)")
+    # Fields outside the checked set are still honoured by
+    # makepkg: install= (scriptlet), epoch=, depends_x86_64=
+    # and friends built a package this checker never saw.
+    for m in re.finditer(
+            r"(?:^\s*|[;&|({]\s*|\b(?:then|do|else)\s+)"
+            r"(?:export\s+|declare\s+(?:-\w+\s+)*|"
+            r"typeset\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
+            r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=",
+            pkgbuild, re.M):
+        if m.group(1) not in SCALARS + ARRAYS:
+            err(f"unchecked PKGBUILD field {m.group(1)}= "
+                "(makepkg honours it; checker does not)")
+    # Bash functions are last-definition-wins and makepkg calls
+    # prepare/build/check/package (pkgver() would override the
+    # pinned version): exactly those four, once each.
+    functions = re.findall(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{",
+                           pkgbuild, re.M)
+    if sorted(functions) != ["build", "check", "package",
+                             "prepare"]:
+        err(f"PKGBUILD functions {sorted(functions)} != exactly "
+            "prepare/build/check/package once each")
 
     for name in SCALARS + ARRAYS:
         if pkg.get(name) != src.get(name):
@@ -213,9 +237,29 @@ def main():
     if not installs:
         err("no install lines parsed from package()")
     for mode, _src, dest in installs:
-        if not dest.startswith(("$pkgdir/usr/", '"$pkgdir/usr/')):
+        # Prefix alone is not containment:
+        # $pkgdir/usr/share/../../../../etc/cron.d/x starts
+        # with $pkgdir/usr/ and lands outside /usr. Resolve
+        # dot components lexically and require usr/ after.
+        rel = dest.strip('"')
+        rel = rel[len("$pkgdir/"):] if rel.startswith("$pkgdir/") \
+            else rel
+        parts = []
+        for part in rel.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if parts:
+                    parts.pop()
+                else:
+                    parts.append(part)
+            else:
+                parts.append(part)
+        if not dest.startswith(("$pkgdir/usr/", '"$pkgdir/usr/')) \
+                or not parts or parts[0] != "usr" \
+                or ".." in parts:
             err(f"install destination outside /usr: {dest}")
-        want = "755" if "/usr/bin/" in dest else "644"
+        want = "755" if parts[:2] == ["usr", "bin"] else "644"
         if mode != want:
             err(f"install mode {mode} for {dest}, want {want}")
     for rel in ("packaging/linux/crabbyfiles.desktop", "assets/icon.svg",

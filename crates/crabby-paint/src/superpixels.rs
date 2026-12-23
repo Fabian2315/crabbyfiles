@@ -36,7 +36,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
 use crate::imaging::is_consistent_canvas;
 
 /// Most pixels one superpixel/watershed pass processes.
@@ -49,10 +49,14 @@ pub const MAX_SLIC_ITERATIONS: usize = 50;
 pub const MAX_WATERSHED_SEEDS: usize = 65_536;
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Premultiplied: stored RGB under alpha 0 is invisible and
+    // must not steer clustering, watershed gradients, region
+    // growing, or mean colours.
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
     [
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32 * a,
+        ((px >> 8) & 0xff) as f32 * a,
+        (px & 0xff) as f32 * a,
     ]
 }
 
@@ -93,8 +97,40 @@ impl SuperpixelMap {
     fn consistent(&self) -> bool {
         self.width >= 1
             && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
             && self.labels.len() as u64 == self.width as u64 * self.height as u64
             && self.labels.len() <= MAX_SUPERPIXEL_PIXELS
+    }
+
+    /// Label histogram, or `None` when a label points
+    /// past the centre list. Forged labels were rendered
+    /// black inside a `Some` and clamped into the last
+    /// region on merge (proof round 11); adjacency /
+    /// boundaries keep the loose `consistent` check so
+    /// watershed label maps still work there.
+    fn label_histogram(&self) -> Option<Vec<usize>> {
+        let mut hist = vec![0usize; self.centers.len()];
+        for &label in &self.labels {
+            *hist.get_mut(label as usize)? += 1;
+        }
+        Some(hist)
+    }
+
+    /// Centres agree with the label map: every label in
+    /// range, each centre's `count` equal to its label
+    /// histogram (a forged count saturated merged
+    /// colours), positions finite.
+    fn centers_consistent(&self) -> bool {
+        self.consistent()
+            && !self.centers.is_empty()
+            && self
+                .centers
+                .iter()
+                .all(|c| c.x.is_finite() && c.y.is_finite())
+            && self
+                .label_histogram()
+                .is_some_and(|hist| hist.iter().zip(&self.centers).all(|(n, c)| *n == c.count))
     }
 }
 
@@ -274,16 +310,14 @@ pub fn slic(
 /// Mosaic render: every pixel replaced by its region's mean
 /// colour. `None` on an inconsistent map.
 pub fn superpixel_mean_canvas(map: &SuperpixelMap) -> Option<Canvas> {
-    if !map.consistent() {
+    if !map.consistent() || map.label_histogram().is_none() {
         return None;
     }
     let mut out = Canvas::new(map.width, map.height, 0xff00_0000);
     for (i, &label) in map.labels.iter().enumerate() {
-        out.pixels[i] = map
-            .centers
-            .get(label as usize)
-            .map(|c| c.color)
-            .unwrap_or(0xff00_0000);
+        let color = map.centers[label as usize].color;
+        // Alpha-0 centre RGB is invisible, never a colour.
+        out.pixels[i] = if color >> 24 == 0 { 0 } else { color };
     }
     Some(out)
 }
@@ -371,7 +405,7 @@ pub fn region_adjacency(map: &SuperpixelMap) -> Vec<Adjacency> {
 /// means. Returns the merged map; region count only ever
 /// shrinks. An inconsistent map is returned unchanged.
 pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
-    if !map.consistent() || map.centers.is_empty() {
+    if !map.centers_consistent() {
         return map.clone();
     }
     let threshold = if threshold.is_finite() {
@@ -485,6 +519,9 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
         ((gx * gx + gy * gy).sqrt() * 16.0) as u32
     };
     let mut labels = vec![u32::MAX; w * h];
+    // Visited is tracked separately: u32::MAX is a legitimate
+    // caller label, not only the unfilled sentinel.
+    let mut visited = vec![false; w * h];
     // (gradient, insertion order, index, label) min-heap via Reverse.
     let mut heap: BinaryHeap<Reverse<(u32, u64, usize, u32)>> = BinaryHeap::new();
     let mut order = 0u64;
@@ -494,9 +531,10 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
             continue;
         }
         let idx = y as usize * w + x as usize;
-        if labels[idx] != u32::MAX {
+        if visited[idx] {
             continue;
         }
+        visited[idx] = true;
         labels[idx] = label;
         heap.push(Reverse((
             gradient(x as usize, y as usize),
@@ -525,7 +563,8 @@ pub fn watershed(canvas: &Canvas, seeds: &[(u32, u32, u32)]) -> Option<Vec<u32>>
                 continue;
             }
             let nidx = ny * w + nx;
-            if labels[nidx] == u32::MAX {
+            if !visited[nidx] {
+                visited[nidx] = true;
                 labels[nidx] = label;
                 heap.push(Reverse((gradient(nx, ny), order, nidx, label)));
                 order += 1;

@@ -960,7 +960,8 @@ pub struct CloneGroup {
 impl CloneGroup {
     /// Lines this group duplicates beyond the first copy.
     pub fn duplicated_lines(&self) -> usize {
-        self.lines * self.occurrences.len().saturating_sub(1)
+        self.lines
+            .saturating_mul(self.occurrences.len().saturating_sub(1))
     }
 }
 
@@ -2994,7 +2995,12 @@ pub fn cron_timestamp(
     minute: u32,
     second: u32,
 ) -> Option<i64> {
-    if !(1..=12).contains(&month)
+    // Bound the year before civil conversion: era * 146097
+    // and y - 1 overflow for extreme i64 years long before
+    // the final checked_mul can reject them. 1e12 years is
+    // far past the i64-seconds range (~2.9e11 years).
+    if !(-1_000_000_000_000..=1_000_000_000_000).contains(&year)
+        || !(1..=12).contains(&month)
         || day == 0
         || day > days_in_month(year, month)
         || hour > 23
@@ -4200,5 +4206,27 @@ mod tests {
         assert_eq!(expr.next_after(i64::MAX), None);
         let _ = cron_time(i64::MIN);
         let _ = cron_time(i64::MAX);
+    }
+    #[test]
+    fn proof7b_cron_year_and_clone_overflow() {
+        assert_eq!(cron_timestamp(i64::MIN, 1, 1, 0, 0, 0), None);
+        assert_eq!(cron_timestamp(i64::MIN, 3, 1, 0, 0, 0), None);
+        assert_eq!(cron_timestamp(i64::MAX, 1, 1, 0, 0, 0), None);
+        assert!(cron_timestamp(2024, 1, 1, 0, 0, 0).is_some());
+        let group = CloneGroup {
+            lines: usize::MAX,
+            occurrences: vec![
+                CloneOccurrence {
+                    start_line: 0,
+                    end_line: 1,
+                },
+                CloneOccurrence {
+                    start_line: 2,
+                    end_line: 3,
+                },
+            ],
+            preview: String::new(),
+        };
+        assert_eq!(group.duplicated_lines(), usize::MAX);
     }
 }

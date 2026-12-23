@@ -139,7 +139,19 @@ impl PasteRisk {
 }
 
 /// One thing the user should know before pasting.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PasteWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteWarning")
+            .field("code", &self.code)
+            .field("message_bytes", &self.message.len())
+            .field("risk", &self.risk)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteWarning {
     /// Stable machine-readable code for UI/tests.
     pub code: &'static str,
@@ -150,7 +162,24 @@ pub struct PasteWarning {
 /// A paste plan: what to paste instead, what changed, and
 /// what to warn about. `suggested_text` is empty when the
 /// plan is blocked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PastePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PastePlan")
+            .field("target", &self.target)
+            .field("original_chars", &self.original_chars)
+            .field("original_lines", &self.original_lines)
+            .field("suggested_bytes", &self.suggested_text.len())
+            .field("changed", &self.changed)
+            .field("risk", &self.risk)
+            .field("warnings", &self.warnings.len())
+            .field("steps", &self.steps)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PastePlan {
     pub target: PasteTarget,
     pub original_chars: usize,
@@ -509,7 +538,16 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                         cells.push(format!("'{cell}"));
                     } else if lead.starts_with(['=', '@', '|'])
                         || (lead.starts_with(['+', '-'])
-                            && lead[1..].chars().any(|c| c.is_ascii_alphabetic()))
+                            && (lead[1..].chars().any(|c| c.is_ascii_alphabetic())
+                                // Signed arithmetic (`+2+2`,
+                                // `-2*3`) is a formula too;
+                                // a plain signed number
+                                // (`-42`, `+3.14`) is not.
+                                || lead[1..]
+                                    .trim_start_matches(|c: char| {
+                                        c.is_ascii_digit() || c == '.'
+                                    })
+                                    .starts_with(['+', '-', '*', '/', '^', '(', '%'])))
                     {
                         injected += 1;
                         cells.push(format!("'{cell}"));
@@ -545,7 +583,26 @@ pub fn plan_paste_text(text: &str, target: PasteTarget) -> Result<PastePlan, Str
                 } else {
                     host
                 };
-                work = format!("[{label}]({})", work.trim());
+                // Percent-encode destination-breaking
+                // characters: a URL carrying `)[evil](…)`
+                // must not inject a second link.
+                let dest: String = work
+                    .trim()
+                    .chars()
+                    .map(|c| match c {
+                        '(' => "%28".to_string(),
+                        ')' => "%29".to_string(),
+                        '[' => "%5B".to_string(),
+                        ']' => "%5D".to_string(),
+                        '<' => "%3C".to_string(),
+                        '>' => "%3E".to_string(),
+                        '"' => "%22".to_string(),
+                        '\'' => "%27".to_string(),
+                        ' ' => "%20".to_string(),
+                        c => c.to_string(),
+                    })
+                    .collect();
+                work = format!("[{label}]({dest})");
                 plan.step("url-to-markdown-link");
             } else if work.lines().count() > 1 && work.contains('|') {
                 // Pipes in prose break Markdown tables; escape
@@ -748,7 +805,24 @@ impl Default for PasteSequenceOptions {
 /// entries are withheld (counted for the caller, who selected
 /// the ids and can already see the sensitive flag in list
 /// views; their content is never included or grouped).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PasteSequencePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteSequencePlan")
+            .field("target", &self.target)
+            .field("suggested_bytes", &self.suggested_text.len())
+            .field("included_ids", &self.included_ids)
+            .field("withheld_sensitive", &self.withheld_sensitive)
+            .field("skipped_duplicates", &self.skipped_duplicates)
+            .field("skipped_blocked", &self.skipped_blocked)
+            .field("risk", &self.risk)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasteSequencePlan {
     pub target: PasteTarget,
     pub suggested_text: String,
@@ -810,6 +884,8 @@ pub fn plan_paste_sequence(
         entries.to_vec()
     };
     let mut parts: Vec<String> = Vec::new();
+    let mut seen_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parts_bytes = 0usize;
     for entry in ordered {
         if entry.is_sensitive() {
             plan.withheld_sensitive += 1;
@@ -830,10 +906,21 @@ pub fn plan_paste_sequence(
                 plan.warnings.push(warning);
             }
         }
-        if options.dedupe && parts.contains(&single.suggested_text) {
+        if options.dedupe && seen_parts.contains(&single.suggested_text) {
             plan.skipped_duplicates += 1;
             continue;
         }
+        // Aggregate budget enforced during planning, not
+        // after a quadratic dedupe and a full join.
+        parts_bytes = parts_bytes
+            .saturating_add(single.suggested_text.len())
+            .saturating_add(2);
+        if parts_bytes > MAX_PASTE_BYTES {
+            return Err(format!(
+                "joined paste exceeds {MAX_PASTE_BYTES} bytes; the limit is {MAX_PASTE_BYTES}"
+            ));
+        }
+        seen_parts.insert(single.suggested_text.clone());
         parts.push(single.suggested_text);
         plan.included_ids.push(entry.id);
     }
