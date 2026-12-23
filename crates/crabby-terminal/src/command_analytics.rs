@@ -126,8 +126,9 @@ pub struct CommandReport {
     pub exit_codes: Vec<(i32, usize)>,
     pub other_exit_codes: usize,
     pub durations: Option<DurationStats>,
-    /// Indexes (into the analysed slice) of blocks at or
-    /// past the slow threshold, slowest first.
+    /// Indexes (into the caller's slice, even when input
+    /// truncation kept only the most recent blocks) of
+    /// blocks at or past the slow threshold, slowest first.
     pub slow_blocks: Vec<usize>,
     /// Longest run of consecutive failures (unknown/running
     /// blocks break a streak: they are not failures).
@@ -580,8 +581,11 @@ pub fn analyse(blocks: &[BlockRecord]) -> CommandReport {
 /// Input past [`MAX_BLOCKS`] keeps the most recent blocks.
 pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     let truncated_input = blocks.len() > MAX_BLOCKS;
+    // slow_blocks indexes must name blocks in the caller's
+    // slice, not the truncated tail (proof 20).
+    let index_offset = blocks.len().saturating_sub(MAX_BLOCKS);
     let blocks = if truncated_input {
-        &blocks[blocks.len() - MAX_BLOCKS..]
+        &blocks[index_offset..]
     } else {
         blocks
     };
@@ -643,7 +647,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
         if let Some(ms) = block.duration_ms.filter(|_| block.finished) {
             durations.push(ms);
             if ms >= slow_ms {
-                report.slow_blocks.push(index);
+                report.slow_blocks.push(index + index_offset);
             }
         }
         if let Some(lines) = block.output_lines {
@@ -700,9 +704,9 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
 
     // Slow blocks slowest-first (ties by index).
     report.slow_blocks.sort_by(|&a, &b| {
-        blocks[b]
+        blocks[b - index_offset]
             .duration_ms
-            .cmp(&blocks[a].duration_ms)
+            .cmp(&blocks[a - index_offset].duration_ms)
             .then(a.cmp(&b))
     });
 

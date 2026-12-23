@@ -560,7 +560,14 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
     // past the cap and silently drop it.
     let mut seen_lines = 0usize;
     for (lineno, raw) in text.lines().enumerate() {
-        if lineno > MAX_SCHEME_LINES * 4 && warnings.len() >= 64 {
+        // Total examined lines are capped too: blank/comment
+        // lines counted toward no cap, so a hostile file was
+        // scanned whole before its content (proof 20).
+        if lineno >= MAX_SCHEME_LINES * 4 {
+            warnings.push(format!(
+                "more than {} lines examined; rest ignored",
+                MAX_SCHEME_LINES * 4
+            ));
             break;
         }
         if raw.chars().take(MAX_SCHEME_LINE_CHARS + 1).count() > MAX_SCHEME_LINE_CHARS {

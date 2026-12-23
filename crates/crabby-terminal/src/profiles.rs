@@ -71,15 +71,47 @@ impl ResolvedProfile {
     /// misrepresent what will spawn (proof14 late audit).
     pub fn display(&self) -> String {
         fn component(raw: &str) -> String {
+            // Controls/spoof format become a visible marker,
+            // not a silent join of the fragments (proof 20),
+            // and shell metacharacters force quoting so the
+            // display cannot read as a different command.
             let cleaned: String = raw
                 .chars()
                 .take(4096)
-                .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+                .map(|c| {
+                    if c.is_control() || crate::proof3::is_spoof_format(c) {
+                        '\u{fffd}'
+                    } else {
+                        c
+                    }
+                })
                 .collect();
             if cleaned.is_empty()
-                || cleaned
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+                || cleaned.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\\'
+                                | '\''
+                                | '$'
+                                | '`'
+                                | ';'
+                                | '|'
+                                | '&'
+                                | '<'
+                                | '>'
+                                | '('
+                                | ')'
+                                | '{'
+                                | '}'
+                                | '*'
+                                | '?'
+                                | '~'
+                                | '#'
+                                | '!'
+                                | '\u{fffd}'
+                        )
+                })
             {
                 let mut out = String::from("\"");
                 for c in cleaned.chars() {
@@ -96,6 +128,11 @@ impl ResolvedProfile {
         }
         let mut parts = vec![component(&self.program)];
         parts.extend(self.args.iter().take(16).map(|a| component(a)));
+        if self.args.len() > 16 {
+            // Omitted args are named, not silently dropped
+            // (proof 20).
+            parts.push(format!("… (+{} args)", self.args.len() - 16));
+        }
         let joined = parts.join(" ");
         if joined.chars().count() > 200 {
             let mut out: String = joined.chars().take(199).collect();
@@ -196,6 +233,24 @@ pub fn resolve_current(kind: ProfileKind) -> Option<ResolvedProfile> {
 /// Windows `CreateProcessW` command line: quote program/args that
 /// contain spaces, NUL-terminated. Pure; tested on every OS.
 pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
+    // Refuse, never repair (proof 20): an embedded NUL was
+    // stripped, silently rewriting argv, and the line grew
+    // past the CreateProcessW limit. A NUL-only line is
+    // rejected by the spawn instead of running a different
+    // command. Caps are checked before quoting allocates.
+    const MAX_COMMAND_LINE_UNITS: usize = 32_767;
+    if program.contains('\0')
+        || args.iter().any(|a| a.contains('\0'))
+        || args.len() > 1024
+        || program.encode_utf16().count()
+            + args
+                .iter()
+                .map(|a| a.encode_utf16().count().saturating_add(3))
+                .sum::<usize>()
+            > MAX_COMMAND_LINE_UNITS
+    {
+        return vec![0];
+    }
     // MSVC/CreateProcessW quoting: quote when empty or containing
     // whitespace/quote; backslashes before a quote (or at the end
     // of a quoted token) are doubled, quotes are backslash-escaped.
@@ -203,11 +258,8 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
         // CommandLineToArgvW splits on any whitespace, not
         // just space/tab: an unquoted newline in an argument
         // was argument injection on the ConPTY spawn path.
-        // NUL is stripped outright — it silently truncated
-        // the whole command line at the first embedded NUL,
-        // dropping every later argument (proof round 7).
-        let s: String = s.chars().filter(|&c| c != '\0').collect();
-        let s = s.as_str();
+        // Embedded NUL refuses the whole line above
+        // (proof 20; it was stripped in proof round 7).
         if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') {
             return s.to_string();
         }

@@ -31,10 +31,7 @@ mod tests {
         // not recognised by the byte scanner over UTF-8 text,
         // so a clipboard payload in that spelling was
         // recorded verbatim.
-        assert_eq!(
-            scrub_osc52("a\u{9d}52;c;cGF5bG9hZA==\u{9c}b"),
-            "ab"
-        );
+        assert_eq!(scrub_osc52("a\u{9d}52;c;cGF5bG9hZA==\u{9c}b"), "ab");
         assert_eq!(scrub_osc52("keep\u{9d}52;c;partial"), "keep");
         // A clipboard sequence spanning the internal scan
         // chunk boundary must still be dropped whole, and
@@ -56,7 +53,10 @@ mod tests {
         assert!(
             rec.events().iter().any(|e| e.data == "ready"),
             "{:?}",
-            rec.events().iter().map(|e| e.data.len()).collect::<Vec<_>>()
+            rec.events()
+                .iter()
+                .map(|e| e.data.len())
+                .collect::<Vec<_>>()
         );
         assert!(rec.truncated);
         // A huge chunk that scrubs to nothing latched
@@ -87,7 +87,10 @@ mod tests {
             ("echo", vec!["-e".to_string(), r"\E[31mred".to_string()]),
             ("gecho", vec!["-e".to_string(), r"\e[31mred".to_string()]),
             ("gprintf", vec![r"\e[31mred".to_string()]),
-            ("stat", vec![r"--printf=\e[31m%n".to_string(), "/tmp".to_string()]),
+            (
+                "stat",
+                vec![r"--printf=\e[31m%n".to_string(), "/tmp".to_string()],
+            ),
             (
                 "stat",
                 vec![
@@ -96,11 +99,12 @@ mod tests {
                     "/tmp".to_string(),
                 ],
             ),
-            ("gstat", vec![r"--printf=\e[31m%n".to_string(), "/tmp".to_string()]),
+            (
+                "gstat",
+                vec![r"--printf=\e[31m%n".to_string(), "/tmp".to_string()],
+            ),
         ] {
-            let err = api
-                .run_argv(prog, &args, None, true, now)
-                .expect_err(prog);
+            let err = api.run_argv(prog, &args, None, true, now).expect_err(prog);
             assert!(err.contains("escape"), "{prog}: {err}");
         }
         assert!(api.list_tabs().unwrap().is_empty());
@@ -355,8 +359,11 @@ mod tests {
         // smuggled visible text extracted no host at all:
         // both planned Open for a lying label.
         assert_ne!(
-            plan_link_open("https://evil.example/", "https://bank.example@evil.example/")
-                .verdict,
+            plan_link_open(
+                "https://evil.example/",
+                "https://bank.example@evil.example/"
+            )
+            .verdict,
             Verdict::Open
         );
         assert_ne!(
@@ -375,10 +382,7 @@ mod tests {
             assert!(plan.risks.contains(&Risk::FileExecutableOrNetwork), "{ext}");
         }
         // mailto with no real domain planned Open.
-        assert_eq!(
-            plan_link_open("mailto:a@b", "").verdict,
-            Verdict::Refuse
-        );
+        assert_eq!(plan_link_open("mailto:a@b", "").verdict, Verdict::Refuse);
         // parse_osc8 had no total payload cap: a huge
         // leading-zero command prefix was scanned whole and
         // still parsed as a hyperlink.
@@ -423,9 +427,7 @@ mod tests {
             preview: "x".into(),
         };
         assert!(forged.should_confirm());
-        assert!(forged
-            .summary()
-            .is_some_and(|s| s.contains("recursive")));
+        assert!(forged.summary().is_some_and(|s| s.contains("recursive")));
         // 64 stored Notice findings filled the cap before
         // the Danger line, so the summary never named it.
         let mut text = "sudo true\n".repeat(64);
@@ -449,14 +451,8 @@ mod tests {
             ..Default::default()
         };
         let query = parse_osc52("52;c;?").unwrap();
-        assert_ne!(
-            evaluate(&query, &policy, false),
-            Osc52Decision::Allow(None)
-        );
-        assert_eq!(
-            evaluate(&query, &policy, true),
-            Osc52Decision::Allow(None)
-        );
+        assert_ne!(evaluate(&query, &policy, false), Osc52Decision::Allow(None));
+        assert_eq!(evaluate(&query, &policy, true), Osc52Decision::Allow(None));
         // Zero capacity/refill silently clamped to 1: a host
         // configuring "never" still minted tokens.
         assert!(!Osc52RateLimiter::new(0, 1000).try_acquire(0));

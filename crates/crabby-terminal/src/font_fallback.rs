@@ -254,6 +254,13 @@ impl FontFace {
     /// real glyph that tofus when uncovered (proof 19:
     /// base-only coverage claimed whole sequences).
     pub fn covers_cluster(&self, cluster: &str) -> bool {
+        // Examined bound, matching classify_cluster: a
+        // hostile mega-cluster was scanned whole per face.
+        // Past the cap coverage is unproven, so false
+        // (proof 20).
+        if cluster.chars().take(65).count() > 64 {
+            return false;
+        }
         let mut any = false;
         for c in cluster.chars() {
             if matches!(c, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{20e3}') {

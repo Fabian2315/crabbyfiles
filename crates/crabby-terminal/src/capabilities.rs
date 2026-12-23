@@ -382,16 +382,6 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
         }
     };
     let mut caps = Capabilities::default();
-    let term_ambiguous = {
-        let mut values = env
-            .iter()
-            .filter(|(k, _)| k == "TERM")
-            .map(|(_, v)| v.as_str());
-        match values.next() {
-            Some(first) => values.any(|v| v != first),
-            None => false,
-        }
-    };
     let term = get("TERM").unwrap_or("");
     if is_sane_term(term) {
         caps.term = Some(term.to_string());
@@ -516,10 +506,12 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
             caps.observe(Feature::Dim, Support::Advertised);
         }
     }
-    if family("dumb") || (term.is_empty() && !term_ambiguous) {
+    if family("dumb") {
         // A dumb terminal is a positive statement: no colour, no
         // modes. Record No so negotiation picks fallbacks instead
-        // of trying and garbling.
+        // of trying and garbling. A merely missing TERM is
+        // not that statement: it must not erase COLORTERM /
+        // TERM_PROGRAM evidence into proven-No (proof 20).
         for &feature in ALL_FEATURES {
             caps.set(feature, Support::No);
         }

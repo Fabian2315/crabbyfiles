@@ -340,6 +340,25 @@ impl ModeState {
             Some(_) => {
                 let before = self.is_set(id);
                 self.current.insert(id, value);
+                if value && id.private {
+                    // Mutually exclusive groups (proof 20):
+                    // mouse tracking, mouse encoding, and
+                    // alternate-screen variants cannot all be
+                    // set at once; setting one clears siblings
+                    // so DECRPM never reports a state no
+                    // terminal could honour.
+                    const GROUPS: &[&[u32]] =
+                        &[&[1000, 1002, 1003], &[1006, 1016], &[47, 1047, 1049]];
+                    for group in GROUPS {
+                        if group.contains(&id.number) {
+                            for &sibling in *group {
+                                if sibling != id.number {
+                                    self.current.insert(ModeId::dec(sibling), false);
+                                }
+                            }
+                        }
+                    }
+                }
                 ChangeOutcome::Applied {
                     changed: before != value,
                 }
