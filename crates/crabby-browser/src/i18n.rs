@@ -8,8 +8,11 @@
 //! is RTL: the locale direction feeds `SuiteA11y::set_rtl`
 //! (Tab order) and, since Leap-16, the shell mirrors the
 //! tab strip, toolbar, bookmarks bar, menu, omnibox and
-//! status bar (see `strip`); internal-page bodies and page
-//! content are not mirrored.
+//! status bar (see `strip`); since Leap-18 internal-page
+//! bodies, the find bar and dialogs mirror too, and since
+//! Leap-19 the start/about bodies and print/autofill
+//! panels (see `mirror`). Page content is never mirrored, and Arabic
+//! text shaping/bidi in the text engine is still unproven.
 
 use foundation::i18n::{Locale, MessageCatalog, PluralCategory};
 
@@ -567,6 +570,14 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("no_reading_sub", ["Use Save for later in the menu to add this page.", "Usa Guardar para después en el menú para añadir esta página.", "Utilisez Enregistrer pour plus tard dans le menu pour ajouter cette page.", "Mit Für später speichern im Menü diese Seite hinzufügen.", "استخدم الحفظ لوقت لاحق في القائمة لإضافة هذه الصفحة."]),
     ("save_for_later", ["Save for later", "Guardar para después", "Enregistrer pour plus tard", "Für später speichern", "الحفظ لوقت لاحق"]),
     ("saved_to_reading", ["Saved to reading list", "Guardado en la lista de lectura", "Enregistré dans la liste de lecture", "In der Leseliste gespeichert", "تم الحفظ في قائمة القراءة"]),
+    ("offline_snapshot", ["Offline snapshot", "Copia sin conexión", "Copie hors ligne", "Offline-Kopie", "نسخة دون اتصال"]),
+    ("read_offline", ["Read offline", "Leer sin conexión", "Lire hors ligne", "Offline lesen", "اقرأ دون اتصال"]),
+    ("snapshot_saved", ["Saved with offline snapshot", "Guardado con copia sin conexión", "Enregistré avec copie hors ligne", "Mit Offline-Kopie gespeichert", "تم الحفظ مع نسخة دون اتصال"]),
+    // Leap-19 snapshot export/delete + download retry.
+    ("retry", ["Retry", "Reintentar", "Réessayer", "Erneut versuchen", "إعادة المحاولة"]),
+    ("delete_snapshot", ["Delete snapshot", "Eliminar copia", "Supprimer la copie", "Kopie löschen", "حذف النسخة"]),
+    ("export_snapshot", ["Export snapshot", "Exportar copia", "Exporter la copie", "Kopie exportieren", "تصدير النسخة"]),
+    ("snapshot_deleted", ["Offline snapshot deleted; item kept", "Copia sin conexión eliminada; elemento conservado", "Copie hors ligne supprimée ; élément conservé", "Offline-Kopie gelöscht; Eintrag behalten", "حُذفت النسخة دون اتصال؛ بقي العنصر"]),
     ("mark_read", ["Mark read", "Marcar leído", "Marquer comme lu", "Als gelesen markieren", "وضع علامة كمقروء"]),
     ("mark_unread", ["Mark unread", "Marcar no leído", "Marquer comme non lu", "Als ungelesen markieren", "وضع علامة كغير مقروء"]),
     ("clear_read", ["Clear read", "Borrar leídos", "Effacer les lus", "Gelesene löschen", "مسح المقروء"]),
@@ -630,6 +641,19 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("saved_with_tags", ["Saved to reading list with tags", "Guardado en la lista de lectura con etiquetas", "Enregistré dans la liste de lecture avec étiquettes", "Mit Tags in der Leseliste gespeichert", "تم الحفظ في قائمة القراءة مع الوسوم"]),
     ("move_tab_left", ["Move tab left", "Mover pestaña a la izquierda", "Déplacer l'onglet à gauche", "Tab nach links verschieben", "نقل علامة التبويب لليسار"]),
     ("move_tab_right", ["Move tab right", "Mover pestaña a la derecha", "Déplacer l'onglet à droite", "Tab nach rechts verschieben", "نقل علامة التبويب لليمين"]),
+    // Leap-17 multi-select / whole-group drag / tear-off.
+    ("tabs_selected", ["tabs selected", "pestañas seleccionadas", "onglets sélectionnés", "Tabs ausgewählt", "علامات تبويب محددة"]),
+    ("tabs_moved", ["tabs moved", "pestañas movidas", "onglets déplacés", "Tabs verschoben", "تم نقل علامات التبويب"]),
+    ("tabs_grouped", ["tabs added to group", "pestañas añadidas al grupo", "onglets ajoutés au groupe", "Tabs zur Gruppe hinzugefügt", "أُضيفت علامات التبويب إلى المجموعة"]),
+    ("group_moved", ["Tab group moved", "Grupo de pestañas movido", "Groupe d'onglets déplacé", "Tabgruppe verschoben", "تم نقل مجموعة علامات التبويب"]),
+    ("drag_group_hint", ["Drag the group to move it; click to collapse or expand", "Arrastra el grupo para moverlo; clic para contraer o expandir", "Glissez le groupe pour le déplacer ; cliquez pour réduire ou développer", "Gruppe ziehen zum Verschieben; Klicken zum Ein-/Ausklappen", "اسحب المجموعة لنقلها؛ انقر للطي أو التوسيع"]),
+    ("tear_off_hint", ["Release to open in a new window", "Suelta para abrir en una ventana nueva", "Relâchez pour ouvrir dans une nouvelle fenêtre", "Loslassen, um in neuem Fenster zu öffnen", "حرّر للفتح في نافذة جديدة"]),
+    ("torn_off", ["tab(s) opened in a new window", "pestaña(s) abiertas en una ventana nueva", "onglet(s) ouvert(s) dans une nouvelle fenêtre", "Tab(s) in neuem Fenster geöffnet", "علامة/علامات تبويب فُتحت في نافذة جديدة"]),
+    ("tear_off_failed", ["Could not open a new window; tabs stayed here", "No se pudo abrir una ventana nueva; las pestañas se quedaron aquí", "Impossible d'ouvrir une nouvelle fenêtre ; les onglets sont restés ici", "Neues Fenster konnte nicht geöffnet werden; Tabs blieben hier", "تعذر فتح نافذة جديدة؛ بقيت علامات التبويب هنا"]),
+    ("group_selected", ["Group selected tabs", "Agrupar pestañas seleccionadas", "Grouper les onglets sélectionnés", "Ausgewählte Tabs gruppieren", "تجميع علامات التبويب المحددة"]),
+    ("move_to_new_window", ["Move to new window", "Mover a una ventana nueva", "Déplacer vers une nouvelle fenêtre", "In neues Fenster verschieben", "النقل إلى نافذة جديدة"]),
+    ("close_selected", ["Close selected tabs", "Cerrar pestañas seleccionadas", "Fermer les onglets sélectionnés", "Ausgewählte Tabs schließen", "إغلاق علامات التبويب المحددة"]),
+    ("select_tabs_hint", ["Ctrl+click selects more tabs; Shift+click selects a range", "Ctrl+clic selecciona más pestañas; Mayús+clic selecciona un rango", "Ctrl+clic sélectionne plus d'onglets ; Maj+clic sélectionne une plage", "Strg+Klick wählt weitere Tabs; Umschalt+Klick wählt einen Bereich", "Ctrl+نقر يحدد المزيد؛ Shift+نقر يحدد نطاقًا"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -890,6 +914,33 @@ mod tests {
             "drop_to_group",
             "saved_with_tags",
             "move_tab_right",
+        ] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leap17_selection_keys_translate() {
+        assert_eq!(
+            tr(&Locale::parse("es"), "move_to_new_window"),
+            "Mover a una ventana nueva"
+        );
+        assert_eq!(
+            tr(&Locale::parse("de"), "tear_off_hint"),
+            "Loslassen, um in neuem Fenster zu öffnen"
+        );
+        for key in [
+            "tabs_selected",
+            "drag_group_hint",
+            "torn_off",
+            "group_selected",
+            "select_tabs_hint",
         ] {
             for loc in ["es", "fr", "de", "ar"] {
                 assert_ne!(

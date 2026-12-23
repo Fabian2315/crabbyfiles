@@ -336,10 +336,13 @@ impl QuickState {
         }
     }
     pub fn slider(&self, s: Slider) -> u8 {
-        match s {
+        // Fields are public, so a hand-built/hostile state can
+        // hold 200%; consumers through this accessor see the
+        // clamped value the panel can actually represent.
+        s.clamp(match s {
             Slider::Brightness => self.brightness,
             Slider::Volume => self.volume,
-        }
+        } as i32)
     }
 
     /// Build the confirmable plan for a system change. Returns
@@ -348,9 +351,22 @@ impl QuickState {
     /// logind, logind SetBrightness, PipeWire, power-profiles-
     /// daemon) are all unprivileged D-Bus calls for the seat user.
     pub fn plan(&self, change: Change) -> Option<MutationPlan> {
+        self.plan_inner(change, false)
+    }
+
+    /// Plan even when the change equals the model value. For
+    /// enforce-model reconciliation and undo, hardware (not the
+    /// model) is what differs: a model-equal change is exactly
+    /// the one that must run, and `plan` returning None there
+    /// made EnforceModel a silent no-op.
+    pub fn plan_forced(&self, change: Change) -> Option<MutationPlan> {
+        self.plan_inner(change, true)
+    }
+
+    fn plan_inner(&self, change: Change, force: bool) -> Option<MutationPlan> {
         let (title, summary, steps, command, reversible) = match &change {
             Change::Toggle(t, on) => {
-                if self.get(*t) == *on {
+                if self.get(*t) == *on && !force {
                     return None;
                 }
                 let verb = if *on { "Turn on" } else { "Turn off" };
@@ -406,21 +422,22 @@ impl QuickState {
             }
             Change::Slider(s, v) => {
                 let v = s.clamp(*v as i32);
-                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) {
+                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) && !force
+                {
                     return None;
                 }
                 let (steps, command) = match s {
                     Slider::Brightness => (
                         vec![
                             "Ask logind to set the backlight (SetBrightness, unprivileged for the active seat)".into(),
-                            format!("Panel goes from {}% to {v}%", self.brightness),
+                            format!("Panel goes from {}% to {v}%", self.slider(Slider::Brightness)),
                         ],
                         format!("brightnessctl set {v}%  (via logind in the real backend)"),
                     ),
                     Slider::Volume => (
                         vec![
                             "Ask PipeWire/WirePlumber to set the default sink volume".into(),
-                            format!("Output goes from {}% to {v}%", self.volume),
+                            format!("Output goes from {}% to {v}%", self.slider(Slider::Volume)),
                         ],
                         format!("wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%"),
                     ),
@@ -434,7 +451,7 @@ impl QuickState {
                 )
             }
             Change::Muted(m) => {
-                if self.muted == *m {
+                if self.muted == *m && !force {
                     return None;
                 }
                 (
@@ -443,7 +460,7 @@ impl QuickState {
                     } else {
                         "Unmute output".into()
                     },
-                    format!("Volume stays at {}%.", self.volume),
+                    format!("Volume stays at {}%.", self.slider(Slider::Volume)),
                     vec!["Ask PipeWire/WirePlumber to toggle sink mute".into()],
                     format!(
                         "wpctl set-mute @DEFAULT_AUDIO_SINK@ {}",
@@ -453,7 +470,7 @@ impl QuickState {
                 )
             }
             Change::PowerProfile(p) => {
-                if self.power_profile == *p {
+                if self.power_profile == *p && !force {
                     return None;
                 }
                 (
@@ -547,7 +564,35 @@ impl QuickState {
     }
 }
 
+/// One undoable step: the inverse change to run through the
+/// backend plus the pre-change state. The inverse alone does
+/// not restore side effects (airplane exit clearing saved
+/// radios, volume clearing mute), so undo restores the fields
+/// `apply` can touch from `prior` after the backend succeeds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UndoEntry {
+    pub inverse: Change,
+    pub prior: QuickState,
+}
+
 impl QuickState {
+    /// Restore every field `apply` can touch from `prior`
+    /// (battery/schedules are observations/preferences undo
+    /// must not rewind).
+    pub fn restore_undo_fields(&mut self, prior: &QuickState) {
+        self.wifi = prior.wifi;
+        self.bluetooth = prior.bluetooth;
+        self.airplane = prior.airplane;
+        self.dnd = prior.dnd;
+        self.night_light = prior.night_light;
+        self.dark_mode = prior.dark_mode;
+        self.brightness = prior.brightness;
+        self.volume = prior.volume;
+        self.muted = prior.muted;
+        self.power_profile = prior.power_profile;
+        self.saved_radios = prior.saved_radios;
+    }
+
     /// Radio state saved when airplane mode turned on (persisted so
     /// turning airplane off after a restart restores it too).
     pub fn saved_radios(&self) -> Option<(bool, bool)> {
@@ -1010,12 +1055,19 @@ pub struct DaySchedule {
 pub const MINUTES_PER_DAY: u16 = 24 * 60;
 
 impl DaySchedule {
-    /// Construct, normalizing out-of-range minutes into the day
-    /// (1440 becomes 0, hostile values wrap rather than panic).
+    /// Construct. Out-of-range minutes are an empty schedule
+    /// (proof175): wrapping 1440/1500 to 00:00-01:00 minted an
+    /// active window nobody set.
     pub fn new(start_min: u32, end_min: u32) -> DaySchedule {
+        if start_min >= MINUTES_PER_DAY as u32 || end_min >= MINUTES_PER_DAY as u32 {
+            return DaySchedule {
+                start_min: 0,
+                end_min: 0,
+            };
+        }
         DaySchedule {
-            start_min: (start_min % MINUTES_PER_DAY as u32) as u16,
-            end_min: (end_min % MINUTES_PER_DAY as u32) as u16,
+            start_min: start_min as u16,
+            end_min: end_min as u16,
         }
     }
     /// Parse "HH:MM" (24-hour). Rejects anything else, including
@@ -1036,32 +1088,38 @@ impl DaySchedule {
         Some(h * 60 + m)
     }
     pub fn fmt_hhmm(min: u16) -> String {
-        let min = min % MINUTES_PER_DAY;
+        if min >= MINUTES_PER_DAY {
+            return "--:--".to_string();
+        }
         format!("{:02}:{:02}", min / 60, min % 60)
     }
-    fn normalized(&self) -> (u16, u16) {
-        (
-            self.start_min % MINUTES_PER_DAY,
-            self.end_min % MINUTES_PER_DAY,
-        )
+    /// In-range window only: a hand-built out-of-range field is
+    /// empty, never wrap-repaired into a real window.
+    fn normalized(&self) -> Option<(u16, u16)> {
+        (self.start_min < MINUTES_PER_DAY && self.end_min < MINUTES_PER_DAY)
+            .then_some((self.start_min, self.end_min))
     }
     pub fn is_empty(&self) -> bool {
-        let (start, end) = self.normalized();
-        start == end
+        match self.normalized() {
+            Some((start, end)) => start == end,
+            None => true,
+        }
     }
     pub fn wraps_midnight(&self) -> bool {
-        let (start, end) = self.normalized();
-        start > end
+        matches!(self.normalized(), Some((start, end)) if start > end)
     }
-    /// Active at `minute` (normalized into the day). The start
-    /// minute is active, the end minute is not, so adjacent
-    /// windows tile without overlap.
+    /// Active at `minute`. An out-of-range minute is a broken
+    /// clock reading, not a wrap into the day. The start minute
+    /// is active, the end minute is not, so adjacent windows
+    /// tile without overlap.
     pub fn is_active(&self, minute: u32) -> bool {
-        if self.is_empty() {
+        if self.is_empty() || minute >= MINUTES_PER_DAY as u32 {
             return false;
         }
-        let m = (minute % MINUTES_PER_DAY as u32) as u16;
-        let (start, end) = self.normalized();
+        let m = minute as u16;
+        let Some((start, end)) = self.normalized() else {
+            return false;
+        };
         if self.wraps_midnight() {
             m >= start || m < end
         } else {
@@ -1070,7 +1128,9 @@ impl DaySchedule {
     }
     /// Length of the active window in minutes (0 when empty).
     pub fn duration_min(&self) -> u16 {
-        let (start, end) = self.normalized();
+        let Some((start, end)) = self.normalized() else {
+            return 0;
+        };
         if start == end {
             0
         } else if start > end {
@@ -1083,10 +1143,10 @@ impl DaySchedule {
     /// the state it flips to. None for an empty schedule, which
     /// never flips. Always in 1..=1440 when Some.
     pub fn next_transition(&self, minute: u32) -> Option<(u16, bool)> {
-        if self.is_empty() {
+        if self.is_empty() || minute >= MINUTES_PER_DAY as u32 {
             return None;
         }
-        let m = (minute % MINUTES_PER_DAY as u32) as u16;
+        let m = minute as u16;
         let until = |target: u16| -> u16 {
             let d = (target as i32 - m as i32).rem_euclid(MINUTES_PER_DAY as i32) as u16;
             if d == 0 {
@@ -1095,7 +1155,7 @@ impl DaySchedule {
                 d
             }
         };
-        let (start, end) = self.normalized();
+        let (start, end) = self.normalized()?;
         if self.is_active(m as u32) {
             Some((until(end), false))
         } else {
@@ -1106,7 +1166,7 @@ impl DaySchedule {
         if self.is_empty() {
             "Off".to_string()
         } else {
-            let (start, end) = self.normalized();
+            let (start, end) = self.normalized().unwrap_or((0, 0));
             format!("{}-{}", Self::fmt_hhmm(start), Self::fmt_hhmm(end))
         }
     }
@@ -1124,6 +1184,14 @@ pub struct ScheduleStatus {
 
 impl QuickState {
     pub fn schedule_status(&self, minute_of_day: u32) -> ScheduleStatus {
+        // Broken clock: no opinion, never a wrapped flip.
+        if minute_of_day >= MINUTES_PER_DAY as u32 {
+            return ScheduleStatus {
+                night_light: None,
+                dnd: None,
+                next_change_in_min: None,
+            };
+        }
         let night = self
             .night_schedule
             .filter(|s| !s.is_empty())
@@ -1294,7 +1362,7 @@ impl QuickState {
             role: AccessRole::Switch,
             label: "Mute".into(),
             value: if self.muted { "on" } else { "off" }.into(),
-            detail: format!("Volume stays at {} percent", self.volume),
+            detail: format!("Volume stays at {} percent", self.slider(Slider::Volume)),
             enabled: true,
             focusable: true,
         });
@@ -1651,9 +1719,10 @@ mod tests {
         assert!(empty.is_empty() && !empty.is_active(600));
         assert_eq!(empty.next_transition(600), None);
         assert_eq!(empty.label(), "Off");
-        // Out-of-range minutes normalize instead of panicking.
-        assert_eq!(DaySchedule::new(1440, 1500).start_min, 0);
-        assert!(night.is_active(1440 + 20 * 60));
+        // Out-of-range minutes are empty, never wrap-repaired
+        // (proof175).
+        assert!(DaySchedule::new(1440, 1500).is_empty());
+        assert!(!night.is_active(1440 + 20 * 60));
         // HH:MM parsing rejects hostile shapes.
         assert_eq!(DaySchedule::parse_hhmm("07:05"), Some(425));
         for bad in [
@@ -1767,7 +1836,7 @@ mod tests {
         assert!(sched.duration_min() <= MINUTES_PER_DAY);
         let _ = sched.is_active(0);
         let _ = sched.next_transition(0);
-        assert_eq!(sched.label(), DaySchedule::new(5000, 0).label());
+        assert_eq!(sched.label(), "Off");
         // Empty schedule is no opinion, not forced off.
         let mut state = QuickState::default();
         state.night_light = true;
@@ -1812,5 +1881,36 @@ mod tests {
         };
         assert!(b.label().starts_with("100%"), "{}", b.label());
         assert!(!b.is_low());
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    #[test]
+    fn proof175_schedule_out_of_range_never_wrap_repairs() {
+        // 1440/1500 wrapping to 00:00-01:00 minted an active
+        // schedule nobody set; out-of-range is empty/off.
+        let wrapped = DaySchedule::new(1440, 1500);
+        assert!(wrapped.is_empty());
+        assert_eq!(wrapped.label(), "Off");
+        assert!(!wrapped.is_active(30));
+        assert_eq!(wrapped.next_transition(30), None);
+        let hand = DaySchedule {
+            start_min: 5000,
+            end_min: 0,
+        };
+        assert!(hand.is_empty() && hand.label() == "Off" && !hand.is_active(0));
+        // A broken clock minute (>=1440) is no opinion, not a
+        // wrap into the day that flips night light/DND on.
+        let night = DaySchedule::new(19 * 60, 7 * 60);
+        assert!(!night.is_active(1440 + 20 * 60));
+        assert_eq!(night.next_transition(1440), None);
+        let mut s = QuickState::default();
+        s.night_schedule = Some(night);
+        assert_eq!(s.schedule_status(1440 + 20 * 60).night_light, None);
+        assert!(s.schedule_changes(1440 + 20 * 60).is_empty());
+        // In-range behaviour unchanged.
+        assert!(night.is_active(20 * 60) && night.label() == "19:00-07:00");
     }
 }

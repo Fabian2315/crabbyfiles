@@ -185,6 +185,17 @@ impl<'a> Parser<'a> {
     }
     fn number(&mut self) -> Result<u32, String> {
         let start = self.pos;
+        // Canonical decimal only: tmux never emits leading
+        // zeros, and alternate spellings smuggle geometry
+        // past stricter readers (proof 12).
+        if self.peek() == Some(b'0')
+            && self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|b| b.is_ascii_digit())
+        {
+            return Err(format!("non-canonical number at offset {start}"));
+        }
         let mut value: u32 = 0;
         while let Some(b) = self.peek() {
             if !b.is_ascii_digit() {
@@ -306,12 +317,19 @@ impl<'a> Parser<'a> {
 /// the string was truncated or hand-edited, and guessing at
 /// geometry is how panes overlap.
 pub fn parse_layout(text: &str) -> Result<Node, String> {
-    let text = text.trim();
+    // No trimming: surrounding whitespace is not a layout
+    // tmux emitted (proof 12).
+    let text = text;
     if text.len() > MAX_LAYOUT_BYTES {
         return Err(format!("layout string over {MAX_LAYOUT_BYTES} bytes"));
     }
     let body = match text.split_once(',') {
-        Some((head, rest)) if head.len() == 4 && head.chars().all(|c| c.is_ascii_hexdigit()) => {
+        Some((head, rest))
+            if head.len() == 4
+                && head
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) =>
+        {
             let claimed =
                 u16::from_str_radix(head, 16).map_err(|_| "bad layout checksum".to_string())?;
             let actual = layout_checksum(rest);
@@ -348,6 +366,49 @@ pub fn parse_layout(text: &str) -> Result<Node, String> {
 /// Children must tile their container exactly: same cross
 /// size, 1-cell borders, no gaps, no overlaps, in order.
 pub fn validate_tiling(node: &Node) -> Result<(), String> {
+    validate_tiling_at(node, 0)?;
+    // Parser invariants a forged tree bypasses: pane cap
+    // and unique ids (proof 14). Depth is already bounded
+    // by validate_tiling_at, so collecting ids is safe.
+    let mut ids = node.leaf_ids();
+    if ids.len() > MAX_PANES {
+        return Err(format!("more than {MAX_PANES} panes"));
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate pane id in layout".into());
+    }
+    Ok(())
+}
+
+fn validate_tiling_at(node: &Node, depth: usize) -> Result<(), String> {
+    // Forged trees bypass the parser's depth/children caps:
+    // refuse empty/single-child splits (which underflowed
+    // the cursor arithmetic) and unbounded nesting.
+    if depth > MAX_DEPTH {
+        return Err("layout nested too deeply".into());
+    }
+    // Every rect (leaf or container) is inside the
+    // parser's domain: non-zero, capped dimensions and
+    // origin (proof 14).
+    let rect = node.rect();
+    if rect.w == 0
+        || rect.h == 0
+        || rect.w > MAX_CELLS
+        || rect.h > MAX_CELLS
+        || rect.x > MAX_CELLS
+        || rect.y > MAX_CELLS
+    {
+        return Err("pane rect out of range".into());
+    }
+    if let Node::Split { children, .. } = node {
+        if children.len() < 2 {
+            return Err("split must have at least two children".into());
+        }
+        if children.len() > MAX_PANES {
+            return Err(format!("more than {MAX_PANES} panes"));
+        }
+    }
     if let Node::Split {
         dir,
         rect,
@@ -380,7 +441,7 @@ pub fn validate_tiling(node: &Node) -> Result<(), String> {
                     cursor = cr.bottom() + 1;
                 }
             }
-            validate_tiling(child)?;
+            validate_tiling_at(child, depth + 1)?;
         }
         let end = cursor - 1;
         let expected = match dir {
@@ -1070,7 +1131,10 @@ pub fn valid_name(name: &str) -> Result<(), String> {
     if name.starts_with('-') {
         return Err("name must not start with '-'".into());
     }
-    if name.chars().any(|c| c.is_control() || c == ':' || c == '.') {
+    if name
+        .chars()
+        .any(|c| c.is_control() || c == ':' || c == '.' || crate::proof3::is_spoof_format(c))
+    {
         return Err("name must not contain control characters, ':' or '.'".into());
     }
     Ok(())

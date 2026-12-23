@@ -20,6 +20,8 @@
 //! is linear-ish and char-boundary safe; nothing panics on
 //! truncated or adversarial input.
 
+use crate::leap17::valid_json_number;
+
 /// Most input one structured check will examine.
 pub const MAX_STRUCTURED_BYTES: usize = 1024 * 1024;
 /// Deepest JSON/XML nesting accepted before an error.
@@ -28,6 +30,11 @@ pub const MAX_STRUCTURED_DEPTH: usize = 128;
 pub const MAX_STRUCTURED_NODES: usize = 100_000;
 /// Most diagnostics one report returns.
 pub const MAX_DIAGNOSTICS: usize = 200;
+/// Most bytes one JSON render (pretty/minified) produces.
+/// Depth x breadth pretty-printing amplified ~100 KiB of
+/// input into tens of MB; renders past this are refused
+/// (format/minify) or explicitly marked truncated.
+pub const MAX_STRUCTURED_OUTPUT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructuredKind {
@@ -174,6 +181,11 @@ struct DiagSink<'a> {
     text: &'a str,
     out: Vec<Diagnostic>,
     truncated: bool,
+    /// (offset, line, col) of the last diagnostic: offsets
+    /// arrive mostly in increasing order, and recomputing
+    /// line/col from byte 0 per diagnostic made a report
+    /// with 200 diagnostics on a 1 MiB input scan 200 MiB.
+    line_col_cache: (usize, usize, usize),
 }
 
 impl<'a> DiagSink<'a> {
@@ -182,6 +194,7 @@ impl<'a> DiagSink<'a> {
             text,
             out: Vec::new(),
             truncated: false,
+            line_col_cache: (0, 0, 0),
         }
     }
     fn push(&mut self, kind: DiagKind, severity: Severity, offset: usize, msg: impl Into<String>) {
@@ -189,7 +202,38 @@ impl<'a> DiagSink<'a> {
             self.truncated = true;
             return;
         }
-        self.out.push(diag(self.text, kind, severity, offset, msg));
+        let offset = offset.min(self.text.len());
+        let (mut at, mut line, mut col) = self.line_col_cache;
+        if offset < at {
+            at = 0;
+            line = 0;
+            col = 0;
+        }
+        // Advance char by char from the cached position;
+        // `at`/`offset` may sit inside a scalar only if a
+        // caller passed such an offset, in which case we
+        // stop at the last boundary at or before it, as
+        // `line_col` did.
+        for (i, c) in self.text[at..].char_indices() {
+            if at + i >= offset {
+                break;
+            }
+            if c == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        self.line_col_cache = (offset, line, col);
+        self.out.push(Diagnostic {
+            kind,
+            severity,
+            message: msg.into(),
+            offset,
+            line,
+            col,
+        });
     }
     fn error(&mut self, kind: DiagKind, offset: usize, msg: impl Into<String>) {
         self.push(kind, Severity::Error, offset, msg);
@@ -206,7 +250,6 @@ impl<'a> DiagSink<'a> {
 /// A parsed JSON value. Numbers keep their source lexeme so
 /// rendering never loses precision or reformats `1e2`/`1.0`
 /// behind the user's back.
-#[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
@@ -214,6 +257,135 @@ pub enum JsonValue {
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
+}
+
+// Manual Clone/PartialEq/Debug: the derived impls recursed
+// once per nesting level, overflowing the stack on a forged
+// deep tree (Drop below was already iterative). Clone and
+// equality are exact and iterative; Debug keeps the derived
+// format but truncates past a depth cap.
+impl Clone for JsonValue {
+    fn clone(&self) -> JsonValue {
+        let mut stack: Vec<(&JsonValue, bool)> = vec![(self, false)];
+        let mut done: Vec<JsonValue> = Vec::new();
+        while let Some((value, visited)) = stack.pop() {
+            match value {
+                JsonValue::Null => done.push(JsonValue::Null),
+                JsonValue::Bool(b) => done.push(JsonValue::Bool(*b)),
+                JsonValue::Number(n) => done.push(JsonValue::Number(n.clone())),
+                JsonValue::String(s) => done.push(JsonValue::String(s.clone())),
+                JsonValue::Array(items) => {
+                    if visited {
+                        let children = done.split_off(done.len() - items.len());
+                        done.push(JsonValue::Array(children));
+                    } else {
+                        stack.push((value, true));
+                        for item in items.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+                JsonValue::Object(entries) => {
+                    if visited {
+                        let values = done.split_off(done.len() - entries.len());
+                        let cloned = entries.iter().map(|(k, _)| k.clone()).zip(values).collect();
+                        done.push(JsonValue::Object(cloned));
+                    } else {
+                        stack.push((value, true));
+                        for (_, item) in entries.iter().rev() {
+                            stack.push((item, false));
+                        }
+                    }
+                }
+            }
+        }
+        done.pop().unwrap_or(JsonValue::Null)
+    }
+}
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &JsonValue) -> bool {
+        let mut stack: Vec<(&JsonValue, &JsonValue)> = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (JsonValue::Null, JsonValue::Null) => {}
+                (JsonValue::Bool(x), JsonValue::Bool(y)) if x == y => {}
+                (JsonValue::Number(x), JsonValue::Number(y)) if x == y => {}
+                (JsonValue::String(x), JsonValue::String(y)) if x == y => {}
+                (JsonValue::Array(xs), JsonValue::Array(ys)) if xs.len() == ys.len() => {
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (JsonValue::Object(xs), JsonValue::Object(ys)) if xs.len() == ys.len() => {
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        stack.push((vx, vy));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl std::fmt::Debug for JsonValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth
+        });
+        let _guard = Guard;
+        if depth >= 64 {
+            return f.write_str("…");
+        }
+        match self {
+            JsonValue::Null => f.write_str("Null"),
+            JsonValue::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            JsonValue::Number(n) => f.debug_tuple("Number").field(n).finish(),
+            JsonValue::String(s) => f.debug_tuple("String").field(s).finish(),
+            JsonValue::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            JsonValue::Object(entries) => f.debug_tuple("Object").field(entries).finish(),
+        }
+    }
+}
+
+impl Drop for JsonValue {
+    /// Drain children iteratively: the derived drop recursed
+    /// once per nesting level, overflowing the stack on a
+    /// manually built deep tree (the parser caps its own).
+    fn drop(&mut self) {
+        let mut stack: Vec<JsonValue> = Vec::new();
+        match self {
+            JsonValue::Array(items) => stack.append(items),
+            JsonValue::Object(entries) => {
+                stack.extend(entries.drain(..).map(|(_, v)| v));
+            }
+            _ => {}
+        }
+        while let Some(mut child) = stack.pop() {
+            match &mut child {
+                JsonValue::Array(items) => stack.append(items),
+                JsonValue::Object(entries) => {
+                    stack.extend(entries.drain(..).map(|(_, v)| v));
+                }
+                _ => {}
+            }
+            // `child` now holds no nested values; its own
+            // drop is shallow.
+        }
+    }
 }
 
 impl JsonValue {
@@ -246,10 +418,14 @@ impl JsonValue {
         }
     }
 
-    /// Numeric value if the lexeme parses as a finite f64.
+    /// Numeric value if the lexeme is a JSON number with a
+    /// finite f64 view. A forged lexeme (`+1`, `01`, `NaN`)
+    /// is not a number just because Rust's parser is lax.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            JsonValue::Number(n) => n.parse::<f64>().ok().filter(|v| v.is_finite()),
+            JsonValue::Number(n) if valid_json_number(n) => {
+                n.parse::<f64>().ok().filter(|v| v.is_finite())
+            }
             _ => None,
         }
     }
@@ -271,45 +447,57 @@ impl JsonValue {
 
     /// Nesting depth: scalars are 0, `[]` is 1, `[[]]` is 2.
     pub fn depth(&self) -> usize {
-        match self {
-            JsonValue::Array(items) => 1 + items.iter().map(|v| v.depth()).max().unwrap_or(0),
-            JsonValue::Object(entries) => {
-                1 + entries.iter().map(|(_, v)| v.depth()).max().unwrap_or(0)
+        // Iterative: the parser caps nesting, but JsonValue
+        // is a public enum a host can build arbitrarily deep;
+        // recursion here (and in sort/write/drop below) was
+        // a stack-overflow on such a tree.
+        let mut max = 0usize;
+        let mut stack: Vec<(&JsonValue, usize)> = vec![(self, 0)];
+        while let Some((v, d)) = stack.pop() {
+            match v {
+                JsonValue::Array(items) => {
+                    max = max.max(d + 1);
+                    stack.extend(items.iter().map(|item| (item, d + 1)));
+                }
+                JsonValue::Object(entries) => {
+                    max = max.max(d + 1);
+                    stack.extend(entries.iter().map(|(_, item)| (item, d + 1)));
+                }
+                _ => {}
             }
-            _ => 0,
         }
+        max
     }
 
     /// Paths of duplicate object keys, e.g. `$.a.b` (key
     /// repeated) — capped, deterministic order.
     pub fn duplicate_key_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
-        collect_dupes(self, "$".to_string(), &mut out);
+        collect_dupes(self, &mut out);
         out
     }
 
     /// Recursively sort object keys (stable for duplicates).
     pub fn sort_keys(&mut self) {
-        match self {
-            JsonValue::Array(items) => {
-                for v in items {
-                    v.sort_keys();
+        let mut stack: Vec<&mut JsonValue> = vec![self];
+        while let Some(v) = stack.pop() {
+            match v {
+                JsonValue::Array(items) => stack.extend(items.iter_mut()),
+                JsonValue::Object(entries) => {
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    stack.extend(entries.iter_mut().map(|(_, item)| item));
                 }
+                _ => {}
             }
-            JsonValue::Object(entries) => {
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-                for (_, v) in entries {
-                    v.sort_keys();
-                }
-            }
-            _ => {}
         }
     }
 
     /// Render minified (no insignificant whitespace).
     pub fn to_minified(&self) -> String {
         let mut out = String::new();
-        self.write(&mut out, None, 0);
+        if !self.write(&mut out, None) {
+            out.push_str("\n\u{2026}[truncated: render over output cap]");
+        }
         out
     }
 
@@ -317,92 +505,182 @@ impl JsonValue {
     /// (clamped 1..=8). Empty containers stay `[]`/`{}`.
     pub fn to_pretty(&self, indent: usize) -> String {
         let mut out = String::new();
-        self.write(&mut out, Some(indent.clamp(1, 8)), 0);
+        if !self.write(&mut out, Some(indent.clamp(1, 8))) {
+            out.push_str("\n\u{2026}[truncated: render over output cap]");
+        }
         out
     }
 
-    fn write(&self, out: &mut String, indent: Option<usize>, level: usize) {
-        match self {
-            JsonValue::Null => out.push_str("null"),
-            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Number(n) => out.push_str(n),
-            JsonValue::String(s) => write_json_string(out, s),
-            JsonValue::Array(items) => {
-                if items.is_empty() {
-                    out.push_str("[]");
-                    return;
-                }
-                out.push('[');
-                for (i, v) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Some(ind) = indent {
-                        out.push('\n');
-                        out.push_str(&" ".repeat(ind * (level + 1)));
-                    }
-                    v.write(out, indent, level + 1);
-                }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    out.push_str(&" ".repeat(ind * level));
-                }
-                out.push(']');
+    /// Render into `out`; false when the output cap stopped
+    /// the render (partial output, never silently complete).
+    fn write(&self, out: &mut String, indent: Option<usize>) -> bool {
+        // Explicit stack of work items; recursion depth was
+        // the tree depth (see `depth`).
+        enum Work<'a> {
+            Value(&'a JsonValue, usize),
+            Close(char, usize),
+            Comma,
+            Key(&'a str),
+        }
+        let mut stack: Vec<Work> = vec![Work::Value(self, 0)];
+        while let Some(work) = stack.pop() {
+            if out.len() > MAX_STRUCTURED_OUTPUT {
+                return false;
             }
-            JsonValue::Object(entries) => {
-                if entries.is_empty() {
-                    out.push_str("{}");
-                    return;
-                }
-                out.push('{');
-                for (i, (k, v)) in entries.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Some(ind) = indent {
-                        out.push('\n');
-                        out.push_str(&" ".repeat(ind * (level + 1)));
+            match work {
+                Work::Comma => out.push(','),
+                Work::Key(k) => {
+                    if k.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                        return false;
                     }
                     write_json_string(out, k);
                     out.push(':');
                     if indent.is_some() {
                         out.push(' ');
                     }
-                    v.write(out, indent, level + 1);
                 }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    out.push_str(&" ".repeat(ind * level));
+                Work::Close(ch, level) => {
+                    if let Some(ind) = indent {
+                        let pad = ind.saturating_mul(level);
+                        if pad > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                            return false;
+                        }
+                        out.push('\n');
+                        out.extend(std::iter::repeat_n(' ', pad));
+                    }
+                    if ch != '\0' {
+                        out.push(ch);
+                    }
                 }
-                out.push('}');
+                Work::Value(v, level) => match v {
+                    JsonValue::Null => out.push_str("null"),
+                    JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                    JsonValue::Number(n) => {
+                        // Never render a forged lexeme verbatim
+                        // (proof9: `1,2` injected structure,
+                        // `NaN` emitted invalid JSON). An
+                        // invalid lexeme renders as null, the
+                        // same honesty rule as a truncated render
+                        // being marked.
+                        let rendered = if valid_json_number(n) {
+                            n.as_str()
+                        } else {
+                            "null"
+                        };
+                        if rendered.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                            return false;
+                        }
+                        out.push_str(rendered);
+                    }
+                    JsonValue::String(s) => {
+                        if s.len() > MAX_STRUCTURED_OUTPUT.saturating_sub(out.len()) {
+                            return false;
+                        }
+                        write_json_string(out, s);
+                    }
+                    JsonValue::Array(items) => {
+                        if items.is_empty() {
+                            out.push_str("[]");
+                            continue;
+                        }
+                        out.push('[');
+                        stack.push(Work::Close(']', level));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Value(item, level + 1));
+                            if indent.is_some() {
+                                // '\0' sentinel: newline+indent
+                                // prefix, no closing bracket.
+                                stack.push(Work::Close('\0', level + 1));
+                            }
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                    JsonValue::Object(entries) => {
+                        if entries.is_empty() {
+                            out.push_str("{}");
+                            continue;
+                        }
+                        out.push('{');
+                        stack.push(Work::Close('}', level));
+                        for (i, (k, item)) in entries.iter().enumerate().rev() {
+                            stack.push(Work::Value(item, level + 1));
+                            stack.push(Work::Key(k));
+                            if indent.is_some() {
+                                stack.push(Work::Close('\0', level + 1));
+                            }
+                            if i > 0 {
+                                stack.push(Work::Comma);
+                            }
+                        }
+                    }
+                },
             }
         }
+        out.len() <= MAX_STRUCTURED_OUTPUT
     }
 }
 
-fn collect_dupes(v: &JsonValue, path: String, out: &mut Vec<String>) {
-    if out.len() >= MAX_DIAGNOSTICS {
-        return;
+/// Returns the exact duplicate count; `out` holds at most
+/// MAX_DIAGNOSTICS paths (stats must not report the cap as
+/// the count).
+fn collect_dupes(root: &JsonValue, out: &mut Vec<String>) -> usize {
+    let mut total = 0usize;
+    // Iterative with a segment stack: formatting a fresh
+    // path String per node copied long keys once per
+    // descendant (quadratic under a long key), and the
+    // duplicate scan was a Vec::contains per key (quadratic
+    // in object size). Paths materialise only for dupes.
+    enum Work<'a> {
+        Visit(&'a JsonValue, Option<String>),
+        PopSegment,
     }
-    match v {
-        JsonValue::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                collect_dupes(item, format!("{path}[{i}]"), out);
+    let mut segments: Vec<String> = Vec::new();
+    let mut stack: Vec<Work> = vec![Work::Visit(root, None)];
+    while let Some(work) = stack.pop() {
+        match work {
+            Work::PopSegment => {
+                segments.pop();
             }
-        }
-        JsonValue::Object(entries) => {
-            let mut seen: Vec<&str> = Vec::new();
-            for (k, val) in entries {
-                if seen.contains(&k.as_str()) {
-                    out.push(format!("{path}.{k}"));
-                } else {
-                    seen.push(k.as_str());
+            Work::Visit(v, segment) => {
+                if let Some(segment) = segment {
+                    segments.push(segment);
+                    stack.push(Work::PopSegment);
                 }
-                collect_dupes(val, format!("{path}.{k}"), out);
+                match v {
+                    JsonValue::Array(items) => {
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Visit(item, Some(format!("[{i}]"))));
+                        }
+                    }
+                    JsonValue::Object(entries) => {
+                        let mut seen: std::collections::HashSet<&str> =
+                            std::collections::HashSet::new();
+                        for (k, _) in entries {
+                            if !seen.insert(k.as_str()) {
+                                total += 1;
+                                if out.len() < MAX_DIAGNOSTICS {
+                                    let mut path = String::from("$");
+                                    for seg in &segments {
+                                        path.push_str(seg);
+                                    }
+                                    path.push('.');
+                                    path.push_str(k);
+                                    out.push(path);
+                                }
+                            }
+                        }
+                        for (k, val) in entries.iter().rev() {
+                            stack.push(Work::Visit(val, Some(format!(".{k}"))));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        _ => {}
     }
+    total
 }
 
 fn write_json_string(out: &mut String, s: &str) {
@@ -784,8 +1062,8 @@ pub fn validate_json(text: &str) -> StructuredReport {
             stats.nodes = value.node_count();
             stats.max_depth = value.depth();
             stats.keys = count_keys(&value);
-            let dupes = value.duplicate_key_paths();
-            stats.duplicate_keys = dupes.len();
+            let mut dupes = Vec::new();
+            stats.duplicate_keys = collect_dupes(&value, &mut dupes);
             for path in dupes {
                 sink.warn(
                     DiagKind::DuplicateKey,
@@ -828,7 +1106,18 @@ pub fn format_json(text: &str, indent: usize, sort_keys: bool) -> Result<String,
     if sort_keys {
         value.sort_keys();
     }
-    Ok(value.to_pretty(indent))
+    let mut out = String::new();
+    if !value.write(&mut out, Some(indent.clamp(1, 8))) {
+        return Err(Diagnostic {
+            kind: DiagKind::TooLarge,
+            severity: Severity::Error,
+            message: format!("rendered JSON over {MAX_STRUCTURED_OUTPUT} byte output cap"),
+            offset: 0,
+            line: 0,
+            col: 0,
+        });
+    }
+    Ok(out)
 }
 
 /// Minify JSON (optionally sorting keys).
@@ -837,7 +1126,18 @@ pub fn minify_json(text: &str, sort_keys: bool) -> Result<String, Diagnostic> {
     if sort_keys {
         value.sort_keys();
     }
-    Ok(value.to_minified())
+    let mut out = String::new();
+    if !value.write(&mut out, None) {
+        return Err(Diagnostic {
+            kind: DiagKind::TooLarge,
+            severity: Severity::Error,
+            message: format!("rendered JSON over {MAX_STRUCTURED_OUTPUT} byte output cap"),
+            offset: 0,
+            line: 0,
+            col: 0,
+        });
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------
@@ -850,6 +1150,26 @@ fn xml_name_start(c: char) -> bool {
 
 fn xml_name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')
+}
+
+/// XML 1.0 Char production (bounded): tab/LF/CR, and
+/// everything from space up except the noncharacters
+/// U+FFFE/U+FFFF. Literal control characters in content,
+/// CDATA, comments, PIs or attribute values are invalid
+/// even though only numeric references were checked
+/// (proof14).
+fn xml_char_ok(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || ((c as u32) >= 0x20 && !matches!(c as u32, 0xFFFE | 0xFFFF))
+}
+
+fn check_xml_chars(sink: &mut DiagSink, chunk: &str, base: usize) {
+    if let Some((i, c)) = chunk.char_indices().find(|(_, c)| !xml_char_ok(*c)) {
+        sink.error(
+            DiagKind::Syntax,
+            base + i,
+            format!("character U+{:04X} is not valid in XML", c as u32),
+        );
+    }
 }
 
 /// Check XML well-formedness: matched tags, quoted unique
@@ -884,6 +1204,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 match text[pos + 4..].find("-->") {
                     Some(end) => {
                         let body = &text[pos + 4..pos + 4 + end];
+                        check_xml_chars(&mut sink, body, pos + 4);
                         if body.contains("--") {
                             sink.error(DiagKind::Syntax, pos, "'--' inside XML comment");
                         }
@@ -899,7 +1220,10 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "CDATA section outside root element");
                 }
                 match text[pos + 9..].find("]]>") {
-                    Some(end) => pos += 9 + end + 3,
+                    Some(end) => {
+                        check_xml_chars(&mut sink, &text[pos + 9..pos + 9 + end], pos + 9);
+                        pos += 9 + end + 3;
+                    }
                     None => {
                         sink.error(DiagKind::Syntax, pos, "unterminated CDATA section");
                         break;
@@ -907,7 +1231,38 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 }
             } else if text[pos..].starts_with("<?") {
                 match text[pos + 2..].find("?>") {
-                    Some(end) => pos += 2 + end + 2,
+                    Some(end) => {
+                        // The PI target must be a valid name;
+                        // targets beginning "xml" are reserved,
+                        // and the XML declaration is only legal
+                        // at offset 0 (proof14).
+                        let body = &text[pos + 2..pos + 2 + end];
+                        check_xml_chars(&mut sink, body, pos + 2);
+                        let (target, _) = read_xml_name(body, 0);
+                        let lower = target.to_ascii_lowercase();
+                        if target.is_empty() {
+                            sink.error(
+                                DiagKind::Syntax,
+                                pos,
+                                "processing instruction without a target",
+                            );
+                        } else if lower.starts_with("xml")
+                            && !(lower == "xml" && target == "xml" && pos == 0)
+                        {
+                            sink.error(
+                                DiagKind::Syntax,
+                                pos,
+                                "processing instruction target is reserved",
+                            );
+                        } else if body[target.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+                        {
+                            sink.error(DiagKind::Syntax, pos, "malformed processing instruction");
+                        }
+                        pos += 2 + end + 2;
+                    }
                     None => {
                         sink.error(DiagKind::Syntax, pos, "unterminated processing instruction");
                         break;
@@ -1003,13 +1358,15 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     }
                 }
                 // Attributes until '>' or '/>'.
-                let mut attrs: Vec<String> = Vec::new();
+                let mut attrs: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let mut self_closing = false;
                 let mut tag_closed = false;
                 loop {
+                    let ws_start = pos;
                     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
                         pos += 1;
                     }
+                    let had_ws = pos > ws_start;
                     if pos >= bytes.len() {
                         sink.error(DiagKind::Syntax, start, "unterminated tag");
                         break;
@@ -1026,11 +1383,23 @@ pub fn check_xml(text: &str) -> StructuredReport {
                         break;
                     }
                     let attr_start = pos;
+                    if !had_ws {
+                        // <a b="1"c="2"/> has no separation
+                        // between attributes (proof14).
+                        sink.error(
+                            DiagKind::Syntax,
+                            attr_start,
+                            "attribute without preceding whitespace",
+                        );
+                    }
                     let (attr, next) = read_xml_name(text, pos);
                     pos = next;
                     if attr.is_empty() {
                         sink.error(DiagKind::Syntax, pos, "malformed attribute");
-                        pos += 1;
+                        // Advance a whole char: one byte landed
+                        // inside a multibyte char and the next
+                        // slice panicked (proof13).
+                        pos += text[pos..].chars().next().map_or(1, |c| c.len_utf8());
                         continue;
                     }
                     if attrs.contains(&attr) {
@@ -1041,7 +1410,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                             format!("duplicate attribute '{attr}'"),
                         );
                     } else {
-                        attrs.push(attr);
+                        attrs.insert(attr);
                     }
                     stats.keys += 1;
                     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
@@ -1067,6 +1436,8 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     pos += 1;
                     let value_start = pos;
                     while pos < bytes.len() && bytes[pos] != quote {
+                        // Whole-char invalid-XML check is done
+                        // on the value slice after the loop.
                         if bytes[pos] == b'<' {
                             sink.error(DiagKind::Syntax, pos, "'<' in attribute value");
                         }
@@ -1083,6 +1454,7 @@ pub fn check_xml(text: &str) -> StructuredReport {
                         );
                         break;
                     }
+                    check_xml_chars(&mut sink, &text[value_start..pos], value_start);
                     pos += 1; // closing quote
                 }
                 if !tag_closed {
@@ -1107,9 +1479,12 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 if text[pos..].starts_with("]]>") {
                     sink.error(DiagKind::Syntax, pos, "']]>' in character data");
                 }
-                pos += 1;
+                // Whole chars only: bytewise stepping sliced
+                // inside multibyte character data (proof13).
+                pos += text[pos..].chars().next().map_or(1, |c| c.len_utf8());
             }
             let chunk = &text[start..pos];
+            check_xml_chars(&mut sink, chunk, start);
             if stack.is_empty() && !chunk.trim().is_empty() {
                 sink.error(
                     DiagKind::Syntax,
@@ -1156,24 +1531,34 @@ fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
 
 fn check_entity(text: &str, amp: usize, sink: &mut DiagSink) {
     let rest = &text[amp + 1..];
-    let Some(semi) = rest.find(';') else {
-        sink.error(DiagKind::Syntax, amp, "unterminated entity reference");
+    // Bounded window: scanning to EOF for ';' per '&' was
+    // quadratic on an entity flood, and anything past 12
+    // chars is already an error either way.
+    let window = &rest.as_bytes()[..rest.len().min(13)];
+    let Some(semi) = window.iter().position(|b| *b == b';') else {
+        sink.error(
+            DiagKind::Syntax,
+            amp,
+            "unterminated or over-long entity reference",
+        );
         return;
     };
-    if semi > 12 {
-        sink.error(DiagKind::Syntax, amp, "entity reference too long");
-        return;
-    }
     let body = &rest[..semi];
+    // Numeric references must name a valid XML character:
+    // &#0;, surrogates, and values past U+10FFFF are errors,
+    // not clean entities.
+    let valid_char = |n: u32| matches!(n, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
     let ok = matches!(body, "amp" | "lt" | "gt" | "quot" | "apos")
         || body
             .strip_prefix("#x")
-            .map(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
-            .unwrap_or(false)
+            .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .is_some_and(valid_char)
         || body
             .strip_prefix('#')
-            .map(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or(false);
+            .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|d| d.parse::<u32>().ok())
+            .is_some_and(valid_char);
     if !ok {
         sink.error(
             DiagKind::Syntax,
@@ -1210,16 +1595,17 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
         };
     }
     // Stack of (indent, is_sequence, keys seen at this level).
-    let mut levels: Vec<(usize, bool, Vec<String>)> = Vec::new();
-    let mut anchors: Vec<String> = Vec::new();
+    let mut levels: Vec<(usize, bool, std::collections::HashSet<String>)> = Vec::new();
+    let mut anchors: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Every indentation level opened so far in this
     // document, and the previous content line's indent:
     // dedenting to a level that was never opened is the
     // classic YAML structure error.
-    let mut seen_indents: Vec<usize> = Vec::new();
+    let mut seen_indents: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut prev_indent: Option<usize> = None;
     let mut offset = 0usize;
     let mut documents = 0usize;
+    let mut flow_depth: i64 = 0;
 
     for line in text.split('\n') {
         let line_start = offset;
@@ -1232,12 +1618,33 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
             documents += 1;
             levels.clear();
             seen_indents.clear();
+            // Anchors do not cross document boundaries: an
+            // alias in document 2 must not resolve against a
+            // document-1 anchor.
+            anchors.clear();
+            if flow_depth > 0 {
+                sink.error(
+                    DiagKind::FlowImbalance,
+                    line_start,
+                    "unclosed flow collection at document end",
+                );
+                flow_depth = 0;
+            }
             prev_indent = None;
             continue;
         }
         if trimmed == "..." {
             levels.clear();
             seen_indents.clear();
+            anchors.clear();
+            if flow_depth > 0 {
+                sink.error(
+                    DiagKind::FlowImbalance,
+                    line_start,
+                    "unclosed flow collection at document end",
+                );
+                flow_depth = 0;
+            }
             prev_indent = None;
             continue;
         }
@@ -1263,7 +1670,7 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
             }
         }
         if !seen_indents.contains(&indent) {
-            seen_indents.push(indent);
+            seen_indents.insert(indent);
         }
         prev_indent = Some(indent);
         let content = &line[indent_bytes..];
@@ -1280,7 +1687,7 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
         match levels.last() {
             Some(&(lvl, _, _)) if lvl == indent => {}
             Some(&(lvl, _, _)) if indent > lvl => {
-                levels.push((indent, is_seq, Vec::new()));
+                levels.push((indent, is_seq, std::collections::HashSet::new()));
             }
             None => {
                 if indent > 0 && documents == 0 && stats.nodes == 1 {
@@ -1290,13 +1697,13 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
                         "first content line is indented",
                     );
                 }
-                levels.push((indent, is_seq, Vec::new()));
+                levels.push((indent, is_seq, std::collections::HashSet::new()));
             }
             _ => {
                 // Dedent to a level never seen (already
                 // reported above); open it so later lines
                 // have a level to attach to.
-                levels.push((indent, is_seq, Vec::new()));
+                levels.push((indent, is_seq, std::collections::HashSet::new()));
             }
         }
         stats.max_depth = stats.max_depth.max(levels.len());
@@ -1338,7 +1745,7 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
                         format!("duplicate mapping key '{key}'"),
                     );
                 } else {
-                    keys.push(key);
+                    keys.insert(key);
                 }
             }
         }
@@ -1348,7 +1755,19 @@ pub fn audit_yaml(text: &str) -> StructuredReport {
         // Flow balance on this line (multi-line flow is
         // legal YAML; only flag a net negative or a large
         // unclosed count at end via the running total).
-        check_yaml_flow(content, line_start + indent_bytes, &mut sink);
+        check_yaml_flow(
+            content,
+            line_start + indent_bytes,
+            &mut flow_depth,
+            &mut sink,
+        );
+    }
+    if flow_depth > 0 {
+        sink.error(
+            DiagKind::FlowImbalance,
+            text.len(),
+            "unclosed flow collection at end of input",
+        );
     }
     StructuredReport {
         kind: StructuredKind::Yaml,
@@ -1397,7 +1816,12 @@ fn split_yaml_key(body: &str) -> Option<(String, &str)> {
     Some((key.to_string(), &body[colon + 1..]))
 }
 
-fn scan_yaml_anchors(content: &str, base: usize, anchors: &mut Vec<String>, sink: &mut DiagSink) {
+fn scan_yaml_anchors(
+    content: &str,
+    base: usize,
+    anchors: &mut std::collections::HashSet<String>,
+    sink: &mut DiagSink,
+) {
     let mut chars = content.char_indices().peekable();
     let mut in_single = false;
     let mut in_double = false;
@@ -1427,7 +1851,7 @@ fn scan_yaml_anchors(content: &str, base: usize, anchors: &mut Vec<String>, sink
                 }
                 if c == '&' {
                     if !anchors.contains(&name) && anchors.len() < MAX_STRUCTURED_NODES {
-                        anchors.push(name);
+                        anchors.insert(name);
                     }
                 } else if !anchors.contains(&name) {
                     sink.error(
@@ -1442,8 +1866,10 @@ fn scan_yaml_anchors(content: &str, base: usize, anchors: &mut Vec<String>, sink
     }
 }
 
-fn check_yaml_flow(content: &str, base: usize, sink: &mut DiagSink) {
-    let mut depth = 0i64;
+fn check_yaml_flow(content: &str, base: usize, depth: &mut i64, sink: &mut DiagSink) {
+    // Running depth across lines: multi-line flow is legal,
+    // but a collection still open at end of input (or at a
+    // document boundary) is an error, not a clean audit.
     let mut in_single = false;
     let mut in_double = false;
     for (i, c) in content.char_indices() {
@@ -1451,15 +1877,16 @@ fn check_yaml_flow(content: &str, base: usize, sink: &mut DiagSink) {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double => break,
-            '[' | '{' if !in_single && !in_double => depth += 1,
+            '[' | '{' if !in_single && !in_double => *depth += 1,
             ']' | '}' if !in_single && !in_double => {
-                depth -= 1;
-                if depth < 0 {
+                *depth -= 1;
+                if *depth < 0 {
                     sink.error(
                         DiagKind::FlowImbalance,
                         base + i,
-                        "flow collection closes more than it opens on this line",
+                        "flow collection closes more than it opens",
                     );
+                    *depth = 0;
                     return;
                 }
             }
@@ -1669,5 +2096,114 @@ mod tests {
         );
         assert_eq!(StructuredKind::from_name("toml"), None);
         assert!(check_structured("[1]", StructuredKind::Json).valid);
+    }
+    #[test]
+    fn proof7_json_value_forged_depth_clone_eq_debug() {
+        // Drop was iterative but derived Clone/PartialEq/Debug
+        // still recursed per nesting level on a forged tree.
+        let mut v = JsonValue::Null;
+        for _ in 0..50_000 {
+            v = JsonValue::Array(vec![v]);
+        }
+        let cloned = v.clone();
+        assert!(cloned == v);
+        assert_eq!(cloned.depth(), 50_000);
+        assert!(format!("{v:?}").len() < 100_000);
+        drop(cloned);
+        drop(v);
+    }
+    #[test]
+    fn proof7_xml_entity_flood_linear() {
+        // check_entity scanned to EOF for ';' per '&' before
+        // the length check: quadratic on an entity flood.
+        let mut text = String::from("<r>");
+        text.push_str(&"&".repeat(900_000));
+        text.push_str(";</r>");
+        let report = check_xml(&text);
+        assert!(!report.valid);
+    }
+    #[test]
+    fn proof7b_pretty_amplification_and_dup_floods() {
+        // Depth x breadth pretty-print amplification must error,
+        // not materialise tens of MB from ~100 KiB of input.
+        let mut text = "[".repeat(100);
+        text.push_str(&format!("[{}]", "1,".repeat(20_000).trim_end_matches(',')));
+        text.push_str(&"]".repeat(100));
+        assert!(format_json(&text, 8, false).is_err());
+        assert!(format_json("[1,2]", 2, false).is_ok());
+        // Duplicate-attribute / duplicate-key floods stay linear.
+        let mut xml = String::from("<r");
+        for i in 0..30_000 {
+            xml.push_str(&format!(" a{i:05}=\"1\""));
+        }
+        xml.push_str("/>");
+        let report = check_xml(&xml);
+        assert!(report.stats.nodes > 0);
+        let mut yaml = String::new();
+        for i in 0..30_000 {
+            yaml.push_str(&format!("k{i:05}: 1\n"));
+        }
+        let report = check_structured(&yaml, StructuredKind::Yaml);
+        assert!(report.stats.nodes > 0);
+    }
+
+    #[test]
+    fn proof7b_yaml_flow_anchors_and_xml_entities() {
+        // Unclosed flow at EOF is not a clean audit.
+        assert!(!check_structured("a: [1, 2\n", StructuredKind::Yaml).valid);
+        assert!(check_structured("a: [1,\n 2]\n", StructuredKind::Yaml).valid);
+        // Anchors do not cross documents.
+        let two_docs = "a: &x 1\n---\nb: *x\n";
+        assert!(!check_structured(two_docs, StructuredKind::Yaml).valid);
+        // Numeric character references must be valid XML chars.
+        for bad in [
+            "<r>&#0;</r>",
+            "<r>&#xD800;</r>",
+            "<r>&#x110000;</r>",
+            "<r>&#x+41;</r>",
+        ] {
+            assert!(!check_xml(bad).valid, "{bad}");
+        }
+        assert!(check_xml("<r>&#65;&#x42;</r>").valid);
+    }
+    #[test]
+    fn proof9_forged_number_lexeme_never_renders_verbatim() {
+        for bad in ["NaN", "1,2", "", "+1", "01", "1e", "--1"] {
+            let v = JsonValue::Number(bad.into());
+            assert_eq!(v.to_minified(), "null", "{bad:?}");
+            assert_eq!(v.as_f64(), None, "{bad:?}");
+        }
+        let arr = JsonValue::Array(vec![JsonValue::Number("1,2".into())]);
+        assert_eq!(arr.to_minified(), "[null]");
+        assert_eq!(JsonValue::Number("-1.5e3".into()).to_minified(), "-1.5e3");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_xml_multibyte_malformed_no_panic() {
+        assert!(!check_xml("<a \u{1f600}=\"1\"/>").valid);
+        // Multibyte character data stepped bytewise into the char.
+        assert!(check_xml("<a>\u{1f600}</a>").valid);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_xml_invalid_markup_not_valid() {
+        for text in [
+            "<a b=\"1\"c=\"2\"/>",
+            "<??><a/>",
+            "<a>\u{1}</a>",
+            "<a><![CDATA[\u{2}]]></a>",
+            "text<?xml version=\"1.0\"?><a/>",
+        ] {
+            assert!(!check_xml(text).valid, "{text:?} claimed valid");
+        }
+        assert!(check_xml("<?xml version=\"1.0\"?><a b=\"1\" c=\"2\">ok</a>").valid);
     }
 }

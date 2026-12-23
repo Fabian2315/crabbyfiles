@@ -109,7 +109,11 @@ impl<'a> FramebufferConsole<'a> {
 
     pub fn clear(&mut self) {
         for y in 0..self.height {
-            let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
+            // Whole stride, not just the visible width: stride
+            // padding is framebuffer memory, and firmware
+            // pixels left there survive into any full-stride
+            // readback.
+            let row = &mut self.pixels[y * self.stride..y * self.stride + self.stride];
             row.fill(self.bg);
         }
         self.col = 0;
@@ -170,7 +174,7 @@ impl<'a> FramebufferConsole<'a> {
         let len = (self.height - shift) * self.stride;
         self.pixels.copy_within(src..src + len, 0);
         for y in (self.height - shift)..self.height {
-            let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
+            let row = &mut self.pixels[y * self.stride..y * self.stride + self.stride];
             row.fill(self.bg);
         }
     }
@@ -213,6 +217,16 @@ impl<'a> FramebufferConsole<'a> {
                     }
                 }
             }
+            // Backspace/DEL erase the previous cell; other C0
+            // controls (ESC, BEL, NUL, ...) are ignored rather
+            // than rendered as '?' glyphs that shift the line.
+            '\u{8}' | '\u{7f}' => {
+                if self.col > 0 {
+                    self.col -= 1;
+                    self.draw_char_at(' ', self.col, self.row);
+                }
+            }
+            c if c.is_control() => {}
             c => {
                 if self.cols() == 0 || self.rows() == 0 {
                     return;
@@ -643,5 +657,65 @@ mod proof3_tests {
             }
         }
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_control_chars_do_not_render_and_backspace_erases() {
+        // C0 controls other than \n \r \t rendered as '?'
+        // glyphs and advanced the cursor: an ESC sequence in
+        // boot-log text printed as garbage and shifted the
+        // line. Backspace must erase, not print '?'.
+        let mut buf = [0u32; 60 * 27];
+        let mut c = FramebufferConsole::new(&mut buf, 60, 27, 60, PixelFormat::Bgrx).unwrap();
+        c.write_str("AB");
+        assert_eq!((c.col, c.row), (2, 0));
+        c.write_str("\u{1b}[2J\u{7}\u{0}");
+        // '[' '2' 'J' are printable and render; ESC/BEL/NUL do not.
+        assert_eq!((c.col, c.row), (5, 0), "control chars advanced cursor");
+        c.write_char('\u{8}');
+        assert_eq!((c.col, c.row), (4, 0), "backspace did not move back");
+        // The erased cell (col 4, 'J') is background again.
+        let bg = c.bg;
+        drop(c);
+        assert_eq!(buf[4 * CELL_W], bg);
+        // Backspace at column 0 stays put; DEL erases too.
+        let mut buf = [0u32; 60 * 27];
+        let mut c = FramebufferConsole::new(&mut buf, 60, 27, 60, PixelFormat::Bgrx).unwrap();
+        c.write_char('\u{8}');
+        assert_eq!((c.col, c.row), (0, 0));
+        c.write_str("X\u{7f}");
+        assert_eq!((c.col, c.row), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_clear_and_scroll_erase_stride_padding() {
+        // Stride padding is framebuffer memory too: leaving
+        // firmware pixels there exposes whatever was on
+        // screen before boot to any full-stride readback.
+        let (width, height, stride) = (60usize, 27usize, 64usize);
+        let mut pixels = [0xDEAD_BEEFu32; 64 * 27];
+        {
+            let mut c =
+                FramebufferConsole::new(&mut pixels, width, height, stride, PixelFormat::Bgrx)
+                    .unwrap();
+            c.write_str("hello\n\n\n\n\nworld\n");
+        }
+        let bg = PixelFormat::Bgrx.pack(0x10, 0x14, 0x1A);
+        for y in 0..height {
+            assert!(
+                pixels[y * stride + width..y * stride + stride]
+                    .iter()
+                    .all(|&p| p == bg),
+                "row {y} padding not erased"
+            );
+        }
     }
 }

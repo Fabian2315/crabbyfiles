@@ -413,9 +413,13 @@ impl Parser {
                 _ => return Err(err("unsupported group syntax", start)),
             }
         }
+        // Inline (?i)/(?-i) directives are scoped to the
+        // enclosing group: restore on exit (proof 12).
+        let saved = self.insensitive;
         self.depth += 1;
         let inner = self.parse_alt();
         self.depth -= 1;
+        self.insensitive = saved;
         let inner = inner?;
         if !self.eat(')') {
             return Err(err("unterminated group, expected ')'", start));
@@ -626,6 +630,24 @@ enum Inst {
     Match,
 }
 
+/// True when `node` compiles to no instructions at all
+/// (empty group, concat/repeat of empties). Counted repeats
+/// of such a node must compile it once, not `min` times:
+/// the instruction cap never fires on zero-emission copies,
+/// so `(((?:){1000}){1000}){1000}` otherwise costs the
+/// *product* of the repeat counts (proof round 6).
+fn compiles_to_nothing(node: &Node) -> bool {
+    match node {
+        Node::Empty => true,
+        Node::Concat(nodes) => nodes.iter().all(compiles_to_nothing),
+        Node::Repeat { node, .. } => compiles_to_nothing(node),
+        // Alt emits split/jump even for empty branches, and
+        // Pred/Assert emit one instruction: the instruction
+        // cap bounds repeats of those.
+        Node::Alt(_) | Node::Pred(_) | Node::Assert(_) => false,
+    }
+}
+
 struct Compiler {
     prog: Vec<Inst>,
 }
@@ -687,6 +709,12 @@ impl Compiler {
                 max,
                 greedy,
             } => {
+                if compiles_to_nothing(node) {
+                    // Any number of copies of nothing is
+                    // nothing; compiling `min` copies is the
+                    // expansion blowup above.
+                    return Ok(());
+                }
                 for _ in 0..*min {
                     self.compile(node)?;
                 }
@@ -750,7 +778,9 @@ impl Regex {
     /// already resolved by the caller); `(?i)` / `(?-i)` inside
     /// the pattern override it from where they appear.
     pub fn new(pattern: &str, insensitive: bool) -> Result<Regex, RegexError> {
-        let chars: Vec<char> = pattern.chars().collect();
+        // Cap before collecting: an unbounded pattern must
+        // not allocate whole to discover it is overlong.
+        let chars: Vec<char> = pattern.chars().take(MAX_PATTERN_CHARS + 1).collect();
         if chars.len() > MAX_PATTERN_CHARS {
             return Err(err(
                 format!("pattern longer than {MAX_PATTERN_CHARS} characters"),
@@ -887,11 +917,41 @@ fn assert_holds(assert: Assert, line: &[char], pos: usize) -> bool {
 /// escapes like `\D`, whose case means something else), for the
 /// find bar's smart-case decision in regex mode.
 pub fn has_uppercase_literal(pattern: &str) -> bool {
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().take(MAX_PATTERN_CHARS + 1).peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                chars.next();
+                // Hex/unicode escapes are literals too:
+                // `\x41` is 'A' for smart-case purposes
+                // (proof 14). Class escapes (\D etc.) keep
+                // being skipped.
+                match chars.next() {
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        if let Ok(value) = u32::from_str_radix(&hex, 16) {
+                            if char::from_u32(value).is_some_and(|c| c.is_uppercase()) {
+                                return true;
+                            }
+                        }
+                    }
+                    Some('u') => {
+                        let value = if chars.peek() == Some(&'{') {
+                            chars.next();
+                            let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                            u32::from_str_radix(&hex, 16).ok()
+                        } else {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            u32::from_str_radix(&hex, 16).ok()
+                        };
+                        if value
+                            .and_then(char::from_u32)
+                            .is_some_and(|c| c.is_uppercase())
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
             }
             c if c.is_uppercase() => return true,
             _ => {}

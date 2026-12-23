@@ -18,80 +18,63 @@ pub struct Locale {
 
 impl Locale {
     pub fn parse(tag: &str) -> Locale {
-        // POSIX forms: en_US.UTF-8, de_DE@euro, sr_RS@latin, C, POSIX.
-        let tag = tag.trim();
-        let (tag, modifier) = match tag.split_once('@') {
-            Some((t, m)) => (t, Some(m.split('.').next().unwrap_or(""))),
-            None => (tag, None),
-        };
-        let tag = tag.split('.').next().unwrap_or("");
-        if tag.is_empty() || tag.eq_ignore_ascii_case("c") || tag.eq_ignore_ascii_case("posix") {
-            return Locale::english();
-        }
-        let mut parts = tag.split(['-', '_']).filter(|p| !p.is_empty());
-        let raw_language = parts.next().unwrap_or("en");
-        // Language subtag: 2-8 ASCII letters; anything else (digits,
-        // punctuation, a bare region) degrades to English rather
-        // than propagating a nonsense tag into catalogs.
-        let language = if (2..=8).contains(&raw_language.len())
-            && raw_language.chars().all(|c| c.is_ascii_alphabetic())
-        {
-            raw_language.to_ascii_lowercase()
-        } else {
-            "en".to_string()
-        };
-        let mut script = None;
-        let mut region = None;
-        for part in parts {
-            if part.len() == 4
-                && part.chars().all(|c| c.is_ascii_alphabetic())
-                && script.is_none()
-                && region.is_none()
-            {
-                let mut s = part.to_ascii_lowercase();
-                s[..1].make_ascii_uppercase();
-                script = Some(s);
-            } else if region.is_none()
-                && ((part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
-                    || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit())))
-            {
-                region = Some(part.to_ascii_uppercase());
-            }
-            // Variants/extensions (1901, u-ca-buddhist, x-private)
-            // are accepted and ignored: catalogs key on
-            // language/script/region only.
-            if part.eq_ignore_ascii_case("u") || part.eq_ignore_ascii_case("x") {
-                break;
-            }
-        }
-        if script.is_none() {
-            script = match modifier.map(|m| m.to_ascii_lowercase()).as_deref() {
-                Some("latin") => Some("Latn".to_string()),
-                Some("cyrillic") => Some("Cyrl".to_string()),
-                _ => None,
-            };
-        }
-        Locale {
-            language,
-            script,
-            region,
-        }
+        parse_locale(tag).unwrap_or_else(|| Locale {
+            language: "en".to_string(),
+            script: None,
+            region: None,
+        })
     }
 
     pub fn english() -> Locale {
         Locale::parse("en")
     }
 
+    /// Language subtag canonicalized for matching: public fields
+    /// may hold un-normalized values (`"DE"`, `"de-DE"`).
+    fn canonical_language(&self) -> String {
+        // Public fields may hold spoofed fragments; only a real
+        // 2..=8-letter language survives, else English.
+        let lang = primary_language(&self.language);
+        if (2..=8).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+            lang
+        } else {
+            "en".to_string()
+        }
+    }
+
+    fn canonical_script(&self) -> Option<String> {
+        // No padding repair: a padded script field is a spoofed
+        // fragment, not a script identity.
+        let s = self.script.as_ref()?;
+        if s.len() != 4 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let mut out = s.to_ascii_lowercase();
+        out[..1].make_ascii_uppercase();
+        Some(out)
+    }
+
+    fn canonical_region(&self) -> Option<String> {
+        let r = self.region.as_ref()?;
+        let ok = (r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit()));
+        ok.then(|| r.to_ascii_uppercase())
+    }
+
     /// Canonical tag, e.g. `zh-Hans-CN`.
     pub fn tag(&self) -> String {
-        let mut out = self.language.clone();
-        if let Some(s) = &self.script {
-            out.push('-');
-            out.push_str(s);
+        let mut out = self.canonical_language();
+        if let Some(s) = self.canonical_script() {
+            if !s.is_empty() {
+                out.push('-');
+                out.push_str(&s);
+            }
         }
-        if let Some(r) = &self.region {
-            out.push('-');
-            out.push_str(r);
+        if let Some(r) = self.canonical_region() {
+            if !r.is_empty() {
+                out.push('-');
+                out.push_str(&r);
+            }
         }
         out
     }
@@ -99,25 +82,27 @@ impl Locale {
     /// Fallback chain from most to least specific, always ending in `en`:
     /// `pt-BR -> [pt-BR, pt, en]`, `zh-Hans-CN -> [zh-Hans-CN, zh-Hans, zh, en]`.
     pub fn fallback_chain(&self) -> Vec<String> {
+        let language = self.canonical_language();
         let mut chain = vec![self.tag()];
-        if self.region.is_some() {
+        if self.canonical_region().is_some() {
             let mut l = self.clone();
             l.region = None;
             chain.push(l.tag());
         }
-        if self.script.is_some() {
-            chain.push(self.language.clone());
+        if self.canonical_script().is_some() {
+            chain.push(language.clone());
         }
-        if self.language != "en" {
+        if language != "en" {
             chain.push("en".to_string());
         }
+        chain.retain(|t| !t.is_empty());
         chain.dedup();
         chain
     }
 
     pub fn is_rtl(&self) -> bool {
         // Script wins over language: az-Arab is RTL, ar-Latn is not.
-        match self.script.as_deref() {
+        match self.canonical_script().as_deref() {
             Some("Arab" | "Hebr" | "Thaa" | "Syrc" | "Nkoo" | "Mand" | "Samr" | "Adlm") => true,
             Some("Latn" | "Cyrl" | "Grek" | "Armn" | "Geor") => false,
             _ => is_rtl_language(&self.language),
@@ -133,6 +118,191 @@ impl Locale {
     }
 }
 
+/// Primary language subtag, canonicalized: `"fr-FR"`, `"FR"` and
+/// `"fr_FR.UTF-8"` all name the same language rules.
+fn primary_language(language: &str) -> String {
+    language
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .split(['-', '_', '.', '@'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Strict locale parse: `None` for empty/invalid/conflicting tags.
+/// [`Locale::parse`] degrades those wholly to English (retaining a
+/// script/region fragment of a nonsense tag, or letting the first
+/// of two conflicting scripts/regions win, fabricates a locale the
+/// input never named); catalog writes use this directly so an
+/// invalid locale cannot pollute the English catalog. POSIX
+/// `C`/`POSIX` are valid and name English.
+fn parse_locale(tag: &str) -> Option<Locale> {
+    // POSIX forms: en_US.UTF-8, de_DE@euro, sr_RS@latin, C, POSIX.
+    // ASCII padding only: Unicode whitespace is not tag padding.
+    let tag = tag.trim_matches(|c: char| c.is_ascii_whitespace());
+    if tag.is_empty() {
+        return None;
+    }
+    let (tag, modifier) = match tag.split_once('@') {
+        Some((t, m)) => {
+            // One modifier only, a plain token: trailing junk
+            // after a dot is not silently discarded.
+            if m.is_empty()
+                || !m
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return None;
+            }
+            (t, Some(m))
+        }
+        None => (tag, None),
+    };
+    // Encoding suffix (en_US.UTF-8) must be a plain token too.
+    let tag = match tag.split_once('.') {
+        Some((t, encoding)) => {
+            if encoding.is_empty()
+                || !encoding
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            t
+        }
+        None => tag,
+    };
+    if tag.len() > 128 {
+        return None;
+    }
+    // BCP-47 '-' and POSIX '_' separators do not mix in one tag
+    // ("zh_Hans-CN" names no canonical locale).
+    if tag.contains('-') && tag.contains('_') {
+        return None;
+    }
+    if tag.eq_ignore_ascii_case("c") || tag.eq_ignore_ascii_case("posix") {
+        return Some(Locale {
+            language: "en".to_string(),
+            script: None,
+            region: None,
+        });
+    }
+    // No empty subtags: "de--DE" / "-de" / "de-" are malformed,
+    // not spellings of de-DE/de.
+    let parts: Vec<&str> = tag.split(['-', '_']).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let raw_language = parts[0];
+    // Language subtag: 2-8 ASCII letters; anything else (digits,
+    // punctuation, a bare region) is invalid as a whole.
+    if !(2..=8).contains(&raw_language.len())
+        || !raw_language.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let language = raw_language.to_ascii_lowercase();
+    let mut script: Option<String> = None;
+    let mut region: Option<String> = None;
+    let mut extlang_seen = false;
+    let mut variants: Vec<String> = Vec::new();
+    let mut extensions_seen: Vec<u8> = Vec::new();
+    let mut idx = 1;
+    while idx < parts.len() {
+        let part = parts[idx];
+        idx += 1;
+        let alpha = part.chars().all(|c| c.is_ascii_alphabetic());
+        let alnum = part.chars().all(|c| c.is_ascii_alphanumeric());
+        if part.len() == 1 && alnum {
+            // Extension/private-use singleton (u, x, a, ...):
+            // everything after it is extension data, never a
+            // script/region this parser may claim -- but it must
+            // still be well-formed: at least one 2..=8 alnum
+            // subtag, no duplicate singleton.
+            let singleton = part.as_bytes()[0].to_ascii_lowercase();
+            if extensions_seen.contains(&singleton) {
+                return None;
+            }
+            extensions_seen.push(singleton);
+            let mut subtags = 0;
+            while idx < parts.len() && parts[idx].len() != 1 {
+                let sub = parts[idx];
+                if !(2..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return None;
+                }
+                subtags += 1;
+                idx += 1;
+            }
+            if subtags == 0 {
+                return None;
+            }
+            // Re-enter the loop at the next singleton, if any;
+            // extension data after private-use (x) ends the tag.
+            if singleton == b'x' {
+                if idx < parts.len() {
+                    return None;
+                }
+                break;
+            }
+            continue;
+        } else if part.len() == 4 && alpha {
+            // Script: exactly one, before region/variants.
+            if script.is_some() || region.is_some() || !variants.is_empty() {
+                return None;
+            }
+            let mut s = part.to_ascii_lowercase();
+            s[..1].make_ascii_uppercase();
+            script = Some(s);
+        } else if (part.len() == 2 && alpha)
+            || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            // Region: exactly one, before variants.
+            if region.is_some() || !variants.is_empty() {
+                return None;
+            }
+            region = Some(part.to_ascii_uppercase());
+        } else if part.len() == 3 && alpha {
+            // Extlang: at most one, before script/region/variants.
+            if extlang_seen || script.is_some() || region.is_some() || !variants.is_empty() {
+                return None;
+            }
+            extlang_seen = true;
+        } else if alnum
+            && ((5..=8).contains(&part.len())
+                || (part.len() == 4 && part.as_bytes()[0].is_ascii_digit()))
+        {
+            // Variant (1901, posix, ...): accepted and ignored,
+            // but a duplicate variant is a conflicting tag.
+            let variant = part.to_ascii_lowercase();
+            if variants.contains(&variant) {
+                return None;
+            }
+            variants.push(variant);
+        } else {
+            return None;
+        }
+    }
+    // A POSIX script modifier must agree with an explicit script.
+    let modifier_script = match modifier.map(|m| m.to_ascii_lowercase()).as_deref() {
+        Some("latin") => Some("Latn"),
+        Some("cyrillic") => Some("Cyrl"),
+        _ => None,
+    };
+    if let Some(modifier_script) = modifier_script {
+        match &script {
+            Some(explicit) if explicit != modifier_script => return None,
+            Some(_) => {}
+            None => script = Some(modifier_script.to_string()),
+        }
+    }
+    Some(Locale {
+        language,
+        script,
+        region,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Ltr,
@@ -142,7 +312,7 @@ pub enum Direction {
 /// Languages written right-to-left (ISO 639 primary subtags).
 pub fn is_rtl_language(language: &str) -> bool {
     matches!(
-        language,
+        primary_language(language).as_str(),
         "ar" | "arc"
             | "ckb"
             | "dv"
@@ -213,7 +383,7 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
     let is_int = n.fract() == 0.0;
     let mod10 = (n % 10.0) as i64;
     let mod100 = (n % 100.0) as i64;
-    match language {
+    match primary_language(language).as_str() {
         // No-plural languages: always other.
         "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" | "lo" | "km" | "my" | "bo" | "dz"
         | "jv" | "su" | "yo" | "ig" => Other,
@@ -424,8 +594,18 @@ impl MessageCatalog {
     }
 
     pub fn add(&mut self, locale: &str, key: &str, template: &str) {
+        // An invalid locale must not write into the English
+        // catalog (Locale::parse's degradation), and an
+        // empty/whitespace/invisible key can never be addressed
+        // distinctly from a missing message.
+        let Some(locale) = parse_locale(locale) else {
+            return;
+        };
+        if !valid_message_key(key) {
+            return;
+        }
         self.messages
-            .entry(Locale::parse(locale).tag())
+            .entry(locale.tag())
             .or_default()
             .insert(key.to_string(), template.to_string());
     }
@@ -438,7 +618,9 @@ impl MessageCatalog {
         category: PluralCategory,
         template: &str,
     ) {
-        self.add(locale, &format!("{key}.{}", category.as_str()), template);
+        if valid_message_key(key) {
+            self.add(locale, &format!("{key}.{}", category.as_str()), template);
+        }
     }
 
     fn lookup(&self, locale: &Locale, key: &str) -> Option<&str> {
@@ -494,17 +676,23 @@ impl MessageCatalog {
     }
     /// Message keys for one exact locale tag, sorted.
     pub fn keys(&self, locale: &str) -> Vec<String> {
+        let Some(locale) = parse_locale(locale) else {
+            return Vec::new();
+        };
         let mut keys: Vec<String> = self
             .messages
-            .get(&Locale::parse(locale).tag())
+            .get(&locale.tag())
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
         keys.sort();
         keys
     }
     pub fn remove(&mut self, locale: &str, key: &str) -> bool {
+        let Some(locale) = parse_locale(locale) else {
+            return false;
+        };
         self.messages
-            .get_mut(&Locale::parse(locale).tag())
+            .get_mut(&locale.tag())
             .map_or(false, |m| m.remove(key).is_some())
     }
     pub fn locales(&self) -> Vec<String> {
@@ -514,8 +702,50 @@ impl MessageCatalog {
     }
 }
 
+fn is_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+        )
+}
+
+fn valid_message_key(key: &str) -> bool {
+    // No control/format characters anywhere in the key: a
+    // trailing zero-width char is a second, visually identical
+    // identity for the same message.
+    !key.is_empty()
+        && key.len() <= 256
+        && key.trim() == key
+        && key.chars().any(|c| !c.is_whitespace())
+        && !key.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
 fn render_template(template: &str, args: &[(&str, &str)]) -> String {
-    let mut out = String::with_capacity(template.len());
+    // Bounded expansion: a template repeating one placeholder
+    // over a huge argument must not allocate without limit.
+    const MAX_RENDERED: usize = 64 * 1024;
+    let mut out = String::with_capacity(template.len().min(MAX_RENDERED));
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -561,6 +791,17 @@ fn render_template(template: &str, args: &[(&str, &str)]) -> String {
             }
             _ => out.push(c),
         }
+        if out.len() > MAX_RENDERED {
+            break;
+        }
+    }
+    if out.len() > MAX_RENDERED {
+        let mut cut = MAX_RENDERED;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(" [truncated]");
     }
     out
 }
@@ -600,7 +841,7 @@ fn number_style(locale: &Locale) -> NumberStyle {
         grouping,
         digits,
     };
-    match locale.language.as_str() {
+    match locale.canonical_language().as_str() {
         "de" | "es" | "it" | "nl" | "pt" | "da" | "id" | "tr" | "vi" | "el" | "hr" | "sr"
         | "bs" | "sl" | "ro" | "lt" => style(".", ",", Western, Latin),
         "fr" => style("\u{202f}", ",", Western, Latin),
@@ -704,7 +945,19 @@ pub fn format_integer(locale: &Locale, value: i64) -> String {
 
 /// Percentage: `format_percent(en, 0.1234, 1)` = "12.3%".
 pub fn format_percent(locale: &Locale, fraction: f64, decimals: usize) -> String {
-    format!("{}%", format_number(locale, fraction * 100.0, decimals))
+    let scaled = fraction * 100.0;
+    if fraction.is_finite() && !scaled.is_finite() {
+        // A finite fraction near f64::MAX must not render as
+        // infinity percent; scientific notation stays honest.
+        let decimals = decimals.min(100);
+        let rendered = format!("{:.*e}", decimals, fraction);
+        if let Some((mantissa, exponent)) = rendered.split_once('e') {
+            if let Ok(exponent) = exponent.parse::<i32>() {
+                return format!("{mantissa}e{}%", exponent + 2);
+            }
+        }
+    }
+    format!("{}%", format_number(locale, scaled, decimals))
 }
 
 /// Byte-size style compact count: 1234 -> "1.2K", 5_600_000 -> "5.6M"
@@ -714,8 +967,23 @@ pub fn format_compact(locale: &Locale, value: f64) -> String {
         return format_number(locale, value, 0);
     }
     let abs = value.abs();
-    const UNITS: [(f64, &str); 4] = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")];
-    let Some(mut idx) = UNITS.iter().position(|(unit, _)| abs >= *unit) else {
+    const UNITS: [(f64, &str); 8] = [
+        (1e24, "Y"),
+        (1e21, "Z"),
+        (1e18, "E"),
+        (1e15, "P"),
+        (1e12, "T"),
+        (1e9, "B"),
+        (1e6, "M"),
+        (1e3, "K"),
+    ];
+    // 999.9 rounds to "1,000" at zero decimals: promote it to
+    // the K unit ("1.0K") like the in-loop promotion below.
+    let Some(mut idx) = UNITS
+        .iter()
+        .position(|(unit, _)| abs >= *unit)
+        .or_else(|| (abs.round() >= 1000.0).then_some(UNITS.len() - 1))
+    else {
         return format_number(locale, value, 0);
     };
     loop {
@@ -830,24 +1098,56 @@ impl Date {
         };
         (self.days_since(jan1) + 1).clamp(1, 366) as u32
     }
+    /// (year, month, day) with public-field garbage clamped into
+    /// range, as `to_epoch_days` already does: formatting must
+    /// never render a false-ready "2026-13-99".
+    fn clamped_ymd(&self) -> (i32, u32, u32) {
+        let month = self.month.clamp(1, 12);
+        let day = self.day.clamp(1, Self::days_in_month(self.year, month));
+        (self.year, month, day)
+    }
     /// `2026-12-13` (ISO 8601 calendar date).
     pub fn to_iso(&self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        let (year, month, day) = self.clamped_ymd();
+        // Sign outside the zero padding: -44 is "-0044", not
+        // the "-044" that {:04} on a negative value produces.
+        if year < 0 {
+            format!("-{:04}-{month:02}-{day:02}", year.unsigned_abs())
+        } else {
+            format!("{year:04}-{month:02}-{day:02}")
+        }
     }
+    /// Strict inverse of [`Date::to_iso`]: exactly the canonical
+    /// spelling it emits (4+-digit year, 2-digit month/day, no
+    /// sign/whitespace/leading-zero variants), so a stored date
+    /// string has one identity. Every `to_iso` output, including
+    /// `i32::MIN` years, round-trips.
     pub fn from_iso(s: &str) -> Option<Date> {
-        let s = s.trim();
-        let (sign, s) = match s.strip_prefix('-') {
-            Some(rest) => (-1i32, rest),
-            None => (1, s.strip_prefix('+').unwrap_or(s)),
+        let (negative, s) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
         };
         let mut parts = s.split('-');
-        let year: i32 = sign.checked_mul(parts.next()?.parse().ok()?)?;
-        let month: u32 = parts.next()?.parse().ok()?;
-        let day: u32 = parts.next()?.parse().ok()?;
-        if parts.next().is_some() {
+        let year_part = parts.next()?;
+        let month_part = parts.next()?;
+        let day_part = parts.next()?;
+        if parts.next().is_some()
+            || year_part.len() < 4
+            || !year_part.bytes().all(|b| b.is_ascii_digit())
+            || (year_part.len() > 4 && year_part.starts_with('0'))
+            || month_part.len() != 2
+            || !month_part.bytes().all(|b| b.is_ascii_digit())
+            || day_part.len() != 2
+            || !day_part.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
-        Date::new(year, month, day)
+        let magnitude: i64 = year_part.parse().ok()?;
+        if negative && magnitude == 0 {
+            return None; // "-0000" is not a canonical year
+        }
+        let year = i32::try_from(if negative { -magnitude } else { magnitude }).ok()?;
+        Date::new(year, month_part.parse().ok()?, day_part.parse().ok()?)
     }
     /// 0 = Sunday .. 6 = Saturday. Epoch day 0 (1970-01-01) was a
     /// Thursday; rem_euclid keeps pre-1970/negative years correct
@@ -1078,9 +1378,10 @@ const MONTHS_SHORT: &[(&str, [&str; 12])] = &[
 ];
 
 pub fn month_name_short(locale: &Locale, month: u32) -> &'static str {
+    let language = locale.canonical_language();
     let table = MONTHS_SHORT
         .iter()
-        .find(|(lang, _)| *lang == locale.language)
+        .find(|(lang, _)| *lang == language)
         .unwrap_or(&MONTHS_SHORT[0]);
     table.1[((month.max(1).min(12)) - 1) as usize]
 }
@@ -1163,9 +1464,10 @@ const WEEKDAYS_SHORT: &[(&str, [&str; 7])] = &[
 /// as [`Date::weekday`] returns), in the locale's language with
 /// English fallback.
 pub fn weekday_name_short(locale: &Locale, weekday: u32) -> &'static str {
+    let language = locale.canonical_language();
     let table = WEEKDAYS_SHORT
         .iter()
-        .find(|(lang, _)| *lang == locale.language)
+        .find(|(lang, _)| *lang == language)
         .unwrap_or(&WEEKDAYS_SHORT[0]);
     table.1[(weekday % 7) as usize]
 }
@@ -1175,9 +1477,11 @@ pub fn weekday_name_short(locale: &Locale, weekday: u32) -> &'static str {
 /// names while numbers/dates/plurals still localize where rules
 /// exist.
 pub fn has_date_names(language: &str) -> bool {
+    let language = primary_language(language);
     MONTHS_SHORT.iter().any(|(lang, _)| *lang == language)
 }
 pub fn has_weekday_names(language: &str) -> bool {
+    let language = primary_language(language);
     WEEKDAYS_SHORT.iter().any(|(lang, _)| *lang == language)
 }
 
@@ -1185,8 +1489,10 @@ pub fn has_weekday_names(language: &str) -> bool {
 /// en-US `12/13/2026`, most of Europe `13.12.2026` / `13/12/2026`,
 /// ja `2026/12/13`.
 pub fn format_date(locale: &Locale, date: Date) -> String {
-    let (y, m, d) = (date.year, date.month, date.day);
-    let out = match (locale.language.as_str(), locale.region.as_deref()) {
+    let (y, m, d) = date.clamped_ymd();
+    let language = locale.canonical_language();
+    let region = locale.canonical_region();
+    let out = match (language.as_str(), region.as_deref()) {
         ("en", Some("US")) | ("en", None) => format!("{m:02}/{d:02}/{y}"),
         ("ja" | "zh" | "ko" | "hu" | "lt", _) => format!("{y}/{m:02}/{d:02}"),
         ("sv" | "fi", _) => format!("{y}-{m:02}-{d:02}"),
@@ -1203,14 +1509,15 @@ pub fn format_date(locale: &Locale, date: Date) -> String {
 /// Long date with a month name: en-US `Dec 13, 2026`, de `13. Dez 2026`,
 /// ja `2026年12月13日`.
 pub fn format_date_long(locale: &Locale, date: Date) -> String {
-    let month = month_name_short(locale, date.month);
-    let out = match locale.language.as_str() {
-        "ja" => format!("{}年{}月{}日", date.year, date.month, date.day),
-        "zh" => format!("{}年{}月{}日", date.year, date.month, date.day),
-        "ko" => format!("{}년 {}월 {}일", date.year, date.month, date.day),
-        "en" => format!("{month} {}, {}", date.day, date.year),
-        "de" | "ru" | "uk" => format!("{}. {month} {}", date.day, date.year),
-        _ => format!("{} {month} {}", date.day, date.year),
+    let (year, month_num, day) = date.clamped_ymd();
+    let month = month_name_short(locale, month_num);
+    let out = match locale.canonical_language().as_str() {
+        "ja" => format!("{year}年{month_num}月{day}日"),
+        "zh" => format!("{year}年{month_num}月{day}日"),
+        "ko" => format!("{year}년 {month_num}월 {day}일"),
+        "en" => format!("{month} {day}, {year}"),
+        "de" | "ru" | "uk" => format!("{day}. {month} {year}"),
+        _ => format!("{day} {month} {year}"),
     };
     shape_digits(&out, number_style(locale).digits)
 }
@@ -1512,5 +1819,207 @@ mod tests {
             day: 99,
         }
         .to_epoch_days();
+    }
+
+    #[test]
+    fn proof56_locale_conflicts_degrade_wholly() {
+        // Invalid/conflicting tags must not retain script/region
+        // fragments: "123-DE" is not en-DE, and a second script or
+        // region must not silently lose to the first.
+        for bad in [
+            "123-DE",
+            "e-DE",
+            "de--DE",
+            "-de-DE",
+            "de-DE-",
+            "zh-Hans-Hant-CN",
+            "de-DE-FR",
+            "de-1901-DE",
+            "de-DE-Latn",
+            "de-DE-1901-1901",
+            "sr-Cyrl_RS@latin",
+            "de_DE@latin@cyrillic",
+            "de_DE@",
+            "\u{feff}de-DE",
+        ] {
+            assert_eq!(Locale::parse(bad).tag(), "en", "{bad:?}");
+        }
+        // Legitimate forms keep working.
+        assert_eq!(Locale::parse("zh-Hans-CN").tag(), "zh-Hans-CN");
+        assert_eq!(Locale::parse("de-1901").tag(), "de");
+        assert_eq!(Locale::parse("en-US-u-ca-buddhist").tag(), "en-US");
+        assert_eq!(Locale::parse("sr_RS@latin").tag(), "sr-Latn-RS");
+        assert_eq!(Locale::parse("es-419").tag(), "es-419");
+        // Extension data is never claimed as script/region.
+        assert_eq!(Locale::parse("de-a-DE").tag(), "de");
+        assert_eq!(Locale::parse("de-DE-a-FR").tag(), "de-DE");
+    }
+
+    #[test]
+    fn proof56_catalog_invalid_locale_and_key_do_not_pollute_english() {
+        let mut cat = MessageCatalog::new("en");
+        cat.add("en", "greeting", "Hello");
+        for bad_locale in ["", "123", "!!!", "de-DE-FR"] {
+            cat.add(bad_locale, "greeting", "Polluted");
+            assert!(cat.keys(bad_locale).is_empty(), "{bad_locale:?}");
+            assert!(!cat.remove(bad_locale, "greeting"), "{bad_locale:?}");
+        }
+        assert_eq!(cat.format(&Locale::english(), "greeting", &[]), "Hello");
+        for bad_key in ["", " ", "\t", "\u{200b}"] {
+            cat.add("en", bad_key, "invisible");
+            assert!(!cat.contains(&Locale::english(), bad_key), "{bad_key:?}");
+        }
+        cat.add_plural("en", "", PluralCategory::One, "invisible");
+        assert!(!cat.contains(&Locale::english(), ".one"));
+    }
+
+    #[test]
+    fn proof56_language_helpers_canonicalize() {
+        assert_eq!(plural_category("FR", 0.0), PluralCategory::One);
+        assert_eq!(plural_category("fr-FR", 0.0), PluralCategory::One);
+        assert_eq!(plural_category("ru_RU", 3.0), PluralCategory::Few);
+        assert!(is_rtl_language("AR"));
+        assert!(is_rtl_language("ar-EG"));
+        assert!(has_date_names("DE"));
+        assert!(has_date_names("de-DE"));
+        assert!(has_weekday_names("DE"));
+        // Public-field Locale values canonicalize the same way.
+        let raw = Locale {
+            language: "DE".to_string(),
+            script: Some("latn".to_string()),
+            region: Some("de".to_string()),
+        };
+        assert_eq!(raw.tag(), "de-Latn-DE");
+        assert_eq!(
+            format_date(&raw, Date::new(2026, 12, 13).unwrap()),
+            "13.12.2026"
+        );
+        assert_eq!(month_name_short(&raw, 12), "Dez");
+    }
+
+    #[test]
+    fn proof56_date_iso_canonical_and_clamped_formatting() {
+        for bad in [
+            "2026-1-01",
+            "2026-01-1",
+            "+2026-01-01",
+            "02026-01-01",
+            "2026-+1-01",
+            " 2026-01-01",
+            "2026-01-01 ",
+            "-0000-01-01",
+        ] {
+            assert_eq!(Date::from_iso(bad), None, "{bad:?}");
+        }
+        // to_iso output always round-trips, extremes included.
+        for d in [
+            Date::new(i32::MIN, 1, 1).unwrap(),
+            Date::new(i32::MAX, 12, 31).unwrap(),
+            Date::new(0, 2, 29).unwrap(),
+            Date::new(-44, 3, 15).unwrap(),
+        ] {
+            assert_eq!(Date::from_iso(&d.to_iso()), Some(d), "{}", d.to_iso());
+        }
+        // Invalid public fields clamp like to_epoch_days, never
+        // render a false-ready "13/99" date.
+        let bad = Date {
+            year: 2026,
+            month: 13,
+            day: 99,
+        };
+        assert_eq!(bad.to_iso(), "2026-12-31");
+        assert_eq!(format_date(&Locale::english(), bad), "12/31/2026");
+        assert_eq!(format_date_long(&Locale::english(), bad), "Dec 31, 2026");
+        let en = Locale::english();
+        assert_eq!(format_compact(&en, 999_900_000_000_000.0), "1.0P");
+        assert!(!format_percent(&en, 1e307, 1).contains('\u{221e}'));
+    }
+
+    #[test]
+    fn proof97_canonical_extended_format_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2800}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert!(is_format_char(c), "{c:?}");
+            assert!(!valid_message_key(&format!("app{c}title")), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "{c:?} allowed");
+        }
+    }
+    #[test]
+    fn proof136_locale_no_unicode_padding_or_mixed_separators() {
+        // Unicode whitespace is not tag padding, and BCP-47 '-'
+        // and POSIX '_' separators do not mix in one tag: either
+        // fabricates a locale the input never canonically named,
+        // so the whole tag degrades to English.
+        for bad in [
+            "\u{a0}de-DE",
+            "de-DE\u{2003}",
+            "zh_Hans-CN",
+            "de-DE_posix",
+            "zh-Hans_CN",
+        ] {
+            assert_eq!(Locale::parse(bad).tag(), "en", "{bad:?}");
+        }
+        // Public fields padded with Unicode whitespace mint no
+        // script/region/language identity either.
+        let spoofed = Locale {
+            language: "de\u{a0}".to_string(),
+            script: Some("\u{a0}Hans".to_string()),
+            region: Some("CN\u{a0}".to_string()),
+        };
+        assert_eq!(spoofed.tag(), "en");
+        // A Unicode-padded catalog locale must not pollute de.
+        let mut cat = MessageCatalog::new("en");
+        cat.add("en", "greeting", "Hello");
+        cat.add("\u{a0}de", "greeting", "Hallo");
+        assert_eq!(
+            cat.format(&Locale::parse("de-DE"), "greeting", &[]),
+            "Hello"
+        );
+        // Canonical pins: POSIX underscore form, BCP-47 hyphens,
+        // plain ASCII padding.
+        assert_eq!(Locale::parse("de_DE.UTF-8").tag(), "de-DE");
+        assert_eq!(Locale::parse("sr_RS@latin").tag(), "sr-Latn-RS");
+        assert_eq!(Locale::parse("zh-Hans-CN").tag(), "zh-Hans-CN");
+        assert_eq!(Locale::parse(" de-DE ").tag(), "de-DE");
     }
 }
