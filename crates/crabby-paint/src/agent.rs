@@ -448,7 +448,11 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the canvas".into());
         }
-        Ok(pro_tools::path_stats(points, epsilon))
+        let stats = pro_tools::path_stats(points, epsilon);
+        if stats.length_px.is_nan() {
+            return Err("path points or epsilon out of range".into());
+        }
+        Ok(stats)
     }
 
     /// 64-bit perceptual hash of the canvas (read-only).
@@ -1902,7 +1906,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("draw_line", confirmed, now)?;
-        if !width.is_finite() || width <= 0.0 || width > 512.0 {
+        if !width.is_finite() || width < 0.5 || width > 512.0 {
             self.log(
                 now,
                 "draw_line",
@@ -1910,7 +1914,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("line width must be finite and within 0..=512".into());
+            return Err("line width must be finite and within 0.5..=512".into());
         }
         let mut probe = self.canvas.clone();
         probe.line_shape(x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, color);
@@ -2236,7 +2240,7 @@ impl AgentApi {
     ) -> Result<usize, String> {
         self.gate("clone_stamp", confirmed, now)?;
         if !radius.is_finite()
-            || radius <= 0.0
+            || radius < 0.5
             || radius > studio::MAX_STUDIO_RADIUS
             || !opacity.is_finite()
             || !(0.0..=1.0).contains(&opacity)
@@ -2248,7 +2252,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("clone radius must be within 0..=256 and opacity within 0..=1".into());
+            return Err("clone radius must be within 0.5..=256 and opacity within 0..=1".into());
         }
         let mut probe = self.canvas.clone();
         let changed = studio::clone_stamp(

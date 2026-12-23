@@ -63,8 +63,15 @@ pub struct SelectionMask {
 
 impl SelectionMask {
     fn blank(width: u32, height: u32, value: u8) -> Self {
-        let width = width.clamp(1, MAX_CANVAS_DIM);
-        let height = height.clamp(1, MAX_CANVAS_DIM);
+        // Invalid dimensions refuse as the 0x0 sentinel,
+        // like Canvas::new, instead of clamping to 1x1.
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+            return Self {
+                width: 0,
+                height: 0,
+                coverage: Vec::new(),
+            };
+        }
         Self {
             width,
             height,
@@ -73,7 +80,7 @@ impl SelectionMask {
     }
 
     /// Nothing selected on a `width` x `height` canvas
-    /// (dimensions clamp as in [`Canvas::new`]).
+    /// (invalid dimensions give the 0x0 refusal mask).
     pub fn empty(width: u32, height: u32) -> Self {
         Self::blank(width, height, 0)
     }
@@ -366,11 +373,21 @@ impl SelectionMask {
     }
 
     /// Combine `other` into this mask. Returns false and
-    /// mutates nothing when the sizes differ.
+    /// mutates nothing when either mask is forged/invalid
+    /// or the sizes differ.
+    fn is_valid(&self) -> bool {
+        self.width >= 1
+            && self.height >= 1
+            && self.width <= MAX_CANVAS_DIM
+            && self.height <= MAX_CANVAS_DIM
+            && self.coverage.len() as u64 == self.width as u64 * self.height as u64
+    }
+
     pub fn combine(&mut self, other: &SelectionMask, op: CombineOp) -> bool {
-        if self.width != other.width
+        if !self.is_valid()
+            || !other.is_valid()
+            || self.width != other.width
             || self.height != other.height
-            || self.coverage.len() != other.coverage.len()
         {
             return false;
         }
@@ -392,7 +409,7 @@ impl SelectionMask {
     }
 
     /// Dilate by `radius` pixels (square structuring
-    /// element, radius capped at [`MAX_MASK_RADIUS`]):
+    /// element, radius at most [`MAX_MASK_RADIUS`]):
     /// every pixel within Chebyshev distance `radius` of a
     /// selected pixel takes the strongest nearby coverage.
     /// Separable sliding-window max-filter, O(pixels)
@@ -411,7 +428,10 @@ impl SelectionMask {
     }
 
     fn morph(&mut self, radius: u32, dilate: bool) {
-        let radius = radius.min(MAX_MASK_RADIUS) as i32;
+        if radius > MAX_MASK_RADIUS {
+            return;
+        }
+        let radius = radius as i32;
         if radius == 0 || self.coverage.is_empty() {
             return;
         }
@@ -506,13 +526,17 @@ impl SelectionMask {
     }
 
     /// Feather the edge: three separable box-blur passes of
-    /// the given radius (capped), approximating a Gaussian
+    /// the given radius (at most [`MAX_MASK_RADIUS`]),
+    /// approximating a Gaussian
     /// falloff. Total coverage is roughly preserved; a hard
     /// edge becomes a smooth ramp whose support extends up
     /// to `3 * radius` pixels either side of the edge.
     /// Radius 0 is a no-op.
     pub fn feather(&mut self, radius: u32) {
-        let radius = radius.min(MAX_MASK_RADIUS) as i32;
+        if radius > MAX_MASK_RADIUS {
+            return;
+        }
+        let radius = radius as i32;
         if radius == 0 || self.coverage.is_empty() {
             return;
         }

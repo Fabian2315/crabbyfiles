@@ -243,12 +243,11 @@ mod tests {
 
     #[test]
     fn path_length_does_not_join_across_non_finite() {
-        assert_eq!(path_length(&[(0.0, 0.0), (f32::NAN, 0.0), (3.0, 4.0)]), 0.0);
-        // Segments wholly on one side still count.
-        assert_eq!(
-            path_length(&[(0.0, 0.0), (3.0, 4.0), (f32::INFINITY, 0.0), (0.0, 0.0)]),
-            5.0
-        );
+        // Proof22: an invalid path has no honest length at
+        // all (NaN), rather than a partial sum that joins or
+        // silently drops segments.
+        assert!(path_length(&[(0.0, 0.0), (f32::NAN, 0.0), (3.0, 4.0)]).is_nan());
+        assert!(path_length(&[(0.0, 0.0), (3.0, 4.0), (f32::INFINITY, 0.0), (0.0, 0.0)]).is_nan());
     }
 
     #[test]

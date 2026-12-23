@@ -33,10 +33,10 @@ mod tests {
         MAX_MORPH_ITERATIONS, MAX_MORPH_RADIUS,
     };
     use crate::pro_tools::{
-        catmull_rom_points, inpaint, inpaint_color, layout_text_on_path, lens_distort,
-        path_length, path_stats, point_at_distance, point_in_polygon, polygon_centroid,
-        polygon_perimeter, polygon_signed_area, quantize_dithered, resample_path, simplify_path,
-        smooth_path, Animation, DitherMethod, MAX_PATH_GLYPHS, MAX_PATH_POINTS,
+        catmull_rom_points, dither_grayscale, inpaint, inpaint_color, layout_text_on_path,
+        lens_distort, path_length, path_stats, point_at_distance, point_in_polygon,
+        polygon_centroid, polygon_perimeter, polygon_signed_area, quantize_dithered, resample_path,
+        simplify_path, smooth_path, Animation, DitherMethod, MAX_PATH_GLYPHS, MAX_PATH_POINTS,
     };
     use crate::raster::{spans_area, Span};
     use crate::selection_mask::{CombineOp, SelectionMask, MAX_MASK_RADIUS};
@@ -129,11 +129,19 @@ mod tests {
         for pad in [-1.0, f32::NAN, f32::INFINITY] {
             assert!(!obj.contains(15.0, 15.0, pad), "pad {pad} defaulted");
         }
-        for (w, h) in [(f32::NAN, 12.0), (20.0, f32::INFINITY), (0.0, 12.0), (-5.0, 12.0)] {
+        for (w, h) in [
+            (f32::NAN, 12.0),
+            (20.0, f32::INFINITY),
+            (0.0, 12.0),
+            (-5.0, 12.0),
+        ] {
             let mut forged = obj.clone();
             forged.width = w;
             forged.height = h;
-            assert!(!forged.contains(10.5, 10.5, 0.0), "bounds {w}x{h} defaulted");
+            assert!(
+                !forged.contains(10.5, 10.5, 0.0),
+                "bounds {w}x{h} defaulted"
+            );
         }
     }
 
@@ -290,7 +298,22 @@ mod tests {
             assert_eq!(canvas, flat(2, 2, WHITE));
         }
         let mut canvas = flat(2, 2, WHITE);
-        quantize_dithered(&mut canvas, &[BLACK, WHITE], DitherMethod::Bayer2, 1.0, false);
+        quantize_dithered(
+            &mut canvas,
+            &[BLACK, WHITE],
+            DitherMethod::Bayer2,
+            1.0,
+            false,
+        );
+        for levels in [0, 1, 257, u32::MAX] {
+            let mut canvas = flat(2, 2, WHITE);
+            assert_eq!(
+                dither_grayscale(&mut canvas, levels, DitherMethod::Bayer2, 1.0),
+                0,
+                "levels {levels} clamped"
+            );
+            assert_eq!(canvas, flat(2, 2, WHITE));
+        }
     }
 
     #[test]
@@ -344,7 +367,11 @@ mod tests {
         let mask = [false, true, false];
         for iters in [2_001, u32::MAX] {
             let mut canvas = base.clone();
-            assert_eq!(inpaint(&mut canvas, &mask, iters), 0, "iters {iters} shrunk");
+            assert_eq!(
+                inpaint(&mut canvas, &mask, iters),
+                0,
+                "iters {iters} shrunk"
+            );
             assert_eq!(canvas, base);
         }
         let mut canvas = base.clone();
@@ -355,9 +382,11 @@ mod tests {
 
     #[test]
     fn proof22_vector_constructors_refuse_invalid_geometry() {
-        assert!(VectorPath::from_polygon(&[(0.0, 0.0), (f32::NAN, 0.0), (10.0, 0.0)], false)
-            .nodes
-            .is_empty());
+        assert!(
+            VectorPath::from_polygon(&[(0.0, 0.0), (f32::NAN, 0.0), (10.0, 0.0)], false)
+                .nodes
+                .is_empty()
+        );
         let many = vec![(1.0, 1.0); MAX_PATH_NODES + 1];
         assert!(VectorPath::from_polygon(&many, false).nodes.is_empty());
         assert_eq!(
@@ -412,9 +441,9 @@ mod tests {
 
         let mut path = VectorPath {
             nodes: vec![PathNode {
-                anchor: (0.0, 0.0),
-                handle_in: (-10.0, 0.0),
-                handle_out: (10.0, 0.0),
+                anchor: (MAX_PATH_COORD, 0.0),
+                handle_in: (MAX_PATH_COORD - 10.0, 0.0),
+                handle_out: (MAX_PATH_COORD, 0.0),
                 kind: NodeKind::Symmetric,
             }],
             closed: false,
@@ -423,8 +452,23 @@ mod tests {
         // Mirroring this handle lands past the coord cap.
         assert!(!path.set_handle(0, true, (-MAX_PATH_COORD, 0.0)));
         assert_eq!(path, before);
-        assert!(path.set_handle(0, true, (20.0, 0.0)));
-        assert_eq!(path.nodes[0].handle_in, (-20.0, 0.0));
+        assert!(path.set_handle(0, true, (MAX_PATH_COORD, 20.0)));
+        assert_eq!(path.nodes[0].handle_in, (MAX_PATH_COORD, -20.0));
+        // Transforms and segment sampling refuse instead
+        // of clamping/defaulting to identity or an endpoint.
+        let rect = VectorPath::rectangle(0.0, 0.0, 10.0, 10.0);
+        assert!(rect.translated(f32::NAN, 0.0).nodes.is_empty());
+        assert!(rect.translated(MAX_PATH_COORD, 0.0).nodes.is_empty());
+        assert!(rect.scaled((0.0, 0.0), f32::NAN, 1.0).nodes.is_empty());
+        assert!(rect.scaled((0.0, 0.0), 1001.0, 1.0).nodes.is_empty());
+        assert!(rect.rotated((0.0, 0.0), f32::INFINITY).nodes.is_empty());
+        assert_eq!(rect.point_on_segment(0, -0.01), None);
+        assert_eq!(rect.point_on_segment(0, 1.01), None);
+        assert_eq!(rect.point_on_segment(0, f32::NAN), None);
+        assert!(rect.point_on_segment(0, 0.5).is_some());
+        assert!(rect.flatten(0).is_empty());
+        assert!(rect.flatten(257).is_empty());
+        assert!(!rect.flatten(16).is_empty());
     }
 
     // --- Selection mask / morphology / contour / raster ---
@@ -476,7 +520,9 @@ mod tests {
         assert!(StructuringElement::Rect
             .offsets(MAX_MORPH_RADIUS + 1)
             .is_empty());
-        assert!(!StructuringElement::Rect.offsets(MAX_MORPH_RADIUS).is_empty());
+        assert!(!StructuringElement::Rect
+            .offsets(MAX_MORPH_RADIUS)
+            .is_empty());
         let mut canvas = flat(41, 41, BLACK);
         canvas.pixels[20 * 41 + 20] = WHITE;
         for (radius, iters) in [
@@ -489,9 +535,18 @@ mod tests {
                 None,
                 "dilate r{radius} i{iters} clamped"
             );
-            assert_eq!(erode(&canvas, StructuringElement::Diamond, radius, iters), None);
             assert_eq!(
-                morphology(&canvas, MorphOp::Open, StructuringElement::Diamond, radius, iters),
+                erode(&canvas, StructuringElement::Diamond, radius, iters),
+                None
+            );
+            assert_eq!(
+                morphology(
+                    &canvas,
+                    MorphOp::Open,
+                    StructuringElement::Diamond,
+                    radius,
+                    iters
+                ),
                 None
             );
             assert_eq!(
@@ -548,19 +603,12 @@ mod tests {
         ];
         assert_eq!(spans_area(&forged), i64::MAX);
         assert_eq!(
-            spans_area(&[Span {
-                y: 0,
-                x0: 5,
-                x1: 2
-            }]),
+            spans_area(&[Span { y: 0, x0: 5, x1: 2 }]),
             i64::MAX,
             "inverted span read as empty area"
         );
         assert_eq!(
-            spans_area(&[
-                Span { y: 0, x0: 0, x1: 9 },
-                Span { y: 1, x0: 0, x1: 9 }
-            ]),
+            spans_area(&[Span { y: 0, x0: 0, x1: 9 }, Span { y: 1, x0: 0, x1: 9 }]),
             20
         );
         assert_eq!(spans_area(&[]), 0);
