@@ -12,10 +12,24 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::model::{
-    sanitize_text, Center, FocusMode, HistoryEntry, NewNotification, Notification, PostOutcome,
-    Urgency,
+use crate::digest::{
+    DigestPolicy, DigestStatus, MAX_DIGEST_INTERVAL_SECS, MAX_DIGEST_MAX_AGE_SECS,
+    MAX_DIGEST_THRESHOLD, MIN_DIGEST_INTERVAL_SECS, MIN_DIGEST_MAX_AGE_SECS,
 };
+use crate::model::{
+    sanitize_text, Center, DigestOutcome, FocusMode, HistoryEntry, NewNotification, Notification,
+    PostOutcome, Urgency,
+};
+
+/// Result of an agent `flush_digest`: counts and delivery
+/// only, never the summarized titles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestFlushReport {
+    pub total: usize,
+    pub critical: usize,
+    pub summary_id: Option<u64>,
+    pub delivery: String,
+}
 
 /// Agent posting rate cap: at most this many accepted posts
 /// per rolling minute, however the caller is granted.
@@ -548,8 +562,12 @@ impl AgentApi {
         Ok(removed)
     }
 
-    /// Change one per-app permission field:
-    /// `allowed`, `banners`, `allow_in_focus`, `keep_history`.
+    /// Change one per-app permission field: `allowed`,
+    /// `banners`, `allow_in_focus`, `keep_history`, `digest`,
+    /// `sound` (turning `digest` off also drops the app's
+    /// queued digest entries; `sound` gates future posts'
+    /// recorded sound decision, which the sound engine
+    /// plays at the post site).
     pub fn set_app_permission(
         &mut self,
         app_id: &str,
@@ -572,7 +590,7 @@ impl AgentApi {
         // the audit claimed "no state changed".
         if !matches!(
             field,
-            "allowed" | "banners" | "allow_in_focus" | "keep_history"
+            "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
         ) {
             let e = format!(
                 "unknown permission field {:?}",
@@ -612,21 +630,138 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let perm = self.center.permission_mut(&app_id, app_name);
-        match field {
-            "allowed" => perm.allowed = value,
-            "banners" => perm.banners = value,
-            "allow_in_focus" => perm.allow_in_focus = value,
-            _ => perm.keep_history = value,
+        let mut dropped = 0usize;
+        if field == "digest" {
+            // Validated above (id, table room); drops queued
+            // entries when opting out.
+            dropped = self
+                .center
+                .set_app_digest(&app_id, app_name, value)
+                .unwrap_or(0);
+        } else {
+            let perm = self.center.permission_mut(&app_id, app_name);
+            match field {
+                "allowed" => perm.allowed = value,
+                "banners" => perm.banners = value,
+                "allow_in_focus" => perm.allow_in_focus = value,
+                "sound" => perm.sound = value,
+                _ => perm.keep_history = value,
+            }
         }
+        let _ = dropped;
         self.log(
             now,
             "set_app_permission",
-            format!("{app_id} {field} = {value}"),
+            format!("{app_id} {field} = {value} (digest entries dropped: {dropped})"),
             true,
             "toggle the same field back",
         );
         Ok(())
+    }
+
+    /// Counts-only digest state (queued/critical/apps,
+    /// policy, due/deferred). No titles: reading status
+    /// must not become a content oracle.
+    pub fn digest_status(&mut self, now: i64) -> Result<DigestStatus, String> {
+        self.gate_read("digest_status", now)?;
+        let status = self.center.digest_status(now);
+        self.log(
+            now,
+            "digest_status",
+            format!("{} queued", status.queued),
+            true,
+            "read only",
+        );
+        Ok(status)
+    }
+
+    /// Replace the digest policy. Permission-management
+    /// gated and confirmation-gated; out-of-range values
+    /// are refused (audited, no state changed), never
+    /// silently clamped into a policy nobody configured.
+    pub fn set_digest_policy(
+        &mut self,
+        policy: DigestPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<DigestPolicy, String> {
+        self.gate(
+            "set_digest_policy",
+            self.permissions.can_manage_permissions,
+            "manage app permissions for",
+            true,
+            confirmed,
+            now,
+        )?;
+        let valid = (MIN_DIGEST_INTERVAL_SECS..=MAX_DIGEST_INTERVAL_SECS)
+            .contains(&policy.interval_secs)
+            && (1..=MAX_DIGEST_THRESHOLD).contains(&policy.flush_threshold)
+            && (MIN_DIGEST_MAX_AGE_SECS..=MAX_DIGEST_MAX_AGE_SECS).contains(&policy.max_age_secs);
+        if !valid {
+            let e = "digest policy out of range".to_string();
+            self.log(
+                now,
+                "set_digest_policy",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let applied = self.center.set_digest_policy(policy);
+        self.log(
+            now,
+            "set_digest_policy",
+            format!(
+                "enabled={} interval={} threshold={} max_age={}",
+                applied.enabled,
+                applied.interval_secs,
+                applied.flush_threshold,
+                applied.max_age_secs
+            ),
+            true,
+            "set the previous policy back",
+        );
+        Ok(applied)
+    }
+
+    /// Flush the digest now into one summary notification.
+    /// Dismiss-class (it drains the queue) and
+    /// confirmation-gated. An empty/blocked queue is an
+    /// honest `Ok(None)`-style report with total 0, not an
+    /// error; the report carries counts only.
+    pub fn flush_digest(&mut self, confirmed: bool, now: i64) -> Result<DigestFlushReport, String> {
+        self.gate(
+            "flush_digest",
+            self.permissions.can_dismiss,
+            "dismiss",
+            true,
+            confirmed,
+            now,
+        )?;
+        let outcome = self.center.deliver_due_digest(now, true);
+        let report = match &outcome {
+            DigestOutcome::Delivered { summary, outcome } => DigestFlushReport {
+                total: summary.total,
+                critical: summary.critical,
+                summary_id: outcome.id,
+                delivery: outcome.delivery.label(),
+            },
+            other => DigestFlushReport {
+                total: 0,
+                critical: 0,
+                summary_id: None,
+                delivery: other.label(),
+            },
+        };
+        self.log(
+            now,
+            "flush_digest",
+            format!("{} notifications ({})", report.total, report.delivery),
+            true,
+            "dismiss the summary id; queued entries are not restored",
+        );
+        Ok(report)
     }
 
     /// Capability catalog for agent discovery, with honest
@@ -757,10 +892,31 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "set_app_permission",
-                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history",
+                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history/digest/sound",
                 allowed: p.can_manage_permissions,
                 requires_confirmation: p.require_confirmation,
                 reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "digest_status",
+                description: "Digest queue counts and policy (no titles)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "set_digest_policy",
+                description: "Set digest enabled/interval/threshold/max-age (confirmation required)",
+                allowed: p.can_manage_permissions,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
+            },
+            ActionInfo {
+                name: "flush_digest",
+                description: "Deliver the queued digest summary now (confirmation required, counts-only report)",
+                allowed: p.can_dismiss,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_dismiss, "dismiss notifications"),
             },
         ]
     }
@@ -797,7 +953,12 @@ mod tests {
         assert!(api
             .set_app_permission("mail", "Mail", "allowed", false, true, NOW)
             .is_err());
-        assert_eq!(api.audit().len(), 11);
+        assert!(api.digest_status(NOW).is_err());
+        assert!(api
+            .set_digest_policy(DigestPolicy::default(), true, NOW)
+            .is_err());
+        assert!(api.flush_digest(true, NOW).is_err());
+        assert_eq!(api.audit().len(), 14);
         assert!(api.audit().iter().all(|a| !a.ok));
         assert!(api.actions().iter().all(|a| !a.allowed));
         // Nothing changed.
@@ -849,6 +1010,93 @@ mod tests {
         assert_eq!(api.invoke_action(id, "open", true, NOW).unwrap(), "Open");
         assert!(api.center.items().is_empty());
         assert!(api.audit().iter().any(|a| a.ok));
+    }
+
+    #[test]
+    fn sound_permission_field_gated_and_audited() {
+        let mut api = AgentApi::new(Center::default(), AgentPermissions::default());
+        // Deny-by-default: no grant, no change.
+        assert!(api
+            .set_app_permission("mail", "Mail", "sound", false, true, NOW)
+            .is_err());
+        api.permissions.can_manage_permissions = true;
+        // Confirmation still required.
+        assert!(api
+            .set_app_permission("mail", "Mail", "sound", false, false, NOW)
+            .is_err());
+        api.set_app_permission("mail", "Mail", "sound", false, true, NOW)
+            .unwrap();
+        assert!(!api.center.permission("mail").unwrap().sound);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "set_app_permission" && e.detail.contains("sound")));
+    }
+
+    #[test]
+    fn digest_verbs_gated_counts_only_and_optout_field() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        center.focus = FocusMode::DoNotDisturb;
+        center
+            .post(
+                NewNotification::new("mail", "Mail", "Secret title", "body"),
+                NOW,
+            )
+            .unwrap();
+        center
+            .post(NewNotification::new("chat", "Chat", "Hello", ""), NOW)
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        let status = api.digest_status(NOW).unwrap();
+        assert_eq!(status.queued, 2);
+        assert_eq!(status.apps, 2);
+        // Policy: confirmation + range validation.
+        assert!(api
+            .set_digest_policy(DigestPolicy::default(), false, NOW)
+            .is_err());
+        let wild = DigestPolicy {
+            interval_secs: 5,
+            ..DigestPolicy::default()
+        };
+        assert!(api.set_digest_policy(wild, true, NOW).is_err());
+        assert_eq!(api.center.digest.policy.interval_secs, 3600);
+        let tuned = DigestPolicy {
+            interval_secs: 1800,
+            ..DigestPolicy::default()
+        };
+        assert_eq!(
+            api.set_digest_policy(tuned, true, NOW)
+                .unwrap()
+                .interval_secs,
+            1800
+        );
+        // Per-app opt-out through set_app_permission drops queued.
+        api.set_app_permission("mail", "Mail", "digest", false, true, NOW)
+            .unwrap();
+        assert_eq!(api.digest_status(NOW).unwrap().queued, 1);
+        // Flush needs confirmation; report is counts-only and
+        // the audit never carries the summarized titles.
+        assert!(api.flush_digest(false, NOW).is_err());
+        let report = api.flush_digest(true, NOW).unwrap();
+        assert_eq!(report.total, 1);
+        assert!(report.summary_id.is_some());
+        assert!(api.center.digest.is_empty());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|a| !a.detail.contains("Secret title") && !a.detail.contains("Hello")));
+        // Empty flush is an honest zero, not an error.
+        assert_eq!(api.flush_digest(true, NOW).unwrap().total, 0);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in ["digest_status", "set_digest_policy", "flush_digest"] {
+            assert!(names.contains(&verb), "{verb}");
+        }
     }
 
     #[test]

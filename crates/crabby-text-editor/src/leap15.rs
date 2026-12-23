@@ -77,6 +77,17 @@ pub const MAX_INDEX_WORDS: usize = 200_000;
 pub const MAX_INDEX_WORD_CHARS: usize = 32;
 /// Cap on hits stored by one spell-index search.
 pub const MAX_INDEX_HITS: usize = 1_000;
+/// Cap on total (variant -> word) entries in one
+/// [`DeleteIndex`]: the per-word variant cap times the word
+/// cap was an unbounded product (200k 32-char words at depth
+/// 3 would store ~800M entries).
+pub const MAX_INDEX_ENTRIES: usize = 1_000_000;
+/// Cap on bytes one [`AhoCorasick::replace_all`] may emit:
+/// match count times replacement length was unbounded.
+pub const MAX_AC_REPLACE_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on total bytes [`align_columns_width`] may emit by
+/// padding; column widths are scaled down past it.
+pub const MAX_ALIGN_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn snap_down(text: &str, mut offset: usize) -> usize {
     offset = offset.min(text.len());
@@ -988,7 +999,11 @@ pub fn to_nfkd(text: &str) -> String {
 }
 
 pub fn is_normalized(text: &str, form: NormForm) -> bool {
-    normalize(text, form) == text
+    // Over the cap normalize() returns its input unchanged,
+    // so every over-cap string claimed to be normalized in
+    // every form. Fail closed (proof14).
+    text.chars().take(MAX_LEAP15_CHARS + 1).count() <= MAX_LEAP15_CHARS
+        && normalize(text, form) == text
 }
 
 /// Canonically equivalent (same NFD) within the bounded table.
@@ -1958,6 +1973,9 @@ pub enum Align {
 /// Pad `text` with `fill` (assumed width 1; a wide/zero fill is
 /// replaced by space) to exactly `width` columns. Text already
 /// at/over width is returned unchanged (never truncated here).
+/// `width` is clamped to [`MAX_LEAP15_CHARS`]: an unclamped
+/// hostile width overflowed the capacity arithmetic and then
+/// allocated without bound.
 pub fn pad_to_width(
     text: &str,
     width: usize,
@@ -1965,6 +1983,7 @@ pub fn pad_to_width(
     fill: char,
     ambiguous: AmbiguousWidth,
 ) -> String {
+    let width = width.min(MAX_LEAP15_CHARS);
     let w = string_width(text, ambiguous);
     if w >= width {
         return text.to_string();
@@ -2006,6 +2025,17 @@ pub fn align_columns_width(
     for row in rows {
         for (i, cell) in row.iter().take(cols).enumerate() {
             widths[i] = widths[i].max(string_width(cell, ambiguous));
+        }
+    }
+    // Padding budget: one hostile wide cell otherwise pads
+    // every missing/short cell in its column for every row
+    // (rows x cols x width output from a small input). Cap
+    // each column's pad width so total padded output stays
+    // bounded; cells themselves are never truncated.
+    if !rows.is_empty() && cols > 0 {
+        let per_col = (MAX_ALIGN_OUTPUT_BYTES / rows.len() / cols).max(1);
+        for w in &mut widths {
+            *w = (*w).min(per_col);
         }
     }
     rows.iter()
@@ -2360,6 +2390,28 @@ impl AhoCorasick {
             return Err("text too large for multi-pattern replace".to_string());
         }
         let report = self.search(text);
+        if report.truncated {
+            // Stored matches are capped; replacing only those
+            // would return Ok with the tail silently
+            // unreplaced.
+            return Err(
+                "too many matches for multi-pattern replace; narrow the patterns".to_string(),
+            );
+        }
+        // Budget the output before building it: matches x
+        // replacement length was an unbounded allocation.
+        let mut cursor = 0usize;
+        let mut budget = text.len();
+        for m in &report.matches {
+            if m.start < cursor {
+                continue;
+            }
+            budget = budget.saturating_add(replacements[m.pattern].len());
+            if budget > MAX_AC_REPLACE_BYTES {
+                return Err("multi-pattern replace output exceeds cap".to_string());
+            }
+            cursor = m.end;
+        }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         let mut made = 0usize;
@@ -3150,8 +3202,19 @@ impl BkTree {
 
 /// All strings obtained by deleting up to `depth` chars from
 /// `word` (including `word` itself at depth 0), deduplicated
-/// and sorted. Capped: depth clamped to 3, results to 4,096.
+/// and sorted. Capped: depth clamped to 3, results to 8,192
+/// (enough for every word/query the delete index accepts at
+/// depth 3: a 35-char query has 7,176 variants; the old 4,096
+/// cap silently dropped variants and broke the index's
+/// no-false-negatives guarantee, proof14).
+/// Words over 64 chars return only themselves: generating
+/// thousands of near-copies of a huge word was an unbounded
+/// allocation, and the indexes reject words over
+/// [`MAX_INDEX_WORD_CHARS`] anyway.
 pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
+    if word.chars().take(65).count() > 64 {
+        return vec![word.to_string()];
+    }
     let depth = depth.min(3);
     let mut seen: HashSet<String> = HashSet::new();
     let mut frontier: Vec<String> = vec![word.to_string()];
@@ -3164,12 +3227,12 @@ pub fn deletion_variants(word: &str, depth: usize) -> Vec<String> {
                 let variant: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
                 if seen.insert(variant.clone()) {
                     next.push(variant);
-                    if seen.len() >= 4_096 {
+                    if seen.len() >= 8_192 {
                         break;
                     }
                 }
             }
-            if seen.len() >= 4_096 {
+            if seen.len() >= 8_192 {
                 break;
             }
         }
@@ -3209,6 +3272,7 @@ impl DeleteIndex {
             max_depth,
         };
         let mut stats = IndexBuildStats::default();
+        let mut entries = 0usize;
         for word in words {
             if word.is_empty() {
                 stats.skipped_empty += 1;
@@ -3226,10 +3290,33 @@ impl DeleteIndex {
                 stats.skipped_over_cap += 1;
                 continue;
             }
+            // Estimate the variant count first (sum of
+            // binomial terms, capped like the generator) so
+            // over-budget words are skipped without paying
+            // to generate thousands of strings.
+            let n = word.chars().count();
+            let mut estimate = 1usize;
+            let mut term = 1usize;
+            for k in 1..=max_depth {
+                term = term * (n + 1 - k) / k;
+                estimate = estimate.saturating_add(term).min(8_192);
+            }
+            if entries.saturating_add(estimate) > MAX_INDEX_ENTRIES {
+                stats.skipped_over_cap += 1;
+                continue;
+            }
+            let variants = deletion_variants(word, max_depth);
+            if entries.saturating_add(variants.len()) > MAX_INDEX_ENTRIES {
+                // Aggregate entry budget (see the constant):
+                // reported as over-cap, never silently stored.
+                stats.skipped_over_cap += 1;
+                continue;
+            }
+            entries += variants.len();
             let id = index.words.len();
             index.words.push(word.to_string());
             index.word_set.insert(word.to_string());
-            for variant in deletion_variants(word, max_depth) {
+            for variant in variants {
                 index.map.entry(variant).or_default().push(id);
             }
             stats.inserted += 1;
@@ -3947,5 +4034,77 @@ mod tests {
         assert!(!width_report(secret, 4).summary().contains(secret));
         let ac = AhoCorasick::build(&[secret], AcOptions::default()).unwrap();
         assert!(!ac.search(secret).summary().contains(secret));
+    }
+
+    #[test]
+    fn proof6_pad_align_and_index_amplification_bounded() {
+        // Width arithmetic overflowed / allocated without cap.
+        let padded = pad_to_width("é", usize::MAX, Align::Left, ' ', AmbiguousWidth::Narrow);
+        assert_eq!(padded.chars().count(), MAX_LEAP15_CHARS);
+        // Missing cells were padded to a hostile column width
+        // for every row: output amplification.
+        let mut rows: Vec<Vec<String>> = vec![vec!["a".repeat(50_000); 64]];
+        rows.extend((0..19).map(|_| Vec::new()));
+        let out = align_columns_width(&rows, &[], " ", AmbiguousWidth::Narrow);
+        let total: usize = out.iter().map(|r| r.len()).sum();
+        assert!(total < 20 * 1024 * 1024, "aligned output {total} bytes");
+        // Deletion variants of a huge word copied it thousands
+        // of times; overlong words now return only themselves.
+        let huge = "a".repeat(100_000);
+        assert_eq!(deletion_variants(&huge, 3), vec![huge]);
+        // Index build had no aggregate entry budget: 300
+        // distinct 32-char words at depth 3 stored ~1.2M entries.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (b'a' + (state % 26) as u8) as char
+        };
+        let words: Vec<String> = (0..300)
+            .map(|_| (0..32).map(|_| next()).collect())
+            .collect();
+        let (index, stats) = DeleteIndex::build(words.iter().map(|w| w.as_str()), 3);
+        assert!(
+            index.entry_count() <= MAX_INDEX_ENTRIES,
+            "{}",
+            index.entry_count()
+        );
+        assert!(stats.skipped_over_cap > 0);
+    }
+
+    #[test]
+    fn proof6_ac_replace_all_not_silently_partial() {
+        // Past the stored-match cap the old code returned Ok
+        // with the tail unreplaced.
+        let ac = AhoCorasick::build(&["a"], AcOptions::default()).unwrap();
+        assert!(ac.replace_all(&"a".repeat(200_000), &["b"]).is_err());
+        // Replacement amplification had no output budget.
+        assert!(ac
+            .replace_all(&"a".repeat(1_000), &[&"x".repeat(20_000)])
+            .is_err());
+        let ok = ac.replace_all("aaa", &["b"]).unwrap();
+        assert_eq!(ok.output, "bbb");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_delete_index_radius3_no_false_negative() {
+        let word = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        let (index, stats) = DeleteIndex::build([word], 3);
+        assert_eq!(stats.inserted, 1);
+        let report = index.search("abcdefghijklmnopqrstuvwxyzABC", 3);
+        assert_eq!(report.total, 1, "hits {:?}", report.hits);
+        assert_eq!(report.hits[0].distance, 3);
+    }
+    #[test]
+    fn proof14_is_normalized_over_cap_fails_closed() {
+        let text = "e\u{301}".repeat(600_000);
+        assert!(!is_normalized(&text, NormForm::Nfc));
+        let text = "a".repeat(MAX_LEAP15_CHARS + 1);
+        assert!(!is_normalized(&text, NormForm::Nfc));
     }
 }

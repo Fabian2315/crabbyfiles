@@ -33,7 +33,8 @@ use crate::library::{Library, Query, ScanOptions, ScanReport};
 use crate::player::Player;
 use crate::playlist::{Playlist, RecentlyPlayed};
 use crate::playlist_io::{
-    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import, PlaylistFormat,
+    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import,
+    PlaylistFormat,
 };
 
 /// Audit log cap; oldest entries drop past this.
@@ -222,6 +223,34 @@ impl AgentApi {
         let parsed = parse_playlist(text, format);
         let report = resolve_import(&parsed, base_dir, &self.library);
         let playlist = playlist_from_import(name, &parsed, &report);
+        // Name-addressed verbs (export/clear) find the first
+        // playlist with a name, so an empty/control-char/
+        // overlong or duplicate name would make later calls
+        // ambiguous or unaddressable; the count cap matches
+        // persistence, which would otherwise drop the
+        // imported playlist on save without a word.
+        let refusal = if playlist.name.trim().is_empty()
+            || playlist.name.chars().count() > 200
+            || playlist.name.chars().any(|c| c.is_control())
+        {
+            Some("playlist name must be 1..=200 chars without control characters")
+        } else if self.playlists.iter().any(|p| p.name == playlist.name) {
+            Some("a playlist with that name already exists")
+        } else if self.playlists.len() >= crate::persist::MAX_PLAYLISTS {
+            Some("playlist cap reached")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.log(
+                now,
+                "import_playlist",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            return Err(reason.into());
+        }
         let summary = format!("{}: {}", playlist.name, report.summary());
         self.playlists.push(playlist);
         self.log(
@@ -244,12 +273,21 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.gate_control("export_playlist", now)?;
-        let playlist = self
-            .playlists
-            .iter()
-            .find(|p| p.name == name)
-            .ok_or_else(|| format!("no playlist named {name:?}"))?
-            .clone();
+        let Some(playlist) = self.playlists.iter().find(|p| p.name == name).cloned() else {
+            // Every control attempt is audited, including
+            // this validation failure; the echoed name is
+            // capped so a huge caller string is not reflected
+            // unbounded.
+            let shown: String = name.chars().take(80).collect();
+            self.log(
+                now,
+                "export_playlist",
+                format!("no playlist named {shown:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no playlist named {shown:?}"));
+        };
         let report = match format {
             PlaylistFormat::M3u => export_m3u(&playlist, &self.library, None),
             PlaylistFormat::Pls => export_pls(&playlist, &self.library, None),
@@ -520,14 +558,21 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the queue".into());
         }
-        let total = self.player.up_next_len();
+        // Scan the whole up-next list, not just the page
+        // window: dangling ids (tracks removed from the
+        // library) inside the window starved the page to
+        // empty while valid tracks sat past it, and the
+        // reported total counted ids that no longer exist.
+        let valid: Vec<TrackView> = self
+            .player
+            .up_next(self.player.up_next_len())
+            .into_iter()
+            .filter_map(|id| self.library.get(id))
+            .map(Self::view)
+            .collect();
+        let total = valid.len();
         Ok((
-            self.player
-                .up_next(limit.clamp(1, MAX_PAGE))
-                .into_iter()
-                .filter_map(|id| self.library.get(id))
-                .map(Self::view)
-                .collect(),
+            valid.into_iter().take(limit.clamp(1, MAX_PAGE)).collect(),
             total,
         ))
     }
@@ -553,16 +598,21 @@ impl AgentApi {
 
     pub fn previous(&mut self, now: i64) -> Result<(), String> {
         self.gate_control("previous", now)?;
-        self.player
+        let moved = self
+            .player
             .previous(&self.library, &mut self.recent, now.max(0) as u64);
         self.log(
             now,
             "previous",
             format!("current {:?}", self.player.current_id()),
-            true,
+            moved,
             "next to undo",
         );
-        Ok(())
+        if moved {
+            Ok(())
+        } else {
+            Err("no previous track".into())
+        }
     }
 
     pub fn enqueue(&mut self, id: u64, play_next: bool, now: i64) -> Result<(), String> {
@@ -633,14 +683,18 @@ impl AgentApi {
                 Ok(n)
             }
             None => {
+                // Cap the echoed name like export_playlist:
+                // a huge caller string is not reflected
+                // unbounded in the error.
+                let shown: String = name.chars().take(80).collect();
                 self.log(
                     now,
                     "clear_playlist",
-                    format!("no playlist {name:?}"),
+                    format!("no playlist {shown:?}"),
                     false,
                     "no state changed",
                 );
-                Err(format!("no playlist named {name:?}"))
+                Err(format!("no playlist named {shown:?}"))
             }
         }
     }
@@ -755,6 +809,26 @@ impl AgentApi {
         now: i64,
     ) -> Result<bool, String> {
         self.gate_control("ab_loop", now)?;
+        // Validate before touching the player: its setter
+        // clears the loop on any invalid pair, so a typo'd
+        // (2.0, 1.0) silently destroyed an existing loop
+        // while this verb reported Ok. (None, None) is the
+        // explicit clear.
+        let valid = match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.is_finite() && b.is_finite() && a >= 0.0 && b > a,
+            _ => false,
+        };
+        if !valid {
+            self.log(
+                now,
+                "ab_loop",
+                format!("refused: bad loop {a:?}..{b:?}"),
+                false,
+                "existing loop unchanged",
+            );
+            return Err("A-B loop needs finite 0 <= a < b, or (None, None) to clear".into());
+        }
         let set = self.player.set_ab_loop(a, b);
         self.log(
             now,
@@ -784,7 +858,16 @@ impl AgentApi {
             );
             return Err(format!("no track with id {id}"));
         }
-        if !position_secs.is_finite() || position_secs < 0.0 {
+        // Past the track's known duration (or past any
+        // plausible duration when unknown) is a fabricated
+        // bookmark that can never be reached.
+        let duration_cap = self
+            .library
+            .get(id)
+            .and_then(|t| t.duration_secs)
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .unwrap_or(7.0 * 24.0 * 3600.0);
+        if !position_secs.is_finite() || position_secs < 0.0 || position_secs > duration_cap {
             self.log(
                 now,
                 "bookmark",
@@ -792,7 +875,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("bookmark position must be finite and >= 0".into());
+            return Err("bookmark position must be within the track duration".into());
         }
         if self.bookmarks.len() >= crate::persist::MAX_BOOKMARKS {
             self.log(
@@ -805,7 +888,15 @@ impl AgentApi {
             return Err("bookmark cap reached".into());
         }
         let truncated = label.chars().count() > 200;
-        let label: String = label.chars().take(200).collect();
+        // Stored labels are rendered/persisted later:
+        // control chars become spaces, like audit details.
+        let label: String = label
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(200)
+            .collect::<String>()
+            .trim()
+            .to_string();
         self.bookmarks.push((id, position_secs, label));
         self.log(
             now,
@@ -951,5 +1042,184 @@ mod tests {
                 "{name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use crate::demo::demo_library;
+    use crate::playlist_io::PlaylistFormat;
+
+    fn control_api() -> AgentApi {
+        let (lib, playlists) = demo_library();
+        let mut api = AgentApi::new(
+            lib,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_scan: false,
+                require_confirmation: true,
+            },
+        );
+        api.playlists = playlists;
+        api
+    }
+
+    #[test]
+    fn proof19_previous_without_history_is_refused() {
+        let mut api = control_api();
+        assert!(
+            api.previous(1).is_err(),
+            "previous with no history claimed success"
+        );
+        assert!(!api.audit().last().unwrap().ok);
+    }
+
+    #[test]
+    fn proof19_invalid_ab_loop_refused_and_preserves_existing() {
+        let mut api = control_api();
+        assert!(api.set_ab_loop(Some(1.0), Some(2.0), 1).unwrap());
+        assert!(api.set_ab_loop(Some(2.0), Some(1.0), 2).is_err());
+        assert_eq!(
+            api.player.ab_loop,
+            Some((1.0, 2.0)),
+            "invalid loop cleared existing"
+        );
+        assert!(!api.audit().last().unwrap().ok);
+        assert!(api.set_ab_loop(Some(1.0), None, 3).is_err());
+        assert_eq!(api.player.ab_loop, Some((1.0, 2.0)));
+        assert!(!api.set_ab_loop(None, None, 4).unwrap());
+        assert_eq!(api.player.ab_loop, None);
+    }
+
+    #[test]
+    fn proof19_export_missing_playlist_audited_and_echo_capped() {
+        let mut api = control_api();
+        let evil = format!("nope\n{}", "x".repeat(500));
+        let err = api
+            .export_playlist(&evil, PlaylistFormat::M3u, 1)
+            .unwrap_err();
+        assert!(
+            err.chars().count() <= 220,
+            "error echoed unbounded name: {}",
+            err.len()
+        );
+        assert_eq!(api.audit().len(), 1, "failed export was not audited");
+        assert!(!api.audit()[0].ok);
+        assert!(!api.audit()[0].detail.contains('\n'));
+    }
+
+    #[test]
+    fn proof19_import_duplicate_empty_and_cap_refused() {
+        let mut api = control_api();
+        let text = "#EXTM3U\n/missing.mp3\n";
+        api.import_playlist(
+            "Mix",
+            text,
+            PlaylistFormat::M3u,
+            std::path::Path::new("/"),
+            true,
+            1,
+        )
+        .unwrap();
+        let n = api.playlists.len();
+        assert!(
+            api.import_playlist(
+                "Mix",
+                text,
+                PlaylistFormat::M3u,
+                std::path::Path::new("/"),
+                true,
+                2
+            )
+            .is_err(),
+            "duplicate playlist name makes name-addressed verbs ambiguous"
+        );
+        assert_eq!(api.playlists.len(), n);
+        assert!(!api.audit().last().unwrap().ok);
+        assert!(
+            api.import_playlist(
+                "  ",
+                text,
+                PlaylistFormat::M3u,
+                std::path::Path::new("/"),
+                true,
+                3
+            )
+            .is_err(),
+            "empty playlist name accepted"
+        );
+        while api.playlists.len() < crate::persist::MAX_PLAYLISTS {
+            let i = api.playlists.len();
+            api.playlists.push(Playlist::new(format!("p{i}")));
+        }
+        assert!(
+            api.import_playlist(
+                "OneMore",
+                text,
+                PlaylistFormat::M3u,
+                std::path::Path::new("/"),
+                true,
+                4
+            )
+            .is_err(),
+            "import past MAX_PLAYLISTS accepted (persist would drop it)"
+        );
+    }
+
+    #[test]
+    fn proof19_queue_page_fills_past_dangling_ids() {
+        let mut api = control_api();
+        let ids: Vec<u64> = api.library.tracks().iter().map(|t| t.id).collect();
+        api.play(ids[0], 1).unwrap();
+        api.library.remove(ids[1]);
+        api.library.remove(ids[2]);
+        let (page, total) = api.queue_page(1).unwrap();
+        assert_eq!(page.len(), 1, "dangling ids starved the page: {page:?}");
+        assert_eq!(page[0].id, ids[3]);
+        assert_eq!(total, ids.len() - 3, "total counts dangling ids");
+    }
+
+    #[test]
+    fn proof19_bookmark_position_and_label_validated() {
+        let mut api = control_api();
+        let id = api.library.tracks()[0].id;
+        assert!(
+            api.add_bookmark(id, 1.0e9, "far", 1).is_err(),
+            "bookmark past duration"
+        );
+        assert!(api.add_bookmark(id, 10.0, "a\nb\tc", 2).is_ok());
+        assert!(
+            !api.bookmarks[0].2.chars().any(|c| c.is_control()),
+            "control chars stored in bookmark label: {:?}",
+            api.bookmarks[0].2
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    #[test]
+    fn proof218b_clear_playlist_error_echo_is_bounded() {
+        // export_playlist caps the echoed name; clear_playlist
+        // reflected a caller-supplied name unbounded in its
+        // error (the audit log was capped, the return was not).
+        let mut api = AgentApi::new(
+            Library::new(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_scan: false,
+                require_confirmation: true,
+            },
+        );
+        let err = api
+            .clear_playlist(&"x".repeat(100_000), true, 0)
+            .unwrap_err();
+        assert!(err.len() < 256, "error echoed {} bytes", err.len());
+        assert!(api.audit()[0].detail.chars().count() <= 200);
     }
 }

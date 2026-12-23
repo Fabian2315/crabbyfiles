@@ -679,10 +679,7 @@ impl App {
                     // The filter rides in the same sidecar as an
                     // extra line; an unknown filter label is
                     // structural corruption, not "no filter".
-                    let filter_label = text
-                        .lines()
-                        .find_map(|l| l.strip_prefix("filter "))
-                        .map(|name| name.trim());
+                    let filter_label = crabby_image_viewer::edit::sidecar_filter_label(&text);
                     let filter = match filter_label {
                         None => Some(Filter::None),
                         Some(name) => FILTERS
@@ -1379,7 +1376,17 @@ impl App {
                 // Save validation mirrors the loader: never
                 // persist a sidecar the next load would reject
                 // or truncate (over-cap album/tag/path).
-                let text = self.library.to_sidecar();
+                // Checked writer: a truncating serialize
+                // plus loadability validation reported a
+                // successful save while dropping overflow
+                // curation. Refuse and preserve instead.
+                let text = match self.library.to_sidecar_checked() {
+                    Ok(text) => text,
+                    Err(e) => {
+                        self.status = format!("Library sidecar not saved: {e}");
+                        return;
+                    }
+                };
                 if let Err(e) =
                     crabby_image_viewer::library::PhotoLibrary::validate_sidecar_text(&text)
                 {
@@ -2011,7 +2018,10 @@ impl App {
             return;
         };
         let names = self.group_names(&group.members);
-        self.dismissed.dismiss(&names);
+        if !self.dismissed.dismiss(&names) {
+            self.status = "Dismissal cap reached: group not dismissed (sidecar is full)".into();
+            return;
+        }
         let persisted = match self.tools_base_dir() {
             Some(base) if !self.dismissed_blocked => self
                 .dismissed

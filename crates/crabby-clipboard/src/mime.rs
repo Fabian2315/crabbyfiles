@@ -164,6 +164,16 @@ pub fn canonicalize_mime(input: &str) -> Result<MimeType, String> {
         if !valid_token(&name) {
             return Err(format!("invalid MIME parameter name {name:?}"));
         }
+        // Parameter values are rendered back into headers:
+        // control characters (CRLF above all), spaces and
+        // separators are injection, not data.
+        if value.is_empty()
+            || value
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ' ' | ';' | ',' | '"' | '\\'))
+        {
+            return Err(format!("invalid MIME parameter value for {name:?}"));
+        }
         if params.iter().any(|(n, _)| *n == name) {
             return Err(format!("duplicate MIME parameter {name:?}"));
         }
@@ -257,19 +267,56 @@ pub fn parse_accept(header: &str) -> Result<Vec<AcceptEntry>, String> {
         // Split off q parameter before canonicalising.
         let mut range_part = String::new();
         let mut quality_milli = 1000u32;
+        let mut seen_q = false;
         for (i, seg) in part.split(';').enumerate() {
             let seg = seg.trim();
             if i == 0 {
                 range_part.push_str(seg);
-            } else if let Some(q) = seg.strip_prefix("q=") {
-                let value: f64 = q
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid q value {q:?}"))?;
-                if !(0.0..=1.0).contains(&value) {
-                    return Err(format!("q value {value} out of range 0..=1"));
+            } else if seg
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+            {
+                // Parameter names are case-insensitive and
+                // may carry spaces (`Q=0`, `q =0`): q=0
+                // means "not acceptable" and must not be
+                // bypassed by spelling. Duplicates refuse.
+                if seen_q {
+                    return Err("duplicate q parameter".into());
                 }
-                quality_milli = (value * 1000.0).round() as u32;
+                seen_q = true;
+                let q = seg.split_once('=').map(|(_, v)| v).unwrap_or("").trim();
+                // Strict RFC 9110 qvalue grammar:
+                // `"0" ["." 0*3DIGIT] / "1" ["." 0*3"0"]`.
+                // A float parse would also accept `1e-1`,
+                // `+0.5`, `NaN`-adjacent spellings and
+                // 4+-decimal values that round across the
+                // q=0 refusal boundary (`0.0004` -> 0).
+                let (whole, frac) = match q.split_once('.') {
+                    Some((whole, frac)) => (whole, Some(frac)),
+                    None => (q, None),
+                };
+                let frac_ok = match frac {
+                    None => true,
+                    Some(frac) => {
+                        frac.len() <= 3
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                            && (whole != "1" || frac.bytes().all(|b| b == b'0'))
+                    }
+                };
+                if !matches!(whole, "0" | "1") || !frac_ok {
+                    return Err(format!("invalid q value {q:?}"));
+                }
+                let frac_milli: u32 = match frac {
+                    None => 0,
+                    Some(frac) => {
+                        let mut digits = frac.to_string();
+                        while digits.len() < 3 {
+                            digits.push('0');
+                        }
+                        digits.parse().unwrap_or(0)
+                    }
+                };
+                quality_milli = if whole == "1" { 1000 } else { frac_milli };
             } else {
                 range_part.push(';');
                 range_part.push_str(seg);
@@ -320,8 +367,10 @@ pub struct NegotiatedMime {
 /// highest quality, then most specific range, then
 /// earliest offered (server preference). `q=0` means
 /// "not acceptable" and excludes even via wildcard, per
-/// RFC 9110. Returns `None` when nothing offered is
-/// acceptable.
+/// RFC 9110. A wildcard on the offered side (`*/*`,
+/// `text/*`) is a range, not a concrete format a peer
+/// can send, so it is never chosen. Returns `None` when
+/// nothing offered is acceptable.
 pub fn negotiate_mime(
     accept_header: &str,
     offered: &[&str],
@@ -337,6 +386,12 @@ pub fn negotiate_mime(
     let mut best: Option<(u32, u32, usize)> = None; // (quality, specificity, index)
     let mut refused = Vec::new();
     for (idx, mime) in offered_mimes.iter().enumerate() {
+        // Wildcard offered formats are ranges, not
+        // concrete formats: never negotiated, never
+        // reported refused.
+        if mime.essence.ends_with("/*") {
+            continue;
+        }
         // Most specific matching range decides quality.
         let mut chosen: Option<(u32, u32)> = None; // (specificity, quality)
         for entry in &accept {
@@ -344,8 +399,17 @@ pub fn negotiate_mime(
             if spec == u32::MAX {
                 continue;
             }
-            if chosen.is_none_or(|(s, _)| spec >= s) {
-                chosen = Some((spec, entry.quality_milli));
+            // Most specific range wins; on a specificity
+            // tie the lowest quality wins, so a duplicated
+            // range cannot override an explicit q=0
+            // refusal (`text/plain;q=0, text/plain;q=1`).
+            match chosen {
+                None => chosen = Some((spec, entry.quality_milli)),
+                Some((s, _)) if spec > s => chosen = Some((spec, entry.quality_milli)),
+                Some((s, q)) if spec == s && entry.quality_milli < q => {
+                    chosen = Some((spec, entry.quality_milli));
+                }
+                _ => {}
             }
         }
         match chosen {

@@ -265,32 +265,111 @@ fn test_bit_mag(a: &[u32], bit: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Magnitude division by binary long division. Work is
-/// bits × limbs, bounded by the limb cap (≤ ~8.4M word
-/// operations at the cap), so no Knuth D is needed.
+/// Magnitude division by Knuth's Algorithm D (TAOCP
+/// 4.3.1): limb-at-a-time long division with quotient
+/// estimation from the leading two limbs. The previous
+/// bit-by-bit division shifted/subtracted the whole
+/// remainder for every dividend bit, so Euclid's worst
+/// case inside the limb cap (consecutive Fibonacci
+/// numbers, ~16k bits) cost billions of limb operations
+/// and `gcd`/`mod_inverse`/`is_probable_prime` inherited
+/// the blowup; Algorithm D is O(n*m) limb operations.
 fn divmod_mag(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
     if cmp_mag(a, b) == Ordering::Less {
         return (Vec::new(), a.to_vec());
     }
-    let mut quotient = vec![0u32; a.len()];
-    let mut rem: Vec<u32> = Vec::new();
-    for bit in (0..bit_len_mag(a)).rev() {
-        // rem = 2*rem + next bit of a
-        let mut carry = if test_bit_mag(a, bit) { 1u32 } else { 0 };
-        for limb in rem.iter_mut() {
-            let next = *limb >> 31;
-            *limb = (*limb << 1) | carry;
+    if b.len() == 1 {
+        let (q, r) = divmod_small_mag(a, b[0]);
+        return (q, if r == 0 { Vec::new() } else { vec![r] });
+    }
+    let n = b.len();
+    let m = a.len() - n;
+    // Normalise so the divisor's top limb has its high bit
+    // set; quotient estimates are then off by at most 2.
+    let shift = b[n - 1].leading_zeros();
+    let shl = |v: &[u32], extra: bool| -> Vec<u32> {
+        if shift == 0 {
+            let mut out = v.to_vec();
+            if extra {
+                out.push(0);
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(v.len() + 1);
+        let mut carry = 0u32;
+        for &limb in v {
+            out.push((limb << shift) | carry);
+            carry = limb >> (32 - shift);
+        }
+        if extra || carry != 0 {
+            out.push(carry);
+        }
+        out
+    };
+    let vn = shl(b, false);
+    let mut un = shl(a, true);
+    if un.len() == a.len() {
+        un.push(0);
+    }
+    let mut q = vec![0u32; m + 1];
+    let b32: u64 = 1 << 32;
+    for j in (0..=m).rev() {
+        let numer = ((un[j + n] as u64) << 32) | un[j + n - 1] as u64;
+        let mut qhat = numer / vn[n - 1] as u64;
+        let mut rhat = numer % vn[n - 1] as u64;
+        loop {
+            if qhat >= b32 || qhat * vn[n - 2] as u64 > ((rhat << 32) | un[j + n - 2] as u64) {
+                qhat -= 1;
+                rhat += vn[n - 1] as u64;
+                if rhat < b32 {
+                    continue;
+                }
+            }
+            break;
+        }
+        // un[j..=j+n] -= qhat * vn
+        let mut borrow: i64 = 0;
+        let mut carry: u64 = 0;
+        for i in 0..n {
+            let prod = qhat * vn[i] as u64 + carry;
+            carry = prod >> 32;
+            let sub = un[j + i] as i64 - (prod as u32) as i64 - borrow;
+            if sub < 0 {
+                un[j + i] = (sub + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                un[j + i] = sub as u32;
+                borrow = 0;
+            }
+        }
+        let sub = un[j + n] as i64 - carry as i64 - borrow;
+        if sub < 0 {
+            // qhat was one too large: add the divisor back.
+            un[j + n] = (sub + (1i64 << 32)) as u32;
+            qhat -= 1;
+            let mut carry2: u64 = 0;
+            for i in 0..n {
+                let sum = un[j + i] as u64 + vn[i] as u64 + carry2;
+                un[j + i] = sum as u32;
+                carry2 = sum >> 32;
+            }
+            un[j + n] = un[j + n].wrapping_add(carry2 as u32);
+        } else {
+            un[j + n] = sub as u32;
+        }
+        q[j] = qhat as u32;
+    }
+    // Denormalise the remainder.
+    let mut rem = un[..n].to_vec();
+    if shift > 0 {
+        let mut carry = 0u32;
+        for i in (0..n).rev() {
+            let next = rem[i] << (32 - shift);
+            rem[i] = (rem[i] >> shift) | carry;
             carry = next;
         }
-        if carry != 0 {
-            rem.push(carry);
-        }
-        if cmp_mag(&rem, b) != Ordering::Less {
-            rem = sub_mag(&rem, b);
-            quotient[bit / 32] |= 1u32 << (bit % 32);
-        }
     }
-    (trim(quotient), trim(rem))
+    (trim(q), trim(rem))
 }
 
 impl BigInt {
@@ -355,6 +434,11 @@ impl BigInt {
     /// (no separators, no whitespace inside; surrounding
     /// whitespace is trimmed). Refuses over-long input.
     pub fn parse_decimal(text: &str) -> Option<BigInt> {
+        // Cap before trimming: whitespace padding bypassed
+        // the digit cap and was scanned unbounded.
+        if text.len() > MAX_BIGINT_DIGITS + 32 {
+            return None;
+        }
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_BIGINT_DIGITS + 1 {
             return None;
@@ -389,6 +473,9 @@ impl BigInt {
 
     /// Parse hexadecimal: optional sign, optional `0x`.
     pub fn parse_hex(text: &str) -> Option<BigInt> {
+        if text.len() > MAX_BIGINT_LIMBS * 8 + 32 {
+            return None;
+        }
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_BIGINT_LIMBS * 8 + 3 {
             return None;
@@ -665,7 +752,10 @@ impl BigInt {
                 BigInt::one()
             });
         }
-        let est_bits = (self.bit_len() as u128) * exp as u128;
+        // Result bits <= (bit_len - 1) * exp + 1; charging
+        // bit_len * exp refused 2^16383, which fits the cap
+        // exactly.
+        let est_bits = ((self.bit_len() - 1) as u128) * exp as u128 + 1;
         if est_bits > (MAX_BIGINT_LIMBS * 32) as u128 {
             return None;
         }
@@ -696,18 +786,38 @@ impl BigInt {
         if modulus.mag == [1] {
             return Some(BigInt::zero());
         }
-        let work = exp.bit_len() as u128 * modulus.mag.len() as u128 * modulus.mag.len() as u128;
+        // Each bit costs up to two multiplications and two
+        // remainder divisions of modulus-sized operands, so
+        // charge four n^2 units per bit, not one.
+        let work =
+            4u128 * exp.bit_len() as u128 * modulus.mag.len() as u128 * modulus.mag.len() as u128;
         if work > MAX_LEAP12_WORK {
             return None;
+        }
+        // Multiply two residues and reduce, working on raw
+        // magnitudes: the unreduced product of two residues
+        // can reach twice the modulus limb count and must not
+        // be refused by the *result* limb cap that `mul`
+        // enforces (that made moduli over ~8192 bits unusable
+        // even for a two-bit exponent). The product is bounded
+        // by (2 * MAX_BIGINT_LIMBS) limbs and the work budget
+        // above.
+        fn mul_mod(a: &BigInt, b: &BigInt, modulus: &BigInt) -> BigInt {
+            let product = mul_mag(&a.mag, &b.mag);
+            let (_, rem) = divmod_mag(&product, &modulus.mag);
+            BigInt {
+                sign: if rem.is_empty() { 0 } else { 1 },
+                mag: rem,
+            }
         }
         let mut result = BigInt::one();
         let mut base = self.rem_euclid(modulus)?;
         for bit in 0..exp.bit_len() {
             if exp.test_bit(bit) {
-                result = result.mul(&base)?.rem_euclid(modulus)?;
+                result = mul_mod(&result, &base, modulus);
             }
             if bit + 1 < exp.bit_len() {
-                base = base.mul(&base)?.rem_euclid(modulus)?;
+                base = mul_mod(&base, &base, modulus);
             }
         }
         Some(result)
@@ -791,12 +901,17 @@ impl BigInt {
                 // Converged from above; x is the floor root
                 // (adjust defensively by at most a step).
                 let mut root = x;
-                while root.mul(&root)? > *self {
+                // Compare squares on raw magnitudes: near the
+                // limb cap, (root+1)^2 legitimately exceeds
+                // MAX_BIGINT_LIMBS and the capped `mul` refused
+                // the largest representable inputs outright.
+                let square_cmp = |v: &BigInt| cmp_mag(&mul_mag(&v.mag, &v.mag), &self.mag);
+                while square_cmp(&root) == Ordering::Greater {
                     root = root.sub(&BigInt::one())?;
                 }
                 loop {
                     let next = root.add(&BigInt::one())?;
-                    if next.mul(&next)? > *self {
+                    if square_cmp(&next) == Ordering::Greater {
                         return Some(root);
                     }
                     root = next;
@@ -809,7 +924,7 @@ impl BigInt {
 
     pub fn is_square(&self) -> Option<bool> {
         let root = self.isqrt()?;
-        Some(root.mul(&root)? == *self)
+        Some(cmp_mag(&mul_mag(&root.mag, &root.mag), &self.mag) == Ordering::Equal)
     }
 
     /// Miller–Rabin with the first twelve prime bases.
@@ -1010,15 +1125,77 @@ fn neighbours(u: &[f64], i: usize, boundary: Boundary) -> (f64, f64) {
     (left, right)
 }
 
+/// Product/quotient of positive finite factors via
+/// mantissa/exponent decomposition, so intermediate
+/// over/underflow cannot refuse or zero a representable
+/// result (alpha*dt/dx^2 with all three at 1e-200 is 1,
+/// not 0/0). Returns inf/0 only when the true result is
+/// out of f64 range.
+fn scaled_ratio(numerators: &[f64], denominators: &[f64]) -> f64 {
+    // A zero numerator is exactly zero however extreme the
+    // other factors: decompose(0) invented a mantissa and
+    // exponent, and 0 * inf read as NaN (zero-speed
+    // advection on an extreme grid refused).
+    if numerators.iter().any(|v| *v == 0.0) {
+        return 0.0;
+    }
+    fn decompose(v: f64) -> (f64, i32) {
+        // v > 0 finite. Normalise subnormals first.
+        let mut v = v;
+        let mut adjust = 0i32;
+        if v < f64::MIN_POSITIVE {
+            v *= 2f64.powi(64);
+            adjust = -64;
+        }
+        let bits = v.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
+        let mant = f64::from_bits((bits & ((1u64 << 52) - 1)) | (1023u64 << 52));
+        (mant, exp)
+    }
+    let mut mant = 1.0f64;
+    let mut exp = 0i32;
+    for &v in numerators {
+        let (m, e) = decompose(v);
+        mant *= m;
+        exp += e;
+    }
+    for &v in denominators {
+        let (m, e) = decompose(v);
+        mant /= m;
+        exp -= e;
+    }
+    // mant is within [2^-4, 2^4] for the factor counts
+    // used here; scale by 2^exp in chunks.
+    let mut out = mant;
+    let mut e = exp;
+    while e > 0 {
+        let step = e.min(512);
+        out *= 2f64.powi(step);
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        out *= 2f64.powi(-step);
+        e += step;
+    }
+    out
+}
+
 fn pde_solution(values: Vec<f64>, dx: f64, dt: f64, steps: usize) -> Option<PdeSolution> {
     let max_abs = values.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     // Scale before squaring so huge-but-finite grids do not
-    // overflow the norm.
+    // overflow the norm; order the final product by
+    // magnitude so dx * scaled cannot overflow before the
+    // square root (dx = 1.7e308, values O(1)).
     let l2_norm = if max_abs == 0.0 {
         0.0
     } else {
         let scaled: f64 = values.iter().map(|v| (v / max_abs).powi(2)).sum();
-        fin(max_abs * (dx * scaled).sqrt())?
+        // Three-factor product via exponent decomposition:
+        // max_abs * sqrt(scaled) overflowed before the
+        // tiny sqrt(dx) could shrink it (4096 values of
+        // 1e308 at dx = 1e-300 refused).
+        fin(scaled_ratio(&[max_abs, scaled.sqrt(), dx.sqrt()], &[]))?
     };
     Some(PdeSolution {
         values,
@@ -1035,7 +1212,7 @@ pub fn heat_stability_limit(alpha: f64, dx: f64) -> Option<f64> {
     if !alpha.is_finite() || alpha <= 0.0 || !dx.is_finite() || dx <= 0.0 {
         return None;
     }
-    fin(dx * dx / (2.0 * alpha))
+    fin(scaled_ratio(&[dx, dx], &[2.0, alpha]))
 }
 
 /// Courant number c·dt/dx for wave/advection schemes.
@@ -1043,7 +1220,7 @@ pub fn courant_number(speed: f64, dx: f64, dt: f64) -> Option<f64> {
     if !speed.is_finite() || !dx.is_finite() || dx <= 0.0 || !dt.is_finite() || dt <= 0.0 {
         return None;
     }
-    fin(speed.abs() * dt / dx)
+    fin(scaled_ratio(&[speed.abs(), dt], &[dx]))
 }
 
 /// Discrete L2 norm sqrt(dx · Σu²), overflow-scaled.
@@ -1086,7 +1263,7 @@ pub fn heat_explicit(
         fin(l)?;
         fin(r)?;
     }
-    let r = alpha * dt / (dx * dx);
+    let r = scaled_ratio(&[alpha, dt], &[dx, dx]);
     if !r.is_finite() || r > 0.5 {
         return None;
     }
@@ -1101,7 +1278,10 @@ pub fn heat_explicit(
                 continue;
             }
             let (l, rr) = neighbours(&u, i, boundary);
-            next[i] = fin(u[i] + r * (l - 2.0 * u[i] + rr))?;
+            // Convex combination (r <= 1/2): the Laplacian
+            // form overflowed for opposite-extreme neighbours
+            // although the update is a weighted average.
+            next[i] = fin(r * l + (1.0 - 2.0 * r) * u[i] + r * rr)?;
         }
         std::mem::swap(&mut u, &mut next);
     }
@@ -1129,10 +1309,15 @@ pub fn heat_crank_nicolson(
         fin(l)?;
         fin(r)?;
     }
-    let r = alpha * dt / (dx * dx);
+    let r = scaled_ratio(&[alpha, dt], &[dx, dx]);
     if !r.is_finite() {
         return None;
     }
+    // For r > 1 divide the whole tridiagonal system by r:
+    // coefficients and RHS then stay O(1) instead of
+    // cancelling (r/2) + (1-r) + (r/2) to zero at r ~ 1e308
+    // for a constant grid.
+    let inv_r = if r > 1.0 { 1.0 / r } else { 1.0 };
     let n = initial.len();
     let mut u = initial.to_vec();
     apply_boundary(&mut u, boundary);
@@ -1148,12 +1333,12 @@ pub fn heat_crank_nicolson(
         return pde_solution(u, dx, dt, steps);
     }
     // Tridiagonal coefficients (constant across steps).
-    let mut a = vec![-r / 2.0; m]; // sub-diagonal
-    let mut b = vec![1.0 + r; m]; // diagonal
-    let mut c = vec![-r / 2.0; m]; // super-diagonal
+    let mut a = vec![-0.5 * r * inv_r; m]; // sub-diagonal
+    let mut b = vec![(1.0 + r) * inv_r; m]; // diagonal
+    let mut c = vec![-0.5 * r * inv_r; m]; // super-diagonal
     if matches!(boundary, Boundary::NeumannZero) {
-        c[0] = -r;
-        a[m - 1] = -r;
+        c[0] = -r * inv_r;
+        a[m - 1] = -r * inv_r;
     }
     // Thomas forward sweep factors (reused every step).
     let mut c_star = vec![0.0; m];
@@ -1189,7 +1374,27 @@ pub fn heat_crank_nicolson(
             } else {
                 (l, rr)
             };
-            rhs[k] = fin((r / 2.0) * l + (1.0 - r) * u[i] + (r / 2.0) * rr)?;
+            // u + (r/2)(l - 2u + rr), scaled by inv_r and
+            // grouped so a constant grid is exact at any r
+            // and opposite extremes do not overflow the
+            // Laplacian before scaling.
+            let lap = (l / 2.0 - u[i]) + (rr / 2.0 - u[i]) + u[i]; // half-Laplacian
+            let mut value = inv_r * u[i] + r * inv_r * lap;
+            // Dirichlet neighbours are known constants, not
+            // unknowns: their implicit-side coupling
+            // (r/2)*boundary moves to the RHS. It was
+            // missing entirely, so a constant grid with
+            // nonzero boundaries decayed by 1/(1+r) per step
+            // (zero-boundary tests could not see it).
+            if matches!(boundary, Boundary::Dirichlet(..)) {
+                if k == 0 {
+                    value += 0.5 * r * inv_r * u[0];
+                }
+                if k + 1 == m {
+                    value += 0.5 * r * inv_r * u[n - 1];
+                }
+            }
+            rhs[k] = fin(value)?;
         }
         d_star[0] = rhs[0] / denom[0];
         for k in 1..m {
@@ -1231,7 +1436,7 @@ pub fn wave_explicit(
         fin(l)?;
         fin(r)?;
     }
-    let cfl = speed * dt / dx;
+    let cfl = scaled_ratio(&[speed, dt], &[dx]);
     if !cfl.is_finite() || cfl > 1.0 {
         return None;
     }
@@ -1249,7 +1454,8 @@ pub fn wave_explicit(
             continue;
         }
         let (l, rr) = neighbours(&prev, i, boundary);
-        cur[i] = fin(prev[i] + dt * velocity[i] + 0.5 * r2 * (l - 2.0 * prev[i] + rr))?;
+        let lap = (l / 2.0 - prev[i]) + (rr / 2.0 - prev[i]) + prev[i];
+        cur[i] = fin(prev[i] + dt * velocity[i] + r2 * lap)?;
     }
     apply_boundary(&mut cur, boundary);
     for _ in 1..steps {
@@ -1259,7 +1465,8 @@ pub fn wave_explicit(
                 continue;
             }
             let (l, rr) = neighbours(&cur, i, boundary);
-            next[i] = fin(2.0 * cur[i] - prev[i] + r2 * (l - 2.0 * cur[i] + rr))?;
+            let lap = (l / 2.0 - cur[i]) + (rr / 2.0 - cur[i]) + cur[i];
+            next[i] = fin(cur[i] + (cur[i] - prev[i]) + 2.0 * r2 * lap)?;
         }
         apply_boundary(&mut next, boundary);
         prev = cur;
@@ -1288,7 +1495,7 @@ pub fn advection_upwind(
         fin(l)?;
         fin(r)?;
     }
-    let cfl = velocity * dt / dx;
+    let cfl = velocity.signum() * scaled_ratio(&[velocity.abs(), dt], &[dx]);
     if !cfl.is_finite() || cfl.abs() > 1.0 {
         return None;
     }
@@ -1303,10 +1510,13 @@ pub fn advection_upwind(
                 continue;
             }
             let (l, rr) = neighbours(&u, i, boundary);
+            // Convex combination form: u - cfl*(u-l)
+            // overflows the difference at opposite extremes
+            // although the update is a weighted average.
             next[i] = fin(if cfl >= 0.0 {
-                u[i] - cfl * (u[i] - l)
+                (1.0 - cfl) * u[i] + cfl * l
             } else {
-                u[i] - cfl * (rr - u[i])
+                (1.0 + cfl) * u[i] - cfl * rr
             })?;
         }
         std::mem::swap(&mut u, &mut next);
@@ -1318,7 +1528,7 @@ pub fn advection_upwind(
 /// `h`) by successive over-relaxation. `initial` supplies
 /// the guess and the fixed Dirichlet boundary values;
 /// `rhs` is f at every point (boundary entries ignored).
-/// Returns (grid, iterations used, final max update).
+/// Returns (grid, iterations used, final max residual).
 /// Refuses if `tol` is not reached within `max_iterations`
 /// rather than returning an unconverged grid as if solved.
 pub fn poisson_2d_sor(
@@ -1353,20 +1563,39 @@ pub fn poisson_2d_sor(
         return None;
     }
     let mut u = initial.to_vec();
-    let h2 = h * h;
     for iteration in 1..=max_iterations {
-        let mut max_update = 0.0f64;
+        let mut max_residual = 0.0f64;
         for i in 1..rows - 1 {
             for j in 1..cols - 1 {
+                // Neighbour average grouped by quarters: the
+                // raw sum overflowed on a constant huge grid
+                // that is already the exact solution. The
+                // h^2 * rhs term is formed by scaled_ratio
+                // so tiny/huge h cannot over/underflow it.
+                let source = if rhs[i][j] == 0.0 {
+                    0.0
+                } else {
+                    rhs[i][j].signum() * scaled_ratio(&[h, h, rhs[i][j].abs()], &[4.0])
+                };
                 let target =
-                    (u[i - 1][j] + u[i + 1][j] + u[i][j - 1] + u[i][j + 1] - h2 * rhs[i][j]) / 4.0;
-                let update = omega * (target - u[i][j]);
+                    u[i - 1][j] / 4.0 + u[i + 1][j] / 4.0 + u[i][j - 1] / 4.0 + u[i][j + 1] / 4.0
+                        - source;
+                if !target.is_finite() {
+                    return None;
+                }
+                // Convergence is judged on the residual
+                // (target - u), not the update: with tiny
+                // omega the update is below tol on the first
+                // sweep although the grid is nowhere near
+                // solved, and that was certified as success.
+                let residual = target - u[i][j];
+                max_residual = max_residual.max(residual.abs());
+                let update = omega * target - omega * u[i][j];
                 u[i][j] = fin(u[i][j] + update)?;
-                max_update = max_update.max(update.abs());
             }
         }
-        if max_update < tol {
-            return Some((u, iteration, max_update));
+        if max_residual < tol {
+            return Some((u, iteration, max_residual));
         }
         if iteration == max_iterations {
             return None;
@@ -1553,8 +1782,11 @@ impl Hmm {
         let n = self.n_states();
         let t_len = observations.len();
         let mut beta = vec![vec![0.0; n]; t_len];
+        // fin(): 1/scales overflows for subnormal scales and
+        // the last row returned inf as success.
+        let last = fin(1.0 / scales[t_len - 1])?;
         for v in beta[t_len - 1].iter_mut() {
-            *v = 1.0 / scales[t_len - 1];
+            *v = last;
         }
         for t in (0..t_len - 1).rev() {
             let obs = observations[t + 1];
@@ -1568,16 +1800,49 @@ impl Hmm {
         Some(beta)
     }
 
+    /// Row-normalised backward pass for internal use:
+    /// gamma/xi renormalise per time step, so any per-row
+    /// scale works. The public scaled `backward` refuses
+    /// subnormal forward scales (1/scale = inf) although
+    /// gamma is perfectly representable — posterior and
+    /// expected transitions must not inherit that refusal.
+    fn backward_normalised(&self, observations: &[usize]) -> Option<Vec<Vec<f64>>> {
+        self.check_observations(observations)?;
+        let n = self.n_states();
+        let t_len = observations.len();
+        let mut beta = vec![vec![1.0; n]; t_len];
+        for t in (0..t_len - 1).rev() {
+            let obs = observations[t + 1];
+            let mut row_max = 0.0f64;
+            for i in 0..n {
+                let sum: f64 = (0..n)
+                    .map(|j| self.transition[i][j] * self.emission[j][obs] * beta[t + 1][j])
+                    .sum();
+                if !sum.is_finite() {
+                    return None;
+                }
+                beta[t][i] = sum;
+                row_max = row_max.max(sum.abs());
+            }
+            if row_max > 0.0 {
+                for v in beta[t].iter_mut() {
+                    *v /= row_max;
+                }
+            }
+        }
+        Some(beta)
+    }
+
     /// Posterior state probabilities gamma[t][i] =
     /// P(state_t = i | all observations).
     pub fn posterior(&self, observations: &[usize]) -> Option<Vec<Vec<f64>>> {
         let fwd = self.forward(observations)?;
-        let beta = self.backward(observations, &fwd.scales)?;
+        let beta = self.backward_normalised(observations)?;
         let mut gamma = vec![vec![0.0; self.n_states()]; observations.len()];
         for t in 0..observations.len() {
             let mut sum = 0.0;
             for i in 0..self.n_states() {
-                gamma[t][i] = fwd.alpha[t][i] * beta[t][i] * fwd.scales[t];
+                gamma[t][i] = fwd.alpha[t][i] * beta[t][i];
                 sum += gamma[t][i];
             }
             if !sum.is_finite() || sum <= 0.0 {
@@ -1596,7 +1861,7 @@ impl Hmm {
     /// visits to i before the last time step).
     pub fn expected_transitions(&self, observations: &[usize]) -> Option<Vec<Vec<f64>>> {
         let fwd = self.forward(observations)?;
-        let beta = self.backward(observations, &fwd.scales)?;
+        let beta = self.backward_normalised(observations)?;
         let n = self.n_states();
         let mut xi_sum = vec![vec![0.0; n]; n];
         for t in 0..observations.len().saturating_sub(1) {
@@ -1845,7 +2110,13 @@ impl<F: FnMut(&[f64]) -> f64> Objective<'_, F> {
 fn random_point(rng: &mut SplitMix64, bounds: &[(f64, f64)]) -> Vec<f64> {
     bounds
         .iter()
-        .map(|(lo, hi)| lo + unit(rng) * (hi - lo))
+        // Lerp form: hi - lo overflows for opposite-signed
+        // huge bounds and the point landed at inf, outside
+        // the box it claims to sample.
+        .map(|(lo, hi)| {
+            let u = unit(rng);
+            lo * (1.0 - u) + hi * u
+        })
         .collect()
 }
 
@@ -2101,7 +2372,48 @@ pub fn genetic_algorithm<F: FnMut(&[f64]) -> f64>(
 // ---------------------------------------------------------------------
 
 fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
+    // Scaled by the largest entry: the raw sum overflowed
+    // for a constant 1e308 series.
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let n = values.len() as f64;
+    // Neumaier compensation: in input order the scaled
+    // terms of [1, 1e308, -1e308] are [3e-309, 1/3, -1/3]
+    // and the tiny term was absorbed by the 1/3 before
+    // the -1/3 cancelled it, reporting mean 0 not 1/3.
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for v in values {
+        let term = (v / scale) / n;
+        let next = sum + term;
+        if sum.abs() >= term.abs() {
+            compensation += (sum - next) + term;
+        } else {
+            compensation += (term - next) + sum;
+        }
+        sum = next;
+    }
+    (sum + compensation) * scale
+}
+
+/// Centred series in units of its largest deviation, or
+/// `None` for a constant series.
+fn centred_deviations(values: &[f64]) -> Option<Vec<f64>> {
+    let mu = mean(values);
+    let scale = values
+        .iter()
+        .map(|v| (v / 2.0 - mu / 2.0).abs())
+        .fold(0.0f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    Some(
+        values
+            .iter()
+            .map(|v| (v / 2.0 - mu / 2.0) / scale)
+            .collect(),
+    )
 }
 
 /// Autocorrelations at lags 0..=max_lag (biased estimator:
@@ -2115,16 +2427,17 @@ pub fn acf(values: &[f64], max_lag: usize) -> Option<Vec<f64>> {
     if (values.len() as u128) * (max_lag as u128) > MAX_LEAP12_WORK {
         return None;
     }
-    let mu = mean(values);
-    let denom: f64 = values.iter().map(|v| (v - mu).powi(2)).sum();
+    // Autocorrelation is scale-invariant; compute it on
+    // scaled deviations so squared terms cannot over/
+    // underflow at extreme series scales.
+    let dev = centred_deviations(values)?;
+    let denom: f64 = dev.iter().map(|d| d * d).sum();
     if !denom.is_finite() || denom <= 0.0 {
         return None;
     }
     let mut out = Vec::with_capacity(max_lag + 1);
     for lag in 0..=max_lag {
-        let numer: f64 = (lag..values.len())
-            .map(|t| (values[t] - mu) * (values[t - lag] - mu))
-            .sum();
+        let numer: f64 = (lag..values.len()).map(|t| dev[t] * dev[t - lag]).sum();
         out.push(fin(numer / denom)?);
     }
     Some(out)
@@ -2252,25 +2565,57 @@ fn ar_fit_from(
         }
         residuals.push(fin(values[t] - predicted)?);
     }
-    let sse: f64 = residuals.iter().map(|r| r * r).sum();
-    if !sse.is_finite() {
-        return None;
-    }
-    let sigma2 = sse / n as f64;
+    // SSE/SST in scaled units: squared residuals over/
+    // underflowed at extreme series scales.
     let target = &values[order..];
     let mu = mean(target);
-    let sst: f64 = target.iter().map(|v| (v - mu).powi(2)).sum();
-    let r_squared = if sst > 0.0 { 1.0 - sse / sst } else { 0.0 };
+    let res_scale = residuals.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+    let dev_scale = target
+        .iter()
+        .map(|v| (v / 2.0 - mu / 2.0).abs())
+        .fold(0.0f64, f64::max);
+    let sse_scaled: f64 = if res_scale == 0.0 {
+        0.0
+    } else {
+        residuals.iter().map(|r| (r / res_scale).powi(2)).sum()
+    };
+    let sst_scaled: f64 = if dev_scale == 0.0 {
+        0.0
+    } else {
+        target
+            .iter()
+            .map(|v| ((v / 2.0 - mu / 2.0) / dev_scale).powi(2))
+            .sum()
+    };
+    if !sse_scaled.is_finite() || !sst_scaled.is_finite() {
+        return None;
+    }
+    // sigma2 = res_scale^2 * sse_scaled / n, ordered so a
+    // representable result survives; it may still honestly
+    // overflow/underflow when the variance itself is out
+    // of f64 range, in which case the log form below is
+    // what the criteria use.
+    let sigma2 = (sse_scaled / n as f64 * res_scale) * res_scale;
+    let r_squared = if sst_scaled > 0.0 && dev_scale > 0.0 {
+        let ratio = (sse_scaled / sst_scaled) * (res_scale / (2.0 * dev_scale)).powi(2);
+        1.0 - ratio
+    } else {
+        0.0
+    };
     // Gaussian log-likelihood up to a constant; a perfect
     // fit (sigma2 = 0) reports -inf criteria honestly via
     // a floor instead of NaN.
-    let log_sigma2 = if sigma2 > 0.0 { sigma2.ln() } else { -700.0 };
+    let log_sigma2 = if sse_scaled > 0.0 {
+        (sse_scaled / n as f64).ln() + 2.0 * res_scale.ln()
+    } else {
+        -700.0
+    };
     let params = (order + 2) as f64; // coefficients + intercept + sigma2
     Some(ArFit {
         coefficients,
         intercept,
         residuals,
-        sigma2,
+        sigma2: fin(sigma2)?,
         aic: fin(n as f64 * log_sigma2 + 2.0 * params)?,
         bic: fin(n as f64 * log_sigma2 + params * (n as f64).ln())?,
         r_squared: fin(r_squared)?,
@@ -2307,24 +2652,35 @@ pub fn ar_ols_fit(values: &[f64], order: usize, intercept: bool) -> Option<ArFit
     }
     let offset = usize::from(intercept);
     let k = order + offset;
+    // Work budget: series length x order^2 normal-equation
+    // inner iterations (100k x 64^2 was ~422M with a row
+    // allocation per observation).
+    if (values.len() as u128) * (k as u128) * (k as u128) > MAX_LEAP12_WORK {
+        return None;
+    }
+    // Coefficients are scale-invariant; fit on the series
+    // scaled by its largest entry so normal-equation
+    // entries cannot over/underflow, then scale the
+    // intercept back.
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
     let mut xtx = vec![vec![0.0; k]; k];
     let mut xty = vec![0.0; k];
-    let row = |t: usize| -> Vec<f64> {
-        let mut r = Vec::with_capacity(k);
+    let mut row = vec![0.0; k];
+    for t in order..scaled.len() {
         if intercept {
-            r.push(1.0);
+            row[0] = 1.0;
         }
         for j in 0..order {
-            r.push(values[t - 1 - j]);
+            row[offset + j] = scaled[t - 1 - j];
         }
-        r
-    };
-    for t in order..values.len() {
-        let r = row(t);
         for i in 0..k {
-            xty[i] += r[i] * values[t];
+            xty[i] += row[i] * scaled[t];
             for j in 0..k {
-                xtx[i][j] += r[i] * r[j];
+                xtx[i][j] += row[i] * row[j];
             }
         }
     }
@@ -2333,7 +2689,7 @@ pub fn ar_ols_fit(values: &[f64], order: usize, intercept: bool) -> Option<ArFit
     }
     let beta = solve_small(&xtx, &xty)?;
     let (intercept_value, coefficients) = if intercept {
-        (beta[0], beta[1..].to_vec())
+        (fin(beta[0] * scale)?, beta[1..].to_vec())
     } else {
         (0.0, beta)
     };
@@ -2499,7 +2855,9 @@ pub fn garch11_variances(
     let mut out = Vec::with_capacity(returns.len());
     for &r in returns {
         out.push(fin(variance)?);
-        variance = omega + alpha * r * r + beta * variance;
+        // (alpha*r)*r: alpha*r*r overflowed for tiny alpha
+        // and huge r with a finite product.
+        variance = omega + (alpha * r) * r + beta * variance;
         if !variance.is_finite() || variance <= 0.0 {
             return None;
         }
@@ -2513,7 +2871,11 @@ pub fn garch11_log_likelihood(returns: &[f64], omega: f64, alpha: f64, beta: f64
     let variances = garch11_variances(returns, omega, alpha, beta, None)?;
     let mut ll = 0.0;
     for (&r, &v) in returns.iter().zip(&variances) {
-        ll += -0.5 * ((2.0 * std::f64::consts::PI * v).ln() + r * r / v);
+        // ln(2pi) + ln(v), not ln(2pi*v): the product
+        // overflowed before the logarithm at huge variance.
+        // (r/sqrt(v))^2 likewise avoids r*r overflow.
+        let z = r / v.sqrt();
+        ll += -0.5 * ((2.0 * std::f64::consts::PI).ln() + v.ln() + z * z);
     }
     fin(ll)
 }
@@ -2538,7 +2900,7 @@ pub fn garch11_forecast(
     let last_variance = *variances.last()?;
     let unconditional = omega / (1.0 - alpha - beta);
     let mut out = Vec::with_capacity(horizon);
-    let mut next = omega + alpha * last_return * last_return + beta * last_variance;
+    let mut next = omega + (alpha * last_return) * last_return + beta * last_variance;
     for _ in 0..horizon {
         out.push(fin(next)?);
         next = unconditional + (alpha + beta) * (next - unconditional);
@@ -2554,11 +2916,20 @@ pub fn ewma_volatility(returns: &[f64], lambda: f64) -> Option<Vec<f64>> {
     if !lambda.is_finite() || lambda <= 0.0 || lambda >= 1.0 {
         return None;
     }
-    let mut variance = returns[0] * returns[0];
+    // Variance recursion in units of the largest return:
+    // squared returns over/underflowed at extreme scales
+    // although the volatility path is representable.
+    let scale = returns.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+    if scale == 0.0 {
+        return Some(vec![0.0; returns.len()]);
+    }
+    let first = returns[0] / scale;
+    let mut variance = first * first;
     let mut out = Vec::with_capacity(returns.len());
     for &r in returns {
-        out.push(fin(variance.sqrt())?);
-        variance = lambda * variance + (1.0 - lambda) * r * r;
+        out.push(fin(variance.sqrt() * scale)?);
+        let scaled = r / scale;
+        variance = lambda * variance + (1.0 - lambda) * scaled * scaled;
         if !variance.is_finite() {
             return None;
         }
@@ -2587,7 +2958,40 @@ pub fn seasonal_decompose_additive(values: &[f64], period: usize) -> Option<Seas
     }
     let n = values.len();
     let half = period / 2;
-    let mut trend: Vec<Option<f64>> = vec![None; n];
+    // Decompose in units of the largest entry (the
+    // decomposition is linear) with prefix sums: window
+    // sums overflowed on a constant huge series, and
+    // recomputing each centred window was O(n * period).
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Some(SeasonalDecomposition {
+            trend: (0..n)
+                .map(|t| {
+                    if t >= half && t + half < n {
+                        Some(0.0)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            seasonal: vec![0.0; period],
+            remainder: (0..n)
+                .map(|t| {
+                    if t >= half && t + half < n {
+                        Some(0.0)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        });
+    }
+    let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
+    let mut prefix = vec![0.0f64; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + scaled[i];
+    }
+    let mut trend_scaled: Vec<Option<f64>> = vec![None; n];
     for t in half..n.saturating_sub(half) {
         // For even periods the centred window spans
         // period+1 points with half weights at the ends;
@@ -2597,39 +3001,43 @@ pub fn seasonal_decompose_additive(values: &[f64], period: usize) -> Option<Seas
             if t + half >= n {
                 continue;
             }
-            let mut sum = 0.5 * (values[t - half] + values[t + half]);
-            for k in t - half + 1..t + half {
-                sum += values[k];
-            }
-            sum / period as f64
+            let window = prefix[t + half + 1] - prefix[t - half];
+            (window - 0.5 * scaled[t - half] - 0.5 * scaled[t + half]) / period as f64
         } else {
-            let sum: f64 = values[t - half..=t + half].iter().sum();
-            sum / period as f64
+            (prefix[t + half + 1] - prefix[t - half]) / period as f64
         };
-        trend[t] = Some(fin(value)?);
+        trend_scaled[t] = Some(fin(value)?);
     }
-    let mut seasonal = vec![0.0; period];
+    let mut seasonal_scaled = vec![0.0; period];
     let mut counts = vec![0usize; period];
     for t in 0..n {
-        if let Some(tr) = trend[t] {
-            seasonal[t % period] += values[t] - tr;
+        if let Some(tr) = trend_scaled[t] {
+            seasonal_scaled[t % period] += scaled[t] - tr;
             counts[t % period] += 1;
         }
     }
     if counts.iter().any(|&c| c == 0) {
         return None;
     }
-    for (s, &c) in seasonal.iter_mut().zip(&counts) {
+    for (s, &c) in seasonal_scaled.iter_mut().zip(&counts) {
         *s /= c as f64;
     }
-    let offset = mean(&seasonal);
-    for s in seasonal.iter_mut() {
+    let offset = mean(&seasonal_scaled);
+    for s in seasonal_scaled.iter_mut() {
         *s -= offset;
     }
-    let remainder: Vec<Option<f64>> = (0..n)
-        .map(|t| trend[t].map(|tr| values[t] - tr - seasonal[t % period]))
+    let trend: Vec<Option<f64>> = trend_scaled
+        .iter()
+        .map(|tr| tr.map(|v| v * scale))
         .collect();
-    if remainder.iter().flatten().any(|v| !v.is_finite()) {
+    let seasonal: Vec<f64> = seasonal_scaled.iter().map(|v| v * scale).collect();
+    let remainder: Vec<Option<f64>> = (0..n)
+        .map(|t| trend_scaled[t].map(|tr| (scaled[t] - tr - seasonal_scaled[t % period]) * scale))
+        .collect();
+    if trend.iter().flatten().any(|v| !v.is_finite())
+        || seasonal.iter().any(|v| !v.is_finite())
+        || remainder.iter().flatten().any(|v| !v.is_finite())
+    {
         return None;
     }
     Some(SeasonalDecomposition {

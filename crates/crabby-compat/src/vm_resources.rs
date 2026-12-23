@@ -71,19 +71,24 @@ pub struct HostResources {
 pub fn parse_meminfo(text: &str) -> Result<(Option<u64>, Option<u64>), String> {
     let mut total: Option<u64> = None;
     let mut available: Option<u64> = None;
-    for line in text.lines() {
-        let line = line.trim();
+    for line in text.split('\n') {
         // Only lines naming one of the two keys are ours; a
         // longer key that merely shares the prefix (none exist
-        // in practice) is some other line and is ignored.
+        // in practice) is some other line and is ignored. The
+        // key must start the line exactly: an indented or
+        // padded MemTotal line is malformed, not repaired.
+        let named = line.trim_start();
         let key = ["MemTotal", "MemAvailable"].into_iter().find(|key| {
-            line.strip_prefix(key).is_some_and(|rest| {
+            named.strip_prefix(key).is_some_and(|rest| {
                 rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
             })
         });
         let Some(key) = key else {
             continue;
         };
+        if line != named {
+            return Err(format!("malformed {key} line in meminfo: {line:?}"));
+        }
         let slot = if key == "MemTotal" {
             &mut total
         } else {
@@ -95,16 +100,22 @@ pub fn parse_meminfo(text: &str) -> Result<(Option<u64>, Option<u64>), String> {
         let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
             return Err(format!("malformed {key} line in meminfo: {line:?}"));
         };
-        let mut parts = rest.split_whitespace();
-        let (Some(value), Some(unit), None) = (parts.next(), parts.next(), parts.next()) else {
+        // Exact kernel grammar: `Key:` + ASCII-space run (the
+        // kernel aligns values) + canonical decimal + one
+        // space + `kB`, nothing else. Tab/NBSP separators,
+        // doubled space before the unit, trailing padding/CR
+        // and leading-zero values are not meminfo.
+        let after_spaces = rest.trim_start_matches(' ');
+        if after_spaces.len() == rest.len() {
+            return Err(format!("malformed {key} line in meminfo: {line:?}"));
+        }
+        let Some(value) = after_spaces.strip_suffix(" kB") else {
             return Err(format!("malformed {key} line in meminfo: {line:?}"));
         };
-        if unit != "kB" {
-            return Err(format!(
-                "{key} in meminfo has unit {unit:?}, expected \"kB\""
-            ));
-        }
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        if value.is_empty()
+            || !value.bytes().all(|b| b.is_ascii_digit())
+            || (value.len() > 1 && value.starts_with('0'))
+        {
             return Err(format!("malformed {key} value in meminfo: {value:?}"));
         }
         let kib: u64 = value
@@ -955,5 +966,30 @@ mod tests {
         let assessment = assess_resources(&spec(), &bad_host);
         assert!(!assessment.is_fit());
         assert_eq!(assessment.ram_fit, Fit::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_meminfo_exact_ascii_grammar() {
+        for bad in [
+            " MemTotal: 1024000 kB\n",
+            "MemTotal:\t1024000 kB\n",
+            "MemTotal: 1024000\tkB\n",
+            "MemTotal: 1024000  kB\n",
+            "MemTotal: 1024000 kB \n",
+            "MemTotal: 1024000 kB\r\n",
+            "MemTotal: 01024000 kB\n",
+            "MemTotal:\u{a0}1024000 kB\n",
+            "MemTotal: 1024000\u{a0}kB\n",
+        ] {
+            assert!(parse_meminfo(bad).is_err(), "{bad:?} accepted");
+        }
+        assert_eq!(
+            parse_meminfo("MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n"),
+            Ok((Some(16000), Some(8000)))
+        );
     }
 }

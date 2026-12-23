@@ -206,7 +206,9 @@ impl RestorePlan {
 /// separators. Deliberately not full canonicalisation (no
 /// symlink/`..` resolution — that needs the filesystem).
 pub fn normalize_path(path: &str) -> String {
-    let path = path.trim();
+    // No trimming: leading/trailing spaces are legal filename
+    // characters, and trimming made " a.txt " collide with
+    // "a.txt" for identity/dedupe.
     if path.is_empty() {
         return String::new();
     }
@@ -221,6 +223,10 @@ pub fn normalize_path(path: &str) -> String {
     let joined = parts.join("/");
     if absolute {
         format!("/{joined}")
+    } else if joined.is_empty() {
+        // "." / "./" is the current directory, not the empty
+        // (untitled) path.
+        ".".to_string()
     } else {
         joined
     }
@@ -254,8 +260,14 @@ pub fn plan_restore(
             continue;
         }
         let key = normalize_path(&fact.path);
-        if fact_map.insert(key.clone(), fact).is_some() {
+        // First wins, as the warning says: insert() would have
+        // kept the last fact and let a duplicate flip a tab
+        // from open to skipped (and disagree with
+        // estimate_restore_cost, which already kept the first).
+        if fact_map.contains_key(&key) {
             warnings.push(format!("duplicate disk fact for {key}; first wins"));
+        } else {
+            fact_map.insert(key, fact);
         }
     }
     // Staleness: newest last_active vs now.
@@ -287,7 +299,14 @@ pub fn plan_restore(
     for (i, tab) in desired.iter().enumerate() {
         if tab.path.len() > MAX_PATH_BYTES {
             warnings.push(format!("tab {i}: path over cap, skipped"));
-            classes.push(Class::SkipMissing);
+            // Preserve recovery text exactly as on the other
+            // missing/unreadable paths: SkipMissing here
+            // silently discarded unsaved text.
+            classes.push(match tab.recovery_bytes {
+                Some(n) if n > opts.max_recovery_bytes => Class::DropRecovery(n),
+                Some(n) if n > 0 => Class::Recover(n),
+                _ => Class::SkipMissing,
+            });
             continue;
         }
         if tab.path.is_empty() {
@@ -303,7 +322,15 @@ pub fn plan_restore(
             // A duplicate with recovery text is not a plain
             // dedupe: its unsaved text would be lost. Keep it
             // as a conflict for the host to surface.
-            if tab.recovery_bytes.is_some_and(|n| n > 0) {
+            if tab
+                .recovery_bytes
+                .is_some_and(|n| n > opts.max_recovery_bytes)
+            {
+                // The recovery cap applies on conflict paths
+                // too: Conflict is an eager load, so an over-cap
+                // recovery must not ride it past the budget.
+                classes.push(Class::DropRecovery(tab.recovery_bytes.unwrap_or(0)));
+            } else if tab.recovery_bytes.is_some_and(|n| n > 0) {
                 warnings.push(format!(
                     "tab {i}: duplicate of tab {kept} but holds recovery text; kept as conflict"
                 ));
@@ -321,7 +348,17 @@ pub fn plan_restore(
                     "tab {i}: no disk fact for {}; treating as missing",
                     tab.path
                 ));
-                if opts.skip_missing {
+                // Unsaved recovery text is preserved exactly as
+                // on the missing-file path; skipping/opening
+                // here silently dropped it.
+                if tab.recovery_bytes.is_some_and(|n| n > 0) {
+                    let n = tab.recovery_bytes.unwrap_or(0);
+                    if n > opts.max_recovery_bytes {
+                        Class::DropRecovery(n)
+                    } else {
+                        Class::Recover(n)
+                    }
+                } else if opts.skip_missing {
                     Class::SkipMissing
                 } else {
                     Class::Open
@@ -344,10 +381,32 @@ pub fn plan_restore(
                     Class::Open
                 }
             }
-            Some(f) if f.is_directory || !f.readable => Class::SkipUnreadable,
+            Some(f) if f.is_directory || !f.readable => {
+                // Same preservation: an unreadable/directory
+                // target must not silently discard dirty text.
+                if tab.recovery_bytes.is_some_and(|n| n > 0) {
+                    let n = tab.recovery_bytes.unwrap_or(0);
+                    if n > opts.max_recovery_bytes {
+                        Class::DropRecovery(n)
+                    } else {
+                        warnings.push(format!(
+                            "tab {i}: target unreadable but recovery text exists"
+                        ));
+                        Class::Recover(n)
+                    }
+                } else {
+                    Class::SkipUnreadable
+                }
+            }
             Some(f) => {
                 let dirty = tab.recovery_bytes.is_some_and(|n| n > 0);
-                if dirty && changed_on_disk(tab, f) {
+                if dirty
+                    && tab
+                        .recovery_bytes
+                        .is_some_and(|n| n > opts.max_recovery_bytes)
+                {
+                    Class::DropRecovery(tab.recovery_bytes.unwrap_or(0))
+                } else if dirty && changed_on_disk(tab, f) {
                     Class::Conflict
                 } else if dirty {
                     let n = tab.recovery_bytes.unwrap_or(0);
@@ -387,20 +446,27 @@ pub fn plan_restore(
     let mut eager_bytes: u64 = 0;
     let mut eager_count = 0usize;
     for &i in &priority {
-        let size = if desired[i].path.is_empty() {
-            desired[i].recovery_bytes.unwrap_or(0) as u64
+        // Eager load cost is file bytes plus recovery text
+        // (as estimate_restore_cost already counted); counting
+        // only the file let clean tabs in past the byte cap.
+        let file_size = if desired[i].path.is_empty() {
+            0
         } else {
             fact_map
                 .get(&normalize_path(&desired[i].path))
                 .map(|f| f.size)
                 .unwrap_or(0)
         };
+        let size = file_size.saturating_add(desired[i].recovery_bytes.unwrap_or(0) as u64);
         let fits = eager_count < opts.max_eager_tabs
             && eager_bytes.saturating_add(size) <= opts.max_eager_bytes;
-        // Pinned/dirty tabs always load eagerly even past the
-        // byte budget (losing unsaved work is worse); they
-        // still count against it for the rest.
-        let must = desired[i].pinned || matches!(classes[i], Class::Recover(_) | Class::Conflict);
+        // Dirty tabs always load eagerly even past the caps
+        // (losing unsaved work is worse); they still count
+        // against the budget for the rest. Pinned clean tabs
+        // only win priority *within* the caps — exempting them
+        // made "at most max_eager_tabs" false for a session of
+        // pinned tabs.
+        let must = matches!(classes[i], Class::Recover(_) | Class::Conflict);
         if fits || must {
             eager[i] = true;
             eager_count += 1;
@@ -530,7 +596,10 @@ pub fn eviction_plan(
     max_entries: usize,
     max_bytes: usize,
 ) -> (Vec<String>, usize, usize) {
-    let entries = &entries[..entries.len().min(MAX_DISK_FACTS)];
+    // Every entry is accounted: silently ignoring entries
+    // past a cap reported the budget met while the caller
+    // still held them (proof14). The slice is already
+    // allocated by the caller, so work is input-bounded.
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].last_used);
     let mut kept_entries = entries.len();
@@ -841,5 +910,194 @@ mod tests {
         let plan = plan_restore(&desired, &[], &RestoreOptions::default());
         assert!(plan.truncated);
         assert_eq!(plan.actions.len(), MAX_DESIRED_TABS);
+    }
+    #[test]
+    fn proof3_duplicate_fact_first_wins_and_dirty_recovery_preserved() {
+        // Duplicate disk facts: the warning says first wins, so
+        // the plan must use the first fact, not the last.
+        let plan = plan_restore(
+            &[tab("/a/f.txt")],
+            &[
+                fact("/a/f.txt"),
+                DiskFact {
+                    exists: false,
+                    readable: false,
+                    ..fact("/a/f.txt")
+                },
+            ],
+            &RestoreOptions::default(),
+        );
+        assert_eq!(plan.actions[0], RestoreAction::Open { tab: 0 });
+        assert!(plan.warnings.iter().any(|w| w.contains("first wins")));
+
+        // Dirty recovery text must not vanish silently when the
+        // file is unreadable/a directory or has no disk fact.
+        let mut dirty = tab("/a/f.txt");
+        dirty.recovery_bytes = Some(50);
+        let unreadable = DiskFact {
+            readable: false,
+            ..fact("/a/f.txt")
+        };
+        for facts in [vec![unreadable], Vec::new()] {
+            let plan = plan_restore(
+                std::slice::from_ref(&dirty),
+                &facts,
+                &RestoreOptions::default(),
+            );
+            assert_eq!(
+                plan.actions[0],
+                RestoreAction::RecoverDirty {
+                    tab: 0,
+                    recovery_bytes: 50
+                }
+            );
+        }
+        // Over-cap recovery on those paths is an explicit drop.
+        let mut huge = tab("/a/f.txt");
+        huge.recovery_bytes = Some(usize::MAX);
+        let plan = plan_restore(&[huge], &[], &RestoreOptions::default());
+        assert!(matches!(
+            plan.actions[0],
+            RestoreAction::DropRecoveryTooLarge { tab: 0, .. }
+        ));
+    }
+    #[test]
+    fn proof8_recovery_cap_applies_on_conflict_paths() {
+        // Duplicate-with-recovery and dirty+changed-on-disk
+        // became Conflict (eager load) without the recovery
+        // size cap every other dirty path enforces.
+        let opts = RestoreOptions {
+            max_recovery_bytes: 1024,
+            ..Default::default()
+        };
+        let tab = |path: &str, recovery: usize, mtime: Option<i64>| DesiredTab {
+            path: path.into(),
+            cursor: 0,
+            scroll_line: 0,
+            pinned: false,
+            recovery_bytes: Some(recovery),
+            saved_mtime: mtime,
+            saved_size: None,
+            last_active: 0,
+        };
+        let fact = DiskFact {
+            path: "/a.rs".into(),
+            exists: true,
+            size: 10,
+            mtime: 2,
+            is_directory: false,
+            readable: true,
+        };
+        // Dirty + changed on disk, recovery over cap.
+        let plan = plan_restore(&[tab("/a.rs", usize::MAX, Some(1))], &[fact.clone()], &opts);
+        assert_eq!(
+            plan.actions,
+            vec![RestoreAction::DropRecoveryTooLarge {
+                tab: 0,
+                recovery_bytes: usize::MAX
+            }]
+        );
+        // Duplicate tab holding over-cap recovery.
+        let plan = plan_restore(
+            &[tab("/a.rs", 0, Some(2)), tab("/a.rs", usize::MAX, Some(2))],
+            &[fact],
+            &opts,
+        );
+        assert!(matches!(
+            plan.actions[1],
+            RestoreAction::DropRecoveryTooLarge { tab: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn proof10_overcap_path_preserves_recovery_and_pinned_within_caps() {
+        // An over-cap path was classified SkipMissing before
+        // recovery handling, silently discarding unsaved text
+        // that every other missing/unreadable path preserves.
+        let tab = DesiredTab {
+            path: "/".to_string() + &"a".repeat(MAX_PATH_BYTES),
+            recovery_bytes: Some(50),
+            ..DesiredTab::untitled(None)
+        };
+        let plan = plan_restore(&[tab], &[], &RestoreOptions::default());
+        assert_eq!(
+            plan.actions,
+            vec![RestoreAction::RecoverDirty {
+                tab: 0,
+                recovery_bytes: 50
+            }]
+        );
+        // Pinned clean tabs bypassed both eager caps ("at most
+        // this many" / byte budget): priority within the caps
+        // is the documented contract, not exemption from them.
+        let tabs: Vec<DesiredTab> = (0..3)
+            .map(|i| DesiredTab {
+                path: format!("/f{i}.rs"),
+                pinned: true,
+                ..DesiredTab::untitled(None)
+            })
+            .collect();
+        let facts: Vec<DiskFact> = (0..3)
+            .map(|i| DiskFact {
+                path: format!("/f{i}.rs"),
+                exists: true,
+                size: 1 << 30,
+                mtime: 0,
+                is_directory: false,
+                readable: true,
+            })
+            .collect();
+        let opts = RestoreOptions {
+            max_eager_tabs: 1,
+            max_eager_bytes: u64::MAX,
+            ..RestoreOptions::default()
+        };
+        let plan = plan_restore(&tabs, &facts, &opts);
+        assert_eq!(plan.count_label("open"), 1, "{plan:?}");
+        assert_eq!(plan.count_label("defer-lazy"), 2, "{plan:?}");
+    }
+    #[test]
+    fn proof12_normalize_path_spaces_and_dot_identity() {
+        assert_ne!(normalize_path(" a.txt "), normalize_path("a.txt"));
+        assert_eq!(normalize_path("."), ".");
+        assert_eq!(normalize_path("./"), ".");
+        assert_eq!(normalize_path(""), "");
+    }
+    #[test]
+    fn proof12_eager_budget_counts_recovery_bytes() {
+        let mut dirty = tab("/a/one.txt");
+        dirty.recovery_bytes = Some(100);
+        let clean = tab("/b/two.txt");
+        let facts = vec![fact("/a/one.txt"), fact("/b/two.txt")];
+        let opts = RestoreOptions {
+            max_eager_bytes: 50,
+            ..RestoreOptions::default()
+        };
+        let plan = plan_restore(&[dirty, clean], &facts, &opts);
+        assert_eq!(
+            plan.actions[1],
+            RestoreAction::DeferLazy { tab: 1 },
+            "{plan:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_eviction_plan_counts_entries_past_cap() {
+        let entries: Vec<RememberedEntry> = (0..5_000)
+            .map(|i| RememberedEntry {
+                path: format!("/tmp/{i}"),
+                bytes: 1,
+                last_used: i as i64,
+                pinned: false,
+            })
+            .collect();
+        let (evict, kept, kept_bytes) = eviction_plan(&entries, 4_096, usize::MAX);
+        assert_eq!(kept, 4_096);
+        assert_eq!(kept_bytes, 4_096);
+        assert_eq!(evict.len(), 904);
     }
 }

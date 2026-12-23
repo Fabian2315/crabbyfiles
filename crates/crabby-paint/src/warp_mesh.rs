@@ -171,17 +171,20 @@ impl MeshWarp {
         if col >= self.cols || row >= self.rows {
             return (0.0, 0.0);
         }
-        self.displacements
-            .get(row * self.cols + col)
-            .copied()
-            .unwrap_or((0.0, 0.0))
+        // Checked: forged grid dims (pub fields) overflowed
+        // row * cols + col in debug builds.
+        let Some(index) = row.checked_mul(self.cols).and_then(|i| i.checked_add(col)) else {
+            return (0.0, 0.0);
+        };
+        self.displacements.get(index).copied().unwrap_or((0.0, 0.0))
     }
 
     /// Set one control point's displacement (sanitised;
     /// out-of-range writes are ignored).
     pub fn set_point(&mut self, col: usize, row: usize, dx: f32, dy: f32) {
         if col < self.cols && row < self.rows {
-            if let Some(slot) = self.displacements.get_mut(row * self.cols + col) {
+            let index = row.checked_mul(self.cols).and_then(|i| i.checked_add(col));
+            if let Some(slot) = index.and_then(|i| self.displacements.get_mut(i)) {
                 *slot = (sane_disp(dx), sane_disp(dy));
             }
         }
@@ -231,14 +234,22 @@ impl MeshWarp {
     /// negative inverts). Sanitised to `-4..=4`.
     pub fn scaled(&self, factor: f32) -> MeshWarp {
         let factor = sane(factor, -4.0, 4.0, 1.0);
+        // Normalise forged dims (pub fields) so the result
+        // is always a consistent mesh: dims clamped to the
+        // grid cap, displacements padded/truncated to fit.
+        let cols = self.cols.clamp(2, MAX_MESH_POINTS);
+        let rows = self.rows.clamp(2, MAX_MESH_POINTS);
+        let mut displacements: Vec<(f32, f32)> = self
+            .displacements
+            .iter()
+            .take(cols * rows)
+            .map(|(dx, dy)| (sane_disp(dx * factor), sane_disp(dy * factor)))
+            .collect();
+        displacements.resize(cols * rows, (0.0, 0.0));
         MeshWarp {
-            cols: self.cols,
-            rows: self.rows,
-            displacements: self
-                .displacements
-                .iter()
-                .map(|(dx, dy)| (sane_disp(dx * factor), sane_disp(dy * factor)))
-                .collect(),
+            cols,
+            rows,
+            displacements,
         }
     }
 
@@ -335,12 +346,18 @@ impl MeshWarp {
     /// Text interchange: header + one `dx dy` line per point,
     /// milli-pixel integers so round-trips are exact.
     pub fn to_text(&self) -> String {
-        let mut out = format!("crabby-mesh-warp 1\n{} {}\n", self.cols, self.rows);
-        for (dx, dy) in &self.displacements {
+        // Normalise forged dims like `scaled`, so the text
+        // always round-trips through `from_text` instead of
+        // declaring a grid the parser must refuse.
+        let cols = self.cols.clamp(2, MAX_MESH_POINTS);
+        let rows = self.rows.clamp(2, MAX_MESH_POINTS);
+        let mut out = format!("crabby-mesh-warp 1\n{cols} {rows}\n");
+        for i in 0..cols * rows {
+            let (dx, dy) = self.displacements.get(i).copied().unwrap_or((0.0, 0.0));
             out.push_str(&format!(
                 "{} {}\n",
-                (sane_disp(*dx) * 1000.0).round() as i64,
-                (sane_disp(*dy) * 1000.0).round() as i64
+                (sane_disp(dx) * 1000.0).round() as i64,
+                (sane_disp(dy) * 1000.0).round() as i64
             ));
         }
         out
@@ -357,8 +374,12 @@ impl MeshWarp {
             return None;
         }
         let mut dims = lines.next()?.split_whitespace();
-        let cols: usize = dims.next()?.parse().ok()?;
-        let rows: usize = dims.next()?.parse().ok()?;
+        let cols: usize = crate::canonical::parse_canonical_u64(dims.next()?)?
+            .try_into()
+            .ok()?;
+        let rows: usize = crate::canonical::parse_canonical_u64(dims.next()?)?
+            .try_into()
+            .ok()?;
         if dims.next().is_some()
             || !(2..=MAX_MESH_POINTS).contains(&cols)
             || !(2..=MAX_MESH_POINTS).contains(&rows)
@@ -375,13 +396,15 @@ impl MeshWarp {
                 return None;
             }
             let mut parts = line.split_whitespace();
-            let dx: i64 = parts.next()?.parse().ok()?;
-            let dy: i64 = parts.next()?.parse().ok()?;
+            let dx: i64 = crate::canonical::parse_canonical_i64(parts.next()?)?;
+            let dy: i64 = crate::canonical::parse_canonical_i64(parts.next()?)?;
             if parts.next().is_some() {
                 return None;
             }
             let cap = (MAX_DISPLACEMENT * 1000.0) as i64;
-            if dx.abs() > cap || dy.abs() > cap {
+            // Range test, not abs(): i64::MIN.abs() overflows
+            // (debug panic; release wrap bypasses the cap).
+            if !(-cap..=cap).contains(&dx) || !(-cap..=cap).contains(&dy) {
                 return None;
             }
             displacements.push((dx as f32 / 1000.0, dy as f32 / 1000.0));
@@ -603,8 +626,13 @@ pub fn displacement_map(
         let mx = (x / cw * mw).clamp(0.0, mw - 1.0) as usize;
         let my = (y / ch * mh).clamp(0.0, mh - 1.0) as usize;
         let px = map.pixels[my * map.width as usize + mx];
-        let dx = (((px >> 16) & 0xff) as f32 - 128.0) / 128.0 * scale_x;
-        let dy = (((px >> 8) & 0xff) as f32 - 128.0) / 128.0 * scale_y;
+        // Blend toward neutral 128 by alpha (proof round
+        // 12): a transparent map pixel is neutral, and
+        // alpha-0 stored RGB must not drive geometry.
+        let a = (px >> 24) as f32 / 255.0;
+        let chan = |shift: u32| 128.0 + (((px >> shift) & 0xff) as f32 - 128.0) * a;
+        let dx = (chan(16) - 128.0) / 128.0 * scale_x;
+        let dy = (chan(8) - 128.0) / 128.0 * scale_y;
         (x + dx, y + dy)
     })
 }

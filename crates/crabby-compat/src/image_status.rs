@@ -8,7 +8,7 @@
 //! probe of the image file, and — only when that probe shows a
 //! regular non-empty file — the real header inspection
 //! ([`inspect_image`]) and backing-chain walk
-//! ([`validate_backing_chain`]).
+//! ([`validate_backing_chain_detailed`]).
 //!
 //! Honesty and safety rules, mirroring the rest of the crate:
 //! - The first probe is `symlink_metadata`, never `metadata`: a
@@ -23,7 +23,8 @@
 //!   VDI/VMDK/qcow2 name whose header does not parse is a
 //!   problem. VDI/VMDK verification walks the header plus
 //!   the block map / grain directory and tables against the
-//!   file; block/grain contents are not read.
+//!   file; compressed VMDK grains are inflated to exact
+//!   size, other block/grain contents are not read.
 //! - Registry tree errors ([`VmImageRegistry::validate_tree`])
 //!   that name one of this image's snapshots are problems for
 //!   this image; tree errors attributable only to other images
@@ -35,7 +36,8 @@
 
 use crate::textfmt::esc_display;
 use crate::vmimage::{
-    inspect_image, validate_backing_chain, ImageFormat, SnapshotKind, VmImage, VmImageRegistry,
+    inspect_image, validate_backing_chain_detailed, ImageFormat, SnapshotKind, VmImage,
+    VmImageRegistry,
 };
 use std::path::{Path, PathBuf};
 
@@ -238,12 +240,28 @@ pub fn assess_image(registry: &VmImageRegistry, image: &VmImage) -> ImageStatus 
     let mut problems: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    if registry.image(&image.id).is_none() {
-        warnings.push(format!(
+    match registry.image(&image.id) {
+        None => warnings.push(format!(
             "image {:?} is not present in the registry; \
              snapshot linkage is by id only",
             image.id
-        ));
+        )),
+        // Borrowing a registered id for a different path,
+        // name, or guest must not assess ready against the
+        // registered snapshot tree.
+        Some(registered)
+            if registered.path != image.path
+                || registered.name != image.name
+                || registered.guest != image.guest =>
+        {
+            problems.push(format!(
+                "image {:?} does not match the registered record \
+                 (path, name, or guest differs); refusing to assess \
+                 it against the registered snapshot tree",
+                image.id
+            ));
+        }
+        Some(_) => {}
     }
 
     let registered = registry.snapshots_for(&image.id);
@@ -340,8 +358,14 @@ pub fn assess_image(registry: &VmImageRegistry, image: &VmImage) -> ImageStatus 
                         ));
                     }
                 }
-                match validate_backing_chain(&image.path) {
-                    Ok(chain) => backing_chain = Some(chain),
+                match validate_backing_chain_detailed(&image.path) {
+                    Ok((chain, chain_warnings)) => {
+                        backing_chain = Some(chain);
+                        // A raw backing element is unverified by
+                        // construction; ready-with-warning only
+                        // if the warning reaches the caller.
+                        warnings.extend(chain_warnings);
+                    }
                     Err(e) => problems.push(format!("backing chain: {e}")),
                 }
             }
@@ -383,27 +407,32 @@ pub fn assess_image(registry: &VmImageRegistry, image: &VmImage) -> ImageStatus 
                         overlay.display(),
                         image.path.display()
                     )),
-                    Some(_) => match validate_backing_chain(overlay) {
-                        Ok(chain) => {
-                            let base = std::fs::canonicalize(&image.path).ok();
-                            let resolves =
-                                base.as_ref().is_some_and(|base| chain[1..].contains(base));
-                            if !resolves {
-                                problems.push(format!(
-                                    "external snapshot {:?} overlay {} backing \
+                    Some(_) => {
+                        match validate_backing_chain_detailed(overlay) {
+                            Ok((chain, chain_warnings)) => {
+                                warnings.extend(chain_warnings.into_iter().map(|w| {
+                                    format!("external snapshot {:?} overlay: {w}", snap.id)
+                                }));
+                                let base = std::fs::canonicalize(&image.path).ok();
+                                let resolves =
+                                    base.as_ref().is_some_and(|base| chain[1..].contains(base));
+                                if !resolves {
+                                    problems.push(format!(
+                                        "external snapshot {:?} overlay {} backing \
                                      chain does not resolve to registered base {}",
-                                    snap.id,
-                                    overlay.display(),
-                                    image.path.display()
-                                ));
+                                        snap.id,
+                                        overlay.display(),
+                                        image.path.display()
+                                    ));
+                                }
                             }
+                            Err(e) => problems.push(format!(
+                                "external snapshot {:?} overlay {} backing chain: {e}",
+                                snap.id,
+                                overlay.display()
+                            )),
                         }
-                        Err(e) => problems.push(format!(
-                            "external snapshot {:?} overlay {} backing chain: {e}",
-                            snap.id,
-                            overlay.display()
-                        )),
-                    },
+                    }
                 }
             }
             Probe::Missing => problems.push(format!(
@@ -593,6 +622,11 @@ mod tests {
             b[8..16].copy_from_slice(&512u64.to_be_bytes());
             b[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
             b[512..512 + backing.len()].copy_from_slice(backing.as_bytes());
+            // Backing-format extension, as qemu-img create -F
+            // writes it; without it the chain refuses to probe.
+            b[104..108].copy_from_slice(&0xe279_2acau32.to_be_bytes());
+            b[108..112].copy_from_slice(&5u32.to_be_bytes());
+            b[112..117].copy_from_slice(b"qcow2");
         }
         b
     }
@@ -637,13 +671,13 @@ mod tests {
 
     #[test]
     fn render_escapes_hostile_registry_fields() {
-        // Registry text is unescaped on parse with no control
-        // validation, so id/path/snapshot fields can carry
-        // newlines and terminal escapes; the render must not
-        // let them forge a verdict line or drive the terminal.
+        // Hostile id/path fields are refused at registry
+        // admission now, but render/assess still take a bare
+        // VmImage: newlines and terminal escapes in it must
+        // not forge a verdict line or drive the terminal.
         let mut image = image_at(PathBuf::from("/tmp/x.qcow2\nready\u{1b}[2KFORGED"));
         image.id = "img\nready".into();
-        let reg = registry_with(image.clone());
+        let reg = VmImageRegistry::new();
         let status = assess_image(&reg, &image);
         let rendered = status.render(&image);
         assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
@@ -1096,6 +1130,152 @@ mod proof9_tests {
         let reg = registry_with(image.clone());
         let status = assess_image(&reg, &image);
         assert!(!status.is_ready(), "{:?}", status.problems);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    use crate::vm::GuestOs;
+    // Reuse the proof9-style fixture shape via a local copy of the
+    // header patching: take a backing image and set/strip its
+    // backing-format extension (type 0xe2792aca at offset 104).
+    fn set_backing_format(b: &mut [u8], fmt: Option<&str>) {
+        for x in &mut b[104..128] {
+            *x = 0;
+        }
+        if let Some(fmt) = fmt {
+            b[104..108].copy_from_slice(&0xe279_2acau32.to_be_bytes());
+            b[108..112].copy_from_slice(&(fmt.len() as u32).to_be_bytes());
+            b[112..112 + fmt.len()].copy_from_slice(fmt.as_bytes());
+        }
+    }
+    fn overlay_bytes(backing: &str, fmt: Option<&str>) -> Vec<u8> {
+        // Minimal structurally valid qcow2 like vmimage's fixture:
+        // build through the registry-free path by copying the
+        // shape used in this module's tests is not accessible
+        // here, so construct it directly.
+        let cluster = 65536u64;
+        let total = 4u64;
+        let mut b = vec![0u8; (total * cluster) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        b[4..8].copy_from_slice(&3u32.to_be_bytes());
+        b[20..24].copy_from_slice(&16u32.to_be_bytes());
+        b[24..32].copy_from_slice(&(64u64 * 1024 * 1024 * 1024).to_be_bytes());
+        b[36..40].copy_from_slice(&128u32.to_be_bytes());
+        b[40..48].copy_from_slice(&(3 * cluster).to_be_bytes());
+        b[48..56].copy_from_slice(&cluster.to_be_bytes());
+        b[56..60].copy_from_slice(&1u32.to_be_bytes());
+        b[96..100].copy_from_slice(&4u32.to_be_bytes());
+        b[100..104].copy_from_slice(&104u32.to_be_bytes());
+        b[cluster as usize..cluster as usize + 8].copy_from_slice(&(2 * cluster).to_be_bytes());
+        for c in 0..total as usize {
+            let at = 2 * cluster as usize + c * 2;
+            b[at..at + 2].copy_from_slice(&1u16.to_be_bytes());
+        }
+        b[8..16].copy_from_slice(&512u64.to_be_bytes());
+        b[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+        b[512..512 + backing.len()].copy_from_slice(backing.as_bytes());
+        set_backing_format(&mut b, fmt);
+        b
+    }
+    fn assess(dir: &Path, name: &str, bytes: &[u8]) -> ImageStatus {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let image = VmImage {
+            id: "win".into(),
+            name: "Windows".into(),
+            path,
+            guest: GuestOs::Windows,
+            created_unix: 1,
+            notes: String::new(),
+        };
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image.clone()).unwrap();
+        assess_image(&reg, &image)
+    }
+
+    #[test]
+    fn proof14_raw_backing_unverified_is_signalled() {
+        // Ready-with-warning is the honest verdict for a raw
+        // base, but the warning must actually reach the caller:
+        // the top image's own inspection says nothing about the
+        // raw element deeper in the chain.
+        let dir = fixture_dir("proof14-status-raw");
+        std::fs::write(dir.join("base.raw"), vec![0u8; 512]).unwrap();
+        let status = assess(&dir, "ov.qcow2", &overlay_bytes("base.raw", Some("raw")));
+        assert!(status.is_ready(), "problems: {:?}", status.problems);
+        assert!(
+            status
+                .warnings
+                .iter()
+                .any(|w| w.contains("raw") && w.contains("unverified")),
+            "raw backing silent: {:?}",
+            status.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof14_missing_backing_format_not_ready() {
+        let dir = fixture_dir("proof14-status-nofmt");
+        std::fs::write(dir.join("base.raw"), vec![0u8; 512]).unwrap();
+        let status = assess(&dir, "ov.qcow2", &overlay_bytes("base.raw", None));
+        assert!(
+            !status.is_ready(),
+            "missing backing format ready: {:?}",
+            status.warnings
+        );
+        assert!(
+            status.problems.iter().any(|p| p.contains("backing format")),
+            "{:?}",
+            status.problems
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    use crate::vm::GuestOs;
+
+    #[test]
+    fn proof28_assess_identity_mismatch_not_ready() {
+        // Seeded: assess_image only warned when the id was
+        // absent from the registry; an image borrowing a
+        // registered id but pointing at a different path /
+        // guest assessed ready against the registered
+        // snapshot tree.
+        let dir = fixture_dir("proof28-assess-mismatch");
+        std::fs::write(dir.join("win.raw"), vec![0u8; 512]).unwrap();
+        std::fs::write(dir.join("other.raw"), vec![0u8; 512]).unwrap();
+        let registered = VmImage {
+            id: "win".into(),
+            name: "Windows".into(),
+            path: dir.join("win.raw"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        };
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(registered.clone()).unwrap();
+        assert!(assess_image(&reg, &registered).is_ready());
+        let impostor = VmImage {
+            path: dir.join("other.raw"),
+            guest: GuestOs::Linux,
+            ..registered.clone()
+        };
+        let status = assess_image(&reg, &impostor);
+        assert!(!status.is_ready(), "mismatch ready: {:?}", status.warnings);
+        assert!(
+            status.problems.iter().any(|p| p.contains("does not match")),
+            "{:?}",
+            status.problems
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

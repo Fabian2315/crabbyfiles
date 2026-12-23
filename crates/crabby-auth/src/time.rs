@@ -48,7 +48,9 @@ pub const MONTHS: [&str; 12] = [
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     // Clamp hostile inputs into a range the arithmetic cannot
     // overflow (civil dates in any real UI are far inside it).
-    let y = y.clamp(-1_000_000, 1_000_000);
+    // Wide enough to round-trip every date civil_from_days can
+    // print (its clamp is ~1M years), still overflow-safe.
+    let y = y.clamp(-10_000_000, 10_000_000);
     let m = m.clamp(1, 12);
     let d = d.clamp(1, 31);
     let y = if m <= 2 { y - 1 } else { y };
@@ -81,9 +83,11 @@ pub fn weekday_from_days(days: i64) -> u32 {
 
 /// Civil time at a fixed offset (minutes east of UTC).
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
-    // Offsets outside the real-world range are clamped rather
-    // than overflowing the conversion.
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    // Offsets outside the real-world range (-12:00..=+14:00,
+    // as parse_offset_hhmm enforces) are clamped rather than
+    // overflowing the conversion or honouring a -14:00 zone
+    // that does not exist.
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     let local = unix_secs.saturating_add(offset_min as i64 * 60);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -95,7 +99,9 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
         hour: (secs / 3600) as u32,
         minute: ((secs % 3600) / 60) as u32,
         second: (secs % 60) as u32,
-        weekday: weekday_from_days(days),
+        // Weekday of the clamped date actually printed, so an
+        // extreme timestamp cannot print a mismatched weekday.
+        weekday: weekday_from_days(days.clamp(-365_000_000, 365_000_000)),
     }
 }
 
@@ -130,10 +136,20 @@ pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
 
 /// `Tuesday, 15 December 2026`.
 pub fn format_date_long(c: &Civil) -> String {
+    // Clamp to the real month length: 31 February is not a date
+    // a lock screen may print, however the Civil was built.
+    let month = c.month.clamp(1, 12);
+    let leap = c.year % 4 == 0 && (c.year % 100 != 0 || c.year % 400 == 0);
+    let month_len = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
     format!(
         "{}, {} {} {}",
         WEEKDAYS[(c.weekday % 7) as usize],
-        c.day.clamp(1, 31),
+        c.day.clamp(1, month_len),
         MONTHS[(c.month.clamp(1, 12) - 1) as usize],
         c.year
     )
@@ -141,10 +157,15 @@ pub fn format_date_long(c: &Civil) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // `date +%z` emits exactly `+HHMM` plus one LF. Padded,
+    // tabbed or CRLF output is not that shape and is refused,
+    // not trim-repaired into an offset nobody reported.
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    // Sign is required: `date +%z` always emits one, and an
+    // unsigned `0500` is not that shape.
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -154,7 +175,8 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     // Real offsets run -12:00..=+14:00; +14:30 and -12:01 are
     // not zones.
     let total = sign * (hh * 60 + mm);
-    if mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
+    // -0000 means "unknown zone" (RFC 2822), not UTC.
+    if (sign < 0 && total == 0) || mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
         return None;
     }
     Some(total)
@@ -179,16 +201,35 @@ impl OffsetSource {
     }
 }
 
+/// Parse `CRABBY_TZ_OFFSET_SECS`: canonical signed decimal
+/// (no `+`, no leading zeros, no surrounding space), a whole
+/// number of minutes, inside the real offset range
+/// -12:00..=+14:00. Truncating 3599s to 59 minutes would
+/// silently invent an offset nobody configured.
+pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    let mag = v.strip_prefix('-').unwrap_or(v);
+    if mag.is_empty()
+        || !mag.bytes().all(|b| b.is_ascii_digit())
+        || (mag.len() > 1 && mag.starts_with('0'))
+    {
+        return None;
+    }
+    if v == "-0" {
+        return None;
+    }
+    let secs: i64 = v.parse().ok()?;
+    if secs % 60 != 0 || !(-12 * 3600..=14 * 3600).contains(&secs) {
+        return None;
+    }
+    Some((secs / 60) as i32)
+}
+
 /// Discover the local fixed offset; the returned source lets the
 /// UI label it honestly.
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            // Reject absurd env offsets instead of truncating a
-            // huge value into a plausible-looking one.
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return ((secs / 60) as i32, OffsetSource::Env);
-            }
+        if let Some(min) = parse_env_offset_secs(&v) {
+            return (min, OffsetSource::Env);
         }
     }
     #[cfg(unix)]
@@ -291,5 +332,95 @@ mod tests {
             days_from_civil(1900, 2, 28) + 1,
             days_from_civil(1900, 3, 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_offset_sign_and_env_canonical() {
+        assert_eq!(parse_offset_hhmm("0500"), None, "sign is required");
+        assert_eq!(parse_offset_hhmm("+0500"), Some(300));
+        assert_eq!(parse_env_offset_secs("3600"), Some(60));
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        for bad in [
+            "+3600", "03600", "3599", "-3599", "50460", "-46800", " 3600",
+        ] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_offset_and_civil_coherence() {
+        assert_eq!(
+            parse_offset_hhmm("-0000"),
+            None,
+            "-0000 is unknown-zone, not UTC"
+        );
+        assert_eq!(
+            parse_offset_hhmm("\u{a0}+0500\u{a0}"),
+            None,
+            "NBSP padding is not date output"
+        );
+        assert_eq!(parse_offset_hhmm("+0500\n"), Some(300));
+        let feb = Civil {
+            year: 2026,
+            month: 2,
+            day: 31,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 0,
+        };
+        assert!(
+            format_date_long(&feb).contains("28 February 2026"),
+            "{}",
+            format_date_long(&feb)
+        );
+        let leap = Civil { year: 2024, ..feb };
+        assert!(format_date_long(&leap).contains("29 February 2024"));
+        for v in [i64::MAX, i64::MIN] {
+            let c = civil_from_unix(v, 0);
+            assert_eq!(
+                c.weekday,
+                weekday_from_days(days_from_civil(c.year, c.month, c.day)),
+                "weekday must match printed date at {v}"
+            );
+        }
+    }
+    #[test]
+    fn proof140_offset_hhmm_is_exact_not_trim_repaired() {
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+        for bad in [
+            " +0530",
+            "+0530 ",
+            "\t+0530",
+            "+0530\r\n",
+            "+0530\n\n",
+            "+0530\t",
+        ] {
+            assert_eq!(parse_offset_hhmm(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_civil_offset_clamp_is_real_world_asymmetric() {
+        // Real offsets run -12:00..=+14:00 (parse_offset_hhmm
+        // already refuses -12:01); the civil conversion must
+        // not silently honour -14:00 as a zone.
+        assert_eq!(civil_from_unix(0, -840), civil_from_unix(0, -720));
+        assert_eq!(civil_from_unix(0, -721), civil_from_unix(0, -720));
+        assert_eq!(civil_from_unix(0, 900), civil_from_unix(0, 840));
+        assert_ne!(civil_from_unix(0, -720), civil_from_unix(0, 840));
     }
 }

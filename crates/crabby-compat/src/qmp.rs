@@ -625,7 +625,7 @@ pub enum QmpMessage {
 /// greeting (`QMP` key), return, error, or event; anything else —
 /// including a message carrying two of those keys — is refused.
 pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
-    let value = parse_json(line.trim())?;
+    let value = parse_json(line)?; // JSON whitespace only; Unicode trim would repair NBSP/FF padding
     let Json::Object(_) = value else {
         return Err("QMP message is not a JSON object".into());
     };
@@ -939,10 +939,10 @@ impl QmpSession {
 /// into an allowlisted command. Used by the transcript checker so
 /// a capture cannot claim a command Crabby would never send.
 pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
-    let value = parse_json(line.trim())?;
-    // Exact shape Crabby sends: execute/id[/arguments]. Extra
-    // keys (notably "oob", which changes execution semantics)
-    // mean the capture is not the planned command.
+    let value = parse_json(line)?; // JSON whitespace only; Unicode trim would repair NBSP/FF padding
+                                   // Exact shape Crabby sends: execute/id[/arguments]. Extra
+                                   // keys (notably "oob", which changes execution semantics)
+                                   // mean the capture is not the planned command.
     if let Json::Object(pairs) = &value {
         let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
         keys.sort_unstable();
@@ -1380,5 +1380,28 @@ mod proof9_tests {
             r#"{{"QMP":{{"version":{{"major":9,"minor":1,"micro":0}},"capabilities":[{caps}]}}}}"#
         );
         assert!(parse_message(&line).is_err());
+    }
+
+    #[test]
+    fn proof162_qmp_padding_json_whitespace_only() {
+        const GREETING: &str =
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":["oob"]}}"#;
+        for pad in ["\u{a0}", "\u{c}", "\u{b}", "\u{1680}", "\u{202e}"] {
+            assert!(
+                parse_message(&format!("{pad}{GREETING}")).is_err(),
+                "pad {pad:?}"
+            );
+            assert!(
+                parse_message(&format!("{GREETING}{pad}")).is_err(),
+                "pad {pad:?}"
+            );
+            assert!(
+                parse_outbound(&format!("{pad}{{\"execute\":\"cont\",\"id\":1}}")).is_err(),
+                "pad {pad:?}"
+            );
+        }
+        // JSON whitespace (space/tab/CR) around a line still parses.
+        assert!(parse_message(&format!(" \t{GREETING}\r")).is_ok());
+        assert!(parse_outbound(" {\"execute\":\"cont\",\"id\":1}\t").is_ok());
     }
 }

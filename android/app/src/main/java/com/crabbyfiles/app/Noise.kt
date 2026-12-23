@@ -65,16 +65,21 @@ object NoiseCrypto {
     fun rawPublicKey(publicKey: PublicKey): ByteArray {
         val encoded = publicKey.encoded
         require(encoded.size == X25519_SPKI_PREFIX.size + 32) { "unexpected X25519 encoding" }
+        require(encoded.copyOfRange(0, X25519_SPKI_PREFIX.size)
+            .contentEquals(X25519_SPKI_PREFIX)) { "unexpected X25519 encoding" }
         return encoded.copyOfRange(X25519_SPKI_PREFIX.size, encoded.size)
     }
 
     fun dh(privateKey: PrivateKey, peerPublicRaw: ByteArray): ByteArray {
+        require(peerPublicRaw.size == 32) { "bad peer public key" }
+        require(peerPublicRaw.any { it.toInt() != 0 }) { "small-order peer public key" }
         val peer = KeyFactory.getInstance("X25519")
             .generatePublic(X509EncodedKeySpec(X25519_SPKI_PREFIX + peerPublicRaw))
         val agreement = KeyAgreement.getInstance("X25519")
         agreement.init(privateKey)
         agreement.doPhase(peer, true)
         val shared = agreement.generateSecret()
+        require(shared.size == 32) { "bad shared secret" }
         // Core rejects small-order peer keys (all-zero shared secret).
         require(shared.any { it != 0.toByte() }) { "small-order peer public key" }
         return shared
@@ -88,6 +93,7 @@ object NoiseCrypto {
 
     /** ChaCha20-Poly1305 seal; output is ciphertext || 16-byte tag. */
     fun seal(key: ByteArray, nonceCounter: Long, plaintext: ByteArray, aad: ByteArray): ByteArray {
+        require(key.size == 32 && nonceCounter >= 0) { "bad seal input" }
         val cipher = Cipher.getInstance("ChaCha20-Poly1305")
         cipher.init(
             Cipher.ENCRYPT_MODE,
@@ -99,6 +105,7 @@ object NoiseCrypto {
     }
 
     fun open(key: ByteArray, nonceCounter: Long, sealed: ByteArray, aad: ByteArray): ByteArray {
+        require(key.size == 32 && nonceCounter >= 0 && sealed.size >= 16) { "bad sealed input" }
         val cipher = Cipher.getInstance("ChaCha20-Poly1305")
         cipher.init(
             Cipher.DECRYPT_MODE,
@@ -110,6 +117,7 @@ object NoiseCrypto {
     }
 
     fun noiseNonce(counter: Long): ByteArray {
+        require(counter >= 0) { "nonce counter exhausted" }
         val nonce = ByteArray(12)
         for (i in 0 until 8) nonce[4 + i] = (counter ushr (8 * i)).toByte()
         return nonce
@@ -232,12 +240,32 @@ class SecureChannel(
     )
 
     fun sendFrame(kind: Byte, payload: ByteArray) {
+        // Transport kinds only, plaintext cap = sealed cap - tag
+        // (core transport_frame_cap); counter never wraps.
+        val cap = when (kind) {
+            Protocol.FRAME_HEADER -> 32 * 1024 * 1024
+            Protocol.FRAME_CHUNK -> 12 + Protocol.CHUNK_SIZE
+            Protocol.FRAME_DONE, Protocol.FRAME_ACCEPT,
+            Protocol.FRAME_REJECT, Protocol.FRAME_ACK -> 0
+            else -> null
+        }
+        require(cap != null && payload.size <= cap) { "frame too large" }
+        require(sendCounter >= 0) { "frame counter exhausted" }
         val sealed = NoiseCrypto.seal(sendKey, sendCounter++, payload, frameAad(kind, payload.size + 16))
         Protocol.writeRawFrame(output, kind, sealed)
     }
 
     fun recvFrame(): Pair<Byte, ByteArray> {
-        val (kind, sealed) = Protocol.readRawFrame(input)
+        require(recvCounter >= 0) { "frame counter exhausted" }
+        val (kind, sealed) = Protocol.readRawFrame(input) { k ->
+            when (k) {
+                Protocol.FRAME_HEADER -> 32 * 1024 * 1024 + 16
+                Protocol.FRAME_CHUNK -> 12 + Protocol.CHUNK_SIZE + 16
+                Protocol.FRAME_DONE, Protocol.FRAME_ACCEPT,
+                Protocol.FRAME_REJECT, Protocol.FRAME_ACK -> 16
+                else -> null
+            }
+        }
         val payload = NoiseCrypto.open(recvKey, recvCounter++, sealed, frameAad(kind, sealed.size))
         return kind to payload
     }
@@ -249,6 +277,8 @@ class SecureChannel(
  * [secret] is the 6-digit PIN or a `ct1_` pairing token.
  */
 fun initiatorHandshake(socket: Socket, local: LocalIdentity, secret: String): SecureChannel {
+    Protocol.validatePairingSecret(secret)
+    local.device.encode() // local identity must be wire-valid
     val input = DataInputStream(socket.getInputStream())
     val output = socket.getOutputStream()
 
@@ -256,7 +286,13 @@ fun initiatorHandshake(socket: Socket, local: LocalIdentity, secret: String): Se
     // passive capture anything to guess against offline.
     val pake = NativePake.initiatorStart(secret)
     Protocol.writeRawFrame(output, Protocol.FRAME_PAKE_1, pake.payload)
-    val (pakeKind, pakeReply) = Protocol.readRawFrame(input)
+    val (pakeKind, pakeReply) = Protocol.readRawFrame(input) { k ->
+        when (k) {
+            Protocol.FRAME_PAKE_2 -> 64
+            Protocol.FRAME_REJECT -> 0
+            else -> null
+        }
+    }
     if (pakeKind == Protocol.FRAME_REJECT) {
         pake.close()
         throw NearbyRejected()
@@ -283,7 +319,13 @@ fun initiatorHandshake(socket: Socket, local: LocalIdentity, secret: String): Se
     )
 
     // <- e, ee, s, es
-    val (kind2, msg2) = Protocol.readRawFrame(input)
+    val (kind2, msg2) = Protocol.readRawFrame(input) { k ->
+        when (k) {
+            Protocol.FRAME_HANDSHAKE_2 -> 1024
+            Protocol.FRAME_REJECT -> 0
+            else -> null
+        }
+    }
     if (kind2 == Protocol.FRAME_REJECT) throw NearbyRejected()
     require(kind2 == Protocol.FRAME_HANDSHAKE_2 && msg2.size >= 32 + 48 + 16) {
         "unexpected handshake message"
@@ -295,7 +337,9 @@ fun initiatorHandshake(socket: Socket, local: LocalIdentity, secret: String): Se
     val rsPublic = state.decryptAndHash(msg2.copyOfRange(32, 80))
     require(rsPublic.size == 32) { "bad static key" }
     state.mixKey(NoiseCrypto.dh(ephemeral.privateKey, rsPublic)) // es
-    val (remoteIdentity, _) = DeviceIdentity.decode(state.decryptAndHash(msg2.copyOfRange(80, msg2.size)))
+    val identityBytes2 = state.decryptAndHash(msg2.copyOfRange(80, msg2.size))
+    val (remoteIdentity, consumed2) = DeviceIdentity.decode(identityBytes2)
+    require(consumed2 == identityBytes2.size) { "identity trailing bytes" }
     require(remoteIdentity.publicKey.contentEquals(rsPublic)) {
         "identity does not match static key"
     }
@@ -341,18 +385,32 @@ private fun responderHandshakeInner(
     val output = socket.getOutputStream()
 
     // <- kind, pA (PAKE). Select the secret of the declared kind.
-    val (pakeKind, pakePayload) = Protocol.readRawFrame(input)
+    local.device.encode()
+    val (pakeKind, pakePayload) = Protocol.readRawFrame(input) { k ->
+        if (k == Protocol.FRAME_PAKE_1) 33 else null
+    }
     require(pakeKind == Protocol.FRAME_PAKE_1 && pakePayload.size == 33) {
         "unexpected PAKE message"
     }
     val declared = pakePayload[0]
+    require(declared.toInt() == 0 || declared.toInt() == 1) { "bad secret kind" }
+    secrets.forEach { Protocol.validatePairingSecret(it) }
+    require(secrets.distinctBy { Protocol.secretKind(it) }.size == secrets.size) {
+        "duplicate pairing secret kind"
+    }
     val secret = secrets.firstOrNull { Protocol.secretKind(it) == declared }
         ?: throw NearbyRejected()
     val pake = NativePake.responderStart(secret, pakePayload)
     Protocol.writeRawFrame(output, Protocol.FRAME_PAKE_2, pake.reply)
 
     // <- psk, e, cA
-    val (kind1, msg1) = Protocol.readRawFrame(input)
+    val (kind1, msg1) = Protocol.readRawFrame(input) { k ->
+        when (k) {
+            Protocol.FRAME_HANDSHAKE_1 -> 32 + 16 + 32
+            Protocol.FRAME_REJECT -> 0
+            else -> null
+        }
+    }
     if (kind1 != Protocol.FRAME_HANDSHAKE_1 || msg1.size != 32 + 16 + 32) {
         pake.close()
         throw IllegalArgumentException("unexpected handshake message")
@@ -375,14 +433,18 @@ private fun responderHandshakeInner(
     Protocol.writeRawFrame(output, Protocol.FRAME_HANDSHAKE_2, msg2)
 
     // <- s, se
-    val (kind3, msg3) = Protocol.readRawFrame(input)
+    val (kind3, msg3) = Protocol.readRawFrame(input) { k ->
+        if (k == Protocol.FRAME_HANDSHAKE_3) 1024 else null
+    }
     require(kind3 == Protocol.FRAME_HANDSHAKE_3 && msg3.size >= 48 + 16) {
         "unexpected handshake message"
     }
     val rsPublic = state.decryptAndHash(msg3.copyOfRange(0, 48))
     require(rsPublic.size == 32) { "bad static key" }
     state.mixKey(NoiseCrypto.dh(ephemeral.privateKey, rsPublic)) // se
-    val (remoteIdentity, _) = DeviceIdentity.decode(state.decryptAndHash(msg3.copyOfRange(48, msg3.size)))
+    val identityBytes3 = state.decryptAndHash(msg3.copyOfRange(48, msg3.size))
+    val (remoteIdentity, consumed3) = DeviceIdentity.decode(identityBytes3)
+    require(consumed3 == identityBytes3.size) { "identity trailing bytes" }
     require(remoteIdentity.publicKey.contentEquals(rsPublic)) {
         "identity does not match static key"
     }

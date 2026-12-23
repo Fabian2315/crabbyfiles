@@ -58,7 +58,7 @@ impl TrayCategory {
     /// Parse an SNI Category property. Unknown values from a
     /// misbehaving app are `None`, never a panic or a guess.
     pub fn from_sni_value(s: &str) -> Option<TrayCategory> {
-        match s.trim() {
+        match s {
             "ApplicationStatus" => Some(TrayCategory::ApplicationStatus),
             "Communications" => Some(TrayCategory::Communications),
             "SystemServices" => Some(TrayCategory::SystemServices),
@@ -101,7 +101,7 @@ impl TrayStatus {
         }
     }
     pub fn from_sni_value(s: &str) -> Option<TrayStatus> {
-        match s.trim() {
+        match s {
             "Passive" => Some(TrayStatus::Passive),
             "Active" => Some(TrayStatus::Active),
             "NeedsAttention" => Some(TrayStatus::NeedsAttention),
@@ -118,6 +118,175 @@ impl TrayStatus {
     }
 }
 
+/// Largest SNI pixmap dimension kept. Apps ship 22..256 px
+/// candidates; anything larger is a hostile/buggy payload, not
+/// a tray icon, and is refused rather than downscaled from an
+/// unbounded allocation.
+pub const MAX_ICON_DIM: u32 = 256;
+pub const MAX_ICON_BYTES: usize = (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize;
+/// Preferred candidate size: tray tiles render ~24 logical px,
+/// so 48 covers 2x displays without keeping a 256 px bitmap
+/// per item when a closer candidate exists.
+pub const ICON_TARGET_DIM: u32 = 48;
+
+/// One decoded SNI pixmap: straight-alpha RGBA, row-major.
+/// Wire form is `a(iiay)` of ARGB32 in network byte order
+/// (A,R,G,B per pixel); decoding lives in `tray_dbus`.
+/// A redacted copy (agent boundary) keeps dimensions with an
+/// empty pixel buffer and is never valid for rendering or
+/// re-registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl TrayIcon {
+    /// Build from wire ARGB32 bytes. Exact length only: a
+    /// truncated or padded payload is refused, never repaired.
+    /// Fully transparent icons are refused so the glyph/initial
+    /// fallback shows instead of an invisible tile.
+    pub fn from_argb32(width: i32, height: i32, argb: &[u8]) -> Option<TrayIcon> {
+        if width < 1 || height < 1 || width as u32 > MAX_ICON_DIM || height as u32 > MAX_ICON_DIM {
+            return None;
+        }
+        let (width, height) = (width as u32, height as u32);
+        if argb.len() != (width * height * 4) as usize {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(argb.len());
+        let mut any_visible = false;
+        for px in argb.chunks_exact(4) {
+            any_visible |= px[0] != 0;
+            rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
+        }
+        any_visible.then_some(TrayIcon {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        (1..=MAX_ICON_DIM).contains(&self.width)
+            && (1..=MAX_ICON_DIM).contains(&self.height)
+            && self.rgba.len() == (self.width * self.height * 4) as usize
+            && self.rgba.chunks_exact(4).any(|px| px[3] != 0)
+    }
+
+    /// Dimensions only, no pixel bytes (agent boundary).
+    pub fn redacted(&self) -> TrayIcon {
+        TrayIcon {
+            width: self.width,
+            height: self.height,
+            rgba: Vec::new(),
+        }
+    }
+    pub fn is_redacted(&self) -> bool {
+        self.rgba.is_empty() && self.width > 0 && self.height > 0
+    }
+
+    /// Pick the candidate closest to the tray target: the
+    /// smallest whose larger dimension reaches the target,
+    /// else the largest available. Invalid candidates are
+    /// skipped; ties keep wire order (deterministic).
+    pub fn choose(candidates: Vec<TrayIcon>) -> Option<TrayIcon> {
+        let mut best: Option<TrayIcon> = None;
+        for cand in candidates.into_iter().filter(|c| c.is_valid()) {
+            let dim = cand.width.max(cand.height);
+            let better = match &best {
+                None => true,
+                Some(cur) => {
+                    let cur_dim = cur.width.max(cur.height);
+                    match (dim >= ICON_TARGET_DIM, cur_dim >= ICON_TARGET_DIM) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        (true, true) => dim < cur_dim,
+                        (false, false) => dim > cur_dim,
+                    }
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
+        }
+        best
+    }
+
+    /// Resample to exactly `tw`x`th` (each 1..=MAX_ICON_DIM):
+    /// alpha-weighted box average when shrinking (no dark halo
+    /// from transparent neighbours), nearest when growing.
+    pub fn scaled(&self, tw: u32, th: u32) -> Option<TrayIcon> {
+        if !self.is_valid() || tw < 1 || th < 1 || tw > MAX_ICON_DIM || th > MAX_ICON_DIM {
+            return None;
+        }
+        if tw == self.width && th == self.height {
+            return Some(self.clone());
+        }
+        let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
+        for ty in 0..th {
+            let y0 = ty * self.height / th;
+            let y1 = (((ty + 1) * self.height) / th).max(y0 + 1).min(self.height);
+            for tx in 0..tw {
+                let x0 = tx * self.width / tw;
+                let x1 = (((tx + 1) * self.width) / tw).max(x0 + 1).min(self.width);
+                let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = ((y * self.width + x) * 4) as usize;
+                        let alpha = self.rgba[i + 3] as u64;
+                        r += self.rgba[i] as u64 * alpha;
+                        g += self.rgba[i + 1] as u64 * alpha;
+                        b += self.rgba[i + 2] as u64 * alpha;
+                        a += alpha;
+                        n += 1;
+                    }
+                }
+                if a == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[
+                        (r / a) as u8,
+                        (g / a) as u8,
+                        (b / a) as u8,
+                        (a / n) as u8,
+                    ]);
+                }
+            }
+        }
+        Some(TrayIcon {
+            width: tw,
+            height: th,
+            rgba,
+        })
+    }
+
+    /// Alpha-over `overlay` (scaled to this size) onto a copy.
+    pub fn with_overlay(&self, overlay: &TrayIcon) -> Option<TrayIcon> {
+        let over = overlay.scaled(self.width, self.height)?;
+        let mut out = self.clone();
+        for (dst, src) in out.rgba.chunks_exact_mut(4).zip(over.rgba.chunks_exact(4)) {
+            let sa = src[3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let da = dst[3] as u32;
+            let out_a = sa + da * (255 - sa) / 255;
+            if out_a == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            for c in 0..3 {
+                dst[c] =
+                    ((src[c] as u32 * sa + dst[c] as u32 * da * (255 - sa) / 255) / out_a) as u8;
+            }
+            dst[3] = out_a as u8;
+        }
+        Some(out)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrayItem {
     /// Unique bus name of the owning app, e.g. ":1.42" or
@@ -129,9 +298,19 @@ pub struct TrayItem {
     pub title: String,
     pub category: TrayCategory,
     pub status: TrayStatus,
-    /// Themed icon name (IconName); pixmap fallback is a
-    /// transport concern, not modelled here.
+    /// Themed icon name (IconName). The pixmap below is the
+    /// decoded IconPixmap; rendering prefers it, then the
+    /// themed-name glyph, then the initial tile.
     pub icon_name: String,
+    pub icon: Option<TrayIcon>,
+    /// AttentionIconName / AttentionIconPixmap, shown while
+    /// status is NeedsAttention when present.
+    pub attention_icon_name: String,
+    pub attention_icon: Option<TrayIcon>,
+    /// OverlayIconName / OverlayIconPixmap, composited over
+    /// the base/attention icon.
+    pub overlay_icon_name: String,
+    pub overlay_icon: Option<TrayIcon>,
     pub tooltip: String,
     /// dbusmenu object path (SNI `Menu` property); empty when
     /// the item exposes no menu.
@@ -181,13 +360,94 @@ pub const MAX_ID_CHARS: usize = 256;
 /// Registry cap: hostile SNI apps cannot grow the bar without bound.
 pub const MAX_TRAY_ITEMS: usize = 256;
 
-fn is_format_spoof(c: char) -> bool {
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    // Canonical extended format set (parity with other Crabby parsers).
     c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
         || matches!(
             c,
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
         )
+}
+
+/// Strict D-Bus bus-name shape for a tray identity: a unique
+/// name (`:N.N`) or a well-known name whose elements do not
+/// start with a digit. Anything else (spaces, slashes, format
+/// characters, a bare word) is not an addressable SNI service
+/// and must not be stored as if it were one.
+pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if let Some(unique) = name.strip_prefix(':') {
+        let mut parts = unique.split('.');
+        return matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), None)
+                if !a.is_empty()
+                    && !b.is_empty()
+                    && (a.len() == 1 || !a.starts_with('0'))
+                    && (b.len() == 1 || !b.starts_with('0'))
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+        );
+    }
+    name.contains('.')
+        && name.split('.').all(|el| {
+            !el.is_empty()
+                && (el.as_bytes()[0].is_ascii_alphabetic() || el.as_bytes()[0] == b'_')
+                && el
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+}
+
+/// Strict D-Bus object-path shape for item/menu paths.
+pub(crate) fn valid_tray_object_path(path: &str) -> bool {
+    path.len() > 1
+        && path.len() <= 255
+        && path.starts_with('/')
+        && !path.ends_with('/')
+        && path[1..]
+            .split('/')
+            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+}
+
+/// An SNI `Id`: a stable app identifier, not display text.
+/// Spaces/slashes/format characters would let one app present
+/// another's identity (or a path) in identity surfaces.
+fn valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_CHARS
+        && !id.starts_with(['.', '-'])
+        && !id.ends_with(['.', '-'])
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// A themed icon name is a single name, never a path: a
+/// path-like or spaced value is cleared to the generic glyph
+/// rather than carried as a lookup key.
+fn valid_icon_name(name: &str) -> bool {
+    // Starts and ends alphanumeric (proof156): "+icon"/"icon."/
+    // "icon-"/"icon+" are not themed names any writer emits.
+    !name.is_empty()
+        && name.len() <= MAX_ID_CHARS
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'+'))
 }
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
     // Bound scanned input too: a megabyte of control chars is
@@ -221,57 +481,172 @@ impl TrayItem {
         format!("{}\u{1f}{}", self.service, self.path)
     }
 
+    /// Icon to render now: attention pixmap while
+    /// NeedsAttention, else base, with overlay composited.
+    /// `None` means glyph/initial fallback.
+    pub fn display_icon(&self) -> Option<TrayIcon> {
+        let base = if self.status == TrayStatus::NeedsAttention {
+            self.attention_icon.as_ref().or(self.icon.as_ref())
+        } else {
+            self.icon.as_ref()
+        }?;
+        match &self.overlay_icon {
+            Some(overlay) => base.with_overlay(overlay).or_else(|| Some(base.clone())),
+            None => Some(base.clone()),
+        }
+    }
+
+    /// Themed name matching `display_icon`'s slot, for the
+    /// glyph fallback when no pixmap decoded.
+    pub fn display_icon_name(&self) -> &str {
+        if self.status == TrayStatus::NeedsAttention && !self.attention_icon_name.is_empty() {
+            &self.attention_icon_name
+        } else {
+            &self.icon_name
+        }
+    }
+
+    /// Copy with pixel bytes stripped (dimensions kept) for
+    /// the agent boundary: agents learn an icon exists and
+    /// its size, never its contents.
+    pub fn without_pixels(&self) -> TrayItem {
+        let mut item = self.clone();
+        for icon in [
+            &mut item.icon,
+            &mut item.attention_icon,
+            &mut item.overlay_icon,
+        ] {
+            *icon = icon.take().map(|i| i.redacted());
+        }
+        item
+    }
+
     /// Identity fields must be present and bounded; display
     /// fields are sanitized in place. Returns a reason when the
     /// item cannot be registered at all.
     pub fn validate_and_sanitize(&mut self) -> Result<(), String> {
         self.service = validate_identity(&self.service, "service")?;
         self.path = validate_identity(&self.path, "path")?;
-        if !self.app_id.is_empty() {
-            self.app_id = validate_identity(&self.app_id, "app id")?;
+        if !valid_tray_bus_name(&self.service) {
+            return Err(format!(
+                "tray item service {:?} is not a D-Bus bus name",
+                self.service
+            ));
         }
-        if self.service.is_empty() {
-            return Err("tray item has no service (bus name)".into());
-        }
-        if self.path.is_empty() || !self.path.starts_with('/') {
+        if !valid_tray_object_path(&self.path) {
             return Err(format!(
                 "tray item path {:?} is not an object path",
                 self.path
             ));
         }
-        if self.app_id.is_empty() {
-            // SNI Id is required by the spec; fall back to the
-            // service so the item stays addressable and honest.
-            self.app_id = self.service.clone();
+        if !valid_app_id(&self.app_id) {
+            // SNI Id is required evidence of an item: a
+            // missing/malformed Id is not an identity, and
+            // inventing one from the service name registered
+            // items from empty/malformed GetAll replies
+            // (proof15). Refuse, never repair.
+            return Err(format!("tray item {:?} has no valid SNI Id", self.service));
+        }
+        if self.menu_path.is_empty() {
+            // Clickable entries without a menu identity are
+            // not a menu this item advertised; label-only
+            // menu_items stay as display text.
+            self.menu_entries.clear();
         }
         self.title = sanitize_text(&self.title, MAX_TITLE_CHARS);
         if self.title.is_empty() {
-            self.title = self.app_id.clone();
+            // Likewise Title: no descriptive name was read,
+            // so there is no item to show.
+            return Err(format!("tray item {:?} has no SNI Title", self.service));
         }
         self.icon_name = sanitize_text(&self.icon_name, MAX_ID_CHARS);
-        self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
-        if !self.menu_path.is_empty() {
-            self.menu_path = validate_identity(&self.menu_path, "menu path")?;
-            if !self.menu_path.starts_with('/') {
-                return Err("tray item menu path is not an object path".into());
+        if !valid_icon_name(&self.icon_name) {
+            self.icon_name.clear();
+        }
+        for name in [&mut self.attention_icon_name, &mut self.overlay_icon_name] {
+            *name = sanitize_text(name, MAX_ID_CHARS);
+            if !valid_icon_name(name) {
+                name.clear();
             }
         }
-        self.menu_entries = self
-            .menu_entries
-            .iter()
-            .take(MAX_MENU_ITEMS * 4)
-            .map(|e| TrayMenuEntry {
+        // Invalid or redacted (pixel-less) icons never render
+        // and never re-register as if they were real.
+        for icon in [
+            &mut self.icon,
+            &mut self.attention_icon,
+            &mut self.overlay_icon,
+        ] {
+            if icon.as_ref().is_some_and(|i| !i.is_valid()) {
+                *icon = None;
+            }
+        }
+        self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
+        // Pinning is the user's act, never the app's:
+        // registration cannot grant itself never-overflow.
+        // (Re-registration restores the user's existing pin in
+        // try_register after validation.)
+        self.pinned = false;
+        if self.menu_path.is_empty() {
+            // Clickable entries without a menu path can never
+            // be clicked through a valid menu; do not retain
+            // them. (Label-only menu_items stay: display/search
+            // data, not click targets.)
+            self.menu_entries.clear();
+        }
+        if !self.menu_path.is_empty() {
+            // A spoof-bearing menu path clears the menu like an
+            // invalid-shaped one (proof156); refusing the whole
+            // addressable item over its menu identity was the
+            // inconsistent half of this rule.
+            if validate_identity(&self.menu_path, "menu path").is_err()
+                || !valid_tray_object_path(&self.menu_path)
+            {
+                // No usable menu, but the item itself is real:
+                // clear the menu identity (and its entries, which
+                // could otherwise be clicked through a path the
+                // item never validly advertised).
+                self.menu_path.clear();
+                self.menu_entries.clear();
+                self.menu_items.clear();
+            }
+        }
+        // Duplicate menu ids make a click ambiguous (the same
+        // id could be a benign label and a destructive one):
+        // differing duplicates drop BOTH (proof175; first-wins
+        // let one shadow the other), identical duplicates
+        // collapse to one. Same rule in the dbusmenu parser, so
+        // persisted or directly-constructed items cannot
+        // reintroduce them.
+        let had_menu_entries = !self.menu_entries.is_empty();
+        let mut kept: Vec<TrayMenuEntry> = Vec::new();
+        let mut poisoned_ids: Vec<i32> = Vec::new();
+        for e in self.menu_entries.iter().take(MAX_MENU_ITEMS * 4) {
+            let entry = TrayMenuEntry {
                 id: e.id,
                 label: sanitize_text(&e.label, MAX_MENU_ITEM_CHARS),
                 enabled: e.enabled,
                 visible: e.visible,
                 separator: e.separator,
                 depth: e.depth.min(8),
-            })
-            .filter(|e| e.separator || !e.label.is_empty())
-            .take(MAX_MENU_ITEMS)
-            .collect();
-        if !self.menu_entries.is_empty() {
+            };
+            if !entry.separator && entry.label.is_empty() {
+                continue;
+            }
+            if poisoned_ids.contains(&entry.id) {
+                continue;
+            }
+            match kept.iter().position(|k| k.id == entry.id) {
+                Some(i) if kept[i] == entry => {}
+                Some(i) => {
+                    kept.remove(i);
+                    poisoned_ids.push(entry.id);
+                }
+                None => kept.push(entry),
+            }
+        }
+        kept.truncate(MAX_MENU_ITEMS);
+        self.menu_entries = kept;
+        if had_menu_entries {
             self.menu_items = self
                 .menu_entries
                 .iter()
@@ -297,6 +672,7 @@ impl TrayItem {
         let q: String = query
             .trim()
             .chars()
+            .filter(|c| !is_format_spoof(*c))
             .take(128)
             .collect::<String>()
             .to_lowercase();
@@ -465,8 +841,43 @@ impl TrayRegistry {
                     i.tooltip = sanitize_text(t, MAX_TOOLTIP_CHARS);
                 }
                 if let Some(n) = icon_name {
-                    i.icon_name = sanitize_text(n, MAX_ID_CHARS);
+                    // Same validation as registration: a
+                    // path-like icon name must not be stored
+                    // (or spoof a themed glyph by substring).
+                    let n = sanitize_text(n, MAX_ID_CHARS);
+                    i.icon_name = if valid_icon_name(&n) {
+                        n
+                    } else {
+                        String::new()
+                    };
                 }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replace decoded pixmaps in place (NewIcon /
+    /// NewAttentionIcon / NewOverlayIcon refetch). Invalid
+    /// icons clear the slot, matching registration.
+    pub fn update_icons(
+        &mut self,
+        service: &str,
+        path: &str,
+        icon: Option<TrayIcon>,
+        attention: Option<TrayIcon>,
+        overlay: Option<TrayIcon>,
+    ) -> bool {
+        match self
+            .items
+            .iter_mut()
+            .find(|i| i.service == service && i.path == path)
+        {
+            Some(i) => {
+                let keep = |icon: Option<TrayIcon>| icon.filter(|icon| icon.is_valid());
+                i.icon = keep(icon);
+                i.attention_icon = keep(attention);
+                i.overlay_icon = keep(overlay);
                 true
             }
             None => false,
@@ -561,6 +972,11 @@ pub fn demo_registry() -> TrayRegistry {
         category: cat,
         status,
         icon_name: icon.into(),
+        icon: None,
+        attention_icon_name: String::new(),
+        attention_icon: None,
+        overlay_icon_name: String::new(),
+        overlay_icon: None,
         tooltip: tip.into(),
         menu_path: "/MenuBar".into(),
         menu_entries: menu
@@ -652,6 +1068,29 @@ pub fn demo_registry() -> TrayRegistry {
         "Last backup 2 h ago",
         &["Back up now", "Backup settings"],
     ));
+    // One demo item carries a real decoded-shape pixmap
+    // (generated here, labelled demo like the rest) so the
+    // pixmap rendering path is visible in demo/screenshots:
+    // orange disc, white core, transparent corners.
+    let mut argb = Vec::with_capacity(48 * 48 * 4);
+    for y in 0..48i32 {
+        for x in 0..48i32 {
+            let (dx, dy) = (x - 24, y - 24);
+            let d2 = dx * dx + dy * dy;
+            let px: [u8; 4] = if d2 > 22 * 22 {
+                [0, 0, 0, 0]
+            } else if d2 < 9 * 9 {
+                [255, 255, 255, 255]
+            } else {
+                [255, 240, 100, 35]
+            };
+            argb.extend_from_slice(&px);
+        }
+    }
+    if let Some(item) = r.items.iter_mut().find(|i| i.app_id == "crabbyfiles") {
+        item.icon = TrayIcon::from_argb32(48, 48, &argb);
+    }
+
     r
 }
 
@@ -663,11 +1102,16 @@ mod tests {
         TrayItem {
             service: service.into(),
             path: "/StatusNotifierItem".into(),
-            app_id: service.into(),
+            app_id: "app".into(),
             title: service.into(),
             category: TrayCategory::ApplicationStatus,
             status,
             icon_name: "app".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
             tooltip: String::new(),
             menu_path: String::new(),
             menu_entries: vec![],
@@ -775,23 +1219,25 @@ mod tests {
         noisy.title = format!("Evil\u{7}\u{1b}[31m{}", "x".repeat(500));
         noisy.tooltip = "y".repeat(1000);
         noisy.menu_items = (0..100).map(|i| format!("item {i}")).collect();
-        noisy.app_id = String::new();
         assert_eq!(r.try_register(noisy), Ok(false));
+        // Missing Id is refused, never invented from service.
+        let mut no_id = item(":1.12", TrayStatus::Active);
+        no_id.app_id = String::new();
+        assert!(r.try_register(no_id).is_err());
         let stored = r.get(":1.10", "/StatusNotifierItem").unwrap();
         assert!(stored.title.chars().count() <= MAX_TITLE_CHARS);
         assert!(!stored.title.chars().any(|c| c.is_control()));
         assert!(stored.tooltip.chars().count() <= MAX_TOOLTIP_CHARS);
         assert_eq!(stored.menu_items.len(), MAX_MENU_ITEMS);
-        assert_eq!(stored.app_id, ":1.10", "app_id falls back to service");
+        assert_eq!(stored.app_id, "app");
 
-        // Empty title falls back to app_id; display updates sanitize.
+        // Empty title is refused, never invented from app_id;
+        // display updates on a registered item sanitize.
         let mut blank = item(":1.11", TrayStatus::Passive);
         blank.title = "   ".into();
-        r.register(blank);
-        assert_eq!(
-            r.get(":1.11", "/StatusNotifierItem").unwrap().title,
-            ":1.11"
-        );
+        assert!(r.try_register(blank).is_err());
+        assert!(r.get(":1.11", "/StatusNotifierItem").is_none());
+        r.register(item(":1.11", TrayStatus::Passive));
         assert!(r.update_display(
             ":1.11",
             "/StatusNotifierItem",
@@ -842,14 +1288,10 @@ mod tests {
         noisy.title = format!("{}Mail", "\u{7}".repeat(100_000));
         noisy.menu_items = (0..100_000).map(|_| "\u{7}".to_string()).collect();
         let mut r2 = TrayRegistry::new();
-        r2.try_register(noisy).unwrap();
-        let stored = r2.get(":1.999", "/StatusNotifierItem").unwrap();
-        assert_eq!(
-            stored.title, ":1.999",
-            "bounded scan falls back, never stores controls"
-        );
-        assert!(stored.menu_items.is_empty());
-        assert!(!stored.matches_query(&"x".repeat(100_000)));
+        // Bounded scan reaches no title text: refused, never
+        // stored with controls or an invented title (proof15).
+        assert!(r2.try_register(noisy).is_err());
+        assert!(r2.is_empty());
     }
 
     #[test]
@@ -859,5 +1301,501 @@ mod tests {
         let mut b = item("a", TrayStatus::Active);
         b.path = "b/c".into();
         assert_ne!(a.key(), b.key());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    fn base(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail-unread".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn strict_identity_shapes_refused_or_cleared() {
+        let mut r = TrayRegistry::new();
+        for service in [
+            "ab",
+            "evil name",
+            "org..App",
+            "9org.example",
+            "org.example/App",
+        ] {
+            assert!(
+                r.try_register(base(service)).is_err(),
+                "service {service:?} must be refused"
+            );
+        }
+        for path in [
+            "/",
+            "/bad path",
+            "//StatusNotifierItem",
+            "/StatusNotifierItem/",
+            "/a/../b",
+        ] {
+            let mut item = base(":1.42");
+            item.path = path.into();
+            assert!(r.try_register(item).is_err(), "path {path:?} refused");
+        }
+        assert!(r.is_empty());
+        // Spoof-shaped Id refuses the item (proof15: no
+        // invented identity); path-like icon / malformed
+        // menu are cleared, not stored as identity.
+        let mut spoof = base("org.example.Mail");
+        spoof.app_id = "org.example.Other App".into();
+        assert!(r.try_register(spoof).is_err());
+        let mut item = base("org.example.Mail");
+        item.icon_name = "../../etc/passwd".into();
+        item.menu_path = "/bad menu".into();
+        item.menu_entries = vec![TrayMenuEntry {
+            id: 1,
+            label: "Open".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }];
+        r.try_register(item).unwrap();
+        let stored = r.get("org.example.Mail", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.app_id, "mail");
+        assert_eq!(stored.icon_name, "");
+        assert_eq!(stored.menu_path, "");
+        assert!(
+            stored.menu_entries.is_empty(),
+            "entries die with menu identity"
+        );
+    }
+
+    #[test]
+    fn invisible_format_payload_stripped_from_display() {
+        let mut r = TrayRegistry::new();
+        let mut item = base(":1.7");
+        item.title = "Ma\u{200b}il\u{2060}\u{fe0f}\u{e0041}\u{00ad}".into();
+        item.tooltip = "3\u{200d} unread".into();
+        r.try_register(item).unwrap();
+        let stored = r.get(":1.7", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.title, "Mail");
+        assert_eq!(stored.tooltip, "3 unread");
+        assert!(stored.matches_query("ma\u{200b}il"));
+    }
+
+    #[test]
+    fn duplicate_menu_ids_differing_drop_both_at_registration() {
+        let mut r = TrayRegistry::new();
+        let mut item = base(":1.8");
+        item.menu_entries = vec![
+            TrayMenuEntry {
+                id: 5,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            },
+            TrayMenuEntry {
+                id: 5,
+                label: "Delete everything".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            },
+        ];
+        r.try_register(item).unwrap();
+        let stored = r.get(":1.8", "/StatusNotifierItem").unwrap();
+        assert!(
+            stored.menu_entries.is_empty(),
+            "differing duplicates poison (proof175)"
+        );
+        assert!(stored.menu_items.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    fn base(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    #[test]
+    fn proof82_canonical_identity_and_display_coherence() {
+        // Unique-name parity with tray_dbus: leading zeros are a
+        // second spelling of an identity the bus never assigns.
+        let mut r = TrayRegistry::new();
+        assert!(r.try_register(base(":01.42")).is_err());
+        assert!(r.try_register(base(":1.042")).is_err());
+        // SNI enum properties are exact; padded attention is not attention.
+        assert_eq!(TrayStatus::from_sni_value(" NeedsAttention "), None);
+        assert_eq!(TrayCategory::from_sni_value(" Hardware"), None);
+        // Menu entries with no menu identity die, like a bad menu path.
+        let mut it = base(":1.42");
+        it.menu_entries = vec![TrayMenuEntry {
+            id: 1,
+            label: "Open".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }];
+        it.menu_items = vec!["Open".into()];
+        r.try_register(it).unwrap();
+        let stored = r.get(":1.42", "/StatusNotifierItem").unwrap();
+        assert!(stored.menu_entries.is_empty());
+        assert_eq!(stored.menu_items, vec!["Open".to_string()]);
+        // Display updates get registration's icon validation.
+        assert!(r.update_display(
+            ":1.42",
+            "/StatusNotifierItem",
+            None,
+            None,
+            Some("../../etc/passwd")
+        ));
+        assert_eq!(r.get(":1.42", "/StatusNotifierItem").unwrap().icon_name, "");
+    }
+
+    #[test]
+    fn proof101_tray_canonical_extended_format_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+        ] {
+            assert!(is_format_spoof(c), "U+{:04X}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_spoof('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_icon_name_shape_and_menu_path_clearing() {
+        for bad in ["+icon", "icon.", "icon-", "icon+", ".icon", "-icon"] {
+            assert!(!valid_icon_name(bad), "{bad:?} accepted as icon name");
+        }
+        assert!(valid_icon_name("audio-volume-high"));
+        assert!(valid_icon_name("org.example.App"));
+        // A spoof-bearing menu path clears the menu like an
+        // invalid-shaped one; it must not refuse the whole
+        // otherwise-addressable item (or keep clickable entries).
+        let mut item = TrayItem {
+            service: "org.example.App".into(),
+            path: "/StatusNotifierItem".into(),
+            menu_path: "/Menu\u{202e}evil".into(),
+            menu_entries: vec![TrayMenuEntry {
+                id: 1,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            }],
+            // Valid Id/Title (proof15: missing identity is
+            // refused, never invented); the bad menu path is
+            // what this test exercises.
+            app_id: "app".into(),
+            title: "App".into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: String::new(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_items: Vec::new(),
+            pinned: false,
+            seq: 0,
+        };
+        item.validate_and_sanitize()
+            .expect("item survives bad menu path");
+        assert!(item.menu_path.is_empty());
+        assert!(item.menu_entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    fn item(entries: Vec<TrayMenuEntry>) -> TrayItem {
+        TrayItem {
+            service: ":1.75".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: entries,
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    fn entry(id: i32, label: &str) -> TrayMenuEntry {
+        TrayMenuEntry {
+            id,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }
+    }
+    #[test]
+    fn proof175_differing_duplicate_menu_id_drops_both() {
+        // First-wins let a benign "Open" shadow a destructive
+        // same-id entry (or vice versa): the click target is
+        // ambiguous, so neither differing duplicate is clickable.
+        let mut r = TrayRegistry::new();
+        r.try_register(item(vec![
+            entry(5, "Open"),
+            entry(5, "Delete everything"),
+            entry(6, "Quit"),
+        ]))
+        .unwrap();
+        let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
+        assert_eq!(stored.menu_entries[0].label, "Quit");
+        assert_eq!(stored.menu_items, vec!["Quit".to_string()]);
+        // Identical duplicates collapse to one, as before.
+        let mut r = TrayRegistry::new();
+        r.try_register(item(vec![entry(5, "Open"), entry(5, "Open")]))
+            .unwrap();
+        let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    fn item() -> TrayItem {
+        TrayItem {
+            service: ":1.9".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "app".into(),
+            title: "App".into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![TrayMenuEntry {
+                id: 1,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            }],
+            menu_items: vec!["Open".into()],
+            pinned: true,
+            seq: 0,
+        }
+    }
+    #[test]
+    fn proof7_app_cannot_self_pin_or_advertise_menuless_entries() {
+        let mut r = TrayRegistry::new();
+        r.register(item());
+        let got = r.get(":1.9", "/StatusNotifierItem").unwrap();
+        assert!(!got.pinned, "app granted itself the never-overflow pin");
+        assert!(
+            got.menu_entries.is_empty(),
+            "clickable entries without a menu path"
+        );
+    }
+    #[test]
+    fn proof7_update_display_validates_icon_name() {
+        let mut r = TrayRegistry::new();
+        let mut it = item();
+        it.pinned = false;
+        it.menu_entries.clear();
+        it.menu_items.clear();
+        r.register(it);
+        assert!(r.update_display(
+            ":1.9",
+            "/StatusNotifierItem",
+            None,
+            None,
+            Some("../../network")
+        ));
+        let got = r.get(":1.9", "/StatusNotifierItem").unwrap();
+        assert_eq!(
+            got.icon_name, "",
+            "path-like icon stored via update_display"
+        );
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    fn solid(dim: i32, argb: [u8; 4]) -> TrayIcon {
+        TrayIcon::from_argb32(dim, dim, &argb.repeat((dim * dim) as usize)).unwrap()
+    }
+
+    #[test]
+    fn argb32_decodes_channel_order_and_refuses_bad_shapes() {
+        // Wire A,R,G,B -> stored R,G,B,A.
+        let icon = TrayIcon::from_argb32(1, 1, &[0x80, 0x10, 0x20, 0x30]).unwrap();
+        assert_eq!(icon.rgba, vec![0x10, 0x20, 0x30, 0x80]);
+        for (w, h, bytes) in [
+            (0, 1, vec![255, 1, 2, 3]),
+            (-4, 1, vec![255, 1, 2, 3]),
+            (257, 1, vec![255; 257 * 4]),
+            (2, 2, vec![255; 15]), // truncated
+            (2, 2, vec![255; 17]), // padded
+            (2, 2, vec![0; 16]),   // fully transparent
+        ] {
+            assert!(TrayIcon::from_argb32(w, h, &bytes).is_none(), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn choose_picks_closest_to_target() {
+        let pick = |dims: &[i32]| {
+            TrayIcon::choose(dims.iter().map(|d| solid(*d, [255, 9, 9, 9])).collect())
+                .map(|i| i.width)
+        };
+        assert_eq!(pick(&[16, 22, 24]), Some(24)); // largest below target
+        assert_eq!(pick(&[16, 64, 48, 256]), Some(48)); // exact
+        assert_eq!(pick(&[256, 64, 128]), Some(64)); // smallest above
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn scaled_box_average_is_alpha_weighted() {
+        // Left opaque red, right transparent black: the 1x1
+        // result stays red at half alpha, no dark halo.
+        let icon = TrayIcon::from_argb32(2, 1, &[255, 255, 0, 0, 0, 0, 0, 0]).unwrap();
+        let small = icon.scaled(1, 1).unwrap();
+        assert_eq!(small.rgba, vec![255, 0, 0, 127]);
+        assert!(icon.scaled(0, 1).is_none());
+        assert!(icon.scaled(257, 1).is_none());
+        assert!(icon.redacted().scaled(1, 1).is_none());
+    }
+
+    #[test]
+    fn display_icon_attention_and_overlay() {
+        let mut r = demo_registry();
+        let item = r
+            .items
+            .iter_mut()
+            .find(|i| i.app_id == "crabbyfiles")
+            .unwrap();
+        assert!(item.icon.is_some(), "demo pixmap present");
+        item.attention_icon = Some(solid(4, [255, 0, 0, 255]));
+        item.overlay_icon = Some(solid(4, [128, 255, 255, 255]));
+        item.status = TrayStatus::Active;
+        let active = item.display_icon().unwrap();
+        assert_ne!(active.rgba[..4], [0, 0, 255, 255]);
+        item.status = TrayStatus::NeedsAttention;
+        let attn = item.display_icon().unwrap();
+        // Blue base + half-white overlay, fully opaque.
+        assert_eq!(&attn.rgba[..4], &[128, 128, 255, 255]);
+        // Agent copy keeps dims, drops bytes, cannot re-register
+        // as a real icon.
+        let redacted = item.without_pixels();
+        assert!(redacted.icon.as_ref().unwrap().is_redacted());
+        assert_eq!(redacted.icon.as_ref().unwrap().width, 48);
+        let mut reg = TrayRegistry::new();
+        reg.register(redacted);
+        assert!(reg
+            .get(":1.101", "/StatusNotifierItem")
+            .unwrap()
+            .icon
+            .is_none());
     }
 }

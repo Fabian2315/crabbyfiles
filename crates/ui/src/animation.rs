@@ -48,9 +48,20 @@ pub struct Tween {
     pub easing: Easing,
 }
 
+fn bounded(v: f32) -> f32 {
+    // Extreme-but-finite endpoints overflow (to - from) to inf
+    // and poison every interpolated value; UI quantities live
+    // far inside this envelope.
+    if v.is_finite() {
+        v.clamp(-1.0e9, 1.0e9)
+    } else {
+        0.0
+    }
+}
+
 impl Tween {
     pub fn new(from: f32, to: f32, duration: f32, easing: Easing) -> Self {
-        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let fin = bounded;
         Self {
             from: fin(from),
             to: fin(to),
@@ -65,14 +76,14 @@ impl Tween {
     }
     pub fn value(&self) -> f32 {
         if !(self.duration > 0.0) {
-            return if self.to.is_finite() { self.to } else { 0.0 };
+            return bounded(self.to);
         }
-        let from = if self.from.is_finite() {
-            self.from
+        let from = bounded(self.from);
+        let to = if self.to.is_finite() {
+            bounded(self.to)
         } else {
-            0.0
+            from
         };
-        let to = if self.to.is_finite() { self.to } else { from };
         let t = (self.elapsed / self.duration).clamp(0.0, 1.0);
         from + (to - from) * self.easing.apply(t)
     }
@@ -108,7 +119,11 @@ impl Tween {
     }
     pub fn retarget(&mut self, to: f32) {
         self.from = self.value();
-        self.to = if to.is_finite() { to } else { self.from };
+        self.to = if to.is_finite() {
+            bounded(to)
+        } else {
+            self.from
+        };
         self.elapsed = 0.0;
     }
     /// Jump straight to the end (reduced-motion path).
@@ -130,7 +145,7 @@ pub struct Spring {
 
 impl Spring {
     pub fn new(value: f32, target: f32) -> Self {
-        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let fin = bounded;
         Self {
             value: fin(value),
             velocity: 0.0,
@@ -156,15 +171,11 @@ impl Spring {
     }
     pub fn retarget(&mut self, target: f32) {
         if target.is_finite() {
-            self.target = target;
+            self.target = bounded(target);
         }
     }
     pub fn snap(&mut self) -> f32 {
-        self.value = if self.target.is_finite() {
-            self.target
-        } else {
-            0.0
-        };
+        self.value = bounded(self.target);
         self.velocity = 0.0;
         self.value
     }
@@ -185,6 +196,9 @@ impl Spring {
         }
         // Corrupt pub fields: re-clamp params into the stable
         // envelope before integrating.
+        self.value = bounded(self.value);
+        self.target = bounded(self.target);
+        self.velocity = bounded(self.velocity);
         self.stiffness = self.stiffness.clamp(1.0, 10_000.0);
         self.damping = self.damping.clamp(0.0, 1_000.0);
         let mut remaining = if dt.is_finite() {
@@ -520,5 +534,13 @@ mod tests {
         map.set(1, true);
         map.remove(&1);
         assert!(map.is_empty());
+    }
+    #[test]
+    fn proof85_extreme_finite_endpoints_stay_finite() {
+        let mut t = Tween::new(-3.0e38, 3.0e38, 1.0, Easing::Linear);
+        assert!(t.tick(0.5).is_finite());
+        let mut s = Spring::new(-3.0e38, 3.0e38);
+        assert!(s.tick(0.016).is_finite());
+        assert!(s.snap().is_finite());
     }
 }
