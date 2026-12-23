@@ -387,6 +387,11 @@ fn coverage_override(city: &WorldCity) -> Option<i64> {
         "Moscow" => local_unix(2014, 10, 25, 22, 0),
         "Tehran" => local_unix(2022, 9, 22, 19, 0) + 1800,
         "Baku" => local_unix(2015, 10, 25, 0, 0),
+        // Perth ran a DST trial 2006..2009; the fixed
+        // +08:00 catalogue claim only holds from 2010, and
+        // analytics must not present 2007 as fixed-offset
+        // (proof 16).
+        "Perth" => days_from_civil(2010, 1, 1) * 86_400,
         _ => return None,
     })
 }
@@ -781,6 +786,18 @@ pub fn business_overlap(
 /// Cities sorted by effective offset at `unix` (west to east),
 /// for a world list that stays ordered across DST changes.
 pub fn cities_by_offset<'a>(cities: &[&'a WorldCity], unix: i64) -> Vec<&'a WorldCity> {
+    // Bounded like business_overlap/conversion_table, and
+    // coverage-honest: sorting pre-era or forged offsets
+    // presented standard time as fact (proof 16). Empty
+    // is the refusal, as in conversion_table.
+    if cities.len() > 64
+        || !in_range(unix)
+        || cities
+            .iter()
+            .any(|c| effective_offset_checked(c, unix).is_none())
+    {
+        return Vec::new();
+    }
     let mut out = cities.to_vec();
     out.sort_by_key(|c| effective_offset(c, unix).0);
     out
@@ -1538,11 +1555,11 @@ pub fn next_business_overlap(
     start_hour: u32,
     end_hour: u32,
 ) -> Option<(i64, i64)> {
-    if cities.is_empty() || !in_range(from_unix) {
+    if cities.is_empty() || !in_range(from_unix) || !(1..=31).contains(&days_ahead) {
         return None;
     }
     let first_day = from_unix.div_euclid(86_400) * 86_400;
-    for ahead in 0..days_ahead.clamp(1, 31) as i64 {
+    for ahead in 0..days_ahead as i64 {
         let day = first_day.checked_add(ahead * 86_400)?;
         if let Some((start, end)) = business_overlap(cities, day, start_hour, end_hour) {
             if end > from_unix {
@@ -1623,6 +1640,10 @@ pub fn offset_difference_min(a: &WorldCity, b: &WorldCity, unix: i64) -> i32 {
 pub fn offset_difference_label(a: &WorldCity, b: &WorldCity, unix: i64) -> String {
     if !valid_std_offset(rule_for_city(a), a.offset_min)
         || !valid_std_offset(rule_for_city(b), b.offset_min)
+        // Pre-coverage offsets are standard time presented
+        // as fact; label them unknown (proof 16).
+        || effective_offset_checked(a, unix).is_none()
+        || effective_offset_checked(b, unix).is_none()
     {
         return format!(
             "{} and {} have an unknown offset difference",

@@ -201,10 +201,14 @@ fn clean_label(label: &str) -> Result<String, String> {
 /// alarm/timer label (not agent-created, so never validated)
 /// must not make audit entries arbitrarily large.
 fn audit_label(label: &str) -> String {
-    if label.chars().count() <= 80 {
+    // Cap at the persist label cap (1024), not below the
+    // agent label cap (200): delete/update audit entries
+    // claim to be enough to recreate/undo, which an
+    // 80-char truncation broke for legal labels (proof 16).
+    if label.chars().count() <= 1024 {
         format!("{label:?}")
     } else {
-        let head: String = label.chars().take(80).collect();
+        let head: String = label.chars().take(1024).collect();
         format!("{head:?}...")
     }
 }
@@ -408,6 +412,9 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<Vec<(&'static str, &'static str, i32, bool)>, String> {
         self.read_gate()?;
+        if query.chars().count() > 256 {
+            return Err("search query too long (cap 256 chars)".into());
+        }
         search_cities(query)
             .into_iter()
             .map(|city| {
@@ -520,6 +527,9 @@ impl AgentApi {
         within_secs: i64,
     ) -> Result<Vec<AlarmCollision>, String> {
         self.read_gate()?;
+        if !(0..=7 * 86_400).contains(&window_secs) || !(0..=3600).contains(&within_secs) {
+            return Err("window must be 0..=7 days, within 0..=3600 seconds".into());
+        }
         Ok(alarm_collisions(
             &self.alarms,
             now_unix,
@@ -537,6 +547,9 @@ impl AgentApi {
         goal_sessions: u32,
     ) -> Result<FocusGoalProgress, String> {
         self.read_gate()?;
+        if !(1..=48).contains(&goal_sessions) {
+            return Err("goal sessions must be 1..=48".into());
+        }
         let local_day = now_unix
             .saturating_add(self.offset_min as i64 * 60)
             .div_euclid(86_400);
@@ -579,6 +592,9 @@ impl AgentApi {
         self.read_gate()?;
         if start_hour >= end_hour || end_hour > 24 {
             return Err("business hours must satisfy start < end <= 24".into());
+        }
+        if !(1..=31).contains(&days_ahead) {
+            return Err("days_ahead must be 1..=31".into());
         }
         let cities = self.cities_by_names(city_names, 64)?;
         Ok(next_business_overlap(
@@ -649,7 +665,12 @@ impl AgentApi {
         for name in city_names {
             match self.city_by_name(name) {
                 Some(city) => cities.push(city),
-                None => return Err(format!("unknown city: {}", audit_label(name))),
+                None => {
+                    // Errors echo hostile names bounded at 80
+                    // chars, unlike audit labels (proof 16).
+                    let head: String = name.chars().take(80).collect();
+                    return Err(format!("unknown city: {head:?}"));
+                }
             }
         }
         Ok(cities)
@@ -742,6 +763,9 @@ impl AgentApi {
         horizon_secs: i64,
     ) -> Result<Vec<TimerFinish>, String> {
         self.read_gate()?;
+        if !(0..=30 * 86_400).contains(&horizon_secs) {
+            return Err("horizon must be 0..=30 days".into());
+        }
         Ok(timer_finish_timeline(
             &self.timers,
             now_unix.saturating_mul(1000),
@@ -1019,6 +1043,22 @@ impl AgentApi {
         intervals: &[crate::leap9::WeightedInterval],
     ) -> Result<crate::leap9::WeightedSchedule, String> {
         self.read_gate()?;
+        // Over-cap/degenerate/duplicate-id input read as an
+        // empty optimum, indistinguishable from no jobs
+        // (proof 16).
+        if intervals.len() > crate::leap9::MAX_SCHEDULE_JOBS {
+            return Err(format!(
+                "at most {} intervals",
+                crate::leap9::MAX_SCHEDULE_JOBS
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if intervals
+            .iter()
+            .any(|iv| iv.end_min <= iv.start_min || !seen.insert(iv.id))
+        {
+            return Err("intervals must satisfy start < end with unique ids".into());
+        }
         Ok(crate::leap9::weighted_interval_scheduling(intervals))
     }
 
@@ -1123,6 +1163,11 @@ impl AgentApi {
     /// (Leap-10), read-gated.
     pub fn lap_analytics(&self) -> Result<Option<crate::leap10::LapAnalytics>, String> {
         self.read_gate()?;
+        // Same forged-lap gate as lap_insights: mapping to
+        // bare lap_ms discarded the inconsistency (proof 16).
+        if !self.stopwatch.laps_consistent() {
+            return Ok(None);
+        }
         let laps: Vec<i64> = self.stopwatch.laps.iter().map(|l| l.lap_ms).collect();
         Ok(crate::leap10::lap_analytics(&laps))
     }
@@ -1356,6 +1401,9 @@ impl AgentApi {
     /// read-gated.
     pub fn iso_week_date(&self, date: CivilDate) -> Result<crate::leap14::IsoWeekDate, String> {
         self.read_gate()?;
+        if !date.is_valid() {
+            return Err("invalid calendar date".into());
+        }
         Ok(crate::leap14::iso_week_date(date))
     }
 
@@ -1907,6 +1955,8 @@ impl AgentApi {
                 "pipe_transit",
                 "Pipe transit time and mean velocity from length, diameter and flow",
             ),
+            read("audit", "Audit trail of agent actions (read-gated)"),
+            read("audit_dropped", "Count of audit entries dropped from the bounded trail"),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
                 "update_alarm",
@@ -2719,6 +2769,21 @@ impl AgentApi {
                     .into(),
             );
         }
+        // Forged existing counters would survive an ok
+        // configure into a state persistence refuses
+        // (proof 16).
+        if self.focus.completed_in_set >= self.focus.cycles_before_long.max(1)
+            || self.focus.completed_today > self.focus.completed_total
+            || self.focus.focused_ms_total < 0
+            || self.focus.focused_ms_today < 0
+            || self.focus.focused_ms_today > self.focus.focused_ms_total
+        {
+            return self.refuse(
+                now,
+                "configure_focus",
+                "focus counters are inconsistent; reset it first".into(),
+            );
+        }
         if self.focus.state == TimerState::Running {
             return self.refuse(
                 now,
@@ -2784,6 +2849,16 @@ impl AgentApi {
                 now,
                 "start_stopwatch",
                 "stopwatch is already running".into(),
+            );
+        }
+        // Starting over forged laps trapped the stopwatch:
+        // pause/lap then refuse, with an ok audit entry for
+        // the start (proof 16).
+        if !self.stopwatch.laps_consistent() {
+            return self.refuse(
+                now,
+                "start_stopwatch",
+                "stopwatch laps are inconsistent; reset it first".into(),
             );
         }
         self.stopwatch.start(now_ms);
@@ -3112,6 +3187,8 @@ mod tests {
                     "pulsar",
                     "drug_washout",
                     "pipe_transit",
+                    "audit",
+                    "audit_dropped",
                 ]
                 .contains(&a.name)
             {
