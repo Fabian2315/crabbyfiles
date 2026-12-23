@@ -239,15 +239,17 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
     // rejected by the spawn instead of running a different
     // command. Caps are checked before quoting allocates.
     const MAX_COMMAND_LINE_UNITS: usize = 32_767;
+    // Worst-case quoted length, not raw length + 3
+    // (proof24): quoting doubles every quote/backslash,
+    // so a quote-heavy arg passed the old estimate and
+    // produced a line past the limit. Each UTF-16 unit
+    // expands to at most 2, plus quotes/space.
+    let worst = |s: &str| s.encode_utf16().count().saturating_mul(2).saturating_add(3);
     if program.contains('\0')
         || args.iter().any(|a| a.contains('\0'))
         || args.len() > 1024
-        || program.encode_utf16().count()
-            + args
-                .iter()
-                .map(|a| a.encode_utf16().count().saturating_add(3))
-                .sum::<usize>()
-            > MAX_COMMAND_LINE_UNITS
+        || worst(program).saturating_add(args.iter().map(|a| worst(a)).sum::<usize>())
+            > MAX_COMMAND_LINE_UNITS.saturating_mul(2)
     {
         return vec![0];
     }
@@ -288,6 +290,11 @@ pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
     for arg in args {
         line.push(' ');
         line.push_str(&quoted(arg));
+    }
+    // Exact quoted length decides (proof24): the estimate
+    // above only bounds allocation before quoting.
+    if line.encode_utf16().count() > MAX_COMMAND_LINE_UNITS {
+        return vec![0];
     }
     line.encode_utf16().chain([0]).collect()
 }

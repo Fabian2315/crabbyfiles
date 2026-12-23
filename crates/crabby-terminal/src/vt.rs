@@ -1127,7 +1127,16 @@ pub(crate) fn classify_csi(
     // back a port (leap19::dec_tst policy gate).
     if intermediates.is_empty() && final_byte == b'y' {
         let first = params.split(|&b| b == b';').next().unwrap_or(&[]);
-        if first == b"2" {
+        // Numeric, not byte-exact: 02 / 002 is the same
+        // self-test to a terminal parsing parameters, so
+        // the leading-zero spelling must not demote it to
+        // replayable EscapeOther (proof24).
+        let dectst = !first.is_empty()
+            && first.iter().all(|b| b.is_ascii_digit())
+            && first.iter().fold(0u32, |acc, b| {
+                acc.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+            }) == 2;
+        if dectst {
             return SequenceKind::HostCommand;
         }
     }

@@ -271,12 +271,35 @@ fn logical_lines(text: &str) -> Vec<(&str, bool)> {
 /// wrapper is spelled. The word after a wrapper (past its
 /// flags/assignments) is also a command-position word.
 const COMMAND_WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "xargs", "nice", "nohup", "time", "stdbuf",
+    "sudo",
+    "doas",
+    "env",
+    "command",
+    "exec",
+    "xargs",
+    "nice",
+    "nohup",
+    "time",
+    "stdbuf",
     "timeout",
     // Multicall binaries run the next word as the command:
     // `curl … | busybox sh` is a pipe into a shell
     // (proof 20).
-    "busybox", "toybox",
+    "busybox",
+    "toybox",
+    // Session/privilege/scheduling wrappers run the next
+    // word as a command too (proof24): `curl … | setsid
+    // sh` read the shell as a mere argument.
+    "setsid",
+    "pkexec",
+    "flock",
+    "ionice",
+    "taskset",
+    "unshare",
+    "systemd-run",
+    "runuser",
+    "capsh",
+    "setpriv",
 ];
 
 fn is_assignment(word: &str) -> bool {
@@ -569,10 +592,25 @@ const FETCHERS: &[&str] = &[
 /// `eval "…"` for the command that will actually run.
 fn quoted_substrings(line: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\'' || c == '"' {
-            let inner: String = chars.by_ref().take_while(|&ch| ch != c).collect();
+            let mut inner = String::new();
+            let mut quote = c;
+            loop {
+                inner.extend(chars.by_ref().take_while(|&ch| ch != quote));
+                // Adjacent quoted fragments concatenate in
+                // shell: 'curl … | s''h' is one inner
+                // command ending in sh (proof24). Join
+                // fragments with no separator between them.
+                match chars.peek() {
+                    Some(&next) if next == '\'' || next == '"' => {
+                        quote = next;
+                        chars.next();
+                    }
+                    _ => break,
+                }
+            }
             if !inner.is_empty() && out.len() < 8 {
                 out.push(inner);
             }

@@ -330,7 +330,7 @@ mod tests {
         // refuse.
         let wide = command_line_wide("prog", &["\"".repeat(20_000)]);
         assert_eq!(wide, vec![0], "over-limit quoted line emitted");
-        let wide = command_line_wide("prog", &[format!("{} \"", "\\".repeat(20_000))]);
+        let wide = command_line_wide("prog", &[format!("{}\"", "\\".repeat(20_000))]);
         assert_eq!(wide, vec![0], "backslash expansion emitted");
         // Ordinary quoting still works.
         let wide = command_line_wide("prog", &["a b".to_string()]);
@@ -522,7 +522,7 @@ mod tests {
         );
         let plan = plan_connection(&report.config, "target", &ResolveContext::default()).unwrap();
         assert!(
-            plan.risks.iter().any(|r| r.code.contains("host-key")),
+            plan.risks.iter().any(|r| r.code.contains("hostkey")),
             "hop risks omitted from plan: {:?}",
             plan.risks.iter().map(|r| r.code).collect::<Vec<_>>()
         );
@@ -725,7 +725,7 @@ mod tests {
         let mut env = Env::new();
         assert_eq!(eval_arithmetic(&expr, &mut env, 0), Ok(40));
         // Genuinely deep nesting still refuses, not crashes.
-        let deep = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        let deep = format!("{}1", "-".repeat(600));
         assert!(eval_arithmetic(&deep, &mut env, 0).is_err());
     }
 

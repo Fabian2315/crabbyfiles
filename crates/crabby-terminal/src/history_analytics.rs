@@ -256,7 +256,10 @@ pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     }
     durations.sort_unstable();
     if !durations.is_empty() {
-        stats.mean_duration_ms = Some(stats.total_duration_ms / durations.len() as u64);
+        // u128 accumulation (proof24): the saturating u64
+        // total halved the mean of two u64::MAX durations.
+        let sum: u128 = durations.iter().map(|&d| u128::from(d)).sum();
+        stats.mean_duration_ms = Some((sum / durations.len() as u128) as u64);
         stats.median_duration_ms = percentile(&durations, 50);
         stats.p90_duration_ms = percentile(&durations, 90);
         stats.p99_duration_ms = percentile(&durations, 99);

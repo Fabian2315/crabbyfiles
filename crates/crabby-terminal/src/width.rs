@@ -432,7 +432,10 @@ pub fn wrap_line(text: &str, width: usize, ambiguous: Ambiguous) -> Vec<WrappedR
         }
         rows.push(WrappedRow {
             text: cluster_list[start..break_at].concat(),
-            soft_wrap: true,
+            // A break that consumed the trailing space run
+            // to end-of-line is the final row, not a soft
+            // wrap into a row that does not exist (proof24).
+            soft_wrap: next_start < cluster_list.len(),
         });
         start = next_start;
     }

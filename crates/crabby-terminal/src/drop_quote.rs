@@ -176,7 +176,10 @@ impl DropPlan {
             "{} item(s) quoted for {}, {} refused, {} warning(s)",
             self.items.len(),
             self.dialect.name(),
-            self.refused.len() + self.refused_dropped,
+            // Forged refused_dropped overflowed this sum
+            // (proof24): saturate, never wrap to a small
+            // count.
+            self.refused.len().saturating_add(self.refused_dropped),
             self.warnings().len()
         )
     }

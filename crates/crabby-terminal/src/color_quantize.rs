@@ -316,11 +316,19 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
     let qfg = quantize(fg, depth);
     let qbg = quantize(bg, depth);
     let shown = qfg.shown.contrast(qbg.shown);
+    // The demand as asked, before clamping: below_minimum
+    // is judged against it, so an impossible (>21) or
+    // non-finite demand is never reported met against the
+    // clamped substitute (proof24, mirroring
+    // color_scheme's demand_sane).
+    let demanded = min_ratio;
+    let demand_sane = demanded.is_finite() && demanded <= 21.0;
     let min_ratio = if min_ratio.is_finite() {
         min_ratio.clamp(1.0, 21.0)
     } else {
         4.5
     };
+    let below = |shown: f32| !demand_sane || shown < demanded.max(1.0);
     if shown >= min_ratio || depth == ColorDepth::Truecolor {
         return PairPlan {
             fg: qfg,
@@ -328,7 +336,7 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
             requested_contrast,
             shown_contrast: shown,
             repaired: false,
-            below_minimum: shown < min_ratio,
+            below_minimum: below(shown),
         };
     }
     // Candidates ordered by distance from requested fg.
@@ -349,7 +357,7 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
                     requested_contrast,
                     shown_contrast: candidate.contrast(qbg.shown),
                     repaired: candidate != qfg.shown,
-                    below_minimum: false,
+                    below_minimum: below(candidate.contrast(qbg.shown)),
                 };
             }
         }
@@ -376,7 +384,7 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
                         requested_contrast,
                         shown_contrast: ratio,
                         repaired: true,
-                        below_minimum: false,
+                        below_minimum: below(ratio),
                     };
                 }
             }
@@ -423,7 +431,7 @@ pub fn plan_pair(fg: Rgb, bg: Rgb, depth: ColorDepth, min_ratio: f32) -> PairPla
                 requested_contrast,
                 shown_contrast: candidate.contrast(qbg.shown),
                 repaired: true,
-                below_minimum: false,
+                below_minimum: below(candidate.contrast(qbg.shown)),
             };
         }
     }

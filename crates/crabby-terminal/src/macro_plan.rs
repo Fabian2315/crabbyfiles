@@ -470,6 +470,17 @@ fn expected_warnings(steps: &[MacroStep], total_delay_ms: u64, submits: bool) ->
             unique.push(warning);
         }
     }
+    // Cap at 8 without discarding the safety warnings
+    // (proof24): submit/destructive/paste/control-key
+    // warnings sort ahead of informational action
+    // warnings, so truncation drops the least important.
+    let safety = |w: &String| {
+        w.contains("submits a command")
+            || w.contains("destructive")
+            || w.contains("pastes clipboard")
+            || w.contains("shell control key")
+    };
+    unique.sort_by_key(|w| !safety(w));
     unique.truncate(8);
     unique
 }
@@ -667,7 +678,14 @@ fn canonical_chord(chord: Chord) -> bool {
             !c.is_control()
                 && !c.is_whitespace()
                 && !crate::proof3::is_spoof_format(c)
-                && !c.is_ascii_uppercase()
+                // Chord::parse canonicalizes É -> é too:
+                // any alphabetic char that is not already
+                // its single-char lowercase form is a dead
+                // trigger (proof24, mirroring
+                // keybindings::validate_binding).
+                && (!c.is_alphabetic()
+                    || (c.to_lowercase().count() == 1
+                        && c.to_lowercase().next() == Some(c)))
         }
         crate::keybindings::Key::F(n) => (1..=24).contains(&n),
         _ => true,
@@ -889,7 +907,16 @@ pub fn parse_file(text: &str) -> (Vec<MacroPlan>, Vec<(usize, String)>) {
         }
         match parse_definition(line) {
             Ok(plan) => plans.push(plan),
-            Err(e) => errors.push((index + 1, e.0)),
+            // Retained errors capped with an omission
+            // marker (proof24): one error string per bad
+            // line was unbounded under the input cap.
+            Err(e) => {
+                if errors.len() < 64 {
+                    errors.push((index + 1, e.0));
+                } else if errors.len() == 64 {
+                    errors.push((index + 1, "further errors truncated".to_string()));
+                }
+            }
         }
     }
     // Conflicting plans are not a clean file: duplicate

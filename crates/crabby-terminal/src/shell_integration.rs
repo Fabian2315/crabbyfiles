@@ -355,7 +355,12 @@ fn parse_mark(payload: &str, command: u32) -> Option<ShellMark> {
             for param in params.split(';') {
                 if let Some((key, value)) = param.split_once('=') {
                     if key == "k" || key.eq_ignore_ascii_case("PromptType") {
-                        mark.prompt_kind = PromptKind::parse(value);
+                        // An invalid later k= must not erase
+                        // a valid earlier kind (proof24):
+                        // on_osc defaults None to primary.
+                        if let Some(kind) = PromptKind::parse(value) {
+                            mark.prompt_kind = Some(kind);
+                        }
                     }
                 }
             }
@@ -448,6 +453,13 @@ pub fn parse_osc7_full(payload: &str) -> Option<Osc7> {
         }
         Some(host)
     };
+    // Query/fragment are not path (proof24, aligning with
+    // drop_quote::file_uri_to_path): file:///tmp/a?b
+    // adopted "?b" as part of the cwd. Percent-encoded
+    // %3F/%23 remain legitimate filename bytes.
+    if path_raw.contains('?') || path_raw.contains('#') {
+        return None;
+    }
     let decoded = percent_decode(path_raw)?;
     let b = decoded.as_bytes();
     let path = if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {

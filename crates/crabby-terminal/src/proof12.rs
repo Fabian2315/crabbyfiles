@@ -131,8 +131,10 @@ mod tests {
         use crate::scrollback_codec::{compress_block, Archive};
         fn archive_with_payload(raw: &[u8]) -> Vec<u8> {
             let encoded = compress_block(raw).unwrap();
-            let mut out = b"CSB1".to_vec();
+            let mut out = b"CSB2".to_vec();
             out.push(1); // one block
+            out.push(0); // truncated_lines (proof24)
+            out.push(0); // dropped_lines
             out.push(0); // first_line
             out.push(1); // line_count
             out.push(raw.len() as u8); // orig_bytes (small payloads)
