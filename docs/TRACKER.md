@@ -77,6 +77,14 @@ claim is made for current main.
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
+## Clock solar-time verification (2026-12-23)
+
+- Added 34 offline NOAA-derived reference cases. All cases meet the
+  two-minute target after correcting the seasonal solar terms and
+  refining the crossing times. The four polar cases report solar
+  noon with no sunrise or sunset.
+  [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+
 ## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
