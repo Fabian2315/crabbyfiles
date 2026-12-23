@@ -34,6 +34,7 @@
 //! pixmap is not rendered, and XEmbed legacy tray icons are
 //! out of scope.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use platform::dbus::Value;
@@ -438,7 +439,13 @@ pub fn parse_getall_reply(values: &[Value]) -> Option<Vec<(String, Value)>> {
     if element != "{sv}" {
         return None;
     }
-    let mut seen: Vec<&str> = Vec::new();
+    // Bound the duplicate scan to what prop_pairs will read
+    // (take(8192)): a larger dict is refused outright rather
+    // than scanned quadratically/unboundedly first.
+    if items.len() > 8192 {
+        return None;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
     for item in items {
         let Value::DictEntry(key, val) = item else {
             return None;
@@ -446,10 +453,9 @@ pub fn parse_getall_reply(values: &[Value]) -> Option<Vec<(String, Value)>> {
         let Value::String(key) = key.as_ref() else {
             return None;
         };
-        if !matches!(val.as_ref(), Value::Variant { .. }) || seen.contains(&key.as_str()) {
+        if !matches!(val.as_ref(), Value::Variant { .. }) || !seen.insert(key.as_str()) {
             return None;
         }
-        seen.push(key.as_str());
     }
     Some(prop_pairs(value))
 }
@@ -2775,6 +2781,28 @@ mod proof15_tests {
                 "malformed GetAll reply {reply:?} registered an invented item"
             );
         }
+    }
+
+    #[test]
+    fn proof15_parse_getall_reply_direct_refusals_and_cap() {
+        let entry = |k: &str, v: &str| (Value::String(k.into()), variant(Value::String(v.into())));
+        let valid = Value::dict("s", "v", vec![entry("Id", "mail")]);
+        // Sanity: a well-formed reply parses.
+        let props = parse_getall_reply(&[valid.clone()]).expect("valid GetAll reply");
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "Id");
+        // Trailing junk after a valid dict is refused.
+        assert!(parse_getall_reply(&[valid.clone(), Value::String("junk".into())]).is_none());
+        // Duplicate keys are refused, even identical ones.
+        let dup = Value::dict("s", "v", vec![entry("Id", "mail"), entry("Id", "mail")]);
+        assert!(parse_getall_reply(&[dup]).is_none());
+        // Over the 8192-entry cap prop_pairs would scan: refused
+        // before any duplicate scan, however well-formed.
+        let over: Vec<_> = (0..8193).map(|i| entry(&format!("K{i}"), "v")).collect();
+        assert!(parse_getall_reply(&[Value::dict("s", "v", over)]).is_none());
+        // Exactly at the cap still parses.
+        let at: Vec<_> = (0..8192).map(|i| entry(&format!("K{i}"), "v")).collect();
+        assert!(parse_getall_reply(&[Value::dict("s", "v", at)]).is_some());
     }
 }
 

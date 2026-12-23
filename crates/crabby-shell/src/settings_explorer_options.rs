@@ -328,8 +328,12 @@ impl ExplorerSettings {
         }
         let mut settings = ExplorerSettings::default();
         let mut skipped = 0usize;
-        // Duplicate scalars: first valid wins (proof14).
-        let mut seen_scalars: Vec<&str> = Vec::new();
+        // Duplicate scalars: the first occurrence claims the
+        // key, even if its value then fails to parse, so a
+        // later duplicate can never override it (proof14
+        // fail-safe). HashSet: unknown keys are claimed too,
+        // and a Vec scan was quadratic over ~65k short lines.
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -338,10 +342,9 @@ impl ExplorerSettings {
             let ok = (|| {
                 let (key, value) = line.split_once('=')?;
                 if key != "explorer.folder_view" {
-                    if seen_scalars.contains(&key) {
+                    if !seen_scalars.insert(key) {
                         return None;
                     }
-                    seen_scalars.push(key);
                 }
                 let o = &mut settings.options;
                 match key {
@@ -897,5 +900,19 @@ mod proof14_tests {
             "{o:?}"
         );
         assert!(skipped >= 3, "duplicates not counted: {skipped}");
+    }
+
+    #[test]
+    fn proof15_invalid_first_scalar_still_claims_key() {
+        // Fail-safe pin: a malformed first value claims the
+        // key, so the later well-formed duplicate that would
+        // expose protected files is still refused and the
+        // protective default stands.
+        let (s, skipped) = ExplorerSettings::from_text(
+            "explorer.hide_protected_system_files=junk\nexplorer.hide_protected_system_files=false\n",
+        )
+        .unwrap();
+        assert!(s.options.hide_protected_system_files, "{:?}", s.options);
+        assert!(skipped >= 2, "both lines not counted: {skipped}");
     }
 }
