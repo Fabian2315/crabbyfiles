@@ -28,11 +28,26 @@ pub const MAX_TOP: usize = 20;
 pub const MAX_DISPLAY_CHARS: usize = 80;
 
 /// One finished-or-running command, distilled from a block.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries counts/lengths only, never command
+/// text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandRecord {
     pub command: Option<String>,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for CommandRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandRecord")
+            .field(
+                "command_chars",
+                &self.command.as_ref().map(|c| c.chars().count()),
+            )
+            .field("exit_code", &self.exit_code)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
 }
 
 impl From<&CommandBlock> for CommandRecord {
@@ -62,6 +77,12 @@ pub fn records_from_blocks(blocks: &[CommandBlock]) -> Vec<CommandRecord> {
 /// Examined input is bounded: a long hidden prefix is not
 /// scanned whole to find visible text past the cap.
 pub fn sanitize_command(command: &str) -> String {
+    // Secret-bearing commands redact wholesale: this is
+    // the "safe display" helper, so it must not clean a
+    // secret into readable form (proof 16 supplement).
+    if crate::command_analytics::contains_secret_marker(command) {
+        return "<redacted>".to_string();
+    }
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut pending_space = false;
@@ -96,6 +117,13 @@ pub fn sanitize_command(command: &str) -> String {
 /// wrapper flags, and overlong names identically instead
 /// of diverging (proof14 late audit).
 pub fn program_of(command: &str) -> Option<String> {
+    // Same privacy rule as command_analytics::program_name
+    // (proof 16 supplement: this path bypassed the
+    // secret-marker check and counted secret-bearing
+    // programs by name).
+    if crate::command_analytics::contains_secret_marker(command) {
+        return None;
+    }
     crate::command_analytics::extract_program(command)
 }
 
@@ -135,6 +163,10 @@ pub struct HistoryStats {
     pub longest_failure_streak: usize,
     /// Failures at the tail (most recent commands).
     pub current_failure_streak: usize,
+    /// Input past [`MAX_RECORDS`] was dropped; the stats
+    /// cover only the most recent records (proof 16:
+    /// previously silent).
+    pub truncated_input: bool,
 }
 
 /// Percentile of a sorted slice, nearest-rank, `p` in 1..=100.
@@ -150,13 +182,15 @@ fn percentile(sorted: &[u64], p: usize) -> Option<u64> {
 /// `top_n` is clamped to [`MAX_TOP`].
 pub fn analyze(records: &[CommandRecord], top_n: usize) -> HistoryStats {
     let top_n = top_n.min(MAX_TOP);
-    let records = if records.len() > MAX_RECORDS {
+    let truncated_input = records.len() > MAX_RECORDS;
+    let records = if truncated_input {
         &records[records.len() - MAX_RECORDS..]
     } else {
         records
     };
     let mut stats = HistoryStats {
         total: records.len(),
+        truncated_input,
         ..HistoryStats::default()
     };
     let mut durations: Vec<u64> = Vec::new();

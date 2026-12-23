@@ -581,7 +581,7 @@ pub enum KittyDelete {
     Other(char),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KittyCommand {
     pub action: KittyAction,
     pub format: KittyFormat,
@@ -619,6 +619,25 @@ pub struct KittyCommand {
     pub unknown_keys: Vec<char>,
 }
 
+// Debug carries geometry/counts only: payload text never
+// reaches logs (proof16 supplement).
+impl std::fmt::Debug for KittyCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KittyCommand")
+            .field("action", &self.action)
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("image_id", &self.image_id)
+            .field("placement_id", &self.placement_id)
+            .field("quiet", &self.quiet)
+            .field("payload_decoded_len", &self.payload_decoded_len)
+            .field("payload_b64_len", &self.payload_b64.len())
+            .field("unknown_keys", &self.unknown_keys.len())
+            .finish()
+    }
+}
+
 impl KittyCommand {
     /// Expected decoded size for raw formats, if dimensions are
     /// known. `None` for PNG (size is whatever the file is).
@@ -641,9 +660,24 @@ impl KittyCommand {
     }
 }
 
+/// Decoded length implied by the encoded length and
+/// trailing padding alone, without scanning the payload:
+/// the cap check must not need the alphabet scan first
+/// (proof 16).
+fn base64_implied_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = bytes.iter().rev().take(2).filter(|b| **b == b'=').count();
+    Some(bytes.len() / 4 * 3 - padding)
+}
+
 /// Strict base64 validation + decoded-length computation.
 /// Whitespace is *not* accepted inside a kitty payload (the
 /// spec forbids it and leniency hides truncation bugs).
+/// A payload whose implied decoded length passes
+/// [`MAX_KITTY_TOTAL_BYTES`] is refused before the
+/// alphabet scan, not after scanning it whole.
 pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
@@ -653,6 +687,15 @@ pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
         return Err(GraphicsError::Malformed(
             "base64 length not a multiple of 4",
         ));
+    }
+    if let Some(implied) = base64_implied_len(bytes) {
+        if implied > MAX_KITTY_TOTAL_BYTES {
+            return Err(GraphicsError::TooLarge {
+                what: "decoded base64",
+                limit: MAX_KITTY_TOTAL_BYTES as u64,
+                got: implied as u64,
+            });
+        }
     }
     let mut padding = 0usize;
     for (idx, &b) in bytes.iter().enumerate() {
@@ -697,6 +740,17 @@ pub fn base64_decoded_len(text: &str) -> Result<usize, GraphicsError> {
 /// Decode bounded base64 (used for PNG header probing and by
 /// tests). Refuses to allocate past `cap` decoded bytes.
 pub fn base64_decode_capped(text: &str, cap: usize) -> Result<Vec<u8>, GraphicsError> {
+    // Cap from the implied length first: an over-cap
+    // payload is refused without scanning its alphabet.
+    if let Some(implied) = base64_implied_len(text.as_bytes()) {
+        if implied > cap {
+            return Err(GraphicsError::TooLarge {
+                what: "decoded base64",
+                limit: cap as u64,
+                got: implied as u64,
+            });
+        }
+    }
     let len = base64_decoded_len(text)?;
     if len > cap {
         return Err(GraphicsError::TooLarge {
@@ -978,6 +1032,12 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
 /// error code (`EINVAL:…`, `ENOSPC:…`, `ENOENT:…`). Honours
 /// the `q=` quiet level: `None` means send nothing.
 pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) -> Option<Vec<u8>> {
+    // Forged quiet past the parser's domain refuses
+    // (proof 16 supplement: it fell through to
+    // "reply always", fail-open).
+    if cmd.quiet > 2 {
+        return None;
+    }
     match (cmd.quiet, &result) {
         (2, _) => return None,
         (1, Ok(())) => return None,

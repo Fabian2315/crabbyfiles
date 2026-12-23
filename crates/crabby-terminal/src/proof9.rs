@@ -779,8 +779,10 @@ mod tests {
             col: 0,
             len: 1,
         }];
-        assert_eq!(step(&matches, Some(usize::MAX), true), Some(0));
-        assert_eq!(step(&matches, Some(usize::MAX), false), Some(0));
+        // Proof16 supplement supersedes the clamp: a stale
+        // current refuses instead of navigating wrongly.
+        assert_eq!(step(&matches, Some(usize::MAX), true), None);
+        assert_eq!(step(&matches, Some(usize::MAX), false), None);
     }
 
     #[test]

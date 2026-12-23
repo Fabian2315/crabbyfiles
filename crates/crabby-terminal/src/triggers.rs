@@ -102,6 +102,10 @@ pub struct TriggerRule {
     pub once: bool,
     pub enabled: bool,
     compiled: Option<Regex>,
+    /// (pattern, insensitive) the compiled regex was built
+    /// from: fields are pub, so a mutated rule must not
+    /// fire on the stale pattern (proof 16).
+    compiled_for: Option<(String, bool)>,
     last_fired_ms: Option<u64>,
     fired_count: u64,
     suppressed_count: u64,
@@ -112,7 +116,9 @@ impl std::fmt::Debug for TriggerRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TriggerRule")
             .field("name", &self.name)
-            .field("pattern", &self.pattern)
+            // Pattern text can carry a secret literal the
+            // rule watches for; length only (proof 16).
+            .field("pattern_chars", &self.pattern.chars().count())
             .field("actions", &self.actions)
             .field("enabled", &self.enabled)
             .finish_non_exhaustive()
@@ -171,6 +177,16 @@ impl TriggerRule {
         if actions.is_empty() {
             return Err("trigger needs at least one action".to_string());
         }
+        // `add` refused duplicates; `new` must too, or a
+        // rule exists that its text format cannot
+        // round-trip (proof 16).
+        let mut seen_actions: Vec<TriggerAction> = Vec::new();
+        for action in &actions {
+            if seen_actions.contains(action) {
+                return Err("duplicate trigger action".to_string());
+            }
+            seen_actions.push(*action);
+        }
         let compiled = Regex::new(pattern, insensitive)
             .map_err(|e| format!("invalid pattern: {}", e.message))?;
         // A pattern that matches the empty string fires on
@@ -188,6 +204,7 @@ impl TriggerRule {
             once: false,
             enabled: true,
             compiled: Some(compiled),
+            compiled_for: Some((pattern.to_string(), insensitive)),
             last_fired_ms: None,
             fired_count: 0,
             suppressed_count: 0,
@@ -197,8 +214,10 @@ impl TriggerRule {
 
     pub fn with_color(mut self, color: &str) -> Result<Self, String> {
         if !HIGHLIGHT_COLORS.contains(&color) {
+            // Never echo the colour: it is hostile text
+            // headed for logs/status (proof16 supplement).
             return Err(format!(
-                "unknown highlight colour '{color}' (one of {})",
+                "unknown highlight colour (one of {})",
                 HIGHLIGHT_COLORS.join(", ")
             ));
         }
@@ -225,8 +244,15 @@ impl TriggerRule {
     }
 
     /// Match one line; returns the (start, end) cell span.
+    /// Only the first [`MAX_LINE_CHARS`] cells are examined
+    /// (the `examine` cap), and a rule whose pub fields no
+    /// longer match its compiled pattern does not fire.
     pub fn match_line(&self, line: &[char]) -> Option<(usize, usize)> {
+        if self.compiled_for.as_ref() != Some(&(self.pattern.clone(), self.insensitive)) {
+            return None;
+        }
         let compiled = self.compiled.as_ref()?;
+        let line = &line[..line.len().min(MAX_LINE_CHARS)];
         let (start, end) = compiled.search_from(line, 0)?;
         if start == end {
             None // empty match: not a firing
@@ -255,6 +281,9 @@ pub struct Firing {
 pub struct BatchReport {
     pub firings: Vec<Firing>,
     pub lines_examined: usize,
+    /// Lines past [`MAX_BATCH_LINES`] that were not
+    /// examined at all (proof 16: previously silent).
+    pub lines_dropped: usize,
     /// Firings suppressed by cooldown / once / batch cap.
     pub suppressed: usize,
 }
@@ -351,11 +380,18 @@ impl TriggerSet {
     /// fire several rules. Cooldown/`once` suppression and the
     /// batch cap are counted, never silent.
     pub fn examine(&mut self, lines: &[(usize, &str)], now_ms: u64) -> BatchReport {
-        let mut report = BatchReport::default();
+        let mut report = BatchReport {
+            lines_dropped: lines.len().saturating_sub(MAX_BATCH_LINES),
+            ..BatchReport::default()
+        };
         for (line_no, text) in lines.iter().take(MAX_BATCH_LINES) {
             report.lines_examined += 1;
-            let truncated = text.chars().count() > MAX_LINE_CHARS;
-            let chars: Vec<char> = text.chars().take(MAX_LINE_CHARS).collect();
+            // Bounded truncation check: counting every char
+            // of a hostile line first defeated the cap
+            // (proof 16).
+            let mut chars: Vec<char> = text.chars().take(MAX_LINE_CHARS + 1).collect();
+            let truncated = chars.len() > MAX_LINE_CHARS;
+            chars.truncate(MAX_LINE_CHARS);
             for rule in &mut self.rules {
                 if !rule.enabled {
                     continue;
@@ -442,28 +478,55 @@ impl TriggerSet {
             errors.push((0, "trigger file too large".to_string()));
             return (set, errors);
         }
+        // Errors bounded during the scan (proof16 supp.):
+        // a hostile file minted one error string per line.
+        const MAX_ERRORS: usize = 256;
+        let mut dropped_errors = 0usize;
+        let mut push_error = |errors: &mut Vec<(usize, String)>, line_no: usize, e: String| {
+            if errors.len() < MAX_ERRORS {
+                errors.push((line_no, e));
+            } else {
+                dropped_errors += 1;
+            }
+        };
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            // A rule line is name+pattern+actions+options,
+            // all capped; a longer line is refused before
+            // splitting allocates per field.
+            if line.len() > 4096 {
+                push_error(&mut errors, line_no, "trigger line too long".to_string());
+                continue;
+            }
             match parse_rule_line(line) {
                 Ok(rule) => {
                     if let Err(e) = set.add(rule) {
-                        errors.push((line_no, e));
+                        push_error(&mut errors, line_no, e);
                     }
                 }
-                Err(e) => errors.push((line_no, e)),
+                Err(e) => push_error(&mut errors, line_no, e),
             }
+        }
+        if dropped_errors > 0 {
+            errors.push((0, "further trigger errors omitted".to_string()));
         }
         (set, errors)
     }
 
     pub fn summary(&self) -> String {
         let enabled = self.rules.iter().filter(|r| r.enabled).count();
-        let fired: u64 = self.rules.iter().map(|r| r.fired_count).sum();
-        let suppressed: u64 = self.rules.iter().map(|r| r.suppressed_count).sum();
+        let fired: u64 = self
+            .rules
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.fired_count));
+        let suppressed: u64 = self
+            .rules
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.suppressed_count));
         format!(
             "{} trigger(s), {enabled} enabled, {fired} firing(s), {suppressed} suppressed",
             self.rules.len()
@@ -495,6 +558,11 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
     if parts.len() < 3 {
         return Err("expected 'name | pattern | actions'".to_string());
     }
+    // Field cap before the duplicate-option scan, which
+    // was quadratic in options per line (proof16 supp.).
+    if parts.len() > 16 {
+        return Err("too many trigger fields".to_string());
+    }
     let mut insensitive = false;
     // Options may appear in any trailing field; scan first so
     // the pattern compiles with the right case sensitivity.
@@ -508,7 +576,8 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
         // `enabled=0 | enabled=1` must not silently re-enable
         // a rule a reviewer read as disabled (proof round 9).
         if options.iter().any(|(seen, _)| seen == k.trim()) {
-            return Err(format!("duplicate trigger option '{}'", k.trim()));
+            // Never echo the key: hostile text.
+            return Err("duplicate trigger option".to_string());
         }
         if k.trim() == "insensitive" {
             insensitive = match v.trim() {

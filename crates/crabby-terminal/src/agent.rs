@@ -26,7 +26,8 @@
 //!   an agent cannot type into a shell. `run_argv` spawns one
 //!   program directly on a fresh PTY tab with an argv array
 //!   (execvp / CreateProcess, no shell interpretation), and
-//!   known shells, interpreters and exec-wrappers are refused
+//!   known shells, interpreters, exec-wrappers and direct
+//!   destructive tools (`rm`/`cp`/`mv`/`dd`/…) are refused
 //!   as the program so `bash -c ...` cannot sneak a shell
 //!   string back in. That denylist is defence in depth, not a
 //!   sandbox: the real gate is `can_execute` plus the user
@@ -2435,6 +2436,105 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "javac",
     "kotlin",
     "swift",
+    // Direct destructive primitives (proof 16): the list
+    // already refused archive tools for overwrite, yet
+    // `dd of=/dev/sda` and `rm -rf …` were agent-runnable.
+    // Name-level refusal is blunt (a confirmed `cp` to a
+    // new file is legitimate) but consistent with the
+    // rest of this denylist; arg-aware filtering
+    // (`dd of=`, `mv -t`) is bypassable. The audit trail
+    // records only basename + arg count, so a destructive
+    // target would also be unrecoverable after the fact.
+    "rm",
+    "rmdir",
+    "cp",
+    "mv",
+    "dd",
+    "chmod",
+    "chown",
+    "chgrp",
+    "kill",
+    "killall",
+    "pkill",
+    "shred",
+    "truncate",
+    "ln",
+    "install",
+    "tee",
+    "mkfs",
+    "mke2fs",
+    "fdisk",
+    "sfdisk",
+    "parted",
+    "wipefs",
+    "blkdiscard",
+    "mount",
+    "umount",
+    "reboot",
+    "shutdown",
+    "poweroff",
+    "halt",
+    "passwd",
+    "useradd",
+    "usermod",
+    "userdel",
+    "setcap",
+    "chattr",
+    // Windows destructive builtins/tools.
+    "del",
+    "erase",
+    "copy",
+    "move",
+    "ren",
+    "rd",
+    "format",
+    "diskpart",
+    "takeown",
+    "icacls",
+    "attrib",
+    "robocopy",
+    "xcopy",
+    "taskkill",
+    "bcdedit",
+    "vssadmin",
+    // Multicall binary: `coreutils rm …` is every tool
+    // above under one name.
+    "coreutils",
+    // Build/package tools run build scripts and install
+    // hooks; editors/openers dispatch to arbitrary
+    // handlers; fd/entr exec per file/event (proof16
+    // supplement, cf. refused make/cargo/find/vim).
+    "cmake",
+    "ninja",
+    "meson",
+    "bazel",
+    "gradle",
+    "mvn",
+    "ant",
+    "sbt",
+    "just",
+    "entr",
+    "fd",
+    "apt",
+    "apt-get",
+    "dpkg",
+    "pip",
+    "pip3",
+    "gem",
+    "brew",
+    "emacsclient",
+    "vimdiff",
+    "code",
+    "codium",
+    "gio",
+    "explorer",
+    "kde-open",
+    "wmic",
+    "forfiles",
+    "javaw",
+    "kotlinc",
+    "gosh",
+    "chezscheme",
 ];
 
 /// Extensions that are scripts, not programs: running one is
@@ -2552,9 +2652,27 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || base.starts_with("ld-linux")
         || base.starts_with("ld.so")
         || base.starts_with("qemu-")
+        // `mkfs.ext4` does not reduce to `mkfs` under the
+        // stem loop; `git-lfs`/`docker-compose` are the
+        // refused tool under a subcommand name; triplet-
+        // prefixed compilers (`x86_64-linux-gnu-gcc`) are
+        // the refused compiler (proof 16).
+        || base.starts_with("mkfs")
+        || base.starts_with("git-")
+        || base.starts_with("docker-")
+        || ["-gcc", "-g++", "-cc", "-clang", "-clang++"]
+            .iter()
+            .any(|suffix| base.ends_with(suffix))
+        // Windows 8.3 short names (`POWERS~1.EXE`) resolve
+        // to the long program; no legitimate program name
+        // needs a `~<digit>` stem (proof16 supplement).
+        || base
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
     {
         return Err(format!(
-            "refusing to run {shown}: shells, interpreters and exec-wrappers are not agent-runnable"
+            "refusing to run {shown}: shells, interpreters, exec-wrappers and destructive tools are not agent-runnable"
         ));
     }
     Ok(())

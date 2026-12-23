@@ -701,10 +701,13 @@ pub fn summary(report: &RedactionReport) -> String {
             report.input_chars
         );
     }
+    // Forged by_kind labels sanitised/bounded and the
+    // list capped (proof16 supplement).
     let kinds: Vec<String> = report
         .by_kind
         .iter()
-        .map(|(name, n)| format!("{name}×{n}"))
+        .take(16)
+        .map(|(name, n)| format!("{}×{n}", crate::host_osc::sanitize_host_text(name, 32)))
         .collect();
     format!(
         "redaction: {} secret(s) removed from {} char(s) [{}], {} control(s) stripped{}",

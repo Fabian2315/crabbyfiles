@@ -39,7 +39,9 @@ pub const MAX_PLACEHOLDERS: usize = 32;
 /// Longest palette query, chars.
 pub const MAX_QUERY_CHARS: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries the name and span only, never a
+/// default value (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Placeholder {
     pub name: String,
     pub default: Option<String>,
@@ -47,7 +49,20 @@ pub struct Placeholder {
     pub span: (usize, usize),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for Placeholder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Placeholder")
+            .field("name", &self.name)
+            .field("has_default", &self.default.is_some())
+            .field("span", &self.span)
+            .finish()
+    }
+}
+
+/// `Debug` carries name/counts only, never the body
+/// (which is typed into a live prompt and may carry
+/// secrets) or description (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Snippet {
     pub name: String,
     pub body: String,
@@ -57,6 +72,18 @@ pub struct Snippet {
     /// for frecency; persisted in the text format.
     pub uses: u64,
     pub last_used_ms: u64,
+}
+
+impl std::fmt::Debug for Snippet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snippet")
+            .field("name", &self.name)
+            .field("body_chars", &self.body.chars().count())
+            .field("tags", &self.tags.len())
+            .field("uses", &self.uses)
+            .field("last_used_ms", &self.last_used_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Snippet {
@@ -214,7 +241,9 @@ pub fn parse_placeholders(body: &str) -> Result<Vec<Placeholder>, String> {
     Ok(out)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` carries lengths/names only, never the
+/// expanded text (proof 16).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Expansion {
     pub text: String,
     /// Placeholders with no supplied value and no default;
@@ -225,6 +254,17 @@ pub struct Expansion {
     pub multiline: bool,
     /// Values that were shell-quoted (name list).
     pub quoted: Vec<String>,
+}
+
+impl std::fmt::Debug for Expansion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expansion")
+            .field("text_chars", &self.text.chars().count())
+            .field("missing", &self.missing)
+            .field("multiline", &self.multiline)
+            .field("quoted", &self.quoted)
+            .finish()
+    }
 }
 
 /// Is the placeholder at byte `at` inside single/double

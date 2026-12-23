@@ -25,7 +25,11 @@
 /// escapes or bidi overrides into the report (proof round
 /// 6; `validate_report` already did this for its own note).
 fn note_safe(text: &str) -> String {
+    // Bounded examined input (proof16 supplement): a
+    // flood of control chars was fully scanned and the
+    // visible tail still echoed.
     text.chars()
+        .take(4096)
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect()
@@ -41,8 +45,18 @@ pub const MAX_NAME_CHARS: usize = 128;
 pub const MAX_COMMAND_TOKENS: usize = 64;
 pub const MAX_FIELD_BYTES: usize = 4096;
 const MAX_JSON_DEPTH: usize = 64;
+/// Most keys in one JSON object. Duplicate-key refusal
+/// with a hash set is linear, but an object past this is
+/// not a settings object this importer may half-read
+/// (proof 16; the old linear duplicate check was
+/// quadratic in keys per object).
+pub const MAX_JSON_KEYS_PER_OBJECT: usize = 8192;
+/// Most JSON values in one document: a 4 MiB file of
+/// minimal values otherwise builds ~10^6 nodes (and
+/// per-entry skipped notes) before the profile cap.
+pub const MAX_JSON_NODES: usize = 262_144;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImportedProfile {
     pub name: String,
     /// Program + arguments (command line already split).
@@ -52,7 +66,7 @@ pub struct ImportedProfile {
     pub source: &'static str,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     pub profiles: Vec<ImportedProfile>,
     /// Entries seen but not importable, with the reason.
@@ -61,12 +75,46 @@ pub struct ImportReport {
     pub default_profile: Option<String>,
 }
 
+/// Debug carries counts/presence only: argv is
+/// secret-bearing (`bash -c "export K=…"`) and cwd/skipped
+/// notes carry paths and hostile names (proof16 supp.).
+impl std::fmt::Debug for ImportedProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedProfile")
+            .field("source", &self.source)
+            .field("command_tokens", &self.command.len())
+            .field("cwd", &self.cwd.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ImportReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportReport")
+            .field("profiles", &self.profiles.len())
+            .field("skipped", &self.skipped.len())
+            .field("default_profile", &self.default_profile.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Split a command line the way Windows does (double quotes group,
 /// backslash escapes a quote) — also a reasonable approximation
 /// for POSIX shell strings without expansions. No variable or
 /// glob expansion is performed (documented; `%USERPROFILE%` in a
 /// starting directory is expanded by [`expand_env`]).
+///
+/// Fail-closed (proof 16): an unterminated quote, more than
+/// [`MAX_COMMAND_TOKENS`] tokens, or a token past
+/// [`MAX_FIELD_BYTES`] yields no tokens at all — the caps
+/// `validate_report` enforces, applied during the split
+/// instead of after an unbounded allocation, and never a
+/// silently-closed quote importing a different command
+/// than the one written.
 pub fn split_command_line(cmd: &str) -> Vec<String> {
+    if cmd.len() > MAX_COMMAND_TOKENS * (MAX_FIELD_BYTES + 1) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -74,6 +122,9 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
     let mut chars = cmd.chars().peekable();
     let mut has_token = false;
     while let Some(c) = chars.next() {
+        if cur.len() > MAX_FIELD_BYTES {
+            return Vec::new();
+        }
         match c {
             c if in_single => {
                 if c == '\'' {
@@ -98,6 +149,9 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
             }
             c if c.is_whitespace() && !in_quotes => {
                 if has_token {
+                    if out.len() >= MAX_COMMAND_TOKENS {
+                        return Vec::new();
+                    }
                     out.push(std::mem::take(&mut cur));
                     has_token = false;
                 }
@@ -108,7 +162,13 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
             }
         }
     }
+    if in_quotes || in_single || cur.len() > MAX_FIELD_BYTES {
+        return Vec::new();
+    }
     if has_token {
+        if out.len() >= MAX_COMMAND_TOKENS {
+            return Vec::new();
+        }
         out.push(cur);
     }
     out
@@ -116,15 +176,20 @@ pub fn split_command_line(cmd: &str) -> Vec<String> {
 
 /// Largest output [`expand_env`] will produce. Expansion
 /// is an amplifier (a short template naming a long value
-/// many times); past the cap the output is truncated
-/// rather than allocated without bound (proof 14).
+/// many times); past the cap the expansion fails closed
+/// (empty) rather than truncating to a plausible-looking
+/// path that may name a different directory (proof 16).
 pub const MAX_EXPANDED_BYTES: usize = 8192;
 
 /// Expand `%VAR%` (Windows) and `$VAR` / `${VAR}` (POSIX) using
 /// `lookup`. Unknown variables are left as-is. Names must
 /// match `[A-Za-z_][A-Za-z0-9_]*`; anything else is literal
 /// text, never a lookup. Output is capped at
-/// [`MAX_EXPANDED_BYTES`].
+/// [`MAX_EXPANDED_BYTES`]: an expansion that would cross
+/// the cap, or a template past the examined-input cap,
+/// returns empty instead of a silently truncated result
+/// (proof 16). An exact-cap result with nothing left to
+/// expand is returned whole.
 pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     fn valid_name(name: &str) -> bool {
         let mut chars = name.chars();
@@ -132,26 +197,29 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
     fn push_capped(out: &mut String, text: &str) -> bool {
-        // Returns false when the cap is reached.
-        let room = MAX_EXPANDED_BYTES.saturating_sub(out.len());
-        if text.len() <= room {
+        // False when the text does not fit whole: no
+        // partial copy is left behind to be mistaken for
+        // a complete expansion.
+        if text.len() <= MAX_EXPANDED_BYTES.saturating_sub(out.len()) {
             out.push_str(text);
             true
         } else {
-            let mut end = room;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push_str(&text[..end]);
             false
         }
     }
     let mut out = String::new();
-    let chars: Vec<char> = s.chars().take(MAX_EXPANDED_BYTES * 2).collect();
+    let chars: Vec<char> = s.chars().take(MAX_EXPANDED_BYTES * 2 + 1).collect();
+    if chars.len() > MAX_EXPANDED_BYTES * 2 {
+        // Examined-input cap: the tail was previously
+        // dropped silently, even mid-token.
+        return String::new();
+    }
     let mut i = 0;
     while i < chars.len() {
         if out.len() >= MAX_EXPANDED_BYTES {
-            break;
+            // At the cap with input unprocessed: the full
+            // expansion is not the string built so far.
+            return String::new();
         }
         match chars[i] {
             '%' => {
@@ -169,14 +237,14 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
                             expanded = true;
                             i += end + 2;
                             if !push_capped(&mut out, &v) {
-                                break;
+                                return String::new();
                             }
                         }
                     }
                 }
                 if !expanded {
                     if !push_capped(&mut out, "%") {
-                        break;
+                        return String::new();
                     }
                     i += 1;
                 }
@@ -196,33 +264,44 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
                         None => (String::new(), i + 1),
                     }
                 } else {
+                    // Same 128-char name cap as %VAR%/${VAR}:
+                    // an overlong bare name is literal text,
+                    // never a lookup of its truncated prefix.
                     let mut j = i + 1;
-                    while chars
-                        .get(j)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    while j - i - 1 < 128
+                        && chars
+                            .get(j)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
                     {
                         j += 1;
                     }
-                    (chars[i + 1..j].iter().collect::<String>(), j)
+                    if chars
+                        .get(j)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        (String::new(), i + 1)
+                    } else {
+                        (chars[i + 1..j].iter().collect::<String>(), j)
+                    }
                 };
                 if valid_name(&name) {
                     if let Some(v) = lookup(&name) {
                         i = next;
                         if !push_capped(&mut out, &v) {
-                            break;
+                            return String::new();
                         }
                         continue;
                     }
                 }
                 if !push_capped(&mut out, "$") {
-                    break;
+                    return String::new();
                 }
                 i += 1;
             }
             c => {
                 let mut buf = [0u8; 4];
                 if !push_capped(&mut out, c.encode_utf8(&mut buf)) {
-                    break;
+                    return String::new();
                 }
                 i += 1;
             }
@@ -315,6 +394,7 @@ fn strip_json_comments(src: &str) -> String {
 struct JsonParser {
     chars: Vec<char>,
     pos: usize,
+    nodes: usize,
 }
 
 impl JsonParser {
@@ -343,10 +423,16 @@ impl JsonParser {
         if depth > MAX_JSON_DEPTH {
             return None;
         }
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return None;
+        }
         match self.peek()? {
             '{' => {
                 self.pos += 1;
                 let mut pairs: Vec<(String, Json)> = Vec::new();
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 // JSONC trailing comma: one comma after the
                 // last pair, never a leading/doubled comma.
                 let mut after_comma = false;
@@ -366,8 +452,13 @@ impl JsonParser {
                             // last-wins: a second
                             // `commandline`/`hidden` must not
                             // replace the value a reviewer read
-                            // first (proof round 9).
-                            if pairs.iter().any(|(k, _)| *k == key) {
+                            // first (proof round 9). Hash set,
+                            // not a linear scan: the scan was
+                            // quadratic in keys per object
+                            // (proof 16).
+                            if pairs.len() >= MAX_JSON_KEYS_PER_OBJECT
+                                || !seen_keys.insert(key.clone())
+                            {
                                 return None;
                             }
                             if self.peek()? != ':' {
@@ -543,6 +634,7 @@ fn parse_json(src: &str) -> Option<Json> {
     let mut p = JsonParser {
         chars: stripped.chars().collect(),
         pos: 0,
+        nodes: 0,
     };
     let value = p.value()?;
     // Nothing but whitespace may follow the root value: a
@@ -588,20 +680,45 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
         .get("defaultProfile")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    // profiles may be an object with list, or (old schema) an array.
-    let list: Vec<Json> = match profiles {
+    // profiles may be an object with list, or (old schema)
+    // an array. Iterate by reference, bounded: cloning the
+    // whole list and minting a note per entry scaled with
+    // a hostile file, not the profile cap.
+    let empty: &[Json] = &[];
+    let list: &[Json] = match profiles {
         Some(p) => match p.get("list").and_then(|l| l.as_arr()) {
-            Some(arr) => arr.to_vec(),
-            None => p.as_arr().map(|a| a.to_vec()).unwrap_or_default(),
+            Some(arr) => arr,
+            None => p.as_arr().unwrap_or(empty),
         },
-        None => Vec::new(),
+        None => empty,
     };
-    for entry in &list {
+    if list.len() > MAX_PROFILES * 4 {
+        report
+            .skipped
+            .push("profile list far over the import cap; excess profiles not examined".to_string());
+    }
+    let mut seen_names: Vec<String> = Vec::new();
+    for entry in list.iter().take(MAX_PROFILES * 4) {
+        // Present-but-wrong-type fields refuse the entry:
+        // `"hidden": "true"` imported a hidden profile and
+        // `"commandline": 42` inherited a default command
+        // the entry never declared (proof16 supplement).
+        let wrong_type = ["name", "commandline", "startingDirectory", "guid"]
+            .iter()
+            .any(|k| entry.get(k).is_some_and(|v| v.as_str().is_none()))
+            || entry.get("hidden").is_some_and(|v| v.as_bool().is_none());
         let name = entry
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("(unnamed)")
             .to_string();
+        if wrong_type {
+            report.skipped.push(format!(
+                "{}: field has the wrong type; refusing entry",
+                note_safe(&name)
+            ));
+            continue;
+        }
         if entry.get("hidden").and_then(|v| v.as_bool()) == Some(true) {
             report
                 .skipped
@@ -635,15 +752,43 @@ pub fn import_windows_terminal(settings_json: &str) -> ImportReport {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| default_cwd.clone());
+        // Duplicate names disambiguated here, where GUID
+        // identity is known: validate_report alone cannot
+        // tell which duplicate a default meant and drops
+        // ambiguous defaults (proof16 supplement).
+        let mut final_name = name.trim().to_string();
+        if seen_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&final_name))
+        {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{} ({n})", final_name);
+                if !seen_names
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&candidate))
+                {
+                    final_name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+            report.skipped.push(format!(
+                "{}: duplicate profile name; renamed to {}",
+                note_safe(&name),
+                note_safe(&final_name)
+            ));
+        }
+        seen_names.push(final_name.clone());
         if let (Some(guid), Some(entry_guid)) =
             (&default_guid, entry.get("guid").and_then(|v| v.as_str()))
         {
             if guid.eq_ignore_ascii_case(entry_guid) {
-                report.default_profile = Some(name.clone());
+                report.default_profile = Some(final_name.clone());
             }
         }
         report.profiles.push(ImportedProfile {
-            name,
+            name: final_name,
             command,
             cwd,
             source: "windows-terminal",
@@ -677,6 +822,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
     let mut seen_args = false;
     let mut seen_cwd = false;
     let mut duplicate = false;
+    let mut invalid = false;
     let mut lines = toml.lines().peekable();
     while let Some(raw) = lines.next() {
         // Join a multi-line array value (`args = [` ... `]`).
@@ -731,15 +877,40 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 continue;
             }
             *seen = true;
+            // Present-but-invalid fields refuse the whole
+            // import: dropping args/cwd imported a different
+            // command than written (proof16 supplement).
             match slot {
-                "program" => program = toml_string(value),
+                "program" => {
+                    program = toml_string(value);
+                    if program.is_none() {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: shell program is not a string; refusing to import"
+                                .to_string(),
+                        );
+                    }
+                }
                 "args" => match toml_string_array(value) {
                     Some(parsed) => args = parsed,
-                    None => report
-                        .skipped
-                        .push("alacritty: shell args is not a string array".to_string()),
+                    None => {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: shell args is not a string array; refusing to import"
+                                .to_string(),
+                        );
+                    }
                 },
-                _ => cwd = toml_string(value),
+                _ => {
+                    cwd = toml_string(value);
+                    if cwd.is_none() {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: working_directory is not a string; refusing to import"
+                                .to_string(),
+                        );
+                    }
+                }
             }
             continue;
         }
@@ -758,10 +929,24 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 seen_args = true;
                 if let Some(p) = inline_value(value, "program") {
                     program = toml_string(&p);
+                    if program.is_none() {
+                        invalid = true;
+                        report.skipped.push(
+                            "alacritty: shell program is not a string; refusing to import"
+                                .to_string(),
+                        );
+                    }
                 }
                 if let Some(a) = inline_value(value, "args") {
-                    if let Some(parsed) = toml_string_array(&a) {
-                        args = parsed;
+                    match toml_string_array(&a) {
+                        Some(parsed) => args = parsed,
+                        None => {
+                            invalid = true;
+                            report.skipped.push(
+                                "alacritty: shell args is not a string array; refusing to import"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
@@ -769,7 +954,7 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
         }
     }
     match program {
-        Some(p) => {
+        Some(p) if !invalid => {
             let mut command = vec![p];
             command.extend(args);
             report.profiles.push(ImportedProfile {
@@ -779,10 +964,10 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                 source: "alacritty",
             });
         }
-        None if !duplicate => report
+        None if !duplicate && !invalid => report
             .skipped
             .push("alacritty: no [shell] program configured (login shell)".to_string()),
-        None => {}
+        _ => {}
     }
     validate_report(report)
 }
@@ -987,6 +1172,10 @@ pub fn import_kitty(conf: &str) -> ImportReport {
         return report;
     }
     let mut shell: Option<String> = None;
+    let mut seen_shell = false;
+    let mut duplicate_shell = false;
+    let mut include_notes = 0usize;
+    let mut env_notes = 0usize;
     for raw in conf.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -997,15 +1186,54 @@ pub fn import_kitty(conf: &str) -> ImportReport {
             continue;
         };
         if key == "shell" {
-            shell = Some(value.trim().to_string());
+            // Duplicate `shell` is refused, not silent
+            // last-wins (the JSON/TOML rule, proof 16): a
+            // second line a reviewer did not read must not
+            // replace the first.
+            if seen_shell {
+                if !duplicate_shell {
+                    report
+                        .skipped
+                        .push("kitty: duplicate shell key; refusing to import".to_string());
+                }
+                duplicate_shell = true;
+                shell = None;
+            } else {
+                seen_shell = true;
+                shell = Some(value.trim().to_string());
+            }
+        } else if key == "env" {
+            // Reported as skipped detail, bounded like
+            // include notes; the value (possibly a secret)
+            // is never echoed (proof16 supplement).
+            env_notes += 1;
+            if env_notes <= 32 {
+                report
+                    .skipped
+                    .push("kitty: env line not imported".to_string());
+            } else if env_notes == 33 {
+                report
+                    .skipped
+                    .push("kitty: further env lines omitted".to_string());
+            }
         } else if key == "include" {
-            report.skipped.push(format!(
-                "kitty: include {} not followed",
-                note_safe(value.trim())
-            ));
+            // Bound notes during the scan, not after a
+            // hostile file minted one per line (proof 16).
+            include_notes += 1;
+            if include_notes <= 32 {
+                report.skipped.push(format!(
+                    "kitty: include {} not followed",
+                    note_safe(value.trim())
+                ));
+            } else if include_notes == 33 {
+                report
+                    .skipped
+                    .push("kitty: further include lines omitted".to_string());
+            }
         }
     }
     match shell {
+        _ if duplicate_shell => {}
         Some(cmd) if cmd != "." => {
             let command = split_command_line(&cmd);
             if command.is_empty() {
@@ -1070,15 +1298,30 @@ pub fn import_vscode(settings_json: &str) -> ImportReport {
                     .push(format!("{}: profile disabled/removed", note_safe(name)));
                 continue;
             }
+            // Present-but-wrong-type cwd/path refuse the
+            // entry instead of silently dropping the field
+            // or skipping a non-string candidate (proof16
+            // supplement).
+            if entry.get("cwd").is_some_and(|v| v.as_str().is_none()) {
+                report.skipped.push(format!(
+                    "{}: cwd is not a string; refusing entry",
+                    note_safe(name)
+                ));
+                continue;
+            }
             let path = match entry.get("path") {
                 Some(Json::Str(p)) => Some(p.clone()),
                 // First *usable* candidate: an empty first entry
-                // must not block a later real path.
-                Some(Json::Arr(candidates)) => candidates.iter().find_map(|c| {
-                    c.as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string())
-                }),
+                // must not block a later real path. A
+                // non-string candidate is a malformed entry,
+                // not a candidate to skip.
+                Some(Json::Arr(candidates)) if candidates.iter().all(|c| c.as_str().is_some()) => {
+                    candidates.iter().find_map(|c| {
+                        c.as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string())
+                    })
+                }
                 _ => None,
             };
             let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
@@ -1147,6 +1390,13 @@ pub enum ProfileFormat {
 /// recognisable is present — callers must say so rather than
 /// guessing (the CLI used to treat every unknown file as kitty).
 pub fn detect_format(path_hint: &str, content: &str) -> Option<ProfileFormat> {
+    // Content past the import cap is not scanned for keys;
+    // the path hint alone decides (proof16 supplement).
+    let content = if content.len() > MAX_IMPORT_BYTES {
+        ""
+    } else {
+        content
+    };
     let lower = path_hint.to_ascii_lowercase();
     let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     if name.contains("alacritty") || lower.ends_with(".toml") {
@@ -1237,6 +1487,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     }
     let mut seen: Vec<String> = Vec::new();
     let mut kept = Vec::new();
+    let mut kept_original_names: Vec<String> = Vec::new();
     // Bound total work: a forged report with a million
     // invalid profiles must not produce a million skipped
     // notes. Past a generous multiple of the profile cap,
@@ -1255,29 +1506,40 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
             break;
         }
         p.name = p.name.trim().to_string();
-        p.command.retain(|t| !t.trim().is_empty());
+        // Empty/whitespace arguments are meaningful argv
+        // (`bash -c ""`); dropping them rewrites the
+        // command. Only an empty program token refuses
+        // (checked below, proof16 supplement).
         if let Some(cwd) = &p.cwd {
             if cwd.trim().is_empty() {
                 p.cwd = None;
             }
         }
-        let has_control = p
-            .name
-            .chars()
-            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
-            || p.command.iter().any(|t| {
-                t.chars()
-                    .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
-            })
-            || p.cwd.as_deref().is_some_and(|c| {
-                c.chars()
-                    .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
-            });
-        let over_cap = p.name.chars().count() > MAX_NAME_CHARS
+        // Caps before content scans: a forged mega-field
+        // was fully walked for controls before its length
+        // was checked (proof16 supplement).
+        let over_cap = p.name.chars().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS
             || p.command.len() > MAX_COMMAND_TOKENS
             || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
             || p.cwd.as_deref().is_some_and(|c| c.len() > MAX_FIELD_BYTES);
-        if p.name.is_empty() || p.command.is_empty() || has_control || over_cap {
+        let has_control = !over_cap
+            && (p
+                .name
+                .chars()
+                .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+                || p.command.iter().any(|t| {
+                    t.chars()
+                        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+                })
+                || p.cwd.as_deref().is_some_and(|c| {
+                    c.chars()
+                        .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+                }));
+        if p.name.is_empty()
+            || p.command.first().is_none_or(|t| t.trim().is_empty())
+            || has_control
+            || over_cap
+        {
             report.skipped.push(format!(
                 "{}: invalid profile (empty name/command, control characters, or over size caps)",
                 // The skipped note is printed to a terminal;
@@ -1290,6 +1552,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
             ));
             continue;
         }
+        let base_name = p.name.clone();
         if seen.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) {
             let base = p.name.clone();
             let mut n = 2;
@@ -1313,6 +1576,7 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 .push(format!("{base}: duplicate name renamed to {}", p.name));
         }
         seen.push(p.name.clone());
+        kept_original_names.push(base_name);
         kept.push(p);
     }
     report.profiles = kept;
@@ -1329,7 +1593,27 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
     // report may claim (proof round 9).
     report.default_profile = report.default_profile.and_then(|d| {
         let d = d.trim().to_string();
-        report.profiles.iter().any(|p| p.name == d).then_some(d)
+        // A default naming a duplicated original name is
+        // ambiguous: renaming makes the name point at the
+        // first profile whichever one the source meant.
+        // Fail closed (proof16 supplement).
+        if kept_original_names
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case(&d))
+            .count()
+            > 1
+        {
+            return None;
+        }
+        // Duplicate renaming is case-insensitive, so the
+        // default match is too, canonicalised to the kept
+        // profile's spelling instead of silently dropped
+        // (proof 16).
+        report
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&d))
+            .map(|p| p.name.clone())
     });
     report
 }
@@ -1340,8 +1624,12 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
 pub fn merge_reports(reports: Vec<ImportReport>) -> ImportReport {
     let mut merged = ImportReport::default();
     for r in reports {
-        merged.profiles.extend(r.profiles);
-        merged.skipped.extend(r.skipped);
+        // Bound while merging, not after extending whole
+        // forged reports (proof16 supplement).
+        let room = (MAX_PROFILES * 4).saturating_sub(merged.profiles.len());
+        merged.profiles.extend(r.profiles.into_iter().take(room));
+        let room = 256usize.saturating_sub(merged.skipped.len());
+        merged.skipped.extend(r.skipped.into_iter().take(room));
         if merged.default_profile.is_none() {
             merged.default_profile = r.default_profile;
         }
