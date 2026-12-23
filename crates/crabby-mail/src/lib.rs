@@ -57,11 +57,17 @@ pub fn now_unix() -> i64 {
 pub mod charset_mb;
 mod charset_mb_tables;
 pub mod imap_access;
+pub mod imap_rev2;
 pub use imap_access::{
     parse_append_limit, parse_binary_section, parse_extended_status_line, parse_imap_date_time,
     parse_message_meta, parse_multi_appenduid, preview_param, valid_object_id,
     validate_catenate_parts, validate_catenate_url, AppendLimit, BinarySection, CatenatePart,
     ExtendedFolderStatus, MessageMeta, MultiAppendResult,
+};
+pub use imap_rev2::{
+    capability_offered, parse_message_limits, parse_replace_result, session_profile,
+    uid_after_criterion, uid_before_criterion, validate_replace, ImapSessionProfile, LimitKind,
+    MessageLimits, ReplaceResult, REV2_IMPLIED_CAPS,
 };
 pub mod pop3;
 pub use pop3::{
@@ -6781,6 +6787,7 @@ fn folder_status_json(status: FolderStatus) -> Json {
         ("uid_next".into(), num(status.uid_next)),
         ("uid_validity".into(), num(status.uid_validity)),
         ("highest_modseq".into(), num(status.highest_modseq)),
+        ("deleted".into(), num(status.deleted)),
     ])
 }
 
@@ -6795,6 +6802,7 @@ fn folder_status_from_json(j: &Json) -> Option<FolderStatus> {
         uid_next: get("uid_next"),
         uid_validity: get("uid_validity"),
         highest_modseq: get("highest_modseq"),
+        deleted: get("deleted"),
     };
     (status != FolderStatus::default()).then_some(status)
 }

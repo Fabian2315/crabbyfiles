@@ -185,6 +185,27 @@ limits: protocol layer only, sync/GUI still use plain
 `UID SEARCH` and local sort/thread (no paged/fuzzy GUI
 surface yet); no real-server proof yet.
 
+## IMAP4rev2 / REPLACE / message limits (2026-12-23)
+
+`src/imap_rev2.rs` + `ImapClient` methods: RFC 9051 folded-in
+extensions (ENABLE, NAMESPACE, UNSELECT, UIDPLUS, ESEARCH,
+SEARCHRES, IDLE, SASL-IR, LIST-EXTENDED, LIST-STATUS, MOVE,
+BINARY, SPECIAL-USE, STATUS=SIZE, LITERAL-) count as offered
+when `IMAP4rev2` is advertised; `ENABLE IMAP4rev2` is
+attempted best-effort after sign-in (refusal keeps the rev1
+session and the session profile says so); rev2 sessions ask
+STATUS `DELETED` instead of removed `RECENT` and treat UTF-8
+mailbox names as session-legal. RFC 8508 `REPLACE`/`UID
+REPLACE` is capability-gated and used by draft upload for
+atomic draft replacement (APPEND fallback). RFC 9738
+`MESSAGELIMIT`/`SAVELIMIT` are parsed, pre-flighted
+(MULTIAPPEND) and batch-planned; `UIDAFTER`/`UIDBEFORE`
+criteria builders included. Session profile shows in the
+cycle summary and diagnostics dialog; agent verb
+`mail.plan_imap_session` interprets supplied capability text
+statelessly. Honest limits: mock-server tests only, no
+real-server proof yet.
+
 ## Live wiring (account setup -> sync -> outbox)
 
 `src/wiring.rs` connects the pieces into one GUI state machine:

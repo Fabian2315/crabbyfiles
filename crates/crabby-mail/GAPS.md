@@ -16,6 +16,13 @@ Detail: `README.md`, `docs/CRABBY_MAIL.md`.
 
 Known gaps / not proven:
 
+- IMAP4rev2/REPLACE/limits (2026-12-23): implied-capability
+  handling, best-effort `ENABLE IMAP4rev2`, STATUS DELETED,
+  atomic `UID REPLACE` draft save and RFC 9738 limit
+  pre-flight are in with mock-server tests; no real-server
+  proof (Cyrus/Dovecot/Stalwart/Gmail variants) yet, and the
+  real-Windows Mail launch retest is still owed.
+
 - Sieve (Leap-4/5/6): parser/validator/evaluator,
   rules-to-Sieve generation, ManageSieve framing and a
   transport session over any stream (`ManageSieveSession`,

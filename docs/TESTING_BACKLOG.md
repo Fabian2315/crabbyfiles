@@ -667,6 +667,17 @@ app, the testing still owed before the app can be called done.
       behaviour per server), sync/GUI wiring for paged
       and fuzzy search with Light/Dark/Glass screenshots,
       and the Mail real-Windows launch retest.
+- [ ] Mail IMAP4rev2/REPLACE/limits owed proof (2026-12-23,
+      folded-in capability interpretation, post-login
+      `ENABLE IMAP4rev2`, STATUS DELETED (no RECENT), atomic
+      `UID REPLACE` draft upload (untagged APPENDUID form,
+      no APPEND/STORE/EXPUNGE), local refusal when REPLACE
+      is unadvertised/unselected, and SAVELIMIT MULTIAPPEND
+      pre-flight. Still owed real-server proof
+      (Cyrus/Dovecot/Stalwart/Gmail rev2 + REPLACE
+      advertisement variants, ENABLE refusal behaviour,
+      ESEARCH-answer SEARCH under rev2) and the Mail
+      real-Windows launch retest.
 
 - [ ] Mail IMAP access extensions owed proof (2026-12-22,
       chief lane 3): offline mock-server tests cover BINARY

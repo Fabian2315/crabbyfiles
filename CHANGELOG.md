@@ -316,6 +316,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   pixels, `detectLanguage`, MV2 script/CSS injection, and
   executing extension code remain owed; real-Windows
   Browser proof still owed.
+### Mail: IMAP4rev2 session, atomic REPLACE draft save, message limits (2026-12-23)
+- **RFC 9051 IMAP4rev2 + RFC 8508 REPLACE + RFC 9738
+  MESSAGELIMIT/SAVELIMIT** (AI-assisted, Roshan-directed;
+  chief lane 3), previously zero code — a rev2 server
+  omitting folded-in tokens (UIDPLUS/MOVE/UNSELECT/…)
+  was treated as not offering them, and edited drafts
+  replaced their server copy via APPEND + STORE +
+  EXPUNGE with a duplicate window. New
+  `crates/crabby-mail/src/imap_rev2.rs` (implied-capability
+  interpretation, session profile, limit parsing/batch
+  planning, UIDAFTER/UIDBEFORE criteria, REPLACE
+  validation/result parsing incl. untagged APPENDUID);
+  `ImapClient` counts folded-in extensions as offered,
+  attempts `ENABLE IMAP4rev2` best-effort post-auth
+  (refusal keeps the honest rev1 session, reported in
+  the profile), asks STATUS DELETED instead of the
+  removed RECENT item on rev2 sessions, and gains
+  capability-gated `replace_message`/`replace_draft`;
+  draft upload uses atomic `UID REPLACE` when advertised
+  (APPEND fallback, refusal named); MULTIAPPEND is
+  pre-flighted against SAVELIMIT; cycle summary and the
+  diagnostics dialog show the session profile; agent
+  verb `mail.plan_imap_session` (stateless, sensitive).
+  Honest limits: mock-server tests only, no real-server
+  proof yet; real-Windows Mail launch retest still owed.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

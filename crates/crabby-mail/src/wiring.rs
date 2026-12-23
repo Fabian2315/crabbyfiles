@@ -1435,11 +1435,19 @@ pub struct CycleOutcome {
     pub uploaded_drafts: usize,
     /// Sent messages still awaiting APPEND after this cycle.
     pub pending_appends: usize,
+    /// Interpreted IMAP session profile summary (RFC 9051
+    /// rev1/rev2, REPLACE, RFC 9738 limits) from the sync
+    /// connection, when one was made. Shown in diagnostics;
+    /// never fabricated for JMAP/demo accounts.
+    pub imap_session: Option<String>,
 }
 
 impl CycleOutcome {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(session) = &self.imap_session {
+            parts.push(session.clone());
+        }
         if let Some(sync) = &self.sync {
             parts.push(format!(
                 "synced {} folders, {} new, {} already present",
@@ -1794,11 +1802,15 @@ pub fn attempt_pending_appends<T: Transport>(
 
 /// Upload changed compose drafts to the server Drafts folder.
 /// A draft whose revision was already uploaded is skipped; an
-/// edited draft APPENDs a fresh copy and best-effort removes
-/// the previous server copy (UID STORE \Deleted + UID EXPUNGE,
-/// UIDPLUS only — without it the old copy stays rather than
-/// expunging other clients' deleted mail). Returns
-/// (uploaded, first warning).
+/// edited draft with a known server UID is replaced
+/// atomically with `UID REPLACE` (RFC 8508) when the server
+/// advertises REPLACE, else APPENDs a fresh copy and
+/// best-effort removes the previous server copy (UID STORE
+/// \Deleted + UID EXPUNGE, UIDPLUS only — without it the old
+/// copy stays rather than expunging other clients' deleted
+/// mail). A REPLACE refusal falls back to the APPEND path in
+/// the same cycle, with the refusal named in the warning.
+/// Returns (uploaded, first warning).
 pub fn upload_drafts_with_client<T: Transport>(
     store: &mut MailStore,
     account_id: &str,
@@ -1830,6 +1842,34 @@ pub fn upload_drafts_with_client<T: Transport>(
             continue;
         };
         let old_uid = draft.remote_uid;
+        // Atomic path: REPLACE names the old message in the
+        // selected folder, so select Drafts first. Only when
+        // the previous copy's UID is known and REPLACE is
+        // advertised; anything else keeps the APPEND path.
+        if let Some(old) = old_uid {
+            if client.supports_replace() && client.select(&drafts_folder).is_ok() {
+                match client.replace_draft(old, &drafts_folder, &draft, from.clone(), now_unix) {
+                    Ok(result) => {
+                        uploaded += 1;
+                        if let Some(stored) = store.drafts.iter_mut().find(|d| d.id == id) {
+                            // No APPENDUID (no UIDPLUS): the new
+                            // UID is unknown, not the old one.
+                            stored.remote_uid = result.uid;
+                            stored.remote_uid_validity = result.uid_validity;
+                            stored.uploaded_revision = Some(draft.revision);
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        if first_warning.is_none() {
+                            first_warning = Some(format!(
+                                "atomic draft replace refused ({e}); fell back to APPEND"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         match client.append_draft(&drafts_folder, &draft, from.clone(), now_unix) {
             Ok(result) => {
                 uploaded += 1;
@@ -1915,6 +1955,7 @@ pub fn perform_cycle_auth_with_clients<T: Transport, U: Transport>(
     };
     let mut outcome = CycleOutcome {
         sync: Some(sync),
+        imap_session: Some(imap.session_profile().summary()),
         ..CycleOutcome::default()
     };
     match smtp {
@@ -4004,6 +4045,83 @@ mod tests {
         let (uploaded, warning) = upload_drafts_with_client(&mut store, &acc, &mut imap, NOW);
         assert_eq!(uploaded, 1, "{warning:?}");
         assert_eq!(store.drafts[0].remote_uid, Some(42));
+        assert_eq!(store.drafts[0].uploaded_revision, Some(4));
+        let _ = imap.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn draft_upload_uses_atomic_replace_when_advertised() {
+        let (mut store, acc) = configured_store_with_queue();
+        let mut draft = ComposeDraft::new("draft-1", &acc, NOW);
+        draft.to = vec!["maya@example.com".into()];
+        draft.subject = "Draft subject".into();
+        draft.body = "Edited body".into();
+        draft.revision = 4;
+        draft.uploaded_revision = Some(3);
+        draft.remote_uid = Some(41);
+        draft.remote_uid_validity = Some(55);
+        store.drafts.push(draft);
+        let (port, server) = mock_server(|r, w| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE] ready\r\n");
+            loop {
+                let line = recv(r);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = line.split_whitespace().next().unwrap_or("a000").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED IMAP4rev2\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains("UID REPLACE") {
+                    assert!(line.contains("UID REPLACE 41"), "{line}");
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
+                        .unwrap_or(0);
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    assert!(String::from_utf8_lossy(&buf).contains("Edited body"));
+                    send(w, "* OK [APPENDUID 55 42] Replacement Message ready\r\n");
+                    send(w, "* 2 EXISTS\r\n* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK Replace completed\r\n"));
+                } else if upper.contains(" APPEND")
+                    || upper.contains("UID STORE")
+                    || upper.contains("UID EXPUNGE")
+                {
+                    panic!("atomic REPLACE path must not APPEND/STORE/EXPUNGE: {line}");
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        assert!(imap.imap4rev2_enabled());
+        let (uploaded, warning) = upload_drafts_with_client(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(uploaded, 1, "{warning:?}");
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(store.drafts[0].remote_uid, Some(42));
+        assert_eq!(store.drafts[0].remote_uid_validity, Some(55));
         assert_eq!(store.drafts[0].uploaded_revision, Some(4));
         let _ = imap.logout();
         server.join().unwrap();

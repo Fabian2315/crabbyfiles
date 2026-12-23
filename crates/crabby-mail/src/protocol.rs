@@ -127,6 +127,20 @@
 //! reported on the receipt. All of it is mock-server
 //! tested.
 //!
+//! IMAP4rev2 (RFC 9051): folded-in extensions (ENABLE,
+//! NAMESPACE, UNSELECT, UIDPLUS, ESEARCH, SEARCHRES, IDLE,
+//! SASL-IR, LIST-EXTENDED, LIST-STATUS, MOVE, BINARY,
+//! SPECIAL-USE, STATUS=SIZE, LITERAL-) count as offered when
+//! `IMAP4rev2` is advertised even if the token itself is
+//! omitted; post-auth `ENABLE IMAP4rev2` is attempted
+//! best-effort (refusal keeps the honest rev1 session), after
+//! which STATUS asks DELETED instead of the removed RECENT
+//! item and UTF-8 mailbox names are session-legal. Atomic
+//! REPLACE / UID REPLACE (RFC 8508) and MESSAGELIMIT /
+//! SAVELIMIT (RFC 9738) pre-flight + batch planning live in
+//! `crate::imap_rev2`; draft upload uses UID REPLACE when
+//! advertised.
+//!
 //! Honest limits: BDAT chunks are sent stop-and-wait (each
 //! chunk's 250 is read before the next chunk) rather than
 //! pipelined together, so a mid-message rejection can `RSET`
@@ -728,6 +742,9 @@ pub struct FolderStatus {
     pub uid_next: Option<u64>,
     pub uid_validity: Option<u64>,
     pub highest_modseq: Option<u64>,
+    /// RFC 9051 `DELETED` STATUS item (rev2 sessions ask for
+    /// it instead of the removed `RECENT`).
+    pub deleted: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1414,7 +1431,31 @@ impl<T: Transport> ImapClient<T> {
     }
 
     pub(crate) fn has_cap(&self, cap: &str) -> bool {
-        self.capabilities.iter().any(|c| c == cap)
+        // RFC 9051: IMAP4rev2 folds in extensions many servers
+        // then omit by name; they still count as offered.
+        crate::imap_rev2::capability_offered(&self.capabilities, cap)
+    }
+
+    /// True when the server advertises IMAP4rev2 (RFC 9051).
+    pub fn supports_imap4rev2(&self) -> bool {
+        self.has_cap("IMAP4REV2")
+    }
+    /// True once `ENABLE IMAP4rev2` was confirmed here.
+    pub fn imap4rev2_enabled(&self) -> bool {
+        self.enabled.iter().any(|c| c == "IMAP4REV2")
+    }
+    /// True when the server advertises REPLACE (RFC 8508).
+    pub fn supports_replace(&self) -> bool {
+        self.has_cap("REPLACE")
+    }
+    /// RFC 9738 MESSAGELIMIT/SAVELIMIT as advertised.
+    pub fn message_limits(&self) -> crate::imap_rev2::MessageLimits {
+        crate::imap_rev2::parse_message_limits(&self.capabilities)
+    }
+    /// Interpreted session profile (rev1/rev2, UTF-8 session,
+    /// REPLACE, limits) for status/diagnostics reporting.
+    pub fn session_profile(&self) -> crate::imap_rev2::ImapSessionProfile {
+        crate::imap_rev2::session_profile(&self.capabilities, &self.enabled)
     }
 
     pub fn supports_idle(&self) -> bool {
@@ -1655,10 +1696,15 @@ impl<T: Transport> ImapClient<T> {
     /// non-CONDSTORE server for it is a BAD, so it is included
     /// only when advertised.
     fn status_items(&self) -> &'static str {
-        if self.supports_condstore() {
-            "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ"
-        } else {
-            "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY"
+        // RFC 9051 removed the RECENT STATUS item (and the
+        // \Recent flag / UNSEEN response code); a rev2 session
+        // asks DELETED instead. Asking a strict rev2 server
+        // for RECENT is a BAD.
+        match (self.imap4rev2_enabled(), self.supports_condstore()) {
+            (true, true) => "MESSAGES UNSEEN DELETED UIDNEXT UIDVALIDITY HIGHESTMODSEQ",
+            (true, false) => "MESSAGES UNSEEN DELETED UIDNEXT UIDVALIDITY",
+            (false, true) => "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY HIGHESTMODSEQ",
+            (false, false) => "MESSAGES RECENT UNSEEN UIDNEXT UIDVALIDITY",
         }
     }
 
@@ -2763,7 +2809,9 @@ impl<T: Transport> ImapClient<T> {
         self.has_cap("UTF8=ACCEPT")
     }
     pub fn utf8_accept_enabled(&self) -> bool {
-        self.enabled.iter().any(|c| c == "UTF8=ACCEPT")
+        // RFC 9051: an enabled rev2 session is UTF-8 by
+        // default, no separate UTF8=ACCEPT needed.
+        self.enabled.iter().any(|c| c == "UTF8=ACCEPT") || self.imap4rev2_enabled()
     }
 
     /// `ENABLE UTF8=ACCEPT` (RFC 6855): after this the server
@@ -2775,7 +2823,26 @@ impl<T: Transport> ImapClient<T> {
         self.enable_extension("UTF8=ACCEPT")
     }
 
+    /// `ENABLE IMAP4rev2` (RFC 9051 section 6.3.1 via RFC
+    /// 5161): switches the session to rev2 semantics (UTF-8
+    /// mailbox names, ESEARCH answers, no RECENT/UNSEEN,
+    /// STATUS DELETED). Refused locally when not advertised;
+    /// unconfirmed ENABLE is an honest error.
+    pub fn enable_imap4rev2(&mut self) -> MailResult<()> {
+        self.enable_extension("IMAP4REV2")
+    }
+
+    fn enable_rev2_best_effort(&mut self) {
+        // Post-auth nicety, never a sign-in failure: a server
+        // advertising rev2 but refusing ENABLE keeps the rev1
+        // session, and session_profile() reports exactly that.
+        if self.supports_imap4rev2() && self.has_cap("ENABLE") {
+            let _ = self.enable_imap4rev2();
+        }
+    }
+
     fn enable_utf8_accept_best_effort(&mut self) {
+        self.enable_rev2_best_effort();
         // Post-auth nicety, never a sign-in failure: servers
         // that advertise UTF8=ACCEPT but refuse ENABLE still
         // get plain-literal APPENDs, as before.
@@ -3437,6 +3504,106 @@ impl<T: Transport> ImapClient<T> {
         self.append_outgoing(folder, &flags, &msg)
     }
 
+    /// Atomic REPLACE (RFC 8508): replace message `id` in the
+    /// selected folder with `raw` filed into `folder`, in one
+    /// command — no APPEND/STORE/EXPUNGE window with two
+    /// copies. `by_uid` selects `UID REPLACE` (draft upload)
+    /// over sequence-number `REPLACE`. Refused locally when
+    /// REPLACE is not advertised, when nothing is selected
+    /// (REPLACE is a selected-state command), or when the
+    /// APPENDLIMIT / RFC 9738 save limit pre-flight fails.
+    /// APPENDUID is captured from the untagged OK form RFC
+    /// 8508 section 4.3 advises as well as the tagged OK.
+    pub fn replace_message(
+        &mut self,
+        id: u64,
+        by_uid: bool,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        raw: &[u8],
+    ) -> MailResult<crate::imap_rev2::ReplaceResult> {
+        crate::imap_rev2::validate_replace(id, raw.len(), MAX_LITERAL)?;
+        if raw.contains(&0) {
+            return invalid("message contains NUL bytes");
+        }
+        if self.selected.is_none() {
+            return invalid("REPLACE requires a selected folder");
+        }
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.supports_replace() {
+            return Err(MailError::Unsupported(
+                "server does not advertise IMAP REPLACE".into(),
+            ));
+        }
+        self.append_limit().check(raw.len())?;
+        self.message_limits()
+            .check(crate::imap_rev2::LimitKind::Save, 1)?;
+        let mut payload = raw.to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.extend_from_slice(b"\r\n");
+        }
+        let date_part = match date_unix {
+            Some(unix) => format!(" \"{}\"", format_imap_internal_date(unix)),
+            None => String::new(),
+        };
+        // Same literal rules as APPEND: non-synchronizing when
+        // LITERAL+/LITERAL- (incl. rev2-implied) allows, UTF8
+        // literal8 for non-ASCII on a UTF-8 session.
+        let utf8_literal = self.utf8_accept_enabled() && !payload.is_ascii();
+        let marker = self.append_literal_marker(payload.len(), utf8_literal);
+        let head = format!(
+            "{}REPLACE {id} {} {}{}{}",
+            if by_uid { "UID " } else { "" },
+            imap_quote(folder)?,
+            flags_to_imap(flags),
+            date_part,
+            if utf8_literal {
+                format!(" UTF8 ({marker}")
+            } else {
+                format!(" {marker}")
+            }
+        );
+        let tail = if utf8_literal {
+            ")".to_string()
+        } else {
+            String::new()
+        };
+        let (untagged, ok) =
+            self.append_segments_with_untagged(vec![(head, Some(payload)), (tail, None)])?;
+        crate::imap_rev2::parse_replace_result(&untagged, &ok)
+    }
+
+    /// Replace a compose draft's server copy atomically
+    /// (`UID REPLACE` into the Drafts folder, `\Draft` set).
+    /// Caller must have the Drafts folder selected (REPLACE
+    /// names the old message in the selected folder).
+    pub fn replace_draft(
+        &mut self,
+        old_uid: u64,
+        folder: &str,
+        draft: &ComposeDraft,
+        from: Address,
+        now_unix: i64,
+    ) -> MailResult<crate::imap_rev2::ReplaceResult> {
+        let msg = OutgoingMessage::from_draft(draft, from, now_unix);
+        let raw = msg.build_raw()?;
+        let flags = Flags {
+            draft: true,
+            ..Flags::default()
+        };
+        self.replace_message(
+            old_uid,
+            true,
+            folder,
+            &flags,
+            Some(msg.date_unix),
+            raw.as_bytes(),
+        )
+    }
+
     // -------------------------------------------------- IMAP access extensions
     // BINARY (RFC 3516), CATENATE (RFC 4469), MULTIAPPEND
     // (RFC 3502), APPENDLIMIT (RFC 7889), UNSELECT (RFC 3691),
@@ -3617,6 +3784,15 @@ impl<T: Transport> ImapClient<T> {
     /// before a synchronizing literal means the literal is
     /// never sent.
     fn append_segments(&mut self, segments: Vec<(String, Option<Vec<u8>>)>) -> MailResult<String> {
+        Ok(self.append_segments_with_untagged(segments)?.1)
+    }
+
+    /// Like `append_segments`, also returning untagged lines
+    /// (REPLACE reports APPENDUID/EXPUNGE there).
+    fn append_segments_with_untagged(
+        &mut self,
+        segments: Vec<(String, Option<Vec<u8>>)>,
+    ) -> MailResult<(Vec<String>, String)> {
         self.tag = self.tag.wrapping_add(1).max(1);
         let tag = format!("a{:03}", self.tag);
         let mut first = true;
@@ -3659,6 +3835,7 @@ impl<T: Transport> ImapClient<T> {
             }
         }
         self.conn.write_all(b"\r\n")?;
+        let mut untagged: Vec<String> = Vec::new();
         loop {
             let line = self.read_line()?;
             if line.text.starts_with('+') {
@@ -3667,7 +3844,7 @@ impl<T: Transport> ImapClient<T> {
             if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
                 let upper = rest.to_ascii_uppercase();
                 if upper.starts_with("OK") {
-                    return Ok(line.text.clone());
+                    return Ok((untagged, line.text.clone()));
                 }
                 return Err(MailError::Server(scrub(rest, None)));
             }
@@ -3680,6 +3857,9 @@ impl<T: Transport> ImapClient<T> {
                 if self.pending_events.len() < 10_000 {
                     self.pending_events.push(event);
                 }
+            }
+            if untagged.len() < 10_000 {
+                untagged.push(line.text.clone());
             }
         }
     }
@@ -3812,6 +3992,8 @@ impl<T: Transport> ImapClient<T> {
             ));
         }
         self.require_access_cap("MULTIAPPEND")?;
+        self.message_limits()
+            .check(crate::imap_rev2::LimitKind::Save, messages.len())?;
         let mut segments: Vec<(String, Option<Vec<u8>>)> = Vec::new();
         for (i, (flags, date_unix, raw)) in messages.iter().enumerate() {
             if raw.is_empty() {
@@ -4466,6 +4648,7 @@ fn parse_status_line(text: &str) -> Option<(String, FolderStatus)> {
             "UIDNEXT" => status.uid_next = Some(n),
             "UIDVALIDITY" => status.uid_validity = Some(n),
             "HIGHESTMODSEQ" => status.highest_modseq = Some(n),
+            "DELETED" => status.deleted = Some(n),
             _ => {}
         }
     }
@@ -4710,7 +4893,7 @@ fn parse_modified_uids(tagged: &str) -> Vec<u64> {
 /// casing can never widen or narrow the decision by accident
 /// beyond an exact token match.
 fn use_non_synchronizing_literal(capabilities: &[String], len: usize) -> bool {
-    let has = |cap: &str| capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap));
+    let has = |cap: &str| crate::imap_rev2::capability_offered(capabilities, cap);
     has("LITERAL+") || (len <= LITERAL_MINUS_MAX && has("LITERAL-"))
 }
 
@@ -15923,6 +16106,7 @@ mod tests {
                         uid_next: Some(18),
                         uid_validity: Some(777),
                         highest_modseq: Some(45),
+                        deleted: None,
                     })
                 );
                 let sent_folder = &folders[1];
@@ -16074,6 +16258,7 @@ mod tests {
                 uid_next: Some(18),
                 uid_validity: Some(777),
                 highest_modseq: None,
+                deleted: None,
             })
         );
         let archive = store.system_folder(&acc, FolderKind::Archive).unwrap();
@@ -16484,6 +16669,13 @@ mod tests {
         let caps = "IMAP4rev1 ESEARCH ESORT SORT PARTIAL SEARCH=FUZZY";
         let (port, transcript, server) = mock_server(move |r, w, t| {
             send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+    fn imap4rev2_enable_replace_and_limits_mock() {
+        // Rev2 server that omits folded-in tokens by name:
+        // implied caps must still gate open, ENABLE IMAP4rev2
+        // runs post-login, STATUS asks DELETED not RECENT, and
+        // UID REPLACE captures the untagged APPENDUID form.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2] ready\r\n");
             loop {
                 let line = recv(r, t);
                 if line.is_empty() {
@@ -16519,6 +16711,38 @@ mod tests {
                 } else if upper.contains(" LOGOUT") {
                     send(w, "* BYE bye\r\n");
                     send(w, &format!("{tag} OK done\r\n"));
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED IMAP4rev2\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" STATUS") {
+                    send(w, "* STATUS \"Drafts\" (MESSAGES 1 UNSEEN 0 DELETED 0 UIDNEXT 43 UIDVALIDITY 55)\r\n");
+                    send(w, &format!("{tag} OK status done\r\n"));
+                } else if upper.contains("UID REPLACE") {
+                    // LITERAL- is rev2-implied: small literal is
+                    // non-synchronizing ({n+}), body follows at once.
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
+                        .unwrap_or(0);
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    assert!(String::from_utf8_lossy(&buf).contains("Edited draft"));
+                    send(w, "* OK [APPENDUID 55 42] Replacement Message ready\r\n");
+                    send(w, "* 2 EXISTS\r\n* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK Replace completed\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
                     return;
                 } else {
                     send(w, &format!("{tag} BAD unknown\r\n"));
@@ -16642,6 +16866,66 @@ mod tests {
         let caps = "IMAP4rev1 ESEARCH SORT";
         let (port, transcript, server) = mock_server(move |r, w, t| {
             send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+        // Folded-in extensions count before ENABLE too.
+        assert!(client.supports_uidplus());
+        assert!(client.supports_move());
+        assert!(client.supports_unselect());
+        assert!(client.supports_replace());
+        assert_eq!(client.message_limits().save_limit, Some(2));
+        client
+            .login("demo@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(client.imap4rev2_enabled(), "ENABLE IMAP4rev2 post-login");
+        assert!(client.utf8_accept_enabled());
+        assert!(client
+            .session_profile()
+            .summary()
+            .starts_with("IMAP4rev2 session"));
+        client.select("Drafts").unwrap();
+        let status = client.status("Drafts").unwrap();
+        assert_eq!(status.deleted, Some(0));
+        assert_eq!(status.recent, None);
+        let flags = Flags {
+            draft: true,
+            ..Flags::default()
+        };
+        let result = client
+            .replace_message(
+                41,
+                true,
+                "Drafts",
+                &flags,
+                None,
+                b"Subject: Edited draft\r\n\r\nbody\r\n",
+            )
+            .unwrap();
+        assert_eq!(result.uid, Some(42));
+        assert_eq!(result.uid_validity, Some(55));
+        assert_eq!(result.expunged_seq, Some(1));
+        // SAVELIMIT=2 refuses a 3-message MULTIAPPEND locally:
+        // nothing is sent for it (checked via transcript below).
+        let msgs: Vec<(Flags, Option<i64>, Vec<u8>)> = (0..3)
+            .map(|_| (Flags::default(), None, b"Subject: x\r\n\r\ny\r\n".to_vec()))
+            .collect();
+        let err = client.append_multi("Drafts", &msgs).unwrap_err();
+        assert!(format!("{err}").contains("SAVELIMIT"), "{err}");
+        let _ = client.logout();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("ENABLE IMAP4REV2"), "{sent}");
+        assert!(
+            sent.contains("STATUS \"Drafts\" (MESSAGES UNSEEN DELETED"),
+            "{sent}"
+        );
+        assert!(!sent.contains("RECENT"), "{sent}");
+        assert!(sent.contains("UID REPLACE 41 \"Drafts\""), "{sent}");
+        assert!(!sent.contains("APPEND"), "{sent}");
+    }
+
+    #[test]
+    fn replace_refused_without_advertisement_or_selection() {
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 UIDPLUS] ready\r\n");
             loop {
                 let line = recv(r, t);
                 if line.is_empty() {
@@ -16660,6 +16944,17 @@ mod tests {
                 } else if upper.contains(" LOGOUT") {
                     send(w, "* BYE bye\r\n");
                     send(w, &format!("{tag} OK done\r\n"));
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 UIDPLUS\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
                     return;
                 } else {
                     send(w, &format!("{tag} BAD unknown\r\n"));
@@ -16687,6 +16982,37 @@ mod tests {
         assert_eq!(transcript.lock().unwrap().len(), before);
         let _ = client.logout();
         server.join().unwrap();
+        client
+            .login("demo@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        // No selection yet: refused before anything is sent.
+        assert!(client
+            .replace_message(
+                41,
+                true,
+                "Drafts",
+                &Flags::default(),
+                None,
+                b"Subject: x\r\n\r\ny\r\n"
+            )
+            .is_err());
+        client.select("Drafts").unwrap();
+        // Selected but REPLACE not advertised: refused locally.
+        let err = client
+            .replace_message(
+                41,
+                true,
+                "Drafts",
+                &Flags::default(),
+                None,
+                b"Subject: x\r\n\r\ny\r\n",
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Unsupported(_)), "{err}");
+        let _ = client.logout();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("REPLACE"), "{sent}");
     }
 }
 
