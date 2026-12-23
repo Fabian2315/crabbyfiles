@@ -112,6 +112,13 @@ pub fn parse_params(params: &str) -> Osc8Params {
     if params.is_empty() {
         return out;
     }
+    // Bounded work: an over-long parameter string is
+    // refused whole (no trusted id from its prefix, dropped
+    // count does not grow with the hostile tail).
+    if params.len() > 4096 {
+        out.dropped = 1;
+        return out;
+    }
     for pair in params.split(':') {
         if pair.is_empty() {
             out.dropped += 1;

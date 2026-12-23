@@ -140,6 +140,15 @@ pub fn parse_target(text: &str) -> Result<RemoteTarget, String> {
 }
 
 fn parse_port(text: &str) -> Result<u16, String> {
+    // Canonical decimal only: `+22`/`022` are not spellings
+    // a target or MOSH CONNECT line carries (proof 14).
+    if text.is_empty()
+        || text.len() > 5
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err("bad port".to_string());
+    }
     let port: u32 = text.parse().map_err(|_| "bad port".to_string())?;
     if port == 0 || port > 65535 {
         return Err(format!("port out of range: {port}"));
@@ -501,7 +510,12 @@ pub fn parse_mosh_connect(line: &str) -> Result<MoshConnect, String> {
         return Err("trailing data after MOSH CONNECT key".into());
     }
     // 128-bit key, base64: 22 chars + optional padding.
+    // Padding only trails (at most two), and a key that is
+    // all padding is not a key (proof 14).
+    let padding = key.len() - key.trim_end_matches('=').len();
     let key_ok = (22..=24).contains(&key.len())
+        && padding <= 2
+        && key.len() - padding >= 22
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));

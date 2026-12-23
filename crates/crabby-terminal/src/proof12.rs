@@ -207,6 +207,7 @@ mod tests {
             final_byte: Some(b'm'),
             private_marker: None,
             osc_command: None,
+            intermediates: Vec::new(),
             truncated: false,
         };
         assert!(parse_sgr(b"hello", &forged).is_empty());
@@ -218,6 +219,7 @@ mod tests {
             final_byte: None,
             private_marker: None,
             osc_command: Some(52),
+            intermediates: Vec::new(),
             truncated: false,
         };
         assert_eq!(forged.risk(), Risk::Malformed);
@@ -230,6 +232,7 @@ mod tests {
             final_byte: None,
             private_marker: None,
             osc_command: Some(52),
+            intermediates: Vec::new(),
             truncated: false,
         };
         assert!(forged.string_payload(b"\x1b[31m").is_empty());
@@ -241,6 +244,7 @@ mod tests {
             final_byte: None,
             private_marker: None,
             osc_command: None,
+            intermediates: Vec::new(),
             truncated: false,
         };
         assert_eq!(forged.risk(), Risk::Malformed);

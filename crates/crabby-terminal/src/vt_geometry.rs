@@ -532,20 +532,24 @@ impl VtGeometry {
         let n = Self::param(p, 0, 1) as usize;
         match (private, fin) {
             (None, b'A') => {
+                self.pending_wrap = false;
                 self.row = self.row.saturating_sub(n);
                 self.clamp_cursor();
                 Outcome::CursorMoved
             }
             (None, b'B') | (None, b'e') => {
+                self.pending_wrap = false;
                 self.row = self.row.saturating_add(n).min(self.rows - 1);
                 self.clamp_cursor();
                 Outcome::CursorMoved
             }
             (None, b'C') | (None, b'a') => {
+                self.pending_wrap = false;
                 self.col = self.col.saturating_add(n).min(self.h_bounds().1);
                 Outcome::CursorMoved
             }
             (None, b'D') => {
+                self.pending_wrap = false;
                 self.col = self
                     .col
                     .saturating_sub(n)
@@ -553,16 +557,19 @@ impl VtGeometry {
                 Outcome::CursorMoved
             }
             (None, b'E') => {
+                self.pending_wrap = false;
                 self.col = self.h_bounds().0;
                 self.row = self.row.saturating_add(n).min(self.rows - 1);
                 Outcome::CursorMoved
             }
             (None, b'F') => {
+                self.pending_wrap = false;
                 self.col = self.h_bounds().0;
                 self.row = self.row.saturating_sub(n);
                 Outcome::CursorMoved
             }
             (None, b'G') | (None, b'`') => {
+                self.pending_wrap = false;
                 let base = if self.origin_mode {
                     self.h_bounds().0
                 } else {
@@ -572,6 +579,7 @@ impl VtGeometry {
                 Outcome::CursorMoved
             }
             (None, b'd') => {
+                self.pending_wrap = false;
                 let base = if self.origin_mode { self.scroll_top } else { 0 };
                 self.row = base.saturating_add(n - 1).min(self.v_bounds().1);
                 Outcome::CursorMoved

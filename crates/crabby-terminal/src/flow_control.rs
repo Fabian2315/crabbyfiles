@@ -394,6 +394,10 @@ pub fn plan_frames(events: &[OutputEvent], config: PacingConfig) -> PacingPlan {
 
     for event in events.iter().take(MAX_EVENTS) {
         now = now.max(event.at_ms);
+        if event.bytes > MAX_EVENT_BYTES {
+            // A clamped byte total is not exact.
+            plan.truncated = true;
+        }
         let bytes = event.bytes.min(MAX_EVENT_BYTES);
         plan.total_events += 1;
         plan.total_bytes = plan.total_bytes.saturating_add(bytes);

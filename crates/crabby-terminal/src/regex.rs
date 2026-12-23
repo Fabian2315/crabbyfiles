@@ -778,7 +778,9 @@ impl Regex {
     /// already resolved by the caller); `(?i)` / `(?-i)` inside
     /// the pattern override it from where they appear.
     pub fn new(pattern: &str, insensitive: bool) -> Result<Regex, RegexError> {
-        let chars: Vec<char> = pattern.chars().collect();
+        // Cap before collecting: an unbounded pattern must
+        // not allocate whole to discover it is overlong.
+        let chars: Vec<char> = pattern.chars().take(MAX_PATTERN_CHARS + 1).collect();
         if chars.len() > MAX_PATTERN_CHARS {
             return Err(err(
                 format!("pattern longer than {MAX_PATTERN_CHARS} characters"),
@@ -915,11 +917,41 @@ fn assert_holds(assert: Assert, line: &[char], pos: usize) -> bool {
 /// escapes like `\D`, whose case means something else), for the
 /// find bar's smart-case decision in regex mode.
 pub fn has_uppercase_literal(pattern: &str) -> bool {
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().take(MAX_PATTERN_CHARS + 1).peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                chars.next();
+                // Hex/unicode escapes are literals too:
+                // `\x41` is 'A' for smart-case purposes
+                // (proof 14). Class escapes (\D etc.) keep
+                // being skipped.
+                match chars.next() {
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        if let Ok(value) = u32::from_str_radix(&hex, 16) {
+                            if char::from_u32(value).is_some_and(|c| c.is_uppercase()) {
+                                return true;
+                            }
+                        }
+                    }
+                    Some('u') => {
+                        let value = if chars.peek() == Some(&'{') {
+                            chars.next();
+                            let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                            u32::from_str_radix(&hex, 16).ok()
+                        } else {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            u32::from_str_radix(&hex, 16).ok()
+                        };
+                        if value
+                            .and_then(char::from_u32)
+                            .is_some_and(|c| c.is_uppercase())
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
             }
             c if c.is_uppercase() => return true,
             _ => {}

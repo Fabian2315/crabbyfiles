@@ -750,6 +750,15 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
     if flags.is_empty() || !valid_codepoint(report.codepoint) {
         return None;
     }
+    // Invalid alternate codepoints refuse the report whole
+    // rather than being silently dropped (proof 14): the
+    // decoder refuses them, so the encoder must not emit a
+    // report that pretends they were never there.
+    if report.shifted.is_some_and(|c| !valid_codepoint(c))
+        || report.base_layout.is_some_and(|c| !valid_codepoint(c))
+    {
+        return None;
+    }
     if report.event != KeyEventType::Press && !flags.contains(KittyFlags::REPORT_EVENT_TYPES) {
         return None;
     }
@@ -782,6 +791,9 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
             .as_deref()
             .unwrap_or("")
             .chars()
+            // Bounded scan: stripping must not walk a
+            // hostile megabyte of controls (proof 14).
+            .take(4096)
             .filter(|c| {
                 (!c.is_control() && !crate::proof2::is_hidden_format(*c))
                     || *c == '\t'

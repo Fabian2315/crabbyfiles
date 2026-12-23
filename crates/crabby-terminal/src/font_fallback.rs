@@ -335,6 +335,17 @@ pub fn segment_runs(text: &str, chain: &[FontFace], amb: Ambiguous) -> SegmentRe
         let script = script_of(base);
         let face = resolve_cluster(cluster, chain);
         let cells = cluster_width(cluster, amb);
+        // Totals describe the returned runs: decide the run
+        // cap before counting a cluster that would be
+        // omitted by it (proof14 late audit).
+        let extends = matches!(
+            report.runs.last(),
+            Some(run) if run.face == face && run.script == script && run.end == start
+        );
+        if !extends && report.runs.len() >= MAX_RUNS {
+            report.truncated = true;
+            break;
+        }
         report.total_cells = report.total_cells.saturating_add(cells);
         if face == Resolution::Missing {
             report.missing_clusters += 1;
@@ -357,10 +368,6 @@ pub fn segment_runs(text: &str, chain: &[FontFace], amb: Ambiguous) -> SegmentRe
                 run.clusters += 1;
             }
             _ => {
-                if report.runs.len() >= MAX_RUNS {
-                    report.truncated = true;
-                    break;
-                }
                 report.runs.push(FontRun {
                     start,
                     end,

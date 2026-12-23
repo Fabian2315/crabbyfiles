@@ -87,6 +87,15 @@ impl DamageRect {
     }
     /// Smallest rect containing both.
     pub fn union(&self, other: DamageRect) -> DamageRect {
+        // Empty rects are the identity, wherever their
+        // origin sits; otherwise a distant empty rect
+        // inflates the repaint region.
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
         DamageRect {

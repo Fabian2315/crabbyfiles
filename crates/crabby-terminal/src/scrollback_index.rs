@@ -367,6 +367,14 @@ impl ScrollbackIndex {
     /// except when degraded/truncated, where we refuse to
     /// narrow at all.
     pub fn plan_query(&self, query: &str) -> QueryPlan {
+        // Overlong queries scan: narrowing by a truncated
+        // prefix then verifying the whole query would report
+        // no matches for lines that contain it.
+        if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
+            return QueryPlan::ScanAll {
+                reason: "query-too-long",
+            };
+        }
         if self.live_degraded() {
             return QueryPlan::ScanAll {
                 reason: "index-degraded",

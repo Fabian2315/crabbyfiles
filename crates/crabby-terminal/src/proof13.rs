@@ -30,6 +30,7 @@ mod tests {
             final_byte,
             private_marker,
             osc_command: None,
+            intermediates: Vec::new(),
             truncated: false,
         };
         // Window/query/host finals claimed as benign kinds.
@@ -84,6 +85,7 @@ mod tests {
             final_byte: Some(b'm'),
             private_marker: None,
             osc_command: None,
+            intermediates: Vec::new(),
             truncated: false,
         };
         assert!(

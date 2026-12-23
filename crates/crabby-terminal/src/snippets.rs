@@ -267,6 +267,10 @@ pub fn expand(
     values: &[(&str, &str)],
     quote_dialect: Option<ShellDialect>,
 ) -> Result<Expansion, String> {
+    // Pub fields can be forged past Snippet::new: revalidate
+    // name/body (control/spoof/caps) before the body is
+    // treated as prompt-ready text (proof 14).
+    Snippet::new(&snippet.name, &snippet.body)?;
     let placeholders = parse_placeholders(&snippet.body)?;
     // A placeholder inside template quotes is not a bare
     // argument: inserting a quoted value there leaves it

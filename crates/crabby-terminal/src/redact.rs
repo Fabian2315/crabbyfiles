@@ -150,11 +150,27 @@ const SECRET_KEYWORDS: &[&str] = &[
     "session_key",
     "encryption_key",
     "signing_key",
+    "passphrase",
+    "passcode",
+    "cookie",
+    "database_url",
 ];
 
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    SECRET_KEYWORDS.iter().any(|k| lower.contains(k)) || lower.ends_with("_key") || lower == "key"
+    if SECRET_KEYWORDS.iter().any(|k| lower.contains(k))
+        || lower.ends_with("_key")
+        || lower == "key"
+    {
+        return true;
+    }
+    // Short names match as whole segments only, so
+    // `auth=`/`session=`/`dsn=` redact but `author=` and
+    // `session_count=`-style neighbours are judged by
+    // their other segments (proof 14).
+    lower
+        .split(['_', '-'])
+        .any(|segment| matches!(segment, "auth" | "session" | "dsn" | "passwd"))
 }
 
 /// A candidate span found by a detector: char range + kind.
@@ -640,7 +656,11 @@ fn value_span(chars: &[char], at: usize) -> Option<usize> {
     let mut end = at;
     while end < chars.len() {
         let c = chars[end];
-        if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>') {
+        // ',' and ';' are value characters, not terminators:
+        // stopping there emitted the tail in clear (proof
+        // 14). Over-redacting a trailing delimiter is the
+        // safe direction.
+        if c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>') {
             break;
         }
         end += 1;

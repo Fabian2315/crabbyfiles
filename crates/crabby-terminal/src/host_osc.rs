@@ -281,10 +281,25 @@ impl NotificationAssembler {
         let mut encoded = false;
         let mut seen: Vec<&str> = Vec::new();
         for pair in metadata.split(':') {
+            // Empty pairs and spaced keys are malformed, not
+            // unknown metadata to ignore: ` d=0` must not
+            // complete an assembly early (proof 14). A bare
+            // metadata string (no pairs at all) stays the
+            // one-shot form.
             if pair.is_empty() {
-                continue;
+                if metadata.is_empty() {
+                    continue;
+                }
+                return None;
             }
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
             if matches!(key, "i" | "d" | "p" | "u" | "e") {
                 if seen.contains(&key) {
                     return None;

@@ -79,6 +79,16 @@ pub struct SearchOptions {
     pub regex: bool,
 }
 
+/// Max plain-query characters examined; longer queries
+/// match nothing instead of allocating an unbounded
+/// needle/KMP table (proof14 late audit).
+pub const MAX_QUERY_CHARS: usize = 4096;
+/// Max characters examined per line; matches past this
+/// are not found by materialising a hostile line whole.
+pub const MAX_LINE_CHARS: usize = 100_000;
+/// Max lines examined in one find.
+pub const MAX_SEARCH_LINES: usize = 200_000;
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -110,13 +120,15 @@ pub fn find_matches_with(
         // show the error instead.
         return find_matches_checked(lines, query, options).unwrap_or_default();
     }
+    if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
+        return Vec::new();
+    }
     if query.trim().is_empty() {
         return Vec::new();
     }
     let sensitive = options.case.sensitive(query);
     let needle: Vec<char> = query.chars().flat_map(|c| fold(c, sensitive)).collect();
     let qchars: Vec<char> = query.chars().collect();
-    let qlen = qchars.len();
     // KMP failure table: plain find was O(n*m) on
     // a^100k-style queries, and whole-word re-collected the
     // query per hit (proof 12).
@@ -132,28 +144,36 @@ pub fn find_matches_with(
         fail[i] = k;
     }
     let mut out = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
+    for (line_idx, line) in lines.iter().take(MAX_SEARCH_LINES).enumerate() {
         if out.len() >= MAX_PLAIN_MATCHES {
             break;
         }
         let mut hay: Vec<char> = Vec::new();
         let mut cols: Vec<usize> = Vec::new();
-        for (col, c) in line.chars().enumerate() {
+        for (col, c) in line.chars().take(MAX_LINE_CHARS).enumerate() {
             for f in fold(c, sensitive) {
                 hay.push(f);
                 cols.push(col);
             }
         }
-        let cells: Vec<char> = line.chars().collect();
-        let whole_word_ok = |col: usize| -> bool {
+        let cells: Vec<char> = line.chars().take(MAX_LINE_CHARS).collect();
+        // Whole-word uses the match's actual end cell: case
+        // folding can expand one cell to several folded
+        // chars (İ -> i + combining dot), so col + qlen is
+        // not the end (proof14 late audit).
+        let whole_word_ok = |col: usize, end_col: usize| -> bool {
             if !options.whole_word {
                 return true;
             }
-            let before_ok = !is_word_char(qchars[0]) || col == 0 || !is_word_char(cells[col - 1]);
-            let end = col + qlen;
-            let after_ok = !is_word_char(qchars[qchars.len() - 1])
-                || end >= cells.len()
-                || !is_word_char(cells[end]);
+            // Edge word-ness from query or matched cell:
+            // under fold expansion the query edge can be a
+            // combining mark while the matched cell is a
+            // word char (İ vs i + combining dot).
+            let before_word = is_word_char(qchars[0]) || is_word_char(cells[col]);
+            let after_word =
+                is_word_char(qchars[qchars.len() - 1]) || is_word_char(cells[end_col - 1]);
+            let before_ok = !before_word || col == 0 || !is_word_char(cells[col - 1]);
+            let after_ok = !after_word || end_col >= cells.len() || !is_word_char(cells[end_col]);
             before_ok && after_ok
         };
         let mut matched = 0usize; // needle prefix length
@@ -168,14 +188,20 @@ pub fn find_matches_with(
             i += 1;
             if matched == needle.len() {
                 let start = i - needle.len();
-                if whole_word_ok(cols[start]) {
+                // Matches must align to cell boundaries in
+                // the haystack: starting or ending inside a
+                // fold expansion is not a cell match.
+                let starts_at_cell = start == 0 || cols[start] != cols[start - 1];
+                let ends_at_cell = i >= hay.len() || cols[i] != cols[i - 1];
+                let col = cols[start];
+                let end_col = cols[i - 1] + 1;
+                if starts_at_cell && ends_at_cell && whole_word_ok(col, end_col) {
                     out.push(SearchMatch {
                         line: line_idx,
-                        col: cols[start],
-                        len: qlen,
+                        col,
+                        len: end_col - col,
                     });
                     // Resume after this match's cells.
-                    let end_col = cols[start] + qlen;
                     while i < hay.len() && cols[i] < end_col {
                         i += 1;
                     }
@@ -219,8 +245,8 @@ pub fn find_matches_checked(
     };
     let re = crate::regex::Regex::new(query, !sensitive)?;
     let mut out = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        let cells: Vec<char> = line.chars().collect();
+    for (line_idx, line) in lines.iter().take(MAX_SEARCH_LINES).enumerate() {
+        let cells: Vec<char> = line.chars().take(MAX_LINE_CHARS).collect();
         let mut from = 0usize;
         while from <= cells.len() && out.len() < MAX_REGEX_MATCHES {
             let Some((start, end)) = re.search_from(&cells, from) else {

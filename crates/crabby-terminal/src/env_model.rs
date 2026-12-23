@@ -519,7 +519,10 @@ impl EnvSet {
                         .map(|c| match c {
                             '"' => '\'',
                             '\n' | '\r' => ' ',
-                            '%' => '_',
+                            // %VAR% and !VAR! (delayed
+                            // expansion) both expand inside
+                            // cmd quotes (proof 14).
+                            '%' | '!' => '_',
                             _ => c,
                         })
                         .collect();

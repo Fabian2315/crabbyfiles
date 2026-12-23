@@ -461,11 +461,10 @@ impl PendingWrap {
         // col/width are caller-controlled: checked, never
         // wrapping into a false "fits" (proof round 4).
         if self.col > last || width > self.cols - self.col {
-            // Wide char straddling the margin.
-            if self.autowrap && self.col == last {
-                self.pending = true;
-                return PrintOutcome::PendingWrap;
-            }
+            // Wide char straddling the margin: it has not
+            // printed, so PendingWrap ("printed into the
+            // last column") would lose it. Refuse with state
+            // unchanged; the caller pads/wraps and retries.
             return PrintOutcome::DoesNotFit;
         }
         if width == self.cols - self.col {
@@ -723,10 +722,10 @@ mod tests {
     fn wide_char_at_margin() {
         let mut wrap = PendingWrap::new(4, true);
         wrap.move_to(3);
-        // Width-2 in the last column: pending wrap, caller
-        // pads; next print wraps.
-        assert_eq!(wrap.print(2), PrintOutcome::PendingWrap);
-        assert_eq!(wrap.print(1), PrintOutcome::WrappedThenPrinted);
+        // Width-2 in the last column did not print: refuse
+        // (proof14 late audit), caller pads/wraps and retries.
+        assert_eq!(wrap.print(2), PrintOutcome::DoesNotFit);
+        assert!(!wrap.is_pending());
         // Width-2 exactly filling the last two columns.
         let mut wrap = PendingWrap::new(4, true);
         wrap.move_to(2);

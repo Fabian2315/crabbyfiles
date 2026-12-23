@@ -219,12 +219,48 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
     "?"
 }
 
+/// Max characters kept from one substituted value.
+pub const MAX_ARG_CHARS: usize = 256;
+/// Max args considered; duplicates after the first are
+/// ignored, missing placeholders substitute empty rather
+/// than leaking template syntax into UI text.
+pub const MAX_ARGS: usize = 32;
+
 /// Translate and substitute `{name}` placeholders.
+/// Single-pass: placeholders are parsed in the catalog
+/// string once and inserted values are never re-scanned,
+/// so a value containing `{title}` stays literal.
+/// Values are control/spoof-stripped and capped — titles,
+/// queries, paths and errors are untrusted text
+/// (proof14 late audit).
 pub fn trf(locale: Locale, key: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(locale, key).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let template = tr(locale, key);
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        if let Some((_, value)) = args.iter().take(MAX_ARGS).find(|(n, _)| *n == name) {
+            let mut kept = 0usize;
+            for c in value.chars().take(4096) {
+                if kept >= MAX_ARG_CHARS {
+                    break;
+                }
+                if c.is_control() || crate::proof3::is_spoof_format(c) {
+                    continue;
+                }
+                out.push(c);
+                kept += 1;
+            }
+        }
+        rest = &after[close + 1..];
     }
+    out.push_str(rest);
     out
 }
 

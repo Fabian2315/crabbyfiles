@@ -110,7 +110,14 @@ pub struct ReflowPlan {
 
 impl ReflowPlan {
     pub fn screen_rows(&self) -> &[PlannedRow] {
-        &self.rows[self.screen_start.min(self.rows.len())..]
+        // Never more than new_rows rows, even when the cursor
+        // pulled screen_start above the tail window or the
+        // plan fields were forged (proof14 late audit).
+        let start = self.screen_start.min(self.rows.len());
+        let end = start
+            .saturating_add(self.new_rows.min(MAX_DIM))
+            .min(self.rows.len());
+        &self.rows[start..end]
     }
     pub fn scrollback_rows(&self) -> usize {
         self.screen_start.min(self.rows.len())
@@ -359,7 +366,10 @@ fn hard_wrap_capped(text: &str, cols: usize, amb: Ambiguous, max_rows: usize) ->
     let mut used = 0usize;
     for cluster in cluster_list {
         let w = cluster_width(cluster, amb);
-        if w > 0 && used + w > cols {
+        if w > 0 && used + w > cols && used > 0 {
+            // An over-wide cluster at line start is emitted
+            // alone below; pushing the empty current row
+            // first would fabricate a blank row.
             rows.push(std::mem::take(&mut current));
             if rows.len() >= row_cap {
                 return rows;
