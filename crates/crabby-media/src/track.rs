@@ -1228,17 +1228,23 @@ fn png_crc32(data: &[u8]) -> u32 {
 /// and positive dimensions, PLTE where the colour
 /// type requires or allows it (before the data),
 /// consecutive IDAT chunks carrying the pixels, and
-/// an empty IEND exactly last. Pixel data itself is
-/// not inflated.
+/// an empty IEND exactly last. The IDATs concatenate
+/// to one zlib stream inflating to exactly the
+/// scanlines the IHDR states (a filter byte 0..=4
+/// per row, Adam7 pass geometry when interlaced),
+/// Adler-32 matching, inflated size bounded at
+/// 64 MiB; palette indices are not unfiltered.
 fn png_value_exact(value: &[u8]) -> bool {
     if !value.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
     }
     let mut at = 8usize;
-    let mut ihdr: Option<(u8, u8)> = None; // (depth, colour)
+    // (width, height, depth, colour, interlace)
+    let mut ihdr: Option<(u32, u32, u8, u8, u8)> = None;
     let mut saw_plte = false;
     let mut saw_idat = false;
     let mut idat_done = false;
+    let mut idat: Vec<u8> = Vec::new();
     while at + 12 <= value.len() {
         let len = u32::from_be_bytes(value[at..at + 4].try_into().unwrap());
         let kind: [u8; 4] = value[at + 4..at + 8].try_into().unwrap();
@@ -1281,10 +1287,10 @@ fn png_value_exact(value: &[u8]) -> bool {
                 {
                     return false;
                 }
-                ihdr = Some((depth, colour));
+                ihdr = Some((w, h, depth, colour, data[12]));
             }
             b"PLTE" => {
-                let Some((depth, colour)) = ihdr else {
+                let Some((_, _, depth, colour, _)) = ihdr else {
                     return false;
                 };
                 if saw_plte
@@ -1300,16 +1306,23 @@ fn png_value_exact(value: &[u8]) -> bool {
                 saw_plte = true;
             }
             b"IDAT" => {
-                let Some((_, colour)) = ihdr else {
+                let Some((_, _, _, colour, _)) = ihdr else {
                     return false;
                 };
                 if idat_done || (colour == 3 && !saw_plte) {
                     return false;
                 }
                 saw_idat = true;
+                idat.extend_from_slice(data);
             }
             b"IEND" => {
-                return len == 0 && saw_idat && end == value.len();
+                let Some((w, h, depth, colour, interlace)) = ihdr else {
+                    return false;
+                };
+                return len == 0
+                    && saw_idat
+                    && end == value.len()
+                    && png_idat_exact(&idat, w, h, depth, colour, interlace);
             }
             _ => {}
         }
@@ -1321,14 +1334,313 @@ fn png_value_exact(value: &[u8]) -> bool {
     false
 }
 
+/// Whether concatenated IDAT data is exactly the zlib
+/// stream of the scanlines an IHDR states: header
+/// check bits, DEFLATE method, no preset dictionary,
+/// the capped pure-Rust inflate ending exactly at a
+/// matching Adler-32, inflated length equal to the
+/// row geometry (Adam7 passes when interlaced), and
+/// every row's filter byte in 0..=4.
+fn png_idat_exact(idat: &[u8], w: u32, h: u32, depth: u8, colour: u8, interlace: u8) -> bool {
+    let channels: u64 = match colour {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return false,
+    };
+    let bits = channels * depth as u64;
+    // (rows, row bytes) per pass, filter byte included.
+    let mut rows: Vec<(u64, u64)> = Vec::new();
+    if interlace == 0 {
+        rows.push((h as u64, 1 + (w as u64 * bits).div_ceil(8)));
+    } else {
+        for (x0, y0, dx, dy) in [
+            (0u64, 0u64, 8u64, 8u64),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ] {
+            let pass_w = (w as u64).saturating_sub(x0).div_ceil(dx);
+            let pass_h = (h as u64).saturating_sub(y0).div_ceil(dy);
+            if pass_w > 0 && pass_h > 0 {
+                rows.push((pass_h, 1 + (pass_w * bits).div_ceil(8)));
+            }
+        }
+    }
+    let Some(expected) = rows
+        .iter()
+        .try_fold(0u64, |sum, (n, len)| sum.checked_add(n.checked_mul(*len)?))
+    else {
+        return false;
+    };
+    if expected == 0 || expected > 64 * 1024 * 1024 || idat.len() < 7 {
+        return false; // inflated bound, stated above
+    }
+    let (cmf, flg) = (idat[0], idat[1]);
+    if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0
+        || cmf & 0x0F != 8
+        || cmf >> 4 > 7
+        || flg & 0x20 != 0
+    {
+        return false;
+    }
+    let Ok((plain, consumed)) = crabby_core::archive::inflate_consumed_capped(&idat[2..], expected)
+    else {
+        return false;
+    };
+    if plain.len() as u64 != expected || idat.len() != 2 + consumed + 4 {
+        return false;
+    }
+    let stated_adler = u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap());
+    if adler32(&plain) != stated_adler {
+        return false;
+    }
+    let mut at = 0usize;
+    for (n, len) in rows {
+        for _ in 0..n {
+            if plain[at] > 4 {
+                return false;
+            }
+            at += len as usize;
+        }
+    }
+    at == plain.len()
+}
+
+/// Whether a BMP RLE8/RLE4 stream walks exactly the
+/// stated geometry: encoded runs and absolute-mode
+/// pixels stay inside the width on a live row, delta
+/// escapes land inside the canvas, end-of-line moves
+/// to a row that exists, and an end-of-bitmap marker
+/// is exactly the last pair. Rows left unwritten at
+/// the end marker are the format's own default.
+fn bmp_rle_exact(stream: &[u8], width: u64, height: u64, bpp: u64) -> bool {
+    let (mut x, mut y, mut at) = (0u64, 0u64, 0usize);
+    loop {
+        let Some(&[count, code]) = stream.get(at..at + 2) else {
+            return false;
+        };
+        at += 2;
+        if count > 0 {
+            if y >= height || x + count as u64 > width {
+                return false;
+            }
+            x += count as u64;
+            continue;
+        }
+        match code {
+            0 => {
+                y += 1;
+                if y > height {
+                    return false;
+                }
+                x = 0;
+            }
+            1 => return at == stream.len(),
+            2 => {
+                let Some(&[dx, dy]) = stream.get(at..at + 2) else {
+                    return false;
+                };
+                at += 2;
+                x += dx as u64;
+                y += dy as u64;
+                if x > width || y > height {
+                    return false;
+                }
+            }
+            n => {
+                let n = n as u64;
+                if y >= height || x + n > width {
+                    return false;
+                }
+                let bytes = if bpp == 8 { n } else { n.div_ceil(2) } as usize;
+                let padded = bytes + bytes % 2;
+                if at + padded > stream.len() {
+                    return false;
+                }
+                at += padded;
+                x += n;
+            }
+        }
+    }
+}
+
+/// Whether a JPEG value is a whole segment stream:
+/// SOI, length-prefixed segments that fit (DQT/DHT
+/// tables exact, one SOF stating precision, positive
+/// geometry — the DNL height-0 form is not accepted —
+/// and component sampling), SOS scans naming SOF
+/// components whose entropy data (stuffed FF, restart
+/// markers) ends at a marker, and EOI exactly last.
+/// Pixel data is walked, not decoded.
+fn jpeg_value_exact(value: &[u8]) -> bool {
+    if value.len() < 4 || !value.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut at = 2usize;
+    let mut components: Vec<u8> = Vec::new();
+    let mut saw_scan = false;
+    loop {
+        if value.get(at) != Some(&0xFF) {
+            return false;
+        }
+        while value.get(at + 1) == Some(&0xFF) {
+            at += 1; // fill bytes before a marker
+        }
+        let Some(&marker) = value.get(at + 1) else {
+            return false;
+        };
+        if marker == 0xD9 {
+            return !components.is_empty() && saw_scan && at + 2 == value.len();
+        }
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+            return false; // stuffed/TEM/restart/SOI outside a scan
+        }
+        let Some(len_bytes) = value.get(at + 2..at + 4) else {
+            return false;
+        };
+        let len = u16::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
+        if len < 2 || at + 2 + len > value.len() {
+            return false;
+        }
+        let payload = &value[at + 4..at + 2 + len];
+        at += 2 + len;
+        match marker {
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE
+            | 0xCF => {
+                if !components.is_empty() || payload.len() < 6 {
+                    return false;
+                }
+                let precision = payload[0];
+                let precision_ok = if marker == 0xC3 {
+                    (2..=16).contains(&precision)
+                } else {
+                    matches!(precision, 8 | 12)
+                };
+                let h = u16::from_be_bytes(payload[1..3].try_into().unwrap());
+                let w = u16::from_be_bytes(payload[3..5].try_into().unwrap());
+                let n = payload[5] as usize;
+                if !precision_ok
+                    || w == 0
+                    || h == 0
+                    || n == 0
+                    || n > 4
+                    || payload.len() != 6 + 3 * n
+                {
+                    return false;
+                }
+                for i in 0..n {
+                    let (id, sampling, quant) =
+                        (payload[6 + 3 * i], payload[7 + 3 * i], payload[8 + 3 * i]);
+                    if id == 0
+                        || components.contains(&id)
+                        || !(1..=4).contains(&(sampling >> 4))
+                        || !(1..=4).contains(&(sampling & 0x0F))
+                        || quant > 3
+                    {
+                        return false;
+                    }
+                    components.push(id);
+                }
+            }
+            0xDA => {
+                if components.is_empty() || payload.is_empty() {
+                    return false;
+                }
+                let n = payload[0] as usize;
+                if n == 0 || n > components.len() || payload.len() != 4 + 2 * n {
+                    return false;
+                }
+                let mut seen: Vec<u8> = Vec::new();
+                for i in 0..n {
+                    let (id, tables) = (payload[1 + 2 * i], payload[2 + 2 * i]);
+                    if !components.contains(&id)
+                        || seen.contains(&id)
+                        || tables >> 4 > 3
+                        || tables & 0x0F > 3
+                    {
+                        return false;
+                    }
+                    seen.push(id);
+                }
+                if payload[1 + 2 * n + 2] & 0x0F > 13 || payload[1 + 2 * n + 2] >> 4 > 13 {
+                    return false; // Ah/Al successive-approximation bits
+                }
+                // Entropy data until the next real marker.
+                let start = at;
+                loop {
+                    let Some(&byte) = value.get(at) else {
+                        return false;
+                    };
+                    if byte != 0xFF {
+                        at += 1;
+                        continue;
+                    }
+                    match value.get(at + 1) {
+                        Some(0x00) | Some(0xD0..=0xD7) => at += 2,
+                        Some(0xFF) => at += 1,
+                        Some(_) => break,
+                        None => return false,
+                    }
+                }
+                if at == start {
+                    return false; // a scan with no entropy data
+                }
+                saw_scan = true;
+            }
+            0xDB => {
+                let mut rest = payload;
+                if rest.is_empty() {
+                    return false;
+                }
+                while !rest.is_empty() {
+                    let (pq, tq) = (rest[0] >> 4, rest[0] & 0x0F);
+                    let table = 1 + 64 * (pq as usize + 1);
+                    if pq > 1 || tq > 3 || rest.len() < table {
+                        return false;
+                    }
+                    rest = &rest[table..];
+                }
+            }
+            0xC4 => {
+                let mut rest = payload;
+                if rest.is_empty() {
+                    return false;
+                }
+                while !rest.is_empty() {
+                    if rest.len() < 17 || rest[0] >> 4 > 1 || rest[0] & 0x0F > 3 {
+                        return false;
+                    }
+                    let symbols: usize = rest[1..17].iter().map(|c| *c as usize).sum();
+                    if symbols > 256 || rest.len() < 17 + symbols {
+                        return false;
+                    }
+                    rest = &rest[17 + symbols..];
+                }
+            }
+            0xDD | 0xDC => {
+                if payload.len() != 2 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Whether a BMP value is a whole image: the
 /// file-size field is the value length, reserved
 /// bytes are zero, the DIB header (core or info
 /// family) states one plane, a defined bit depth
 /// and compression, and positive geometry whose
-/// padded pixel rows (uncompressed forms) lie whole
-/// after the header and palette at the stated pixel
-/// offset.
+/// padded pixel rows (uncompressed forms) or RLE
+/// row stream (bottom-up only, image size when
+/// stated equal to the stream) lie whole after the
+/// header and palette at the stated pixel offset.
 fn bmp_value_exact(value: &[u8]) -> bool {
     if value.len() < 26 || !value.starts_with(b"BM") || value[6..10] != [0, 0, 0, 0] {
         return false;
@@ -1342,82 +1654,102 @@ fn bmp_value_exact(value: &[u8]) -> bool {
     let dib = le32(14);
     // (width, height, bpp, palette bytes, pixel bytes
     // when the form states them, header end)
-    let (width, height, bpp, palette, pixels, header_end): (u64, u64, u64, u64, Option<u64>, u64) =
-        if dib == 12 {
-            let (w, h, bpp) = (le16(18), le16(20), le16(24));
-            if le16(22) != 1 || !matches!(bpp, 1 | 4 | 8 | 24) {
-                return false;
-            }
-            let palette = if bpp <= 8 { 3 * (1u64 << bpp) } else { 0 };
-            let stride = (w * bpp).div_ceil(32) * 4;
-            (w, h, bpp, palette, Some(stride * h), 26)
-        } else if matches!(dib, 40 | 52 | 56 | 108 | 124) {
-            if value.len() as u64 <= 14 + dib {
-                return false;
-            }
-            let w = i32::from_le_bytes(value[18..22].try_into().unwrap());
-            let h = i32::from_le_bytes(value[22..26].try_into().unwrap());
-            let bpp = le16(28);
-            let compression = le32(30);
-            let compression_ok = match compression {
-                0 => true,
-                1 => bpp == 8,               // RLE8
-                2 => bpp == 4,               // RLE4
-                3 => matches!(bpp, 16 | 32), // bitfields
-                _ => false,
-            };
-            if w <= 0
-                || h == 0
-                || h == i32::MIN
-                || le16(26) != 1
-                || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
-                || !compression_ok
-            {
-                return false;
-            }
-            let colours_used = le32(46);
-            if bpp <= 8 && colours_used > 1u64 << bpp {
-                return false;
-            }
-            let palette = if bpp <= 8 {
-                4 * if colours_used == 0 {
-                    1u64 << bpp
-                } else {
-                    colours_used
-                }
-            } else {
-                0
-            };
-            // Bitfield masks follow a 40-byte header.
-            let masks = u64::from(compression == 3 && dib == 40) * 12;
-            let pixels = if matches!(compression, 0 | 3) {
-                let stride = (w as u64 * bpp).div_ceil(32) * 4;
-                let bytes = stride * h.unsigned_abs() as u64;
-                let image_size = le32(34);
-                if image_size != 0 && image_size < bytes {
-                    return false;
-                }
-                Some(bytes)
-            } else {
-                None // RLE rows are not measured here
-            };
-            (
-                w as u64,
-                h.unsigned_abs() as u64,
-                bpp,
-                palette,
-                pixels,
-                14 + dib + masks,
-            )
-        } else {
+    // (width, height, bpp, palette, pixel bytes or RLE
+    // flag, header end)
+    let (width, height, bpp, palette, pixels, header_end, rle): (
+        u64,
+        u64,
+        u64,
+        u64,
+        Option<u64>,
+        u64,
+        bool,
+    ) = if dib == 12 {
+        let (w, h, bpp) = (le16(18), le16(20), le16(24));
+        if le16(22) != 1 || !matches!(bpp, 1 | 4 | 8 | 24) {
             return false;
+        }
+        let palette = if bpp <= 8 { 3 * (1u64 << bpp) } else { 0 };
+        let stride = (w * bpp).div_ceil(32) * 4;
+        (w, h, bpp, palette, Some(stride * h), 26, false)
+    } else if matches!(dib, 40 | 52 | 56 | 108 | 124) {
+        if value.len() as u64 <= 14 + dib {
+            return false;
+        }
+        let w = i32::from_le_bytes(value[18..22].try_into().unwrap());
+        let h = i32::from_le_bytes(value[22..26].try_into().unwrap());
+        let bpp = le16(28);
+        let compression = le32(30);
+        let compression_ok = match compression {
+            0 => true,
+            1 => bpp == 8,               // RLE8
+            2 => bpp == 4,               // RLE4
+            3 => matches!(bpp, 16 | 32), // bitfields
+            _ => false,
         };
+        if w <= 0
+            || h == 0
+            || h == i32::MIN
+            || le16(26) != 1
+            || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
+            || !compression_ok
+        {
+            return false;
+        }
+        let colours_used = le32(46);
+        if bpp <= 8 && colours_used > 1u64 << bpp {
+            return false;
+        }
+        let palette = if bpp <= 8 {
+            4 * if colours_used == 0 {
+                1u64 << bpp
+            } else {
+                colours_used
+            }
+        } else {
+            0
+        };
+        // Bitfield masks follow a 40-byte header.
+        let masks = u64::from(compression == 3 && dib == 40) * 12;
+        let pixels = if matches!(compression, 0 | 3) {
+            let stride = (w as u64 * bpp).div_ceil(32) * 4;
+            let bytes = stride * h.unsigned_abs() as u64;
+            let image_size = le32(34);
+            if image_size != 0 && image_size < bytes {
+                return false;
+            }
+            Some(bytes)
+        } else {
+            if h < 0 {
+                return false; // RLE is bottom-up only
+            }
+            None
+        };
+        (
+            w as u64,
+            h.unsigned_abs() as u64,
+            bpp,
+            palette,
+            pixels,
+            14 + dib + masks,
+            matches!(compression, 1 | 2),
+        )
+    } else {
+        return false;
+    };
     if width == 0 || height == 0 || bpp == 0 {
         return false;
     }
-    offset >= header_end + palette
-        && offset < value.len() as u64
-        && pixels.is_none_or(|bytes| offset + bytes <= value.len() as u64)
+    if offset < header_end + palette || offset >= value.len() as u64 {
+        return false;
+    }
+    if rle {
+        let image_size = le32(34);
+        (image_size == 0 || image_size == value.len() as u64 - offset)
+            && bmp_rle_exact(&value[offset as usize..], width, height, bpp)
+    } else {
+        pixels.is_none_or(|bytes| offset + bytes <= value.len() as u64)
+    }
 }
 
 /// Whether S/JIS text is structurally Shift_JIS:
@@ -1496,21 +1828,18 @@ fn ilst_data_exact(body: &[u8]) -> bool {
     // The enumeration is exactly the defined codes
     // below; text carries no NUL terminator or embedded
     // NUL, image values are whole files of the claimed
-    // kind (JPEG SOI..EOI, PNG chunks with verifying
-    // CRCs and IDAT pixels, BMP geometry whose pixel
-    // rows fit), S/JIS text is structurally Shift_JIS,
+    // kind (JPEG segment stream with scans, PNG chunks
+    // with verifying CRCs and IDAT scanlines, BMP
+    // geometry whose pixel rows or RLE stream fit),
+    // S/JIS text is structurally Shift_JIS,
     // and dimensions/rect sizes are positive. Pixel
     // data is measured, not decoded.
     match type_code {
         0 => true, // reserved: no type needed
         1 | 4 => !value.is_empty() && !value.contains(&0) && std::str::from_utf8(value).is_ok(),
         2 | 5 => utf16_ok(value) && !value.chunks_exact(2).any(|c| c == [0, 0]),
-        3 => sjis_exact(value), // S/JIS
-        13 => {
-            value.len() >= 6
-                && value.starts_with(&[0xFF, 0xD8, 0xFF])
-                && value.ends_with(&[0xFF, 0xD9])
-        } // JPEG
+        3 => sjis_exact(value),        // S/JIS
+        13 => jpeg_value_exact(value), // JPEG
         14 => png_value_exact(value),
         21 | 22 => (1..=4).contains(&value.len()),
         23 => value.len() == 4 && f32s_finite(value),
@@ -1620,11 +1949,20 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// primaries/white/black/luminance tags (white Y
 /// positive), exact `curv`/`para` TRCs, a 3x3 `sf32`
 /// chromatic adaptation matrix, and LUT transform
-/// tags whose tables fit the element exactly. Tags
-/// without a fixed form here need only a printable
-/// element type signature; which transforms a class
-/// must carry (matrix vs LUT) is not judged.
-fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8]) -> bool {
+/// tags whose tables fit the element exactly and
+/// whose channel counts agree with the profile
+/// where the tag states them (`expected`: A2B data
+/// channels in and 3 out, B2A the reverse, gamt to
+/// one channel). mAB/mBA stage contents are exact:
+/// B curves always, A curves iff CLUT, M curves iff
+/// matrix, curve arrays of their stage's channel
+/// count, a 48-byte matrix, and a CLUT whose grid,
+/// precision, and data fit its extent. Tags without
+/// a fixed form here need only a printable element
+/// type signature; which transforms the mntr/scnr/
+/// prtr/spac classes must carry (matrix vs LUT) is
+/// not judged.
+fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8], expected: Option<(u8, u8)>) -> bool {
     let kind = &element[..4];
     let u32_at = |at: usize| u32::from_be_bytes(element[at..at + 4].try_into().unwrap());
     let mluc_exact = |e: &[u8]| {
@@ -1738,6 +2076,11 @@ fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8]) -> bool {
                 if inputs == 0 || inputs > 15 || outputs == 0 || outputs > 15 || grid < 2 {
                     return false;
                 }
+                if let Some((want_in, want_out)) = expected {
+                    if inputs != want_in as u64 || outputs != want_out as u64 {
+                        return false;
+                    }
+                }
                 let Some(clut) = grid
                     .checked_pow(inputs as u32)
                     .and_then(|cells| cells.checked_mul(outputs))
@@ -1761,17 +2104,150 @@ fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8]) -> bool {
                 total == element.len() as u64
             }
             b"mAB " | b"mBA " => {
-                // Channel counts, then five element
-                // offsets (curves/matrix/CLUT), each
-                // absent or inside this element.
-                element.len() >= 32
-                    && element[8] != 0
-                    && element[9] != 0
-                    && element[10..12] == [0, 0]
-                    && (0..5).all(|i| {
-                        let offset = u32_at(12 + 4 * i) as usize;
-                        offset == 0 || (offset >= 32 && offset % 4 == 0 && offset < element.len())
-                    })
+                let to_pcs = kind == b"mAB ";
+                let (inputs, outputs) = (element[8], element[9]);
+                if element.len() < 32
+                    || inputs == 0
+                    || inputs > 15
+                    || outputs == 0
+                    || outputs > 15
+                    || element[10..12] != [0, 0]
+                    || expected.is_some_and(|want| want != (inputs, outputs))
+                {
+                    return false;
+                }
+                // Stage offsets: B curves, matrix, M
+                // curves, CLUT, A curves.
+                let offsets: Vec<usize> = (0..5).map(|i| u32_at(12 + 4 * i) as usize).collect();
+                let (b_off, matrix_off, m_off, clut_off, a_off) =
+                    (offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]);
+                // The four legal stage combinations: B;
+                // M+matrix+B; A+CLUT+B; all five.
+                if b_off == 0
+                    || (a_off == 0) != (clut_off == 0)
+                    || (m_off == 0) != (matrix_off == 0)
+                {
+                    return false;
+                }
+                let mut present: Vec<usize> = offsets.iter().copied().filter(|o| *o != 0).collect();
+                present.sort_unstable();
+                if present
+                    .iter()
+                    .any(|o| *o < 32 || o % 4 != 0 || *o >= element.len())
+                    || present.windows(2).any(|pair| pair[0] == pair[1])
+                    || element[32..present[0]].iter().any(|b| *b != 0)
+                {
+                    return false;
+                }
+                // Each stage lies in its extent (to the
+                // next stage or the element end), with
+                // only zero padding past its content.
+                let extent = |offset: usize| {
+                    let end = present
+                        .iter()
+                        .copied()
+                        .filter(|o| *o > offset)
+                        .min()
+                        .unwrap_or(element.len());
+                    &element[offset..end]
+                };
+                let curves_exact = |offset: usize, count: u8| {
+                    let stage = extent(offset);
+                    let mut at = 0usize;
+                    for _ in 0..count {
+                        let Some(head) = stage.get(at..at + 12) else {
+                            return false;
+                        };
+                        if head[4..8] != [0, 0, 0, 0] {
+                            return false;
+                        }
+                        let size = match &head[..4] {
+                            b"curv" => {
+                                let n =
+                                    u32::from_be_bytes(head[8..12].try_into().unwrap()) as usize;
+                                match n.checked_mul(2).and_then(|b| b.checked_add(12)) {
+                                    Some(size) => size,
+                                    None => return false,
+                                }
+                            }
+                            b"para" => {
+                                if head[10..12] != [0, 0] {
+                                    return false;
+                                }
+                                let params =
+                                    match u16::from_be_bytes(head[8..10].try_into().unwrap()) {
+                                        0 => 1,
+                                        1 => 3,
+                                        2 => 4,
+                                        3 => 5,
+                                        4 => 7,
+                                        _ => return false,
+                                    };
+                                12 + 4 * params
+                            }
+                            _ => return false,
+                        };
+                        let aligned = (size + 3) & !3;
+                        if at + aligned > stage.len()
+                            || stage[at + size..at + aligned].iter().any(|b| *b != 0)
+                        {
+                            return false;
+                        }
+                        at += aligned;
+                    }
+                    stage[at..].iter().all(|b| *b == 0)
+                };
+                if !curves_exact(b_off, if to_pcs { outputs } else { inputs }) {
+                    return false;
+                }
+                if matrix_off != 0 {
+                    let stage = extent(matrix_off);
+                    if stage.len() < 48 || stage[48..].iter().any(|b| *b != 0) {
+                        return false;
+                    }
+                    if !curves_exact(m_off, 3) {
+                        return false;
+                    }
+                }
+                if clut_off != 0 {
+                    if !curves_exact(a_off, if to_pcs { inputs } else { outputs }) {
+                        return false;
+                    }
+                    let stage = extent(clut_off);
+                    if stage.len() < 20 {
+                        return false;
+                    }
+                    let dims = if to_pcs { inputs } else { 3 } as usize;
+                    if stage[..dims].iter().any(|d| *d < 2)
+                        || stage[dims..16].iter().any(|d| *d != 0)
+                        || !matches!(stage[16], 1 | 2)
+                        || stage[17..20] != [0, 0, 0]
+                    {
+                        return false;
+                    }
+                    // CLUT output feeds the M/matrix/B
+                    // stage (3 channels) when present,
+                    // else the tag's output channels.
+                    let values = if to_pcs && matrix_off != 0 {
+                        3
+                    } else {
+                        outputs
+                    } as u64;
+                    let nodes = stage[..dims]
+                        .iter()
+                        .try_fold(1u64, |acc, d| acc.checked_mul(*d as u64));
+                    let Some(data) = nodes
+                        .and_then(|n| n.checked_mul(values))
+                        .and_then(|n| n.checked_mul(stage[16] as u64))
+                    else {
+                        return false;
+                    };
+                    let used = 20 + data as usize;
+                    if used > stage.len() || stage[used..].iter().any(|b| *b != 0) {
+                        return false;
+                    }
+                }
+                true
             }
             _ => false,
         },
@@ -1801,11 +2277,14 @@ fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8]) -> bool {
 /// version minor/bugfix byte is BCD, the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
-/// rendering intent, and the ID itself zeroed. A
-/// zeroed header with only size and `acsp` is not a
-/// profile a decoder can agree on. Which transforms
-/// a class must carry beyond `desc`/`wtpt` (matrix
-/// vs LUT tags) is not judged here.
+/// rendering intent, and the ID itself zeroed, and
+/// link/abst/nmcl profiles carry their required
+/// transform/sequence/colour-list and copyright
+/// tags. A zeroed header with only size and `acsp`
+/// is not a profile a decoder can agree on. Which
+/// transforms the mntr/scnr/prtr/spac classes must
+/// carry beyond `desc`/`wtpt` (matrix vs LUT tags)
+/// is not judged here.
 fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     if profile.len() < 132 || profile.len() % 4 != 0 {
         return None;
@@ -1916,14 +2395,34 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         {
             return None;
         }
-        if !icc_tag_element_exact(&sig, &profile[offset..offset + size]) {
+        let expected = match &sig {
+            b"A2B0" | b"A2B1" | b"A2B2" => Some((channels, 3)),
+            b"B2A0" | b"B2A1" | b"B2A2" => Some((3, channels)),
+            b"gamt" => Some((channels, 1)),
+            _ => None,
+        };
+        if !icc_tag_element_exact(&sig, &profile[offset..offset + size], expected) {
             return None;
         }
         tags.push((sig, offset, size));
     }
-    if !tags.iter().any(|(s, ..)| s == b"desc")
-        || (class != b"link" && !tags.iter().any(|(s, ..)| s == b"wtpt"))
-    {
+    let has = |sig: &[u8; 4]| tags.iter().any(|(s, ..)| s == sig);
+    if !has(b"desc") || (class != b"link" && !has(b"wtpt")) {
+        return None;
+    }
+    // Required tags where the class table is
+    // unambiguous: a device link states its transform
+    // and profile sequence, an abstract profile its
+    // transform, a named-colour profile its colour
+    // list, each with copyright. The mntr/scnr/prtr/
+    // spac matrix-vs-LUT alternatives are not judged.
+    let class_ok = match class {
+        b"link" => has(b"cprt") && has(b"A2B0") && has(b"pseq"),
+        b"abst" => has(b"cprt") && has(b"A2B0"),
+        b"nmcl" => has(b"cprt") && has(b"ncl2"),
+        _ => true,
+    };
+    if !class_ok {
         return None;
     }
     // Elements overlap only as exact aliases, and every
@@ -12227,7 +12726,15 @@ mod proof223b_tests {
             ),
             (
                 &[][..],
-                p232_data(13, 0, 0, &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]),
+                p232_data(
+                    13,
+                    0,
+                    0,
+                    &vec![
+                        0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0,
+                        8, 1, 1, 0, 0, 63, 0, 0x12, 0xFF, 0xD9,
+                    ],
+                ),
                 "jpeg",
             ),
             (&ctry_lang[..], p232_data(1, 1, 1, b"hi"), "locale indices"),
@@ -12829,7 +13336,7 @@ mod proof223b_tests {
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let png = p234_png(&[
             (b"IHDR", p234_ihdr(1, 1, 8, 6)),
-            (b"IDAT", vec![0x78, 0x9C, 0x63, 0, 0, 0, 2, 0, 1]),
+            (b"IDAT", vec![0x78, 0x9C, 0x63, 0x60, 0, 2, 0, 0, 5, 0, 1]),
             (b"IEND", Vec::new()),
         ]);
         let mut bmp = vec![0u8; 58];
@@ -12860,7 +13367,14 @@ mod proof223b_tests {
         for (code, value, label) in [
             (4u32, b"sort".to_vec(), "utf8 sort"),
             (5, vec![0, b's'], "utf16 sort"),
-            (13, vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9], "jpeg whole"),
+            (
+                13,
+                vec![
+                    0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8,
+                    1, 1, 0, 0, 63, 0, 0x12, 0xFF, 0xD9,
+                ],
+                "jpeg whole",
+            ),
             (14, png.clone(), "png whole"),
             (27, bmp.clone(), "bmp whole"),
             (71, f32s(&[640.0, 480.0]), "dimensions positive"),
@@ -13173,14 +13687,18 @@ mod proof223b_tests {
             e.resize(8 + 4 * values, 0);
             e
         };
-        // lut8 (mft1): 1 in, 1 out, 2 grid points;
-        // 48-byte header, 256-byte in/out tables, CLUT.
+        // lut16 (mft2): 3 in, 3 out, 2 grid points,
+        // 2-entry in/out tables: 52 + 12 + 48 + 12.
         let mft1 = |size: usize, inputs: u8| {
             let mut e = vec![0u8; size];
-            e[..4].copy_from_slice(b"mft1");
+            e[..4].copy_from_slice(b"mft2");
             e[8] = inputs;
-            e[9] = 1;
+            e[9] = 3;
             e[10] = 2;
+            if size >= 52 {
+                e[48..50].copy_from_slice(&2u16.to_be_bytes());
+                e[50..52].copy_from_slice(&2u16.to_be_bytes());
+            }
             e
         };
         let base: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"desc", p234_mluc()), (b"wtpt", p234_d50())];
@@ -13208,7 +13726,7 @@ mod proof223b_tests {
                 (b"gTRC", curv(1, &[0x0200])),
                 (b"bTRC", curv(0, &[])),
                 (b"chad", sf32(9)),
-                (b"A2B0", mft1(562, 1)),
+                (b"A2B0", mft1(124, 3)),
                 (b"cprt", p234_mluc()),
             ]),
             true,
@@ -13244,9 +13762,9 @@ mod proof223b_tests {
             (b"chad", sf32(8), "chad eight values"),
             (b"chad", p234_d50(), "chad element XYZ"),
             (b"A2B0", p234_d50(), "A2B0 element XYZ"),
-            (b"A2B0", mft1(561, 1), "mft1 tables truncated"),
-            (b"A2B0", mft1(563, 1), "mft1 trailing byte"),
-            (b"A2B0", mft1(562, 0), "mft1 zero input channels"),
+            (b"A2B0", mft1(123, 3), "mft2 tables truncated"),
+            (b"A2B0", mft1(125, 3), "mft2 trailing byte"),
+            (b"A2B0", mft1(124, 0), "mft2 zero input channels"),
             (b"cprt", p234_d50(), "cprt element XYZ"),
         ] {
             add(&with(&[(tag, element)]), false, label);
@@ -13312,7 +13830,9 @@ mod proof223b_tests {
                 label,
             ));
         };
-        let idat = vec![0x78, 0x9C, 0x63, 0, 0, 0, 2, 0, 1];
+        let idat = vec![0x78, 0x9C, 0x63, 0x60, 0, 2, 0, 0, 5, 0, 1];
+        // Palette 1x1: filter byte plus one index byte.
+        let idat_pal = vec![0x78, 0x9C, 0x63, 0x60, 0, 0, 0, 2, 0, 1];
         let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
             let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
             chunks.extend_from_slice(rest);
@@ -13325,7 +13845,7 @@ mod proof223b_tests {
             14,
             &png(
                 p234_ihdr(1, 1, 8, 3),
-                &[(b"PLTE", vec![0, 0, 0]), (b"IDAT", idat.clone())],
+                &[(b"PLTE", vec![0, 0, 0]), (b"IDAT", idat_pal.clone())],
             ),
             true,
             "pin: palette png with PLTE",
@@ -13469,5 +13989,728 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ilst image/sjis cases wrong: {bad:?}");
+    }
+
+    // ---- proof235 seeded helpers ----
+    fn p235_curves(n: usize) -> Vec<u8> {
+        let mut e = Vec::new();
+        for _ in 0..n {
+            e.extend_from_slice(b"curv");
+            e.extend_from_slice(&[0; 8]); // reserved + count 0
+        }
+        e
+    }
+    /// An mAB/mBA element: header plus the given stage
+    /// slots (0 B curves, 1 matrix, 2 M curves, 3 CLUT,
+    /// 4 A curves) laid out in slot order given.
+    fn p235_lut(kind: &[u8; 4], inputs: u8, outputs: u8, stages: &[(usize, Vec<u8>)]) -> Vec<u8> {
+        let mut offsets = [0u32; 5];
+        let mut at = 32usize;
+        for (slot, body) in stages {
+            offsets[*slot] = at as u32;
+            at += (body.len() + 3) & !3;
+        }
+        let mut e = vec![0u8; at];
+        e[..4].copy_from_slice(kind);
+        e[8] = inputs;
+        e[9] = outputs;
+        for (i, offset) in offsets.iter().enumerate() {
+            e[12 + 4 * i..16 + 4 * i].copy_from_slice(&offset.to_be_bytes());
+        }
+        for (slot, body) in stages {
+            let at = offsets[*slot] as usize;
+            e[at..at + body.len()].copy_from_slice(body);
+        }
+        e
+    }
+    fn p235_clut(dims: &[u8], precision: u8, values: usize) -> Vec<u8> {
+        let mut e = vec![0u8; 20];
+        e[..dims.len()].copy_from_slice(dims);
+        e[16] = precision;
+        let nodes: usize = dims.iter().map(|d| *d as usize).product();
+        e.resize(20 + nodes * values * precision as usize, 0);
+        e
+    }
+
+    #[test]
+    fn proof235_heif_icc_mab_mba_contents_and_class_tags() {
+        // mAB/mBA stage contents are exact, not just
+        // offsets inside the element: B curves always,
+        // A curves iff CLUT, M curves iff matrix (the
+        // four legal stage combinations), curve arrays
+        // of the channel count their stage states,
+        // a 48-byte matrix, and a CLUT whose grid,
+        // precision, and data fit exactly. Transform
+        // channel counts agree with the profile (A2B:
+        // data channels in, 3 out; B2A the reverse).
+        // Classes whose required tags are unambiguous
+        // carry them: link A2B0+pseq, abst A2B0, nmcl
+        // ncl2 (each with cprt); the mntr/scnr/prtr/
+        // spac matrix-vs-LUT table is not judged here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let base: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"desc", p234_mluc()), (b"wtpt", p234_d50())];
+        let with = |extra: &[(&[u8; 4], Vec<u8>)]| {
+            let mut tags = base.clone();
+            tags.extend_from_slice(extra);
+            p234_icc(&tags)
+        };
+        let classed = |class: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]| {
+            let mut p = p234_icc(tags);
+            p[12..16].copy_from_slice(class);
+            p
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let b_only = p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3))]);
+        let full = p235_lut(
+            b"mAB ",
+            3,
+            3,
+            &[
+                (0, p235_curves(3)),
+                (1, vec![0u8; 48]),
+                (2, p235_curves(3)),
+                (3, p235_clut(&[2, 2, 2], 1, 3)),
+                (4, p235_curves(3)),
+            ],
+        );
+        add(&with(&[(b"A2B0", b_only.clone())]), true, "pin: mAB B only");
+        add(
+            &with(&[(b"A2B0", full.clone())]),
+            true,
+            "pin: mAB all stages",
+        );
+        add(
+            &with(&[(
+                b"B2A0",
+                p235_lut(
+                    b"mBA ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (1, vec![0u8; 48]),
+                        (2, p235_curves(3)),
+                        (3, p235_clut(&[2, 2, 2], 2, 3)),
+                        (4, p235_curves(3)),
+                    ],
+                ),
+            )]),
+            true,
+            "pin: mBA all stages",
+        );
+        add(
+            &with(&[(
+                b"A2B0",
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[(0, p235_curves(3)), (2, p235_curves(3)), (1, vec![0u8; 48])],
+                ),
+            )]),
+            true,
+            "pin: mAB M+matrix+B",
+        );
+        let generic = |sig: &[u8; 4]| {
+            let mut e = sig.to_vec();
+            e.extend_from_slice(&[0; 12]);
+            e
+        };
+        // Class-required tags.
+        add(
+            &classed(
+                b"link",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", b_only.clone()),
+                    (b"pseq", generic(b"pseq")),
+                ],
+            ),
+            true,
+            "pin: link desc+cprt+A2B0+pseq, no wtpt",
+        );
+        add(
+            &classed(b"link", &base),
+            false,
+            "link without A2B0/pseq/cprt",
+        );
+        add(
+            &classed(
+                b"link",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", b_only.clone()),
+                ],
+            ),
+            false,
+            "link without pseq",
+        );
+        add(
+            &classed(
+                b"abst",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", b_only.clone()),
+                ],
+            ),
+            true,
+            "pin: abst with A2B0",
+        );
+        add(&classed(b"abst", &base), false, "abst without A2B0/cprt");
+        add(
+            &classed(
+                b"nmcl",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"cprt", p234_mluc()),
+                    (b"ncl2", generic(b"ncl2")),
+                ],
+            ),
+            true,
+            "pin: nmcl with ncl2",
+        );
+        add(&classed(b"nmcl", &base), false, "nmcl without ncl2/cprt");
+        // Stage-combination and content failures.
+        let lut_cases: Vec<(Vec<u8>, &str)> = vec![
+            (p235_lut(b"mAB ", 3, 3, &[]), "mAB no stages"),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(4, p235_curves(3))]),
+                "mAB A curves only",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3)), (4, p235_curves(3))]),
+                "mAB A curves without CLUT",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[(0, p235_curves(3)), (3, p235_clut(&[2, 2, 2], 1, 3))],
+                ),
+                "mAB CLUT without A curves",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3)), (1, vec![0u8; 48])]),
+                "mAB matrix without M curves",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(3)), (2, p235_curves(3))]),
+                "mAB M curves without matrix",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(2))]),
+                "mAB two B curves for 3 outputs",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p235_curves(4))]),
+                "mAB four B curves for 3 outputs",
+            ),
+            (
+                p235_lut(b"mAB ", 1, 3, &[(0, p235_curves(3))]),
+                "mAB A2B input channels not data space",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 1, &[(0, p235_curves(1))]),
+                "mAB A2B output channels not PCS",
+            ),
+            (
+                p235_lut(b"mAB ", 16, 3, &[(0, p235_curves(3))]),
+                "mAB input channels 16",
+            ),
+            (
+                p235_lut(b"mAB ", 3, 3, &[(0, p234_d50())]),
+                "mAB B stage is XYZ element",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[(0, p235_curves(3)), (1, vec![0u8; 44]), (2, p235_curves(3))],
+                ),
+                "mAB matrix 44 bytes",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (3, p235_clut(&[2, 0, 2], 1, 3)),
+                        (4, p235_curves(3)),
+                    ],
+                ),
+                "mAB CLUT grid dim zero",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (3, p235_clut(&[2, 2, 2, 2], 1, 3)),
+                        (4, p235_curves(3)),
+                    ],
+                ),
+                "mAB CLUT grid past input channels",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (3, p235_clut(&[2, 2, 2], 3, 3)),
+                        (4, p235_curves(3)),
+                    ],
+                ),
+                "mAB CLUT precision 3",
+            ),
+            (
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (3, {
+                            let mut c = p235_clut(&[2, 2, 2], 1, 3);
+                            c.truncate(30);
+                            c
+                        }),
+                        (4, p235_curves(3)),
+                    ],
+                ),
+                "mAB CLUT data truncated",
+            ),
+            (
+                p235_lut(b"mBA ", 3, 1, &[(0, p235_curves(3))]),
+                "mBA B2A output channels not data space",
+            ),
+        ];
+        for (element, label) in lut_cases {
+            let tag: &[u8; 4] = if label.starts_with("mBA") {
+                b"B2A0"
+            } else {
+                b"A2B0"
+            };
+            add(&with(&[(tag, element)]), false, label);
+        }
+        // Header-level mutations of the exact full form:
+        // duplicate stage offset, unaligned offset,
+        // trailing non-zero garbage, CLUT pad byte.
+        let mut dup = full.clone();
+        let a_off = dup[28..32].to_vec();
+        dup[12..16].copy_from_slice(&a_off);
+        add(&with(&[(b"A2B0", dup)]), false, "mAB B offset aliases A");
+        let mut unaligned = b_only.clone();
+        unaligned[12..16].copy_from_slice(&34u32.to_be_bytes());
+        add(
+            &with(&[(b"A2B0", unaligned)]),
+            false,
+            "mAB stage offset unaligned",
+        );
+        let mut garbage = b_only.clone();
+        garbage.extend_from_slice(&[9, 0, 0, 0]);
+        add(
+            &with(&[(b"A2B0", garbage)]),
+            false,
+            "mAB trailing garbage past stages",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC mAB/class cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof235_heif_ilst_png_inflate_bmp_rle_jpeg_segments() {
+        // PNG IDATs concatenate to one zlib stream that
+        // inflates to exactly the scanlines the IHDR
+        // states (filter byte 0..=4 per row, Adam7 pass
+        // geometry when interlaced) with a matching
+        // Adler-32. BMP RLE streams walk their rows:
+        // runs/absolute/delta stay inside the geometry
+        // and an end-of-bitmap marker ends the value
+        // exactly. JPEG values are whole segment
+        // streams: length-prefixed segments fit, a SOF
+        // precedes SOS, scans end at a marker, and EOI
+        // is exactly last.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |code: u32, value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(code, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+            chunks.extend_from_slice(rest);
+            chunks.push((b"IEND", Vec::new()));
+            p234_png(&chunks)
+        };
+        let rgba = zlib(&[0, 10, 20, 30, 255]);
+        add(
+            14,
+            &png(p234_ihdr(1, 1, 8, 6), &[(b"IDAT", rgba.clone())]),
+            true,
+            "pin: png IDAT inflates to scanline",
+        );
+        let (head, tail) = rgba.split_at(4);
+        add(
+            14,
+            &png(
+                p234_ihdr(1, 1, 8, 6),
+                &[(b"IDAT", head.to_vec()), (b"IDAT", tail.to_vec())],
+            ),
+            true,
+            "pin: png IDAT split stream",
+        );
+        add(
+            14,
+            &png(p234_ihdr(8, 1, 1, 0), &[(b"IDAT", zlib(&[0, 0xAA]))]),
+            true,
+            "pin: png grayscale depth1 row",
+        );
+        // Interlaced 8x8 RGBA8: Adam7 passes give rows
+        // of 1,1,2,2,4,4,8 pixels over 1,1,1,2,2,4,8
+        // rows: raw = sum rows*(1+4*pass_w).
+        let mut raw = Vec::new();
+        for (rows, pass_w) in [
+            (1usize, 1usize),
+            (1, 1),
+            (1, 2),
+            (2, 2),
+            (2, 4),
+            (4, 4),
+            (4, 8),
+        ] {
+            for _ in 0..rows {
+                raw.resize(raw.len() + 1 + 4 * pass_w, 0);
+            }
+        }
+        let mut ihdr = p234_ihdr(8, 8, 8, 6);
+        ihdr[12] = 1;
+        add(
+            14,
+            &png(ihdr.clone(), &[(b"IDAT", zlib(&raw))]),
+            true,
+            "pin: png interlaced Adam7 rows",
+        );
+        add(
+            14,
+            &png(ihdr, &[(b"IDAT", zlib(&vec![0u8; 8 * 33]))]),
+            false,
+            "png interlaced raw sized as plain",
+        );
+        let mut bad_adler = rgba.clone();
+        let n = bad_adler.len();
+        bad_adler[n - 1] ^= 1;
+        let mut fdict = rgba.clone();
+        fdict[1] = 0xBB; // FDICT set, check bits kept valid-ish
+        for (idat, label) in [
+            (
+                vec![0x78, 0x9C, 0x63, 0, 0, 0, 2, 0, 1],
+                "png IDAT adler/raw wrong",
+            ),
+            (b"not-zlib!".to_vec(), "png IDAT not zlib"),
+            (Vec::new(), "png IDAT empty"),
+            (zlib(&[0]), "png raw under scanline"),
+            (zlib(&[0, 1, 2, 3, 4, 5]), "png raw past scanline"),
+            (zlib(&[5, 1, 2, 3, 4]), "png filter byte 5"),
+            (bad_adler, "png adler mismatch"),
+            (fdict, "png zlib FDICT"),
+            (
+                {
+                    let mut v = rgba.clone();
+                    v.push(0);
+                    v
+                },
+                "png trailing byte after zlib",
+            ),
+        ] {
+            add(
+                14,
+                &png(p234_ihdr(1, 1, 8, 6), &[(b"IDAT", idat)]),
+                false,
+                label,
+            );
+        }
+        add(
+            14,
+            &png(p234_ihdr(2, 1, 8, 6), &[(b"IDAT", rgba.clone())]),
+            false,
+            "png raw sized for narrower IHDR",
+        );
+        // BMP RLE.
+        let bmp_rle = |bpp: u16, w: i32, h: i32, stream: &[u8], image_size: u32| {
+            let offset = 62usize; // header + 2 palette entries
+            let mut b = vec![0u8; offset + stream.len()];
+            b[..2].copy_from_slice(b"BM");
+            let total = b.len() as u32;
+            b[2..6].copy_from_slice(&total.to_le_bytes());
+            b[10..14].copy_from_slice(&(offset as u32).to_le_bytes());
+            b[14..18].copy_from_slice(&40u32.to_le_bytes());
+            b[18..22].copy_from_slice(&w.to_le_bytes());
+            b[22..26].copy_from_slice(&h.to_le_bytes());
+            b[26..28].copy_from_slice(&1u16.to_le_bytes());
+            b[28..30].copy_from_slice(&bpp.to_le_bytes());
+            let compression: u32 = if bpp == 8 { 1 } else { 2 };
+            b[30..34].copy_from_slice(&compression.to_le_bytes());
+            b[34..38].copy_from_slice(&image_size.to_le_bytes());
+            b[46..50].copy_from_slice(&2u32.to_le_bytes());
+            b[offset..].copy_from_slice(stream);
+            b
+        };
+        let rle8 = |stream: &[u8]| bmp_rle(8, 4, 2, stream, stream.len() as u32);
+        add(
+            27,
+            &rle8(&[4, 7, 0, 0, 4, 9, 0, 1]),
+            true,
+            "pin: bmp RLE8 rows",
+        );
+        add(
+            27,
+            &rle8(&[4, 7, 0, 0, 4, 9, 0, 0, 0, 1]),
+            true,
+            "pin: bmp RLE EOL after last row",
+        );
+        add(
+            27,
+            &bmp_rle(8, 4, 1, &[0, 3, 1, 2, 3, 0, 1, 4, 0, 1], 10),
+            true,
+            "pin: bmp RLE8 absolute",
+        );
+        add(
+            27,
+            &rle8(&[0, 2, 1, 1, 3, 5, 0, 1]),
+            true,
+            "pin: bmp RLE8 delta",
+        );
+        add(
+            27,
+            &bmp_rle(4, 4, 1, &[4, 0x12, 0, 1], 4),
+            true,
+            "pin: bmp RLE4 run",
+        );
+        add(
+            27,
+            &bmp_rle(4, 5, 1, &[0, 5, 0x12, 0x34, 0x50, 0, 0, 1], 8),
+            true,
+            "pin: bmp RLE4 absolute padded",
+        );
+        add(
+            27,
+            &bmp_rle(8, 4, 2, &[4, 7, 0, 1], 0),
+            true,
+            "pin: bmp RLE early end, image size zero",
+        );
+        for (value, label) in [
+            (rle8(&[4, 7, 0, 0, 4, 9]), "bmp RLE no end marker"),
+            (rle8(&[4, 7, 0]), "bmp RLE truncated pair"),
+            (rle8(&[5, 7, 0, 1]), "bmp RLE run past width"),
+            (rle8(&[3, 7, 2, 7, 0, 1]), "bmp RLE second run past width"),
+            (
+                bmp_rle(8, 4, 1, &[0, 5, 1, 2, 3, 4, 5, 0, 0, 1], 10),
+                "bmp RLE absolute past width",
+            ),
+            (
+                bmp_rle(8, 4, 1, &[0, 3, 1, 2], 4),
+                "bmp RLE absolute data truncated",
+            ),
+            (rle8(&[0, 2, 5, 0, 0, 1]), "bmp RLE delta past width"),
+            (rle8(&[0, 2, 0, 3, 0, 1]), "bmp RLE delta past height"),
+            (rle8(&[0, 2, 1]), "bmp RLE delta truncated"),
+            (
+                rle8(&[4, 7, 0, 0, 4, 9, 0, 0, 0, 0, 0, 1]),
+                "bmp RLE rows past height",
+            ),
+            (
+                rle8(&[4, 7, 0, 0, 4, 9, 0, 1, 0, 0]),
+                "bmp RLE bytes after end marker",
+            ),
+            (
+                bmp_rle(8, 4, 2, &[4, 7, 0, 1], 99),
+                "bmp RLE image size not stream",
+            ),
+            (
+                bmp_rle(8, 4, -2, &[4, 7, 0, 0, 4, 9, 0, 1], 8),
+                "bmp RLE top-down",
+            ),
+            (rle8(&[]), "bmp RLE empty stream"),
+            (rle8(&[0, 1]), "pin: bmp RLE end only"),
+        ] {
+            let want = label.starts_with("pin:");
+            add(27, &value, want, label);
+        }
+        // JPEG segments.
+        let seg = |marker: u8, payload: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            s.extend_from_slice(payload);
+            s
+        };
+        let sof = |marker: u8, precision: u8, w: u16, h: u16, comps: &[(u8, u8, u8)]| {
+            let mut p = vec![precision];
+            p.extend_from_slice(&h.to_be_bytes());
+            p.extend_from_slice(&w.to_be_bytes());
+            p.push(comps.len() as u8);
+            for (id, sampling, quant) in comps {
+                p.extend_from_slice(&[*id, *sampling, *quant]);
+            }
+            seg(marker, &p)
+        };
+        let sos = |comps: &[(u8, u8)]| {
+            let mut p = vec![comps.len() as u8];
+            for (id, tables) in comps {
+                p.extend_from_slice(&[*id, *tables]);
+            }
+            p.extend_from_slice(&[0, 63, 0]);
+            seg(0xDA, &p)
+        };
+        let dqt = seg(0xDB, &[&[0u8][..], &[0u8; 64][..]].concat());
+        let dht = {
+            let mut p = vec![0u8, 1];
+            p.extend_from_slice(&[0; 15]);
+            p.push(0);
+            seg(0xC4, &p)
+        };
+        let scan: &[u8] = &[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56];
+        let jpeg = |parts: &[&[u8]]| {
+            let mut v = vec![0xFF, 0xD8];
+            for part in parts {
+                v.extend_from_slice(part);
+            }
+            v.extend_from_slice(&[0xFF, 0xD9]);
+            v
+        };
+        let app0 = seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        let sof0 = sof(0xC0, 8, 1, 1, &[(1, 0x11, 0)]);
+        let sos1 = sos(&[(1, 0x00)]);
+        add(
+            13,
+            &jpeg(&[&app0, &dqt, &sof0, &dht, &sos1, scan]),
+            true,
+            "pin: jpeg whole segments and scan",
+        );
+        add(
+            13,
+            &jpeg(&[
+                &sof(0xC2, 8, 8, 8, &[(1, 0x22, 0), (2, 0x11, 1), (3, 0x11, 1)]),
+                &sos(&[(1, 0x00)]),
+                scan,
+                &sos(&[(2, 0x11), (3, 0x11)]),
+                scan,
+            ]),
+            true,
+            "pin: jpeg progressive two scans",
+        );
+        let mut trailing = jpeg(&[&sof0, &sos1, scan]);
+        trailing.push(0);
+        for (value, label) in [
+            (jpeg(&[]), "jpeg SOI EOI only"),
+            (
+                vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9],
+                "jpeg APP0 no length",
+            ),
+            (
+                jpeg(&[&[0xFF, 0xE0, 0, 100, 1, 2], &sof0, &sos1, scan]),
+                "jpeg segment length past value",
+            ),
+            (
+                jpeg(&[&[0xFF, 0xE0, 0, 1], &sof0, &sos1, scan]),
+                "jpeg segment length 1",
+            ),
+            (jpeg(&[&sos1, scan]), "jpeg SOS before SOF"),
+            (
+                jpeg(&[&sof(0xC0, 8, 1, 0, &[(1, 0x11, 0)]), &sos1, scan]),
+                "jpeg SOF height zero",
+            ),
+            (
+                jpeg(&[&sof(0xC0, 9, 1, 1, &[(1, 0x11, 0)]), &sos1, scan]),
+                "jpeg SOF precision 9",
+            ),
+            (
+                jpeg(&[&sof(0xC0, 8, 1, 1, &[]), &sos1, scan]),
+                "jpeg SOF no components",
+            ),
+            (
+                jpeg(&[&sof(0xC0, 8, 1, 1, &[(1, 0x51, 0)]), &sos1, scan]),
+                "jpeg SOF sampling factor 5",
+            ),
+            (jpeg(&[&sof0, &sof0, &sos1, scan]), "jpeg duplicate SOF"),
+            (
+                jpeg(&[&sof0, &sos(&[(2, 0x00)]), scan]),
+                "jpeg SOS component not in SOF",
+            ),
+            (
+                jpeg(&[&seg(0xDB, &[0, 1, 2, 3]), &sof0, &sos1, scan]),
+                "jpeg DQT size not table",
+            ),
+            (
+                jpeg(&[&seg(0xC4, &[0, 2, 0, 0]), &sof0, &sos1, scan]),
+                "jpeg DHT counts past segment",
+            ),
+            (
+                jpeg(&[&[0xFF, 0x00], &sof0, &sos1, scan]),
+                "jpeg stuffed FF outside scan",
+            ),
+            (
+                jpeg(&[&[0xFF, 0xD0], &sof0, &sos1, scan]),
+                "jpeg restart marker outside scan",
+            ),
+            (jpeg(&[&sof0]), "jpeg SOF no scan"),
+            (trailing, "jpeg trailing byte after EOI"),
+            (
+                {
+                    let mut v = jpeg(&[&sof0, &sos1, scan]);
+                    v.truncate(v.len() - 2);
+                    v
+                },
+                "jpeg scan no EOI",
+            ),
+        ] {
+            add(13, &value, false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ilst png/bmp/jpeg cases wrong: {bad:?}");
     }
 }
