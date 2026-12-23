@@ -2878,7 +2878,10 @@ mod tests {
         jpeg.extend_from_slice(&((2 + 6 + t.len()) as u16).to_be_bytes());
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(&t);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         jpeg
     }
 
@@ -3253,7 +3256,10 @@ mod tests {
         .concat();
         jpeg.extend(((payload.len() + 2) as u16).to_be_bytes());
         jpeg.extend(&payload);
-        jpeg.extend([0xFF, 0xD9]);
+        jpeg.extend([
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         std::fs::write(dir.join("harbour.jpg"), &jpeg).unwrap();
 
         let gallery = Gallery::new(

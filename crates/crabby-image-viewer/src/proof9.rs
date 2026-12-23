@@ -693,11 +693,11 @@ mod tests {
 
     fn iim_city() -> Vec<u8> {
         // 0x1C record 2 dataset 90 (city) "Secretville",
-        // dataset 5 (headline) "Headline".
+        // dataset 105 (headline) "Headline".
         let mut out = vec![0x1C, 2, 90];
         out.extend_from_slice(&11u16.to_be_bytes());
         out.extend_from_slice(b"Secretville");
-        out.extend_from_slice(&[0x1C, 2, 5]);
+        out.extend_from_slice(&[0x1C, 2, 105]);
         out.extend_from_slice(&8u16.to_be_bytes());
         out.extend_from_slice(b"Headline");
         out

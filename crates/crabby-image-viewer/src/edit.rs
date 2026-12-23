@@ -781,6 +781,9 @@ impl EditHistory {
                 || EditStack::render_equivalent(next, self.current))
         {
             self.current = next;
+            // Panel state changed: the redo future no
+            // longer describes a reachable state.
+            self.future.clear();
             return false;
         }
         self.past.push((

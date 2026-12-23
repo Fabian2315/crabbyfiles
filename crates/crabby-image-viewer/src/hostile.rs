@@ -516,7 +516,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
     let mut coding_seen = false;
     let mut seen_jfif = false;
     let mut adobe_transform: Option<u8> = None;
-    let mut icc_chunks: Vec<(u8, u8, usize)> = Vec::new();
+    let mut icc_chunks: Vec<(u8, u8, std::ops::Range<usize>)> = Vec::new();
     let mut referenced_dqt: HashSet<u8> = HashSet::new();
     let mut referenced_dht: HashSet<u8> = HashSet::new();
     let mut referenced_dac: HashSet<u8> = HashSet::new();
@@ -1150,7 +1150,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             "ICC APP2 segment too short for sequence fields",
                         );
                     } else {
-                        icc_chunks.push((body[12], body[13], body.len() - 14));
+                        icc_chunks.push((body[12], body[13], payload.start + 14..payload.end));
                     }
                     report.info("jpeg-icc-present", "ICC APP2 segment present");
                 }
@@ -1221,6 +1221,12 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                 }
             }
             0xFE => report.info("jpeg-comment-present", "COM segment present"),
+            0x02..=0xBF | 0xDF | 0xF0..=0xFD => {
+                report.error(
+                    "jpeg-reserved-marker",
+                    format!("reserved marker FF{marker:02X} is not image data"),
+                );
+            }
             _ => {}
         }
         if !matches!(marker, 0xE0..=0xEF | 0xFE) {
@@ -1388,8 +1394,18 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
         let total = icc_chunks[0].1;
         let ok = total >= 1
             && icc_chunks.len() == total as usize
-            && icc_chunks.iter().all(|c| c.1 == total && c.2 > 0)
-            && (1..=total).all(|seq| icc_chunks.iter().filter(|c| c.0 == seq).count() == 1);
+            && icc_chunks.iter().all(|c| c.1 == total && !c.2.is_empty())
+            && (1..=total).all(|seq| icc_chunks.iter().filter(|c| c.0 == seq).count() == 1)
+            && {
+                // Assembled payload must be an exact profile,
+                // not arbitrary bytes under an ICC label.
+                let mut assembled = Vec::new();
+                for seq in 1..=total {
+                    let range = &icc_chunks.iter().find(|c| c.0 == seq).unwrap().2;
+                    assembled.extend_from_slice(&data[range.clone()]);
+                }
+                crate::metadata::profile_exact(&assembled)
+            };
         if !ok {
             report.error(
                 "jpeg-bad-icc-sequence",
@@ -2376,14 +2392,14 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     // Palette indices past PLTE: bounded inflate + unfilter
     // of the IDAT stream (the TIFF audit's pixel budget;
     // past it the audit is explicitly incomplete).
-    if color_type == 3 && seen_plte && plte_entries > 0 && !idat_ranges.is_empty() {
+    if !idat_ranges.is_empty() && (color_type != 3 || (seen_plte && plte_entries > 0)) {
         if let Some((w, h)) = ihdr_dims {
             const MAX_AUDIT_PIXELS: u64 = 16_777_216;
             if w as u64 * h as u64 > MAX_AUDIT_PIXELS {
                 report.error(
                     "png-audit-pixel-budget",
                     format!(
-                        "palette image {w}x{h} exceeds the {MAX_AUDIT_PIXELS}-pixel audit budget (incomplete audit)"
+                        "image {w}x{h} exceeds the {MAX_AUDIT_PIXELS}-pixel audit budget (incomplete audit)"
                     ),
                 );
             } else if let Some(expected) =
@@ -2395,14 +2411,30 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 }
                 match crate::metadata::inflate_zlib_exact(&stream, expected + 1) {
                     Some(raw) if raw.len() == expected => {
-                        if !crate::metadata::png_palette_indices_ok(
-                            &raw,
-                            w,
-                            h,
-                            bit_depth,
-                            interlace,
-                            plte_entries,
-                        ) {
+                        // Filter bytes must be 0..=4 per row.
+                        let mut off = 0usize;
+                        for row_len in
+                            crate::metadata::png_row_lens(w, h, bit_depth, color_type, interlace)
+                        {
+                            if raw.get(off).is_none_or(|&f| f > 4) {
+                                report.error(
+                                    "png-bad-filter-byte",
+                                    "IDAT row filter byte is not 0..=4",
+                                );
+                                break;
+                            }
+                            off += row_len; // row_len includes filter byte
+                        }
+                        if color_type == 3
+                            && !crate::metadata::png_palette_indices_ok(
+                                &raw,
+                                w,
+                                h,
+                                bit_depth,
+                                interlace,
+                                plte_entries,
+                            )
+                        {
                             report.error(
                                 "png-palette-index-out-of-range",
                                 format!("pixel index past the {plte_entries}-entry PLTE palette"),
@@ -2513,6 +2545,7 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
     let mut seen_anmf = false;
     let mut metadata_after_anmf = false;
     let mut frame_alpha = false;
+    let mut still_alpha = false;
     while pos + 8 <= data.len() {
         let kind: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
         let len = le_u32(data, pos + 4).unwrap_or(0) as usize;
@@ -2536,6 +2569,7 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
             );
         }
         if &kind == b"ALPH" {
+            still_alpha = true;
             if !webp_alph_ok(body) {
                 report.error(
                     "webp-bad-alph",
@@ -2594,6 +2628,12 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                 );
             }
             seen_image = true;
+            if &kind == b"VP8L"
+                && body.len() >= 5
+                && (u32::from_le_bytes(body[1..5].try_into().unwrap()) >> 28) & 1 != 0
+            {
+                still_alpha = true;
+            }
             match webp_image_dims(&kind, body) {
                 None => report.error(
                     "webp-bad-image-header",
@@ -2863,16 +2903,16 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
         report.error("webp-no-image-chunk", "no VP8/VP8L/ANMF image data");
     }
     if let Some(flags) = vp8x_flags {
-        if flags & 0x10 != 0 && !have.contains(b"ALPH") && !have.contains(b"VP8L") && !frame_alpha {
+        if flags & 0x10 != 0 && !still_alpha && !frame_alpha {
             report.error(
                 "webp-alpha-flag-without-alpha",
-                "VP8X claims alpha but there is no ALPH chunk or VP8L bitstream",
+                "VP8X claims alpha but no ALPH chunk, VP8L alpha bit, or frame alpha",
             );
         }
-        if flags & 0x10 == 0 && frame_alpha {
+        if flags & 0x10 == 0 && (frame_alpha || still_alpha) {
             report.error(
                 "webp-frame-alpha-without-flag",
-                "ANMF frame carries alpha but the VP8X alpha flag is clear",
+                "image carries alpha but the VP8X alpha flag is clear",
             );
         }
         // VP8X flags: ICC 0x20, alpha 0x10, EXIF 0x08,
@@ -3028,6 +3068,12 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
     check_pixel_claim(&mut report, "GIF logical screen", w, h);
     let packed = data[10];
     let has_gct = packed & 0x80 != 0;
+    if packed & 0x07 != 0 && !has_gct {
+        report.error(
+            "gif-gct-size-without-gct",
+            "global colour table size bits set with no global colour table",
+        );
+    }
     if packed & 0x08 != 0 && !has_gct {
         report.error(
             "gif-sort-without-gct",
@@ -3232,6 +3278,11 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
                             }
                             if gce_packed & 1 != 0 {
                                 pending_trans_index = data.get(pos + 6).map(|&b| b as usize);
+                            } else if data.get(pos + 6).is_some_and(|&b| b != 0) {
+                                report.error(
+                                    "gif-gce-index-without-flag",
+                                    "transparent index byte set with transparency flag clear",
+                                );
                             }
                             if data.get(pos + 7) != Some(&0) {
                                 report.error(
@@ -3279,6 +3330,12 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
                     report.error(
                         "gif-no-colour-table",
                         "image has neither a global nor a local colour table",
+                    );
+                }
+                if ipacked & 0x07 != 0 && ipacked & 0x80 == 0 {
+                    report.error(
+                        "gif-lct-size-without-lct",
+                        "local colour table size bits set with no local colour table",
                     );
                 }
                 if ipacked & 0x20 != 0 && ipacked & 0x80 == 0 {
@@ -3499,7 +3556,15 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
     // biClrImportant cannot exceed the palette; ppm
     // fields are unsigned quantities in signed clothing.
     let clr_important = le_u32(data, 50).unwrap_or(0) as u64;
-    let palette_cap = if bpp <= 8 { 1u64 << bpp } else { 0 };
+    let palette_cap = if bpp <= 8 {
+        if colors_used == 0 {
+            1u64 << bpp
+        } else {
+            colors_used.min(1u64 << bpp)
+        }
+    } else {
+        0
+    };
     if clr_important > palette_cap {
         report.error(
             "bmp-clr-important-out-of-range",
@@ -3526,6 +3591,24 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
                 "bmp-masks-under-bi-rgb",
                 "bitfield masks present under BI_RGB compression",
             );
+        }
+    }
+    if matches!(dib_size, 108 | 124) {
+        // V4/V5 masks under BI_RGB and negative gamma.
+        if [40usize, 44, 48, 52]
+            .iter()
+            .any(|&at| le_u32(data, 14 + at).unwrap_or(0) != 0)
+        {
+            report.error(
+                "bmp-masks-under-bi-rgb",
+                "V4/V5 bitfield masks present under BI_RGB compression",
+            );
+        }
+        for at in [96usize, 100, 104] {
+            if (le_u32(data, 14 + at).unwrap_or(0) as i32) < 0 {
+                report.error("bmp-negative-gamma", "V4/V5 gamma value is negative");
+                break;
+            }
         }
     }
     if dib_size == 108 {
@@ -3636,6 +3719,26 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
                         report.error(
                             "bmp-row-padding-nonzero",
                             "pixel row padding bytes are not zero",
+                        );
+                    }
+                }
+            }
+            // Sub-byte row tail bits are padding, zero.
+            if range_within(pixel_offset, need, data.len() as u64) {
+                let stride = checked_stride(width as u64, bpp as u64, 4).unwrap_or(0);
+                let bits = width as u64 * bpp as u64;
+                if bits % 8 != 0 {
+                    let row_bytes = bits.div_ceil(8);
+                    let mask = ((1u16 << (8 - (bits % 8))) - 1) as u8;
+                    let rows = height.unsigned_abs() as u64;
+                    let bad = (0..rows).any(|row| {
+                        data.get((pixel_offset + row * stride + row_bytes - 1) as usize)
+                            .is_some_and(|&b| b & mask != 0)
+                    });
+                    if bad {
+                        report.error(
+                            "bmp-padding-bits-nonzero",
+                            "sub-byte pixel row padding bits are not zero",
                         );
                     }
                 }
@@ -3910,6 +4013,20 @@ impl TiffAudit<'_> {
             };
             let total = unit.saturating_mul(n);
             let value_field = e + if self.big { 12 } else { 8 };
+            if n == 0 {
+                report.error("tiff-zero-count-tag", format!("tag {tag} has count zero"));
+            }
+            if total <= inline_cap
+                && self
+                    .data
+                    .get(value_field + total as usize..value_field + inline_cap as usize)
+                    .is_some_and(|pad| pad.iter().any(|&b| b != 0))
+            {
+                report.error(
+                    "tiff-inline-padding-nonzero",
+                    format!("tag {tag} inline value-field padding is not zero"),
+                );
+            }
             // Pointer tags: Exif/GPS/Interop a single offset,
             // SubIFDs an offset array, typed LONG or IFD (13)
             // in classic TIFF and additionally LONG8/IFD8
@@ -4114,6 +4231,12 @@ impl TiffAudit<'_> {
                 }
                 306 | 36867 | 36868 => {
                     // DateTime forms: "YYYY:MM:DD HH:MM:SS\0".
+                    if typ != 2 {
+                        report.error(
+                            "tiff-bad-datetime",
+                            format!("tag {tag} DateTime is type {typ}, not ASCII"),
+                        );
+                    }
                     if typ == 2 {
                         let total = unit.saturating_mul(n);
                         let bytes: Option<&[u8]> = if total <= inline_cap {
@@ -4834,6 +4957,18 @@ pub fn audit_iptc_stream(data: &[u8]) -> AuditReport {
             }
         }
         // Envelope record version and unknown records.
+        if record == 1 && dataset == 90 && value != b"\x1b%G" {
+            report.error(
+                "iptc-non-utf8-charset",
+                "coded character set is not UTF-8 (ESC % G)",
+            );
+        }
+        if record == 2 && std::str::from_utf8(value).is_err() {
+            report.error(
+                "iptc-non-utf8-text",
+                format!("dataset 2:{dataset} is not UTF-8 text"),
+            );
+        }
         if record == 1 && dataset == 0 && value != [0, 2] {
             report.error(
                 "iptc-bad-envelope-version",
@@ -6344,7 +6479,7 @@ pub fn seed_xmp_packet() -> String {
 pub fn seed_iptc_stream() -> Vec<u8> {
     let mut out = Vec::new();
     for (dataset, text) in [
-        (5u8, "Harbour at dusk"),
+        (105u8, "Harbour at dusk"),
         (25, "harbour"),
         (25, "dusk"),
         (55, "20261219"),

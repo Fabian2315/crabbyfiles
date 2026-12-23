@@ -507,7 +507,10 @@ mod tests {
         jpeg.extend(b"ICC_PROFILE\0");
         jpeg.extend([1, 1]);
         jpeg.extend_from_slice(&profile);
-        jpeg.extend([0xFF, 0xD9]);
+        jpeg.extend([
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         jpeg
     }
 

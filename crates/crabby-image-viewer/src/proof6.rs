@@ -380,7 +380,10 @@ mod tests {
         payload.extend_from_slice(profile);
         let mut out = vec![0xFF, 0xD8];
         out.extend(jpeg_segment(0xE2, &payload));
-        out.extend_from_slice(&[0xFF, 0xD9]);
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+            0x11, 0xFF, 0xD9,
+        ]);
         out
     }
 
@@ -759,7 +762,7 @@ mod tests {
             out.extend_from_slice(text.as_bytes());
             out
         };
-        let mut iptc = iim(5, "Headline");
+        let mut iptc = iim(105, "Headline");
         iptc.extend(iim(90, "Paris"));
         iptc.extend(iim(101, "France"));
         let mut irb = b"8BIM".to_vec();

@@ -90,7 +90,7 @@ impl Filter {
                 },
             },
             Filter::Sharpen { amount, sigma } => {
-                if amount.is_nan() || amount <= 0.0 {
+                if amount.is_nan() || amount <= 0.0 || (!sigma.is_nan() && sigma <= 0.0) {
                     Filter::None
                 } else {
                     Filter::Sharpen {
@@ -118,7 +118,9 @@ impl Filter {
         // identity, so it is not an applied step.
         match self {
             Filter::None => true,
-            Filter::Sharpen { amount, .. } => amount.is_nan() || *amount <= 0.0,
+            Filter::Sharpen { amount, sigma } => {
+                amount.is_nan() || *amount <= 0.0 || (!sigma.is_nan() && *sigma <= 0.0)
+            }
             Filter::GaussianBlur { sigma } => !sigma.is_nan() && *sigma <= 0.0,
             Filter::Pixelate { block } => *block <= 1,
             Filter::Posterize { levels } => *levels >= 256,

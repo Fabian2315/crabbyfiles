@@ -785,7 +785,7 @@ mod tests {
 
     fn iptc_irb(header: &[u8], headline: &str, city: Option<&str>) -> Vec<u8> {
         let mut iim = Vec::new();
-        iim.extend([0x1C, 0x02, 0x05, 0, headline.len() as u8]);
+        iim.extend([0x1C, 0x02, 105, 0, headline.len() as u8]);
         iim.extend(headline.as_bytes());
         if let Some(city) = city {
             iim.extend([0x1C, 0x02, 0x5A, 0, city.len() as u8]);
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn iptc_record_version_validated() {
-        let headline = [0x1C, 0x02, 0x05, 0, 4, b'R', b'e', b'a', b'l'];
+        let headline = [0x1C, 0x02, 105, 0, 4, b'R', b'e', b'a', b'l'];
         // Version 99.
         let mut iim = vec![0x1C, 0x02, 0x00, 0, 2, 0, 99];
         iim.extend(headline);

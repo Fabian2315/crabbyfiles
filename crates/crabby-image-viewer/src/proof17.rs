@@ -1241,18 +1241,18 @@ mod tests {
         // Extended length form for a value that fits the
         // short form, or with leading zero length bytes,
         // is non-canonical framing readers split on.
-        let mut stream = vec![0x1C, 2, 5, 0x80, 0x01, 5];
+        let mut stream = vec![0x1C, 2, 105, 0x80, 0x01, 5];
         stream.extend(b"Hello");
         assert_eq!(crate::metadata::parse_iim(&stream).headline, None);
         assert!(
             crate::hostile::audit_iptc_stream(&stream).has_errors(),
             "extended length for 5 bytes"
         );
-        let mut stream = vec![0x1C, 2, 5, 0x80, 0x03, 0, 0, 5];
+        let mut stream = vec![0x1C, 2, 105, 0x80, 0x03, 0, 0, 5];
         stream.extend(b"Hello");
         assert_eq!(crate::metadata::parse_iim(&stream).headline, None);
         // Guard: plain short form.
-        let mut stream = vec![0x1C, 2, 5, 0, 5];
+        let mut stream = vec![0x1C, 2, 105, 0, 5];
         stream.extend(b"Hello");
         assert_eq!(
             crate::metadata::parse_iim(&stream).headline.as_deref(),
@@ -1271,7 +1271,7 @@ mod tests {
             stream.extend([0x1C, 2, 25, 0, kw.len() as u8]);
             stream.extend(kw.as_bytes());
         }
-        stream.extend([0x1C, 2, 5, 0, 5]);
+        stream.extend([0x1C, 2, 105, 0, 5]);
         stream.extend(b"Hello");
         let meta = crate::metadata::parse_iim(&stream);
         assert!(
