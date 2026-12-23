@@ -35,6 +35,10 @@ pub const MAX_ROWS: usize = 200_000;
 pub const MAX_CELLS: usize = 8_000_000;
 /// Max anchors remapped in one plan.
 pub const MAX_ANCHORS: usize = 4096;
+/// Max planned output rows. Input caps alone allowed
+/// 200k rows x 40 cells to rewrap at 1 column into 8M
+/// planned rows (proof 12); excess is truncated+reported.
+pub const MAX_PLANNED_ROWS: usize = 1_000_000;
 /// Grid dimension ceiling.
 pub const MAX_DIM: usize = 1024;
 
@@ -216,7 +220,20 @@ pub fn plan_reflow(
     let mut line_row_ranges: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
     for (line_idx, line) in lines.iter().enumerate() {
         let range_start = rows.len();
-        let wrapped = hard_wrap(&line.text, new_cols, amb);
+        if rows.len() >= MAX_PLANNED_ROWS {
+            truncated = true;
+            dropped_rows = dropped_rows.saturating_add(line.row_offsets.len());
+            line_row_ranges.push((range_start, range_start));
+            continue;
+        }
+        let budget = MAX_PLANNED_ROWS - rows.len();
+        let mut wrapped = hard_wrap_capped(&line.text, new_cols, amb, budget + 1);
+        let line_truncated = wrapped.len() > budget;
+        if line_truncated {
+            truncated = true;
+            dropped_rows = dropped_rows.saturating_add(1);
+            wrapped.truncate(budget);
+        }
         let mut offset = 0usize;
         let count = wrapped.len();
         // Constituent-row pointer: planned offsets increase
@@ -238,7 +255,7 @@ pub fn plan_reflow(
                 .unwrap_or(line.first_old_row);
             rows.push(PlannedRow {
                 text,
-                soft_wrap: i + 1 < count,
+                soft_wrap: i + 1 < count || line_truncated,
                 logical_line: line_idx,
                 logical_offset: offset,
                 old_row,
@@ -277,7 +294,10 @@ pub fn plan_reflow(
         // Last planned row of that line starting at or before offset.
         let idx = slice.partition_point(|r| r.logical_offset <= offset);
         if idx == 0 {
-            return Anchor { row: start, col: 0 };
+            return Anchor {
+                row: start.min(rows.len().saturating_sub(1)),
+                col: 0,
+            };
         }
         let r = &slice[idx - 1];
         Anchor {
@@ -322,18 +342,28 @@ pub fn plan_reflow(
 /// A wide cluster that would straddle moves to the next row.
 /// Always returns at least one row (possibly empty).
 pub fn hard_wrap(text: &str, cols: usize, amb: Ambiguous) -> Vec<String> {
+    hard_wrap_capped(text, cols, amb, MAX_CELLS)
+}
+
+fn hard_wrap_capped(text: &str, cols: usize, amb: Ambiguous, max_rows: usize) -> Vec<String> {
     let cols = cols.max(1);
     if text.is_empty() {
         return vec![String::new()];
     }
     let cluster_list: Vec<&str> = clusters(text).iter().map(|&(s, e)| &text[s..e]).collect();
     let mut rows = Vec::new();
+    // Caller checks len > budget; never materialise more
+    // than max_rows+1 rows however long the line is.
+    let row_cap = max_rows.saturating_add(1);
     let mut current = String::new();
     let mut used = 0usize;
     for cluster in cluster_list {
         let w = cluster_width(cluster, amb);
         if w > 0 && used + w > cols {
             rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
             used = 0;
         }
         current.push_str(cluster);
@@ -345,6 +375,9 @@ pub fn hard_wrap(text: &str, cols: usize, amb: Ambiguous) -> Vec<String> {
             // previous base, handled because clusters() already
             // grouped them.
             rows.push(std::mem::take(&mut current));
+            if rows.len() >= row_cap {
+                return rows;
+            }
             used = 0;
         }
     }

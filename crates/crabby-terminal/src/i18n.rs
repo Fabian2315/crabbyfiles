@@ -34,11 +34,25 @@ impl Locale {
     /// back to English. Regional forms (`fr_FR.UTF-8`) reduce
     /// to the primary subtag and are accepted.
     pub fn try_from_tag(tag: &str) -> Option<Locale> {
-        let primary = tag
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Strict form: primary subtag plus well-formed
+        // regional/encoding/modifier subtags. Empty or
+        // garbage subtags (`fr-`, `fr--evil`, `fr-!`) refuse
+        // instead of reducing to French.
+        if tag.is_empty() || tag.len() > 35 {
+            return None;
+        }
+        let mut parts = tag.split(['-', '_', '.', '@']);
+        let primary_raw = parts.next().unwrap_or("");
+        if primary_raw.len() != 2 || !primary_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        for part in parts {
+            if part.is_empty() || part.len() > 8 || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+        }
+        let primary = primary_raw.to_ascii_lowercase();
         match primary.as_str() {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),

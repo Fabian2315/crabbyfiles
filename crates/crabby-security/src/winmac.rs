@@ -54,13 +54,41 @@ fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
     found
 }
 
+/// Tool output past this bound is unread evidence, not absent
+/// evidence: parsers must refuse (Unknown) rather than judge a
+/// truncated prefix as the complete output (proof87).
+const MAX_TOOL_TEXT: usize = 1024 * 1024;
+
+fn oversized_unknown(id: &'static str, cat: Category, title: &str, evidence: &str) -> Check {
+    Check::new(
+        id,
+        cat,
+        title.to_string(),
+        Status::Unknown,
+        "The tool output exceeds the bounded parse limit, so the state past the cap is not verified.",
+        evidence.to_string(),
+        None,
+    )
+}
+
 fn bounded(text: &str) -> &str {
     // Parsers are pure but must not scan unbounded hostile text.
-    let mut end = text.len().min(1024 * 1024);
+    let mut end = text.len().min(MAX_TOOL_TEXT);
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
     &text[..end]
+}
+
+/// Exact state line (trimmed, lowercased, optional trailing
+/// period): a qualified or quoted mention ("Note: FileVault is
+/// On. (example)", "assessments enabled: no") contains the good
+/// substring without being the tool's state claim.
+fn exact_state_line(text: &str, phrase: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().trim_end_matches('.').trim();
+        line.eq_ignore_ascii_case(phrase)
+    })
 }
 
 fn truthy(v: Option<&str>) -> Option<bool> {
@@ -73,9 +101,19 @@ fn truthy(v: Option<&str>) -> Option<bool> {
 
 /// `netsh advfirewall show allprofiles` -> firewall check.
 pub fn check_from_netsh_profiles(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            "netsh advfirewall show allprofiles",
+        );
+    }
     let text = bounded(text);
     let mut states: Vec<(String, Option<bool>)> = Vec::new();
-    let mut conflict = false;
+    // Evidence past the parse caps is unread, not absent: a
+    // profile/state beyond them must bar Protected.
+    let mut conflict = text.lines().count() > 1000;
     for line in text.lines().take(1000) {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
@@ -176,11 +214,27 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
 /// PowerShell `Get-MpComputerStatus | Format-List ...` -> malware check.
 /// This reports Defender's own state; it never claims "clean".
 pub fn check_from_defender_status(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT || text.lines().count() > 10_000 {
+        return oversized_unknown(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            "powershell Get-MpComputerStatus",
+        );
+    }
     let fields = kv_fields(text);
     let av = truthy(field(&fields, "AntivirusEnabled"));
     let rt = truthy(field(&fields, "RealTimeProtectionEnabled"));
     let service = truthy(field(&fields, "AMServiceEnabled"));
-    let sig_age = field(&fields, "AntivirusSignatureAge").and_then(|v| v.parse::<u64>().ok());
+    // Canonical decimal only: "+0"/"0001"/"1.0" is not
+    // Format-List output and must not verify as fresh.
+    let sig_age = field(&fields, "AntivirusSignatureAge").and_then(|v| {
+        (!v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && (v.len() == 1 || !v.starts_with('0')))
+        .then(|| v.parse::<u64>().ok())
+        .flatten()
+    });
     let sig_updated_raw = field(&fields, "AntivirusSignatureLastUpdated").unwrap_or("");
     let sig_updated = crate::sanitize_display(sig_updated_raw, 64);
     if av.is_none() && rt.is_none() && service.is_none() {
@@ -257,10 +311,52 @@ pub fn check_from_defender_status(text: &str) -> Check {
 
 /// `manage-bde -status` (all volumes or one) -> disk-encryption check.
 pub fn check_from_bitlocker_status(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            "manage-bde -status",
+        );
+    }
     let lower = bounded(text).to_ascii_lowercase();
     // Multi-volume output: one decrypted/protection-off volume
     // must not be masked by another volume that is encrypted.
-    if lower.contains("fully decrypted") || lower.contains("protection off") {
+    // Negated/unknown states contain the good substrings
+    // ("Not Fully Encrypted", "Protection Unknown"): they are
+    // findings, never Protected evidence.
+    // Canonical percentage only: "NaN%"/"inf%"/"100.1%"/a missing
+    // '%' are incoherent evidence (NaN comparisons are all false,
+    // so a naive `< 100.0` check blessed it as complete).
+    let pct_partial = lower.match_indices("percentage encrypted:").any(|(i, _)| {
+        let rest = lower[i + "percentage encrypted:".len()..].trim_start();
+        let Some((token, _)) = rest.split_once('%') else {
+            return true;
+        };
+        let token = token.trim();
+        let canonical = {
+            let (int, frac) = match token.split_once('.') {
+                Some((int, frac)) => (int, Some(frac)),
+                None => (token, None),
+            };
+            !int.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && (int.len() == 1 || !int.starts_with('0'))
+                && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        };
+        !canonical
+            || token
+                .parse::<f64>()
+                .is_ok_and(|v| !v.is_finite() || !(0.0..=100.0).contains(&v) || v < 100.0)
+            || token.parse::<f64>().is_err()
+    });
+    if lower.contains("fully decrypted")
+        || lower.contains("protection off")
+        || lower.contains("not fully encrypted")
+        || lower.contains("protection unknown")
+        || lower.contains("conversion status: unknown")
+        || lower.contains("encryption method: none")
+    {
         return Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -271,7 +367,8 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Some("Turn on BitLocker for the system drive and back up the recovery key.".into()),
         );
     }
-    if lower.contains("encryption in progress")
+    if pct_partial
+        || lower.contains("encryption in progress")
         || lower.contains("used space only")
         || lower.contains("partially encrypted")
     {
@@ -285,7 +382,12 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Some("Let encryption finish, then confirm protection is on.".into()),
         );
     }
-    if lower.contains("fully encrypted") && lower.contains("protection on") {
+    // Every encrypted volume needs its own Protection On: a
+    // second volume with no protection line is unverified.
+    if lower.contains("fully encrypted")
+        && lower.contains("protection on")
+        && lower.matches("fully encrypted").count() == lower.matches("protection on").count()
+    {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -325,20 +427,59 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
 /// Accepts ISO dates anywhere in the text (ConvertTo-Json emits
 /// "\/Date(...)\/" on old PowerShell and ISO strings on new).
 pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
-    // Bind dates to InstalledOn fields: any ISO date elsewhere
-    // in tool output (names, descriptions) is not install time.
-    let owned: String = bounded(text)
-        .lines()
-        .filter(|l| l.to_ascii_lowercase().contains("installedon"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = owned.as_str();
-    let bytes = text.as_bytes();
-    let mut best: Option<i64> = None;
-    if bytes.len() < 10 {
+    if text.len() > MAX_TOOL_TEXT {
         return None;
     }
-    for i in 0..=bytes.len() - 10 {
+    // Bind each date to an InstalledOn *value*: the date must
+    // follow the key through only a `:`/`=` separator run (JSON
+    // `"InstalledOn":"..."`, Format-List `InstalledOn : ...`).
+    // A date elsewhere on the line, or after a bare mention of
+    // the word in a description, is not install time.
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut best: Option<i64> = None;
+    for (key_at, _) in lower.match_indices("installedon") {
+        let mut i = key_at + "installedon".len();
+        let mut saw_separator = false;
+        while i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b':' | b'=' | b' ' | b'\t') {
+            if matches!(bytes[i], b':' | b'=') {
+                saw_separator = true;
+            }
+            i += 1;
+        }
+        if !saw_separator {
+            // Bare form ("InstalledOn 2026-12-01", the shape
+            // older fixtures/tool output use) counts only at
+            // line start: a bare mention inside a description
+            // string is not a field. The date may follow other
+            // text on that line, but not cross into the next.
+            let line_start = lower[..key_at].rfind('\n').map_or(0, |n| n + 1);
+            if !lower[line_start..key_at].trim().is_empty() {
+                continue;
+            }
+            let line_end = lower[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            let mut found = None;
+            let mut j = i;
+            while j + 10 <= line_end {
+                let w = &bytes[j..j + 10];
+                if w[4] == b'-'
+                    && w[7] == b'-'
+                    && w[..4].iter().all(|c| c.is_ascii_digit())
+                    && (j == 0 || !bytes[j - 1].is_ascii_digit())
+                {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            match found {
+                Some(j) => i = j,
+                None => continue,
+            }
+        }
+        if i + 10 > bytes.len() {
+            continue;
+        }
         let b = &bytes[i..i + 10];
         if b[4] != b'-'
             || b[7] != b'-'
@@ -346,6 +487,9 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
             || !b[5..7].iter().all(|c| c.is_ascii_digit())
             || !b[8..10].iter().all(|c| c.is_ascii_digit())
         {
+            continue;
+        }
+        if i + 10 < bytes.len() && bytes[i + 10].is_ascii_digit() {
             continue;
         }
         let num = |s: &[u8]| s.iter().fold(0i64, |a, c| a * 10 + i64::from(c - b'0'));
@@ -392,6 +536,14 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "updates",
+            Category::Updates,
+            "System updates (Windows Update)",
+            "powershell Get-HotFix",
+        );
+    }
     match latest_hotfix_epoch(text) {
         Some(epoch) if epoch > now_unix as i64 + 86_400 => Check::new(
             "updates",
@@ -440,19 +592,59 @@ pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
 
 /// `socketfilterfw --getglobalstate` -> firewall check.
 pub fn check_from_socketfilterfw(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "firewall",
+            Category::Firewall,
+            "Firewall (macOS Application Firewall)",
+            "socketfilterfw --getglobalstate",
+        );
+    }
     let lower = bounded(text).to_ascii_lowercase();
-    // Exact state values: "State = 10" is not "State = 1".
-    let state_value = lower.lines().find_map(|line| {
-        let (_, v) = line.split_once("state =")?;
-        let digits: String = v
-            .trim()
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        digits.parse::<i64>().ok()
+    // Exact state values: "State = 10" is not "State = 1", and
+    // "State = 1junk" / "01" / "2.0" are malformed evidence,
+    // not state 1/2. Duplicate State lines are ambiguous.
+    let mut state_values: Vec<i64> = Vec::new();
+    let mut malformed_state = false;
+    for line in lower.lines() {
+        let Some((_, v)) = line.split_once("state =") else {
+            continue;
+        };
+        let v = v.trim();
+        let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let rest = &v[digits.len()..];
+        let canonical = !digits.is_empty()
+            && (digits.len() == 1 || !digits.starts_with('0'))
+            && (rest.is_empty() || rest.starts_with([' ', '\t', ')']));
+        match canonical.then(|| digits.parse::<i64>().ok()).flatten() {
+            Some(n) => state_values.push(n),
+            None => malformed_state = true,
+        }
+    }
+    if state_values.len() > 1 {
+        malformed_state = true;
+    }
+    let state_value = if malformed_state {
+        None
+    } else {
+        state_values.first().copied()
+    };
+    // Phrase evidence must be the canonical sentence, not a
+    // qualified substring ("Firewall is enabled: false").
+    let phrase_on = lower.lines().any(|line| {
+        let line = line.trim();
+        line == "firewall is enabled."
+            || line == "firewall is enabled"
+            || line.starts_with("firewall is enabled. (")
     });
-    let on = matches!(state_value, Some(1 | 2)) || lower.contains("firewall is enabled");
-    let off = state_value == Some(0) || lower.contains("firewall is disabled");
+    let phrase_off = lower.lines().any(|line| {
+        let line = line.trim();
+        line == "firewall is disabled."
+            || line == "firewall is disabled"
+            || line.starts_with("firewall is disabled. (")
+    });
+    let on = !malformed_state && (matches!(state_value, Some(1 | 2)) || phrase_on);
+    let off = !malformed_state && (state_value == Some(0) || phrase_off);
     if on && !off {
         Check::new(
             "firewall",
@@ -492,8 +684,24 @@ pub fn check_from_socketfilterfw(text: &str) -> Check {
 
 /// `fdesetup status` -> disk-encryption check.
 pub fn check_from_fdesetup(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            "fdesetup status",
+        );
+    }
     let lower = bounded(text).to_ascii_lowercase();
-    if lower.contains("filevault is on") && !lower.contains("filevault is off") {
+    // Encryption still running/deferred is not a protected disk
+    // even when the headline says On.
+    let incomplete = ["in progress", "deferred", "paused", "not yet encrypted"]
+        .iter()
+        .any(|phrase| lower.contains(phrase));
+    if exact_state_line(&lower, "filevault is on")
+        && !exact_state_line(&lower, "filevault is off")
+        && !incomplete
+    {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -503,7 +711,9 @@ pub fn check_from_fdesetup(text: &str) -> Check {
             "fdesetup status: FileVault is On",
             None,
         )
-    } else if lower.contains("filevault is off") && !lower.contains("filevault is on") {
+    } else if exact_state_line(&lower, "filevault is off")
+        && !exact_state_line(&lower, "filevault is on")
+    {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -528,6 +738,14 @@ pub fn check_from_fdesetup(text: &str) -> Check {
 
 /// `csrutil status` -> SIP check (Account category: system integrity).
 pub fn check_from_csrutil(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            "csrutil status",
+        );
+    }
     let lower = bounded(text).to_ascii_lowercase();
     if lower.contains("custom configuration") {
         return Check::new(
@@ -543,8 +761,7 @@ pub fn check_from_csrutil(text: &str) -> Check {
             ),
         );
     }
-    if lower.contains("system integrity protection status: enabled")
-        && !lower.contains("status: disabled")
+    if exact_state_line(&lower, "system integrity protection status: enabled")
         && !lower.contains("disabled")
     {
         Check::new(
@@ -581,8 +798,18 @@ pub fn check_from_csrutil(text: &str) -> Check {
 
 /// `spctl --status` -> Gatekeeper check (AppPermissions category).
 pub fn check_from_spctl(text: &str) -> Check {
+    if text.len() > MAX_TOOL_TEXT {
+        return oversized_unknown(
+            "gatekeeper",
+            Category::AppPermissions,
+            "Gatekeeper",
+            "spctl --status",
+        );
+    }
     let lower = bounded(text).to_ascii_lowercase();
-    if lower.contains("assessments enabled") && !lower.contains("assessments disabled") {
+    if exact_state_line(&lower, "assessments enabled")
+        && !exact_state_line(&lower, "assessments disabled")
+    {
         Check::new(
             "gatekeeper",
             Category::AppPermissions,
@@ -592,7 +819,9 @@ pub fn check_from_spctl(text: &str) -> Check {
             "spctl --status: assessments enabled",
             None,
         )
-    } else if lower.contains("assessments disabled") && !lower.contains("assessments enabled") {
+    } else if exact_state_line(&lower, "assessments disabled")
+        && !exact_state_line(&lower, "assessments enabled")
+    {
         Check::new(
             "gatekeeper",
             Category::AppPermissions,
@@ -619,6 +848,14 @@ pub fn check_from_spctl(text: &str) -> Check {
 /// trailing MM/DD/YYYY column. Automatic-check preference is reported
 /// separately by the caller when known.
 pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
+    if text.len() > MAX_TOOL_TEXT || text.lines().count() > 10_000 {
+        return oversized_unknown(
+            "updates",
+            Category::Updates,
+            "System updates (macOS)",
+            "softwareupdate --history",
+        );
+    }
     let mut latest: Option<i64> = None;
     for token in bounded(text)
         .lines()
@@ -626,7 +863,14 @@ pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
         .filter_map(|line| line.split_whitespace().last())
     {
         let parts: Vec<&str> = token.split('/').collect();
-        if parts.len() == 3 {
+        // Canonical MM/DD/YYYY digits only: signed or
+        // zero-padded-to-three fields are not tool output.
+        let canonical = parts.len() == 3
+            && (1..=2).contains(&parts[0].len())
+            && (1..=2).contains(&parts[1].len())
+            && parts[2].len() == 4
+            && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+        if canonical {
             if let (Ok(m), Ok(d), Ok(y)) = (
                 parts[0].parse::<u32>(),
                 parts[1].parse::<u32>(),
@@ -1048,5 +1292,187 @@ mod hostile_tests {
             .status,
             Status::Attention
         );
+    }
+
+    #[test]
+    fn proof58_bitlocker_negated_unknown_partial_not_protected() {
+        for text in [
+            "Conversion Status: Not Fully Encrypted\nProtection Status: Protection On\n",
+            "Volume C: Fully Encrypted Protection On\nVolume D: Fully Encrypted Protection Unknown\n",
+            "Conversion Status: Fully Encrypted\nPercentage Encrypted: 50.0%\nProtection Status: Protection On\n",
+        ] {
+            assert_ne!(check_from_bitlocker_status(text).status, Status::Protected, "{text}");
+        }
+    }
+    #[test]
+    fn proof58_socketfilterfw_malformed_state_token_not_protected() {
+        for text in ["State = 1junk", "State = 01", "State = 2.0"] {
+            assert_ne!(
+                check_from_socketfilterfw(text).status,
+                Status::Protected,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            check_from_socketfilterfw("Firewall is enabled. (State = 1)").status,
+            Status::Protected
+        );
+    }
+    #[test]
+    fn proof58_hotfix_date_digit_boundaries() {
+        assert!(latest_hotfix_epoch("InstalledOn 12026-12-01").is_none());
+        assert!(latest_hotfix_epoch("InstalledOn 2026-12-011").is_none());
+        assert!(latest_hotfix_epoch("InstalledOn 2026-12-01T00:00:00").is_some());
+    }
+    #[test]
+    fn proof58_softwareupdate_noncanonical_date_not_protected() {
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        for token in ["+12/+01/+2026", "012/001/02026", "12/01/2026"] {
+            let status =
+                check_from_softwareupdate_history(&format!("Update 1.0 {token}"), now).status;
+            if token == "12/01/2026" {
+                assert_eq!(status, Status::Protected);
+            } else {
+                assert_ne!(status, Status::Protected, "{token}");
+            }
+        }
+    }
+    #[test]
+    fn proof58_netsh_beyond_line_cap_not_protected() {
+        let mut text = "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n".to_string();
+        for _ in 0..1000 {
+            text.push_str("filler\n");
+        }
+        text.push_str("Public Profile Settings:\nState OFF\n");
+        assert_ne!(check_from_netsh_profiles(&text).status, Status::Protected);
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    fn oversized(good: &str, bad_tail: &str) -> String {
+        let mut text = good.to_string();
+        text.push('\n');
+        text.push_str(&"x".repeat(1024 * 1024));
+        text.push('\n');
+        text.push_str(bad_tail);
+        text
+    }
+
+    #[test]
+    fn proof87_oversized_tool_output_not_protected() {
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        let cases: Vec<Status> = vec![
+            check_from_netsh_profiles(&oversized(
+                "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n",
+                "Public Profile Settings:\nState OFF\n",
+            ))
+            .status,
+            check_from_defender_status(&oversized(
+                "AMServiceEnabled : True\nAntivirusEnabled : True\nRealTimeProtectionEnabled : True\nAntivirusSignatureAge : 1\n",
+                "AntivirusEnabled : False\n",
+            ))
+            .status,
+            check_from_bitlocker_status(&oversized(
+                "Conversion Status: Fully Encrypted\nPercentage Encrypted: 100.0%\nProtection Status: Protection On\n",
+                "Volume D: Fully Decrypted Protection Off\n",
+            ))
+            .status,
+            check_from_socketfilterfw(&oversized(
+                "Firewall is enabled. (State = 1)",
+                "Firewall is disabled. (State = 0)",
+            ))
+            .status,
+            check_from_fdesetup(&oversized("FileVault is On.", "FileVault is Off.")).status,
+            check_from_csrutil(&oversized(
+                "System Integrity Protection status: enabled.",
+                "System Integrity Protection status: disabled.",
+            ))
+            .status,
+            check_from_spctl(&oversized("assessments enabled", "assessments disabled")).status,
+            check_from_hotfix(
+                &oversized(
+                    "[{\"InstalledOn\":\"2026-12-01T00:00:00\"}]",
+                    "[{\"InstalledOn\":\"2027-06-01T00:00:00\"}]",
+                ),
+                now,
+            )
+            .status,
+            check_from_softwareupdate_history(
+                &oversized("Update 1.0 12/01/2026", "Update 2.0 06/01/2027"),
+                now,
+            )
+            .status,
+        ];
+        for status in cases {
+            assert_ne!(status, Status::Protected);
+        }
+    }
+
+    #[test]
+    fn proof87_defender_beyond_line_cap_and_noncanonical_age() {
+        let mut text = "AMServiceEnabled : True\nAntivirusEnabled : True\nRealTimeProtectionEnabled : True\nAntivirusSignatureAge : 1\n".to_string();
+        for _ in 0..10_001 {
+            text.push_str("Filler : x\n");
+        }
+        text.push_str("AntivirusEnabled : False\n");
+        assert_ne!(check_from_defender_status(&text).status, Status::Protected);
+        for age in ["+0", "0001", "1.0"] {
+            let text = format!(
+                "AMServiceEnabled : True\nAntivirusEnabled : True\nRealTimeProtectionEnabled : True\nAntivirusSignatureAge : {age}\n"
+            );
+            assert_ne!(
+                check_from_defender_status(&text).status,
+                Status::Protected,
+                "{age}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof87_bitlocker_incoherent_percentage_not_protected() {
+        for pct in ["NaN%", "inf%", "100.1%", "100.0", "-0.0%", "0100.0%"] {
+            let text = format!(
+                "Conversion Status: Fully Encrypted\nPercentage Encrypted: {pct}\nProtection Status: Protection On\n"
+            );
+            assert_ne!(
+                check_from_bitlocker_status(&text).status,
+                Status::Protected,
+                "{pct}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof87_mac_qualified_or_quoted_state_not_protected() {
+        assert_ne!(
+            check_from_fdesetup("Note: FileVault is On. (example only)").status,
+            Status::Protected
+        );
+        assert_ne!(
+            check_from_fdesetup("FileVault is On, but encryption is deferred.").status,
+            Status::Protected
+        );
+        assert_ne!(
+            check_from_spctl("assessments enabled: no").status,
+            Status::Protected
+        );
+        assert_ne!(
+            check_from_csrutil("Note: System Integrity Protection status: enabled.").status,
+            Status::Protected
+        );
+        assert_ne!(
+            check_from_socketfilterfw("Firewall is enabled: false").status,
+            Status::Protected
+        );
+    }
+
+    #[test]
+    fn proof87_hotfix_date_bound_to_installedon_value() {
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        let text = "[{\"InstalledOn\":\"2020-01-01T00:00:00\",\"Description\":\"InstalledOn 2026-12-01\"}]";
+        assert_ne!(check_from_hotfix(text, now).status, Status::Protected);
     }
 }

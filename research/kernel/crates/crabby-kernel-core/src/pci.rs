@@ -22,8 +22,10 @@ impl PciId {
     /// (revision|prog_if|subclass|class).
     pub fn from_config_dwords(d0: u32, d8: u32) -> Option<Self> {
         let vendor = (d0 & 0xFFFF) as u16;
-        if vendor == 0xFFFF || vendor == 0 {
-            return None; // no device present (0 is not a vendor)
+        if vendor == 0xFFFF || vendor == 0 || (d0 >> 16) == 0xFFFF {
+            // No device present (0 is not a vendor; device id
+            // 0xFFFF is the absent-device readback too).
+            return None;
         }
         Some(PciId {
             vendor,
@@ -774,9 +776,13 @@ fn scan_bus<C: ConfigSpace>(
                 let primary = (w & 0xFF) as u8;
                 let secondary = ((w >> 8) & 0xFF) as u8;
                 let subordinate = ((w >> 16) & 0xFF) as u8;
+                // Secondary must lie inside the parent window:
+                // above this bus (descendant buses are numbered
+                // past their ancestors; a secondary at or below
+                // the primary claims buses no bridge here
+                // routes to) and subordinate within the limit.
                 let ok = primary == bus
-                    && secondary != 0
-                    && secondary != bus
+                    && secondary > bus
                     && secondary <= subordinate
                     && subordinate <= subordinate_limit;
                 (secondary, subordinate, ok)
@@ -1199,10 +1205,18 @@ pub fn decode_virtio_cap(dwords: &[u32]) -> Option<VirtioCap> {
     if cfg_type != virtio_cfg::ISR && dwords[2] % 4 != 0 {
         return None;
     }
+    // Notify (multiplier dword) and pci-cfg (cap_data) caps
+    // are 20-byte structures: a 16-byte claim truncates the
+    // tail a consumer reads. Longer claims stay accepted --
+    // cap_len is how a device pads/extends a capability, and
+    // the trailing dwords are simply not this structure's.
+    if matches!(cfg_type, virtio_cfg::NOTIFY | virtio_cfg::PCI) && cap_len < 20 {
+        return None;
+    }
     if cfg_type == virtio_cfg::NOTIFY {
         // Multiplier dword is mandatory and must be non-zero:
         // queue notify offsets are multiplier-scaled.
-        if cap_len < 20 || dwords.len() < 5 || dwords[4] == 0 {
+        if dwords.len() < 5 || dwords[4] == 0 {
             return None;
         }
     }
@@ -1576,11 +1590,22 @@ pub fn decode_msix_entry(dwords: &[u32]) -> Option<MsiXEntry> {
     }
     let address = (dwords[0] as u64) | ((dwords[1] as u64) << 32);
     let masked = dwords[3] & 1 != 0;
-    // An unmasked entry naming address 0 is armed to deliver
-    // nowhere (or wherever address 0 decodes); only a masked
-    // placeholder may carry it.
-    if !masked && address == 0 {
-        return None;
+    // An unmasked entry is armed: it must name the LAPIC MSI
+    // window (0xFEE0_0000, physical destination id in bits
+    // 19:12, redirection-hint/destination-mode clear) with
+    // fixed-delivery data naming a real IRQ vector. Anything
+    // else is a device write to arbitrary memory, a broadcast,
+    // or delivery through an exception/syscall/reserved
+    // handler. Only a masked placeholder may carry such values.
+    if !masked {
+        let dest = ((address >> 12) & 0xFF) as u8;
+        if address & !0x000F_F000 != 0xFEE0_0000
+            || dest == 0xFF
+            || dwords[2] & !0xFF != 0
+            || crate::apic::is_reserved_vector(dwords[2] as u8)
+        {
+            return None;
+        }
     }
     Some(MsiXEntry {
         address,
@@ -1594,7 +1619,8 @@ pub fn decode_msix_entry(dwords: &[u32]) -> Option<MsiXEntry> {
 /// destination mode clear (fixed physical delivery). Ids above
 /// 255 need x2APIC interrupt remapping, not truncation.
 pub fn msi_message_address(dest_apic_id: u32) -> Option<u32> {
-    if dest_apic_id > 0xFF {
+    // 0xFF is the broadcast/reserved xAPIC id, not a LAPIC.
+    if dest_apic_id >= 0xFF {
         return None;
     }
     Some(0xFEE0_0000 | (dest_apic_id << 12))
@@ -1603,7 +1629,7 @@ pub fn msi_message_address(dest_apic_id: u32) -> Option<u32> {
 /// x86 MSI message data: vector in bits 7:0, fixed delivery,
 /// edge-triggered, asserted. Exception vectors are refused.
 pub fn msi_message_data(vector: u8) -> Option<u16> {
-    if vector < 32 {
+    if crate::apic::is_reserved_vector(vector) {
         return None;
     }
     Some(vector as u16)
@@ -2323,6 +2349,24 @@ mod enum_audit_tests {
     }
 
     #[test]
+    fn proof20_bridge_secondary_below_parent_window_dropped() {
+        // Root bridge claims buses 5..=10; the bridge on bus 5
+        // claims secondary 3, below/outside that window. No
+        // bridge routes config cycles to bus 3 from here, so
+        // its endpoint must not be inventoried (and bus 3 must
+        // not be poisoned in `visited`).
+        let mut cfg = Cfg::default();
+        bridge(&mut cfg, 0, 1, 5, 10);
+        bridge(&mut cfg, 5, 1, 3, 4);
+        cfg.add(3, 0, 0, &[(0x00, 0x100E_8086), (0x08, 0x0200_0000)]);
+        let mut out = [PciDevice::EMPTY; 16];
+        let stats = enumerate(&mut cfg, 0, 0, false, &mut out);
+        assert_eq!(stats.buses_scanned, 2, "buses 0 and 5 only");
+        assert!(stats.buses_dropped >= 1);
+        assert!(out[..stats.devices].iter().all(|d| d.address.bus != 3));
+    }
+
+    #[test]
     fn header_anomalies_and_fn0_absent() {
         let mut cfg = Cfg::default();
         // Unknown header type 0x7F, pin 255, cap_ptr in header.
@@ -2818,5 +2862,84 @@ mod proof3_cap_tests {
         d[0x80 / 4] = hdr(cap_id::PCIE, 0, 0);
         let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
         assert!(incomplete, "duplicate PCIe cap");
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn virtio_pci_cfg_cap_needs_its_cap_data_tail() {
+        // The pci-cfg cap is a 20-byte structure (16-byte cap
+        // plus cap_data): a 16-byte claim truncates the tail,
+        // the same truncation the notify multiplier check
+        // already refuses. Longer claims stay accepted.
+        let cap = |cfg_type: u8, cap_len: u8| {
+            let d0 = 0x09u32 | ((cap_len as u32) << 16) | ((cfg_type as u32) << 24);
+            decode_virtio_cap(&[d0, 4, 0, 0x1000, 4, 0, 0, 0])
+        };
+        assert!(cap(virtio_cfg::PCI, 20).is_some());
+        assert!(cap(virtio_cfg::PCI, 24).is_some());
+        assert_eq!(cap(virtio_cfg::PCI, 16), None);
+        assert!(cap(virtio_cfg::COMMON, 16).is_some());
+        assert!(cap(virtio_cfg::NOTIFY, 20).is_some());
+        assert_eq!(cap(virtio_cfg::NOTIFY, 16), None);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_msi_reserved_vectors_and_broadcast_dest_refused() {
+        for v in [0x80u8, 0xFE, 0xFF] {
+            assert_eq!(msi_message_data(v), None, "vector {v:#x}");
+        }
+        assert_eq!(msi_message_data(0x40), Some(0x40));
+        assert_eq!(msi_message_address(0xFF), None);
+        assert_eq!(msi_message_address(3), Some(0xFEE0_3000));
+    }
+
+    #[test]
+    fn proof28_unmasked_msix_entry_must_name_lapic_fixed_delivery() {
+        // Armed entry to a non-LAPIC address: a device write to
+        // arbitrary memory, not an interrupt message.
+        assert_eq!(decode_msix_entry(&[0x1000, 0, 0x40, 0]), None);
+        assert_eq!(decode_msix_entry(&[0xFEE0_3000, 1, 0x40, 0]), None);
+        // Broadcast destination, exception/syscall/reserved
+        // vectors, and non-fixed delivery-mode bits.
+        assert_eq!(decode_msix_entry(&[0xFEEF_F000, 0, 0x40, 0]), None);
+        for data in [14u32, 0x80, 0xFE, 0xFF, 0x40 | (1 << 8), 0x40 | (1 << 14)] {
+            assert_eq!(
+                decode_msix_entry(&[0xFEE0_3000, 0, data, 0]),
+                None,
+                "data {data:#x}"
+            );
+        }
+        // Reserved address bits (outside the destination id) set.
+        assert_eq!(
+            decode_msix_entry(&[0xFEE0_3000 | (1 << 4), 0, 0x40, 0]),
+            None
+        );
+        assert_eq!(decode_msix_entry(&[0xFEE0_3000 | 0xC, 0, 0x40, 0]), None);
+        let e = decode_msix_entry(&[0xFEE0_3000, 0, 0x40, 0]).unwrap();
+        assert!(!e.masked);
+        // A masked placeholder may still carry anything.
+        assert!(decode_msix_entry(&[0, 0, 0x40, 1]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_absent_device_id_ffff_is_no_device() {
+        // Device id 0xFFFF is the absent-device readback,
+        // like vendor 0xFFFF: a config read returning it is
+        // not a present device to bind a driver to.
+        assert!(PciId::from_config_dwords(0xFFFF_8086, 0x0600_0000).is_none());
+        assert!(PciId::from_config_dwords(0x1234_8086, 0x0600_0000).is_some());
     }
 }

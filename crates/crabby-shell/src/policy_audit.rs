@@ -44,10 +44,10 @@
 //! that. Rotation deliberately discards old entries, so this
 //! is a recent-decisions trace, not a permanent record.
 //! Read-modify-write takes no lock, so concurrent recorders
-//! can lose an entry. Nothing calls this yet: wiring the
-//! agent facade (and other `policy_gate` consumers) to record
-//! through [`agent_access_audited`] / [`record_decision`] is
-//! still owed.
+//! can lose an entry. The session-services loop records
+//! through [`record_decision`]; shell-next15 wired the read
+//! side (Settings audit card, CLI, sensitive agent verb) and
+//! confirmed pruning through `shell_surfaces`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -89,7 +89,7 @@ pub enum AuditVerdict {
 }
 
 impl AuditVerdict {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             AuditVerdict::Allowed => "allowed",
             AuditVerdict::Denied => "denied",
@@ -104,6 +104,10 @@ impl AuditVerdict {
             "unconfigured" => Some(AuditVerdict::Unconfigured),
             _ => None,
         }
+    }
+
+    pub fn from_id(text: &str) -> Option<Self> {
+        Self::parse(text)
     }
 }
 
@@ -128,7 +132,16 @@ pub struct AuditEntry {
 fn validate_field(name: &str, value: &str, max: usize) -> io::Result<()> {
     let ok = !value.is_empty()
         && value.len() <= max
-        && value.chars().all(|c| !c.is_control())
+        && value.chars().all(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        })
         && !value.starts_with(' ')
         && !value.ends_with(' ');
     if ok {
@@ -332,6 +345,27 @@ pub fn read_decisions(roots: &BackendRoots) -> io::Result<Vec<AuditEntry>> {
     load_entries(roots)
 }
 
+/// Keep only the newest `keep` decisions, returning how many
+/// were removed. A corrupt/hostile log refuses and is left
+/// untouched (evidence is never pruned away by guessing);
+/// `keep` past the line cap refuses instead of silently
+/// meaning "keep everything".
+pub fn prune_decisions(roots: &BackendRoots, keep: usize) -> io::Result<usize> {
+    if keep > MAX_LINES {
+        return Err(invalid_input(format!(
+            "invalid prune keep: {keep} (at most {MAX_LINES})"
+        )));
+    }
+    let mut entries = load_entries(roots)?;
+    if entries.len() <= keep {
+        return Ok(0);
+    }
+    let removed = entries.len() - keep;
+    entries.drain(..removed);
+    write_atomic_0600(&audit_file(roots), &serialize(&entries)).map_err(io::Error::other)?;
+    Ok(removed)
+}
+
 /// Decision counts split by verdict.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VerdictCounts {
@@ -343,14 +377,16 @@ pub struct VerdictCounts {
 impl VerdictCounts {
     fn add(&mut self, verdict: AuditVerdict) {
         match verdict {
-            AuditVerdict::Allowed => self.allowed += 1,
-            AuditVerdict::Denied => self.denied += 1,
-            AuditVerdict::Unconfigured => self.unconfigured += 1,
+            AuditVerdict::Allowed => self.allowed = self.allowed.saturating_add(1),
+            AuditVerdict::Denied => self.denied = self.denied.saturating_add(1),
+            AuditVerdict::Unconfigured => self.unconfigured = self.unconfigured.saturating_add(1),
         }
     }
 
     pub fn total(&self) -> usize {
-        self.allowed + self.denied + self.unconfigured
+        self.allowed
+            .saturating_add(self.denied)
+            .saturating_add(self.unconfigured)
     }
 }
 
@@ -400,6 +436,35 @@ pub fn agent_access_audited(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_bidi_actor_and_value_refused() {
+        let r = roots("bidi");
+        for actor in ["agent\u{202e}evil", "agent\u{200b}", "\u{2066}agent"] {
+            assert!(
+                record_decision(&r, 100, "agent.access", &PolicyGate::Denied, actor).is_err(),
+                "{actor:?}"
+            );
+        }
+        assert!(record_decision(
+            &r,
+            100,
+            "agent.access",
+            &PolicyGate::Allowed(Some("confirm\u{202e}".into())),
+            "agent"
+        )
+        .is_err());
+        assert!(!audit_file(&r).exists());
+    }
+
+    #[test]
+    fn proof8_verdict_counts_saturate() {
+        let counts = VerdictCounts {
+            allowed: usize::MAX,
+            denied: 1,
+            unconfigured: 1,
+        };
+        assert_eq!(counts.total(), usize::MAX);
+    }
     use super::*;
 
     fn roots(tag: &str) -> BackendRoots {
