@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: IMAP URLAUTH authorized URLs (2026-12-23)
+- **RFC 4467 URLAUTH** (AI-assisted, Roshan-directed; chief
+  lane 3), previously the named gap under CATENATE: new
+  `crates/crabby-mail/src/imap_urlauth.rs` (strict bounded
+  RFC 5092 IMAP-URL parse/build, `;EXPIRE=`, access
+  identifiers submit+/user+/authuser/anonymous, mechanism
+  validation, token redaction in Debug/logs, truncation-
+  mutation tests) plus capability-gated `ImapClient`
+  methods `gen_urlauth`/`gen_urlauth_one` (batch minting;
+  a returned ticket for a different message/access/expiry/
+  mechanism than requested is a protocol error),
+  `urlfetch` (per-URL NIL honoured, echo verified, 32 MiB
+  cap), `resetkey` (mailbox and all-keys revocation,
+  `[URLMECH]` parsed with mechanism data redacted), and
+  `append_catenate_authorized` (plain/rump CATENATE URL
+  parts are minted, then redeemed in the APPEND -- the
+  forward-without-re-upload path). CATENATE URL validation
+  now parses strictly and accepts full authorized URLs
+  while still refusing passwords and unminted rumps.
+  Agent facade verb `plan_urlauth` (read-gated, stateless,
+  anonymous/no-expiry warnings; bus catalog wiring owed).
+  Honest limits: protocol layer only, no GUI surface, no
+  BURL submission use, no real-server proof yet.
+
 ### Clock: NOAA solar-time verification (2026-12-23)
 
 - Use date-specific solar terms and refine sunrise and sunset at

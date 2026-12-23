@@ -3655,6 +3655,9 @@ impl<T: Transport> ImapClient<T> {
     pub fn supports_status_size(&self) -> bool {
         self.has_cap("STATUS=SIZE")
     }
+    pub fn supports_urlauth(&self) -> bool {
+        self.has_cap("URLAUTH")
+    }
     /// RFC 7889 APPENDLIMIT state from current capabilities.
     pub fn append_limit(&self) -> crate::imap_access::AppendLimit {
         crate::imap_access::parse_append_limit(&self.capabilities)
@@ -3969,6 +3972,261 @@ impl<T: Transport> ImapClient<T> {
         segments.push((pending, None));
         let ok = self.append_segments(segments)?;
         Ok(parse_appenduid(&ok))
+    }
+
+    // -------------------------------------------------- IMAP URLAUTH (RFC 4467)
+    // GENURLAUTH / URLFETCH / RESETKEY. Model in
+    // `crate::imap_urlauth`; every method is capability-gated
+    // by name and validates its inputs locally before anything
+    // is sent. Minted URLs are pawn tickets: they are returned
+    // to the caller and never logged here.
+
+    /// Mint authorized URLs for one or more rumps in a single
+    /// `GENURLAUTH` command (RFC 4467 BASE.6.3.GENURLAUTH).
+    /// Each request is `(rump_url, mechanism)`; the rump must
+    /// carry the owner userid and a `;URLAUTH=<access>` tail.
+    /// The server must return exactly one full authorized URL
+    /// per request, in order, for the same message/access/
+    /// expiry and mechanism -- anything else is a protocol
+    /// error and no ticket is handed back.
+    pub fn gen_urlauth(
+        &mut self,
+        requests: &[(&str, &str)],
+        now_unix: i64,
+    ) -> MailResult<Vec<crate::imap_urlauth::ImapUrl>> {
+        if requests.is_empty() {
+            return invalid("GENURLAUTH needs at least one URL/mechanism pair");
+        }
+        if requests.len() > crate::imap_urlauth::MAX_URLAUTH_BATCH {
+            return invalid(format!(
+                "GENURLAUTH batch of {} exceeds cap {}",
+                requests.len(),
+                crate::imap_urlauth::MAX_URLAUTH_BATCH
+            ));
+        }
+        let mut rumps = Vec::with_capacity(requests.len());
+        let mut mechanisms = Vec::with_capacity(requests.len());
+        let mut cmd = String::from("GENURLAUTH");
+        for (rump, mechanism) in requests {
+            let parsed = crate::imap_urlauth::parse_imap_url(rump)?;
+            crate::imap_urlauth::validate_rump(&parsed, now_unix)?;
+            let mechanism = crate::imap_urlauth::validate_mechanism(mechanism)?;
+            cmd.push(' ');
+            cmd.push_str(&imap_quote(&parsed.to_url())?);
+            cmd.push(' ');
+            cmd.push_str(&mechanism);
+            rumps.push(parsed);
+            mechanisms.push(mechanism);
+        }
+        self.require_access_cap("URLAUTH")?;
+        let lines = self.command(&cmd, None)?;
+        let mut minted: Vec<crate::imap_urlauth::ImapUrl> = Vec::new();
+        for line in &lines {
+            if let Some(urls) =
+                crate::imap_urlauth::parse_genurlauth_line(&line.text, &line.literals)?
+            {
+                minted.extend(urls);
+            }
+        }
+        if minted.len() != rumps.len() {
+            return proto(format!(
+                "GENURLAUTH returned {} URLs for {} requests",
+                minted.len(),
+                rumps.len()
+            ));
+        }
+        for ((rump, mechanism), url) in rumps.iter().zip(&mechanisms).zip(&minted) {
+            crate::imap_urlauth::validate_minted(rump, mechanism, url)?;
+        }
+        Ok(minted)
+    }
+
+    /// Mint one authorized URL (single-pair `GENURLAUTH`).
+    pub fn gen_urlauth_one(
+        &mut self,
+        rump_url: &str,
+        mechanism: &str,
+        now_unix: i64,
+    ) -> MailResult<crate::imap_urlauth::ImapUrl> {
+        Ok(self
+            .gen_urlauth(&[(rump_url, mechanism)], now_unix)?
+            .into_iter()
+            .next()
+            .unwrap())
+    }
+
+    /// Redeem full authorized URLs with `URLFETCH`
+    /// (RFC 4467 BASE.6.3.URLFETCH): the server returns the
+    /// named message/part data, or `NIL` per URL it will not
+    /// honour (invalid, expired, or access-denied -- that is
+    /// a per-URL answer, not a command failure). Results must
+    /// echo the requested URLs in order; data is capped.
+    pub fn urlfetch(
+        &mut self,
+        urls: &[&str],
+        now_unix: i64,
+    ) -> MailResult<Vec<crate::imap_urlauth::UrlFetchResult>> {
+        if urls.is_empty() {
+            return invalid("URLFETCH needs at least one authorized URL");
+        }
+        if urls.len() > crate::imap_urlauth::MAX_URLAUTH_BATCH {
+            return invalid(format!(
+                "URLFETCH batch of {} exceeds cap {}",
+                urls.len(),
+                crate::imap_urlauth::MAX_URLAUTH_BATCH
+            ));
+        }
+        let mut parsed_urls = Vec::with_capacity(urls.len());
+        let mut cmd = String::from("URLFETCH");
+        for url in urls {
+            let parsed = crate::imap_urlauth::parse_imap_url(url)?;
+            crate::imap_urlauth::validate_authorized(&parsed, now_unix)?;
+            cmd.push(' ');
+            cmd.push_str(&imap_quote(&parsed.to_url())?);
+            parsed_urls.push(parsed);
+        }
+        self.require_access_cap("URLAUTH")?;
+        let lines = self.command(&cmd, None)?;
+        let mut results: Vec<crate::imap_urlauth::UrlFetchResult> = Vec::new();
+        for line in &lines {
+            if let Some(batch) =
+                crate::imap_urlauth::parse_urlfetch_line(&line.text, &line.literals)?
+            {
+                results.extend(batch);
+            }
+        }
+        if results.len() != parsed_urls.len() {
+            return proto(format!(
+                "URLFETCH returned {} results for {} URLs",
+                results.len(),
+                parsed_urls.len()
+            ));
+        }
+        for (want, got) in parsed_urls.iter().zip(&results) {
+            // The echo must be the same ticket: same target,
+            // access, mechanism, and token. A server answering
+            // with a different URL's data is a protocol error.
+            if want.to_url().to_ascii_lowercase() != got.url.to_url().to_ascii_lowercase() {
+                return proto("URLFETCH response URL does not echo the requested authorized URL");
+            }
+        }
+        Ok(results)
+    }
+
+    /// Revoke authorized URLs with `RESETKEY` (RFC 4467
+    /// BASE.6.3.RESETKEY). With a mailbox: a fresh mailbox
+    /// access key is generated for it, revoking every URL
+    /// minted under the old key; the `[URLMECH ...]` code
+    /// (returned here, mechanism data redacted in `Debug`)
+    /// names the mechanisms now in force. With no mailbox:
+    /// all of the user's mailbox access keys are removed,
+    /// revoking every authorized URL they minted. This is
+    /// destructive to outstanding tickets by design -- there
+    /// is no undo, only re-minting.
+    pub fn resetkey(
+        &mut self,
+        mailbox: Option<&str>,
+        mechanisms: &[&str],
+    ) -> MailResult<Vec<crate::imap_urlauth::UrlMech>> {
+        let mut cmd = String::from("RESETKEY");
+        match mailbox {
+            Some(mailbox) => {
+                if mailbox.is_empty() {
+                    return invalid("RESETKEY mailbox is empty");
+                }
+                cmd.push(' ');
+                cmd.push_str(&imap_quote(mailbox)?);
+                for mechanism in mechanisms {
+                    cmd.push(' ');
+                    cmd.push_str(&crate::imap_urlauth::validate_mechanism(mechanism)?);
+                }
+            }
+            None => {
+                if !mechanisms.is_empty() {
+                    return invalid("RESETKEY mechanism names require a mailbox argument");
+                }
+            }
+        }
+        self.require_access_cap("URLAUTH")?;
+        let (lines, tagged) = self.command_with_tagged(&cmd, None)?;
+        for line in lines.iter().map(|l| &l.text).chain([&tagged]) {
+            if let Some(mechs) = crate::imap_urlauth::parse_urlmech(line)? {
+                return Ok(mechs);
+            }
+        }
+        // RFC 4467 expects a URLMECH code on the mailbox form;
+        // a server that omits it has still done the reset, so
+        // report the honest empty set instead of failing a
+        // completed revocation.
+        Ok(Vec::new())
+    }
+
+    /// CATENATE with URLAUTH minting: URL parts that are not
+    /// already full authorized URLs are minted first (plain
+    /// `imap://host/...` parts gain `owner` and `access`;
+    /// rump parts keep their own access), then the assembled
+    /// APPEND runs exactly like [`ImapClient::append_catenate`].
+    /// This is the forward-without-re-upload path: the server
+    /// copies the original part under a ticket scoped to
+    /// `access`, optionally expiring at `expire_unix`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_catenate_authorized(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        parts: &[crate::imap_access::CatenatePart],
+        owner: &str,
+        access: &crate::imap_urlauth::UrlAuthAccess,
+        expire_unix: Option<i64>,
+        now_unix: i64,
+    ) -> MailResult<AppendResult> {
+        crate::imap_urlauth::validate_enc_userid(&crate::imap_urlauth::pct_encode_component(
+            owner,
+        ))?;
+        let mut resolved: Vec<crate::imap_access::CatenatePart> = Vec::with_capacity(parts.len());
+        let mut to_mint: Vec<(usize, String)> = Vec::new();
+        for part in parts {
+            match part {
+                crate::imap_access::CatenatePart::Text(_) => resolved.push(part.clone()),
+                crate::imap_access::CatenatePart::Url(url) => {
+                    let mut parsed = crate::imap_urlauth::parse_imap_url(url)?;
+                    if parsed.is_authorized() {
+                        crate::imap_urlauth::validate_authorized(&parsed, now_unix)?;
+                        resolved.push(crate::imap_access::CatenatePart::Url(parsed.to_url()));
+                    } else {
+                        if parsed.uid.is_none() {
+                            return invalid(
+                                "CATENATE URL part names no specific message                                  (;UID= missing); URLAUTH cannot mint it",
+                            );
+                        }
+                        if parsed.owner.is_none() {
+                            parsed.owner = Some(crate::imap_urlauth::pct_encode_component(owner));
+                        }
+                        if parsed.access.is_none() {
+                            parsed.access = Some(access.clone());
+                        }
+                        if parsed.expire_unix.is_none() {
+                            parsed.expire_unix = expire_unix;
+                        }
+                        crate::imap_urlauth::validate_rump(&parsed, now_unix)?;
+                        to_mint.push((resolved.len(), parsed.to_url()));
+                        resolved.push(crate::imap_access::CatenatePart::Url(String::new()));
+                    }
+                }
+            }
+        }
+        if !to_mint.is_empty() {
+            let requests: Vec<(&str, &str)> = to_mint
+                .iter()
+                .map(|(_, rump)| (rump.as_str(), "INTERNAL"))
+                .collect();
+            let minted = self.gen_urlauth(&requests, now_unix)?;
+            for ((index, _), url) in to_mint.iter().zip(minted) {
+                resolved[*index] = crate::imap_access::CatenatePart::Url(url.to_url());
+            }
+        }
+        self.append_catenate(folder, flags, date_unix, &resolved)
     }
 
     /// Append several messages in one command (RFC 3502
@@ -12072,6 +12330,250 @@ mod tests {
             !sent
                 .iter()
                 .any(|l| l.contains("FETCH") || l.contains("STATUS") || l.contains("APPEND")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn imap_urlauth_wire_gen_urlfetch_resetkey_catenate() {
+        // RFC 4467 GENURLAUTH/URLFETCH/RESETKEY over a mock
+        // server, CATENATE minting, mismatched-ticket refusal,
+        // and local refusal when URLAUTH is unadvertised.
+        let caps = "IMAP4rev1 URLAUTH CATENATE";
+        let token = "91354a473744909de610943775f92038";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] mock ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY {caps}] logged in\r\n"));
+                } else if upper.contains(" GENURLAUTH") {
+                    // Mint by appending :internal:<token> to each
+                    // quoted rump; UID 99 gets a mismatched ticket
+                    // (different UID) to prove refusal.
+                    let mut minted = Vec::new();
+                    let mut rest = line.as_str();
+                    while let Some(open) = rest.find('"') {
+                        let (rump, remainder) = parse_quoted(&rest[open..]).unwrap();
+                        let rump = if rump.contains("UID=99") {
+                            rump.replace("UID=99", "UID=100")
+                        } else {
+                            rump
+                        };
+                        minted.push(format!("\"{rump}:internal:{token}\""));
+                        rest = remainder;
+                    }
+                    send(w, &format!("* GENURLAUTH {}\r\n", minted.join(" ")));
+                    send(w, &format!("{tag} OK GENURLAUTH completed\r\n"));
+                } else if upper.contains(" URLFETCH") {
+                    // Echo the first URL with a literal, NIL the rest.
+                    let open = line.find('"').unwrap();
+                    let (url, remainder) = parse_quoted(&line[open..]).unwrap();
+                    let mut reply = format!("* URLFETCH \"{url}\" {{4}}\r\npart");
+                    let mut rest = remainder;
+                    while let Some(open) = rest.find('"') {
+                        let (url, remainder) = parse_quoted(&rest[open..]).unwrap();
+                        reply.push_str(&format!(" \"{url}\" NIL"));
+                        rest = remainder;
+                    }
+                    reply.push_str("\r\n");
+                    send(w, &reply);
+                    send(w, &format!("{tag} OK URLFETCH completed\r\n"));
+                } else if upper.contains(" RESETKEY") {
+                    if upper.contains("INBOX") {
+                        send(w, &format!("{tag} OK [URLMECH INTERNAL] key reset\r\n"));
+                    } else {
+                        send(w, &format!("{tag} OK all keys removed\r\n"));
+                    }
+                } else if upper.contains(" APPEND") {
+                    let mut current = line.clone();
+                    loop {
+                        let Some(open) = current.rfind('{') else {
+                            break;
+                        };
+                        if !current.ends_with('}') {
+                            break;
+                        }
+                        let inner = &current[open + 1..current.len() - 1];
+                        let n: usize = inner.trim_end_matches('+').parse().unwrap();
+                        if !inner.ends_with('+') {
+                            send(w, "+ ready for literal\r\n");
+                        }
+                        let mut body = vec![0u8; n];
+                        r.read_exact(&mut body).unwrap();
+                        current = recv(r, t);
+                    }
+                    send(w, &format!("{tag} OK [APPENDUID 777 61] catenated\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("joe@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(client.supports_urlauth());
+        let now = 1_700_000_000i64;
+
+        // Batch mint, order preserved.
+        let minted = client
+            .gen_urlauth(
+                &[
+                    (
+                        "imap://joe@example.com/INBOX/;UID=20/;SECTION=1.2;URLAUTH=submit+fred",
+                        "INTERNAL",
+                    ),
+                    (
+                        "imap://joe@example.com/INBOX/;UID=21;URLAUTH=authuser",
+                        "internal",
+                    ),
+                ],
+                now,
+            )
+            .unwrap();
+        assert_eq!(minted.len(), 2);
+        assert!(minted.iter().all(|u| u.is_authorized()));
+        assert_eq!(minted[0].uid, Some(20));
+
+        // Mismatched ticket (server minted UID=100 for UID=99)
+        // is refused, token not echoed.
+        let err = client
+            .gen_urlauth_one(
+                "imap://joe@example.com/INBOX/;UID=99;URLAUTH=authuser",
+                "INTERNAL",
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MailError::Protocol(_)), "{err}");
+        assert!(!err.to_string().contains(token));
+
+        // Local validation: no owner / no access / already full.
+        for bad in [
+            "imap://example.com/INBOX/;UID=20;URLAUTH=authuser",
+            "imap://joe@example.com/INBOX/;UID=20",
+        ] {
+            assert!(matches!(
+                client.gen_urlauth_one(bad, "INTERNAL", now),
+                Err(MailError::InvalidInput(_))
+            ));
+        }
+
+        // URLFETCH: data for the first, NIL for the second.
+        let urls: Vec<String> = minted.iter().map(|u| u.to_url()).collect();
+        let results = client
+            .urlfetch(&[urls[0].as_str(), urls[1].as_str()], now)
+            .unwrap();
+        assert_eq!(results[0].data.as_deref(), Some(b"part".as_slice()));
+        assert_eq!(results[1].data, None);
+
+        // CATENATE minting: plain URL part gains owner+access,
+        // is minted, then redeemed in the APPEND.
+        let appended = client
+            .append_catenate_authorized(
+                "INBOX",
+                &Flags::default(),
+                None,
+                &[
+                    crate::imap_access::CatenatePart::Text(b"Subject: fwd\r\n\r\n".to_vec()),
+                    crate::imap_access::CatenatePart::Url(
+                        "imap://example.com/INBOX;UID=20/;SECTION=2".into(),
+                    ),
+                ],
+                "joe",
+                &crate::imap_urlauth::UrlAuthAccess::User("joe".into()),
+                None,
+                now,
+            )
+            .unwrap();
+        assert_eq!(appended.uid, Some(61));
+
+        // RESETKEY both forms.
+        let mechs = client.resetkey(Some("INBOX"), &[]).unwrap();
+        assert_eq!(mechs.len(), 1);
+        assert_eq!(mechs[0].name, "INTERNAL");
+        assert!(client.resetkey(None, &[]).unwrap().is_empty());
+        assert!(matches!(
+            client.resetkey(None, &["INTERNAL"]),
+            Err(MailError::InvalidInput(_))
+        ));
+
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(
+            sent.iter().any(|l| l.contains(
+                "GENURLAUTH \"imap://joe@example.com/INBOX/;UID=20/;SECTION=1.2;URLAUTH=submit+fred\" INTERNAL"
+            )),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|l| l.contains(&format!(
+                "URL \"imap://joe@example.com/INBOX/;UID=20/;SECTION=2;URLAUTH=user+joe:internal:{token}\""
+            ))),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|l| l.contains("RESETKEY \"INBOX\"")),
+            "{sent:?}"
+        );
+
+        // Unadvertised: refused locally, nothing but LOGIN/LOGOUT.
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK [CAPABILITY IMAP4rev1] logged in\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unexpected\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("joe@example.com", &Secret::new("fake-password-123"))
+            .unwrap();
+        assert!(matches!(
+            client.gen_urlauth_one(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now,
+            ),
+            Err(MailError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client.resetkey(Some("INBOX"), &[]),
+            Err(MailError::Unsupported(_))
+        ));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(
+            !sent
+                .iter()
+                .any(|l| l.contains("GENURLAUTH") || l.contains("RESETKEY")),
             "{sent:?}"
         );
     }

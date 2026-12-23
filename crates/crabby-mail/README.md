@@ -796,8 +796,28 @@ validated) and STATUS SIZE (RFC 8438) + MAILBOXID via
 name: an unadvertised extension is refused locally with
 `MailError::Unsupported` and nothing is sent. Honest limits:
 protocol layer only -- sync/GUI still use `BODY.PEEK`
-re-fetch and single APPEND, no URLAUTH (RFC 4467) minting,
-no real-server proof yet.
+re-fetch and single APPEND, no real-server proof yet.
+
+## IMAP URLAUTH authorized URLs (2026-12-23)
+
+`src/imap_urlauth.rs`: RFC 4467 URLAUTH over RFC 5092 IMAP
+URLs. Strict bounded parse/build (owner userid required for
+minting, passwords/fragments/unknown parameters refused,
+`;EXPIRE=` RFC 3339, access identifiers
+`submit+`/`user+`/`authuser`/`anonymous`, mechanism tokens,
+>=128-bit hex tokens redacted in `Debug`/logs), a minting
+planner that warns on anonymous access and missing expiry,
+and capability-gated wire methods: batch `gen_urlauth`
+(returned tickets verified against the requested
+message/access/expiry/mechanism), `urlfetch` (per-URL `NIL`
+honoured, echo verified), `resetkey` revocation
+(`[URLMECH]` parsed, mechanism data redacted), and
+`append_catenate_authorized`, which mints plain/rump
+CATENATE URL parts before the APPEND so forwarding copies
+server-side under a scoped ticket. Agent facade verb
+`plan_urlauth` is read-gated and stateless (bus catalog
+wiring owed). Honest limits: protocol layer only, no GUI
+surface, no BURL submission use, no real-server proof yet.
 
 ## IMAP NOTIFY push notifications (2026-12-22)
 `src/imap_notify.rs`: RFC 5465 NOTIFY, previously zero

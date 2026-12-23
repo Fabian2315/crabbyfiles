@@ -678,6 +678,16 @@ app, the testing still owed before the app can be called done.
       advertisement variants, ENABLE refusal behaviour,
       ESEARCH-answer SEARCH under rev2) and the Mail
       real-Windows launch retest.
+- [ ] Mail IMAP URLAUTH owed proof (2026-12-23, chief
+      lane 3): offline mock-server tests cover RFC 4467
+      GENURLAUTH batch minting + mismatched-ticket refusal,
+      URLFETCH data/NIL, RESETKEY both forms + [URLMECH],
+      CATENATE mint-then-redeem, and local refusal when
+      URLAUTH is unadvertised. Still owed real-server proof
+      (Cyrus/Dovecot advertisement, dummy-key OK for invalid
+      userids, EXPIRE enforcement, RESETKEY revocation of a
+      live ticket), GUI surface, and agent bus catalog
+      wiring for `plan_urlauth`.
 
 - [ ] Mail IMAP access extensions owed proof (2026-12-22,
       chief lane 3): offline mock-server tests cover BINARY

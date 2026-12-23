@@ -297,9 +297,21 @@ PREVIEW (RFC 8970), OBJECTID (RFC 8474) and STATUS=SIZE
 bounded parsers, mock-server tests). Still owed/honest:
 sync/GUI wiring (attachment re-fetch still transfer-encoded
 `BODY.PEEK`, filing still single APPEND, no preview/save-date
-in the reading pane), URLAUTH (RFC 4467) authorized-URL
-minting for CATENATE, and real-server proof (Cyrus/Dovecot/
+in the reading pane) and real-server proof (Cyrus/Dovecot/
 Gmail advertisement and refusal variants).
+IMAP URLAUTH notes (2026-12-23): RFC 4467 in
+`src/imap_urlauth.rs` + `ImapClient` methods -- strict
+RFC 5092 URL parse/build, `;EXPIRE=`, access identifiers,
+batch `GENURLAUTH` with minted-ticket verification against
+the request, `URLFETCH` with per-URL NIL, `RESETKEY`
+revocation with `[URLMECH]` parsing, CATENATE minting via
+`append_catenate_authorized`, and a read-gated stateless
+agent `plan_urlauth` verb (bus catalog wiring owed).
+Tokens are pawn tickets: redacted in Debug/logs/audit,
+passwords in URLs refused by name. Still owed/honest:
+no GUI surface, no BURL (SMTP) submission use, and
+real-server proof (Cyrus/Dovecot advertisement, dummy-key
+OK for invalid userids, RESETKEY/URLMECH variants).
 IMAP NOTIFY notes (2026-12-22): RFC 5465 protocol support
 in `src/imap_notify.rs` (event-group subscription model
 with validation/normalisation, `NOTIFY SET [STATUS]` /

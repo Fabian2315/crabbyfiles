@@ -58,6 +58,7 @@ pub mod charset_mb;
 mod charset_mb_tables;
 pub mod imap_access;
 pub mod imap_rev2;
+pub mod imap_urlauth;
 pub use imap_access::{
     parse_append_limit, parse_binary_section, parse_extended_status_line, parse_imap_date_time,
     parse_message_meta, parse_multi_appenduid, preview_param, valid_object_id,
@@ -68,6 +69,9 @@ pub use imap_rev2::{
     capability_offered, parse_message_limits, parse_replace_result, session_profile,
     uid_after_criterion, uid_before_criterion, validate_replace, ImapSessionProfile, LimitKind,
     MessageLimits, ReplaceResult, REV2_IMPLIED_CAPS,
+pub use imap_urlauth::{
+    build_urlauth_rump, parse_imap_url, plan_urlauth, validate_authorized, validate_rump, ImapUrl,
+    UrlAuthAccess, UrlAuthPlan, UrlFetchResult, UrlMech,
 };
 pub mod pop3;
 pub use pop3::{

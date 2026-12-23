@@ -14,10 +14,11 @@
 //!
 //! Honest limits: protocol layer only. Sync/GUI still use
 //! transfer-encoded `BODY.PEEK` re-fetch and single APPEND;
-//! URLAUTH (RFC 4467) authorized-URL minting is not
-//! implemented, so CATENATE URL parts must already be plain
-//! `imap://` URLs the server can resolve; no real-server
-//! proof yet (see `docs/TESTING_BACKLOG.md`).
+//! URLAUTH (RFC 4467) minting lives in `crate::imap_urlauth`
+//! (`GENURLAUTH`/`URLFETCH`/`RESETKEY` on `ImapClient`, and
+//! `append_catenate_authorized` mints URL parts before the
+//! CATENATE); no real-server proof yet (see
+//! `docs/TESTING_BACKLOG.md`).
 
 use crate::protocol::{MailError, MailResult};
 
@@ -102,36 +103,22 @@ pub enum CatenatePart {
 }
 
 /// Validate a CATENATE URL part. Only `imap://` URLs are
-/// accepted (RFC 4469 URL parts are IMAP URLs, RFC 5092);
-/// credentials, fragments, controls and whitespace are refused
-/// by name -- a URL carrying a password must never be written
-/// into a command or a log, and URLAUTH minting is not
-/// implemented here.
+/// accepted (RFC 4469 URL parts are IMAP URLs, RFC 5092),
+/// parsed strictly by `crate::imap_urlauth`: a password in
+/// the authority, fragments, controls, whitespace, unknown
+/// parameters, and malformed URLAUTH tails are refused by
+/// name. The owner userid (`imap://joe@host/...`) is not a
+/// credential, and a full RFC 4467 authorized URL
+/// (`;URLAUTH=<access>:<mechanism>:<token>`) is accepted --
+/// that is the pawn ticket CATENATE is meant to redeem. A
+/// rump (access but no token) is refused here: mint it
+/// first (`append_catenate_authorized` does).
 pub fn validate_catenate_url(url: &str) -> MailResult<()> {
-    if url.len() > 2048 {
-        return invalid("CATENATE URL exceeds 2048 characters");
-    }
-    if url.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return invalid("CATENATE URL contains whitespace or control characters");
-    }
-    let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("imap://") else {
-        return invalid(format!(
-            "CATENATE URL must be an imap:// URL, got {:?}",
-            url.split(':').next().unwrap_or("")
-        ));
-    };
-    if rest.is_empty() {
-        return invalid("CATENATE URL has no host/path");
-    }
-    // Authority ends at the first '/'; userinfo there means
-    // embedded credentials.
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') {
-        return invalid("CATENATE URL must not embed credentials");
-    }
-    if url.contains('#') {
-        return invalid("CATENATE URL must not carry a fragment");
+    let parsed = crate::imap_urlauth::parse_imap_url(url)?;
+    if parsed.is_rump() {
+        return invalid(
+            "CATENATE URL is a URLAUTH rump (access but no token);              mint it with GENURLAUTH before CATENATE",
+        );
     }
     Ok(())
 }

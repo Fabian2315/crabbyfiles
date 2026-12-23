@@ -1880,6 +1880,60 @@ impl AgentApi {
         parsed
     }
 
+    /// URLAUTH (RFC 4467) minting plan: validate a GENURLAUTH
+    /// rump + mechanism and report the access/expiry warnings
+    /// a human should see before a pawn ticket is created.
+    /// Stateless and read-gated; nothing is minted, contacted,
+    /// or stored, and the audit entry carries only the
+    /// redacted rump. Bus catalog wiring is owed outside this
+    /// crate, like the other stateless planners.
+    pub fn plan_urlauth(
+        &mut self,
+        rump_url: &str,
+        mechanism: &str,
+        now: i64,
+    ) -> Result<crate::imap_urlauth::UrlAuthPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_urlauth",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match crate::imap_urlauth::plan_urlauth(rump_url, mechanism, now) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_urlauth",
+                    format!(
+                        "access {} via {}, {} warning(s), rump {}",
+                        plan.access.as_str(),
+                        plan.mechanism,
+                        plan.warnings.len(),
+                        plan.redacted_rump
+                    ),
+                    true,
+                    "read-only plan; nothing minted or contacted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                let e = e.to_string();
+                self.log(
+                    now,
+                    "plan_urlauth",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     // ---------- Leap-26 contacts / delivery / ARC / CardDAV ----------
 
     /// Search the persisted address book. Contact addresses
@@ -4103,6 +4157,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "plan_urlauth",
+                "Plan IMAP URLAUTH (RFC 4467) authorized-URL minting for a rump URL: access/expiry warnings, redacted rump; stateless, nothing minted or contacted",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "list_deferrals",
                 "List snoozed messages and scheduled sends as one ordered queue",
                 p.can_read,
@@ -6086,6 +6147,40 @@ mod tests {
                 "{name} advertised"
             );
         }
+    }
+
+    #[test]
+    fn plan_urlauth_verb_is_read_gated_and_redacted() {
+        let now = 1_700_000_100i64;
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let plan = api
+            .plan_urlauth(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=anonymous",
+                "INTERNAL",
+                now,
+            )
+            .unwrap();
+        assert_eq!(plan.warnings.len(), 2);
+        assert!(api.actions().iter().any(|a| a.name == "plan_urlauth"));
+        assert!(api
+            .plan_urlauth(
+                "imap://example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now
+            )
+            .is_err());
+        let denied_perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let (mut denied, _a, _i) = demo_api(denied_perms);
+        assert!(denied
+            .plan_urlauth(
+                "imap://joe@example.com/INBOX/;UID=20;URLAUTH=authuser",
+                "INTERNAL",
+                now
+            )
+            .is_err());
     }
 
     #[test]
