@@ -341,6 +341,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   verb `mail.plan_imap_session` (stateless, sensitive).
   Honest limits: mock-server tests only, no real-server
   proof yet; real-Windows Mail launch retest still owed.
+### Files: natural file-name sorting verification (#918)
+- Added a deterministic 88-name corpus for path completion that checks
+  exact order, comparator laws, and repeatability with digit runs up to
+  4,097 digits. Added coverage for the Files listing's raw-name tie-break.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
