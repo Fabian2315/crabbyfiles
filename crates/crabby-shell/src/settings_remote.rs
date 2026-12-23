@@ -697,3 +697,19 @@ mod proof18_tests {
         assert!(s.remove_allowed_user("alice").is_ok());
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_remote_duplicate_users_cannot_empty_enabled_desktop() {
+        let mut s = RemoteDesktopSettings::default();
+        s.enabled = true;
+        s.allowed_users = vec!["alice".into(), "alice".into()];
+        assert!(
+            s.remove_allowed_user("alice").is_err(),
+            "enabled desktop emptied"
+        );
+        assert_eq!(s.allowed_users.len(), 2, "state mutated on refusal");
+    }
+}

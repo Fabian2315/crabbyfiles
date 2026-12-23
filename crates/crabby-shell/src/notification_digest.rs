@@ -1343,3 +1343,20 @@ mod proof14_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_digest_junk_prefix_does_not_crowd_out_policy() {
+        let mut text = String::from("crabby-notification-digest\t1\n");
+        for i in 0..400 {
+            text.push_str(&format!("junk{i}\n"));
+        }
+        text.push_str("policy\t1\t1\t0\t50\t10\t30\nschedule\tcustom\t600\t127\t1\n");
+        let p = DigestPolicy::from_text(&text);
+        assert!(p.enabled, "policy crowded out by junk prefix");
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].id, "custom");
+    }
+}

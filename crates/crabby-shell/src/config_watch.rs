@@ -486,3 +486,32 @@ mod proof3_tests {
         unsafe { mkfifo(path, 0o644) }
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_config_same_len_oversized_replacement_recorrupts() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof20-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        let mut w = ConfigWatcher::new(path.clone());
+        let big = (MAX_CONFIG_BYTES as usize) + 10;
+        std::fs::write(&path, vec![b'a'; big]).unwrap();
+        assert!(w.poll(0, false).is_none());
+        assert!(matches!(
+            w.poll(1_000, false),
+            Some(ConfigReload::Corrupt { .. })
+        ));
+        std::fs::write(&path, vec![b'b'; big]).unwrap();
+        assert!(w.poll(2_000, false).is_none());
+        let second = w.poll(3_000, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(second, Some(ConfigReload::Corrupt { .. })),
+            "same-length distinct oversized content never re-reported"
+        );
+    }
+}

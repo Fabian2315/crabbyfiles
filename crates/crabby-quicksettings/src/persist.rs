@@ -1257,3 +1257,16 @@ mod proof15_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_saved_radios_without_airplane_repair_noted() {
+        let (_s, repairs) = deserialize("crabby-quicksettings 1\nsaved-radios on off\n").unwrap();
+        assert!(
+            !repairs.is_empty(),
+            "saved-radios silently dropped, load clean"
+        );
+    }
+}

@@ -701,3 +701,30 @@ mod proof17_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_color_to_text_forged_assignment_cannot_inject_line() {
+        let mut s = ColorSettings::default();
+        s.install(IccProfile {
+            file: "Adobe.icc".into(),
+            description: "d".into(),
+            class: DeviceClass::Display,
+        })
+        .unwrap();
+        s.assignments.push((
+            "Monitor 1".into(),
+            DeviceClass::Display,
+            "missing.icc\ncolor.assign.Monitor 1=display:Adobe.icc".into(),
+        ));
+        assert_eq!(s.effective_profile("Monitor 1", DeviceClass::Display), None);
+        let (back, _) = ColorSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(
+            back.effective_profile("Monitor 1", DeviceClass::Display),
+            None,
+            "round-trip granted injected assignment"
+        );
+    }
+}

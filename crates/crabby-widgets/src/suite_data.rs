@@ -1498,3 +1498,37 @@ mod proof19_tests {
         assert!(parse_notes_store(dup_notebook).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_ics_duplicate_rrule_drops_event() {
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Standup\r\nDTSTART:20261216T140000Z\r\nRRULE:\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let s = parse_calendar_ics(text, 1_797_372_330, -300).unwrap();
+        assert!(
+            s.upcoming.is_empty(),
+            "duplicate RRULE listed as one-off: {:?}",
+            s.upcoming.len()
+        );
+    }
+    #[test]
+    fn proof20_notes_dangling_or_duplicate_aux_refused() {
+        let dangling = "crabby-notes-store\tv1\nnext-id\t2\nnote\t1\t-\t0\t0\t0\t1\t1\t\tTitle\nbody\t999\ttext\n";
+        assert!(
+            parse_notes_store(dangling).is_err(),
+            "dangling body loaded clean"
+        );
+        let dup = "crabby-notes-store\tv1\nnext-id\t2\nnote\t1\t-\t0\t0\t0\t1\t1\t\tTitle\nbody\t1\tfirst\nbody\t1\tsecond\n";
+        assert!(
+            parse_notes_store(dup).is_err(),
+            "duplicate body loaded clean"
+        );
+        let dangling_nb =
+            "crabby-notes-store\tv1\nnext-id\t2\nnote\t1\t999\t0\t0\t0\t1\t1\t\tTitle\n";
+        assert!(
+            parse_notes_store(dangling_nb).is_err(),
+            "dangling notebook loaded clean"
+        );
+    }
+}

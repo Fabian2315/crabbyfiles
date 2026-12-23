@@ -1045,3 +1045,33 @@ mod proof16_tests {
         assert_eq!(skipped, 2, "duplicate prefs not counted");
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    use crate::settings_backends::MockRunner;
+    #[test]
+    fn proof20_env_interpreter_injection_vars_refused() {
+        let mut s = EnvSettings::default();
+        for (name, value) in [
+            ("NODE_OPTIONS", "--require=/tmp/evil.js"),
+            ("PYTHONPATH", "/tmp/evil"),
+            ("RUBYOPT", "-r/tmp/evil"),
+            ("PERL5OPT", "-Mevil"),
+            ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/evil.jar"),
+            ("GIT_SSH_COMMAND", "/tmp/evil"),
+        ] {
+            s.set.user.push(EnvVar {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(
+            out.attempted.is_empty(),
+            "injection vars applied: {:?}",
+            out.attempted
+        );
+        assert!(out.message.contains("NODE_OPTIONS"), "{}", out.message);
+    }
+}

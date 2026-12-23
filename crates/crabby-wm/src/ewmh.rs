@@ -1196,3 +1196,52 @@ mod proof18_tests {
         assert_eq!(names, vec!["one".to_string()], "{names:?}");
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_sync_refused_existing_window_not_retained_focused() {
+        fn win(id: u64) -> EwmhWindow {
+            EwmhWindow {
+                id,
+                title: format!("w{id}"),
+                app: "app".into(),
+                desktop: Some(0),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: true,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: Vec::new(),
+            }
+        }
+        fn snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+            EwmhSnapshot {
+                display: ":0".into(),
+                supported: true,
+                wm_name: None,
+                active_window: Some(0x200),
+                current_desktop: Some(0),
+                desktop_count: 1,
+                desktop_names: vec!["one".into()],
+                workareas: Vec::new(),
+                windows,
+            }
+        }
+        let mut wm = Wm::new();
+        sync_into(&mut wm, &snap(vec![win(0x200)]));
+        assert_eq!(wm.focused, Some(0x200));
+        let mut bad = win(0x200);
+        bad.minimized = true;
+        bad.title = "New".into();
+        sync_into(&mut wm, &snap(vec![bad]));
+        assert!(
+            wm.window(0x200).is_none(),
+            "refused record retained stale window"
+        );
+        assert_ne!(wm.focused, Some(0x200));
+    }
+}

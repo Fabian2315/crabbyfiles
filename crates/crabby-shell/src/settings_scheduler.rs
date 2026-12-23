@@ -1422,3 +1422,42 @@ mod proof18_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_scheduler_record_run_invalid_time_refused() {
+        let mut sched = Scheduler {
+            tasks: vec![Task {
+                id: "job".into(),
+                name: "Job".into(),
+                program: "crabby-backup".into(),
+                args: vec![],
+                trigger: Trigger::Daily { hour: 9, min: 0 },
+                enabled: true,
+                missed: MissedPolicy::RunOnce,
+                last_run: None,
+                last_result: None,
+            }],
+            enabled: true,
+        };
+        let bad = DateTime {
+            year: 2026,
+            month: 12,
+            day: 18,
+            hour: 9,
+            min: 60,
+        };
+        assert!(
+            sched.record_run("job", bad, 0).is_err(),
+            "impossible run time accepted"
+        );
+        let now = DateTime::new(2026, 12, 18, 10, 0).unwrap();
+        assert_eq!(
+            sched.due_tasks(now).len(),
+            1,
+            "invalid last_run suppressed due task"
+        );
+    }
+}

@@ -878,3 +878,25 @@ mod proof19_tests {
         assert_eq!(prefs.keyboard_code.as_deref(), Some("us"));
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_remembered_invisible_suffix_dropped() {
+        for bad in [
+            "alice\u{e0100}",
+            "alice\u{2800}",
+            "alice\u{3164}",
+            "alice\u{1d173}",
+            "alice\u{fffc}",
+        ] {
+            let text = format!("crabby-greeter\t1\nuser\t{bad}\n");
+            assert_eq!(
+                GreeterPrefs::deserialize(&text).last_user,
+                None,
+                "{bad:?} kept"
+            );
+        }
+    }
+}

@@ -942,3 +942,30 @@ mod proof7_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_pin_load_fifo_refuses_promptly() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof20-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("taskbar-pins.txt");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc_mkfifo(c.as_ptr()) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(PinStore::load_from(&fifo).is_empty());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Ok(true), "FIFO pin store hung or loaded junk");
+    }
+    unsafe fn libc_mkfifo(path: *const std::os::raw::c_char) -> i32 {
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
+        }
+        unsafe { mkfifo(path, 0o644) }
+    }
+}

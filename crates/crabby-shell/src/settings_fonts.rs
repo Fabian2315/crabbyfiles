@@ -640,3 +640,17 @@ mod proof16_tests {
         assert!(inv.faces.is_empty());
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_fonts_duplicate_singletons_first_wins_counted() {
+        let (s, skipped) = FontsSettings::from_text_counted(
+            "fonts.show_hidden=false\nfonts.show_hidden=true\nfonts.preview=Safe\nfonts.preview=Pwned\n",
+        ).unwrap();
+        assert!(!s.show_hidden, "duplicate show_hidden last-won");
+        assert_eq!(s.preview_text, "Safe");
+        assert_eq!(skipped, 2, "duplicates not counted");
+    }
+}

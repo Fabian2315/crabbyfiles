@@ -2025,3 +2025,69 @@ mod proof19_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    use crate::model::QuickState;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof20_forged_brightness_plan_refused_not_clamp_verified() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof20-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = dir.join("intel_backlight");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("max_brightness"), "255").unwrap();
+        std::fs::write(device.join("brightness"), "10").unwrap();
+        std::fs::write(device.join("actual_brightness"), "255").unwrap();
+        let state = QuickState::default();
+        let mut p = state.plan(Change::Slider(Slider::Brightness, 50)).unwrap();
+        p.change = Change::Slider(Slider::Brightness, 255);
+        let outcome = execute_plan(&p, &mut OkRunner, &dir, false);
+        let after = std::fs::read_to_string(device.join("brightness")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !matches!(
+                outcome,
+                BackendOutcome::Applied {
+                    verified: Some(true),
+                    ..
+                }
+            ),
+            "forged brightness verified: {outcome:?}"
+        );
+        assert_eq!(after, "10", "forged brightness written");
+    }
+    #[test]
+    fn proof20_pactl_incoherent_raw_percent_db_unverifiable() {
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                "Volume: front-left: 0 / 50% / 0.00 dB"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 50),
+                "pactl",
+                "Volume: front-left: 32768 / 50% / -6.02 dB"
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn proof20_rfkill_leading_zero_index_alias_unverifiable() {
+        let text = "00: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n0: phy1: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n";
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
+            None
+        );
+    }
+}

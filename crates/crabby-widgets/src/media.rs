@@ -2538,3 +2538,25 @@ mod proof19_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_media_artist_junk_does_not_crowd_out_real() {
+        let artist = Value::array(
+            "s",
+            vec![
+                Value::String(String::new()),
+                Value::String("\u{202e}".into()),
+                Value::Int64(1),
+                Value::String("Real Artist".into()),
+            ],
+        );
+        assert_eq!(metadata_artist(&[("xesam:artist", &artist)]), "Real Artist");
+        assert_eq!(
+            sanitize_media_text(&format!("{}Song", " ".repeat(1000)), 200),
+            "Song"
+        );
+    }
+}

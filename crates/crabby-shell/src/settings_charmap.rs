@@ -696,3 +696,18 @@ mod proof16_tests {
         assert_eq!(parse_codepoint("U+2192"), Some('\u{2192}'));
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_charmap_duplicate_keys_first_wins_counted() {
+        let (s, skipped) = CharmapSettings::from_text_counted(
+            "charmap.block=Basic Latin\ncharmap.favorites=U+0041\ncharmap.copy=U+0043\ncharmap.block=Arrows\ncharmap.favorites=U+0042\ncharmap.copy=U+0044\n",
+        ).unwrap();
+        assert_eq!(s.block, "Basic Latin");
+        assert_eq!(s.favorites, vec!['A']);
+        assert_eq!(s.copy_buffer, "C");
+        assert_eq!(skipped, 3, "duplicates not counted");
+    }
+}

@@ -1742,3 +1742,20 @@ mod proof10_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_session_noncanonical_escape_refused() {
+        let mut s = SavedSession::new(1_700_000_000, true);
+        let mut w = SavedWindow::new("editor", 0, RelativeGeo::new(100, 100, 600, 700));
+        w.focus_rank = 0;
+        s.windows = vec![w];
+        let text = s.to_text().replace("window\teditor", "window\t%65ditor");
+        assert!(
+            SavedSession::from_text(&text).is_err(),
+            "noncanonical %65 escape manufactured app identity"
+        );
+    }
+}

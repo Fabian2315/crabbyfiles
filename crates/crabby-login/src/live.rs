@@ -1668,3 +1668,27 @@ mod proof19_tests {
         assert!(env.iter().any(|e| e == "LANG=de_DE.UTF-8"), "{env:?}");
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_exec_field_code_inside_option_name_refused() {
+        assert!(parse_exec_argv("prog --%fforce").is_err());
+        assert!(parse_exec_argv("prog --fo%frce").is_err());
+        assert!(parse_exec_argv("prog --flag=%f").is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn proof20_run_bounded_grandchild_stdout_does_not_hang() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_bounded("/bin/sh", &["-c", "sleep 30 & exit 0"]));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(8));
+        assert!(
+            matches!(got, Ok(Ok((true, _)))),
+            "run_bounded hung: {got:?}"
+        );
+    }
+}

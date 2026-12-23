@@ -3262,3 +3262,45 @@ mod proof19_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_dingbat_digit_code_is_sensitive() {
+        assert!(notification_is_sensitive("Mail", "➊➋➌➍➎➏", "", ""));
+        assert!(notification_is_sensitive("Mail", "⓵⓶⓷⓸⓹⓺", "", ""));
+        assert!(notification_is_sensitive("Mail", "➀➁➂➃➄➅", "", ""));
+    }
+    #[test]
+    fn proof20_battery_zero_minutes_is_unknown() {
+        assert_eq!(
+            BatteryStatus::new(50, BatteryState::Charging, Some(0)).label(),
+            "Battery 50% · charging"
+        );
+        let forged = BatteryStatus {
+            percent: Some(50),
+            state: BatteryState::Discharging,
+            minutes_remaining: Some(0),
+        };
+        assert_eq!(forged.label(), "Battery 50%");
+    }
+    #[test]
+    fn proof20_paused_empty_media_does_not_play() {
+        let mut m = MediaSession {
+            title: "t".into(),
+            artist: String::new(),
+            album: String::new(),
+            state: PlaybackState::Paused,
+            position_secs: 0,
+            duration_secs: 0,
+            volume: None,
+            can_next: false,
+            can_previous: false,
+            can_play_pause: true,
+            can_control: true,
+        };
+        m.toggle();
+        assert_eq!(m.state, PlaybackState::Paused);
+    }
+}

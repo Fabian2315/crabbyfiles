@@ -961,3 +961,26 @@ mod proof7b_tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+    #[test]
+    fn proof20_desktop_rename_repacks_auto_arrange() {
+        let mut l = DesktopLayout::new(2, 2);
+        l.set_mode(ArrangeMode::AutoArrange);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        l.rename("a", "z").unwrap();
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 0, row: 0 }));
+        assert_eq!(l.cell_of("z"), Some(Cell { col: 0, row: 1 }));
+    }
+}

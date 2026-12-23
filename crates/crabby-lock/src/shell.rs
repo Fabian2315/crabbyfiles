@@ -884,3 +884,13 @@ mod proof9_tests {
         assert_eq!(next_focus(&nodes, Some("a"), false).as_deref(), Some("b"));
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_braille_blank_not_clean_label() {
+        assert_eq!(sanitize_display_text("a\u{2800}b", 80), "ab");
+        assert!(!is_clean_label("a\u{2800}b", 80));
+    }
+}

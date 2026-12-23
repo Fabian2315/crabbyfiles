@@ -526,3 +526,26 @@ mod proof3_tests {
         assert!(!w.rearm(IdleAction::SleepRequest, 1_200));
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {
+        EffectiveTimeouts {
+            display_mins,
+            sleep_mins,
+            hibernate_mins,
+        }
+    }
+    #[test]
+    fn proof20_next_deadline_retry_poison_is_due_now() {
+        let mut w = IdleWatcher::new(timeouts(0, 0, 0), 300, true);
+        w.note_activity(0);
+        assert_eq!(w.tick(300), vec![IdleAction::Lock]);
+        assert!(w.rearm(IdleAction::Lock, 10_000_000_000));
+        // tick() treats the far-future retry stamp as poison and
+        // refires; the sleep deadline must agree, not park the
+        // loop for ~317 years so tick is never called again.
+        assert_eq!(w.next_deadline_secs(400), Some(0));
+    }
+}

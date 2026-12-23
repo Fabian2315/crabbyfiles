@@ -2296,3 +2296,26 @@ mod proof17_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[test]
+    fn proof20_tiny_area_max_gap_rects_stay_inside() {
+        let area = Geo::new(0, 0, 10, 10);
+        let inside = |r: Geo| r.x >= 0 && r.y >= 0 && r.right() <= 10 && r.bottom() <= 10;
+        for zone in SnapZone::ALL {
+            assert!(inside(snap_rect(zone, area, 256)), "{zone:?} escaped");
+        }
+        let cfg = LayoutConfig {
+            gap: 256,
+            outer_gap: 256,
+            ..Default::default()
+        };
+        for kind in LayoutKind::ALL {
+            for r in layout_rects(kind, area, 4, &cfg) {
+                assert!(inside(r), "{kind:?} tile {r:?} escaped");
+            }
+        }
+    }
+}

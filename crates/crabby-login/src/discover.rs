@@ -1455,3 +1455,32 @@ mod proof19_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod proof20_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn proof20_tryexec_world_writable_or_wrapper_not_present() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof20-tryexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let planted = dir.join("planted");
+        std::fs::write(&planted, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=/bin/true\nTryExec={}\n",
+            planted.display()
+        );
+        let got = parse_desktop_session("x", &text, SessionKind::Wayland, "/x");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.is_none(), "world-writable TryExec listed session");
+        let text = "[Desktop Entry]\nType=Application\nName=X\nExec=/bin/true\nTryExec=env\n";
+        assert!(
+            parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
+            "wrapper TryExec listed session"
+        );
+    }
+}
