@@ -7,6 +7,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup: exclude-pattern glob verification (2026-12-23)
+
+- Added 48 expected pattern/path outcomes and 1,536 seeded comparisons
+  against an independent matcher. The tests cover directory-only patterns,
+  ancestor matching, anchoring, wildcards, character classes,
+  dotfiles, Unicode, and malformed patterns
+  ([#917](https://github.com/crabbyfiles/crabbyfiles/issues/917)).
+
 ### Mail: IMAP URLAUTH authorized URLs (2026-12-23)
 - **RFC 4467 URLAUTH** (AI-assisted, Roshan-directed; chief
   lane 3), previously the named gap under CATENATE: new

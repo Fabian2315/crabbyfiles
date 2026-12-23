@@ -117,6 +117,10 @@ claim is made for current main.
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-23: **Backup exclude-pattern glob verification (#917).** Added
+  offline fixtures and a seeded reference matcher for single-pattern
+  exclusions. Cases include malformed input and a literal trailing
+  backslash. Existing tests cover pattern ordering and re-inclusion.
 - 2026-12-23: **Files natural-sort corpus (#918).** Added offline
   ordering-law and seeded-shuffle checks for path completion, plus
   coverage of the directory listing's raw-name tie-break.
