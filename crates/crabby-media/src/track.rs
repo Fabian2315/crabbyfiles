@@ -1526,7 +1526,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x8827
                     | 0x8828
                     | 0x8830
-                    | 0x8831..=0x8833
+                    | 0x8831..=0x8835
                     | 0x9000
                     | 0x9003
                     | 0x9004
@@ -1770,7 +1770,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x0213 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x829A | 0x829D | 0x920A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
-                0x8830 => ty == 3 && n == 1 && (1..=7).contains(&short1(value)),
+                0x8830 => ty == 3 && n == 1 && short1(value) <= 7,
                 0x9201 | 0x9203 | 0x9204 => ty == 10 && n == 1,
                 0x9202 | 0x9205 | 0x9206 => ty == 5 && n == 1,
                 0x9208 => {
@@ -1809,7 +1809,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x8824 => ty == 2,
                 0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
-                0x8831..=0x8833 => ty == 4 && n == 1 && longs(value)[0] > 0,
+                0x8831..=0x8835 => ty == 4 && n == 1 && longs(value)[0] > 0,
                 0x9010..=0x9012 => {
                     // OffsetTime: "+HH:MM" / "-HH:MM",
                     // at most +14:00 / -12:00.
@@ -4543,7 +4543,11 @@ fn icc_tag_element_exact(
 /// colour-space channel count. The 128-byte header
 /// states a size equal to the profile length (a
 /// multiple of four), a defined profile class and
-/// colour space, an XYZ/Lab PCS, a known major version
+/// colour space, an XYZ/Lab PCS (a device link
+/// states its output colour space there instead; an
+/// abstract profile's data space is XYZ/Lab, and a
+/// matrix/TRC model states PCSXYZ), a known major
+/// version
 /// with reserved bytes zero, a plausible creation date
 /// (or none), the `acsp` signature, a rendering intent
 /// in 0..=3, the D50 PCS illuminant, and zero reserved
@@ -4625,17 +4629,32 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     ) {
         return None;
     }
-    let channels: u8 = match &profile[16..20] {
-        b"GRAY" => 1,
-        b"RGB " | b"XYZ " | b"Lab " | b"Luv " | b"YCbr" | b"Yxy " | b"HSV " | b"HLS " | b"CMY " => {
-            3
-        }
-        b"CMYK" => 4,
-        [digit, b'C', b'L', b'R'] if (b'2'..=b'9').contains(digit) => digit - b'0',
-        [letter, b'C', b'L', b'R'] if (b'A'..=b'F').contains(letter) => 10 + (letter - b'A'),
-        _ => return None,
+    let channels_of = |sig: &[u8]| -> Option<u8> {
+        Some(match sig {
+            b"GRAY" => 1,
+            b"RGB " | b"XYZ " | b"Lab " | b"Luv " | b"YCbr" | b"Yxy " | b"HSV " | b"HLS "
+            | b"CMY " => 3,
+            b"CMYK" => 4,
+            [digit, b'C', b'L', b'R'] if (b'2'..=b'9').contains(digit) => digit - b'0',
+            [letter, b'C', b'L', b'R'] if (b'A'..=b'F').contains(letter) => 10 + (letter - b'A'),
+            _ => return None,
+        })
     };
-    if !matches!(&profile[20..24], b"XYZ " | b"Lab ") {
+    let Some(channels) = channels_of(&profile[16..20]) else {
+        return None;
+    };
+    // The PCS is XYZ or Lab, except a device link,
+    // whose PCS field states the output device's
+    // colour space (any defined signature). An
+    // abstract profile transforms PCS to PCS, so
+    // its data colour space is XYZ or Lab.
+    let pcs = &profile[20..24];
+    let Some(pcs_channels) = channels_of(pcs) else {
+        return None;
+    };
+    if (class != b"link" && !matches!(pcs, b"XYZ " | b"Lab "))
+        || (class == b"abst" && !matches!(&profile[16..20], b"XYZ " | b"Lab "))
+    {
         return None;
     }
     let date: Vec<u16> = (0..6)
@@ -4717,8 +4736,8 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             return None;
         }
         let expected = match &sig {
-            b"A2B0" | b"A2B1" | b"A2B2" => Some((channels, 3)),
-            b"B2A0" | b"B2A1" | b"B2A2" => Some((3, channels)),
+            b"A2B0" | b"A2B1" | b"A2B2" => Some((channels, pcs_channels)),
+            b"B2A0" | b"B2A1" | b"B2A2" => Some((pcs_channels, channels)),
             b"gamt" => Some((channels, 1)),
             _ => None,
         };
@@ -4812,6 +4831,16 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         _ => model_ok,
     };
     if !class_ok {
+        return None;
+    }
+    // A matrix/TRC model states PCSXYZ: the matrix
+    // columns and tone curves map into XYZ, not Lab.
+    // A complete LUT model may state PCSLAB (a
+    // profile carrying both is not pinned here).
+    if pcs == b"Lab "
+        && !lut_complete
+        && ((space == b"RGB " && matrix_complete) || (space == b"GRAY" && has(b"kTRC")))
+    {
         return None;
     }
     // Elements overlap only as exact aliases, and every
@@ -15390,10 +15419,7 @@ mod proof223b_tests {
         };
         add(&p233_colr(b"prof", &good), true, "prof exact ICC");
         add(&p233_colr(b"rICC", &good), true, "rICC exact ICC");
-        for (at, sig, label) in [
-            (12usize, b"scnr" as &[u8; 4], "class scnr matrix"),
-            (20, b"Lab ", "PCS Lab"),
-        ] {
+        for (at, sig, label) in [(12usize, b"scnr" as &[u8; 4], "class scnr matrix")] {
             add(
                 &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
                 true,
@@ -16607,15 +16633,20 @@ mod proof223b_tests {
             "link without pseq",
         );
         add(
-            &classed(
-                b"abst",
-                &[
-                    (b"desc", p234_mluc()),
-                    (b"wtpt", p234_d50()),
-                    (b"cprt", p234_mluc()),
-                    (b"A2B0", b_only.clone()),
-                ],
-            ),
+            &{
+                let mut p = classed(
+                    b"abst",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", b_only.clone()),
+                    ],
+                );
+                p[16..20].copy_from_slice(b"Lab ");
+                p[20..24].copy_from_slice(b"Lab ");
+                p
+            },
             true,
             "pin: abst with A2B0",
         );
@@ -22175,7 +22206,6 @@ mod proof223b_tests {
             "pin: Exif SensitivityType/LightSource/Flash",
         );
         for (tag, value, label) in [
-            (0x8830u16, 0u16, "SensitivityType 0"),
             (0x8830, 8, "SensitivityType 8"),
             (0x9208, 5, "LightSource 5"),
             (0x9208, 16, "LightSource 16"),
@@ -25202,6 +25232,321 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf GPS payload/resolution cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof248_heif_icc_link_pcs_abstract_matrix() {
+        // A device-link profile's PCS field states the
+        // output device's colour space, any defined
+        // colour-space signature, and its A2B0 output
+        // channel count is that space's; every other
+        // class states an XYZ/Lab PCS. An abstract
+        // profile transforms PCS to PCS, so its data
+        // colour space is XYZ or Lab. A matrix/TRC
+        // model (RGB matrix tags, gray kTRC) states
+        // PCSXYZ only; a LUT model may state PCSLAB.
+        // Whether a profile carrying both matrix tags
+        // and a complete LUT may state PCSLAB, and
+        // whether an abstract profile's data space must
+        // equal its PCS, are not pinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with_pcs = |mut p: Vec<u8>, pcs: &[u8; 4]| {
+            p[20..24].copy_from_slice(pcs);
+            p
+        };
+        let link = |space: &[u8; 4], pcs: &[u8; 4], inputs: u8, outputs: u8| {
+            with_pcs(
+                p236_profile(
+                    b"link",
+                    space,
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"A2B0", p236_mft2(inputs, outputs)),
+                        (b"pseq", p236_pseq()),
+                    ],
+                ),
+                pcs,
+            )
+        };
+        for (space, pcs, inputs, outputs, label) in [
+            (
+                b"RGB " as &[u8; 4],
+                b"CMYK" as &[u8; 4],
+                3u8,
+                4u8,
+                "pin: link RGB to CMYK PCS",
+            ),
+            (b"CMYK", b"GRAY", 4, 1, "pin: link CMYK to GRAY PCS"),
+            (b"GRAY", b"RGB ", 1, 3, "pin: link GRAY to RGB PCS"),
+            (b"RGB ", b"XYZ ", 3, 3, "pin: link RGB to XYZ PCS"),
+            (b"RGB ", b"Lab ", 3, 3, "pin: link RGB to Lab PCS"),
+            (b"RGB ", b"6CLR", 3, 6, "pin: link RGB to 6CLR PCS"),
+        ] {
+            add(&link(space, pcs, inputs, outputs), true, label);
+        }
+        for (space, pcs, inputs, outputs, label) in [
+            (
+                b"RGB " as &[u8; 4],
+                b"CMYK" as &[u8; 4],
+                3u8,
+                3u8,
+                "link A2B0 outputs not PCS channels",
+            ),
+            (b"CMYK", b"GRAY", 4, 3, "link A2B0 gray PCS three outputs"),
+            (b"RGB ", b"xxxx", 3, 3, "link PCS undefined"),
+            (b"RGB ", b"1CLR", 3, 1, "link PCS 1CLR undefined"),
+            (b"RGB ", b"rgb ", 3, 3, "link PCS lowercase rgb"),
+            (b"RGB ", b"\0\0\0\0", 3, 3, "link PCS zero"),
+        ] {
+            add(&link(space, pcs, inputs, outputs), false, label);
+        }
+        // Non-link classes keep the XYZ/Lab PCS.
+        add(
+            &with_pcs(p233_icc_profile(), b"CMYK"),
+            false,
+            "pin: mntr PCS CMYK",
+        );
+        // Abstract: data space is a PCS space.
+        let abst = |space: &[u8; 4], pcs: &[u8; 4]| {
+            with_pcs(
+                p236_profile(
+                    b"abst",
+                    space,
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                    ],
+                ),
+                pcs,
+            )
+        };
+        add(&abst(b"Lab ", b"Lab "), true, "pin: abst Lab to Lab");
+        add(&abst(b"XYZ ", b"XYZ "), true, "pin: abst XYZ to XYZ");
+        for (space, label) in [
+            (b"RGB " as &[u8; 4], "abst RGB data space"),
+            (b"GRAY", "abst GRAY data space"),
+            (b"CMYK", "abst CMYK data space"),
+        ] {
+            add(&abst(space, b"XYZ "), false, label);
+        }
+        // Matrix/TRC model states PCSXYZ; LUT may
+        // state PCSLAB.
+        add(
+            &with_pcs(p233_icc_profile(), b"Lab "),
+            false,
+            "matrix model PCS Lab",
+        );
+        add(&p233_icc_profile(), true, "pin: matrix model PCS XYZ");
+        let lut = |space: &[u8; 4], pcs: &[u8; 4], inputs: u8| {
+            with_pcs(
+                p236_profile(
+                    b"mntr",
+                    space,
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"A2B0", p236_mft2(inputs, 3)),
+                        (b"B2A0", p236_mft2(3, inputs)),
+                    ],
+                ),
+                pcs,
+            )
+        };
+        add(&lut(b"RGB ", b"Lab ", 3), true, "pin: LUT model PCS Lab");
+        add(&lut(b"GRAY", b"Lab ", 1), true, "pin: gray LUT PCS Lab");
+        let gray_trc = |pcs: &[u8; 4]| {
+            with_pcs(
+                p236_profile(
+                    b"mntr",
+                    b"GRAY",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"kTRC", p236_curv0()),
+                    ],
+                ),
+                pcs,
+            )
+        };
+        add(&gray_trc(b"XYZ "), true, "pin: gray kTRC PCS XYZ");
+        add(&gray_trc(b"Lab "), false, "gray kTRC PCS Lab");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC link PCS/abstract/matrix cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof248_png_exif_sensitivity_latitude() {
+        // SensitivityType states 0 (unknown) through 7,
+        // the ISO 12232 parameter combinations.
+        // ISOSpeedLatitudeyyy/zzz are single positive
+        // LONGs, as the other 0x883x sensitivity tags.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let unit = |ty: u16| match ty {
+            3 => 2,
+            4 => 4,
+            5 | 10 => 8,
+            _ => 1,
+        };
+        let one = |tag: u16, ty: u16, value: &[u8]| {
+            let entries = [(tag, ty, value.to_vec())];
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in &entries {
+                let count = value.len() as u32 / unit(*ty);
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = ifd(&built, 0);
+            d.extend_from_slice(&extra);
+            rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &d))
+        };
+        for (value, label) in [
+            (0u16, "pin: SensitivityType 0 unknown"),
+            (1, "pin: SensitivityType 1 SOS"),
+            (7, "pin: SensitivityType 7 all"),
+        ] {
+            add(&one(0x8830, 3, &value.to_le_bytes()), true, label);
+        }
+        add(
+            &one(0x8830, 3, &8u16.to_le_bytes()),
+            false,
+            "SensitivityType 8",
+        );
+        for (tag, label) in [
+            (0x8834u16, "pin: ISOSpeedLatitudeyyy positive LONG"),
+            (0x8835, "pin: ISOSpeedLatitudezzz positive LONG"),
+        ] {
+            add(&one(tag, 4, &100u32.to_le_bytes()), true, label);
+        }
+        for (tag, ty, value, label) in [
+            (
+                0x8834u16,
+                4u16,
+                0u32.to_le_bytes().to_vec(),
+                "ISOSpeedLatitudeyyy zero",
+            ),
+            (
+                0x8835,
+                4,
+                0u32.to_le_bytes().to_vec(),
+                "ISOSpeedLatitudezzz zero",
+            ),
+            (
+                0x8834,
+                3,
+                100u16.to_le_bytes().to_vec(),
+                "ISOSpeedLatitudeyyy SHORT",
+            ),
+            (
+                0x8835,
+                3,
+                100u16.to_le_bytes().to_vec(),
+                "ISOSpeedLatitudezzz SHORT",
+            ),
+            (
+                0x8834,
+                4,
+                [100u32.to_le_bytes(), 200u32.to_le_bytes()].concat(),
+                "ISOSpeedLatitudeyyy count two",
+            ),
+        ] {
+            add(&one(tag, ty, &value), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf sensitivity/latitude cases wrong: {bad:?}"
         );
     }
 }
