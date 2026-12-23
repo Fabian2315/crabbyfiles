@@ -792,6 +792,7 @@ impl TroubleshootSettings {
         }
         let mut s = TroubleshootSettings::default();
         let mut skipped = 0usize;
+        let mut seen_share = false;
         let mut history: Vec<(usize, SessionRecord)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -803,6 +804,14 @@ impl TroubleshootSettings {
                 continue;
             };
             if key == "troubleshoot.share_results" {
+                // Duplicate scalar: first wins, later copies
+                // counted (proof22) — a duplicated line must
+                // not flip a privacy opt-in cleanly.
+                if seen_share {
+                    skipped += 1;
+                    continue;
+                }
+                seen_share = true;
                 match value.trim() {
                     "true" => s.share_results = true,
                     "false" => s.share_results = false,
@@ -1068,7 +1077,11 @@ mod proof22_tests {
     use super::*;
     #[test]
     fn proof22_duplicate_share_results_first_wins_counted() {
-        let (s, skipped) = TroubleshootSettings::from_text_counted_at("troubleshoot.share_results=true\ntroubleshoot.share_results=false\n", 20_000).unwrap();
+        let (s, skipped) = TroubleshootSettings::from_text_counted_at(
+            "troubleshoot.share_results=true\ntroubleshoot.share_results=false\n",
+            20_000,
+        )
+        .unwrap();
         assert!(s.share_results);
         assert_eq!(skipped, 1);
     }

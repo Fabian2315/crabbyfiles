@@ -172,6 +172,19 @@ fn is_login_shell(shell: &str) -> bool {
                     | "chroot"
                     | "capsh"
                     | "bwrap"
+                    | "busybox"
+                    | "toybox"
+                    | "timeout"
+                    | "setsid"
+                    | "nice"
+                    | "ionice"
+                    | "stdbuf"
+                    | "flock"
+                    | "xargs"
+                    | "find"
+                    | "nohup"
+                    | "taskset"
+                    | "chrt"
                     | "ld.so"
             )
             || component.starts_with("ld-linux")
@@ -247,13 +260,12 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         let mut head = line.split(':');
         let username = head.next().unwrap_or("");
         let _passwd = head.next();
-        let canonical = match (
-            head.next().and_then(parse_canonical_id),
-            head.next().and_then(parse_canonical_id),
-        ) {
-            (Some(uid), Some(_gid)) => Some(uid),
-            _ => None,
-        };
+        // Uid claim depends only on the uid spelling
+        // (proof22, mirroring crabby-login): a non-canonical
+        // gid filters the row but does not surrender the uid
+        // NSS resolves to this row.
+        let canonical = head.next().and_then(parse_canonical_id);
+        let gid_canonical = head.next().and_then(parse_canonical_id).is_some();
         let name_claimed = !claimed_names.insert(username.to_string());
         let uid_claimed = match canonical {
             Some(uid) => !claimed_uids.insert(uid),
@@ -272,6 +284,9 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         let Some(uid) = canonical else {
             continue;
         };
+        if !gid_canonical {
+            continue;
+        }
         let shell = f[6];
         // Locked (`!`/`*`) or passwordless (empty) password
         // field is not a login-ready account (proof14).
@@ -350,11 +365,14 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     for line in content.lines() {
         let overlong = line.len() > 4096 || line.chars().count() > 4096;
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 4
-            || parse_canonical_id(f[2]) != Some(uid)
-            || parse_canonical_id(f[3]).is_none()
-        {
+        if f.len() < 4 || parse_canonical_id(f[2]) != Some(uid) {
             continue;
+        }
+        // First row for the uid claims it even with a
+        // non-canonical gid (proof22): it resolves to no
+        // login identity, never to a later twin.
+        if parse_canonical_id(f[3]).is_none() {
+            return None;
         }
         if !claimed {
             claimed = true;
@@ -831,7 +849,12 @@ pub fn network_status(
     // A default route via loopback is not connectivity
     // (proof21): lo's operstate is "unknown", which the check
     // below accepts, so it claimed Ethernet-online.
-    if iface == "lo" {
+    if iface == "lo"
+        || iface.starts_with("lo:")
+        || (iface.len() > 2
+            && iface.starts_with("lo")
+            && iface[2..].bytes().all(|b| b.is_ascii_digit()))
+    {
         return offline;
     }
     // Missing operstate (truncated listing, read failure) is

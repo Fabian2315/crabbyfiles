@@ -68,7 +68,9 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{17B4}' | '\u{17B5}'
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
-                    | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{2065}' | '\u{FFF0}'..='\u{FFF8}'
+                    | '\u{E0000}'..='\u{E001F}' | '\u{E0020}'..='\u{E007F}'
+                    | '\u{E0080}'..='\u{E00FF}'
                     | '\u{FFFC}' | '\u{115F}' | '\u{1160}' | '\u{2800}'
                     | '\u{3164}' | '\u{FFA0}'
             );

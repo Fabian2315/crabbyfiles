@@ -445,9 +445,10 @@ impl PowerPlanSet {
     }
 
     pub fn set_active(&mut self, id: &str) -> Result<(), PowerPlanError> {
-        if self.plan(id).is_none() {
+        let Some(plan) = self.plan(id) else {
             return Err(PowerPlanError::UnknownPlan(id.into()));
-        }
+        };
+        plan.validate()?;
         self.active_id = id.to_string();
         Ok(())
     }
@@ -456,6 +457,9 @@ impl PowerPlanSet {
     /// active plan still exists in the set.
     pub fn effective_timeouts(&self, source: PowerSource) -> Option<EffectiveTimeouts> {
         let plan = self.active()?;
+        // A forged active plan's timeouts are not
+        // authoritative (proof22).
+        plan.validate().ok()?;
         Some(match source {
             PowerSource::Ac => EffectiveTimeouts {
                 display_mins: plan.display_timeout_ac_mins,

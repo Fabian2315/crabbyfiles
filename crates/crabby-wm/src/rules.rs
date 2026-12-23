@@ -776,7 +776,10 @@ pub fn apply_to_window(
     let mut report = ApplyReport {
         want_focus: resolved.focus_on_open.unwrap_or(false),
         want_follow: resolved.follow_on_open.unwrap_or(false),
-        opacity_milli: resolved.opacity_milli,
+        // Forged pub fields clamp like merge_rule (proof22):
+        // an unsealed resolution must not report opacity
+        // beyond the representable milli range.
+        opacity_milli: resolved.opacity_milli.map(|v| v.clamp(100, 1000)),
         layer: resolved.layer,
         ..Default::default()
     };
@@ -820,10 +823,10 @@ pub fn apply_to_window(
             w.always_on_top = v;
         }
         if let Some(v) = resolved.min_w {
-            w.min_w = w.min_w.max(v);
+            w.min_w = w.min_w.max(v.clamp(1, 16384));
         }
         if let Some(v) = resolved.min_h {
-            w.min_h = w.min_h.max(v);
+            w.min_h = w.min_h.max(v.clamp(1, 16384));
         }
         if let Some(rect) = resolved.rect {
             w.rect = rect.sanitized();
@@ -831,9 +834,17 @@ pub fn apply_to_window(
         }
     }
     if let Some(zone) = resolved.snap {
-        let _ = wm.snap(window_id, zone);
+        if wm.snap(window_id, zone).is_err() {
+            // Placement did not happen (e.g. minimized): do
+            // not claim focus/follow for it (proof22).
+            report.want_focus = false;
+            report.want_follow = false;
+        }
     } else if let Some(floating) = resolved.floating {
-        let _ = wm.set_floating(window_id, floating);
+        if wm.set_floating(window_id, floating).is_err() {
+            report.want_focus = false;
+            report.want_follow = false;
+        }
     }
     if let Some(state) = resolved.initial_state {
         // Minimized + focus is contradictory; validation flags
@@ -841,7 +852,10 @@ pub fn apply_to_window(
         if state == WindowState::Minimized {
             report.want_focus = false;
         }
-        let _ = wm.set_state(window_id, state);
+        if wm.set_state(window_id, state).is_err() {
+            report.want_focus = false;
+            report.want_follow = false;
+        }
     }
     // Clamp an explicit rect into the final monitor work
     // area, unless a fullscreen/maximized state owns the
@@ -1362,9 +1376,16 @@ mod proof22_tests {
             ..Default::default()
         };
         let report = apply_to_window(&mut wm, id, &forged, None);
-        assert!(wm.window(id).unwrap().min_w <= 16384, "min_w forged: {}", wm.window(id).unwrap().min_w);
+        assert!(
+            wm.window(id).unwrap().min_w <= 16384,
+            "min_w forged: {}",
+            wm.window(id).unwrap().min_w
+        );
         assert!(wm.window(id).unwrap().min_h <= 16384);
         assert_eq!(report.opacity_milli, Some(1000));
-        assert!(!report.want_focus, "snap failed (minimized) but focus claimed");
+        assert!(
+            !report.want_focus,
+            "snap failed (minimized) but focus claimed"
+        );
     }
 }

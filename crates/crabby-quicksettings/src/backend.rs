@@ -551,7 +551,27 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
     // was present (which blocks verification, not disproof).
     let rfkill_for = |t: &str, types: &[&str]| -> Option<(Vec<(bool, bool)>, bool)> {
         let entries = rfkill(t)?;
-        let has_untyped = entries.iter().any(|(ty, _, _)| ty.is_none());
+        // Unknown type names are untyped evidence too
+        // (proof22): a shaped header with a made-up type
+        // might be a second radio of the claimed kind.
+        const KNOWN_RFKILL_TYPES: &[&str] = &[
+            "Wireless LAN",
+            "WLAN",
+            "Bluetooth",
+            "WWAN",
+            "GPS",
+            "FM",
+            "NFC",
+            "Ultra-Wideband",
+            "WiMAX",
+        ];
+        let has_untyped = entries.iter().any(|(ty, _, _)| {
+            ty.as_deref().is_none_or(|ty| {
+                !KNOWN_RFKILL_TYPES
+                    .iter()
+                    .any(|known| ty.eq_ignore_ascii_case(known))
+            })
+        });
         let radios: Vec<(bool, bool)> = entries
             .into_iter()
             .filter(|(ty, _, _)| {
@@ -2192,6 +2212,9 @@ mod proof22_tests {
     #[test]
     fn proof22_rfkill_unknown_type_blocks_verified_off() {
         let text = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n1: mystery0: Banana\n\tSoft blocked: no\n\tHard blocked: no\n";
-        assert_eq!(parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text), None);
+        assert_eq!(
+            parse_readback(&Change::Toggle(Toggle::Wifi, false), "rfkill", text),
+            None
+        );
     }
 }

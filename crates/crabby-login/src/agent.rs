@@ -115,7 +115,12 @@ impl AgentApi {
 
     /// Audit entries dropped because the trail hit its bound.
     pub fn audit_dropped(&self) -> usize {
-        self.audit_dropped
+        // Audit is a read like any other (proof22).
+        if self.permissions.can_read {
+            self.audit_dropped
+        } else {
+            0
+        }
     }
 
     pub fn snapshot(
@@ -319,7 +324,11 @@ impl AgentApi {
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
-        &self.audit
+        if self.permissions.can_read {
+            &self.audit
+        } else {
+            &[]
+        }
     }
 }
 

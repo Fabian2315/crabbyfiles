@@ -113,6 +113,13 @@ pub fn identity_from_snapshot(snap: &EwmhSnapshot) -> Option<String> {
     if window.minimized {
         return None;
     }
+    // An active window on another desktop is not the
+    // foreground app here (proof22); sticky (None) is.
+    if let (Some(current), Some(desktop)) = (snap.current_desktop, window.desktop) {
+        if desktop != current {
+            return None;
+        }
+    }
     normalize_identity(&window.app)
 }
 
@@ -691,13 +698,28 @@ mod proof22_tests {
     #[test]
     fn proof22_active_window_on_other_desktop_is_not_foreground() {
         let snap = EwmhSnapshot {
-            display: ":0".into(), supported: true, wm_name: None,
-            active_window: Some(7), current_desktop: Some(0),
-            desktop_count: 2, desktop_names: vec![], workareas: vec![],
-            windows: vec![EwmhWindow { id: 7, title: "t".into(), app: "Firefox".into(),
-                desktop: Some(1), pid: None, rect: None, minimized: false,
-                maximized: false, fullscreen: false, always_on_top: false,
-                urgent: false, state_atoms: vec![] }],
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: Some(7),
+            current_desktop: Some(0),
+            desktop_count: 2,
+            desktop_names: vec![],
+            workareas: vec![],
+            windows: vec![EwmhWindow {
+                id: 7,
+                title: "t".into(),
+                app: "Firefox".into(),
+                desktop: Some(1),
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: vec![],
+            }],
         };
         assert_eq!(identity_from_snapshot(&snap), None);
     }

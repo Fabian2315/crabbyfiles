@@ -241,6 +241,11 @@ impl StoragePool {
     /// A space is at risk when failed disks exceed its fault
     /// tolerance; degraded when any disk is not healthy.
     pub fn space_at_risk(&self, space: &Space) -> bool {
+        // Nothing (or too little) backs the space
+        // (proof22), matching health()'s empty-pool warning.
+        if self.disks.len() < space.resiliency.min_disks() {
+            return true;
+        }
         let failed = self
             .disks
             .iter()
@@ -840,7 +845,15 @@ mod proof22_tests {
     use super::*;
     #[test]
     fn proof22_empty_pool_space_is_at_risk() {
-        let pool = StoragePool { disks: vec![], spaces: vec![Space { name: "Data".into(), resiliency: Resiliency::Mirror, provisioned_bytes: 10 << 30, thin: false }] };
+        let pool = StoragePool {
+            disks: vec![],
+            spaces: vec![Space {
+                name: "Data".into(),
+                resiliency: Resiliency::Mirror,
+                provisioned_bytes: 10 << 30,
+                thin: false,
+            }],
+        };
         assert!(pool.space_at_risk(&pool.spaces[0]));
     }
 }

@@ -142,6 +142,22 @@ pub(crate) fn is_wrapper_program(program: &str) -> bool {
             | "chroot"
             | "capsh"
             | "bwrap"
+            // Multicall / exec wrappers (proof22): they run
+            // another program under caller-chosen options,
+            // exactly like env.
+            | "busybox"
+            | "toybox"
+            | "timeout"
+            | "setsid"
+            | "nice"
+            | "ionice"
+            | "stdbuf"
+            | "flock"
+            | "xargs"
+            | "find"
+            | "nohup"
+            | "taskset"
+            | "chrt"
             | "ld.so"
     ) || base.starts_with("ld-linux")
         || base.starts_with("ld.so.")
@@ -1736,7 +1752,16 @@ mod proof22_tests {
     use super::*;
     #[test]
     fn proof22_multicall_and_exec_wrappers_refused() {
-        for exec in ["busybox env crabby-shell", "/bin/toybox sh", "timeout 5 crabby-shell", "setsid crabby-shell", "nice crabby-shell", "stdbuf -oL crabby-shell", "flock /tmp/x crabby-shell", "xargs crabby-shell"] {
+        for exec in [
+            "busybox env crabby-shell",
+            "/bin/toybox sh",
+            "timeout 5 crabby-shell",
+            "setsid crabby-shell",
+            "nice crabby-shell",
+            "stdbuf -oL crabby-shell",
+            "flock /tmp/x crabby-shell",
+            "xargs crabby-shell",
+        ] {
             assert!(parse_exec_argv(exec).is_err(), "wrapper accepted: {exec}");
         }
     }

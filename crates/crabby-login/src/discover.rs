@@ -234,10 +234,13 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             }
             v.parse::<u32>().ok().filter(|n| *n != u32::MAX)
         };
-        let canonical = match (canonical_id(f[2]), canonical_id(f[3])) {
-            (Some(uid), Some(_gid)) => Some(uid),
-            _ => None,
-        };
+        // The uid claim depends only on the uid spelling
+        // (proof22): NSS resolves this row for the uid
+        // whatever the gid spelling, so a bad gid filters
+        // the row out below but must not let a later twin
+        // steal the uid.
+        let canonical = canonical_id(f[2]);
+        let gid_canonical = canonical_id(f[3]).is_some();
         // Same for uid resolution (getpwuid): the first row
         // with a uid shadows later rows even if filtered.
         let uid_claimed = match canonical {
@@ -253,6 +256,9 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         let Some(uid) = canonical else {
             continue;
         };
+        if !gid_canonical {
+            continue;
+        }
         // Locked/passwordless password field: not login-ready
         // (proof14, mirroring crabby-lock).
         if f[1].is_empty() || f[1].starts_with('!') || f[1].starts_with('*') {
@@ -1508,6 +1514,9 @@ mod proof22_tests {
     #[test]
     fn proof22_bad_gid_first_row_still_claims_uid() {
         let users = parse_passwd("alice:x:1000:01000:Alice:/home/alice:/bin/bash\nbob:x:1000:1000:Bob:/home/bob:/bin/bash\n");
-        assert!(users.iter().all(|u| u.username != "bob"), "later twin stole uid: {users:?}");
+        assert!(
+            users.iter().all(|u| u.username != "bob"),
+            "later twin stole uid: {users:?}"
+        );
     }
 }

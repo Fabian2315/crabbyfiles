@@ -185,8 +185,22 @@ impl ConfigTree {
             return Err(ConfigError::Protected(path.into()));
         }
         validate_value(&value)?;
-        if let Some(slot) = self.entries.iter_mut().find(|(p, _)| p == path) {
-            slot.1 = value;
+        if self.entries.iter().any(|(p, _)| p == path) {
+            // Collapse forged duplicates (proof22): a stale
+            // second copy must not resurrect after remove.
+            let mut first = true;
+            self.entries.retain(|(p, _)| {
+                if p == path {
+                    let keep = first;
+                    first = false;
+                    keep
+                } else {
+                    true
+                }
+            });
+            if let Some(slot) = self.entries.iter_mut().find(|(p, _)| p == path) {
+                slot.1 = value;
+            }
             return Ok(());
         }
         if self.entries.len() >= MAX_KEYS {
@@ -206,8 +220,20 @@ impl ConfigTree {
         // (proof18): stored-then-dropped on export was a
         // silent vanish.
         if valid_path(path) && path != RESERVED_WRAPPER_KEY && validate_value(&value).is_ok() {
-            if let Some(slot) = self.entries.iter_mut().find(|(p, _)| p == path) {
-                slot.1 = value;
+            if self.entries.iter().any(|(p, _)| p == path) {
+                let mut first = true;
+                self.entries.retain(|(p, _)| {
+                    if p == path {
+                        let keep = first;
+                        first = false;
+                        keep
+                    } else {
+                        true
+                    }
+                });
+                if let Some(slot) = self.entries.iter_mut().find(|(p, _)| p == path) {
+                    slot.1 = value;
+                }
             } else if self.entries.len() < MAX_KEYS {
                 self.entries.push((path.to_string(), value));
                 self.entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -220,7 +246,12 @@ impl ConfigTree {
             return Err(ConfigError::Protected(path.into()));
         }
         match self.entries.iter().position(|(p, _)| p == path) {
-            Some(i) => Ok(self.entries.remove(i).1),
+            Some(i) => {
+                let value = self.entries.remove(i).1;
+                // Remove every copy (proof22).
+                self.entries.retain(|(p, _)| p != path);
+                Ok(value)
+            }
             None => Err(ConfigError::NotFound(path.into())),
         }
     }
@@ -671,10 +702,12 @@ mod proof22_tests {
     use super::*;
     #[test]
     fn proof22_duplicate_entries_do_not_resurrect_after_remove() {
-        let mut t = ConfigTree { entries: vec![
-            ("ui.theme".into(), ConfigValue::Str("dark".into())),
-            ("ui.theme".into(), ConfigValue::Str("light".into())),
-        ]};
+        let mut t = ConfigTree {
+            entries: vec![
+                ("ui.theme".into(), ConfigValue::Str("dark".into())),
+                ("ui.theme".into(), ConfigValue::Str("light".into())),
+            ],
+        };
         t.set("ui.theme", ConfigValue::Str("blue".into())).unwrap();
         t.remove("ui.theme").unwrap();
         assert_eq!(t.get("ui.theme"), None);

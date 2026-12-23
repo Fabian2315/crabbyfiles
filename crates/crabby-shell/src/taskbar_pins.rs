@@ -32,18 +32,30 @@ pub const MAX_BADGE_APPS: usize = 256;
 pub const MAX_JUMP_LIST_APPS: usize = 256;
 const MAX_PERSIST_LINE_CHARS: usize = 2_048;
 
+fn is_spoof(c: char) -> bool {
+    // Bidi/format/tag spoof kit (proof22): a pin label
+    // carrying one renders as a different app.
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{180b}'..='\u{180e}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{061c}' | '\u{00ad}'
+        | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e00ff}')
+}
+
 fn clean_id(id: &str) -> Option<String> {
     let id = id.trim();
     let ok = (1..=128).contains(&id.len())
-        && !id.chars().any(|c| c.is_control())
+        && !id.chars().any(|c| c.is_control() || is_spoof(c))
         && !id.contains(['\t', '\n', '\r']);
     ok.then(|| id.to_string())
 }
 
 fn clean_label(label: &str, max: usize) -> Option<String> {
     let label = label.trim();
-    let ok =
-        !label.is_empty() && label.chars().count() <= max && !label.chars().any(|c| c.is_control());
+    let ok = !label.is_empty()
+        && label.chars().count() <= max
+        && !label.chars().any(|c| c.is_control() || is_spoof(c));
     ok.then(|| label.to_string())
 }
 
@@ -226,7 +238,14 @@ impl PinStore {
                 break;
             }
             if let (Some(id), Some(label)) = (parts.next(), parts.next()) {
-                let _ = store.pin(&unesc(id), &unesc(label), None);
+                // Persisted duplicates are first-wins
+                // (proof22): an appended copy must not flip
+                // the declared label (pin() refresh is the
+                // interactive path, not the file format).
+                let id = unesc(id);
+                if !store.is_pinned(&id) {
+                    let _ = store.pin(&id, &unesc(label), None);
+                }
             }
         }
         store
@@ -368,8 +387,10 @@ pub struct JumpList {
 fn clean_recent(item: &str) -> Option<String> {
     clean_id(item).or_else(|| {
         let t = item.trim();
-        (!t.is_empty() && t.chars().count() <= 512 && !t.chars().any(|c| c.is_control()))
-            .then(|| t.to_string())
+        (!t.is_empty()
+            && t.chars().count() <= 512
+            && !t.chars().any(|c| c.is_control() || is_spoof(c)))
+        .then(|| t.to_string())
     })
 }
 
@@ -994,7 +1015,8 @@ mod proof22_tests {
     fn proof22_pin_label_bidi_refused_and_duplicate_first_wins() {
         let mut store = PinStore::new();
         assert!(store.pin("app", "Files\u{202e}", None).is_err());
-        let loaded = PinStore::deserialize("# Crabby taskbar pins v1\npin\tapp\tFiles\npin\tapp\tEvil\n");
+        let loaded =
+            PinStore::deserialize("# Crabby taskbar pins v1\npin\tapp\tFiles\npin\tapp\tEvil\n");
         assert_eq!(loaded.pins()[0].label, "Files");
     }
 }

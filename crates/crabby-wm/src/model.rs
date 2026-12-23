@@ -1375,6 +1375,10 @@ impl Wm {
             })
             .take(layout.zones().len())
             .collect();
+        // A forged MRU repeating one id is one window, not
+        // a full layout (proof22): dedupe before counting.
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<u64> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
         // Prevalidate every target (proof14): a fullscreen
         // window later in MRU errored after earlier windows
         // were already snapped — partial apply + Err.
@@ -1667,8 +1671,10 @@ impl Wm {
             (w.monitor, w.workspace)
         };
         let _ = self.switch_workspace(monitor, workspace);
-        self.focus(id);
-        Some(id)
+        // Report refusal honestly (proof22): a forged
+        // session/workspace must not claim a focus that
+        // never landed.
+        self.focus(id).then_some(id)
     }
 }
 
@@ -2376,7 +2382,10 @@ mod proof22_tests {
         let id = wm.windows[0].id;
         wm.windows[0].workspace = 999_999;
         wm.focused = None;
-        let session = AltTabSession { order: vec![id], index: 0 };
+        let session = AltTabSession {
+            order: vec![id],
+            index: 0,
+        };
         assert_eq!(wm.alt_tab_commit(&session), None);
         assert_ne!(wm.focused, Some(id));
     }
@@ -2384,7 +2393,16 @@ mod proof22_tests {
     fn proof22_snap_layout_dedupes_forged_mru() {
         let mut wm = demo_wm();
         let ws = wm.workspaces[0].id;
-        let id = wm.windows.iter().find(|w| w.workspace == ws && w.state == WindowState::Normal && w.placement != Placement::Floating).unwrap().id;
+        let id = wm
+            .windows
+            .iter()
+            .find(|w| {
+                w.workspace == ws
+                    && w.state == WindowState::Normal
+                    && w.placement != Placement::Floating
+            })
+            .unwrap()
+            .id;
         wm.mru = vec![id, id, id, id];
         assert_eq!(wm.apply_snap_layout(ws, SnapLayout::Quad).unwrap(), 1);
     }

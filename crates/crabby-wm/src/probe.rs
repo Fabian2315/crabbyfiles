@@ -74,11 +74,20 @@ impl SessionProbe {
     /// One-line honest summary for the status bar / sidebar.
     pub fn summary(&self) -> String {
         let mut parts = vec![self.kind.label().to_string()];
+        // Desktop/compositor are environment-controlled
+        // text (proof22): sanitise/cap like every other
+        // summary surface, never interpolate raw.
         if let Some(d) = &self.desktop {
-            parts.push(d.clone());
+            let d = crate::shell::sanitize_display_text(d, 64);
+            if !d.is_empty() {
+                parts.push(d);
+            }
         }
         if let Some(c) = &self.compositor {
-            parts.push(format!("compositor: {c}"));
+            let c = crate::shell::sanitize_display_text(c, 64);
+            if !c.is_empty() {
+                parts.push(format!("compositor: {c}"));
+            }
         }
         let connected = self.drm_outputs.iter().filter(|o| o.connected).count();
         if !self.drm_outputs.is_empty() {
@@ -114,8 +123,14 @@ impl SessionProbe {
 pub fn classify(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> (SessionKind, Option<String>, Option<String>) {
-    let display = env("DISPLAY").filter(|s| !s.is_empty());
-    let wayland = env("WAYLAND_DISPLAY").filter(|s| !s.is_empty());
+    // Whitespace/control/spoof-only display names are not
+    // evidence of a session (proof22).
+    let valid_display = |s: String| -> Option<String> {
+        let t = s.trim();
+        (!t.is_empty() && crate::shell::sanitize_display_text(t, 128) == t).then(|| t.to_string())
+    };
+    let display = env("DISPLAY").and_then(valid_display);
+    let wayland = env("WAYLAND_DISPLAY").and_then(valid_display);
     let session = env("XDG_SESSION_TYPE").unwrap_or_default();
     let kind = if session.eq_ignore_ascii_case("wayland") || wayland.is_some() {
         SessionKind::Wayland
@@ -327,13 +342,23 @@ mod proof22_tests {
     #[test]
     fn proof22_summary_sanitises_and_classify_refuses_blank_display() {
         let probe = SessionProbe {
-            kind: SessionKind::Wayland, display: None, wayland_display: None,
+            kind: SessionKind::Wayland,
+            display: None,
+            wayland_display: None,
             desktop: Some(format!("GNOME\u{202e}{}", "x".repeat(10_000))),
-            compositor: Some("sway\u{1b}[31m".into()), drm_outputs: vec![],
+            compositor: Some("sway\u{1b}[31m".into()),
+            drm_outputs: vec![],
         };
         let s = probe.summary();
-        assert!(!s.contains('\u{202e}') && !s.contains('\u{1b}'), "raw spoof in {s:?}");
-        assert!(s.chars().count() < 300, "unbounded summary {}", s.chars().count());
+        assert!(
+            !s.contains('\u{202e}') && !s.contains('\u{1b}'),
+            "raw spoof in {s:?}"
+        );
+        assert!(
+            s.chars().count() < 300,
+            "unbounded summary {}",
+            s.chars().count()
+        );
         let (kind, display, wayland) = classify(&|k| match k {
             "DISPLAY" => Some(" \u{202e}".into()),
             "WAYLAND_DISPLAY" => Some(" ".into()),

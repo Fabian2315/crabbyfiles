@@ -292,7 +292,8 @@ fn parse_env_offset_secs(v: &str) -> Option<i32> {
         return None;
     }
     let secs: i64 = v.parse().ok()?;
-    if !(-14 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
+    // Real offsets run -12:00..=+14:00 (proof22).
+    if !(-12 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
         return None;
     }
     Some((secs / 60) as i32)
