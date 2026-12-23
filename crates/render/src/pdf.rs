@@ -7604,6 +7604,34 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         if starts.len() > 16_385 {
             let first = &name[..starts[1] - 1];
+            // The period shape below is monotone in
+            // the period: a byte or segment start
+            // breaking it breaks every longer
+            // period spanning it, so the first
+            // breaking byte and segment start,
+            // settled once, settle every candidate
+            // (proof223 perf: rescanning the whole
+            // candidate period at every candidate
+            // whose first segment repeated -- every
+            // few segments of a decoy name, for
+            // periods up to the true one thousands
+            // of segments long -- cost more than
+            // checking the representative).
+            let shape_limit = bytes.len().min(262_143);
+            let mut first_bad_byte = shape_limit;
+            for index in 0..shape_limit {
+                let byte = bytes[index];
+                if !(byte.is_ascii_alphanumeric()
+                    || (byte == b'-' && bytes[index + 1].is_ascii_alphabetic()))
+                {
+                    first_bad_byte = index;
+                    break;
+                }
+            }
+            let first_bad_start = starts[..16_384]
+                .iter()
+                .position(|start| !bytes[*start].is_ascii_alphabetic())
+                .unwrap_or(16_384);
             let mut scanned = 0usize;
             for period in 1..=16_384usize {
                 let period_bytes = starts[period];
@@ -7613,17 +7641,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // The period spells letter-starting
                 // alphanumeric segments, single
                 // separators only.
-                let period_shape =
-                    bytes[..period_bytes - 1]
-                        .iter()
-                        .enumerate()
-                        .all(|(index, byte)| {
-                            byte.is_ascii_alphanumeric()
-                                || (*byte == b'-' && bytes[index + 1].is_ascii_alphabetic())
-                        })
-                        && starts[..period]
-                            .iter()
-                            .all(|start| bytes[*start].is_ascii_alphabetic());
+                let period_shape = period_bytes - 1 <= first_bad_byte && period <= first_bad_start;
                 if !period_shape {
                     continue;
                 }
@@ -9327,6 +9345,29 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // past the one-character bound proof211 widened
     // only for a writing-mode omission; the match
     // itself is still gated in `remainder_matches`).
+    // A sole segment's confusable readings,
+    // settled once per sole text (proof223 perf:
+    // they were regenerated, with their
+    // allocations, at every piece and source a
+    // repeated long segment buried, against
+    // every sole segment).
+    let sole_readings_cache: std::cell::RefCell<
+        std::collections::HashMap<
+            String,
+            std::rc::Rc<Option<Vec<String>>>,
+            std::hash::BuildHasherDefault<FastHasher>,
+        >,
+    > = std::cell::RefCell::new(std::collections::HashMap::default());
+    let sole_readings = |sole: &str| {
+        if let Some(readings) = sole_readings_cache.borrow().get(sole) {
+            return readings.clone();
+        }
+        let readings = std::rc::Rc::new(confusable_segment_readings(sole));
+        sole_readings_cache
+            .borrow_mut()
+            .insert(sole.to_string(), readings.clone());
+        readings
+    };
     let sole_near = |remaining: &str, sole: &str| {
         // A sole prefix of a remainder four
         // characters longer is near too (proof214:
@@ -9572,7 +9613,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             || shape_matches(&stripped_norm)
             || shape_matches(&normalise(original_remaining))
             || (edited_ok && edit_distance_one(&remaining_norm, &sole_norm))
-            || confusable_segment_readings(sole).is_some_and(|readings| {
+            || (*sole_readings(sole)).as_ref().is_some_and(|readings| {
                 readings.iter().any(|reading| {
                     reading == remaining || (edited_ok && edit_distance_one(reading, remaining))
                 })
@@ -10753,7 +10794,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                         };
                                         *sole == remaining
                                             || *sole == stripped
-                                            || confusable_segment_readings(sole).is_some_and(
+                                            || (*sole_readings(sole)).as_ref().is_some_and(
                                                 |readings| {
                                                     readings.iter().any(|reading| {
                                                         reading == &remaining
@@ -10911,7 +10952,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                             };
                                         *sole == remaining
                                             || *sole == stripped
-                                            || confusable_segment_readings(sole).is_some_and(
+                                            || (*sole_readings(sole)).as_ref().is_some_and(
                                                 |readings| {
                                                     readings.iter().any(|reading| {
                                                         reading == &remaining
@@ -12097,6 +12138,7 @@ fn permuted_segment_predefined_name(
         // segments settle the smallest skip count
         // that could, exactly).
         let mut skippable_hist: [[u32; 16]; 36];
+        let mut skippable_hist_max: [u32; 36];
         let mut skippable_hist_overflow: bool;
         let mut budget: u32 = 2_000_000;
         // Skip-enumeration verdicts by window segment
@@ -12181,7 +12223,7 @@ fn permuted_segment_predefined_name(
             .saturating_mul(4)
             .max(1)
             .next_power_of_two()
-            .clamp(1024, 1 << 16);
+            .clamp(1024, 1 << 18);
         // Distinct segment-id counts of the window
         // body, maintained as it grows (proof219
         // perf: building them from the whole body
@@ -12364,7 +12406,7 @@ fn permuted_segment_predefined_name(
             .saturating_mul(4)
             .max(1)
             .next_power_of_two()
-            .clamp(1024, 1 << 16);
+            .clamp(1024, 1 << 18);
         // Branch-and-bound scratch, reused at every
         // window (proof223 perf: a hostile name sets
         // the search up at a million windows, and
@@ -12391,6 +12433,14 @@ fn permuted_segment_predefined_name(
         let mut bb_ordered_types: Vec<usize> = Vec::new();
         let mut bb_prev_same: Vec<usize> = Vec::new();
         let mut bb_type_ids: Vec<u32> = Vec::new();
+        // Profile-to-type lookup by generation
+        // stamp (proof223 perf: settling each
+        // ordered position's type by linear search
+        // over the types seen so far multiplied
+        // the window setup by the type count).
+        let profile_count = profile_ids.iter().max().map_or(0, |max| *max as usize + 1);
+        let mut bb_type_lookup: Vec<(u32, usize)> = vec![(0, 0); profile_count];
+        let mut bb_type_generation: u32 = 0;
         let mut bb_type_totals: Vec<u32> = Vec::new();
         let mut bb_type_last: Vec<usize> = Vec::new();
         let mut bb_decisions: Vec<u8> = Vec::new();
@@ -12541,6 +12591,7 @@ fn permuted_segment_predefined_name(
             // trailing digit run, is folded in at the
             // gate itself.
             skippable_hist = [[0u32; 16]; 36];
+            skippable_hist_max = [0u32; 36];
             skippable_hist_overflow = false;
             let hist_skip_start = if start_seg < letter_positions[li] {
                 li
@@ -12558,6 +12609,9 @@ fn permuted_segment_predefined_name(
                                     skippable_hist_overflow = true;
                                 } else {
                                     skippable_hist[*count_index][*count as usize] += 1;
+                                    if *count > skippable_hist_max[*count_index] {
+                                        skippable_hist_max[*count_index] = *count;
+                                    }
                                 }
                             }
                         }
@@ -12839,6 +12893,7 @@ fn permuted_segment_predefined_name(
                 // among skippable segments (proof223
                 // perf, see `skippable_hist` above).
                 let mut gate_min_skip = min_skip_excess;
+                let mut gate_range_ok = [false; 29];
                 let window_key_possible =
                     if sequence_dead || possible_remaining == 0 || min_skip_excess > 28 {
                         false
@@ -12847,7 +12902,7 @@ fn permuted_segment_predefined_name(
                             .min(skip_end.saturating_sub(skip_start))
                             .min(window_segments.saturating_sub(2));
                         let (mut top_prefix, mut bottom_prefix) = (0u32, 0u32);
-                        let mut range_ok = [false; 29];
+                        let range_ok = &mut gate_range_ok;
                         let mut any = false;
                         for skips in 1..=max_skips {
                             top_prefix += top_segment_letters[skips - 1];
@@ -12904,7 +12959,21 @@ fn permuted_segment_predefined_name(
                                     break;
                                 }
                                 let mut needed = 0u32;
-                                for value in (1..16u32).rev() {
+                                // Only count values some
+                                // skippable segment (or
+                                // the edge segment)
+                                // actually spells can
+                                // shed the excess
+                                // (proof223 perf: the
+                                // scan ran over every
+                                // value to fifteen for
+                                // every excess letter of
+                                // every window, although
+                                // a segment spells a
+                                // letter at most a few
+                                // times).
+                                let top_value = skippable_hist_max[index].max(edge_count).min(15);
+                                for value in (1..=top_value).rev() {
                                     if excess == 0 {
                                         break;
                                     }
@@ -13143,26 +13212,21 @@ fn permuted_segment_predefined_name(
                         }
                         &eval_counts_owned
                     };
-                    // Every skip count's gate, by the
-                    // same formula the scan above used
-                    // (proof218 perf: settled only here).
-                    let mut skip_gates = [false; 29];
-                    {
-                        let (mut top_prefix, mut bottom_prefix) = (0u32, 0u32);
-                        for skips in 1..29usize {
-                            top_prefix += top_segment_letters[skips - 1];
-                            bottom_prefix += bottom_segment_letters[skips - 1].min(run_letters);
-                            if (skips as u32) < gate_min_skip {
-                                continue;
-                            }
-                            let remaining_low = run_letters.saturating_sub(top_prefix).max(3);
-                            let remaining_high =
-                                run_letters.saturating_sub(bottom_prefix).min(letter_cap);
-                            skip_gates[skips] = remaining_low <= remaining_high
-                                && possible_remaining
-                                    & (((1u64 << (remaining_high + 1)) - 1)
-                                        ^ ((1u64 << remaining_low) - 1))
-                                    != 0;
+                    // Every skip count's gate is the
+                    // gate scan's own range verdict,
+                    // cleared below the smallest skip
+                    // count that can shed the excess
+                    // (proof223 perf: the same
+                    // twenty-eight-count formula was
+                    // settled twice at every window
+                    // that enumerated; a count past
+                    // the scan's bound cannot run in
+                    // the search either, its span and
+                    // segment checks being the bound).
+                    let mut skip_gates = gate_range_ok;
+                    for skips in 1..29usize {
+                        if (skips as u32) < gate_min_skip {
+                            skip_gates[skips] = false;
                         }
                     }
                     // Skip combinations by branch and
@@ -13251,8 +13315,8 @@ fn permuted_segment_predefined_name(
                     // way.
                     let span = skip_end.saturating_sub(skip_start);
                     // A window whose skippable segments
-                    // spell the same count profiles in
-                    // the same order, under the same
+                    // spell the same count profiles as
+                    // a multiset, under the same
                     // remaining counts, letters, digits,
                     // mask, segment count and skip
                     // gates, charges the branch and
@@ -13282,13 +13346,12 @@ fn permuted_segment_predefined_name(
                     // own charges would have exhausted
                     // the budget inside this window,
                     // there being no claim among them.
-                    let bb_runnable = (1..=28usize).any(|skips| {
-                        skip_gates[skips] && window_segments >= skips + 2 && span >= skips
-                    });
+                    let mut bb_runnable = false;
                     let mut bb_gate_mask = 0u32;
                     for skips in 1..29usize {
                         if skip_gates[skips] {
                             bb_gate_mask |= 1u32 << skips;
+                            bb_runnable |= window_segments >= skips + 2 && span >= skips;
                         }
                     }
                     bb_key_profiles.clear();
@@ -13302,6 +13365,31 @@ fn permuted_segment_predefined_name(
                             let profile = profile_ids
                                 [segment_ids[letter_positions[skip_start + offset]] as usize];
                             bb_key_profiles.push(profile);
+                        }
+                        // The memo key is the multiset
+                        // of count profiles, not their
+                        // order (proof223 perf: a
+                        // sliding decoy window spells
+                        // the same profile multiset at
+                        // thousands of phases whose
+                        // orders differ, and each
+                        // re-ran the whole setup and
+                        // search). The classes, their
+                        // remaining counts, letters and
+                        // digits, leaf gates and
+                        // multiplicities are functions
+                        // of the kept count of each
+                        // profile and the facts keyed
+                        // beside the multiset, and a
+                        // charging class meets no prune
+                        // in any order, its partial
+                        // kept counts being part of the
+                        // shared remainder's; a leaf
+                        // past the prefilters is still
+                        // never cached, so no member
+                        // text is consulted on a hit.
+                        bb_key_profiles.sort_unstable();
+                        for profile in &bb_key_profiles {
                             bb_key_hash = (bb_key_hash ^ u64::from(profile + 1))
                                 .wrapping_mul(0x0000_0100_0000_01b3);
                         }
@@ -13389,6 +13477,11 @@ fn permuted_segment_predefined_name(
                         bb_ordered_types.clear();
                         bb_prev_same.clear();
                         bb_type_ids.clear();
+                        bb_type_generation += 1;
+                        if bb_type_generation == u32::MAX {
+                            bb_type_lookup.iter_mut().for_each(|entry| entry.0 = 0);
+                            bb_type_generation = 1;
+                        }
                         bb_type_totals.clear();
                         bb_type_last.clear();
                         bb_ordered_seen.clear();
@@ -13400,7 +13493,8 @@ fn permuted_segment_predefined_name(
                             bb_ordered_pairs.push(&distinct_count_pairs[id as usize][..]);
                             bb_ordered_digits.push(segment_facts[position].digits);
                             let profile = profile_ids[id as usize];
-                            match bb_type_ids.iter().position(|&known| known == profile) {
+                            let known = bb_type_lookup[profile as usize];
+                            match (known.0 == bb_type_generation).then_some(known.1) {
                                 Some(kind) => {
                                     has_duplicates = true;
                                     if bb_type_totals[kind] == 1 {
@@ -13413,6 +13507,8 @@ fn permuted_segment_predefined_name(
                                     bb_type_last[kind] = index;
                                 }
                                 None => {
+                                    bb_type_lookup[profile as usize] =
+                                        (bb_type_generation, bb_type_ids.len());
                                     bb_ordered_types.push(bb_type_ids.len());
                                     bb_prev_same.push(usize::MAX);
                                     bb_ordered_seen.push(0);
@@ -13429,9 +13525,17 @@ fn permuted_segment_predefined_name(
                             bb_type_kept.resize(bb_type_totals.len(), 0);
                         }
                         // The ordered letter counts are
-                        // the same counts sorted largest
-                        // first, settled in place.
-                        bb_ordered_letters.sort_unstable_by(|a, b| b.cmp(a));
+                        // the counts in the order just
+                        // settled, largest first by
+                        // construction (proof223 perf:
+                        // sorting them again at every
+                        // window setup cost more than
+                        // reading them in order).
+                        for index in 0..span {
+                            bb_ordered_letters[index] = segment_facts
+                                [letter_positions[skip_start + bb_order[index]]]
+                                .letters;
+                        }
                         bb_letter_prefix.clear();
                         bb_letter_prefix.resize(span + 1, 0);
                         for index in 0..span {
