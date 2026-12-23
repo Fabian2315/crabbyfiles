@@ -65,7 +65,7 @@ impl ColorInfo {
                     !c.is_control()
                         && !matches!(
                             c,
-                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                         )
                 })
                 .take(512)
@@ -932,7 +932,7 @@ fn sanitize_profile_name(raw: &str) -> String {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect()
@@ -1144,12 +1144,24 @@ fn is_srgb(profile: &Profile) -> bool {
             // Name-only recognition still requires an RGB
             // data space (a CMYK/GRAY profile named "sRGB"
             // is not shown-as-is sRGB) and no negation.
-            let name = profile.name.to_ascii_lowercase();
+            // Tokenised name check: "Not  sRGB" (double
+            // space), "Anti-sRGB" and "Fake sRGB" bypassed
+            // the exact-substring negation list.
+            let tokens: Vec<String> = profile
+                .name
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect();
             profile.space == *b"RGB "
-                && name.contains("srgb")
-                && !name.contains("not srgb")
-                && !name.contains("non-srgb")
-                && !name.contains("not-srgb")
+                && tokens.iter().any(|t| t == "srgb")
+                && !tokens.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "not" | "non" | "anti" | "fake" | "never" | "pseudo" | "like"
+                    )
+                })
         }
         _ => false,
     }
@@ -1192,6 +1204,13 @@ pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
         let body = (data.len() - 14 - 8) as u64;
         if pixels > 100_000_000 || pixels > body.saturating_mul(62) {
             return None;
+        }
+        // The op stream itself must decode: a truncated
+        // RGB op or a run overrunning the image passed
+        // the plausibility checks and claimed converted.
+        match crate::formats::decode_qoi(data) {
+            Ok(img) if img.width == w && img.height == h => {}
+            _ => return None,
         }
         return match data.get(13) {
             Some(1) => Some(ColorInfo {

@@ -154,7 +154,7 @@ impl SlideshowSettings {
                 || line.len() > 1024
                 || line.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
                 })
                 || seen_preserved.contains(&k.trim().to_ascii_lowercase())
                 || matches!(
@@ -245,7 +245,7 @@ impl SlideshowSettings {
                             c.is_control()
                                 || matches!(
                                     c,
-                                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                                    '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                                 )
                         })
                     {

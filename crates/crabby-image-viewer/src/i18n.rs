@@ -67,8 +67,8 @@ impl Locale {
         }
     }
     pub fn from_env() -> Self {
-        let var = |key: &str| std::env::var(key).ok();
-        locale_from_vars(
+        let var = |key: &str| std::env::var_os(key);
+        locale_from_os_vars(
             var("CRABBY_VIEWER_LOCALE").as_deref(),
             var("CRABBY_LOCALE").as_deref(),
             var("LC_ALL").as_deref(),
@@ -83,6 +83,31 @@ impl Locale {
 /// value at a level is absolute: an unparseable explicit
 /// override or LC_ALL means English, never a silent
 /// fallthrough to a lower-precedence locale. Empty is unset.
+/// Env-layer precedence: a non-UTF8 value is present and
+/// unparseable (absolute, per the contract below), not
+/// "unset" — `env::var(..).ok()` mapped NotUnicode to
+/// None and silently fell through to a lower locale.
+pub(crate) fn locale_from_os_vars(
+    crabby_viewer: Option<&std::ffi::OsStr>,
+    crabby: Option<&std::ffi::OsStr>,
+    lc_all: Option<&std::ffi::OsStr>,
+    lc_messages: Option<&std::ffi::OsStr>,
+    lang: Option<&std::ffi::OsStr>,
+) -> Locale {
+    for value in [crabby_viewer, crabby, lc_all, lc_messages, lang] {
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            match v.to_str() {
+                // Whitespace-only is unset, as in
+                // locale_from_vars.
+                Some(text) if text.trim().is_empty() => continue,
+                Some(text) => return Locale::parse(text).unwrap_or(Locale::En),
+                None => return Locale::En,
+            }
+        }
+    }
+    Locale::En
+}
+
 pub(crate) fn locale_from_vars(
     crabby_viewer: Option<&str>,
     crabby: Option<&str>,
@@ -467,5 +492,20 @@ mod tests {
             }
         }
         assert_eq!(strings(Locale::Fr).gallery, "Galerie");
+    }
+
+    #[test]
+    fn non_utf8_env_value_is_absolute() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(b"fr\xff");
+        let de = std::ffi::OsStr::from_bytes(b"de_DE");
+        assert_eq!(
+            locale_from_os_vars(None, None, Some(bad), None, Some(de)),
+            Locale::En
+        );
+        assert_eq!(
+            locale_from_os_vars(None, None, None, None, Some(de)),
+            Locale::De
+        );
     }
 }

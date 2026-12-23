@@ -31,7 +31,7 @@ fn push(fields: &mut Fields, label: &str, value: String) {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(MAX_FIELD_CHARS)
         .collect();

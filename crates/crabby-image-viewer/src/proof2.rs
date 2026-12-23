@@ -26,7 +26,7 @@ pub const MAX_VIOLATIONS: usize = 32;
 fn has_forbidden_text(s: &str) -> bool {
     s.chars().any(|c| {
         (c.is_control() && !c.is_whitespace())
-            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
     })
 }
 

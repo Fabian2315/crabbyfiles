@@ -179,7 +179,15 @@ impl ViewTransform {
             self.pan.y = 0.0;
         }
         let old = self.scale;
-        let new = (old * factor).clamp(MIN_SCALE, MAX_SCALE);
+        // Fit legitimately sits below MIN_SCALE for huge
+        // images: the floor must not snap a zoom-out (or
+        // factor 1.0) into a zoom-in, nor freeze it.
+        let floor = if old < MIN_SCALE {
+            f32::MIN_POSITIVE
+        } else {
+            MIN_SCALE
+        };
+        let new = (old * factor).clamp(floor, MAX_SCALE);
         if (new - old).abs() < f32::EPSILON {
             return;
         }
@@ -225,7 +233,7 @@ impl ViewTransform {
             } else {
                 // Direct set: zoom_at's factor path cannot
                 // represent this ratio.
-                self.scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+                self.scale = scale.clamp(MIN_SCALE.min(self.scale), MAX_SCALE);
                 self.clamp_pan(vp, img_w, img_h);
             }
         }

@@ -49,7 +49,7 @@ impl Recents {
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Crabby Image Viewer recent photos\n");
-        let mut written: Vec<&PathBuf> = Vec::new();
+        let mut written: Vec<PathBuf> = Vec::new();
         for p in self.paths.iter() {
             if written.len() >= MAX_RECENTS {
                 break;
@@ -59,7 +59,10 @@ impl Recents {
             // matches the in-memory one, and stay inside the
             // bounded-load cap: one forged huge path used to
             // make the whole file unloadable.
-            if p.as_os_str().is_empty() || written.contains(&p) {
+            // Alias identity, like record/loader: exact
+            // dedupe let twelve spellings of one file crowd
+            // a unique recent out at the cap.
+            if p.as_os_str().is_empty() || written.contains(&crate::library::normalized_path(p)) {
                 continue;
             }
             let mark = out.len();
@@ -118,7 +121,7 @@ impl Recents {
                         // the exact path.
                         c if matches!(
                             c,
-                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                         ) =>
                         {
                             let mut buf = [0u8; 4];
@@ -138,7 +141,7 @@ impl Recents {
                 out.truncate(mark);
                 continue;
             }
-            written.push(p);
+            written.push(crate::library::normalized_path(p));
         }
         out
     }

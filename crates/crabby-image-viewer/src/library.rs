@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// refused/sanitised everywhere control characters are.
 fn is_forbidden_text_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 fn has_forbidden_text(s: &str) -> bool {
@@ -207,6 +207,9 @@ pub struct PhotoLibrary {
     /// not quadratic in catalog size (the agent Favorites
     /// path inserts the whole gallery, then applies).
     path_index: HashMap<PathBuf, usize>,
+    /// `get_mut` may have mutated a path/id: the index is
+    /// rebuilt before the next insert/apply trusts it.
+    index_dirty: bool,
 }
 
 impl Default for PhotoLibrary {
@@ -259,6 +262,7 @@ impl PhotoLibrary {
             user_albums: Vec::new(),
             next_id: 1,
             path_index: HashMap::new(),
+            index_dirty: false,
         }
     }
 
@@ -279,7 +283,24 @@ impl PhotoLibrary {
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut PhotoEntry> {
+        // The caller may mutate path/id through this
+        // reference; a stale index then applied sidecar
+        // curation to the wrong photo and let duplicate
+        // paths insert.
+        self.index_dirty = true;
         self.photos.iter_mut().find(|p| p.id == id)
+    }
+
+    fn refresh_index(&mut self) {
+        if self.index_dirty {
+            self.path_index = self
+                .photos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (normalized_path(&p.path), i))
+                .collect();
+            self.index_dirty = false;
+        }
     }
 
     /// Insert, assigning a stable id. Duplicate paths are rejected
@@ -290,6 +311,7 @@ impl PhotoLibrary {
         if photo.path.as_os_str().is_empty() {
             return 0;
         }
+        self.refresh_index();
         if let Some(&idx) = self.path_index.get(&normalized_path(&photo.path)) {
             return self.photos[idx].id;
         }
@@ -339,6 +361,7 @@ impl PhotoLibrary {
                 .enumerate()
                 .map(|(i, p)| (normalized_path(&p.path), i))
                 .collect();
+            self.index_dirty = false;
         }
         for album in &mut self.user_albums {
             album.photo_ids.retain(|p| *p != id);
@@ -370,6 +393,9 @@ impl PhotoLibrary {
     /// Count/length capped to what the sidecar round-trips, so
     /// curation can never serialize into an unloadable sidecar.
     pub fn add_tag(&mut self, id: u64, tag: &str) -> bool {
+        if has_forbidden_text(tag) {
+            return false;
+        }
         let tag = tag.trim();
         if tag.is_empty() || tag.chars().count() > 128 || has_forbidden_text(tag) {
             return false;
@@ -663,6 +689,7 @@ impl PhotoLibrary {
     /// photo records matched a known path.
     pub fn apply_sidecar_checked(&mut self, text: &str) -> Result<usize, String> {
         let records = parse_sidecar(text)?;
+        self.refresh_index();
         // Preflight album/member caps against the live
         // library: create_album/member insertion used to
         // silently drop past-cap curation and return Ok,
@@ -972,6 +999,24 @@ impl PhotoLibrary {
             });
         }
         albums.extend(self.user_albums.iter().cloned());
+        // Final uniqueness pass: a folder literally named
+        // like another folder's qualified name (or a month
+        // qualifier colliding with a folder) still produced
+        // two albums sharing one name.
+        let mut seen_names: std::collections::HashSet<String> = Default::default();
+        for album in &mut albums {
+            if !seen_names.insert(album.name.to_lowercase()) {
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{} ({n})", album.name);
+                    if seen_names.insert(candidate.to_lowercase()) {
+                        album.name = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+        }
         albums
     }
 
@@ -998,21 +1043,45 @@ impl PhotoLibrary {
                 .unwrap_or_else(|| PathBuf::from("Library"));
             folders.entry(parent).or_default();
         }
+        // Mirror albums(): cleaned names, case-insensitive
+        // collision counts. Counting raw basenames let a
+        // user album take the qualified name albums()
+        // produces for case-variant / bidi-parent folders.
+        let clean_name = |raw: &str| -> String {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !is_forbidden_text_char(*c))
+                .collect();
+            if cleaned.trim().is_empty() {
+                "Library".to_string()
+            } else {
+                cleaned
+            }
+        };
         let mut basename_counts: HashMap<String, usize> = HashMap::new();
         for parent in folders.keys() {
-            let base = parent
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Library".to_string());
-            *basename_counts.entry(base).or_default() += 1;
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            *basename_counts.entry(base.to_lowercase()).or_default() += 1;
         }
         for parent in folders.keys() {
-            let base = parent
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Library".to_string());
-            let qualified = if basename_counts.get(&base).copied().unwrap_or(0) > 1 {
-                format!("{base} ({})", parent.display())
+            let base = clean_name(
+                &parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_string()),
+            );
+            let qualified = if basename_counts
+                .get(&base.to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                format!("{base} ({})", clean_name(&parent.display().to_string()))
             } else {
                 base.clone()
             };
@@ -1039,6 +1108,11 @@ impl PhotoLibrary {
     /// Create a user album; duplicate names (case-insensitive) are
     /// rejected so the Albums surface stays unambiguous.
     pub fn create_album(&mut self, name: &str) -> bool {
+        // Check before trim: U+2028/U+2029 are whitespace
+        // to trim() but forbidden display text.
+        if has_forbidden_text(name) {
+            return false;
+        }
         let name = name.trim();
         let reserved = self.album_name_reserved(name);
         if name.is_empty()
@@ -1169,6 +1243,20 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
     if text.len() as u64 > crate::safeio::MAX_LIBRARY_SIDECAR_BYTES {
         return Err("library sidecar: exceeds size cap".into());
     }
+    // Canonical form only: the writer emits LF endings and
+    // escapes control/bidi path bytes as \xNN. Raw CR
+    // (CRLF), ESC or bidi in the text is a sidecar no
+    // writer produced.
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(
+                c,
+                '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+    }) {
+        return Err("library sidecar: non-canonical control/bidi text".into());
+    }
     fn unesc_path(s: &str) -> Result<PathBuf, String> {
         // Inverse of the writer's esc_path: \t \n \r \\
         // plus \xNN byte escapes for non-UTF8 Unix paths.
@@ -1182,10 +1270,26 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
                     Some('r') => bytes.push(b'\r'),
                     Some('\\') => bytes.push(b'\\'),
                     Some('x') => {
-                        let hi = chars.next().and_then(|c| c.to_digit(16));
-                        let lo = chars.next().and_then(|c| c.to_digit(16));
-                        match (hi, lo) {
-                            (Some(hi), Some(lo)) => bytes.push((hi * 16 + lo) as u8),
+                        // Canonical \xNN only: lowercase hex,
+                        // and only for bytes the writer escapes
+                        // (printable ASCII rides raw, tab/LF/CR
+                        // have letter escapes).
+                        let hi_c = chars.next();
+                        let lo_c = chars.next();
+                        let hex = |c: Option<char>| {
+                            c.filter(|c| c.is_ascii_digit() || ('a'..='f').contains(c))
+                                .and_then(|c| c.to_digit(16))
+                        };
+                        match (hex(hi_c), hex(lo_c)) {
+                            (Some(hi), Some(lo)) => {
+                                let byte = (hi * 16 + lo) as u8;
+                                if (0x20..=0x7e).contains(&byte)
+                                    || matches!(byte, b'\t' | b'\n' | b'\r')
+                                {
+                                    return Err("library sidecar: non-canonical escape".into());
+                                }
+                                bytes.push(byte);
+                            }
                             _ => return Err("library sidecar: invalid escape".into()),
                         }
                     }

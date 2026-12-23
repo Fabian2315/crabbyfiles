@@ -514,6 +514,7 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     let mut default_data: Vec<u8> = Vec::new();
     let mut seen_iend = false;
     let mut seen_plte = false;
+    let mut seen_header_singletons: Vec<[u8; 4]> = Vec::new();
     let mut prev_kind: [u8; 4] = [0; 4];
     let mut chunk_index = 0usize;
     // Header chunks are copied into every rebuilt frame PNG:
@@ -546,7 +547,10 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
         if kind == b"IDAT" && seen_idat && &prev_kind != b"IDAT" {
             return None;
         }
-        if kind == b"fdAT" && seen_fdat && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
+        // fdAT immediately follows its fcTL (or another
+        // fdAT of the same frame) — including the first
+        // fdAT, which the seen_fdat gate exempted.
+        if kind == b"fdAT" && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
             return None;
         }
         if kind[0].is_ascii_uppercase() && !matches!(kind, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND") {
@@ -684,6 +688,35 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                         return None;
                     }
                     seen_plte = true;
+                }
+                // Singleton header chunks are copied into
+                // every rebuilt frame: duplicates (two gAMA
+                // values) and the iCCP+sRGB conflict make
+                // colour facts ambiguous, as audit/strip
+                // already refuse.
+                if !seen_idat
+                    && matches!(
+                        kind,
+                        b"gAMA"
+                            | b"cHRM"
+                            | b"sRGB"
+                            | b"iCCP"
+                            | b"tRNS"
+                            | b"bKGD"
+                            | b"hIST"
+                            | b"sBIT"
+                            | b"pHYs"
+                            | b"eXIf"
+                    )
+                {
+                    let key: [u8; 4] = kind.try_into().ok()?;
+                    if seen_header_singletons.contains(&key)
+                        || (kind == b"iCCP" && seen_header_singletons.contains(b"sRGB"))
+                        || (kind == b"sRGB" && seen_header_singletons.contains(b"iCCP"))
+                    {
+                        return None;
+                    }
+                    seen_header_singletons.push(key);
                 }
                 if !seen_idat {
                     header_bytes += end - pos;

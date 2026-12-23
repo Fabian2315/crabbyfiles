@@ -369,7 +369,10 @@ mod tests {
             groups: vec![group.clone(), group.clone(), overlap],
             failures: vec![],
         };
-        assert_eq!(scan.reclaimable_bytes(), 50);
+        // Proof13: reclaimable recomputed from facts
+        // (one 100-byte non-keeper), not the forged
+        // group total of 50.
+        assert_eq!(scan.reclaimable_bytes(), 100);
         assert_eq!(scan.non_keepers(), [1].into_iter().collect());
         // A group with no backing facts and a keeper who is
         // not a member counts for nothing.

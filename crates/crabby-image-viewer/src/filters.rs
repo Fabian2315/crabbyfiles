@@ -68,6 +68,43 @@ impl Filter {
             Filter::Invert => "Invert",
         }
     }
+    /// Canonical form apply/history compare by: parameters
+    /// clamped as apply_filter clamps them, NaN resolved
+    /// as apply_filter resolves it, identity Sharpen
+    /// folded to None. NaN != NaN recorded endless no-op
+    /// history steps.
+    pub fn normalized(self) -> Self {
+        match self {
+            Filter::GaussianBlur { sigma } => Filter::GaussianBlur {
+                sigma: if sigma.is_nan() {
+                    1.0
+                } else {
+                    sigma.clamp(0.3, 32.0)
+                },
+            },
+            Filter::Sharpen { amount, sigma } => {
+                if amount.is_nan() || amount <= 0.0 {
+                    Filter::None
+                } else {
+                    Filter::Sharpen {
+                        amount: amount.clamp(0.0, 4.0),
+                        sigma: if sigma.is_nan() {
+                            1.0
+                        } else {
+                            sigma.clamp(0.3, 32.0)
+                        },
+                    }
+                }
+            }
+            Filter::Pixelate { block } => Filter::Pixelate {
+                block: block.clamp(2, 256),
+            },
+            Filter::Posterize { levels } => Filter::Posterize {
+                levels: levels.clamp(2, 32),
+            },
+            other => other,
+        }
+    }
     pub fn is_none(&self) -> bool {
         // Semantic, like the edit identity checks: a
         // Sharpen whose amount clamps to 0 renders the
@@ -155,7 +192,13 @@ pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) ->
     // rather than pack an infinite-weight image as a
     // successful filter.
     let weight_sum: f32 = kernel.iter().flatten().map(|v| (v / div).abs()).sum();
-    if !weight_sum.is_finite() || !(bias.abs() + 255.0 * weight_sum).is_finite() {
+    // Finite-but-absurd weights (centre 1e6) packed a
+    // solid colour as a successful filter, like the
+    // absurd-bias case. Real kernels sum to single digits.
+    if !weight_sum.is_finite()
+        || weight_sum > 64.0
+        || !(bias.abs() + 255.0 * weight_sum).is_finite()
+    {
         return Image::new(0, 0, Vec::new());
     }
     let mut out = Vec::with_capacity(img.pixels.len());
