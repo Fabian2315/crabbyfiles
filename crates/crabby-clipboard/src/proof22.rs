@@ -569,7 +569,7 @@ mod tests {
             c.urls = vec![url.into()];
             assert!(crate::cards::render_vcard(&c).is_err(), "{url}");
         }
-        for url in ["https://192.168.1.1/", "https://example.com/ada"] {
+        for url in ["https://8.8.8.8/", "https://example.com/ada"] {
             let mut c = card();
             c.urls = vec![url.into()];
             assert!(crate::cards::render_vcard(&c).is_ok(), "{url}");

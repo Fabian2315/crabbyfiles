@@ -219,6 +219,17 @@ mod tests {
     fn proof18_render_rrule_interval_zero_refused() {
         let mut event = crate::cards::CalendarEvent::default();
         event.uid = "1".into();
+        // DTSTART is mandatory at render since proof22.
+        event.start = Some(crate::cards::CardDateTime {
+            year: 2026,
+            month: 12,
+            day: 20,
+            hour: 15,
+            minute: 0,
+            second: 0,
+            utc: true,
+            date_only: false,
+        });
         event.recurrence = Some(crate::cards::Recurrence {
             freq: "DAILY".into(),
             interval: 0,

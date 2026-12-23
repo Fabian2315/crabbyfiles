@@ -3029,6 +3029,50 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "wachtwoord",
         "mot de passe",
         "credentials",
+        // Round-22 prose labels / shapes (proof22 union).
+        "private key",
+        "ssh key",
+        "pgp",
+        "confirmation code",
+        "two-factor",
+        "two factor",
+        "emergency code",
+        "lock code",
+        "padlock",
+        "safe code",
+        "vault code",
+        "suitcase",
+        "luggage",
+        "bike lock",
+        "client_secret",
+        "access_token",
+        "auth_token",
+        "login details",
+        "sign-in details",
+        "p4ss",
+        "p@ss",
+        "passw0rd",
+        "s3cret",
+        "t0ken",
+        "heslo",
+        "parola",
+        "salasana",
+        "haslo",
+        "lozinka",
+        "kata sandi",
+        "credit card",
+        "driver license",
+        "license number",
+        "licence number",
+        "member number",
+        "customer number",
+        "policy number",
+        "card number",
+        "begin private",
+        "begin rsa",
+        "begin openssh",
+        "begin ec",
+        "seed words",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -3130,6 +3174,26 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             }
         }
     }
+    // Bare PEM private-key header (proof22): the dashed
+    // armour is handled in the core detector; a copied
+    // header line without dashes (`BEGIN RSA PRIVATE
+    // KEY`) still names key material. Uppercase only, so
+    // lowercase prose about private-key rotation and
+    // public-key headers stay visible.
+    if [
+        "BEGIN PRIVATE KEY",
+        "BEGIN RSA PRIVATE KEY",
+        "BEGIN EC PRIVATE KEY",
+        "BEGIN DSA PRIVATE KEY",
+        "BEGIN OPENSSH PRIVATE KEY",
+        "BEGIN ENCRYPTED PRIVATE KEY",
+        "BEGIN PGP PRIVATE KEY",
+    ]
+    .iter()
+    .any(|header| text.contains(header))
+    {
+        return true;
+    }
     for i in 0..tokens.len() {
         let tok = &*lower[i];
         // netrc: `machine host login user password secret`
@@ -3168,6 +3232,94 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
             }
         }
+        // Contraction / question / verb / value-first
+        // prose (proof22): `password's huntertwo`,
+        // `password? huntertwo`, `change password to
+        // huntertwo`, `huntertwo is the password`. The
+        // value must be a prose password word and the
+        // shape must not continue as ordinary prose
+        // (`password's strength is weak`, `change
+        // password to continue`, `security is the
+        // password to success` stay visible).
+        {
+            let value_ok = |at: usize| -> bool {
+                tokens.get(at).is_some_and(|raw| {
+                    let value = raw.trim_end_matches(['.', ',', ';']);
+                    prose_password_value(value)
+                        && real_value(value)
+                        && !matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "continue"
+                                | "proceed"
+                                | "settings"
+                                | "account"
+                                | "login"
+                                | "stronger"
+                                | "another"
+                                | "emailed"
+                                | "shown"
+                                | "sent"
+                                | "held"
+                        )
+                })
+            };
+            if matches!(
+                word(i),
+                "password's" | "passphrase's" | "password\u{2019}s" | "password?" | "passphrase?"
+            ) && value_ok(i + 1)
+                && !matches!(word(i + 2), "is" | "are" | "was")
+            {
+                return true;
+            }
+            if matches!(word(i), "change" | "reset" | "set")
+                && matches!(word(i + 1), "password" | "passphrase")
+                && word(i + 2) == "to"
+                && value_ok(i + 3)
+            {
+                return true;
+            }
+            if matches!(word(i), "password" | "passphrase")
+                && matches!(word(i + 1), "changed" | "reset")
+                && word(i + 2) == "to"
+                && value_ok(i + 3)
+            {
+                return true;
+            }
+            // Value first, password last: nothing after
+            // `password` but punctuation.
+            if word(i + 1) == "is"
+                && matches!(word(i + 2), "the" | "my")
+                && ((matches!(word(i + 3), "password" | "passphrase") && i + 4 == tokens.len())
+                    || (matches!(word(i + 3), "wifi" | "wi-fi" | "network")
+                        && word(i + 4).trim_end_matches('.') == "password"
+                        && i + 5 == tokens.len()))
+                && value_ok(i)
+            {
+                return true;
+            }
+            // Pipe/semicolon-glued label (`password|…`,
+            // `password;…`): one token, no whitespace.
+            for sep in ['|', ';'] {
+                if let Some((label, value)) = tok.split_once(sep) {
+                    if matches!(
+                        label,
+                        "password"
+                            | "passphrase"
+                            | "passwd"
+                            | "pwd"
+                            | "api_key"
+                            | "client_secret"
+                            | "access_token"
+                            | "secret"
+                            | "token"
+                    ) && prose_password_value(value.trim_end_matches(['.', ',', ';']))
+                        && real_value(value)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
         // Secret-named prose with a copula (proof21):
         // `api key is huntertwo`, `client secret is …`,
         // `door code is purplemonkey`, `combination is
@@ -3187,9 +3339,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             // digit groups, 2 = sort code, 3 = account
             // digits, 4 = routing digits, 5 = passport /
             // licence identifier, 6 = NI number,
-            // 7 = dashed tax identifier.
+            // 7 = dashed tax identifier, 8 = card digits.
             let labelled: Option<(usize, u8)> = match (word(i), word(i + 1), word(i + 2)) {
-                ("gift", "card", "code") | ("sign", "in", "code") => Some((3, 0)),
+                ("gift", "card", "code")
+                | ("sign", "in", "code")
+                | ("two", "factor", "code")
+                | ("bike", "lock", "combination") => Some((3, 0)),
+                ("credit", "card", "number") => Some((3, 8)),
                 ("bank", "account", "number") => Some((3, 3)),
                 ("national", "insurance", "number") => Some((3, 6)),
                 ("driving", "licence", "number") | ("driving", "license", "number") => Some((3, 5)),
@@ -3253,6 +3409,30 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | ("cvv", "code")
                         | ("your", "code")
                         | ("pass", "word")
+                        // Round-22 labels.
+                        | ("seed", "phrase")
+                        | ("mnemonic", "phrase")
+                        | ("recovery", "phrase")
+                        | ("secret", "phrase")
+                        | ("pass", "phrase")
+                        | ("seed", "words")
+                        | ("ssh", "key")
+                        | ("pgp", "key")
+                        | ("gpg", "key")
+                        | ("backup", "code")
+                        | ("confirmation", "code")
+                        | ("two-factor", "code")
+                        | ("recovery", "code")
+                        | ("emergency", "code")
+                        | ("lock", "code")
+                        | ("padlock", "code")
+                        | ("safe", "code")
+                        | ("vault", "code")
+                        | ("luggage", "code")
+                        | ("suitcase", "combination")
+                        | ("login", "details")
+                        | ("sign-in", "details")
+                        | ("kata", "sandi")
                 ) =>
                 {
                     Some((2, 0))
@@ -3261,6 +3441,13 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 ("account", "number", _) => Some((2, 3)),
                 ("routing", "number", _) => Some((2, 4)),
                 ("passport", "number", _) => Some((2, 5)),
+                ("driver", "license", _) | ("license", "number", _) | ("licence", "number", _) => {
+                    Some((2, 5))
+                }
+                ("member", "number", _) | ("customer", "number", _) | ("policy", "number", _) => {
+                    Some((2, 3))
+                }
+                ("card", "number", _) => Some((2, 8)),
                 ("tax", "id", _) => Some((2, 7)),
                 _ if matches!(
                     word(i),
@@ -3274,6 +3461,29 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "senha"
                         | "wachtwoord"
                         | "pass-word"
+                        // Round-22 single labels, incl.
+                        // snake_case and leetspeak spellings.
+                        | "password"
+                        | "password\u{2026}"
+                        | "passphrase"
+                        | "pwd"
+                        | "passwd"
+                        | "code"
+                        | "heslo"
+                        | "parola"
+                        | "salasana"
+                        | "haslo"
+                        | "lozinka"
+                        | "p4ssw0rd"
+                        | "p@ssword"
+                        | "passw0rd"
+                        | "s3cret"
+                        | "t0ken"
+                        | "api_key"
+                        | "client_secret"
+                        | "access_token"
+                        | "auth_token"
+                        | "session_id"
                 ) =>
                 {
                     Some((1, 0))
@@ -3294,12 +3504,47 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 {
                     at += 3;
                 }
-                let colon = lower.get(at - 1).is_some_and(|t| t.ends_with(':'));
-                let value_at = if colon {
+                // Glued separator on the label itself
+                // (`password: …`, `password… …`).
+                let colon = lower.get(at - 1).is_some_and(|t| {
+                    t.ends_with(':') || t.ends_with('\u{2026}') || t.ends_with('\u{2014}')
+                });
+                // `pwd = /home/bob/project` is an
+                // environment assignment, not a password
+                // (proof9): the `pwd` label counts only
+                // with a copula, never `=`/`:`.
+                let value_at = if word(i) == "pwd" && (colon || matches!(word(at), "=" | ":")) {
+                    None
+                } else if colon {
                     Some(at)
+                } else if (word(i) == "salasana" && word(at) == "on")
+                    || (word(i) == "haslo" && word(at) == "to")
+                {
+                    // Finnish/Polish copulas that are also
+                    // English function words: only after
+                    // their own label, so `password to
+                    // continue` stays prose.
+                    Some(at + 1)
                 } else if matches!(
                     word(at),
-                    "is" | "are" | "was" | "-" | "=" | ":" | "ist" | "est" | "es" | "e"
+                    "is"
+                        | "are"
+                        | "was"
+                        | "-"
+                        | "="
+                        | ":"
+                        | "ist"
+                        | "est"
+                        | "es"
+                        | "e"
+                        // Round-22: more copulas and dash /
+                        // ellipsis separators.
+                        | "je"
+                        | "este"
+                        | "adalah"
+                        | "\u{2014}"
+                        | "\u{2013}"
+                        | "\u{2026}"
                 ) {
                     Some(at + 1)
                 } else {
@@ -3351,12 +3596,157 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                             }
                             groups >= 2 && (4..=8).contains(&total)
                         };
+                        // Multiword passphrase value
+                        // (proof22): `password is hunter
+                        // two`, `seed phrase is purple
+                        // monkey`. Every remaining word must
+                        // be a plain word of 3+ letters and
+                        // none may be a function/status word,
+                        // so `password is on the router` and
+                        // `seed phrase is written down
+                        // offline` stay visible. Bounded by
+                        // the token count already in hand.
+                        let multiword = {
+                            let rest = &tokens[value_at..];
+                            (2..=6).contains(&rest.len())
+                                // A leading digit word is a
+                                // spelled count (`code is four
+                                // letters long`), not a
+                                // passphrase word.
+                                && !matches!(
+                                    rest[0].to_ascii_lowercase().as_str(),
+                                    "zero"
+                                        | "one"
+                                        | "two"
+                                        | "three"
+                                        | "four"
+                                        | "five"
+                                        | "six"
+                                        | "seven"
+                                        | "eight"
+                                        | "nine"
+                                        | "ten"
+                                )
+                                && rest.iter().map(|w| w.len()).sum::<usize>() >= 9
+                                && rest.iter().all(|w| {
+                                    let w = w.trim_end_matches(['.', ',', ';']);
+                                    w.len() >= 3
+                                        && w.bytes().all(|b| b.is_ascii_alphabetic())
+                                        && !matches!(
+                                            w.to_ascii_lowercase().as_str(),
+                                            "the"
+                                                | "and"
+                                                | "for"
+                                                | "with"
+                                                | "from"
+                                                | "very"
+                                                | "not"
+                                                | "required"
+                                                | "incorrect"
+                                                | "expired"
+                                                | "enabled"
+                                                | "disabled"
+                                                | "missing"
+                                                | "optional"
+                                                | "strong"
+                                                | "weak"
+                                                | "valid"
+                                                | "invalid"
+                                                | "wrong"
+                                                | "correct"
+                                                | "changed"
+                                                | "visible"
+                                                | "hidden"
+                                                | "known"
+                                                | "unknown"
+                                                | "present"
+                                                | "absent"
+                                                | "temporary"
+                                                | "permanent"
+                                                | "personal"
+                                                | "private"
+                                                | "public"
+                                                | "shared"
+                                                | "unique"
+                                                | "common"
+                                                | "simple"
+                                                | "complex"
+                                                | "secure"
+                                                | "insecure"
+                                                | "default"
+                                                | "custom"
+                                                | "random"
+                                                | "generated"
+                                                | "manual"
+                                                | "automatic"
+                                                | "forgotten"
+                                                | "remembered"
+                                                | "stored"
+                                                | "written"
+                                                | "printed"
+                                                | "available"
+                                                | "unavailable"
+                                                | "emailed"
+                                                | "displayed"
+                                                | "provided"
+                                                | "listed"
+                                                | "noted"
+                                                | "attached"
+                                                | "enclosed"
+                                                | "following"
+                                                | "shown"
+                                                | "sent"
+                                                | "held"
+                                                | "down"
+                                                | "offline"
+                                                | "online"
+                                                | "here"
+                                                | "there"
+                                                | "now"
+                                                | "today"
+                                        )
+                                })
+                        };
+                        // Spelled-digit code (proof22):
+                        // `pin is four eight two nine`.
+                        let spelled_digits = {
+                            let mut count = 0usize;
+                            for next in &tokens[value_at..(value_at + 8).min(tokens.len())] {
+                                let next =
+                                    next.trim_end_matches(['.', ',', ';']).to_ascii_lowercase();
+                                if matches!(
+                                    next.as_str(),
+                                    "zero"
+                                        | "one"
+                                        | "two"
+                                        | "three"
+                                        | "four"
+                                        | "five"
+                                        | "six"
+                                        | "seven"
+                                        | "eight"
+                                        | "nine"
+                                        | "oh"
+                                ) {
+                                    count += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            (3..=8).contains(&count)
+                        };
                         let shaped = match kind {
                             0 => {
                                 prose_ok
                                     || ((3..=8).contains(&value.len())
                                         && value.bytes().all(|b| b.is_ascii_digit()))
                                     || split_digits
+                                    || multiword
+                                    || spelled_digits
+                            }
+                            8 => {
+                                (13..=19).contains(&value.len())
+                                    && value.bytes().all(|b| b.is_ascii_digit())
                             }
                             1 => {
                                 // Combination: at least two
@@ -7236,6 +7626,19 @@ fn decoded_looks_sensitive(bytes: &[u8]) -> bool {
                         "senha",
                         "wachtwoord",
                         "mot de passe",
+                        // Round-22 prose labels.
+                        "seed phrase",
+                        "mnemonic",
+                        "private key",
+                        "backup code",
+                        "confirmation code",
+                        "lock code",
+                        "login details",
+                        "heslo",
+                        "parola",
+                        "salasana",
+                        "lozinka",
+                        "kata sandi",
                     ],
                 ) && has_secret_phrase_or_cli(&normalize_for_detection(text), None))
         }
@@ -7613,6 +8016,10 @@ fn plain_url_slug(t: &str) -> bool {
                     | "unsubscribe"
                     | "activate"
                     | "claim"
+                    // Share/download links are bearer
+                    // links too (proof22).
+                    | "share"
+                    | "download"
             ) && credential_shaped_url_value(pair[1])
             {
                 return false;
@@ -7681,7 +8088,7 @@ fn plain_url_slug(t: &str) -> bool {
                 }
                 // Plain-alpha code on an auth path
                 // (proof21) is not a plain slug either.
-                if key == "code"
+                if matches!(key, "code" | "key")
                     && value.len() >= 9
                     && value.bytes().all(|b| b.is_ascii_alphabetic())
                     && rest
@@ -8338,6 +8745,8 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "magic-link"
                         | "login"
                         | "join"
+                        | "share"
+                        | "download"
                 ) && ((value.len() >= 8
                     && value.bytes().any(|b| b.is_ascii_digit())
                     && value.bytes().any(|b| b.is_ascii_alphabetic())
@@ -8413,7 +8822,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                     let value = value.trim_end_matches(['.', ',', ';']);
                     if matches!(
                         name.to_ascii_lowercase().as_str(),
-                        "sig" | "code" | "signature"
+                        "sig" | "code" | "signature" | "key"
                     ) && ((value.len() >= 16
                         && value.bytes().any(|b| b.is_ascii_digit())
                         && value.bytes().any(|b| b.is_ascii_alphabetic()))
@@ -8421,7 +8830,8 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                         // (proof21): `/magic?code=huntertwo`
                         // is a bearer link; the same parameter
                         // on a search/help path is navigation.
-                        || (name.eq_ignore_ascii_case("code")
+                        || ((name.eq_ignore_ascii_case("code")
+                            || name.eq_ignore_ascii_case("key"))
                             && value.len() >= 9
                             && value.bytes().all(|b| b.is_ascii_alphabetic())
                             && segments.iter().any(|seg| {
