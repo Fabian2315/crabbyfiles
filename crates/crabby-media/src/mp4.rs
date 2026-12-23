@@ -77,7 +77,6 @@ const MAX_CUSTOM_ITEMS: usize = 256;
 const MAX_BRANDS: usize = 256;
 const MAX_BOXES_PER_PARENT: usize = 100_000;
 const MAX_TOP_LEVEL_BOXES: usize = 100_000;
-const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// `moov` read cap for [`probe_mp4_path`]; sample tables for a
 /// feature film are far below this.
@@ -2308,12 +2307,14 @@ fn parse_ilst(body: &[u8], info: &mut Mp4Info) -> Result<()> {
 
 fn parse_ilst_item(typ: &[u8; 4], body: &[u8], info: &mut Mp4Info) -> Result<()> {
     let mut data: Option<(u32, &[u8])> = None;
+    let mut data_count = 0usize;
     let mut mean: Option<String> = None;
     let mut name: Option<String> = None;
     for_each_child(body, "ilst item", &mut |child_typ, child| {
         match child_typ {
             b"data" => {
                 need(child, 8, "ilst data")?;
+                data_count += 1;
                 let type_indicator = be32(child, 0).unwrap_or(0);
                 data = Some((type_indicator, &child[8..]));
             }
@@ -2343,26 +2344,47 @@ fn parse_ilst_item(typ: &[u8; 4], body: &[u8], info: &mut Mp4Info) -> Result<()>
     let meta = &mut info.metadata;
     match typ {
         b"covr" => {
-            let mime = match type_indicator {
-                13 => Some("image/jpeg"),
-                14 => Some("image/png"),
-                _ => None,
-            };
-            match mime {
-                Some(mime) if !value.is_empty() && value.len() <= MAX_COVER_BYTES => {
-                    if meta.cover.is_none() {
-                        meta.cover = Some(Mp4Cover {
-                            mime: mime.to_string(),
-                            bytes: value.to_vec(),
-                        });
+            // The data type indicator is a claim, not proof:
+            // 13 = JPEG and 14 = PNG are the documented image
+            // types, but real muxers also write reserved 0
+            // and other codes for GIF/BMP/WebP/HEIC art. The
+            // bytes decide — sniffed format, dimensions
+            // inside the cover caps — and the sniffed mime
+            // is reported, never the claimed one. A known
+            // text/numeric indicator (1 UTF-8, 2 UTF-16,
+            // 3 S/JIS, 21 integer, 22/23 float) is not image
+            // data however image-shaped the bytes look, and
+            // a covr item with several data boxes is
+            // ambiguous, so it is skipped whole rather than
+            // last-wins. Validation happens here, where the
+            // choice between covr items is made, so a
+            // dimension bomb or a not-yet-decodable format
+            // never shadows a valid decodable later covr.
+            if data_count != 1 {
+                info.warnings.push(format!(
+                    "covr cover art has {data_count} data boxes; skipped"
+                ));
+            } else if matches!(type_indicator, 1 | 2 | 3 | 21 | 22 | 23) {
+                info.warnings.push(format!(
+                    "covr cover art type {type_indicator} is not image data; skipped"
+                ));
+            } else if let Some(art) = crate::track::validated_cover_art(value) {
+                let replace = match &meta.cover {
+                    None => true,
+                    Some(prev) => {
+                        !crate::track::cover_decodable(&prev.mime)
+                            && crate::track::cover_decodable(&art.mime)
                     }
+                };
+                if replace {
+                    meta.cover = Some(Mp4Cover {
+                        mime: art.mime,
+                        bytes: art.bytes,
+                    });
                 }
-                Some(_) => info
-                    .warnings
-                    .push("covr cover art empty or oversized; skipped".to_string()),
-                None => info.warnings.push(format!(
-                    "covr cover art type {type_indicator} not JPEG/PNG; skipped"
-                )),
+            } else {
+                info.warnings
+                    .push("covr cover art is not a bounded image; skipped".to_string());
             }
         }
         b"trkn" | b"disk" => {
@@ -9676,5 +9698,138 @@ mod proof34_tests {
         let cues = index.cues_every(1e-12);
         assert_eq!(cues.len(), 3);
         assert_eq!(cues[2].frame_index, 2);
+    }
+
+    // ---- proof223d seeded helpers ----
+    fn covr_jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn covr_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out
+    }
+    fn covr_gif(w: u16, h: u16) -> Vec<u8> {
+        let mut out = b"GIF89a".to_vec();
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        out
+    }
+    /// M4A with the given ilst items and nothing else
+    /// metadata-shaped.
+    fn m4a_with_ilst(items: Vec<Vec<u8>>) -> Vec<u8> {
+        let ilst = bx(b"ilst", &items.concat());
+        let meta = full_bx(b"meta", 0, 0, &ilst);
+        let udta = bx(b"udta", &meta);
+        let trak = trak(
+            tkhd(1, 1000, 0, 0),
+            mdhd(44100, 44100, "eng"),
+            hdlr(b"soun", "SoundHandler"),
+            vec![stsd(mp4a_entry())],
+        );
+        let mut ftyp_body = b"M4A ".to_vec();
+        ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"M4A mp42isom");
+        [
+            bx(b"ftyp", &ftyp_body),
+            bx(b"moov", &[mvhd(1000, 1000), trak, udta].concat()),
+            bx(b"mdat", &[0u8; 16]),
+        ]
+        .concat()
+    }
+    fn covr_item(indicator: u32, bytes: &[u8]) -> Vec<u8> {
+        bx(b"covr", &data_atom(indicator, bytes))
+    }
+
+    #[test]
+    fn proof223d_covr_indicators_beyond_jpeg_png() {
+        // GIF/BMP/WebP/HEIC covr art (indicators other than
+        // 13/14, incl. reserved 0 written by real muxers) is
+        // cover art with its sniffed mime, not skipped.
+        let gif = covr_gif(8, 8);
+        for indicator in [0u32, 12, 27] {
+            let info = parse_mp4(&m4a_with_ilst(vec![covr_item(indicator, &gif)])).unwrap();
+            let cover = info
+                .metadata
+                .cover
+                .unwrap_or_else(|| panic!("GIF covr indicator {indicator} skipped"));
+            assert_eq!(cover.mime, "image/gif", "indicator {indicator}");
+            assert_eq!(cover.bytes, gif);
+        }
+        // Reserved indicator carrying JPEG, and a lying
+        // indicator (13=JPEG over PNG bytes): the sniffed
+        // type is reported, never the claimed one.
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(0, &covr_jpeg(8, 8))])).unwrap();
+        assert_eq!(info.metadata.cover.expect("covr 0/JPEG").mime, "image/jpeg");
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(13, &covr_png(8, 8))])).unwrap();
+        assert_eq!(info.metadata.cover.expect("covr 13/PNG").mime, "image/png");
+        // A text/numeric indicator is not image data however
+        // image-shaped the bytes look, and non-image bytes
+        // under an image indicator are not cover art.
+        for indicator in [1u32, 2, 21] {
+            let info =
+                parse_mp4(&m4a_with_ilst(vec![covr_item(indicator, &covr_jpeg(8, 8))])).unwrap();
+            assert!(info.metadata.cover.is_none(), "indicator {indicator}");
+        }
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(13, b"not an image")])).unwrap();
+        assert!(info.metadata.cover.is_none());
+    }
+
+    #[test]
+    fn proof223d_covr_bomb_or_ambiguous_never_shadows() {
+        // A dimension-bomb first covr must not shadow a valid
+        // second covr (the bomb is refused at parse, where
+        // the choice between covr items is made).
+        let items = vec![
+            covr_item(14, &covr_png(100000, 100000)),
+            covr_item(13, &covr_jpeg(8, 8)),
+        ];
+        let info = parse_mp4(&m4a_with_ilst(items)).unwrap();
+        assert_eq!(
+            info.metadata.cover.expect("valid second covr").mime,
+            "image/jpeg"
+        );
+        // Alone, the bomb is no cover at all.
+        let info = parse_mp4(&m4a_with_ilst(vec![covr_item(
+            14,
+            &covr_png(100000, 100000),
+        )]))
+        .unwrap();
+        assert!(info.metadata.cover.is_none(), "covr bomb alone");
+        // A covr item with two data boxes is ambiguous: it
+        // is skipped whole (not last-wins), and a clean
+        // later covr still wins.
+        let ambiguous = bx(
+            b"covr",
+            &[
+                data_atom(13, &covr_jpeg(8, 8)),
+                data_atom(14, &covr_png(8, 8)),
+            ]
+            .concat(),
+        );
+        let info = parse_mp4(&m4a_with_ilst(vec![ambiguous.clone()])).unwrap();
+        assert!(info.metadata.cover.is_none(), "ambiguous covr alone");
+        let info = parse_mp4(&m4a_with_ilst(vec![
+            ambiguous,
+            covr_item(13, &covr_jpeg(9, 9)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            info.metadata
+                .cover
+                .expect("clean covr after ambiguous")
+                .bytes,
+            covr_jpeg(9, 9)
+        );
     }
 }
