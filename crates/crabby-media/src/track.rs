@@ -1263,18 +1263,21 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     {
         return None; // auxiliary images are not thumbnails
     }
-    // A grid/overlay item whose canvas counts toward the
-    // reported geometry must name its input items: a
-    // derived canvas with no dimg reference has no tiles
-    // or layers a decoder could compose it from, however
-    // bounded the canvas is. (Identity/tone-map/sample-
-    // transform items state no canvas here, so an orphan
-    // one cannot inflate the reported geometry; their
-    // dimg arity is checked above when present.)
-    for (item_id, ..) in &derived_dims {
-        if !references
-            .iter()
-            .any(|(kind, from, _)| kind == b"dimg" && from == item_id)
+    // Every derived item must name its input items: a
+    // grid/overlay canvas with no dimg reference has no
+    // tiles or layers a decoder could compose it from,
+    // however bounded the canvas is, and an identity/
+    // tone-map/sample-transform item with no dimg has
+    // no input to derive from at all. (An empty dimg
+    // target list is already refused by parse_iref;
+    // iden arity is checked above, grid tile count
+    // above — tmap/sato input counts are not pinned,
+    // as nothing in this repo evidences them.)
+    for (item_id, item_type) in &items {
+        if is_derived(item_type)
+            && !references
+                .iter()
+                .any(|(kind, from, _)| kind == b"dimg" && from == item_id)
         {
             return None;
         }
@@ -6214,13 +6217,22 @@ mod proof223b_tests {
                 (b"cdsc", 4, &[1]),
                 (b"prem", 1, &[2]),
                 (b"dimg", 6, &[5]),
+                (b"dimg", 8, &[1]),
             ],
         );
         assert!(
             cover_from("image/heic", &build(&ok)).is_some(),
             "valid auxl/cdsc/prem"
         );
-        let ok_v1 = e_iref(1, &[(b"auxl", 2, &[1]), (b"cdsc", 3, &[1])]);
+        let ok_v1 = e_iref(
+            1,
+            &[
+                (b"auxl", 2, &[1]),
+                (b"cdsc", 3, &[1]),
+                (b"dimg", 6, &[5]),
+                (b"dimg", 8, &[1]),
+            ],
+        );
         assert!(
             cover_from("image/heic", &build(&ok_v1)).is_some(),
             "auxl/cdsc v1"
@@ -6361,7 +6373,7 @@ mod proof223b_tests {
         // Valid: dimg names exactly the two coded tiles;
         // an identity item may also wrap the whole grid
         // (derived input to iden is legitimate nesting).
-        let ok = e_iref(0, &[(b"dimg", 1, &[2, 3])]);
+        let ok = e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 5, &[6])]);
         assert!(
             cover_from("image/heic", &grid(Some(&ok))).is_some(),
             "grid with tiles"
@@ -6427,7 +6439,7 @@ mod proof223b_tests {
         let matching = g_heic(
             &items,
             &payload,
-            Some(&e_iref(0, &[(b"dimg", 1, &[2, 3])])),
+            Some(&e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 5, &[6])])),
             &ispe(1024, 512),
             &ok_ipma,
         );
@@ -6438,7 +6450,7 @@ mod proof223b_tests {
         let mismatched = g_heic(
             &items,
             &payload,
-            Some(&e_iref(0, &[(b"dimg", 1, &[2, 3])])),
+            Some(&e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 5, &[6])])),
             &ispe(512, 512),
             &ok_ipma,
         );
@@ -6522,5 +6534,71 @@ mod proof223b_tests {
                 "bad auxC {bad_auxc:?}"
             );
         }
+    }
+
+    #[test]
+    fn proof224_heif_orphan_derived_items_refused() {
+        // proof224: grid/iovl orphans were refused in
+        // proof223g, but iden/tmap/sato items declared in
+        // infe with no dimg reference passed: a derived
+        // item with no named input has nothing a decoder
+        // could derive it from. (tmap/sato dimg arity is
+        // deliberately not pinned here: this repo carries
+        // no evidence for their input count beyond naming
+        // them derived types, so only orphanhood — true of
+        // any derivation — is enforced. An empty dimg
+        // target list is already refused by parse_iref.)
+        for derived_type in [b"iden" as &[u8; 4], b"tmap", b"sato"] {
+            // 1 coded master, 2 derived, 3 coded.
+            let items = [(1u16, b"hvc1" as &[u8; 4]), (2, derived_type), (3, b"hvc1")];
+            let build = |iref: Option<&[u8]>| -> Vec<u8> {
+                let mut meta = e_iinf(&items);
+                if let Some(iref) = iref {
+                    meta.extend_from_slice(iref);
+                }
+                meta.extend_from_slice(&e_iprp(&ispe(640, 480), &[]));
+                e_heic(&meta)
+            };
+            // Valid single-input derivation still passes.
+            let ok = e_iref(0, &[(b"dimg", 2, &[1])]);
+            assert!(
+                cover_from("image/heic", &build(Some(&ok))).is_some(),
+                "valid {derived_type:?} with dimg input"
+            );
+            for bad in [
+                // Orphan: no iref at all.
+                None,
+                // Orphan: iref present but carries only an
+                // unrelated thumbnail reference.
+                Some(e_iref(0, &[(b"thmb", 3, &[1])])),
+                // dimg present but with an empty target list.
+                Some(e_iref(0, &[(b"dimg", 2, &[])])),
+            ] {
+                assert!(
+                    cover_from("image/heic", &build(bad.as_deref())).is_none(),
+                    "orphan {derived_type:?} {bad:?}"
+                );
+            }
+        }
+        // A chain is only as sound as its base: iden
+        // wrapping a tmap that names a coded input passes;
+        // the same chain over an orphan tmap is refused.
+        let items = [(1u16, b"hvc1" as &[u8; 4]), (2, b"tmap"), (3, b"iden")];
+        let build = |iref: &[u8]| -> Vec<u8> {
+            let mut meta = e_iinf(&items);
+            meta.extend_from_slice(iref);
+            meta.extend_from_slice(&e_iprp(&ispe(640, 480), &[]));
+            e_heic(&meta)
+        };
+        let ok = e_iref(0, &[(b"dimg", 3, &[2]), (b"dimg", 2, &[1])]);
+        assert!(
+            cover_from("image/heic", &build(&ok)).is_some(),
+            "iden over tmap over coded"
+        );
+        let orphan_base = e_iref(0, &[(b"dimg", 3, &[2])]);
+        assert!(
+            cover_from("image/heic", &build(&orphan_base)).is_none(),
+            "iden over orphan tmap"
+        );
     }
 }
