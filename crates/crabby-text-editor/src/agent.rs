@@ -2008,6 +2008,57 @@ impl AgentApi {
             );
             return Err("indent width must be between 1 and 16".into());
         }
+        // Project the converted size first (proof22):
+        // tab expansion grew the document past the agent
+        // size cap that other growing edits enforce, and
+        // the document-level expansion budget alone
+        // allowed it. Refuse growth past the cap with no
+        // state changed; a conversion that shrinks an
+        // already over-cap document still proceeds.
+        {
+            let text = &self.editor.tabs[tab].text;
+            let current = text.len();
+            let limit = MAX_DOCUMENT_BYTES.max(current);
+            let mut projected = text.bytes().filter(|b| *b == b'\n').count();
+            for line in text.split('\n') {
+                let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let (indent, rest) = line.split_at(indent_len);
+                let new_len = if rest.is_empty() || indent.is_empty() {
+                    line.len()
+                } else {
+                    let mut col = 0usize;
+                    for c in indent.chars() {
+                        col = if c == '\t' {
+                            (col / width + 1).saturating_mul(width)
+                        } else {
+                            col.saturating_add(1)
+                        };
+                    }
+                    let new_indent_len = if to_tabs {
+                        col / width + col % width
+                    } else {
+                        col
+                    };
+                    rest.len().saturating_add(new_indent_len)
+                };
+                projected = projected.saturating_add(new_len);
+                if projected > limit {
+                    break;
+                }
+            }
+            if projected > MAX_DOCUMENT_BYTES && projected > current {
+                self.log(
+                    now,
+                    "convert_indentation",
+                    format!("refused indentation conversion on tab {tab}: document size cap"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "document would exceed agent size cap (max {MAX_DOCUMENT_BYTES} bytes)"
+                ));
+            }
+        }
         let title = audit_title(&self.editor.tabs[tab].title());
         let doc = &mut self.editor.tabs[tab];
         doc.anchor = doc.cursor;
@@ -3310,9 +3361,22 @@ impl AgentApi {
     pub fn syntax_tree_tab(&mut self, tab: usize, now: i64) -> Result<SyntaxTreeStats, String> {
         self.body_gate("syntax_tree_tab", tab, now)?;
         self.doc_or_err("syntax_tree_tab", tab, now)?;
-        let stats = parse_syntax_tree(&self.editor.tabs[tab].text)
-            .map(|t| t.stats())
-            .unwrap_or_default();
+        // Propagate parse refusal (proof22): over-cap
+        // text reported zeroed stats as success (audit
+        // ok), indistinguishable from an empty document.
+        let stats = match parse_syntax_tree(&self.editor.tabs[tab].text) {
+            Ok(tree) => tree.stats(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "syntax_tree_tab",
+                    format!("refused syntax-tree tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         self.log(
             now,
             "syntax_tree_tab",

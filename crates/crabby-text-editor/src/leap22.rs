@@ -1551,6 +1551,23 @@ pub fn fingerprint_message(message: &str) -> String {
         if core.starts_with('/') && core.len() > 1 {
             return "<path>".into();
         }
+        // Bare JWT (proof22): three base64url segments, the
+        // header segment starting `eyJ` (base64 for `{"`).
+        // It is not hexish, so digit-masking left most of
+        // the payload verbatim.
+        let jwt = core.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+        if jwt.starts_with("eyJ") {
+            let segments: Vec<&str> = jwt.split('.').collect();
+            if segments.len() == 3
+                && segments.iter().all(|s| {
+                    s.len() >= 8
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+            {
+                return "<id>".into();
+            }
+        }
         let (digit, alpha) = (
             core.chars().any(|c| c.is_ascii_digit()),
             core.chars().any(|c| c.is_ascii_alphabetic()),
@@ -1585,48 +1602,99 @@ pub fn fingerprint_message(message: &str) -> String {
     // `api_key=…`, `Authorization: Bearer …` and email
     // addresses passed through verbatim (digit runs aside).
     fn sensitive_key(key: &str) -> bool {
-        let norm: String = key
+        // Normalise obfuscation first (proof22):
+        // percent-encoded bytes (`api%5Fkey`, `pass%77ord`),
+        // fullwidth ASCII, and zero-width/format chars
+        // between letters all hid the key from the scan.
+        let bytes = key.as_bytes();
+        let mut decoded = String::with_capacity(key.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    _ => b - b'A' + 10,
+                };
+                decoded.push((hex(bytes[i + 1]) * 16 + hex(bytes[i + 2])) as char);
+                i += 3;
+            } else {
+                let ch_len = key[i..].chars().next().map_or(1, |c| c.len_utf8());
+                decoded.push_str(&key[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+        let norm: String = decoded
             .chars()
+            .map(|c| match c {
+                // Fullwidth ASCII -> ASCII.
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                _ => c,
+            })
             .filter(|c| c.is_ascii_alphanumeric())
             .flat_map(|c| c.to_lowercase())
             .collect();
-        matches!(
-            norm.as_str(),
-            "password"
-                | "passwd"
-                | "pwd"
-                | "secret"
-                | "token"
-                | "apikey"
-                | "auth"
-                | "authorization"
-                | "credential"
-                | "credentials"
-                | "privatekey"
-                | "cookie"
-                | "session"
-                | "secretkey"
-                | "sessionid"
-                | "bearer"
-                | "basic"
-        ) || [
+        // Contains, not just suffix (proof22):
+        // `aws_secret_access_key`, `token_value`,
+        // `password_hash`, `private_key_id` and friends
+        // merely contain the sensitive word. Redaction
+        // errs on the safe side for grouping fingerprints.
+        [
             "password",
             "passwd",
+            "passphrase",
+            "passcode",
             "secret",
             "token",
             "apikey",
             "credential",
-            "credentials",
             "privatekey",
-            "secretkey",
-            "sessionid",
+            "signingkey",
+            "encryptionkey",
+            "accesskey",
+            "masterkey",
+            "authkey",
+            "session",
             "cookie",
+            "authorization",
+            "signature",
+            "otp",
         ]
         .iter()
-        .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
+        .any(|word| norm.contains(word))
+            || matches!(norm.as_str(), "pwd" | "auth" | "bearer" | "basic" | "key")
+            || ["pass", "pwd", "auth"]
+                .iter()
+                .any(|suffix| norm.len() > suffix.len() && norm.ends_with(suffix))
+    }
+    // HTTP auth schemes whose following token(s) are
+    // credentials (proof22: only Bearer/Basic were known,
+    // so Digest/Negotiate/AWS values passed through).
+    // Returns Some(true) for schemes taking `key=value`
+    // parameters, Some(false) for a single credential
+    // blob, None for non-schemes.
+    fn auth_scheme(word: &str) -> Option<bool> {
+        let scheme = word
+            .trim_matches(|c| matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')'))
+            .to_ascii_lowercase();
+        match scheme.as_str() {
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" => Some(false),
+            "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
+            | "scram-sha-256" => Some(true),
+            _ => None,
+        }
     }
     fn email_like(value: &str) -> bool {
-        let core = value.trim_matches(|c| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        // Angle-bracketed (`<alice@example.com>`) and
+        // sentence-final (`alice@example.com.`) forms too
+        // (proof22).
+        let core = value
+            .trim_matches(|c| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'))
+            .trim_end_matches('.');
         match core.split_once('@') {
             Some((local, domain)) => {
                 !local.is_empty()
@@ -1645,8 +1713,15 @@ pub fn fingerprint_message(message: &str) -> String {
     // `https://alice:pw@host/?api_key=…` passed through).
     fn redact_url_parts(token: &str) -> String {
         let mut text = token.to_string();
-        if let Some(scheme_end) = text.find("://") {
-            let authority_start = scheme_end + 3;
+        // Scheme-relative `//alice:pw@host` too (proof22).
+        let authority_start = if let Some(scheme_end) = text.find("://") {
+            Some(scheme_end + 3)
+        } else if text.starts_with("//") {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(authority_start) = authority_start {
             let authority_end = text[authority_start..]
                 .find(['/', '?', '#'])
                 .map(|i| authority_start + i)
@@ -1776,15 +1851,30 @@ pub fn fingerprint_message(message: &str) -> String {
     }
     let mut out: Vec<String> = Vec::new();
     // Previous token was `key:` / `key=` with a sensitive
-    // key (or `Bearer`/`Basic`): this token is the secret.
+    // key (or an auth scheme): this token is the secret.
     let mut redact_next = false;
+    // Previous token was a parameter-taking auth scheme
+    // (Digest, AWS4-…, proof22): following `key=value`
+    // parameter tokens are credentials too, until a
+    // non-parameter token ends the header value.
+    let mut auth_params = false;
     // Previous token was a bare sensitive key: a following
     // `=`/`:` separator makes the token after it secret
     // (`password = hunter2` leaked, proof16).
     let mut pending_key = false;
     for raw_t in truncate_to(message, MAX_LOG_LINE_BYTES).split_whitespace() {
+        // Fullwidth separators (`password＝…`, `password：…`)
+        // hid the assignment from the ASCII scan (proof22).
+        let normalized;
+        let raw_t: &str = if raw_t.contains(['\u{ff1d}', '\u{ff1a}']) {
+            normalized = raw_t.replace('\u{ff1d}', "=").replace('\u{ff1a}', ":");
+            &normalized
+        } else {
+            raw_t
+        };
         let owned;
         let t: &str = if raw_t.contains("://")
+            || raw_t.starts_with("//")
             || raw_t.contains('?')
             || raw_t.contains('#')
             || ((raw_t.contains('&') || raw_t.contains(';')) && raw_t.contains('='))
@@ -1797,6 +1887,21 @@ pub fn fingerprint_message(message: &str) -> String {
         } else {
             raw_t
         };
+        // A sensitive assignment ending in an auth scheme
+        // (`/x?Authorization=Bearer …`) arms redaction for
+        // the next token, even when URL redaction already
+        // replaced the scheme in `t` (proof22).
+        let raw_arm = raw_t
+            .rsplit(['?', '&', ';', '#'])
+            .next()
+            .and_then(|segment| segment.split_once(['=', ':']))
+            .and_then(|(key, value)| {
+                if sensitive_key(key) {
+                    auth_scheme(value)
+                } else {
+                    None
+                }
+            });
         if pending_key {
             pending_key = false;
             if t == "=" || t == ":" {
@@ -1806,48 +1911,110 @@ pub fn fingerprint_message(message: &str) -> String {
             }
         }
         if redact_next {
-            redact_next = false;
-            // `Authorization: Bearer <secret>`: the scheme
-            // word is not the secret; redact what follows.
-            let scheme = t
-                .trim_matches(|c| matches!(c, ',' | ';' | ':'))
-                .to_ascii_lowercase();
-            if scheme == "bearer" || scheme == "basic" {
-                out.push(scheme);
-                redact_next = true;
+            // Auth-scheme parameters (`Digest username="…",
+            // response="…"`, AWS `Credential=…, Signature=…`)
+            // keep redacting while parameter-shaped.
+            if auth_params {
+                if let Some((key, _)) = t.split_once('=') {
+                    let key_core =
+                        key.trim_matches(|c| matches!(c, ',' | ';' | '"' | '\'' | '(' | '['));
+                    if !key_core.is_empty()
+                        && key_core
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    {
+                        out.push(format!("{}=<redacted>", map_token(key_core)));
+                        continue;
+                    }
+                }
+                auth_params = false;
+                redact_next = false;
+                // Fall through: this token is past the
+                // header value and is processed normally.
             } else {
-                out.push("<redacted>".into());
+                redact_next = false;
+                // `Authorization: Bearer <secret>` (quoted
+                // scheme included, proof22): the scheme
+                // word is not the secret; redact what
+                // follows it.
+                if let Some(params) = auth_scheme(t) {
+                    out.push(
+                        t.trim_matches(|c| {
+                            matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')')
+                        })
+                        .to_ascii_lowercase(),
+                    );
+                    redact_next = true;
+                    auth_params = params;
+                } else {
+                    out.push("<redacted>".into());
+                }
+                continue;
+            }
+        }
+        if t.starts_with(['"', '\'']) {
+            // Quoted scheme (`"Bearer" <secret>`) and quoted
+            // sensitive key (`"password" = …`) still arm
+            // redaction for what follows (proof22).
+            let core = t.trim_matches(|c| {
+                matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')')
+            });
+            if let Some(params) = auth_scheme(core) {
+                out.push(core.to_ascii_lowercase());
+                redact_next = true;
+                auth_params = params;
+            } else {
+                if sensitive_key(core) {
+                    pending_key = true;
+                }
+                out.push("<str>".into());
             }
             continue;
         }
-        if t.starts_with(['"', '\'']) {
-            out.push("<str>".into());
-            continue;
-        }
         // `key=value` / `key:value` / bare `key:` forms.
+        // The key charset is deliberately not restricted
+        // (proof22): `{password}=…`, `api%5Fkey=…` and
+        // zero-width-joined keys are recognised through
+        // `sensitive_key` normalisation, while
+        // non-sensitive keys fall through unchanged.
         let sep = t.find(['=', ':']);
         if let Some(sep) = sep {
             let (key, rest) = t.split_at(sep);
             let value = &rest[1..];
-            let key_core = key.trim_matches(|c| matches!(c, ',' | ';' | '(' | '['));
-            if !key_core.is_empty()
-                && key_core
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            {
-                if sensitive_key(key_core) {
-                    if value.is_empty() {
-                        out.push(format!("{}{}", map_token(key), &rest[..1]));
+            let key_core =
+                key.trim_matches(|c| matches!(c, ',' | ';' | '(' | '[' | '{' | '"' | '\''));
+            if !key_core.is_empty() && sensitive_key(key_core) {
+                if value.is_empty() {
+                    out.push(format!("{}{}", map_token(key), &rest[..1]));
+                    redact_next = true;
+                } else if let Some(params) = auth_scheme(value) {
+                    // `Authorization=Bearer <secret>`: the
+                    // scheme is the value here and the
+                    // secret is the NEXT token (proof22);
+                    // redacting only the scheme cleared
+                    // state and leaked it.
+                    out.push(format!(
+                        "{}{}{}",
+                        map_token(key),
+                        &rest[..1],
+                        value
+                            .trim_matches(|c| { matches!(c, ',' | ';' | '"' | '\'' | '<' | '>') })
+                            .to_ascii_lowercase()
+                    ));
+                    redact_next = true;
+                    auth_params = params;
+                } else {
+                    out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                    if let Some(params) = raw_arm {
                         redact_next = true;
-                    } else {
-                        out.push(format!("{}{}<redacted>", map_token(key), &rest[..1]));
+                        auth_params = params;
                     }
-                    continue;
                 }
-                if email_like(value) {
-                    out.push(format!("{}{}<email>", map_token(key), &rest[..1]));
-                    continue;
-                }
+                continue;
+            }
+            if !key_core.is_empty() && email_like(value) {
+                out.push(format!("{}{}<email>", map_token(key), &rest[..1]));
+                continue;
             }
         }
         if email_like(t) {
@@ -1855,16 +2022,18 @@ pub fn fingerprint_message(message: &str) -> String {
             continue;
         }
         let mapped = map_token(t);
-        if mapped == "bearer" || mapped == "basic" {
+        // Bare auth scheme arms redaction for the
+        // credential / parameters that follow.
+        if let Some(params) = auth_scheme(t) {
             redact_next = true;
+            auth_params = params;
         }
-        let bare = t.trim_matches(|c| matches!(c, ',' | ';' | '(' | '[' | ')' | ']'));
-        if !bare.contains(['=', ':'])
-            && bare
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            && sensitive_key(bare)
-        {
+        if let Some(params) = raw_arm {
+            redact_next = true;
+            auth_params = params;
+        }
+        let bare = t.trim_matches(|c| matches!(c, ',' | ';' | '(' | '[' | ')' | ']' | '{' | '}'));
+        if !bare.contains(['=', ':']) && sensitive_key(bare) {
             pending_key = true;
         }
         if !mapped.is_empty() {

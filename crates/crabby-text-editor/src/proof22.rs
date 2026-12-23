@@ -235,7 +235,10 @@ mod tests {
         let op = b.build("remy", 1).unwrap();
         assert_eq!(op.components().len(), 2, "{:?}", op.components().len());
         assert!(matches!(op.components()[0], Component::Insert(_)));
-        assert!(matches!(op.components()[1], Component::Delete(9_999)));
+        // 10_000 pairs delete 10_000 base chars in total
+        // (the seeded 9_999 could not validate against
+        // base_len 10_000; corrected in the fix commit).
+        assert!(matches!(op.components()[1], Component::Delete(10_000)));
         assert!(op.validate().is_ok());
     }
 
@@ -295,8 +298,7 @@ mod tests {
         }
         let written = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let client =
-            crate::lsp::LspClient::from_transport(Box::new(Shared(written.clone())), rx);
+        let client = crate::lsp::LspClient::from_transport(Box::new(Shared(written.clone())), rx);
         (client, written, tx)
     }
 
@@ -331,9 +333,7 @@ mod tests {
         let sender = tx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            let _ = sender.send(Ok(
-                Json::parse(r#"{"jsonrpc":"2.0","id":1}"#).unwrap()
-            ));
+            let _ = sender.send(Ok(Json::parse(r#"{"jsonrpc":"2.0","id":1}"#).unwrap()));
         });
         let out = client.initialize(None, Duration::from_secs(5));
         let err = out.expect_err("result-less response accepted");
@@ -368,10 +368,8 @@ mod tests {
             1,
             "malformed publish cleared diagnostics"
         );
-        tx.send(Ok(publish(
-            r#"{"uri":"file:///a.rs","diagnostics":{}}"#,
-        )))
-        .unwrap();
+        tx.send(Ok(publish(r#"{"uri":"file:///a.rs","diagnostics":{}}"#)))
+            .unwrap();
         client.poll();
         assert_eq!(client.diagnostics_for("file:///a.rs").len(), 1);
     }

@@ -556,6 +556,16 @@ impl Crdt {
             self.stats.duplicate_ops = self.stats.duplicate_ops.saturating_add(1);
             return Integrated::Duplicate;
         }
+        // Self-dependency (proof22): an op anchored on /
+        // deleting itself waits on itself and buffered
+        // forever instead of being refused. Checked after
+        // the duplicate/conflict check so a forged
+        // self-delete reusing a known id still surfaces
+        // as a conflict (proof9).
+        if op.dependency() == Some(op.id()) {
+            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            return Integrated::Refused;
+        }
         // Dependency seen but absent as an element: it was
         // garbage-collected (or never was an element). An
         // insert anchored on it can never drain — buffering
@@ -757,11 +767,24 @@ impl Crdt {
         if !dominated {
             return 0;
         }
-        let stable = |id: Id| {
-            replica_vectors
-                .iter()
-                .all(|v| v.get(&id.actor).is_some_and(|&f| f >= id.seq))
-        };
+        // Collapse the supplied vectors to the per-actor
+        // minimum frontier once (proof22): checking every
+        // vector per tombstone was tombstones x vectors.
+        // An actor missing from any vector is not stable.
+        let mut collapsed: BTreeMap<u32, u64> = replica_vectors[0].clone();
+        for vector in &replica_vectors[1..] {
+            collapsed.retain(|actor, frontier| match vector.get(actor) {
+                Some(&other) => {
+                    *frontier = (*frontier).min(other);
+                    true
+                }
+                None => false,
+            });
+            if collapsed.is_empty() {
+                break;
+            }
+        }
+        let stable = |id: Id| collapsed.get(&id.actor).is_some_and(|&f| f >= id.seq);
         let mut doomed: Vec<Id> = Vec::new();
         for el in self.elements.values() {
             let Some(deleter) = el.deleted_by else {
@@ -844,7 +867,17 @@ impl Crdt {
         // (adopting it would mark live data seen and lose it
         // permanently), and adoption never covers an op still
         // pending here (drain would drop it as a duplicate).
-        self.clock = self.clock.max(other.clock);
+        // Adopt the source clock only on a clean merge
+        // (proof22): a conflicting/refused bound-ts insert
+        // in the source pinned the local clock through
+        // state sync even though the op itself was
+        // rejected, disabling insert_local forever.
+        // Applied inserts already raised the clock via
+        // `apply`; this covers GC'd history on clean
+        // merges.
+        if refused_actors.is_empty() {
+            self.clock = self.clock.max(other.clock);
+        }
         for (&actor, &frontier) in &other.vector {
             if refused_actors.contains(&actor) {
                 continue;
@@ -1004,9 +1037,18 @@ impl Crdt {
                         seq: after_seq,
                     })
                 };
+                if after == Some(id) {
+                    return None;
+                }
                 let code = u32::try_from(num(5)?).ok()?;
                 let ch = char::from_u32(code)?;
                 let ts = num(6)?;
+                // Same admission bound as `integrate`
+                // (proof22): decode admitted clock-pinning
+                // timestamps integrate would refuse.
+                if ts > u64::MAX - 1_000_000 {
+                    return None;
+                }
                 Some(Op::Insert { id, after, ch, ts })
             }
             "d" => {
@@ -1018,13 +1060,14 @@ impl Crdt {
                 if t_seq == 0 || t_seq == u64::MAX {
                     return None;
                 }
-                Some(Op::Delete {
-                    id,
-                    target: Id {
-                        actor: t_actor,
-                        seq: t_seq,
-                    },
-                })
+                let target = Id {
+                    actor: t_actor,
+                    seq: t_seq,
+                };
+                if target == id {
+                    return None;
+                }
+                Some(Op::Delete { id, target })
             }
             _ => None,
         }
@@ -1217,7 +1260,8 @@ mod tests {
             }),
             Integrated::Refused
         );
-        // Self-anchored insert can never integrate; buffers.
+        // Self-anchored insert can never integrate; it is
+        // refused rather than buffered forever (proof22).
         assert_eq!(
             c.integrate(Op::Insert {
                 id: Id { actor: 2, seq: 5 },
@@ -1225,7 +1269,7 @@ mod tests {
                 ch: 'x',
                 ts: 5
             }),
-            Integrated::Buffered
+            Integrated::Refused
         );
         assert_eq!(c.text(), "");
         // Delete of unknown target buffers; double delete is fine.
