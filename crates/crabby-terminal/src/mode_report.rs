@@ -548,10 +548,25 @@ pub fn apply_change(state: &mut ModeState, change: &ModeChange) -> Vec<ChangeOut
                 .collect()
         }
         ModeChange::Restore(ids) => {
-            state.restore(ids);
-            ids.iter()
-                .take(MAX_MODES_PER_SEQUENCE)
-                .map(|&id| outcome_for(state, id))
+            // Report per-mode movement (proof15): restore
+            // flips modes back, and `changed: false`
+            // unconditionally told redraw/damage counters
+            // nothing moved.
+            let capped: Vec<ModeId> = ids.iter().take(MAX_MODES_PER_SEQUENCE).copied().collect();
+            let before: Vec<bool> = capped
+                .iter()
+                .map(|&id| state.status(id).is_effective_set())
+                .collect();
+            state.restore(&capped);
+            capped
+                .iter()
+                .zip(before)
+                .map(|(&id, was)| match outcome_for(state, id) {
+                    ChangeOutcome::Applied { .. } => ChangeOutcome::Applied {
+                        changed: state.status(id).is_effective_set() != was,
+                    },
+                    other => other,
+                })
                 .collect()
         }
     }

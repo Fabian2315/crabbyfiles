@@ -605,6 +605,17 @@ pub fn delta_e_cam16(a: Xyz, b: Xyz, viewing: &Cam16Viewing) -> Option<f64> {
 /// `leap18`, then viewed under `viewing` — pass a D65-white
 /// viewing unless deliberately modelling a mismatch.
 pub fn cam16_from_argb(argb: u32, viewing: &Cam16Viewing) -> Option<Cam16> {
+    // Premultiply by alpha, as cam16_canvas_report
+    // does: alpha-1 stored RGB is (nearly) invisible
+    // and must not report opaque appearance correlates
+    // (proof round 15).
+    let a = (argb >> 24) as f64 / 255.0;
+    let argb = if a >= 1.0 {
+        argb
+    } else {
+        let ch = |shift: u32| (((argb >> shift) & 0xff) as f64 * a).round() as u32;
+        (argb & 0xff00_0000) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    };
     cam16_forward(argb_to_xyz(argb), viewing)
 }
 
@@ -623,7 +634,11 @@ pub fn cam16_to_argb(j: f64, c: f64, h: f64, alpha: u8, viewing: &Cam16Viewing) 
 /// is exact only if both whites are D65 or the result
 /// stays in gamut. Alpha preserved.
 pub fn appearance_adapt_argb(argb: u32, from: &Cam16Viewing, to: &Cam16Viewing) -> Option<u32> {
-    let cam = cam16_from_argb(argb, from)?;
+    // Adaptation preserves the stored colour's
+    // appearance and the alpha separately, so it reads
+    // the unpremultiplied RGB (cam16_from_argb reports
+    // the visible, premultiplied colour instead).
+    let cam = cam16_forward(argb_to_xyz(argb), from)?;
     let alpha = (argb >> 24) as u8;
     cam16_to_argb(cam.j, cam.c, cam.h, alpha, to)
 }
@@ -1107,6 +1122,33 @@ pub fn invert_cmy(model: &NeugebauerModel, target_rgb: [f64; 3]) -> Option<([f64
     if !identifiable {
         return None;
     }
+    // Per-ink identifiability (proof round 15): an ink
+    // whose primaries are identical with/without it is
+    // inert, and its returned coverage would be
+    // fabricated even when the other inks identify.
+    for ink in 0..3 {
+        let mut ink_identifiable = false;
+        for mask in 0..8usize {
+            if mask & (1 << ink) != 0 {
+                continue;
+            }
+            let cov = |m: usize| {
+                [
+                    if m & 1 != 0 { 1.0 } else { 0.0 },
+                    if m & 2 != 0 { 1.0 } else { 0.0 },
+                    if m & 4 != 0 { 1.0 } else { 0.0 },
+                ]
+            };
+            let without = model.predict_with_n(&cov(mask), model.n)?;
+            let with = model.predict_with_n(&cov(mask | (1 << ink)), model.n)?;
+            if (0..3).any(|i| (with[i] - without[i]).abs() > 1e-12) {
+                ink_identifiable = true;
+            }
+        }
+        if !ink_identifiable {
+            return None;
+        }
+    }
     let objective = |cov: [f64; 3]| -> f64 {
         match model.predict_with_n(&cov, model.n) {
             Some(p) => (0..3).map(|i| (p[i] - target_rgb[i]).powi(2)).sum(),
@@ -1337,7 +1379,10 @@ mod tests {
         let dark = Cam16Viewing::dark(WhitePoint::D65.xyz(), 5.0).unwrap();
         let adapted = appearance_adapt_argb(0x80ff_ffff, &average, &dark).unwrap();
         assert_eq!(adapted >> 24, 0x80); // alpha preserved
-        let cam = cam16_from_argb(adapted, &dark).unwrap();
+                                         // cam16_from_argb now reports the premultiplied
+                                         // visible colour (proof15), so read the stored
+                                         // RGB back at full alpha.
+        let cam = cam16_from_argb(adapted | 0xff00_0000, &dark).unwrap();
         assert!(approx(cam.j, 100.0, 1.0), "adapted white J {}", cam.j);
     }
     #[test]

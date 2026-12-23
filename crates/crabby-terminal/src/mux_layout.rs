@@ -1175,13 +1175,15 @@ impl Session {
         if self.windows.len() >= MAX_WINDOWS {
             return Err(format!("window cap ({MAX_WINDOWS}) reached"));
         }
-        let next_id = self
-            .windows
-            .iter()
-            .flat_map(|w| w.layout.leaf_ids())
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(0);
+        // A forged layout already holding u32::MAX leaves
+        // no id space: refuse instead of overflowing /
+        // wrapping to a duplicate id 0 (proof15).
+        let next_id = match self.windows.iter().flat_map(|w| w.layout.leaf_ids()).max() {
+            Some(m) => m
+                .checked_add(1)
+                .ok_or_else(|| "pane id space exhausted".to_string())?,
+            None => 0,
+        };
         self.windows.push(Window {
             name: name.to_string(),
             layout: Node::Leaf {
@@ -1222,10 +1224,13 @@ impl Session {
             return;
         }
         let n = self.windows.len();
+        // Normalise a forged index first: usize::MAX + 1
+        // overflowed instead of cycling (proof15).
+        let current = self.active_window % n;
         self.active_window = if forward {
-            (self.active_window + 1) % n
+            (current + 1) % n
         } else {
-            (self.active_window + n - 1) % n
+            (current + n - 1) % n
         };
     }
 
@@ -1258,16 +1263,22 @@ impl Session {
     /// Counts-and-names summary; no pane content exists at
     /// this layer to leak.
     pub fn summary(&self) -> String {
+        // Forged names/windows are sanitised and bounded
+        // (proof15): the summary is an agent/UI surface,
+        // not an escape echo, and a forged 10k-window
+        // session must not mint an unbounded string.
+        const MAX_SUMMARY_WINDOWS: usize = 64;
         let windows: Vec<String> = self
             .windows
             .iter()
+            .take(MAX_SUMMARY_WINDOWS)
             .enumerate()
             .map(|(i, w)| {
                 format!(
                     "{}{}:{}({} pane(s){})",
                     if i == self.active_window { "*" } else { "" },
                     i,
-                    w.name,
+                    crate::host_osc::sanitize_host_text(&w.name, MAX_NAME_CHARS),
                     w.layout.leaf_count(),
                     if w.zoomed_pane.is_some() {
                         ", zoomed"
@@ -1278,11 +1289,16 @@ impl Session {
             })
             .collect();
         format!(
-            "session {}: {} window(s), {} pane(s) [{}]",
-            self.name,
+            "session {}: {} window(s), {} pane(s) [{}{}]",
+            crate::host_osc::sanitize_host_text(&self.name, MAX_NAME_CHARS),
             self.windows.len(),
             self.pane_count(),
-            windows.join(" ")
+            windows.join(" "),
+            if self.windows.len() > MAX_SUMMARY_WINDOWS {
+                " ..."
+            } else {
+                ""
+            }
         )
     }
 }

@@ -434,7 +434,9 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
     let mut dqt_tables: std::collections::HashMap<u8, Vec<u8>> = Default::default();
     let mut dht_tables: std::collections::HashMap<u8, Vec<u8>> = Default::default();
     let mut sof_quant_selectors: Vec<u8> = Vec::new();
-    let mut seen_dac = false;
+    let mut sof_marker: Option<u8> = None;
+    let mut scanned_ids: HashSet<u8> = HashSet::new();
+    let mut dac_tables: HashSet<u8> = HashSet::new();
     loop {
         if pos >= data.len() {
             report.error("jpeg-truncated", "file ends before EOI");
@@ -524,6 +526,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                     report.error("jpeg-duplicate-sof", "second SOF segment");
                 }
                 seen_sof = true;
+                sof_marker = Some(marker);
                 let body = &data[payload.clone()];
                 if body.len() >= 6 {
                     let h = u16::from_be_bytes([body[1], body[2]]) as u64;
@@ -732,21 +735,43 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             );
                         }
                     }
-                    if !seen_dac {
-                        for c in 0..body[0] as usize {
-                            let selectors = body[2 + 2 * c];
-                            for (class, id) in [(0u8, selectors >> 4), (1u8, selectors & 0x0F)] {
-                                if !dht_tables.contains_key(&((class << 4) | id)) {
+                    // Process/table agreement: DAC belongs
+                    // to arithmetic processes, DHT to
+                    // Huffman ones; DAC must not satisfy a
+                    // Huffman scan's undefined tables.
+                    let arithmetic =
+                        matches!(sof_marker, Some(0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF));
+                    if !arithmetic && !dac_tables.is_empty() {
+                        report.error("jpeg-dac-in-huffman", "DAC segment in a Huffman process");
+                    }
+                    for c in 0..body[0] as usize {
+                        scanned_ids.insert(body[1 + 2 * c]);
+                        let selectors = body[2 + 2 * c];
+                        for (class, id) in [(0u8, selectors >> 4), (1u8, selectors & 0x0F)] {
+                            let key = (class << 4) | id;
+                            if arithmetic {
+                                if !dac_tables.contains(&key) {
                                     report.error(
-                                        "jpeg-undefined-dht",
-                                        format!(
-                                            "SOS {} Huffman table {id} never defined",
-                                            if class == 0 { "DC" } else { "AC" }
-                                        ),
+                                        "jpeg-undefined-dac",
+                                        format!("SOS arithmetic table {key:02X} never defined"),
                                     );
                                 }
+                            } else if !dht_tables.contains_key(&key) {
+                                report.error(
+                                    "jpeg-undefined-dht",
+                                    format!(
+                                        "SOS {} Huffman table {id} never defined",
+                                        if class == 0 { "DC" } else { "AC" }
+                                    ),
+                                );
                             }
                         }
+                    }
+                    if body[0] > 4 {
+                        report.error(
+                            "jpeg-scan-too-many-components",
+                            format!("SOS scans {} components (max 4)", body[0]),
+                        );
                     }
                     // Spectral selection / successive
                     // approximation trailing bytes: Ss<=Se<=63,
@@ -760,6 +785,23 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                         report.error(
                             "jpeg-bad-spectral-selection",
                             format!("SOS Ss {ss} Se {se} Ah/Al {ah_al:02X}"),
+                        );
+                    }
+                    let progressive = matches!(sof_marker, Some(0xC2 | 0xC6 | 0xCA | 0xCE));
+                    let lossless = matches!(sof_marker, Some(0xC3 | 0xC7 | 0xCB | 0xCF));
+                    let spectral_ok = if lossless {
+                        ss <= 7 && se == 0 && ah_al >> 4 == 0
+                    } else if progressive {
+                        ss == 0 || body[0] == 1
+                    } else {
+                        ss == 0 && se == 63 && ah_al == 0
+                    };
+                    if seen_sof && !spectral_ok {
+                        report.error(
+                            "jpeg-spectral-process-mismatch",
+                            format!(
+                                "SOS Ss {ss} Se {se} Ah/Al {ah_al:02X} does not match its process"
+                            ),
                         );
                     }
                 }
@@ -795,7 +837,30 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                     report.info("jpeg-iptc-present", "Photoshop APP13 segment present");
                 }
             }
-            0xCC => seen_dac = true,
+            0xCC => {
+                let body = &data[payload.clone()];
+                if body.is_empty()
+                    || body.len() % 2 != 0
+                    || body.iter().step_by(2).any(|&b| b >> 4 > 1 || b & 0x0F > 3)
+                {
+                    report.error("jpeg-bad-dac", "DAC is not whole conditioning pairs");
+                } else {
+                    for pair in body.chunks_exact(2) {
+                        dac_tables.insert(pair[0]);
+                    }
+                }
+            }
+            0xDC | 0xDD => {
+                if payload.end - payload.start != 2 {
+                    report.error(
+                        "jpeg-bad-dnl-dri",
+                        format!(
+                            "FF{marker:02X} payload is {} bytes, not 2",
+                            payload.end - payload.start
+                        ),
+                    );
+                }
+            }
             0xFE => report.info("jpeg-comment-present", "COM segment present"),
             _ => {}
         }
@@ -819,6 +884,12 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                     i += 1;
                 }
             }
+            if i == pos {
+                report.error(
+                    "jpeg-empty-scan",
+                    "SOS immediately followed by a marker: no entropy data",
+                );
+            }
             if i + 1 >= data.len() {
                 report.error("jpeg-truncated", "entropy data runs to EOF without EOI");
                 break;
@@ -838,6 +909,12 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
     }
     if seen_eoi && !seen_sos {
         report.error("jpeg-missing-sos", "EOI reached with no SOS (no scan data)");
+    }
+    if seen_eoi && seen_sos && sof_ids.iter().any(|id| !scanned_ids.contains(id)) {
+        report.error(
+            "jpeg-incomplete-scan-coverage",
+            "frame components with no scan data",
+        );
     }
     (segments, report)
 }
@@ -884,6 +961,8 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     let mut seq_expected = 0u32;
     let mut prev_kind: [u8; 4] = [0; 4];
     let mut seen_fdat = false;
+    let mut plte_entries = 0usize;
+    let mut frame_has_data = true;
     while pos + 8 <= data.len() {
         let Some(len) = be_u32(data, pos) else { break };
         let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
@@ -961,6 +1040,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 | b"cICP"
                 | b"mDCv"
                 | b"cLLI"
+                | b"tIME"
         ) && !seen_singletons.insert(kind)
         {
             report.error(
@@ -1008,6 +1088,110 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                     format!("{} appears after PLTE/IDAT", String::from_utf8_lossy(&kind)),
                 );
             }
+        }
+        if &kind == b"pHYs" && len == 9 && body[8] > 1 {
+            report.error("png-bad-phys-unit", "pHYs unit specifier > 1");
+        }
+        // tRNS/bKGD/hIST/sBIT/tIME shapes by colour type:
+        // lengths and values no writer produced audited
+        // clean (tRNS beside an alpha channel, hIST with
+        // no PLTE, sBIT past the bit depth, tIME month 13).
+        let channels = match color_type {
+            0 => 1,
+            2 | 3 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 0,
+        };
+        match &kind {
+            b"tRNS" => {
+                let want = match color_type {
+                    0 => Some(2),
+                    2 => Some(6),
+                    3 => None,
+                    _ => Some(usize::MAX),
+                };
+                if want == Some(usize::MAX) {
+                    report.error("png-trns-forbidden", "tRNS with an alpha channel");
+                } else if color_type == 3 {
+                    if !seen_plte || len == 0 || len > plte_entries {
+                        report.error(
+                            "png-bad-trns",
+                            format!("tRNS is {len} bytes for {plte_entries} palette entries"),
+                        );
+                    }
+                } else if want.is_some_and(|w| len != w) {
+                    report.error("png-bad-trns", format!("tRNS is {len} bytes"));
+                }
+                if seen_idat {
+                    report.error("png-trns-after-idat", "tRNS after IDAT");
+                }
+            }
+            b"bKGD" => {
+                let want = match color_type {
+                    3 => 1,
+                    0 | 4 => 2,
+                    _ => 6,
+                };
+                if len != want {
+                    report.error(
+                        "png-bad-bkgd",
+                        format!("bKGD is {len} bytes, not {want} for this colour type"),
+                    );
+                } else if color_type == 3 && (body[0] as usize) >= plte_entries {
+                    report.error("png-bad-bkgd", "bKGD palette index out of range");
+                }
+                if seen_idat {
+                    report.error("png-bkgd-after-idat", "bKGD after IDAT");
+                }
+            }
+            b"hIST" => {
+                if !seen_plte || len != 2 * plte_entries {
+                    report.error(
+                        "png-bad-hist",
+                        format!("hIST is {len} bytes for {plte_entries} palette entries"),
+                    );
+                }
+                if seen_idat {
+                    report.error("png-hist-after-idat", "hIST after IDAT");
+                }
+            }
+            b"sBIT" => {
+                let max_bit = if color_type == 3 { 8 } else { bit_depth };
+                if len != channels || body.iter().any(|&v| v == 0 || v > max_bit) {
+                    report.error(
+                        "png-bad-sbit",
+                        format!("sBIT {body:?} for colour type {color_type} depth {bit_depth}"),
+                    );
+                }
+                if seen_plte || seen_idat {
+                    report.error("png-sbit-after-plte-idat", "sBIT after PLTE/IDAT");
+                }
+            }
+            b"tIME" => {
+                let valid = len == 7 && {
+                    let year = u16::from_be_bytes([body[0], body[1]]) as u32;
+                    let (month, day) = (body[2], body[3]);
+                    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                    let days = match month {
+                        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                        4 | 6 | 9 | 11 => 30,
+                        2 if leap => 29,
+                        2 => 28,
+                        _ => 0,
+                    };
+                    days > 0
+                        && day >= 1
+                        && day <= days
+                        && body[4] < 24
+                        && body[5] < 60
+                        && body[6] <= 60
+                };
+                if !valid {
+                    report.error("png-bad-time", "tIME is not a valid calendar time");
+                }
+            }
+            _ => {}
         }
         if &kind == b"sRGB" && len == 1 && body[0] > 3 {
             report.error("png-bad-srgb-intent", "sRGB rendering intent > 3");
@@ -1078,6 +1262,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
             }
             b"PLTE" => {
                 seen_plte = true;
+                plte_entries = len / 3;
                 if len % 3 != 0 || len == 0 || len > 768 {
                     report.error("png-bad-plte", format!("PLTE is {len} bytes"));
                 }
@@ -1100,6 +1285,9 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
             b"IDAT" => {
                 seen_idat = true;
                 idat_bytes += len;
+                if fctl_count > 0 && len > 0 {
+                    frame_has_data = true;
+                }
             }
             b"IEND" => {
                 seen_iend = true;
@@ -1133,6 +1321,13 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 if !seen_actl {
                     report.error("png-fctl-without-actl", "fcTL without acTL");
                 }
+                if fctl_count > 0 && !frame_has_data {
+                    report.error(
+                        "png-apng-frame-without-data",
+                        "APNG frame has no IDAT/fdAT data",
+                    );
+                }
+                frame_has_data = false;
                 fctl_count += 1;
                 if len == 26 {
                     let seq = be_u32(body, 0).unwrap_or(0);
@@ -1189,6 +1384,9 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                     );
                 }
                 seen_fdat = true;
+                if len > 4 {
+                    frame_has_data = true;
+                }
                 if len < 4 {
                     report.error("png-bad-fdat", "fdAT too short for its sequence number");
                 } else {
@@ -1269,6 +1467,12 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
             format!("{} byte(s) after IEND", data.len() - pos),
         );
     }
+    if actl_frames.is_some() && fctl_count > 0 && !frame_has_data {
+        report.error(
+            "png-apng-frame-without-data",
+            "last APNG frame has no IDAT/fdAT data",
+        );
+    }
     if let Some(frames) = actl_frames {
         if frames != fctl_count {
             report.error(
@@ -1291,6 +1495,39 @@ pub fn audit_png(data: &[u8]) -> AuditReport {
 /// chunks actually present (a flag claiming EXIF/XMP/ICC/
 /// animation with no such chunk — or the reverse — is exactly
 /// the false-ready shape a privacy UI must not trust).
+/// Declared dimensions of a VP8/VP8L image chunk from
+/// its bitstream header, or None when the header is
+/// not a keyframe/lossless signature at all. Presence
+/// of the chunk alone audited empty/bad payloads clean
+/// and let ANMF rects hide a huge inner image from
+/// the animation pixel budget.
+pub(crate) fn webp_image_dims(kind: &[u8; 4], body: &[u8]) -> Option<(u64, u64)> {
+    match kind {
+        b"VP8 " => {
+            if body.len() < 10 || body[0] & 1 != 0 || body[3..6] != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let w = u16::from_le_bytes([body[6], body[7]]) & 0x3FFF;
+            let h = u16::from_le_bytes([body[8], body[9]]) & 0x3FFF;
+            (w > 0 && h > 0).then_some((w as u64, h as u64))
+        }
+        b"VP8L" => {
+            if body.len() < 5 || body[0] != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes(body[1..5].try_into().unwrap());
+            if bits >> 29 != 0 {
+                return None; // version must be 0
+            }
+            Some((
+                (bits & 0x3FFF) as u64 + 1,
+                ((bits >> 14) & 0x3FFF) as u64 + 1,
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub fn audit_webp(data: &[u8]) -> AuditReport {
     let mut report = AuditReport::new("WebP");
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
@@ -1374,6 +1611,27 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                 );
             }
             seen_image = true;
+            match webp_image_dims(&kind, body) {
+                None => report.error(
+                    "webp-bad-image-header",
+                    format!(
+                        "{} chunk has no valid bitstream header",
+                        String::from_utf8_lossy(&kind)
+                    ),
+                ),
+                Some((w, h)) => {
+                    if let Some((canvas_w, canvas_h)) = vp8x_canvas {
+                        if (w, h) != (canvas_w, canvas_h) {
+                            report.error(
+                                "webp-image-canvas-mismatch",
+                                format!(
+                                    "image header {w}x{h} vs VP8X canvas {canvas_w}x{canvas_h}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
         }
         if &kind == b"ICCP" && seen_image {
             report.error("webp-iccp-after-image", "ICCP chunk after the image chunk");
@@ -1453,7 +1711,16 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                         break;
                     }
                     match &sub_kind {
-                        b"VP8 " | b"VP8L" => images += 1,
+                        b"VP8 " | b"VP8L" => {
+                            images += 1;
+                            match webp_image_dims(&sub_kind, &sub[8..8 + sub_len]) {
+                                Some((w, h)) if (w, h) == (fw, fh) => {}
+                                _ => report.error(
+                                    "webp-anmf-image-header-mismatch",
+                                    "ANMF image header does not match the frame rectangle",
+                                ),
+                            }
+                        }
                         b"ALPH" => {
                             alphs += 1;
                             if images > 0 {
@@ -1621,10 +1888,20 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
     check_pixel_claim(&mut report, "GIF logical screen", w, h);
     let packed = data[10];
     let has_gct = packed & 0x80 != 0;
-    if data[12] != 0 && !has_gct {
+    if data[11] != 0 && !has_gct {
         report.warning(
             "gif-background-without-gct",
             "background colour index set with no global colour table",
+        );
+    }
+    if has_gct && (data[11] as usize) >= (1usize << ((packed & 0x07) + 1)) {
+        report.error(
+            "gif-background-outside-gct",
+            format!(
+                "background index {} with a {}-entry global colour table",
+                data[11],
+                1usize << ((packed & 0x07) + 1)
+            ),
         );
     }
     let mut pos = 13usize;
@@ -1735,6 +2012,12 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
                             }
                             if gce_packed & 1 != 0 {
                                 pending_trans_index = data.get(pos + 6).map(|&b| b as usize);
+                            }
+                            if data.get(pos + 7) != Some(&0) {
+                                report.error(
+                                    "gif-gce-extra-sub-blocks",
+                                    "graphic control extension carries extra sub-blocks",
+                                );
                             }
                         }
                         _ => report.error(
@@ -1864,6 +2147,18 @@ pub fn audit_gif(data: &[u8]) -> AuditReport {
 /// planes/bpp/compression, and pixel-array bounds computed
 /// with checked stride math (the classic BMP overflow shape
 /// is `stride * height` wrapping past the file end).
+/// Is [start,end) fully inside the declared V5 ICC
+/// profile range (bV5ProfileData is an offset from the
+/// start of the BITMAPV5HEADER, i.e. file offset 14)?
+fn bmp_gap_accounted(data: &[u8], dib_size: u32, start: u64, end: u64) -> bool {
+    if dib_size != 124 {
+        return false;
+    }
+    let profile_at = 14 + le_u32(data, 14 + 112).unwrap_or(0) as u64;
+    let profile_len = le_u32(data, 14 + 116).unwrap_or(0) as u64;
+    profile_len > 0 && start >= profile_at && end <= profile_at + profile_len
+}
+
 pub fn audit_bmp(data: &[u8]) -> AuditReport {
     let mut report = AuditReport::new("BMP");
     if data.len() < 18 || !data.starts_with(b"BM") {
@@ -1928,6 +2223,18 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
     // header and palette: an offset back into the header
     // decoded header bytes as pixels.
     let colors_used = le_u32(data, 46).unwrap_or(0) as u64;
+    if bpp <= 8 && colors_used > (1u64 << bpp) {
+        report.error(
+            "bmp-colors-used-out-of-range",
+            format!("colors_used {colors_used} at {bpp}bpp"),
+        );
+    }
+    if bpp > 8 && colors_used != 0 {
+        report.error(
+            "bmp-colors-used-out-of-range",
+            format!("colors_used {colors_used} at {bpp}bpp (no palette)"),
+        );
+    }
     let palette_entries = if bpp <= 8 {
         if colors_used == 0 {
             1u64 << bpp
@@ -1943,9 +2250,12 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
             "bmp-pixel-array-overlaps-header",
             format!("pixel array at {pixel_offset}, header/palette ends at {min_offset}"),
         );
-    } else if pixel_offset > min_offset && dib_size < 108 {
+    } else if pixel_offset > min_offset
+        && !bmp_gap_accounted(data, dib_size, min_offset, pixel_offset)
+    {
         // Unaccounted gap bytes between header/palette
-        // and pixels (V4/V5 may carry profile data there).
+        // and pixels; only a declared V5 profile range
+        // accounts for them.
         report.error(
             "bmp-pixel-array-gap",
             format!(
@@ -1966,16 +2276,26 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
                         data.len()
                     ),
                 );
-            } else if dib_size == 40 && pixel_offset + need < data.len() as u64 {
-                // Unaccounted trailing payload in a plain
-                // BITMAPINFOHEADER file (V4/V5 may carry a
-                // profile after the pixels).
+            } else if pixel_offset + need < data.len() as u64
+                && !bmp_gap_accounted(data, dib_size, pixel_offset + need, data.len() as u64)
+            {
+                // Unaccounted trailing payload; only a
+                // declared V5 profile range accounts for it.
                 report.error(
                     "bmp-trailing-bytes",
                     format!(
                         "{} byte(s) after the pixel array",
                         data.len() as u64 - (pixel_offset + need)
                     ),
+                );
+            }
+            // biSizeImage, when nonzero, is exactly the
+            // pixel array size for uncompressed BMP.
+            let size_image = le_u32(data, 34).unwrap_or(0) as u64;
+            if size_image != 0 && size_image != need {
+                report.error(
+                    "bmp-bad-size-image",
+                    format!("biSizeImage {size_image}, pixel array is {need} bytes"),
                 );
             }
         }
@@ -2370,20 +2690,41 @@ fn tiff_claims_image(data: &[u8]) -> bool {
         ),
         _ => return true,
     };
-    let (count, header, entry) = if big {
-        (u64v(ifd0).unwrap_or(0) as usize, 8usize, 20usize)
-    } else {
-        (u16v(ifd0).unwrap_or(0) as usize, 2usize, 12usize)
-    };
-    if count == 0 || count > 512 {
-        return true;
+    // Every IFD in the chain, not just IFD0: a
+    // metadata-only first page hid a corrupt image
+    // page from decoder agreement.
+    let mut ifd = ifd0;
+    let mut visited = HashSet::new();
+    loop {
+        if ifd == 0 || !visited.insert(ifd) || visited.len() > 1024 {
+            return false;
+        }
+        let (count, header, entry) = if big {
+            (u64v(ifd).unwrap_or(0) as usize, 8usize, 20usize)
+        } else {
+            (u16v(ifd).unwrap_or(0) as usize, 2usize, 12usize)
+        };
+        if count == 0 || count > 512 {
+            return true;
+        }
+        if (0..count).any(|i| {
+            matches!(
+                u16v(ifd + header + i * entry),
+                Some(256 | 257 | 262 | 273 | 324)
+            )
+        }) {
+            return true;
+        }
+        let next_at = ifd + header + count * entry;
+        ifd = if big {
+            usize::try_from(u64v(next_at).unwrap_or(0)).unwrap_or(usize::MAX)
+        } else {
+            u32v(next_at).unwrap_or(0) as usize
+        };
+        if ifd >= data.len() && ifd != 0 {
+            return true;
+        }
     }
-    (0..count).any(|i| {
-        matches!(
-            u16v(ifd0 + header + i * entry),
-            Some(256 | 257 | 262 | 273 | 324)
-        )
-    })
 }
 
 pub fn audit_tiff(data: &[u8]) -> AuditReport {

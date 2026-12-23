@@ -1865,6 +1865,12 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
         // hidden there is not a PCX the writer produced.
         return Err("PCX: reserved header filler is not zero".into());
     }
+    if (bpp == 8 && planes >= 3 || grayscale) && header_palette.iter().any(|&b| b != 0) {
+        // The 16-colour header palette is unused in
+        // planar RGB / grayscale files: payload there
+        // is not a PCX the writer produced.
+        return Err("PCX: unused header palette is not zero".into());
+    }
     if grayscale && trailer_palette.is_some() {
         return Err("PCX: grayscale file carries a colour trailer palette".into());
     }
@@ -1956,6 +1962,18 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
                 row[filled] = byte;
                 filled += 1;
             }
+        }
+        // Scanline padding past the packed width is
+        // defined zero; payload there was carried clean.
+        let need = (w as usize * bpp).div_ceil(8);
+        if need < bpl
+            && (0..planes).any(|plane| {
+                row[plane * bpl + need..(plane + 1) * bpl]
+                    .iter()
+                    .any(|&b| b != 0)
+            })
+        {
+            return Err("PCX: non-zero scanline padding".into());
         }
         // A 4th plane is intensity: silently dropping a
         // non-zero one flattens data the file carries.

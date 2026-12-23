@@ -446,7 +446,7 @@ mod tests {
             body.extend(&100u32.to_le_bytes()[..3]); // duration
             body.push(flags);
             if with_image {
-                body.extend(chunk(b"VP8 ", &[0u8; 10]));
+                body.extend(chunk(b"VP8 ", &[0, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0]));
             }
             chunk(b"ANMF", &body)
         };
@@ -791,6 +791,23 @@ mod tests {
         app13.extend_from_slice(&irb);
         let mut jpeg = vec![0xFF, 0xD8];
         jpeg.extend(jpeg_segment(0xED, &app13));
+        jpeg.extend(jpeg_segment(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        }));
+        jpeg.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        jpeg.extend(jpeg_segment(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
         jpeg.extend(jpeg_segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
         jpeg.extend(jpeg_segment(0xDA, &[1, 1, 0x00, 0, 63, 0]));
         jpeg.push(0x11);

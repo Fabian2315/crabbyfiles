@@ -539,7 +539,7 @@ mod tests {
             body.extend(subs);
             webp_chunk(b"ANMF", &body)
         };
-        let img = webp_chunk(b"VP8 ", &[0u8; 10]);
+        let img = webp_chunk(b"VP8 ", &[0, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0]);
         let good = webp_wrap(
             [
                 webp_chunk(b"VP8X", &vp8x),
@@ -572,7 +572,10 @@ mod tests {
                 webp_chunk(b"VP8X", &vp8x),
                 img,
                 webp_chunk(b"ANIM", &[0; 6]),
-                anmf(webp_chunk(b"VP8 ", &[0u8; 10])),
+                anmf(webp_chunk(
+                    b"VP8 ",
+                    &[0, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0],
+                )),
             ]
             .concat(),
         );
@@ -1045,6 +1048,9 @@ mod tests {
     fn agent_view_name_within_cap() {
         // Forged gallery past the cap: view_state reported
         // index/total capped but named the 5001st photo.
+        // Proof15: selected identity is preserved in the
+        // last effective slot instead of wrapping to a
+        // different photo.
         let mut api = crate::AgentApi::empty(control_perms());
         api.gallery.paths = (0..5001)
             .map(|i| PathBuf::from(format!("/p/{i:04}.jpg")))
@@ -1052,11 +1058,8 @@ mod tests {
         api.gallery.index = 5000;
         let view = api.view_state().unwrap();
         assert_eq!(view.total, 5000);
-        assert_eq!(
-            view.current_name,
-            format!("{:04}.jpg", view.index),
-            "view names a photo outside the capped gallery"
-        );
+        assert_eq!(view.index, 4999);
+        assert_eq!(view.current_name, "5000.jpg");
     }
 
     #[test]

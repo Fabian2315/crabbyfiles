@@ -222,6 +222,12 @@ pub fn encode_base64(data: &[u8]) -> String {
 /// is truncated on a char boundary to the hard cap rather than
 /// streaming an unbounded reply into the pane.
 pub fn build_query_response(selection: Selection, text: &str) -> String {
+    // Numbered cut buffers are 0..=7 (proof15): refuse
+    // (empty reply) instead of silently answering for
+    // buffer 7, which `Selection::code`'s clamp did.
+    if matches!(selection, Selection::Numbered(n) if n > 7) {
+        return String::new();
+    }
     let mut end = text.len().min(HARD_MAX_DECODED_BYTES);
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;

@@ -634,8 +634,12 @@ pub fn convex_hull22(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     if pts.len() <= 1 {
         return pts;
     }
-    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| -> f32 {
-        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    // f64 cross: f32 products overflow to inf/NaN at
+    // large coordinates and the hull came back wrong
+    // (proof round 15).
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| -> f64 {
+        (a.0 as f64 - o.0 as f64) * (b.1 as f64 - o.1 as f64)
+            - (a.1 as f64 - o.1 as f64) * (b.0 as f64 - o.0 as f64)
     };
     let mut lower: Vec<(f32, f32)> = Vec::new();
     for &p in &pts {
@@ -672,7 +676,14 @@ pub fn polygon_area22(polygon: &[(f32, f32)]) -> f32 {
         let (x2, y2) = polygon[(i + 1) % polygon.len()];
         sum += x1 as f64 * y2 as f64 - x2 as f64 * y1 as f64;
     }
-    (sum / 2.0) as f32
+    // An area beyond f32 range is refused (0, the
+    // invalid-input convention), not reported as inf.
+    let area = sum / 2.0;
+    if area.is_finite() && area.abs() <= f32::MAX as f64 {
+        area as f32
+    } else {
+        0.0
+    }
 }
 
 /// An alpha shape: kept Delaunay triangles plus the boundary

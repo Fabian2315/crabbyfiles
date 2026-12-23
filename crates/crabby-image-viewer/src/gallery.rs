@@ -291,8 +291,83 @@ impl Gallery {
             .map(|p| p.as_path())
             .collect()
     }
+    /// The gallery every accessor/verb agrees on:
+    /// distinct non-empty paths, capped at MAX_GALLERY
+    /// with the selected photo preserved in the last
+    /// slot (as `new` does). A forged literal bypassed
+    /// the cap and raw indices disagreed with the
+    /// effective list navigation uses.
+    /// Selected photo identity: a raw index inside the
+    /// vec names that entry (even if duplicates before
+    /// it shift its effective position); past the vec it
+    /// wraps over the effective list, as navigation did.
+    fn selected(&self) -> Option<&Path> {
+        if let Some(p) = self
+            .paths
+            .get(self.index)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return Some(p.as_path());
+        }
+        let paths = self.effective();
+        if paths.is_empty() {
+            None
+        } else {
+            Some(paths[self.index % paths.len()])
+        }
+    }
+    pub(crate) fn effective_paths(&self) -> Vec<PathBuf> {
+        let paths = self.effective();
+        if paths.len() <= MAX_GALLERY {
+            return paths.iter().map(|p| p.to_path_buf()).collect();
+        }
+        let selected = self.selected().map(|p| crate::library::normalized_path(p));
+        let selected_pos = selected.as_ref().and_then(|sel| {
+            paths
+                .iter()
+                .position(|p| crate::library::normalized_path(p) == *sel)
+        });
+        let mut out: Vec<PathBuf> = paths[..MAX_GALLERY]
+            .iter()
+            .map(|p| p.to_path_buf())
+            .collect();
+        if selected_pos.is_some_and(|pos| pos >= MAX_GALLERY) {
+            out.truncate(MAX_GALLERY - 1);
+            out.push(paths[selected_pos.unwrap()].to_path_buf());
+        }
+        out
+    }
+    /// Position of the selected photo in effective_paths.
+    pub(crate) fn current_pos(&self) -> usize {
+        let Some(selected) = self.selected() else {
+            return 0;
+        };
+        let sel = crate::library::normalized_path(selected);
+        self.effective_paths()
+            .iter()
+            .position(|p| crate::library::normalized_path(p) == sel)
+            .unwrap_or(0)
+    }
+    /// Rewrite forged state to the effective gallery so
+    /// index-based mutation lands on the listed photo.
+    pub(crate) fn normalize(&mut self) {
+        // Single effective pass: current_pos +
+        // effective_paths each rebuilt the deduped list,
+        // making navigation over a capped gallery
+        // quadratic with a large constant.
+        let selected = self.selected().map(|p| crate::library::normalized_path(p));
+        let paths = self.effective_paths();
+        self.index = selected
+            .and_then(|sel| {
+                paths
+                    .iter()
+                    .position(|p| crate::library::normalized_path(p) == sel)
+            })
+            .unwrap_or(0);
+        self.paths = paths;
+    }
     pub fn len(&self) -> usize {
-        self.effective().len()
+        self.effective_paths().len()
     }
     pub fn is_empty(&self) -> bool {
         self.effective().is_empty()
@@ -302,15 +377,12 @@ impl Gallery {
         // agree with navigation's normalised position,
         // not report no current photo while next/prev
         // step from somewhere.
-        let paths = self.effective();
-        if paths.is_empty() {
-            return None;
-        }
-        paths.get(self.index % paths.len()).copied()
+        self.selected()
     }
     /// Advance with wrap; returns whether the selection changed.
     pub fn next(&mut self) -> bool {
-        let len = self.effective().len();
+        self.normalize();
+        let len = self.paths.len();
         if len < 2 {
             return false;
         }
@@ -319,7 +391,8 @@ impl Gallery {
         true
     }
     pub fn prev(&mut self) -> bool {
-        let len = self.effective().len();
+        self.normalize();
+        let len = self.paths.len();
         if len < 2 {
             return false;
         }
@@ -327,7 +400,8 @@ impl Gallery {
         true
     }
     pub fn select(&mut self, index: usize) -> bool {
-        let len = self.effective().len();
+        self.normalize();
+        let len = self.paths.len();
         if index >= len {
             return false;
         }

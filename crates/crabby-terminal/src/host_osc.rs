@@ -117,11 +117,22 @@ pub fn is_hidden_format(ch: char) -> bool {
 /// marks, collapse whitespace, cap length. Notification text
 /// is program output rendered by the *desktop*; it must not
 /// carry spoofing characters into a system surface.
+/// Most input chars [`sanitize_host_text`] examines, and
+/// the largest output it will mint however large
+/// `max_chars` claims to be (proof15). Matches the
+/// bounded-examined-input discipline of the proof14
+/// sanitizers: a hidden-char flood past the bound fails
+/// closed to whatever preceded it instead of being
+/// scanned whole to find trailing text. This reverses
+/// the earlier flood-does-not-hide-text contract.
+pub const MAX_SANITIZE_EXAMINED_CHARS: usize = 4096;
+
 pub fn sanitize_host_text(text: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.min(MAX_SANITIZE_EXAMINED_CHARS);
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for ch in text.chars() {
+    for ch in text.chars().take(MAX_SANITIZE_EXAMINED_CHARS) {
         if out_chars >= max_chars {
             break;
         }
@@ -1386,10 +1397,12 @@ mod tests {
         let cleaned = sanitize_host_text(hostile, 128);
         assert_eq!(cleaned, "abcdefghijklmnop");
         assert_clean(&cleaned, 128);
-        // Idempotent, capped, and a flood of hidden chars does
-        // not hide the real text after it.
+        // Idempotent and capped; a flood of hidden chars
+        // past the examined bound fails closed instead of
+        // being scanned whole (proof15, reversing the
+        // flood-does-not-hide-text contract).
         let flood = format!("{}ok", "\u{200b}".repeat(100_000));
-        assert_eq!(sanitize_host_text(&flood, 128), "ok");
+        assert_eq!(sanitize_host_text(&flood, 128), "");
         let once = sanitize_host_text(hostile, 4);
         assert_eq!(sanitize_host_text(&once, 4), once);
         // Notification titles/bodies inherit the discipline.

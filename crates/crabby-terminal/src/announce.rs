@@ -287,6 +287,18 @@ impl Announcer {
     }
 }
 
+/// Strip sequences from a bounded prefix only
+/// (proof15): the helpers below previously stripped
+/// the whole unbounded input before capping, unlike
+/// `announce`/`spoken`'s 8192-byte examined bound.
+fn bounded_strip(text: &str) -> String {
+    let mut end = text.len().min(8192);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    crate::vt::strip_sequences(text[..end].as_bytes())
+}
+
 /// "Command finished" announcement from shell-integration
 /// data. Failures are assertive; successes polite (a screen
 /// reader user running `ls` does not need interrupting).
@@ -305,7 +317,7 @@ pub fn command_finished(
     };
     // Sanitise here, not only in Announcer::announce: direct
     // speakers of this helper must not voice raw program text.
-    let stripped = crate::vt::strip_sequences(command.as_bytes());
+    let stripped = bounded_strip(command);
     let name = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
     let name = if name.is_empty() {
         "Command".to_string()
@@ -342,7 +354,7 @@ pub fn search_results(current: Option<usize>, total: usize) -> String {
 
 /// Background-tab bell/activity announcement.
 pub fn tab_activity(title: &str, bell: bool) -> (String, Politeness) {
-    let stripped = crate::vt::strip_sequences(title.as_bytes());
+    let stripped = bounded_strip(title);
     let title = sanitize_host_text(&stripped, MAX_ANNOUNCE_CHARS);
     let title = if title.is_empty() {
         "untitled".to_string()

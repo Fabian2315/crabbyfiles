@@ -1293,13 +1293,21 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         if seen.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) {
             let base = p.name.clone();
             let mut n = 2;
-            while seen
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&format!("{base} ({n})")))
-            {
+            // The renamed name must stay within the cap
+            // this same function enforces (proof15): a
+            // 128-char duplicate previously renamed to
+            // 132 chars, which re-import would reject.
+            // Truncate the base to fit the suffix.
+            let renamed = loop {
+                let suffix = format!(" ({n})");
+                let keep = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+                let candidate: String = base.chars().take(keep).collect::<String>() + &suffix;
+                if !seen.iter().any(|s| s.eq_ignore_ascii_case(&candidate)) {
+                    break candidate;
+                }
                 n += 1;
-            }
-            p.name = format!("{base} ({n})");
+            };
+            p.name = renamed;
             report
                 .skipped
                 .push(format!("{base}: duplicate name renamed to {}", p.name));

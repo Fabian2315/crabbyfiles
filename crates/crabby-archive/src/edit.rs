@@ -47,8 +47,8 @@ use crate::analysis::{
 };
 use crate::{
     bounded_problem_summary, cap_problems, create_archive, format_size, preflight_create,
-    warnings_suffix, ArchiveDoc, ArchiveFormat, ArchiveKind, CreateFormat, CreateItem, CreateSpec,
-    Encryption, PayloadCache, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
+    warnings_suffix, ArchiveDoc, ArchiveFormat, CreateFormat, CreateItem, CreateSpec, Encryption,
+    PayloadCache, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
 };
 
 /// One editing operation against the opened archive.
@@ -163,6 +163,12 @@ impl EditPlan {
             || self.renamed > self.kept
             || self.replaced > self.kept
             || self.encrypted > self.kept
+            // Kept + deleted are originals from one
+            // listing, bounded by the listing cap.
+            || self
+                .kept
+                .checked_add(self.deleted)
+                .is_none_or(|n| n > crate::MAX_LISTED_ENTRIES)
             || self.resulting.len() > crate::MAX_CREATE_ITEMS
             || self.total_unpacked > crate::MAX_CREATE_BYTES
         {
@@ -289,6 +295,13 @@ impl EditReport {
         // (A delete-everything edit legitimately verifies
         // zero entries in a non-empty archive.)
         let plausible = self.bytes_out > 0
+            && self.bytes_out <= crate::MAX_ARCHIVE_BYTES
+            && self.bytes_in <= crate::MAX_CREATE_BYTES
+            && expected.is_some_and(|n| n <= crate::MAX_CREATE_ITEMS)
+            && self
+                .kept
+                .checked_add(self.deleted)
+                .is_some_and(|n| n <= crate::MAX_LISTED_ENTRIES)
             && self.encrypted_decrypted <= self.kept
             && (expected != Some(0) || self.bytes_in == 0);
         let verified = if plausible && expected == Some(self.verified_entries) {
@@ -659,7 +672,7 @@ impl ArchiveDoc {
             return (Vec::new(), plan);
         }
         plan.deleted = deleted.len();
-        plan.renamed = renames.len();
+        plan.renamed = 0; // counted over resulting kept entries below
         plan.replaced = replacements.len();
         plan.added = additions.len();
 
@@ -705,6 +718,14 @@ impl ArchiveDoc {
                 None => entry.size,
             };
             plan.kept += 1;
+            if rename_of(entry_pos).is_some() {
+                // Renames count resulting kept entries:
+                // duplicate directory entries dedupe out of
+                // the resulting set, and counting their
+                // renames pushed renamed past kept, planning
+                // a valid edit not-ready with no problem.
+                plan.renamed += 1;
+            }
             plan.total_unpacked = plan.total_unpacked.saturating_add(size);
             plan.resulting.push((name.clone(), entry.is_dir, size));
             // A replaced entry's old target/bytes are never
@@ -724,6 +745,12 @@ impl ArchiveDoc {
                         entry.name
                     ));
                 }
+            }
+            if replacement.is_none() && entry.split && self.volume_count <= 1 {
+                plan.problems.push(format!(
+                    "{} is split across volumes this archive does not hold",
+                    entry.name
+                ));
             }
             if replacement.is_none() && entry.dir_carries_payload() {
                 plan.problems.push(format!(
@@ -949,7 +976,8 @@ impl ArchiveDoc {
             // modification times the output format clamped.
             warnings: {
                 let mut warnings = plan.warnings.clone();
-                warnings.extend(self.conversion_warnings());
+                warnings
+                    .extend(self.conversion_warnings(&(0..self.entries.len()).collect::<Vec<_>>()));
                 warnings.extend(crate::mtime_clamp_warnings(&items, &reopened));
                 warnings
             },

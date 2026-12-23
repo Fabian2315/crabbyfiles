@@ -396,6 +396,37 @@ pub fn plan(op: WindowOp, geometry: &WindowGeometry, policy: &WindowPolicy) -> P
             if !policy.allow_geometry_reports {
                 return Plan::Denied("geometry reports disabled by policy");
             }
+            // A forged geometry record is not reported as
+            // fact (proof15): the reply lands on the PTY
+            // input side, and echoing u32::MAX cells or a
+            // 0x0 window is a false-ready answer. Bounds
+            // mirror apply_manipulation's whole-record
+            // validation; refuse, never clamp-and-lie.
+            if policy.max_cols == 0
+                || policy.max_rows == 0
+                || policy.max_width_px == 0
+                || policy.max_height_px == 0
+                || geometry.cols == 0
+                || geometry.cols > policy.max_cols
+                || geometry.rows == 0
+                || geometry.rows > policy.max_rows
+                || geometry.width_px == 0
+                || geometry.width_px > policy.max_width_px
+                || geometry.height_px == 0
+                || geometry.height_px > policy.max_height_px
+                || geometry.x > policy.max_width_px
+                || geometry.y > policy.max_height_px
+                || geometry.cell_width_px == 0
+                || geometry.cell_width_px > 4096
+                || geometry.cell_height_px == 0
+                || geometry.cell_height_px > 4096
+                || geometry.screen_width_px > 1_000_000
+                || geometry.screen_height_px > 1_000_000
+                || geometry.screen_cols > 10_000
+                || geometry.screen_rows > 10_000
+            {
+                return Plan::Denied("geometry outside policy bounds");
+            }
             Plan::Reply(report_reply(op, geometry))
         }
         OpKind::TitleReport => {

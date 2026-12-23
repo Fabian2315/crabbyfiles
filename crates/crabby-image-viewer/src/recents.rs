@@ -62,7 +62,14 @@ impl Recents {
             // Alias identity, like record/loader: exact
             // dedupe let twelve spellings of one file crowd
             // a unique recent out at the cap.
-            if p.as_os_str().is_empty() || written.contains(&crate::library::normalized_path(p)) {
+            // Oversized paths are skipped before any
+            // normalisation/encoding materialises them:
+            // escaped form is never shorter than the raw
+            // path, so past the load cap it cannot fit.
+            if p.as_os_str().is_empty()
+                || p.as_os_str().len() as u64 > crate::safeio::MAX_PREFS_BYTES
+                || written.contains(&crate::library::normalized_path(p))
+            {
                 continue;
             }
             let mark = out.len();

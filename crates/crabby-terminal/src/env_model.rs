@@ -256,13 +256,33 @@ pub fn mask_value(value: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvSet {
     // Insertion-ordered; lookup is linear but capped at 512.
     vars: Vec<(String, String)>,
     /// Names explicitly removed by an overlay layer (so a
     /// profile can *unset* an inherited variable).
     unsets: Vec<String>,
+}
+
+/// Debug shows names/counts only, never values
+/// (proof15): derived Debug printed every value,
+/// including secrets the module elsewhere masks, into
+/// any log/audit dump.
+impl std::fmt::Debug for EnvSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSet")
+            .field(
+                "vars",
+                &self
+                    .vars
+                    .iter()
+                    .map(|(k, v)| (k, mask_value(v)))
+                    .collect::<Vec<_>>(),
+            )
+            .field("unsets", &self.unsets)
+            .finish()
+    }
 }
 
 impl EnvSet {

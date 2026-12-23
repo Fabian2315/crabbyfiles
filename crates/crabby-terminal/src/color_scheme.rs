@@ -60,7 +60,11 @@ fn effective_min_ratio(min_ratio: f32) -> f32 {
     if min_ratio.is_nan() {
         DEFAULT_MIN_CONTRAST
     } else {
-        min_ratio.clamp(0.0, 21.0)
+        // Floor at 1.0 (proof15): a non-positive demand
+        // clamped to 0.0 marked every check passing
+        // while SchemeReport::demand_sane failed the
+        // report itself — contradictory verdicts.
+        min_ratio.clamp(1.0, 21.0)
     }
 }
 /// Default minimum contrast for text colors (WCAG AA, normal

@@ -239,6 +239,12 @@ pub fn gaussian_blur(img: &Image, sigma: f32) -> Image {
     if !consistent(img) {
         return Image::new(0, 0, Vec::new());
     }
+    // Non-positive sigma is identity, as Filter
+    // normalization already promises; clamping to 0.3
+    // made the direct call destructive.
+    if sigma <= 0.0 {
+        return img.clone();
+    }
     let sigma = if sigma.is_nan() {
         1.0
     } else {

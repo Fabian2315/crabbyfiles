@@ -341,10 +341,10 @@ impl AgentApi {
     /// vec can grow past the cap after `new`, and verbs
     /// must not follow it there.
     fn capped_total(&self) -> usize {
-        // Raw forged length, not distinct-effective: the
-        // cap and health consistency judge the vec the
-        // agent was handed.
-        self.gallery.paths.len().min(MAX_GALLERY)
+        // Effective gallery (distinct, capped, selected
+        // preserved): raw forged length counted
+        // duplicates/empties navigation disowns.
+        self.gallery.effective_paths().len()
     }
 
     /// The one current index every verb/report agrees on:
@@ -353,23 +353,18 @@ impl AgentApi {
     /// clamped to last, list marked nothing current, and
     /// sensitive verbs errored on a phantom index).
     fn current_index(&self) -> usize {
-        let total = self.capped_total();
-        if total == 0 {
-            0
-        } else {
-            self.gallery.index % total
-        }
+        self.gallery.current_pos()
     }
 
-    fn capped_paths(&self) -> &[std::path::PathBuf] {
-        &self.gallery.paths[..self.capped_total()]
+    fn capped_paths(&self) -> Vec<std::path::PathBuf> {
+        self.gallery.effective_paths()
     }
 
     fn gallery_path(&self, index: usize) -> Option<std::path::PathBuf> {
         if index >= MAX_GALLERY {
             return None;
         }
-        self.gallery.paths.get(index).cloned()
+        self.gallery.effective_paths().get(index).cloned()
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -380,10 +375,10 @@ impl AgentApi {
         }
     }
 
-    fn summary(&self, index: usize, path: &Path) -> ImageSummary {
+    fn summary(&self, index: usize, path: &Path, current: usize) -> ImageSummary {
         ImageSummary {
             index,
-            current: index == self.current_index() && !self.gallery.is_empty(),
+            current: index == current && !self.gallery.is_empty(),
             name: path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -409,13 +404,13 @@ impl AgentApi {
 
     pub fn list_images(&self, limit: usize) -> Result<Vec<ImageSummary>, String> {
         self.read_gate()?;
+        let current = self.current_index();
         Ok(self
-            .gallery
-            .paths
+            .capped_paths()
             .iter()
             .take(limit.min(MAX_RESULTS))
             .enumerate()
-            .map(|(i, p)| self.summary(i, p))
+            .map(|(i, p)| self.summary(i, p, current))
             .collect())
     }
 
@@ -442,7 +437,7 @@ impl AgentApi {
             can_read_location: self.permissions.can_read_location,
             can_control: self.permissions.can_control,
             require_confirmation: self.permissions.require_confirmation,
-            consistent: self.gallery.paths.len() <= MAX_GALLERY
+            consistent: self.gallery.paths.len() == total
                 && (total == 0 || self.gallery.index < total),
         })
     }
@@ -466,14 +461,15 @@ impl AgentApi {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
+        let current = self.current_index();
         // Forged gallery growth past the cap is not scanned.
-        for (i, path) in self.gallery.paths.iter().take(MAX_GALLERY).enumerate() {
+        for (i, path) in self.capped_paths().iter().enumerate() {
             // Match on the path text only; summary() stats the
             // file, which only matched entries (<= MAX_RESULTS)
             // should pay for.
             let haystack = path.display().to_string().to_lowercase();
             if tokens.iter().all(|t| haystack.contains(t.as_str())) {
-                out.push(self.summary(i, path));
+                out.push(self.summary(i, path, current));
                 if out.len() >= limit {
                     break;
                 }
@@ -850,7 +846,7 @@ impl AgentApi {
             return Err("permission denied: content metadata needs the EXIF grant".into());
         }
         let scan = scan_paths(
-            self.capped_paths(),
+            &self.capped_paths(),
             max_distance.unwrap_or(DEFAULT_MAX_DISTANCE).min(20),
         );
         self.log(
@@ -941,7 +937,7 @@ impl AgentApi {
             Err(e) => return Err(format!("library sidecar unreadable: {e}")),
         };
         let mut library = PhotoLibrary::new();
-        for path in self.capped_paths() {
+        for path in &self.capped_paths() {
             library.insert(PhotoEntry::new(path.clone(), 0));
         }
         library
@@ -1005,7 +1001,7 @@ impl AgentApi {
                 }
             },
             BatchScope::Keepers => {
-                let scan = scan_paths(self.capped_paths(), DEFAULT_MAX_DISTANCE);
+                let scan = scan_paths(&self.capped_paths(), DEFAULT_MAX_DISTANCE);
                 // Incomplete scan (cap/budget/unreadable) must
                 // not silently claim keepers-only: unscanned
                 // photos are included, and the notes say so.
@@ -1024,7 +1020,7 @@ impl AgentApi {
                     .collect();
                 Ok((paths, failures))
             }
-            BatchScope::All => Ok((self.capped_paths().to_vec(), Vec::new())),
+            BatchScope::All => Ok((self.capped_paths(), Vec::new())),
         }
     }
 
@@ -1766,14 +1762,12 @@ impl AgentApi {
 
     pub fn next_image(&mut self, confirmed: bool, now: i64) -> Result<bool, String> {
         self.gate("next_image", confirmed, now)?;
-        self.gallery.paths.truncate(MAX_GALLERY);
         let changed = self.gallery.next();
         self.navigated("next_image", changed, now)
     }
 
     pub fn previous_image(&mut self, confirmed: bool, now: i64) -> Result<bool, String> {
         self.gate("previous_image", confirmed, now)?;
-        self.gallery.paths.truncate(MAX_GALLERY);
         let changed = self.gallery.prev();
         self.navigated("previous_image", changed, now)
     }
@@ -2178,6 +2172,7 @@ impl AgentApi {
                 ));
             }
         }
+        self.gallery.normalize();
         self.gallery.paths[index] = new.clone();
         self.log(
             now,

@@ -872,7 +872,14 @@ impl DlaResult {
                 return false;
             }
         }
-        if self.particle_count > 1 && self.steps_used == 0 {
+        // Producer realizability (proof round 15): the
+        // seed is the grid centre, and each particle
+        // after the seed consumes at least one walker
+        // step, so steps_used >= particle_count - 1.
+        if self.seed_x != self.width / 2 || self.seed_y != self.height / 2 {
+            return false;
+        }
+        if self.steps_used < (self.particle_count - 1) as u64 {
             return false;
         }
         let (count, rg, max_r) = dla_radii(&self.age, w, self.seed_x, self.seed_y);

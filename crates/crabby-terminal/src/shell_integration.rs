@@ -250,6 +250,12 @@ fn unescape_command(raw: &str) -> Option<String> {
 }
 
 fn parse_mark(payload: &str, command: u32) -> Option<ShellMark> {
+    // Direct parsers enforce the same payload cap as
+    // on_osc (proof15): oversized payloads refuse whole
+    // instead of unescaping/cloning before truncation.
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
     // Shared OSC grammar: `0133;A` is the mark the classifiers
     // say it is, not a spelling this parser drops.
     let (value, rest) = crate::proof2::split_osc_command(payload)?;
@@ -377,6 +383,9 @@ pub struct Osc7 {
 /// `file:///C|/Users/…`) lose the leading slash before the
 /// drive letter.
 pub fn parse_osc7_full(payload: &str) -> Option<Osc7> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
     let (command, uri) = crate::proof2::split_osc_command(payload)?;
     if command != 7 {
         return None;
@@ -429,6 +438,9 @@ pub fn parse_osc7(payload: &str) -> Option<String> {
 /// the path is usually double-quoted). Other OSC 9 payloads
 /// (notifications, progress) are not cwd reports.
 pub fn parse_osc9_cwd(payload: &str) -> Option<String> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
     // `09;09;<path>` is the same report; `9;99;<text>` is a
     // notification, not a cwd, and stays refused here.
     let (command, rest) = crate::proof2::split_osc_command(payload)?;

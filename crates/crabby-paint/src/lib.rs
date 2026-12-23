@@ -318,6 +318,7 @@ pub mod proof11;
 pub mod proof12;
 pub mod proof13;
 pub mod proof14;
+pub mod proof15;
 pub mod proof2;
 pub mod proof3;
 pub mod proof4;
@@ -684,9 +685,9 @@ pub use leap18::{
     BooleanOp, Camera, ColourKey, ColourTrack, CopyMovePair, DirtyRect, Easing, ForensicReport,
     Mesh, MeshReport, MotionPath, NoiseReport, Oklab, Oklch, PerceptualReport, Polygon18,
     PolygonRegion, RenderOptions, ScalarKey, ScalarTrack, Shading, TrackLoopMode, Vec3, WhitePoint,
-    Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_FORENSIC_BLOCK,
-    MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK, MAX_MESH_FACES,
-    MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
+    Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_COPY_MOVE_WINDOWS,
+    MAX_FORENSIC_BLOCK, MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK,
+    MAX_MESH_FACES, MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
 };
 
 pub use leap19::{
