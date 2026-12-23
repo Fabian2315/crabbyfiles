@@ -23,15 +23,20 @@ cargo run --manifest-path crates/crabby-search/Cargo.toml
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --demo
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --store ~/search-history.crabby
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --clipboard-store ~/clipboard.crabby
+cargo run --manifest-path crates/crabby-search/Cargo.toml -- --saved-searches ~/saved-searches.crabby
+cargo run --manifest-path crates/crabby-search/Cargo.toml -- --saved-searches ~/saved-searches.crabby --saved-list
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --index-cache ~/crabby-search-index.bin
 cargo run --manifest-path crates/crabby-search/Cargo.toml -- --theme glass --query terminal --render out.png
 ```
 
 Type to search. Prefixes scope results: `app:` `file:` `set:`
-`act:` `clip:`, `>` for actions, `=` for calculator (bare
-math like `128*46` works too). Up/Down select, Enter runs,
-Tab cycles category, Ctrl+1-9 quick-runs, Ctrl+Z undoes,
-Esc clears then closes. Destructive actions need a second
+`act:` `clip:` `saved:`, `>` for actions, `=` for calculator
+(bare math like `128*46` works too). Up/Down select, Enter
+runs, Tab cycles category, Ctrl+1-9 quick-runs, Ctrl+S
+saves the current query as a saved search (name typed in
+the search field, Enter saves, Esc cancels), Delete
+removes a selected saved search after a confirm press,
+Ctrl+Z undoes, Esc clears then closes. Destructive actions need a second
 Enter to confirm. Category chips carry facet counts for the
 current query (zero-count categories render disabled but
 stay clickable); the row under them shows how the query was
@@ -54,6 +59,8 @@ pretends to be wired when it is not.
 | Actions | Theme switching and clear-recents work in-overlay (clear is undoable); lock/sleep/restart/shut down/screenshot/terminal/empty-trash/new-folder run via the validated host plan (destructive ones behind confirmation; demo dry-runs). |
 | Calculator | Fully real: own evaluator, Enter copies the result. |
 | Clipboard | **Live Crabby Clipboard store** with `--clipboard-store PATH` (read-only, never rewritten; refreshes when the store file changes, so new copies appear and deleted entries stop showing without a restart; body-text matching; copy-back works). If the primary store is unreadable the last-good backup copy is used and the provider note says so; if the store is deleted its entries are cleared; if it becomes unreadable the last loaded entries stay, labelled. Sensitive-looking entries are excluded entirely — never shown, searchable, or copyable from Search, on the first load or any refresh. Crabby Clipboard has no default store path, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses labelled demo entries. |
+
+| Saved | **Live saved-searches store** with `--saved-searches PATH` (named queries, atomic line-format persistence, refreshes when the store file changes so external edits appear and a deleted store clears; a foreign file is never parsed or overwritten and mutations refuse by name; an unreadable store keeps the last loaded entries, labelled). Enter applies the saved query and records the run (nothing else executes); Ctrl+S saves the current query under a typed name; Delete removes the selected saved search behind a confirm press (undoable). Headless: `--saved-list`, `--saved-add NAME QUERY`, `--saved-remove NAME`, `--saved-run NAME`. No default store path yet, so without the flag the provider is honestly not wired and shows no entries; `--demo` uses a labelled fixture (mutations in memory only). A saved name/query that looks like a credential is marked sensitive for agent reads. |
 
 There is no global hotkey or background indexer/watcher yet;
 the scan/index happens once at startup (indexing is
@@ -79,8 +86,15 @@ audit, and undo — not a network endpoint.
 - `file_search` — indexed files provider over the persistent
   `crabby-core` index (open-or-build with cache validation,
   incremental/full refresh, ranked operator/content search,
-  fuzzy fallback) plus saved searches (named queries, atomic
-  line-format persistence).
+  fuzzy fallback) plus the saved-search store model (named
+  queries, atomic line-format persistence).
+- `saved_searches` — the saved-searches surface over that
+  store: shared handle (provider + overlay keys + agent
+  verbs mutate one store), stamp-refresh on query, foreign
+  file refusal, rollback on write failure, demo/not-wired
+  honesty, sensitive marking for credential-shaped
+  names/queries. Applying a saved search only rewrites the
+  query and records the run.
 - `explain` — Search Leap-3: query explanation (scope/terms/
   phrases/exclusions/operators), category grouping + facet
   counts, bounded result pagination, and typo-correction
@@ -119,6 +133,13 @@ audit, and undo — not a network endpoint.
   suggestion words drawn only from titles the caller may
   already see (clipboard needs `can_read_clipboard`,
   sensitive titles need `can_read_sensitive`).
+  `list_saved_searches` (can_query) and
+  `save_saved_search` / `delete_saved_search`
+  (can_execute + confirmation, undoable, audit counts
+  only — never the query) operate on the shared store
+  handle; without one they refuse as not wired.
+  Executing a saved-search result returns `apply_query`
+  and records the run.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

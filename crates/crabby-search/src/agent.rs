@@ -13,6 +13,12 @@
 //! - Clipboard results are excluded unless the caller holds
 //!   `can_read_clipboard`; sensitive-looking entries stay
 //!   masked even then unless `can_read_sensitive`.
+//! - Saved searches (`list_saved_searches` /
+//!   `save_saved_search` / `delete_saved_search`) operate on
+//!   the shared store handle the host wired in; without one
+//!   they refuse as not wired. Save/delete need
+//!   `can_execute` plus confirmation, are undoable, and
+//!   audit counts only — never the saved query text.
 //! - Library facade only, not a network endpoint.
 //! - Session bounds: a shared `SessionQuota` (request/mutation
 //!   caps + grant expiry, `crabby-agent-types`) is enforced on
@@ -333,7 +339,7 @@ pub fn host_plan(action: &ItemAction, meta: &[(String, String)], home: &str) -> 
             }),
             _ => None,
         },
-        ItemAction::CopyText(_) | ItemAction::Info => None,
+        ItemAction::CopyText(_) | ItemAction::ApplySavedSearch(_) | ItemAction::Info => None,
     }
 }
 
@@ -347,6 +353,10 @@ pub struct Execution {
     pub copy_text: Option<String>,
     /// Theme the host should switch to, if any.
     pub theme: Option<String>,
+    /// Query the host should put in the search field, if any
+    /// (applying a saved search). Applying it executes
+    /// nothing by itself; the host re-runs the search.
+    pub apply_query: Option<String>,
     pub undoable: bool,
     /// Host-executable plan (launch/open/system action), if
     /// any. The library never spawns; the host does.
@@ -515,17 +525,47 @@ pub struct ExplainView {
     pub recovery_summary: String,
 }
 
+/// One saved search as an agent may see it. The query is
+/// the user's own saved text, returned only to a caller
+/// holding `can_query` (and masked by the sensitive rules
+/// on the query path when it looks like a credential).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearchView {
+    pub name: String,
+    pub query: String,
+    pub created_unix: i64,
+    pub last_run_unix: i64,
+    pub run_count: u32,
+}
+
+/// Saved-searches store as an agent may see it: honest
+/// status/note plus the entries, most recently run first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearchesView {
+    pub status: String,
+    pub note: String,
+    pub searches: Vec<SavedSearchView>,
+}
+
 /// Visible results the explain verb counts over. Deeper than
 /// a query page so facets are meaningful, still bounded.
 pub const MAX_EXPLAIN_RESULTS: usize = 1_000;
 
 enum Undo {
     RestoreHistory(crate::model::History),
+    RestoreSavedSearches(
+        crate::saved_searches::SavedSearches,
+        crate::file_search::SavedSearchStore,
+    ),
 }
 
 pub struct AgentApi {
     pub engine: Engine,
     pub permissions: AgentPermissions,
+    /// Shared saved-searches store, when the host wired one
+    /// (same handle the provider renders). `None` = the
+    /// saved-search verbs refuse as not wired.
+    saved: Option<crate::saved_searches::SavedSearches>,
     quota: SessionQuota,
     requests_done: u64,
     mutations_done: u64,
@@ -538,6 +578,7 @@ impl AgentApi {
         Self {
             engine,
             permissions,
+            saved: None,
             quota: SessionQuota::default(),
             requests_done: 0,
             mutations_done: 0,
@@ -556,6 +597,18 @@ impl AgentApi {
 
     pub fn quota(&self) -> SessionQuota {
         self.quota
+    }
+
+    /// Wire the shared saved-searches store (the same handle
+    /// given to the provider assembly). Host-only, like
+    /// `with_quota`: an agent argument can never reach this.
+    pub fn with_saved_searches(mut self, saved: crate::saved_searches::SavedSearches) -> Self {
+        self.saved = Some(saved);
+        self
+    }
+
+    pub fn saved_searches(&self) -> Option<crate::saved_searches::SavedSearches> {
+        self.saved.clone()
     }
 
     /// Charge one request against the quota. Refusals still
@@ -807,6 +860,45 @@ impl AgentApi {
                     "allowed".into()
                 } else {
                     "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "list_saved_searches",
+                description: "List saved searches (name, query, run history) from the wired store; refuses when no store is wired",
+                allowed: self.permissions.can_query && self.saved.is_some(),
+                requires_confirmation: false,
+                reason: if !self.permissions.can_query {
+                    "permission denied".into()
+                } else if self.saved.is_none() {
+                    "not wired: no saved-searches store".into()
+                } else {
+                    "allowed".into()
+                },
+            },
+            ActionInfo {
+                name: "save_saved_search",
+                description: "Save or replace a named search query in the wired store (undoable; audit carries counts only, never the query)",
+                allowed: self.permissions.can_execute && self.saved.is_some(),
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: if !self.permissions.can_execute {
+                    "permission denied: agent is query-only".into()
+                } else if self.saved.is_none() {
+                    "not wired: no saved-searches store".into()
+                } else {
+                    "allowed".into()
+                },
+            },
+            ActionInfo {
+                name: "delete_saved_search",
+                description: "Delete a saved search by name from the wired store (undoable; audit carries counts only)",
+                allowed: self.permissions.can_execute && self.saved.is_some(),
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: if !self.permissions.can_execute {
+                    "permission denied: agent is query-only".into()
+                } else if self.saved.is_none() {
+                    "not wired: no saved-searches store".into()
+                } else {
+                    "allowed".into()
                 },
             },
         ]
@@ -1266,6 +1358,7 @@ impl AgentApi {
             message: String::new(),
             copy_text: None,
             theme: None,
+            apply_query: None,
             undoable: false,
             host_plan: None,
         };
@@ -1358,6 +1451,54 @@ impl AgentApi {
                     }
                 }
             }
+            ItemAction::ApplySavedSearch(name) => {
+                match &self.saved {
+                    Some(saved) => match saved.apply(name, now) {
+                        Ok(applied) => {
+                            execution.wired = true;
+                            execution.message = match &applied.warning {
+                                Some(warning) => {
+                                    format!("Saved search {:?} applied; {warning}.", applied.name)
+                                }
+                                None => format!(
+                                    "Saved search {:?} applied; run recorded.",
+                                    applied.name
+                                ),
+                            };
+                            execution.apply_query = Some(applied.query);
+                        }
+                        Err(e) => {
+                            execution.message = format!("Cannot apply saved search {name:?}: {e}.");
+                        }
+                    },
+                    None => {
+                        // Provider rendered the item but no
+                        // shared handle reached this facade:
+                        // apply the query the item carries,
+                        // honestly without recording the run.
+                        let query = item
+                            .preview
+                            .meta
+                            .iter()
+                            .find(|(k, _)| k == "Query")
+                            .map(|(_, v)| v.clone());
+                        match query {
+                            Some(query) => {
+                                execution.wired = true;
+                                execution.message = format!(
+                                    "Saved search {name:?} applied; run not recorded (no store handle wired)."
+                                );
+                                execution.apply_query = Some(query);
+                            }
+                            None => {
+                                execution.message = format!(
+                                    "Cannot apply saved search {name:?}: no query recorded."
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             ItemAction::Info => {
                 execution.message = "Informational result; nothing to execute.".into();
             }
@@ -1385,6 +1526,215 @@ impl AgentApi {
             undo_note,
         );
         Ok(execution)
+    }
+
+    /// List saved searches from the wired store. Read-only;
+    /// the store refreshes from disk first, so external
+    /// edits are visible.
+    pub fn list_saved_searches(&mut self, now: i64) -> Result<SavedSearchesView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        let Some(saved) = &self.saved else {
+            return Err(
+                "saved searches are not wired: no store handle (pass --saved-searches PATH)".into(),
+            );
+        };
+        Ok(SavedSearchesView {
+            status: saved.status().label().to_string(),
+            note: saved.note(),
+            searches: saved
+                .list()
+                .into_iter()
+                .map(|s| SavedSearchView {
+                    name: s.name,
+                    query: s.query,
+                    created_unix: s.created_unix,
+                    last_run_unix: s.last_run_unix,
+                    run_count: s.run_count,
+                })
+                .collect(),
+        })
+    }
+
+    /// Save or replace a named search. Needs `can_execute`
+    /// and, when the host requires it, explicit confirmation.
+    /// Undoable; the audit entry carries counts only, never
+    /// the name or query text.
+    pub fn save_saved_search(
+        &mut self,
+        name: &str,
+        query: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.charge(true, now) {
+            self.log(
+                now,
+                "save_saved_search",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !self.permissions.can_execute {
+            self.log(
+                now,
+                "save_saved_search",
+                "refused: query-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent is query-only".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                "save_saved_search",
+                "confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required to save a search".into());
+        }
+        let Some(saved) = self.saved.clone() else {
+            self.log(
+                now,
+                "save_saved_search",
+                "refused: not wired".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "saved searches are not wired: no store handle (pass --saved-searches PATH)".into(),
+            );
+        };
+        let snapshot = saved.snapshot();
+        match saved.save(name, query, now) {
+            Ok((entry, replaced)) => {
+                if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack
+                    .push(Undo::RestoreSavedSearches(saved.clone(), snapshot));
+                let total = saved.len();
+                self.log(
+                    now,
+                    "save_saved_search",
+                    format!("saved search stored ({total} total, replaced={replaced})"),
+                    true,
+                    "call undo to restore",
+                );
+                Ok(if replaced {
+                    format!("Saved search {:?} updated ({total} total).", entry.name)
+                } else {
+                    format!("Saved search {:?} stored ({total} total).", entry.name)
+                })
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "save_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Delete a saved search by name. Same gates as
+    /// [`AgentApi::save_saved_search`]; undoable.
+    pub fn delete_saved_search(
+        &mut self,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.charge(true, now) {
+            self.log(
+                now,
+                "delete_saved_search",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !self.permissions.can_execute {
+            self.log(
+                now,
+                "delete_saved_search",
+                "refused: query-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent is query-only".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                "delete_saved_search",
+                "confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required to delete a saved search".into());
+        }
+        let Some(saved) = self.saved.clone() else {
+            self.log(
+                now,
+                "delete_saved_search",
+                "refused: not wired".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "saved searches are not wired: no store handle (pass --saved-searches PATH)".into(),
+            );
+        };
+        let snapshot = saved.snapshot();
+        match saved.delete(name) {
+            Ok(true) => {
+                if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack
+                    .push(Undo::RestoreSavedSearches(saved.clone(), snapshot));
+                let total = saved.len();
+                self.log(
+                    now,
+                    "delete_saved_search",
+                    format!("saved search deleted ({total} remain)"),
+                    true,
+                    "call undo to restore",
+                );
+                Ok(format!("Saved search {name:?} deleted ({total} remain)."))
+            }
+            Ok(false) => {
+                self.log(
+                    now,
+                    "delete_saved_search",
+                    "no such saved search".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no saved search named {name:?}"))
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "delete_saved_search",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
     }
 
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
@@ -1420,6 +1770,31 @@ impl AgentApi {
                     "redo by clearing again",
                 );
                 Ok(format!("Restored {n} search recents."))
+            }
+            Some(Undo::RestoreSavedSearches(saved, snapshot)) => {
+                let n = snapshot.len();
+                match saved.restore(snapshot) {
+                    Ok(()) => {
+                        self.log(
+                            now,
+                            "undo",
+                            format!("restored saved searches ({n} entries)"),
+                            true,
+                            "redo by saving/deleting again",
+                        );
+                        Ok(format!("Restored saved searches ({n} entries)."))
+                    }
+                    Err(e) => {
+                        self.log(
+                            now,
+                            "undo",
+                            format!("refused: {e}"),
+                            false,
+                            "no state changed",
+                        );
+                        Err(e)
+                    }
+                }
             }
             None => {
                 self.log(
@@ -2153,6 +2528,138 @@ mod tests {
             Some(HostPlan::CreateFolder { .. })
         ));
         assert!(host_plan(&ItemAction::RunAction("theme-dark".into()), &[], home).is_none());
+    }
+    // -- saved searches verbs --------------------------------
+
+    fn saved_api(perms: AgentPermissions) -> (AgentApi, crate::saved_searches::SavedSearches) {
+        let saved = crate::saved_searches::SavedSearches::demo(NOW);
+        let engine = Engine::new(crate::providers::demo_providers_with_saved(
+            NOW,
+            saved.clone(),
+        ));
+        (
+            AgentApi::new(engine, perms).with_saved_searches(saved.clone()),
+            saved,
+        )
+    }
+
+    #[test]
+    fn saved_search_verbs_are_gated_audited_and_undoable() {
+        // No handle wired: verbs refuse, actions say so.
+        let mut unwired = api(AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        });
+        assert!(unwired.list_saved_searches(NOW).is_err());
+        assert!(unwired.save_saved_search("X", "file:x", true, NOW).is_err());
+        assert!(unwired
+            .actions()
+            .iter()
+            .any(|a| a.name == "save_saved_search" && !a.allowed));
+
+        // Query-only: list works, mutations refuse.
+        let (mut readonly, _saved) = saved_api(AgentPermissions::default());
+        let view = readonly.list_saved_searches(NOW).unwrap();
+        assert_eq!(view.searches.len(), 3);
+        assert_eq!(view.status, "Demo data");
+        assert!(readonly
+            .save_saved_search("X", "file:x", true, NOW)
+            .is_err());
+        assert!(readonly
+            .delete_saved_search("Recent PDFs", true, NOW)
+            .is_err());
+
+        // Execute permission without confirmation: refused.
+        let (mut facade, saved) = saved_api(AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        });
+        assert!(facade
+            .save_saved_search("Mine", "file:mine", false, NOW)
+            .is_err());
+        assert_eq!(saved.len(), 3);
+
+        // Confirmed save lands in the shared store; audit
+        // carries counts only, never the query text.
+        let msg = facade
+            .save_saved_search("Mine", "file:mine-secret-query", true, NOW)
+            .unwrap();
+        assert!(msg.contains("Mine"));
+        assert_eq!(saved.len(), 4);
+        let audit = facade.audit().last().unwrap();
+        assert_eq!(audit.action, "save_saved_search");
+        assert!(audit.ok);
+        assert!(!audit.detail.contains("mine-secret-query"));
+        assert!(!audit.detail.contains("Mine"));
+
+        // Undo restores the pre-save store.
+        facade.undo(NOW).unwrap();
+        assert_eq!(saved.len(), 3);
+
+        // Delete + undo round-trips too; missing name errors.
+        facade
+            .delete_saved_search("Recent PDFs", true, NOW)
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(facade
+            .delete_saved_search("Recent PDFs", true, NOW)
+            .is_err());
+        facade.undo(NOW).unwrap();
+        assert_eq!(saved.len(), 3);
+    }
+
+    #[test]
+    fn execute_saved_search_applies_query_and_records_run() {
+        let (mut facade, saved) = saved_api(AgentPermissions {
+            can_execute: true,
+            can_read_clipboard: true,
+            ..AgentPermissions::default()
+        });
+        let views = facade.query("saved:recent", 10, NOW).unwrap();
+        assert_eq!(views[0].id, "saved:Recent PDFs");
+        assert_eq!(views[0].category, "Saved search");
+        assert_eq!(views[0].verb, "Run search");
+        assert!(views[0].wired);
+        assert!(!views[0].host_plan);
+
+        let before = saved.list()[0].run_count;
+        let exec = facade
+            .execute("saved:Recent PDFs", false, NOW + 60)
+            .unwrap();
+        assert!(exec.wired);
+        assert_eq!(exec.apply_query.as_deref(), Some("ext:pdf modified:week"));
+        assert!(exec.host_plan.is_none());
+        let entry = saved
+            .list()
+            .into_iter()
+            .find(|s| s.name == "Recent PDFs")
+            .unwrap();
+        assert_eq!(entry.run_count, before + 1);
+        assert_eq!(entry.last_run_unix, NOW + 60);
+    }
+
+    #[test]
+    fn sensitive_saved_search_is_masked_and_execute_refused() {
+        let saved = crate::saved_searches::SavedSearches::demo(NOW);
+        saved
+            .save("Token hunt", "password=hunter2hunter2", NOW)
+            .unwrap();
+        let engine = Engine::new(crate::providers::demo_providers_with_saved(
+            NOW,
+            saved.clone(),
+        ));
+        let mut facade = AgentApi::new(
+            engine,
+            AgentPermissions {
+                can_execute: true,
+                can_read_clipboard: true,
+                ..AgentPermissions::default()
+            },
+        )
+        .with_saved_searches(saved);
+        let views = facade.query("saved:token", 10, NOW).unwrap();
+        assert_eq!(views[0].title, "Sensitive entry (hidden)");
+        assert!(facade.execute("saved:Token hunt", true, NOW).is_err());
     }
 }
 

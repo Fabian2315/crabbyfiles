@@ -129,6 +129,25 @@ app, the testing still owed before the app can be called done.
       scan reports partial and mirror deletes stay refused,
       and macOS/APFS behaviour for byte names it normalizes.
 
+## Search saved searches owed (2026-12-23 00:41 EST, chief/0041-1223-lane5)
+- [ ] Real-host proof: drive the overlay with
+      `--saved-searches` on Linux, Windows, and macOS;
+      Ctrl+S name-entry save, Enter-apply recording the
+      run, Delete confirm + Ctrl+Z restore, external store
+      edits appearing without restart, and a foreign file
+      at the store path refusing mutation. Offline
+      chief0041 tests cover the handle/provider/agent
+      transitions against fixture store files plus headless
+      Light/Dark/Glass renders; live keyboard and
+      screen-reader announcement of name-entry mode are
+      unproven. Windows/macOS stamp identity and
+      concurrent-writer races (no lock file) are unproven
+      on hardware.
+- [ ] Canonical default saved-searches store location
+      shared by Search/shell (still opt-in via
+      `--saved-searches` only), and suite agent-bus
+      exposure of the saved-search verbs.
+
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
       and macOS with a broken operator (`file:exts:pdf`), a

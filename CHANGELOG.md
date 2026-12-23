@@ -219,6 +219,38 @@ version (currently 0.2.0, pre-release; packaging prep on
   failure). Honest limits: the daemon does not yet run
   hooks automatically around a backup, no GUI run
   surface, Windows/macOS execution proof owed.
+### Search: saved searches end to end (2026-12-23)
+- **Saved searches are reachable from the product**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  `docs/SEARCH_OVERLAY.md` checklist gap: the
+  `SavedSearchStore` model/persistence existed with no
+  provider, UI, CLI or agent verb. New `Saved` category
+  (`saved:` prefix, Saved chip, bookmark icon) and
+  `ApplySavedSearch` action; shared store handle
+  (`crates/crabby-search/src/saved_searches.rs`) behind the
+  provider, overlay keys and agent facade so all surfaces
+  mutate one store. With `--saved-searches PATH`: atomic
+  persistence, stamp-refresh on query (external edits
+  appear, deleted store clears, unreadable store keeps
+  last loaded entries labelled, foreign files never parsed
+  or overwritten, write failures roll back). Enter applies
+  the saved query and records the run (nothing else
+  executes); Ctrl+S saves the current query under a name
+  typed in the search field; Delete removes the selected
+  saved search behind a confirm press (undoable).
+  Headless `--saved-list` / `--saved-add NAME QUERY` /
+  `--saved-remove NAME` / `--saved-run NAME`. Agent verbs
+  `list_saved_searches` (can_query) and
+  `save_saved_search` / `delete_saved_search`
+  (can_execute + confirmation, undoable, audit counts
+  only); executing a saved result returns `apply_query`.
+  Credential-shaped names/queries are marked sensitive for
+  agent reads and saved queries are never federated.
+  Honest limits: no default store path yet (opt-in flag,
+  demo fixture labelled, not-wired otherwise), refresh is
+  stamp-checking not a watcher, no lock file against
+  concurrent writers, suite agent bus does not expose the
+  verbs yet, VM/unit + headless-render proof only.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
