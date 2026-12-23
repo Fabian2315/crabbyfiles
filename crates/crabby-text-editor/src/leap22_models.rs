@@ -1048,17 +1048,41 @@ impl<T> WeightedReservoirSampler<T> {
     pub fn push(&mut self, item: T, weight: f64) -> Result<()> {
         ensure(weight.is_finite() && weight > 0.0, "weight")?;
         let key = (1.0 - self.rng.next_f64()).powf(1.0 / weight);
+        // `entries` is a binary min-heap by key (proof15:
+        // scanning for the minimum per push was quadratic
+        // in capacity — 60k pushes over a 20k reservoir
+        // took ~18 s). Same A-ES selection: keep the
+        // `capacity` largest keys, ties keep the incumbent.
         if self.entries.len() < self.capacity {
             self.entries.push((key, item));
-        } else {
-            let mut idx = 0;
-            for i in 1..self.entries.len() {
-                if self.entries[i].0 < self.entries[idx].0 {
-                    idx = i;
+            let mut idx = self.entries.len() - 1;
+            while idx > 0 {
+                let parent = (idx - 1) / 2;
+                if self.entries[idx].0 < self.entries[parent].0 {
+                    self.entries.swap(idx, parent);
+                    idx = parent;
+                } else {
+                    break;
                 }
             }
-            if key > self.entries[idx].0 {
-                self.entries[idx] = (key, item);
+        } else if key > self.entries[0].0 {
+            self.entries[0] = (key, item);
+            let mut idx = 0usize;
+            loop {
+                let left = idx * 2 + 1;
+                let right = left + 1;
+                let mut smallest = idx;
+                if left < self.entries.len() && self.entries[left].0 < self.entries[smallest].0 {
+                    smallest = left;
+                }
+                if right < self.entries.len() && self.entries[right].0 < self.entries[smallest].0 {
+                    smallest = right;
+                }
+                if smallest == idx {
+                    break;
+                }
+                self.entries.swap(idx, smallest);
+                idx = smallest;
             }
         }
         Ok(())

@@ -669,7 +669,10 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
             i += 1;
             continue;
         }
-        let boundary_before = i == 0 || !is_ident_byte(bytes[i - 1]);
+        // A preceding `#` also glues (proof15: `##fff` — a
+        // heading/anchor-ish token — yielded the `#fff`
+        // colour starting at the second `#`).
+        let boundary_before = i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'#');
         let mut matched: Option<(usize, Rgba, Notation)> = None;
         if c == b'#' && boundary_before {
             let mut j = i + 1;
@@ -711,7 +714,10 @@ pub fn scan_colors(text: &str, options: &ColorScanOptions) -> ColorScan {
                         }
                     }
                 }
-            } else if options.include_named {
+            } else if options.include_named && !(j < bytes.len() && bytes[j] == b'(') {
+                // `red(1)` is a call, not the named colour
+                // (proof15), like the rgb()/hsl() forms above
+                // which require their argument list to parse.
                 if let Some(color) = named_color(word) {
                     matched = Some((j, color, Notation::Named));
                 }

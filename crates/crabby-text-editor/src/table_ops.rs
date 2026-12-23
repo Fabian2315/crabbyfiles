@@ -1333,10 +1333,12 @@ impl Parser<'_> {
                         "formula ranges exceed {MAX_FORMULA_RANGE_CELLS} cells in total"
                     ));
                 }
-                // A range wholly outside the table is an
+                // A range reaching outside the table is an
                 // error like a direct reference, not a silent
-                // empty aggregate.
-                if c_lo >= self.table.col_count() || r_lo >= self.table.row_count() {
+                // aggregate over the in-table subset (proof15:
+                // SUM(C2:C99) on a 4-row table summed 3 cells
+                // and reported success).
+                if c_hi >= self.table.col_count() || r_hi >= self.table.row_count() {
                     return Err(format!(
                         "range {}:{} is outside the table",
                         cell_ref_name(c_lo, r_lo),

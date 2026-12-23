@@ -479,6 +479,28 @@ pub struct Signature {
     pub documentation: String,
 }
 
+/// End (exclusive) of a Rust raw string starting at byte
+/// `i` (`r#"…"#`, `br#"…"#`, `cr#"…"#`), or `None` when no
+/// raw string starts there. Caller checks the token boundary
+/// (previous char is not an identifier char), so a variable
+/// named `r` followed by `#` is not a string. Unterminated
+/// raw strings run to the end of `text`.
+fn raw_string_end(text: &str, i: usize) -> Option<usize> {
+    let rest = &text[i..];
+    let rest = rest
+        .strip_prefix("br")
+        .or_else(|| rest.strip_prefix("cr"))
+        .or_else(|| rest.strip_prefix('r'))?;
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let body = rest[hashes..].strip_prefix('"')?;
+    let closer = format!("\"{}", "#".repeat(hashes));
+    let body_start = text.len() - body.len();
+    Some(match body.find(&closer) {
+        Some(end) => body_start + end + closer.len(),
+        None => text.len(),
+    })
+}
+
 impl Signature {
     /// Parse `name(a: T, b: U) -> R` into a signature; params
     /// split on top-level commas (nested `()<>[]` respected).
@@ -499,7 +521,25 @@ impl Signature {
             let mut in_str: Option<char> = None;
             let mut escaped = false;
             let mut prev = '\0';
+            let mut raw_end = 0usize;
             for (i, c) in text.char_indices().skip_while(|(i, _)| *i < from) {
+                if i < raw_end {
+                    prev = c;
+                    continue;
+                }
+                // Raw strings are lexically inert (proof15: a
+                // `)"` inside r#"…"# closed the param list and
+                // silently dropped the remaining params).
+                if in_str.is_none()
+                    && matches!(c, 'r' | 'b' | 'c')
+                    && !(prev.is_alphanumeric() || prev == '_')
+                {
+                    if let Some(end) = raw_string_end(text, i) {
+                        raw_end = end;
+                        prev = c;
+                        continue;
+                    }
+                }
                 if let Some(q) = in_str {
                     if escaped {
                         escaped = false;
@@ -680,6 +720,18 @@ pub fn signature_help_at(text: &str, caret: usize) -> Option<SignatureHelp> {
                 .find("*/")
                 .map_or(bytes.len(), |e| i + 2 + e + 2);
             continue;
+        }
+        // Raw strings: contents (quotes, parens, commas) are
+        // inert (proof15).
+        if matches!(c, 'r' | 'b' | 'c')
+            && (i == 0
+                || !(before.as_bytes()[i - 1].is_ascii_alphanumeric()
+                    || before.as_bytes()[i - 1] == b'_'))
+        {
+            if let Some(end) = raw_string_end(before, i) {
+                i = end;
+                continue;
+            }
         }
         // Strings / char literals. A single quote only opens
         // a literal when a closing quote follows on the line

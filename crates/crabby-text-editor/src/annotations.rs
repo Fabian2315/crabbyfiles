@@ -269,13 +269,14 @@ impl AnnotationReport {
             *counts.entry(a.owner.clone()).or_insert(0) += 1;
         }
         let mut out: Vec<(Option<String>, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| {
-            b.1.cmp(&a.1).then_with(|| match (&a.0, &b.0) {
-                (Some(x), Some(y)) => x.cmp(y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
+        // Unowned last unconditionally (proof15: count-desc
+        // was primary, so a mostly-unowned report put None
+        // first despite the documented order).
+        out.sort_by(|a, b| match (&a.0, &b.0) {
+            (Some(x), Some(y)) => b.1.cmp(&a.1).then_with(|| x.cmp(y)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
         });
         out
     }

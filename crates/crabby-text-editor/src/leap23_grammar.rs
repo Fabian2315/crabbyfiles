@@ -1181,9 +1181,45 @@ impl Grammar {
         Ok(Some(tree))
     }
     pub fn has_left_recursion(&self) -> bool {
-        self.1
-            .iter()
-            .any(|p| matches!(p.1.first(), Some(Symbol::Nonterminal(n)) if n == &p.0))
+        // Left-corner graph, not just direct `A ::= A …`
+        // (proof15: indirect `S ::= A …; A ::= S …` and
+        // nullable-prefix `S ::= A S …; A ::= epsilon` both
+        // reported no left recursion). Edge lhs -> B when B
+        // can appear first in a derivation: scan the rhs
+        // prefix of nullable nonterminals, include the
+        // first non-nullable nonterminal, stop at a
+        // terminal. Left recursion is a cycle in that graph.
+        let nullable = self.nullable();
+        let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for p in &self.1 {
+            for sym in &p.1 {
+                match sym {
+                    Symbol::Terminal(_) => break,
+                    Symbol::Nonterminal(n) => {
+                        edges.entry(p.0.as_str()).or_default().push(n.as_str());
+                        if !nullable.contains(n) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Cycle check per start node, visited-bounded.
+        for start in edges.keys() {
+            let mut seen: Set = Set::new();
+            let mut stack: Vec<&str> = edges.get(start).cloned().unwrap_or_default();
+            while let Some(node) = stack.pop() {
+                if node == *start {
+                    return true;
+                }
+                if seen.insert(node.to_string()) {
+                    if let Some(next) = edges.get(node) {
+                        stack.extend(next.iter().copied());
+                    }
+                }
+            }
+        }
+        false
     }
     /// Standard ordered algorithm: rewrite `Ai -> Aj γ` (j < i) through Aj,
     /// then `Ai -> Ai α | β` becomes `Ai -> β Ai'`, `Ai' -> α Ai' | ε`
