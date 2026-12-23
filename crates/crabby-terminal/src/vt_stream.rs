@@ -182,14 +182,15 @@ impl StreamEvent {
     pub fn kind(&self) -> SequenceKind {
         match self {
             StreamEvent::Text(bytes) => {
-                if std::str::from_utf8(bytes).is_ok()
-                    && bytes
-                        .iter()
-                        .all(|&b| b >= 0x20 && b != 0x7F && !(0x80..=0x9F).contains(&b))
-                {
-                    SequenceKind::Text
-                } else {
-                    SequenceKind::Malformed
+                // Validate per decoded char, not per byte:
+                // UTF-8 continuation bytes live in 0x80..=0xBF,
+                // so a byte-range C1 check misclassifies
+                // ordinary non-ASCII text (é, €) as Malformed.
+                // char::is_control still refuses C0, DEL, and
+                // the decoded C1 controls U+0080..=U+009F.
+                match std::str::from_utf8(bytes) {
+                    Ok(s) if s.chars().all(|c| !c.is_control()) => SequenceKind::Text,
+                    _ => SequenceKind::Malformed,
                 }
             }
             StreamEvent::Control(0x05) => SequenceKind::Query,
