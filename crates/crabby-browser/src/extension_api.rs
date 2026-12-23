@@ -4113,8 +4113,6 @@ impl ExtensionApiHost {
     }
 }
 
-}
-
 // ---------------------------------------------------------------- persistence
 
 impl ExtensionApiHost {
