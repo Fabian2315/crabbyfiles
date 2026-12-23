@@ -578,6 +578,82 @@ pub struct Bvh {
     order: Vec<usize>,
     /// Indices of unbounded primitives (planes).
     unbounded: Vec<usize>,
+    /// Fingerprint of the scene this BVH was built from:
+    /// casting against a different scene silently missed
+    /// primitives the hierarchy never indexed
+    /// (proof round 13).
+    scene_fingerprint: u64,
+}
+
+/// FNV-1a over primitive count, kinds, geometry and
+/// material bits. Lights/background do not affect hits.
+fn scene_fingerprint(scene: &RayScene) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(scene.primitives.len() as u64);
+    for prim in &scene.primitives {
+        match prim {
+            RayPrimitive::Sphere {
+                center,
+                radius,
+                material,
+            } => {
+                mix(1);
+                for v in center {
+                    mix(v.to_bits());
+                }
+                mix(radius.to_bits());
+                mix_material(&mut mix, material);
+            }
+            RayPrimitive::Plane {
+                point,
+                normal,
+                material,
+            } => {
+                mix(2);
+                for v in point.iter().chain(normal.iter()) {
+                    mix(v.to_bits());
+                }
+                mix_material(&mut mix, material);
+            }
+            RayPrimitive::Triangle { a, b, c, material } => {
+                mix(3);
+                for v in a.iter().chain(b.iter()).chain(c.iter()) {
+                    mix(v.to_bits());
+                }
+                mix_material(&mut mix, material);
+            }
+        }
+    }
+    hash
+}
+
+fn mix_material(mix: &mut impl FnMut(u64), m: &RayMaterial) {
+    for v in m.color {
+        mix(v.to_bits());
+    }
+    for v in [
+        m.ambient,
+        m.diffuse,
+        m.specular,
+        m.shininess,
+        m.reflectivity,
+        m.checker_scale,
+    ] {
+        mix(v.to_bits());
+    }
+    match m.checker {
+        None => mix(0),
+        Some(c) => {
+            mix(1);
+            for v in c {
+                mix(v.to_bits());
+            }
+        }
+    }
 }
 
 const BVH_LEAF: usize = 4;
@@ -606,6 +682,7 @@ impl Bvh {
             nodes,
             order,
             unbounded,
+            scene_fingerprint: scene_fingerprint(scene),
         })
     }
 
@@ -622,7 +699,11 @@ impl Bvh {
             return None;
         }
         // The BVH indexes into the scene it was built from;
-        // refuse scenes it cannot describe.
+        // refuse any other scene, even a superset whose
+        // extra primitives would be silently missed.
+        if scene_fingerprint(scene) != self.scene_fingerprint {
+            return None;
+        }
         if self
             .order
             .iter()

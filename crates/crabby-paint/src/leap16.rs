@@ -630,6 +630,24 @@ fn eigen(jxx: f32, jxy: f32, jyy: f32) -> (f32, f32) {
 }
 
 pub fn structure_tensor(canvas: &Canvas, sigma: f32, rho: f32) -> Option<StructureTensor> {
+    // Charge pixels x kernel taps across the gradient and
+    // tensor-smoothing convolutions (~10 separable passes):
+    // 640x640 at sigma=rho=16 was ~400M tap operations
+    // under a pixel-only cap (proof round 13).
+    if !canvas_ok(canvas) {
+        return None;
+    }
+    let taps = |s: f32| {
+        let s = sane(s, 0.3, MAX_CANNY_SIGMA, 1.0);
+        2 * ((3.0 * s).ceil() as usize).clamp(1, 48) + 1
+    };
+    let work = canvas
+        .pixels
+        .len()
+        .checked_mul(4 * taps(sigma) + 6 * taps(rho));
+    if work.map_or(true, |w| w > 268_435_456) {
+        return None;
+    }
     let grad = gradient_field(canvas, sigma)?;
     let (w, h) = (grad.width, grad.height);
     let (smooth, _) = gaussian_kernels(rho);
@@ -1622,13 +1640,24 @@ impl Glcm {
         // Forged levels/matrix geometry: missing entries
         // read as 0 instead of panicking; absurd levels
         // (quadratic loops) read as an empty matrix.
-        let levels = if self.levels.checked_mul(self.levels) == Some(self.matrix.len())
+        // Probability invariants: entries finite and
+        // non-negative, total mass ~1, symmetric, pairs
+        // present. A forged matrix summing to 2 reported
+        // energy 2 / max_probability 2 (proof round 13);
+        // infallible signature, so forged reads as zero.
+        let honest = self.levels >= 1
             && self.levels <= 4096
-        {
-            self.levels
-        } else {
-            0
-        };
+            && self.levels.checked_mul(self.levels) == Some(self.matrix.len())
+            && self.pairs > 0
+            && self.matrix.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && (self.matrix.iter().sum::<f64>() - 1.0).abs() <= 1e-6
+            && (0..self.levels).all(|i| {
+                (0..self.levels).all(|j| {
+                    (self.matrix[i * self.levels + j] - self.matrix[j * self.levels + i]).abs()
+                        <= 1e-9
+                })
+            });
+        let levels = if honest { self.levels } else { 0 };
         let p = |i: usize, j: usize| {
             self.matrix
                 .get(i * self.levels + j)

@@ -935,7 +935,14 @@ pub fn noise_heat_canvas(report: &NoiseReport, scale: u32) -> Option<Canvas> {
     }
     let w = report.cols.checked_mul(scale as usize)?;
     let h = report.rows.checked_mul(scale as usize)?;
-    if !work_ok(&[w, h]) || w > MAX_LEAP18_PIXELS || h > MAX_LEAP18_PIXELS {
+    // Output pixel product cap: each side was checked
+    // against the pixel cap separately, so a 5000x4000
+    // sheet (20M pixels) passed (proof round 13).
+    if !work_ok(&[w, h])
+        || w > MAX_LEAP18_PIXELS
+        || h > MAX_LEAP18_PIXELS
+        || w.checked_mul(h).map_or(true, |px| px > MAX_LEAP18_PIXELS)
+    {
         return None;
     }
     let mut sorted = report.tile_std.clone();

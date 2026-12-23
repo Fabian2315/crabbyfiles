@@ -64,6 +64,8 @@ pub fn is_format_control(c: char) -> bool {
             | '\u{e0001}'
             | '\u{e0020}'..='\u{e007f}'
             | '\u{13430}'..='\u{1343f}'
+            | '\u{110bd}'
+            | '\u{110cd}'
             | '\u{fdd0}'..='\u{fdef}'
             | '\u{fff0}'..='\u{fff8}'
     ) || cp & 0xfffe == 0xfffe && cp >= 0xfffe
@@ -78,7 +80,9 @@ pub fn is_invisible_name_char(c: char) -> bool {
     is_format_control(c)
         || matches!(
             c,
-            '\u{fe00}'..='\u{fe0f}'
+            '\u{200c}'
+                | '\u{200d}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{e0100}'..='\u{e01ef}'
                 | '\u{115f}'
                 | '\u{1160}'
@@ -228,7 +232,8 @@ mod tests {
             }
         }
         assert!(is_invisible_name_char('\u{fe0f}'));
-        assert!(!is_invisible_name_char('\u{200d}'));
+        assert!(is_invisible_name_char('\u{200d}'));
+        assert!(is_invisible_name_char('\u{200c}'));
     }
 
     #[test]

@@ -900,7 +900,17 @@ pub fn box_counting_dimension(points: &[(f64, f64)], scales: &[u32]) -> Option<B
     let (min_x, min_y, max_x, max_y) = point_bounds(points)?;
     ensure(points.len() >= 2 && !(min_x == max_x && min_y == max_y))?;
     ensure(scales.len() >= 2 && scales.len() <= MAX_BOX_SCALES)?;
-    ensure(points.len().checked_mul(scales.len())? <= MAX_BOX_COUNT_WORK)?;
+    // Charge the per-scale sort too: points x scales
+    // alone undercharged 250k points x 11 sorts
+    // (proof round 13).
+    let sort_factor = (usize::BITS - points.len().leading_zeros()).max(1) as usize;
+    ensure(
+        points
+            .len()
+            .checked_mul(scales.len())?
+            .checked_mul(sort_factor)?
+            <= MAX_BOX_COUNT_WORK,
+    )?;
     ensure(
         scales
             .iter()
@@ -925,6 +935,12 @@ pub fn box_counting_dimension(points: &[(f64, f64)], scales: &[u32]) -> Option<B
         keys.sort_unstable();
         keys.dedup();
         counts.push((res, keys.len()));
+    }
+    // Constant occupied-cell counts carry no scaling
+    // evidence: two points at every resolution reported
+    // dimension 0 with r^2 = 1 (proof round 13).
+    if counts.iter().all(|&(_, c)| c == counts[0].1) {
+        return None;
     }
     let n = counts.len() as f64;
     let xs: Vec<f64> = counts.iter().map(|&(r, _)| (r as f64).ln()).collect();

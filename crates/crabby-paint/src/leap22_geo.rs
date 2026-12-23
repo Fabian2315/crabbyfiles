@@ -1172,9 +1172,11 @@ impl ScalarVolume {
         }
         let (min, max, _) = self.stats()?;
         let mut out = vec![0u32; bins];
-        let span = (max - min).max(1e-12);
+        // f64 span: +/-f32::MAX endpoints overflowed the
+        // f32 span to inf and collapsed every bin (proof 13).
+        let span = (max as f64 - min as f64).max(1e-12);
         for &v in &self.data {
-            let idx = (((v - min) / span) * bins as f32) as usize;
+            let idx = (((v as f64 - min as f64) / span) * bins as f64) as usize;
             out[idx.min(bins - 1)] += 1;
         }
         Some(out)
@@ -1301,8 +1303,8 @@ impl TransferFunction {
         }
         for w in self.stops.windows(2) {
             if value <= w[1].value {
-                let span = (w[1].value - w[0].value).max(1e-12);
-                let t = (value - w[0].value) / span;
+                let span = (w[1].value as f64 - w[0].value as f64).max(1e-12);
+                let t = ((value as f64 - w[0].value as f64) / span) as f32;
                 let mut out = [0f32; 4];
                 for i in 0..4 {
                     out[i] = w[0].rgba[i] + (w[1].rgba[i] - w[0].rgba[i]) * t;
@@ -1584,7 +1586,8 @@ pub fn volume_slice(
                 SliceAxis::Y => volume.at(x as usize, index as usize, y as usize),
                 SliceAxis::X => volume.at(index as usize, x as usize, y as usize),
             };
-            let g = ((value - window.0) / (window.1 - window.0)).clamp(0.0, 1.0);
+            let g = ((value as f64 - window.0 as f64) / (window.1 as f64 - window.0 as f64))
+                .clamp(0.0, 1.0) as f32;
             let colour = argb(g, g, g);
             for dy in 0..scale {
                 for dx in 0..scale {

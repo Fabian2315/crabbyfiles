@@ -21,6 +21,10 @@ use crate::studio::{export_size, ExportPreset};
 pub const MAX_SPRITES: usize = 4_096;
 /// Largest atlas side accepted.
 pub const MAX_ATLAS_DIM: u32 = MAX_CANVAS_DIM;
+/// Largest rendered sheet (pixels): each side was capped
+/// separately, so a forged 8192x8192 plan allocated a
+/// 256 MiB sheet for a 1x1 sprite (proof round 13).
+pub const MAX_ATLAS_PIXELS: u64 = 16_777_216;
 /// Longest sprite/export name kept (chars).
 pub const MAX_SPRITE_NAME_CHARS: usize = 96;
 /// Largest manifest text accepted.
@@ -262,6 +266,7 @@ pub fn render_atlas(
         || plan.height == 0
         || plan.width > MAX_ATLAS_DIM
         || plan.height > MAX_ATLAS_DIM
+        || plan.width as u64 * plan.height as u64 > MAX_ATLAS_PIXELS
         || plan.placements.len() > MAX_SPRITES
         // The source list is capped too (proof round 12):
         // the duplicate scan is quadratic in it.
