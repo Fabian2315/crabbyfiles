@@ -45,6 +45,19 @@ pub struct Rgba {
     pub a: u8,
 }
 
+/// Alpha as a decimal that reparses to the same byte:
+/// two places turned 1/255 into 0.00 (proof13). Four places
+/// round-trip every byte; trailing zeros are trimmed.
+fn alpha_text(a: u8) -> String {
+    let text = format!("{:.4}", a as f64 / 255.0);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 impl Rgba {
     pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
         Rgba { r, g, b, a: 255 }
@@ -427,11 +440,11 @@ impl Rgba {
             format!("rgb({}, {}, {})", self.r, self.g, self.b)
         } else {
             format!(
-                "rgba({}, {}, {}, {:.2})",
+                "rgba({}, {}, {}, {})",
                 self.r,
                 self.g,
                 self.b,
-                self.a as f64 / 255.0
+                alpha_text(self.a)
             )
         }
     }
@@ -442,11 +455,11 @@ impl Rgba {
             format!("hsl({:.0}, {:.0}%, {:.0}%)", h, s * 100.0, l * 100.0)
         } else {
             format!(
-                "hsla({:.0}, {:.0}%, {:.0}%, {:.2})",
+                "hsla({:.0}, {:.0}%, {:.0}%, {})",
                 h,
                 s * 100.0,
                 l * 100.0,
-                self.a as f64 / 255.0
+                alpha_text(self.a)
             )
         }
     }
@@ -562,18 +575,26 @@ pub fn contrast_verdict(foreground: Rgba, background: Rgba) -> ContrastVerdict {
         };
         fg.contrast_ratio(background)
     } else {
-        [Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)]
-            .iter()
-            .map(|backdrop| {
-                let ground = background.composite_over(*backdrop);
-                let fg = if foreground.is_opaque() {
-                    foreground
-                } else {
-                    foreground.composite_over(ground)
-                };
-                fg.contrast_ratio(ground)
-            })
-            .fold(f64::INFINITY, f64::min)
+        // Black/white backdrops are not the worst case: a
+        // backdrop matching the text gives ratio 1. Sweep
+        // gray backdrops (plus the foreground colour itself)
+        // and let the worst govern (proof13).
+        let mut worst = f64::INFINITY;
+        let mut consider = |backdrop: Rgba| {
+            let ground = background.composite_over(backdrop);
+            let fg = if foreground.is_opaque() {
+                foreground
+            } else {
+                foreground.composite_over(ground)
+            };
+            worst = worst.min(fg.contrast_ratio(ground));
+        };
+        for v in 0..=255u8 {
+            consider(Rgba::rgb(v, v, v));
+        }
+        consider(Rgba::rgb(foreground.r, foreground.g, foreground.b));
+        consider(Rgba::rgb(background.r, background.g, background.b));
+        worst
     };
     ContrastVerdict {
         ratio,
@@ -982,5 +1003,26 @@ mod proof11_tests {
         // Half-transparent white: worst-case backdrop governs.
         let v = contrast_verdict(Rgba::rgb(0, 0, 0), Rgba::rgba(255, 255, 255, 128));
         assert!(v.ratio < 6.0, "ratio {}", v.ratio);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_translucent_background_mid_backdrop_worst_case() {
+        // Transparent ground over a backdrop matching the text is 1:1;
+        // trying only black/white backdrops claimed AA pass.
+        let v = contrast_verdict(Rgba::rgb(118, 118, 118), Rgba::rgba(255, 255, 255, 0));
+        assert!(v.ratio < 1.1, "{v:?}");
+        assert!(!v.aa_normal, "{v:?}");
+    }
+    #[test]
+    fn proof13_alpha_notation_round_trips() {
+        let (out, changed, _) =
+            convert_literals("#ff000001", Notation::Rgb, &ColorScanOptions::default());
+        assert_eq!(changed, 1);
+        let (color, _) = parse_color(out.trim()).expect("converted literal reparses");
+        assert_eq!(color.a, 1, "{out} lost alpha 1/255");
     }
 }

@@ -154,7 +154,9 @@ impl GrammarReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        // A truncated scan never examined the tail, so it
+        // cannot claim the document is clean (proof13).
+        !self.truncated && self.findings.is_empty()
     }
 }
 
@@ -1061,5 +1063,17 @@ mod tests {
         assert!(report.findings.iter().all(|f| f.col <= 1));
         let report = check(&"!! ".repeat(100_000));
         assert!(report.truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_truncated_report_not_clean() {
+        let text = format!("{}a apple.", "Clean. ".repeat(200_000));
+        let report = check_grammar(&text, &GrammarOptions::default());
+        assert!(report.truncated);
+        assert!(!report.is_clean(), "unscanned tail claimed clean");
     }
 }

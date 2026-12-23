@@ -569,12 +569,20 @@ fn parse_count(text: &str) -> Result<usize, String> {
 
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // A space at the end (or before another space)
+            // would be eaten by the parser's trim_end:
+            // escape it so Insert("foo ") round-trips
+            // (proof13). Interior single spaces stay literal.
+            ' ' if chars.peek().is_none_or(|&next| next == ' ') => {
+                out.push_str("\\x20");
+            }
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\x{:02x}", c as u32))
             }
@@ -1666,5 +1674,20 @@ mod proof11_tests {
             events: vec![MacroEvent::Insert("hi".into())],
         };
         assert!(lib.insert(ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_macro_trailing_spaces_round_trip() {
+        let mut library = MacroLibrary::new();
+        let mut m = Macro::new("pad");
+        m.events.push(MacroEvent::Insert("foo ".into()));
+        m.events.push(MacroEvent::KeySequence("ctrl+k ".into()));
+        library.insert(m).unwrap();
+        let again = MacroLibrary::from_text(&library.to_text()).unwrap();
+        assert_eq!(again, library);
     }
 }

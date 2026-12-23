@@ -87,9 +87,21 @@ fn split_lines(text: &str) -> (Vec<String>, bool) {
     // Normalise CRLF/CR the same way Document does, so a diff
     // of an un-normalised buffer against a normalised one does
     // not report every line as changed.
-    let lines = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    let parts: Vec<&str> = body.split('\n').collect();
+    let last = parts.len() - 1;
+    let lines = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // Only a CR that is part of a CRLF terminator is
+            // normalised; a lone trailing CR on the final
+            // unterminated line is content (proof13).
+            if trailing || i < last {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
         .collect();
     (lines, trailing)
 }
@@ -787,5 +799,18 @@ mod tests {
         assert!(!out.contains('\u{1b}'), "{out:?}");
         assert!(!out.contains('\u{202e}'), "{out:?}");
         assert!(!out.contains('\u{e0041}'), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_lone_trailing_cr_is_content() {
+        let d = diff_texts("a\r", "a");
+        assert!(!d.stats().is_identical(), "{:?}", d.stats());
+        assert!(d.similarity() < 1.0);
+        // CRLF line endings still normalise away.
+        assert!(diff_texts("a\r\nb\r\n", "a\nb\n").stats().is_identical());
     }
 }

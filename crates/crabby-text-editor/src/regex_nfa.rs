@@ -416,6 +416,12 @@ impl Parser {
                 match self.parse_escape(true)? {
                     Ast::Pred(Pred::Class { items: sub, .. }) => {
                         items.extend(sub);
+                        // Escape items bypassed the size cap
+                        // below: [\D x4000] built a 4000-item
+                        // class scanned per position (proof13).
+                        if items.len() > 1_024 {
+                            return Err(self.err("character class too large"));
+                        }
                         continue;
                     }
                     Ast::Pred(Pred::Char(ch)) => ch,
@@ -1377,5 +1383,15 @@ mod proof11_tests {
         );
         // Ordinary replace still works.
         assert_eq!(re.replace_all("banana", "o"), "bonono");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_class_escape_flood_capped() {
+        let pattern = format!("[{}]", r"\D".repeat(4000));
+        assert!(Regex::new(&pattern).is_err());
     }
 }

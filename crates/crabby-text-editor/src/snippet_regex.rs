@@ -418,9 +418,10 @@ impl Parser {
         while let Some(c) = self.peek().filter(|c| c.is_ascii_digit()) {
             n = n.saturating_mul(10).saturating_add(c as u64 - '0' as u64);
             self.pos += 1;
-            if self.pos - start > 10 {
-                break;
-            }
+            // No digit cap: stopping at 11 digits left a 12th
+            // before '}', so a{999999999999} parsed as literal
+            // text instead of TooComplex (proof13). Saturating
+            // arithmetic keeps huge counts bounded.
         }
         if self.pos == start {
             None
@@ -2124,5 +2125,15 @@ mod proof11_tests {
         assert!(Format::parse(&huge, &[]).is_err());
         assert!(Format::parse("$1", &[None, None]).is_ok());
         assert!(Format::parse("${1:/upcase}", &[None, None]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_huge_repeat_count_not_literal() {
+        assert!(apply_transform("a{999999999999}", "$0", "", "a{999999999999}").is_err());
+        assert!(apply_transform("a{10001}", "$0", "", "a").is_err());
     }
 }

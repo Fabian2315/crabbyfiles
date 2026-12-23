@@ -520,12 +520,23 @@ impl Signature {
                         in_str = Some(c);
                     } else {
                         let rest = &text[i + 1..];
-                        let closes = rest
-                            .chars()
-                            .take_while(|&ch| {
-                                !matches!(ch, ',' | '(' | ')' | '[' | ']' | '<' | '>')
-                            })
-                            .any(|ch| ch == '\'');
+                        // A char literal may itself be a bracket
+                        // (')' / '('): the closes-before-bracket
+                        // heuristic dropped the rest of the
+                        // parameter list (proof13).
+                        let mut it = rest.chars();
+                        let char_literal = match it.next() {
+                            Some('\\') => it.next().is_some() && it.next() == Some('\''),
+                            Some(first) if first != '\'' => it.next() == Some('\''),
+                            _ => false,
+                        };
+                        let closes = char_literal
+                            || rest
+                                .chars()
+                                .take_while(|&ch| {
+                                    !matches!(ch, ',' | '(' | ')' | '[' | ']' | '<' | '>')
+                                })
+                                .any(|ch| ch == '\'');
                         if closes {
                             in_str = Some(c);
                         }
@@ -848,5 +859,17 @@ mod tests {
         let many = format!("f({}a)", "a,".repeat(100_000));
         let sig = Signature::parse(&many).unwrap();
         assert!(sig.params.len() <= MAX_PARAMS);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_signature_char_literal_brackets() {
+        let sig = Signature::parse("f(c: char = ')', x: i32)").expect("signature");
+        assert_eq!(sig.params.len(), 2, "{sig:?}");
+        let sig = Signature::parse("f(c: char = '(', x: i32)").expect("signature");
+        assert_eq!(sig.params.len(), 2, "{sig:?}");
     }
 }

@@ -657,6 +657,18 @@ pub struct UserDictionary {
     session_ignored: Leap8Set<String>,
 }
 
+/// A word that can be ignored and survive the wordlist
+/// round-trip: no whitespace/controls (format injection via
+/// embedded newlines, proof13), no leading `!`/`#` (prefix
+/// confusion). Digits are fine: ignoring a token like
+/// `teh9` is legitimate.
+fn ignorable(lower: &str) -> bool {
+    !lower.is_empty()
+        && lower.chars().count() <= MAX_WORD_CHARS
+        && !lower.starts_with(['!', '#'])
+        && lower.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
 impl UserDictionary {
     pub fn new() -> UserDictionary {
         UserDictionary::default()
@@ -666,10 +678,16 @@ impl UserDictionary {
     /// for suggestions). Adding a word also un-ignores it:
     /// the newest explicit decision wins.
     pub fn add_personal(&mut self, word: &str) -> bool {
+        // A failed add must not mutate: un-ignoring first
+        // made a rejected word flaggable (proof13).
         let lower = word.trim().to_lowercase();
-        self.ignored.remove(&lower);
-        self.session_ignored.remove(&lower);
-        self.personal.add_word(word)
+        let already = self.personal.contains(&lower);
+        let added = self.personal.add_word(word);
+        if added || already {
+            self.ignored.remove(&lower);
+            self.session_ignored.remove(&lower);
+        }
+        added
     }
 
     pub fn remove_personal(&mut self, word: &str) -> bool {
@@ -679,17 +697,20 @@ impl UserDictionary {
     /// Ignore permanently (persisted with `!` prefix).
     pub fn ignore(&mut self, word: &str) -> bool {
         let lower = word.trim().to_lowercase();
-        if lower.is_empty() || lower.chars().count() > MAX_WORD_CHARS {
+        if !ignorable(&lower) {
             return false;
         }
-        self.personal.remove_word(&lower);
-        self.ignored.insert(lower)
+        let inserted = self.ignored.insert(lower.clone());
+        if inserted {
+            self.personal.remove_word(&lower);
+        }
+        inserted
     }
 
     /// Ignore for this session only.
     pub fn ignore_session(&mut self, word: &str) -> bool {
         let lower = word.trim().to_lowercase();
-        if lower.is_empty() || lower.chars().count() > MAX_WORD_CHARS {
+        if !ignorable(&lower) {
             return false;
         }
         self.session_ignored.insert(lower)
@@ -924,5 +945,19 @@ mod user_dictionary_tests {
         let repeated = find_repeated_words(&text);
         assert_eq!(repeated.len(), 500);
         assert_eq!(repeated[499].col, 600_000 + 500 * 4);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_ignore_validates_and_failed_add_is_atomic() {
+        let mut user = UserDictionary::new();
+        assert!(!user.ignore("a\nb"));
+        assert_eq!(user.ignored_len(), 0);
+        assert!(user.ignore("teh9"));
+        assert!(!user.add_personal("teh9"));
+        assert!(user.is_ignored("teh9"), "failed add removed the ignore");
     }
 }

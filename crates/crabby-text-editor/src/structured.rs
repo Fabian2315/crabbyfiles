@@ -1330,7 +1330,10 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     pos = next;
                     if attr.is_empty() {
                         sink.error(DiagKind::Syntax, pos, "malformed attribute");
-                        pos += 1;
+                        // Advance a whole char: one byte landed
+                        // inside a multibyte char and the next
+                        // slice panicked (proof13).
+                        pos += text[pos..].chars().next().map_or(1, |c| c.len_utf8());
                         continue;
                     }
                     if attrs.contains(&attr) {
@@ -1407,7 +1410,9 @@ pub fn check_xml(text: &str) -> StructuredReport {
                 if text[pos..].starts_with("]]>") {
                     sink.error(DiagKind::Syntax, pos, "']]>' in character data");
                 }
-                pos += 1;
+                // Whole chars only: bytewise stepping sliced
+                // inside multibyte character data (proof13).
+                pos += text[pos..].chars().next().map_or(1, |c| c.len_utf8());
             }
             let chunk = &text[start..pos];
             if stack.is_empty() && !chunk.trim().is_empty() {
@@ -2101,5 +2106,16 @@ mod tests {
         let arr = JsonValue::Array(vec![JsonValue::Number("1,2".into())]);
         assert_eq!(arr.to_minified(), "[null]");
         assert_eq!(JsonValue::Number("-1.5e3".into()).to_minified(), "-1.5e3");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_xml_multibyte_malformed_no_panic() {
+        assert!(!check_xml("<a \u{1f600}=\"1\"/>").valid);
+        // Multibyte character data stepped bytewise into the char.
+        assert!(check_xml("<a>\u{1f600}</a>").valid);
     }
 }

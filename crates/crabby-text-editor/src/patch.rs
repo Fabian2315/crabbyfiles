@@ -556,13 +556,45 @@ pub fn parse_patch(text: &str) -> Result<Patch, String> {
             });
             continue;
         }
+        // Rename headers carry the paths when there are no
+        // hunks (rename-only file): dropping them lost the
+        // file from the patch entirely (proof13).
+        if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .map(|r| (r, true))
+            .or_else(|| line.strip_prefix("rename to ").map(|r| (r, false)))
+        {
+            if current.is_none() {
+                if patch.files.len() >= MAX_PATCH_FILES {
+                    return Err("patch has too many files".into());
+                }
+                current = Some(FilePatch {
+                    old_path: None,
+                    new_path: None,
+                    hunks: Vec::new(),
+                });
+                current_has_new_header = false;
+            }
+            let file = current.as_mut().expect("current just set");
+            if rest.1 {
+                file.old_path = Some(rest.0.trim().to_string());
+            } else {
+                file.new_path = Some(rest.0.trim().to_string());
+            }
+            i += 1;
+            continue;
+        }
         // Git extended headers and preamble: recognised names
         // update nothing we need (---/+++ carry the paths);
         // anything else outside a hunk is skipped preamble.
         i += 1;
     }
     finish_file(&mut patch, &mut current);
-    if patch.files.is_empty() || patch.files.iter().all(|f| f.hunks.is_empty()) {
+    let has_rename = patch
+        .files
+        .iter()
+        .any(|f| f.old_path.is_some() && f.new_path.is_some() && f.old_path != f.new_path);
+    if patch.files.is_empty() || (patch.files.iter().all(|f| f.hunks.is_empty()) && !has_rename) {
         return Err("no file patches found".into());
     }
     Ok(patch)
@@ -1246,5 +1278,18 @@ Subject: [PATCH] fix thing
         // A stray context line after a complete hunk was
         // silently dropped as preamble (stray +/- already err).
         assert!(parse_patch("--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-old\n+new\n stray\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_rename_only_file_not_dropped() {
+        let text = "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        let patch = parse_patch(text).unwrap();
+        assert_eq!(patch.files.len(), 2, "{patch:?}");
+        assert_eq!(patch.files[0].old_path.as_deref(), Some("old"));
+        assert_eq!(patch.files[0].new_path.as_deref(), Some("new"));
     }
 }

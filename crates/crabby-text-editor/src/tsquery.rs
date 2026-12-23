@@ -534,6 +534,10 @@ struct Matcher<'a> {
     text: &'a str,
     steps: usize,
     budget_exceeded: bool,
+    /// A capture was dropped at the cap during this attempt.
+    captures_dropped: bool,
+    /// A successful match lost captures at the cap.
+    captures_truncated: bool,
 }
 
 impl<'a> Matcher<'a> {
@@ -671,6 +675,8 @@ impl<'a> Matcher<'a> {
                                     end: kids[k].end,
                                     kind: kids[k].kind.name(),
                                 });
+                            } else {
+                                self.captures_dropped = true;
                             }
                         }
                         if self.match_children(pats, kids, pi + 1, k + 1, anchored_end, caps, depth)
@@ -698,6 +704,8 @@ impl<'a> Matcher<'a> {
                                     end: kids[start_ki].end,
                                     kind: kids[start_ki].kind.name(),
                                 });
+                            } else {
+                                self.captures_dropped = true;
                             }
                         }
                         if self.match_children(
@@ -742,6 +750,8 @@ impl<'a> Matcher<'a> {
                                     end: kids[k].end,
                                     kind: kids[k].kind.name(),
                                 });
+                            } else {
+                                self.captures_dropped = true;
                             }
                         }
                         k += 1;
@@ -820,6 +830,8 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
         text,
         steps: 0,
         budget_exceeded: false,
+        captures_dropped: false,
+        captures_truncated: false,
     };
     let mut matches = Vec::new();
     // Iterative pre-order walk (hostile depth safe).
@@ -834,14 +846,27 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
     'outer: for node in order {
         for (idx, qp) in query.patterns.iter().enumerate() {
             let mut caps = Vec::new();
+            matcher.captures_dropped = false;
             if matcher.matches(&qp.root, node, &mut caps, 0) {
                 if let Some(cap) = &qp.capture {
-                    caps.push(Capture {
-                        name: cap.clone(),
-                        start: node.start,
-                        end: node.end,
-                        kind: node.kind.name(),
-                    });
+                    if caps.len() < MAX_CAPTURES {
+                        caps.push(Capture {
+                            name: cap.clone(),
+                            start: node.start,
+                            end: node.end,
+                            kind: node.kind.name(),
+                        });
+                    } else {
+                        matcher.captures_dropped = true;
+                    }
+                }
+                // Captures past the cap were dropped silently
+                // and the report claimed completeness (proof13).
+                // Only a successful match still at the cap can
+                // have lost captures; backtracking to fewer
+                // reps restores a complete list.
+                if caps.len() >= MAX_CAPTURES && matcher.captures_dropped {
+                    matcher.captures_truncated = true;
                 }
                 if !matcher.predicates_ok(&qp.predicates, &caps) {
                     continue;
@@ -865,7 +890,9 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
         patterns: query.patterns.len(),
         matches: matches.len(),
         captures: matches.iter().map(|m| m.captures.len()).sum(),
-        truncated: matcher.budget_exceeded || matches.len() >= MAX_MATCHES,
+        truncated: matcher.budget_exceeded
+            || matcher.captures_truncated
+            || matches.len() >= MAX_MATCHES,
     };
     (matches, report)
 }
@@ -1068,5 +1095,20 @@ mod tests {
         assert_eq!(caps.len(), 3);
         assert_eq!(&text[caps[2].start..caps[2].end], "c");
         assert_eq!(caps[2].name, "last");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_capture_cap_sets_truncated() {
+        let text = vec!["ident"; 300].join(" ");
+        let tree = crate::syntax_tree::parse(&text).unwrap();
+        let query = parse_query("(root (identifier)* @x)").unwrap();
+        let (matches, report) = run_query(&query, &tree, &text);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].captures.len(), MAX_CAPTURES);
+        assert!(report.truncated, "captures past cap dropped silently");
     }
 }

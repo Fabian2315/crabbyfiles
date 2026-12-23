@@ -657,8 +657,11 @@ pub fn visual_order(text: &str, base: Option<BaseDirection>) -> (Vec<VisualChar>
     let chars: Vec<char> = text.chars().take(MAX_BIDI_CHARS).collect();
     let (resolved, mut report) = resolve_levels(text, base);
     let mut items: Vec<VisualChar> = Vec::new();
-    for (i, (&ch, &(class, level))) in chars.iter().zip(resolved.iter()).enumerate() {
-        if class.is_formatting() && bidi_class(ch).is_formatting() {
+    for (i, (&ch, &(_class, level))) in chars.iter().zip(resolved.iter()).enumerate() {
+        // An override rewrites BN to L in resolved classes, so
+        // requiring both let a word joiner survive while
+        // formatting_removed counted it removed (proof13).
+        if bidi_class(ch).is_formatting() {
             continue;
         }
         items.push(VisualChar {
@@ -895,5 +898,19 @@ mod tests {
                 c as u32
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    #[test]
+    fn proof13_override_does_not_resurrect_word_joiner() {
+        // LRO rewrites BN to L in resolved classes; the joiner was
+        // retained while formatting_removed counted it as removed.
+        let (items, report) = visual_order("\u{202d}\u{2060}a", None);
+        assert_eq!(report.formatting_removed, 2);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(visual_string("\u{202d}\u{2060}a", None), "a");
     }
 }
