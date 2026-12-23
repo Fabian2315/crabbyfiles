@@ -175,6 +175,16 @@ impl ScaledFloat {
         self.exponent
     }
 
+    /// Natural log of the magnitude (``-inf`` for zero):
+    /// representable even when the value itself is far
+    /// outside the f64 range.
+    pub(crate) fn ln_abs(self) -> f64 {
+        if self.mantissa == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        self.mantissa.abs().ln() + self.exponent as f64 * std::f64::consts::LN_2
+    }
+
     /// Compare magnitudes: `|self|` vs `|other|`.
     pub(crate) fn cmp_abs(self, other: ScaledFloat) -> std::cmp::Ordering {
         use std::cmp::Ordering;
@@ -3061,6 +3071,40 @@ pub fn poly_real_roots(coeffs: &[f64]) -> Option<Vec<f64>> {
         return Some(Vec::new());
     }
     let normed: Vec<f64> = trimmed.iter().map(|c| c / scale).collect();
+    // Cauchy bound overflow: 1e-320 x^4 - 1 reported an
+    // empty root set although roots +-1e80 are
+    // representable. Rescale the variable x = s*t with s
+    // balancing lead against the largest other coefficient,
+    // solve in t, and scale roots back.
+    let deg = trimmed.len() - 1;
+    if deg >= 2 {
+        let lead = trimmed[deg].abs();
+        let max_other = trimmed[..deg].iter().fold(0.0f64, |m, c| m.max(c.abs()));
+        let bound = 1.0 + max_other / lead;
+        if !bound.is_finite() && max_other > 0.0 {
+            let log_s = (max_other.ln() - lead.ln()) / deg as f64;
+            let k = (log_s / std::f64::consts::LN_2).floor();
+            let s_scaled =
+                ScaledFloat::from_f64((log_s - k * std::f64::consts::LN_2).exp()).shifted(k as i64);
+            let mut transformed: Vec<ScaledFloat> = Vec::with_capacity(trimmed.len());
+            let mut s_pow = ScaledFloat::from_f64(1.0);
+            for c in &trimmed {
+                transformed.push(ScaledFloat::from_f64(*c).mul(s_pow));
+                s_pow = s_pow.mul(s_scaled);
+            }
+            let max_exp = transformed.iter().map(|c| c.exponent()).max().unwrap_or(0);
+            let coeffs_t: Vec<f64> = transformed
+                .iter()
+                .map(|c| c.shifted(-max_exp).to_f64().unwrap_or(0.0))
+                .collect();
+            let roots_t = poly_roots_rec(&coeffs_t);
+            let roots: Option<Vec<f64>> = roots_t
+                .iter()
+                .map(|t| ScaledFloat::from_f64(*t).mul(s_scaled).to_f64())
+                .collect();
+            return roots;
+        }
+    }
     let roots = poly_roots_rec(&normed);
     roots.iter().all(|r| r.is_finite()).then_some(roots)
 }
@@ -3087,26 +3131,75 @@ fn check_nodes(xs: &[f64], ys: &[f64]) -> Option<()> {
 /// check, or use [`CubicSpline`], which refuses.
 pub fn newton_coefficients(xs: &[f64], ys: &[f64]) -> Option<Vec<f64>> {
     check_nodes(xs, ys)?;
+    // Scale nodes by a power of two: xs[i] - xs[i-j]
+    // overflowed for [-1e308, 1e308], zeroing the slope.
+    // Scaled coefficients convert back by 2^(-e*j).
+    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let e = if max_abs > 0.0 {
+        ScaledFloat::from_f64(max_abs).exponent()
+    } else {
+        0
+    };
+    let scaled_xs: Vec<f64> = xs
+        .iter()
+        .map(|v| {
+            ScaledFloat::from_f64(*v)
+                .shifted(-e)
+                .to_f64()
+                .unwrap_or(0.0)
+        })
+        .collect();
     let mut coef = ys.to_vec();
     for j in 1..xs.len() {
         for i in (j..xs.len()).rev() {
-            coef[i] = (coef[i] - coef[i - 1]) / (xs[i] - xs[i - j]);
+            coef[i] = (coef[i] - coef[i - 1]) / (scaled_xs[i] - scaled_xs[i - j]);
             if !coef[i].is_finite() {
                 return None;
             }
         }
     }
-    Some(coef)
+    coef.iter()
+        .enumerate()
+        .map(|(j, c)| ScaledFloat::from_f64(*c).shifted(-e * j as i64).to_f64())
+        .collect()
 }
 
 pub fn interpolate_newton(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
     if !x.is_finite() {
         return None;
     }
-    let coef = newton_coefficients(xs, ys)?;
+    check_nodes(xs, ys)?;
+    // Evaluate in power-of-two scaled coordinates (same
+    // polynomial value): x - xs[i] overflowed for opposite
+    // extremes although the midpoint value is ordinary.
+    let max_abs = xs.iter().fold(x.abs(), |m, v| m.max(v.abs()));
+    let e = if max_abs > 0.0 {
+        ScaledFloat::from_f64(max_abs).exponent()
+    } else {
+        0
+    };
+    let scaled_xs: Vec<f64> = xs
+        .iter()
+        .map(|v| {
+            ScaledFloat::from_f64(*v)
+                .shifted(-e)
+                .to_f64()
+                .unwrap_or(0.0)
+        })
+        .collect();
+    let scaled_x = ScaledFloat::from_f64(x).shifted(-e).to_f64()?;
+    let mut coef = ys.to_vec();
+    for j in 1..xs.len() {
+        for i in (j..xs.len()).rev() {
+            coef[i] = (coef[i] - coef[i - 1]) / (scaled_xs[i] - scaled_xs[i - j]);
+            if !coef[i].is_finite() {
+                return None;
+            }
+        }
+    }
     let mut acc = *coef.last()?;
     for i in (0..coef.len() - 1).rev() {
-        acc = acc * (x - xs[i]) + coef[i];
+        acc = acc * (scaled_x - scaled_xs[i]) + coef[i];
         if !acc.is_finite() {
             return None;
         }
@@ -3123,23 +3216,32 @@ pub fn barycentric_weights(xs: &[f64]) -> Option<Vec<f64>> {
     if xs.iter().any(|v| !v.is_finite()) || xs.windows(2).any(|w| w[1] <= w[0]) {
         return None;
     }
-    let mut weights = vec![1.0; xs.len()];
+    // Scaled products, then a common power-of-two
+    // rescaling (weights are defined up to a shared
+    // factor): raw products overflowed at the 1000-node
+    // cap (999!) although interpolation is ordinary.
+    let mut scaled_weights: Vec<ScaledFloat> = Vec::with_capacity(xs.len());
     for i in 0..xs.len() {
-        let mut prod = 1.0;
+        let mut prod = ScaledFloat::from_f64(1.0);
         for j in 0..xs.len() {
             if i != j {
-                prod *= xs[i] - xs[j];
-                if prod == 0.0 || !prod.is_finite() {
-                    return None;
-                }
+                prod = prod.mul(ScaledFloat::from_f64(xs[i]).sub(ScaledFloat::from_f64(xs[j])));
             }
         }
-        weights[i] = 1.0 / prod;
-        if !weights[i].is_finite() {
+        if prod.is_zero() {
             return None;
         }
+        scaled_weights.push(ScaledFloat::from_f64(1.0).div(prod));
     }
-    Some(weights)
+    let max_exp = scaled_weights
+        .iter()
+        .map(|w| w.exponent())
+        .max()
+        .unwrap_or(0);
+    scaled_weights
+        .iter()
+        .map(|w| w.shifted(-max_exp).to_f64())
+        .collect()
 }
 
 pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {

@@ -2270,6 +2270,34 @@ fn clayton_ln_s(theta: f64, u: f64, v: f64) -> f64 {
     }
 }
 
+/// `ln|e^x - 1|` without overflow for large `|x|`.
+fn ln_abs_expm1(x: f64) -> f64 {
+    if x > 40.0 {
+        x + (-x).exp().ln_1p()
+    } else if x < -40.0 {
+        (-x.exp()).ln_1p()
+    } else {
+        x.exp_m1().abs().ln()
+    }
+}
+
+/// `ln|N|` for the Frank kernel
+/// `N = e^{-s(u+v)} - e^{-su} - e^{-sv} + e^{-s}` by signed
+/// log-sum-exp: the raw expm1 products overflowed to
+/// inf/inf at |theta| = 1000 although CDF/pdf/conditional
+/// are ordinary there.
+fn frank_ln_abs_n(s: f64, u: f64, v: f64) -> f64 {
+    let terms = [
+        (1.0, -s * (u + v)),
+        (-1.0, -s * u),
+        (-1.0, -s * v),
+        (1.0, -s),
+    ];
+    let m = terms.iter().fold(f64::NEG_INFINITY, |m, t| m.max(t.1));
+    let sum: f64 = terms.iter().map(|t| t.0 * (t.1 - m).exp()).sum();
+    m + sum.abs().ln()
+}
+
 impl Copula {
     /// Whether the parameters are in their mathematical
     /// domain.
@@ -2338,11 +2366,25 @@ impl Copula {
                 (-inner).exp()
             }
             Copula::Frank { theta } => {
-                // expm1/ln_1p: the naive form cancels to -0
-                // for tiny theta instead of independence.
-                let num = (-theta * u).exp_m1() * (-theta * v).exp_m1();
-                let den = (-theta).exp_m1();
-                -(num / den).ln_1p() / theta
+                if theta > 100.0 {
+                    // ln(1 + R) = ln|N| - ln|e^-theta - 1|.
+                    -(frank_ln_abs_n(theta, u, v) - ln_abs_expm1(-theta)) / theta
+                } else if theta < -100.0 {
+                    let t = -theta;
+                    let ln_r = ln_abs_expm1(t * u) + ln_abs_expm1(t * v) - ln_abs_expm1(t);
+                    // softplus(ln_r) / t, stably.
+                    if ln_r > 0.0 {
+                        (ln_r + (-ln_r).exp().ln_1p()) / t
+                    } else {
+                        ln_r.exp().ln_1p() / t
+                    }
+                } else {
+                    // expm1/ln_1p: the naive form cancels to
+                    // -0 for tiny theta instead of independence.
+                    let num = (-theta * u).exp_m1() * (-theta * v).exp_m1();
+                    let den = (-theta).exp_m1();
+                    -(num / den).ln_1p() / theta
+                }
             }
         };
         // Guard against rounding dust just outside [0, 1],
@@ -2403,13 +2445,23 @@ impl Copula {
                 .exp()
             }
             Copula::Frank { theta } => {
-                // expm1: 1 - exp(-theta) rounded to 0 at
-                // tiny theta, reading the density 0/0
-                // instead of the independence limit 1.
-                let a = -(-theta).exp_m1();
-                let num = theta * a * (-theta * (u + v)).exp();
-                let inner = a - (-(-theta * u).exp_m1()) * (-(-theta * v).exp_m1());
-                num / (inner * inner)
+                if theta.abs() > 100.0 {
+                    // Log form (inner = -N): raw products
+                    // overflowed/underflowed to inf/inf or
+                    // 0/0 at |theta| = 1000.
+                    (theta.abs().ln() + ln_abs_expm1(-theta)
+                        - theta * (u + v)
+                        - 2.0 * frank_ln_abs_n(theta, u, v))
+                    .exp()
+                } else {
+                    // expm1: 1 - exp(-theta) rounded to 0 at
+                    // tiny theta, reading the density 0/0
+                    // instead of the independence limit 1.
+                    let a = -(-theta).exp_m1();
+                    let num = theta * a * (-theta * (u + v)).exp();
+                    let inner = a - (-(-theta * u).exp_m1()) * (-(-theta * v).exp_m1());
+                    num / (inner * inner)
+                }
             }
         };
         if c.is_finite() && c >= 0.0 {
@@ -2462,10 +2514,15 @@ impl Copula {
                 (-a + (1.0 - theta) * a.ln() + (theta - 1.0) * x.ln() - u.ln()).exp()
             }
             Copula::Frank { theta } => {
-                // expm1: den cancelled to 0 at tiny theta.
-                let eu = (-theta * u).exp();
-                let den = (-theta).exp_m1() + (-theta * u).exp_m1() * (-theta * v).exp_m1();
-                eu * (-theta * v).exp_m1() / den
+                if theta.abs() > 100.0 {
+                    // Log form: denominator is exactly N.
+                    (-theta * u + ln_abs_expm1(-theta * v) - frank_ln_abs_n(theta, u, v)).exp()
+                } else {
+                    // expm1: den cancelled to 0 at tiny theta.
+                    let eu = (-theta * u).exp();
+                    let den = (-theta).exp_m1() + (-theta * u).exp_m1() * (-theta * v).exp_m1();
+                    eu * (-theta * v).exp_m1() / den
+                }
             }
         };
         if !c.is_finite() || c < -1e-9 || c > 1.0 + 1e-9 {
@@ -2888,24 +2945,35 @@ impl GevParams {
         if !self.is_valid() || !x.is_finite() {
             return None;
         }
-        let z = (x - self.mu) / self.sigma;
+        // Scaled z and w = xi*z: x - mu and xi*z each
+        // overflowed for opposite extremes / huge xi, and
+        // the refusal was read as outside-support, flipping
+        // the CDF to the wrong endpoint.
+        let z = crate::numeric::ScaledFloat::from_f64(x)
+            .sub(crate::numeric::ScaledFloat::from_f64(self.mu))
+            .div(crate::numeric::ScaledFloat::from_f64(self.sigma));
         if self.xi == 0.0 {
-            return fin(-z);
+            // Saturate log t at a magnitude the CDF/pdf
+            // branches already treat as the tail limit.
+            return Some(match z.to_f64() {
+                Some(z) => -z,
+                None if z.is_negative() => 1e308,
+                None => -1e308,
+            });
         }
-        // base = 1 + xi*z; form log(base) without overflow
-        // when xi*z is huge, and without cancellation when
-        // xi*z is tiny.
-        let w = self.xi * z;
-        if w <= -1.0 {
-            return None; // outside the support
+        let w = z.mul(crate::numeric::ScaledFloat::from_f64(self.xi));
+        if w.is_negative()
+            && w.cmp_abs(crate::numeric::ScaledFloat::from_f64(1.0)) != std::cmp::Ordering::Less
+        {
+            return None; // outside the support (w <= -1)
         }
-        let log_base = if w.abs() < 0.5 {
-            w.ln_1p()
-        } else if w > 0.0 {
-            // ln(1 + w) = ln(w) + ln1p(1/w), overflow-safe.
-            w.ln() + (1.0 / w).ln_1p()
-        } else {
-            (1.0 + w).ln()
+        let log_base = match w.to_f64() {
+            Some(w) if w.abs() < 0.5 => w.ln_1p(),
+            Some(w) if w > 0.0 => w.ln() + (1.0 / w).ln_1p(),
+            Some(w) => (1.0 + w).ln(),
+            // |w| past f64 range (only w > 0 reaches here):
+            // ln(1 + w) = ln w to f64 precision.
+            None => w.ln_abs(),
         };
         fin(-log_base / self.xi)
     }
@@ -3179,18 +3247,24 @@ impl GpdParams {
             // expm1: 1 - exp(-tiny) cancelled to 0.
             return fin(-(-y / self.sigma).exp_m1());
         }
-        let w = self.xi * y / self.sigma;
-        if w <= -1.0 {
+        // Scaled w = xi*y/sigma: xi*y overflowed before the
+        // division, saturating the CDF to 1.
+        let w_scaled = crate::numeric::ScaledFloat::from_f64(self.xi)
+            .mul(crate::numeric::ScaledFloat::from_f64(y))
+            .div(crate::numeric::ScaledFloat::from_f64(self.sigma));
+        if w_scaled.is_negative()
+            && w_scaled.cmp_abs(crate::numeric::ScaledFloat::from_f64(1.0))
+                != std::cmp::Ordering::Less
+        {
             return Some(1.0);
         }
         // 1 - base^(-1/xi) via expm1 of the log: base rounds
         // to 1 for tiny xi*y/sigma and the CDF read 0.
-        let log_base = if w.abs() < 0.5 {
-            w.ln_1p()
-        } else if w > 0.0 {
-            w.ln() + (1.0 / w).ln_1p()
-        } else {
-            (1.0 + w).ln()
+        let log_base = match w_scaled.to_f64() {
+            Some(w) if w.abs() < 0.5 => w.ln_1p(),
+            Some(w) if w > 0.0 => w.ln() + (1.0 / w).ln_1p(),
+            Some(w) => (1.0 + w).ln(),
+            None => w_scaled.ln_abs(),
         };
         fin(-(-log_base / self.xi).exp_m1())
     }
@@ -3203,11 +3277,22 @@ impl GpdParams {
         if self.xi == 0.0 {
             return fin((-y / self.sigma).exp() / self.sigma);
         }
-        let base = 1.0 + self.xi * y / self.sigma;
-        if base <= 0.0 {
+        let w_scaled = crate::numeric::ScaledFloat::from_f64(self.xi)
+            .mul(crate::numeric::ScaledFloat::from_f64(y))
+            .div(crate::numeric::ScaledFloat::from_f64(self.sigma));
+        if w_scaled.is_negative()
+            && w_scaled.cmp_abs(crate::numeric::ScaledFloat::from_f64(1.0))
+                != std::cmp::Ordering::Less
+        {
             return Some(0.0);
         }
-        let d = base.powf(-1.0 / self.xi - 1.0) / self.sigma;
+        let log_base = match w_scaled.to_f64() {
+            Some(w) if w.abs() < 0.5 => w.ln_1p(),
+            Some(w) if w > 0.0 => w.ln() + (1.0 / w).ln_1p(),
+            Some(w) => (1.0 + w).ln(),
+            None => w_scaled.ln_abs(),
+        };
+        let d = ((-1.0 / self.xi - 1.0) * log_base - self.sigma.ln()).exp();
         if d.is_finite() && d >= 0.0 {
             Some(d)
         } else {
@@ -3658,7 +3743,9 @@ pub fn ou_transition_moments(
     }
     let decay = (-theta * dt).exp();
     // Lerp form: x - mu overflowed for opposite extremes.
-    let mean = mu * (1.0 - decay) + x * decay;
+    // 1 - decay via expm1: it rounded to 0 at theta*dt ~
+    // 1e-17, erasing a representable mean-reversion term.
+    let mean = mu * (-(-theta * dt).exp_m1()) + x * decay;
     // Var = sigma^2 * g with g = (1 - e^{-2 theta dt}) /
     // (2 theta), formed via expm1 (tiny theta*dt
     // cancelled to 0) and applied as (sigma*sqrt(g))^2

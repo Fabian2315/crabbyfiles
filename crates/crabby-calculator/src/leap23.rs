@@ -225,6 +225,28 @@ impl SectionProps {
             None
         }
     }
+    /// Like `sf_new` but with caller-supplied radii of
+    /// gyration: i_x/i_y themselves can underflow to 0 at
+    /// tiny scale although sqrt(i/area) is representable
+    /// (circle d = 1e-160: radius d/4).
+    fn sf_new_radii(
+        area: f64,
+        cx: f64,
+        cy: f64,
+        i_x: f64,
+        i_y: f64,
+        i_xy: f64,
+        radius_gyration_x: f64,
+        radius_gyration_y: f64,
+    ) -> Option<Self> {
+        let mut s = Self::sf_new(area, cx, cy, i_x, i_y, i_xy)?;
+        if !nonneg(radius_gyration_x) || !nonneg(radius_gyration_y) {
+            return None;
+        }
+        s.radius_gyration_x = radius_gyration_x;
+        s.radius_gyration_y = radius_gyration_y;
+        Some(s)
+    }
     /// Elastic section modulus about x, `i_x / c` (m^3), `c` = distance from centroidal x-axis to the extreme fibre (m, positive).
     pub fn section_modulus_x(&self, c: f64) -> Option<f64> {
         // Public fields: a forged negative second moment must
@@ -249,13 +271,15 @@ pub fn section_rectangle(b: f64, h: f64) -> Option<SectionProps> {
     if !sf_pos_bounded(b) || !sf_pos_bounded(h) {
         return None;
     }
-    SectionProps::sf_new(
+    SectionProps::sf_new_radii(
         b * h,
         0.0,
         0.0,
         b * h.powi(3) / 12.0,
         h * b.powi(3) / 12.0,
         0.0,
+        h / 12.0f64.sqrt(),
+        b / 12.0f64.sqrt(),
     )
 }
 /// Solid circle of diameter `d`, centroid at origin. `i_x = i_y = pi d^4 / 64`, `polar_j = pi d^4 / 32`.
@@ -264,7 +288,7 @@ pub fn section_circle(d: f64) -> Option<SectionProps> {
         return None;
     }
     let i = SF_PI * d.powi(4) / 64.0;
-    SectionProps::sf_new(SF_PI * d * d / 4.0, 0.0, 0.0, i, i, 0.0)
+    SectionProps::sf_new_radii(SF_PI * d * d / 4.0, 0.0, 0.0, i, i, 0.0, d / 4.0, d / 4.0)
 }
 /// Simple polygon section from vertices `(x, y)` in order (either winding; the closing vertex may be repeated or omitted). Area, centroid and
 /// second moments use the shoelace / line-integral formulas, then the parallel-axis theorem shifts moments to the centroid. Degenerate

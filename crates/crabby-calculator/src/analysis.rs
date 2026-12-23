@@ -910,15 +910,43 @@ pub fn compound_growth(
         return -q;
     }
     let rearranged = coeff * factor - q;
-    if rearranged.is_nan() {
-        // Non-finite inputs propagate as before; for finite
-        // inputs the direct overflow sign is the honest one.
-        balance
-    } else if rearranged.is_finite() {
-        rearranged
-    } else {
-        balance
+    if rearranged.is_finite() {
+        return rearranged;
     }
+    // Scaled fallback: coeff * factor overflowed although
+    // the product is representable (coeff = 2^-53, factor
+    // = 2^1025: balance 2^972 - 1 read NaN). Form the
+    // factor as mantissa * 2^k in scaled arithmetic.
+    if coeff.is_finite() && q.is_finite() {
+        let log_factor = if r > -1.0 {
+            n * r.ln_1p()
+        } else {
+            n * (1.0 + r).abs().ln()
+        };
+        if log_factor.is_finite() {
+            let k = (log_factor / std::f64::consts::LN_2).floor();
+            let mantissa = (log_factor - k * std::f64::consts::LN_2).exp();
+            let sign = if r <= -1.0 && months % 2 == 1 {
+                -1.0
+            } else {
+                1.0
+            };
+            let scaled = ScaledFloat::from_f64(coeff)
+                .mul_f64(sign * mantissa)
+                .shifted(k as i64)
+                .sub(ScaledFloat::from_f64(q));
+            if let Some(v) = scaled.to_f64() {
+                return v;
+            }
+            // True balance overflows: honest signed infinity.
+            return if scaled.is_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+    }
+    balance
 }
 
 // ---------- deeper statistics ----------
@@ -1886,7 +1914,8 @@ fn t_test_result(statistic: f64, df: f64, mean_difference: f64) -> Option<TTest>
     if !statistic.is_finite() || !mean_difference.is_finite() {
         return None;
     }
-    let p = 2.0 * (1.0 - student_t_cdf(statistic.abs(), df)?);
+    // Tail form: 1 - CDF rounded to 0 for strong effects.
+    let p = 2.0 * student_t_cdf(-statistic.abs(), df)?;
     Some(TTest {
         statistic,
         degrees_of_freedom: df,
@@ -1988,7 +2017,9 @@ pub fn chi_square_goodness_of_fit(observed: &[f64], expected: &[f64]) -> Option<
         return None;
     }
     let df = (observed.len() - 1) as f64;
-    let p = 1.0 - chi_square_cdf(statistic, df)?;
+    // Survival form: 1 - CDF rounded to 0 (statistic 1000,
+    // df 1 has p ~ 1.8e-219, not 0).
+    let p = crate::applied::regularized_gamma_q(df / 2.0, statistic / 2.0)?;
     Some((statistic, df, p.clamp(0.0, 1.0)))
 }
 
@@ -2300,7 +2331,16 @@ pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
     if !f_statistic.is_finite() {
         return None;
     }
-    let p = 1.0 - f_cdf(f_statistic, df_between, df_within)?;
+    // F survival via the complementary incomplete beta:
+    // 1 - f_cdf rounded to 0 for strong effects.
+    let e = df_between.ln() + f_statistic.ln() - df_within.ln();
+    let x = if e > 0.0 {
+        let t = (-e).exp();
+        t / (1.0 + t)
+    } else {
+        1.0 / (1.0 + e.exp())
+    };
+    let p = regularized_beta(x, df_within / 2.0, df_between / 2.0)?;
     Some(Anova {
         f_statistic,
         df_between,

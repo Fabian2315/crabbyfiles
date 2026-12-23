@@ -573,7 +573,9 @@ impl AffineForm {
     pub fn sin(&self, fresh: u32) -> Option<AffineForm> {
         let (lo, hi) = self.interval();
         if hi - lo > 64.0 * std::f64::consts::PI {
-            return None;
+            // Wider than many periods (hi - lo may overflow
+            // to inf): the full-range enclosure is honest.
+            return self.full_range(fresh);
         }
         let Some(shift) = self.phase_shift() else {
             return self.full_range(fresh);
@@ -599,7 +601,9 @@ impl AffineForm {
     pub fn cos(&self, fresh: u32) -> Option<AffineForm> {
         let (lo, hi) = self.interval();
         if hi - lo > 64.0 * std::f64::consts::PI {
-            return None;
+            // Wider than many periods (hi - lo may overflow
+            // to inf): the full-range enclosure is honest.
+            return self.full_range(fresh);
         }
         let Some(shift) = self.phase_shift() else {
             return self.full_range(fresh);
@@ -1977,13 +1981,22 @@ pub fn dct_ii(input: &[f64]) -> Option<Vec<f64>> {
         } else {
             (2.0 / nf).sqrt()
         };
-        let sum: f64 = input
-            .iter()
-            .enumerate()
-            .map(|(i, x)| {
-                (x / max_abs) * (std::f64::consts::PI / nf * (i as f64 + 0.5) * k as f64).cos()
-            })
-            .sum();
+        // Neumaier compensation: sequential summation
+        // absorbed a 1e-308 term against +-1 terms that
+        // later cancelled.
+        let (mut sum, mut comp) = (0.0f64, 0.0f64);
+        for (i, x) in input.iter().enumerate() {
+            let term =
+                (x / max_abs) * (std::f64::consts::PI / nf * (i as f64 + 0.5) * k as f64).cos();
+            let next = sum + term;
+            if sum.abs() >= term.abs() {
+                comp += (sum - next) + term;
+            } else {
+                comp += (term - next) + sum;
+            }
+            sum = next;
+        }
+        let sum = sum + comp;
         out.push((scale * sum) * max_abs);
     }
     all_finite(&out).then_some(out)
@@ -2247,9 +2260,29 @@ pub fn gibbs_bivariate_normal(
     };
     for iter in 0..(burn_in + n_samples) {
         // x | y, then y | x.
-        let mx = mean[0] + rho * sd[0] / sd[1] * (current[1] - mean[1]);
+        // Group sd ratio with the deviation in scaled
+        // arithmetic: rho * sd0 / sd1 overflowed to inf and
+        // inf * 0 read NaN for a conditional mean of 0.
+        let cond_mean = |mean_i: f64, sd_i: f64, sd_j: f64, cur_j: f64, mean_j: f64| {
+            crate::numeric::ScaledFloat::from_f64(mean_i)
+                .add(
+                    crate::numeric::ScaledFloat::from_f64(rho)
+                        .mul(crate::numeric::ScaledFloat::from_f64(sd_i))
+                        .div(crate::numeric::ScaledFloat::from_f64(sd_j))
+                        .mul(
+                            crate::numeric::ScaledFloat::from_f64(cur_j)
+                                .sub(crate::numeric::ScaledFloat::from_f64(mean_j)),
+                        ),
+                )
+                .to_f64()
+        };
+        let Some(mx) = cond_mean(mean[0], sd[0], sd[1], current[1], mean[1]) else {
+            return None;
+        };
         current[0] = mx + cond_sd[0] * rng.normal();
-        let my = mean[1] + rho * sd[1] / sd[0] * (current[0] - mean[0]);
+        let Some(my) = cond_mean(mean[1], sd[1], sd[0], current[0], mean[0]) else {
+            return None;
+        };
         current[1] = my + cond_sd[1] * rng.normal();
         if !all_finite(&current) {
             return None;
@@ -3197,9 +3230,43 @@ pub fn lasso_admm(
     if work > 200_000_000 {
         return None;
     }
+    // Rescale the problem by a power of two (A, y by 2^-e,
+    // rho by 2^-2e; lambda/rho threshold is invariant): the
+    // raw Gram entry (1e200)^2 overflowed although the
+    // optimum is representable, as ISTA/box-LS already
+    // handled by rescaling.
+    let max_abs = a
+        .iter()
+        .flatten()
+        .chain(y.iter())
+        .fold(0.0f64, |m, v| m.max(v.abs()));
+    let e_design = if max_abs > 0.0 {
+        crate::numeric::ScaledFloat::from_f64(max_abs).exponent()
+    } else {
+        0
+    };
+    // Also keep rho_scaled in range when rho dominates the
+    // Gram scale (tiny design, huge rho).
+    let e_rho = (crate::numeric::ScaledFloat::from_f64(rho).exponent() + 1).div_euclid(2);
+    let e = e_design.max(e_rho);
+    let scale_down = |v: f64| {
+        crate::numeric::ScaledFloat::from_f64(v)
+            .shifted(-e)
+            .to_f64()
+            .unwrap_or(0.0)
+    };
+    let a_scaled: Vec<Vec<f64>> = a
+        .iter()
+        .map(|row| row.iter().map(|v| scale_down(*v)).collect())
+        .collect();
+    let y_scaled: Vec<f64> = y.iter().map(|v| scale_down(*v)).collect();
+    let rho_scaled = crate::numeric::ScaledFloat::from_f64(rho)
+        .shifted(-2 * e)
+        .to_f64()
+        .unwrap_or(0.0);
     // Gram matrix + rho I, factored once.
     let mut gram = vec![vec![0.0; cols]; cols];
-    for row in a {
+    for row in &a_scaled {
         for i in 0..cols {
             for j in 0..cols {
                 gram[i][j] += row[i] * row[j];
@@ -3207,20 +3274,22 @@ pub fn lasso_admm(
         }
     }
     for i in 0..cols {
-        gram[i][i] += rho;
+        gram[i][i] += rho_scaled;
     }
     // Factor here, not via numeric::Matrix: its dimension
     // cap (32) silently refused every ADMM problem wider
     // than 32 columns although MAX_CONVEX_DIM admits 256.
     let chol_rows = cholesky_factor(&gram)?;
-    let aty = mat_t_vec(a, y, cols);
+    let aty = mat_t_vec(&a_scaled, &y_scaled, cols);
     let mut x = vec![0.0; cols];
     let mut z = vec![0.0; cols];
     let mut u = vec![0.0; cols];
     let mut primal = f64::INFINITY;
     let mut dual = f64::INFINITY;
     for _ in 0..iterations {
-        let rhs: Vec<f64> = (0..cols).map(|i| aty[i] + rho * (z[i] - u[i])).collect();
+        let rhs: Vec<f64> = (0..cols)
+            .map(|i| aty[i] + rho_scaled * (z[i] - u[i]))
+            .collect();
         x = solve_cholesky(&chol_rows, &rhs)?;
         let z_prev = z.clone();
         let shifted: Vec<f64> = x.iter().zip(&u).map(|(xi, ui)| xi + ui).collect();
@@ -3245,7 +3314,25 @@ pub fn lasso_admm(
                     .collect::<Vec<f64>>(),
             );
     }
-    let objective = lasso_objective(a, y, &z, lambda);
+    // Objective in scaled arithmetic: residual squares
+    // overflowed at 1e200 design scale.
+    let mut objective_scaled = crate::numeric::ScaledFloat::zero();
+    for (row, &target) in a.iter().zip(y.iter()) {
+        let mut resid = crate::numeric::ScaledFloat::from_f64(-target);
+        for (ai, zi) in row.iter().zip(z.iter()) {
+            resid = resid.add(
+                crate::numeric::ScaledFloat::from_f64(*ai)
+                    .mul(crate::numeric::ScaledFloat::from_f64(*zi)),
+            );
+        }
+        objective_scaled = objective_scaled.add(resid.mul(resid).mul_f64(0.5));
+    }
+    let objective = objective_scaled
+        .add(crate::numeric::ScaledFloat::from_f64(
+            lambda * z.iter().map(|v| v.abs()).sum::<f64>(),
+        ))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     if !fin(objective) || !fin(primal) || !fin(dual) {
         return None;
     }

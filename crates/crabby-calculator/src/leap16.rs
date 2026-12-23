@@ -1709,7 +1709,13 @@ fn validate_pf(observations_len: usize, particles: usize, ess_fraction: f64) -> 
 }
 
 fn gaussian_log_likelihood(observed: f64, predicted: f64, sd: f64) -> f64 {
-    let z = (observed - predicted) / sd;
+    // Scaled difference: observed - predicted overflowed
+    // for opposite extremes although z = 2 there.
+    let z = crate::numeric::ScaledFloat::from_f64(observed)
+        .sub(crate::numeric::ScaledFloat::from_f64(predicted))
+        .div(crate::numeric::ScaledFloat::from_f64(sd))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     -0.5 * z * z
 }
 
@@ -2566,16 +2572,35 @@ pub fn qmc_integrate_box<F: Fn(&[f64]) -> f64>(
         return None;
     }
     let points = qmc_unit_points(method, count, lo.len())?;
-    let volume: f64 = lo.iter().zip(hi).map(|(a, b)| b - a).product();
-    if !finite(volume) {
-        return None;
-    }
+    // Scaled volume: the width product overflowed although
+    // the volume is 1 (widths 1e308, 1e308, 1e-308, 1e-308),
+    // and a single width can overflow for opposite extremes.
+    let volume =
+        lo.iter()
+            .zip(hi)
+            .fold(crate::numeric::ScaledFloat::from_f64(1.0), |acc, (a, b)| {
+                acc.mul(
+                    crate::numeric::ScaledFloat::from_f64(*b)
+                        .sub(crate::numeric::ScaledFloat::from_f64(*a)),
+                )
+            });
     let mut sum = 0.0;
     for point in &points {
         let scaled: Vec<f64> = point
             .iter()
             .zip(lo.iter().zip(hi))
-            .map(|(u, (a, b))| a + u * (b - a))
+            .map(|(u, (a, b))| {
+                // a + u*(b-a) in scaled arithmetic (b - a
+                // overflows for opposite extremes).
+                crate::numeric::ScaledFloat::from_f64(*a)
+                    .add(
+                        crate::numeric::ScaledFloat::from_f64(*b)
+                            .sub(crate::numeric::ScaledFloat::from_f64(*a))
+                            .mul_f64(*u),
+                    )
+                    .to_f64()
+                    .unwrap_or(f64::INFINITY)
+            })
             .collect();
         let value = f(&scaled);
         if !finite(value) {
@@ -2583,7 +2608,7 @@ pub fn qmc_integrate_box<F: Fn(&[f64]) -> f64>(
         }
         sum += value;
     }
-    let estimate = volume * sum / count as f64;
+    let estimate = volume.mul_f64(sum / count as f64).to_f64()?;
     finite(estimate).then_some(estimate)
 }
 

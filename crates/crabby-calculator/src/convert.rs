@@ -910,7 +910,10 @@ pub fn best_unit(cat: &Category, value: f64, from: usize) -> Option<(&'static Un
     let source = cat.units.get(from)?;
     // Validates finiteness / absolute zero / fuel positivity.
     convert(cat, value, from, from)?;
-    if cat.name.eq_ignore_ascii_case("Temperature") || cat.name.eq_ignore_ascii_case("Fuel economy") || value == 0.0 {
+    if cat.name.eq_ignore_ascii_case("Temperature")
+        || cat.name.eq_ignore_ascii_case("Fuel economy")
+        || value == 0.0
+    {
         return Some((source, value));
     }
     let all = convert_all(cat, value, from);

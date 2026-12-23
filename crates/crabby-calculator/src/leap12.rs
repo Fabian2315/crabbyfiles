@@ -2788,7 +2788,10 @@ pub fn holt_winters_additive(
     let first_mean = mean(&values[..period]);
     let second_mean = mean(&values[period..2 * period]);
     let mut level = first_mean;
-    let mut trend = (second_mean - first_mean) / period as f64;
+    // Halved difference: second - first overflowed for
+    // opposite-extreme season means although the trend
+    // (divided by period) is representable.
+    let mut trend = (second_mean / 2.0 - first_mean / 2.0) / (period as f64 / 2.0);
     let mut seasonal: Vec<f64> = values[..period].iter().map(|v| v - first_mean).collect();
     let mut fitted = Vec::with_capacity(values.len());
     for (t, &y) in values.iter().enumerate() {
