@@ -755,7 +755,9 @@ fn clap_fits_canvas(
 /// small their tile `ispe`s are. When present, `ipma`
 /// associations and `iref` references are exact: indices
 /// inside the `ipco` property count, no duplicates, every
-/// named item declared in `iinf`, no self-references, a
+/// named item declared in `iinf`, no self-references or
+/// reference cycles, `thmb`/`auxl`/`cdsc`/`prem` naming
+/// exactly one item in a role its item type can fill, a
 /// grid's `dimg` count equal to its rows x columns, and
 /// a `clap`'s signed centre offsets keeping its crop
 /// inside its own item's canvas (the largest `ispe` when
@@ -1091,8 +1093,17 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     // iref references are exact: both ends declared, no
     // self or duplicate targets, one reference box per
-    // (item, type), a thumbnail names one master, and a
-    // grid's dimg list is exactly its tile grid.
+    // (item, type), a thumbnail/auxiliary/describing/
+    // premultiplied item names exactly one item, a
+    // grid's dimg list is exactly its tile grid, an
+    // identity derivation has exactly one input, known
+    // item types match the role the reference assigns
+    // them, no item is both thumbnail and auxiliary,
+    // and the known reference graph is acyclic — a cycle
+    // has no decodable base item. Item types this walk
+    // does not know (including typeless legacy infe
+    // entries) pass the role checks: only a known type
+    // contradicting its role fails closed.
     let mut reference_keys: Vec<(u32, [u8; 4])> = references
         .iter()
         .map(|(kind, from, _)| (*from, *kind))
@@ -1101,8 +1112,27 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if reference_keys.windows(2).any(|pair| pair[0] == pair[1]) {
         return None;
     }
+    let is_metadata = |item_type: &[u8; 4]| matches!(item_type, b"Exif" | b"mime");
+    let is_coded = |item_type: &[u8; 4]| {
+        matches!(
+            item_type,
+            b"hvc1" | b"hev1" | b"av01" | b"vvc1" | b"avc1" | b"jpeg" | b"j2k1" | b"unci"
+        )
+    };
+    let is_derived =
+        |item_type: &[u8; 4]| matches!(item_type, b"grid" | b"iovl" | b"iden" | b"tmap" | b"sato");
+    let mut thumbnail_items: Vec<u32> = Vec::new();
+    let mut auxiliary_items: Vec<u32> = Vec::new();
+    // Acyclicity graph over item positions, for the
+    // reference kinds whose target must exist before
+    // the source can be decoded or interpreted. `prem`
+    // is excluded: it legitimately points from a master
+    // back at the auxiliary item whose `auxl` names
+    // that master.
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
     for (kind, from_item, to_items) in &references {
-        item_at(*from_item)?;
+        let from_at = item_at(*from_item)?;
+        let from_type = &items[from_at].1;
         let mut targets = to_items.clone();
         targets.sort_unstable();
         if targets.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -1112,19 +1142,91 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             if to_item == from_item {
                 return None;
             }
-            item_at(*to_item)?;
+            let to_at = item_at(*to_item)?;
+            let to_type = &items[to_at].1;
+            match kind {
+                // An auxiliary, thumbnail, or premultiplied
+                // image and its master/alpha are images,
+                // not metadata items.
+                b"auxl" | b"thmb" | b"prem" => {
+                    if is_metadata(from_type) || is_metadata(to_type) {
+                        return None;
+                    }
+                }
+                // A describing item is not itself a coded
+                // or derived image, and what it describes
+                // is not a metadata item.
+                b"cdsc" => {
+                    if is_coded(from_type) || is_derived(from_type) || is_metadata(to_type) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            if matches!(kind, b"auxl" | b"thmb" | b"dimg" | b"cdsc") {
+                edges[from_at].push(to_at);
+            }
         }
-        if kind == b"thmb" && to_items.len() != 1 {
+        if matches!(kind, b"thmb" | b"auxl" | b"cdsc" | b"prem") && to_items.len() != 1 {
             return None;
         }
-        if kind == b"dimg" {
-            if let Some((_, _, _, tiles)) = derived_dims
-                .iter()
-                .find(|(id, ty, _, _)| id == from_item && ty == b"grid")
-            {
-                if to_items.len() as u64 != *tiles {
+        match kind {
+            b"thmb" => thumbnail_items.push(*from_item),
+            b"auxl" => auxiliary_items.push(*from_item),
+            b"dimg" => {
+                // A derivation's source is a derived item,
+                // not a coded image or a metadata item;
+                // identity derivation takes one input, a
+                // grid exactly its tile grid.
+                if is_coded(from_type) || is_metadata(from_type) {
                     return None;
                 }
+                if from_type == b"iden" && to_items.len() != 1 {
+                    return None;
+                }
+                if let Some((_, _, _, tiles)) = derived_dims
+                    .iter()
+                    .find(|(id, ty, _, _)| id == from_item && ty == b"grid")
+                {
+                    if to_items.len() as u64 != *tiles {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if thumbnail_items
+        .iter()
+        .any(|id| auxiliary_items.contains(id))
+    {
+        return None; // auxiliary images are not thumbnails
+    }
+    // Iterative three-colour cycle check (the graph is
+    // bounded by the item/reference caps above; a deep
+    // chain must not recurse).
+    let mut colour = vec![0u8; items.len()]; // 0 new, 1 open, 2 done
+    for start in 0..items.len() {
+        if colour[start] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        colour[start] = 1;
+        while let Some((node, next)) = stack.last_mut() {
+            if *next < edges[*node].len() {
+                let target = edges[*node][*next];
+                *next += 1;
+                match colour[target] {
+                    1 => return None, // reference cycle
+                    0 => {
+                        colour[target] = 1;
+                        stack.push((target, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                colour[*node] = 2;
+                stack.pop();
             }
         }
     }
@@ -5983,6 +6085,125 @@ mod proof223b_tests {
         assert!(
             cover_from("image/heic", &e_heic(&meta)).is_none(),
             "clap without own ispe"
+        );
+    }
+
+    #[test]
+    fn proof223f_heif_auxl_cdsc_arity_and_roles() {
+        // 1,5 coded masters; 2,7 coded auxiliary/thumbnail
+        // candidates; 3 Exif and 4 mime metadata; 6,8
+        // identity-derived items.
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4]),
+            (2, b"hvc1"),
+            (3, b"Exif"),
+            (4, b"mime"),
+            (5, b"hvc1"),
+            (6, b"iden"),
+            (7, b"hvc1"),
+            (8, b"iden"),
+        ];
+        let build = |iref: &[u8]| -> Vec<u8> {
+            let mut meta = e_iinf(&items);
+            meta.extend_from_slice(iref);
+            meta.extend_from_slice(&e_iprp(&ispe(640, 480), &[]));
+            e_heic(&meta)
+        };
+        // Valid: one auxiliary (alpha) and a second
+        // auxiliary for the same master, Exif and XMP
+        // metadata each describing that master, the
+        // master premultiplied by its alpha auxiliary
+        // (prem points back at the auxl source), and an
+        // identity derivation of exactly one input.
+        let ok = e_iref(
+            0,
+            &[
+                (b"auxl", 2, &[1]),
+                (b"auxl", 7, &[1]),
+                (b"cdsc", 3, &[1]),
+                (b"cdsc", 4, &[1]),
+                (b"prem", 1, &[2]),
+                (b"dimg", 6, &[5]),
+            ],
+        );
+        assert!(
+            cover_from("image/heic", &build(&ok)).is_some(),
+            "valid auxl/cdsc/prem"
+        );
+        let ok_v1 = e_iref(1, &[(b"auxl", 2, &[1]), (b"cdsc", 3, &[1])]);
+        assert!(
+            cover_from("image/heic", &build(&ok_v1)).is_some(),
+            "auxl/cdsc v1"
+        );
+        for bad in [
+            // Arity: an auxiliary image, a describing
+            // metadata item, and a premultiplied image
+            // each name exactly one item, like a thumbnail.
+            e_iref(0, &[(b"auxl", 2, &[1, 5])]),
+            e_iref(0, &[(b"cdsc", 3, &[1, 5])]),
+            e_iref(0, &[(b"prem", 1, &[2, 7])]),
+            e_iref(0, &[(b"auxl", 2, &[])]),
+            e_iref(0, &[(b"cdsc", 3, &[])]),
+            // Self, duplicate, and unknown ends.
+            e_iref(0, &[(b"auxl", 2, &[2])]),
+            e_iref(0, &[(b"cdsc", 3, &[3])]),
+            e_iref(0, &[(b"auxl", 2, &[1, 1])]),
+            e_iref(0, &[(b"auxl", 2, &[99])]),
+            e_iref(0, &[(b"cdsc", 99, &[1])]),
+            e_iref(0, &[(b"auxl", 2, &[1]), (b"auxl", 2, &[5])]),
+            e_iref(0, &[(b"cdsc", 3, &[1]), (b"cdsc", 3, &[5])]),
+            // Roles vs item type: metadata is neither an
+            // auxiliary/thumbnail/premultiplied image nor
+            // a master; a coded image does not describe
+            // another item, and metadata does not describe
+            // metadata.
+            e_iref(0, &[(b"auxl", 3, &[1])]),
+            e_iref(0, &[(b"auxl", 2, &[3])]),
+            e_iref(0, &[(b"thmb", 3, &[1])]),
+            e_iref(0, &[(b"thmb", 2, &[4])]),
+            e_iref(0, &[(b"prem", 3, &[2])]),
+            e_iref(0, &[(b"prem", 1, &[3])]),
+            e_iref(0, &[(b"cdsc", 1, &[5])]),
+            e_iref(0, &[(b"cdsc", 6, &[1])]),
+            e_iref(0, &[(b"cdsc", 3, &[4])]),
+            // A derived reference from a coded or metadata
+            // item, and an identity derivation of two
+            // inputs (its reference_count is exactly one).
+            e_iref(0, &[(b"dimg", 1, &[2])]),
+            e_iref(0, &[(b"dimg", 3, &[1])]),
+            e_iref(0, &[(b"dimg", 6, &[1, 5])]),
+            // One item is not both thumbnail and auxiliary
+            // (auxiliary images are not thumbnail images).
+            e_iref(0, &[(b"thmb", 2, &[1]), (b"auxl", 2, &[1])]),
+            // Reference cycles: each item is the other's
+            // master / derivation input, so no item in the
+            // cycle has a decodable base.
+            e_iref(0, &[(b"auxl", 2, &[1]), (b"auxl", 1, &[2])]),
+            e_iref(0, &[(b"thmb", 2, &[1]), (b"thmb", 1, &[2])]),
+            e_iref(0, &[(b"dimg", 6, &[8]), (b"dimg", 8, &[6])]),
+            e_iref(
+                0,
+                &[(b"auxl", 2, &[6]), (b"dimg", 6, &[8]), (b"dimg", 8, &[2])],
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &build(&bad)).is_none(),
+                "bad auxl/cdsc {bad:?}"
+            );
+        }
+        // Reference-count bomb inside an auxl box: claims
+        // 4097 masters, carries one.
+        let mut bomb_payload = Vec::new();
+        bomb_payload.extend_from_slice(&2u16.to_be_bytes());
+        bomb_payload.extend_from_slice(&4097u16.to_be_bytes());
+        bomb_payload.extend_from_slice(&1u16.to_be_bytes());
+        let bomb = bx(
+            b"iref",
+            &[&[0u8, 0, 0, 0][..], &bx(b"auxl", &bomb_payload)].concat(),
+        );
+        assert!(
+            cover_from("image/heic", &build(&bomb)).is_none(),
+            "auxl count bomb"
         );
     }
 }
