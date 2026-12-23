@@ -172,6 +172,7 @@ impl StepOutcome {
             self,
             StepOutcome::StoredOnly { .. }
                 | StepOutcome::VerifyFailed { .. }
+                | StepOutcome::Partial { .. }
                 | StepOutcome::RollbackFailed { .. }
         )
     }
@@ -306,7 +307,7 @@ impl BatchReport {
         if rolled > 0 {
             parts.push(format!("{rolled} rolled back"));
         }
-        let failed = self.failure_count() - stored;
+        let failed = self.failure_count() - stored - partial;
         if failed > 0 {
             parts.push(format!("{failed} failed"));
         }
@@ -411,7 +412,12 @@ pub fn confirmation_needed(steps: &[ApplyStep], confirmed: bool) -> Vec<&'static
     }
     steps
         .iter()
-        .filter(|s| s.plan.confirmation_required)
+        .filter(|s| {
+            s.plan.confirmation_required
+                || s.inverse
+                    .as_ref()
+                    .is_some_and(|inv| inv.confirmation_required)
+        })
         .map(|s| s.id())
         .collect()
 }
@@ -465,6 +471,12 @@ pub fn run_batch(
         }
         let outcome = match execute_plan(runner, &step.plan, options.confirmed) {
             ApplyOutcome::Applied { via } => {
+                // The command ran: record it for rollback
+                // before verification, so a verify mismatch
+                // (applied, but read-back disagrees) is rolled
+                // back like any other failure instead of being
+                // left in place while earlier steps revert.
+                applied_stack.push(i);
                 let verified = match &step.verify_key {
                     Some(key) => match verifier(key) {
                         Ok(()) => true,
@@ -488,7 +500,6 @@ pub fn run_batch(
                         }
                     },
                 };
-                applied_stack.push(i);
                 StepOutcome::Applied { via, verified }
             }
             ApplyOutcome::StoredOnly { reason } => StepOutcome::StoredOnly { reason },
@@ -524,7 +535,7 @@ pub fn run_batch(
             let Some(inverse) = &steps[i].inverse else {
                 continue; // no inverse known: leave, report stays Applied
             };
-            match execute_plan(runner, inverse, true) {
+            match execute_plan(runner, inverse, options.confirmed) {
                 ApplyOutcome::Applied { via } => {
                     outcomes[i] = Some(StepOutcome::RolledBack { via });
                 }
@@ -636,11 +647,17 @@ impl VolumeTool {
 /// an absolute claim and derives no check.
 fn parse_written_pct(text: &str) -> Option<u8> {
     if let Some(pct) = text.strip_suffix('%') {
-        return pct.parse::<i64>().ok().map(|v| v.clamp(0, 100) as u8);
+        // Out-of-range claims derive no check: clamping 150%
+        // to 100 would verify a write that never claimed 100.
+        return pct
+            .parse::<i64>()
+            .ok()
+            .filter(|v| (0..=100).contains(v))
+            .map(|v| v as u8);
     }
     let frac: f64 = text.parse().ok()?;
-    if (0.0..=1.5).contains(&frac) {
-        Some(((frac * 100.0).round()).clamp(0.0, 100.0) as u8)
+    if (0.0..=1.0).contains(&frac) {
+        Some((frac * 100.0).round() as u8)
     } else {
         None
     }
@@ -667,7 +684,8 @@ fn volume_matches(tool: VolumeTool, pct: Option<u8>, muted: Option<bool>, stdout
             stdout.split_whitespace().find_map(|t| {
                 t.strip_suffix('%')
                     .and_then(|v| v.parse::<i64>().ok())
-                    .map(|v| v.clamp(0, 100) as u8)
+                    .filter(|v| (0..=100).contains(v))
+                    .map(|v| v as u8)
             }),
             None,
         ),
@@ -809,7 +827,11 @@ fn osascript_volume_check(a: &[&str]) -> Option<ReadBackCheck> {
         }
         let script = a.get(i + 1)?.trim();
         if let Some(v) = script.strip_prefix("set volume output volume ") {
-            pct = Some(v.trim().parse::<i64>().ok()?.clamp(0, 100) as u8);
+            pct = Some(
+                u8::try_from(v.trim().parse::<i64>().ok()?)
+                    .ok()
+                    .filter(|p| *p <= 100)?,
+            );
         } else if let Some(v) = script.strip_prefix("set volume output muted ") {
             muted = Some(parse_written_mute(v.trim())?);
         } else {
@@ -954,7 +976,7 @@ fn powershell_check(a: &[&str]) -> Option<ReadBackCheck> {
             argv: pb::win_volume_get_argv(),
             expect: ReadBackExpect::Volume {
                 tool: VolumeTool::WinPowerShell,
-                pct: Some(pct.clamp(0, 100) as u8),
+                pct: Some(u8::try_from(pct).ok().filter(|p| *p <= 100)?),
                 muted: Some(muted),
             },
             label: "powershell CoreAudio volume".into(),
@@ -969,7 +991,9 @@ fn powershell_check(a: &[&str]) -> Option<ReadBackCheck> {
             .ok()?;
         return Some(ReadBackCheck {
             argv: pb::win_brightness_get_argv(),
-            expect: ReadBackExpect::Exact(pct.clamp(0, 100).to_string()),
+            expect: ReadBackExpect::Exact(
+                u8::try_from(pct).ok().filter(|p| *p <= 100)?.to_string(),
+            ),
             label: "powershell WMI brightness".into(),
         });
     }
@@ -1393,7 +1417,15 @@ impl ApplyJournal {
         if report.dry_run {
             return; // dry runs are not history
         }
+        // Only the newest MAX entries survive; a forged huge
+        // report must not be copied whole first.
+        let skip = (self.entries.len() + report.steps.len()).saturating_sub(MAX_JOURNAL_ENTRIES);
+        let mut seen = 0usize;
         for s in &report.steps {
+            seen += 1;
+            if seen <= skip.saturating_sub(self.entries.len()) {
+                continue;
+            }
             self.entries.push(JournalEntry {
                 at_unix,
                 step_id: s.id.to_string(),
@@ -1407,29 +1439,61 @@ impl ApplyJournal {
     }
     /// `at\tid\tcode` lines, newest last.
     pub fn to_text(&self) -> String {
+        // Only entries the strict parser would accept are
+        // written: a forged id/code must not inject lines.
         self.entries
             .iter()
+            .filter(|e| {
+                !e.step_id.is_empty()
+                    && e.step_id.chars().count() <= MAX_ID_CHARS
+                    && e.step_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    && matches!(
+                        e.code,
+                        "applied"
+                            | "stored"
+                            | "partial"
+                            | "needs-confirmation"
+                            | "skipped-dependency"
+                            | "verify-failed"
+                            | "rolled-back"
+                            | "rollback-failed"
+                            | "dry-run"
+                            | "not-run"
+                    )
+            })
             .map(|e| format!("{}\t{}\t{}\n", e.at_unix, e.step_id, e.code))
             .collect()
     }
     /// Tolerant reload: malformed lines skipped, bounded.
     pub fn from_text(text: &str) -> Self {
         let mut entries = Vec::new();
+        // Scan every line (callers bound the bytes): a junk
+        // prefix must not hide the newest real entries.
         for line in text.lines() {
-            let mut parts = line.split('\t');
-            let (Some(at), Some(id), Some(code)) = (parts.next(), parts.next(), parts.next())
-            else {
+            // Exactly `at\tid\tcode`: extra fields or padded
+            // ids are not our format and must not forge an
+            // outcome for a real step id.
+            let parts: Vec<&str> = line.split('\t').collect();
+            let [at, id, code] = parts.as_slice() else {
                 continue;
             };
-            let Ok(at_unix) = at.trim().parse::<i64>() else {
+            let Ok(at_unix) = at.parse::<i64>() else {
                 continue;
             };
-            if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
+            if id.is_empty()
+                || id.chars().count() > MAX_ID_CHARS
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
                 continue;
             }
-            let code: &'static str = match code.trim() {
+            let code: &'static str = match *code {
                 "applied" => "applied",
                 "stored" => "stored",
+                "partial" => "partial",
                 "needs-confirmation" => "needs-confirmation",
                 "skipped-dependency" => "skipped-dependency",
                 "verify-failed" => "verify-failed",
@@ -1444,6 +1508,9 @@ impl ApplyJournal {
                 step_id: id.to_string(),
                 code,
             });
+            if entries.len() > MAX_JOURNAL_ENTRIES * 2 {
+                entries.drain(..MAX_JOURNAL_ENTRIES);
+            }
         }
         if entries.len() > MAX_JOURNAL_ENTRIES {
             entries.drain(..entries.len() - MAX_JOURNAL_ENTRIES);
@@ -1743,17 +1810,71 @@ pub fn journal_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 impl ApplyJournal {
     pub fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
+        // Bounded, regular files only: a planted FIFO must
+        // not block the status read and an oversized file
+        // must not be slurped whole (512 capped lines fit
+        // well under this).
+        use std::io::Read;
+        const MAX_JOURNAL_BYTES: u64 = 512 * 1024;
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_JOURNAL_BYTES => {}
+            _ => return ApplyJournal::default(),
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return ApplyJournal::default();
+        };
+        let mut buf = Vec::new();
+        if f.by_ref()
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_JOURNAL_BYTES
+        {
+            return ApplyJournal::default();
+        }
+        String::from_utf8(buf)
             .map(|t| ApplyJournal::from_text(&t))
             .unwrap_or_default()
     }
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        // Unique create_new temp + rename, owner-only on
+        // Unix: a predictable temp name would let a
+        // pre-planted symlink redirect the truncate onto
+        // another file.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &std::path::Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
     /// Record a report and persist; returns the journal
     /// summary for the status line. A save failure is
@@ -1770,6 +1891,106 @@ impl ApplyJournal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof8_volume_clamp_never_false_verifies() {
+        // A write claiming 150% (or -5%) must not verify
+        // against a clamped 100/0 read-back.
+        assert_eq!(parse_written_pct("150%"), None);
+        assert_eq!(parse_written_pct("-5%"), None);
+        assert_eq!(parse_written_pct("1.5"), None);
+        assert_eq!(parse_written_pct("100%"), Some(100));
+        assert!(!volume_matches(
+            VolumeTool::PactlVolume,
+            Some(100),
+            None,
+            "Volume: front-left: 98304 / 150% / 10.00 dB"
+        ));
+    }
+
+    #[test]
+    fn proof8_rollback_inverse_confirmation_not_auto_granted() {
+        let mut inverse = plan("a", &["tool", "a-off"]);
+        inverse.confirmation_required = true;
+        let steps = vec![
+            ApplyStep::new(plan("a", &["tool", "a-on"])).with_inverse(inverse),
+            ApplyStep::new(plan("b", &["tool", "b-on"])),
+        ];
+        // The gated inverse is part of what confirmation covers.
+        assert_eq!(confirmation_needed(&steps, false), vec!["a"]);
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::RollbackFailed { .. }),
+            "unconfirmed gated inverse ran: {:?}",
+            report.steps[0].outcome
+        );
+        assert!(!r.calls().iter().any(|c| c.join(" ") == "tool a-off"));
+        // With confirmation the same rollback proceeds.
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let report = run_batch(
+            &r,
+            &steps,
+            BatchOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            NO_VERIFY,
+        )
+        .unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::RolledBack { .. }
+        ));
+    }
+
+    #[test]
+    fn proof8_journal_junk_prefix_and_text_injection() {
+        let mut text = "junk\n".repeat(MAX_JOURNAL_ENTRIES * 4 + 10);
+        text.push_str("100\tstep.a\tapplied\n");
+        let loaded = ApplyJournal::from_text(&text);
+        assert_eq!(loaded.last_outcome("step.a"), Some("applied"));
+        // Forged entries must not inject extra journal lines.
+        let forged = ApplyJournal {
+            entries: vec![
+                JournalEntry {
+                    at_unix: 1,
+                    step_id: "a\t999\tstep.b\tapplied".into(),
+                    code: "applied",
+                },
+                JournalEntry {
+                    at_unix: 2,
+                    step_id: "ok".into(),
+                    code: "applied",
+                },
+            ],
+        };
+        let back = ApplyJournal::from_text(&forged.to_text());
+        assert_eq!(back.entries.len(), 1);
+        assert_eq!(back.entries[0].step_id, "ok");
+        assert_eq!(back.last_outcome("step.b"), None);
+    }
+
+    #[test]
+    fn proof8_partial_is_a_failure() {
+        let outcome = StepOutcome::Partial {
+            detail: "1 of 2 legs".into(),
+        };
+        assert!(outcome.is_failure());
+        let report = BatchReport {
+            steps: vec![StepReport {
+                id: "a",
+                label: "a".into(),
+                outcome,
+            }],
+            dry_run: false,
+        };
+        assert_eq!(report.failure_count(), 1);
+        assert!(
+            report.summary().contains("1 partially applied"),
+            "{}",
+            report.summary()
+        );
+    }
     use super::*;
     use crate::settings_backends::{CommandOutput, MockRunner};
 
@@ -2843,5 +3064,49 @@ mod tests {
             );
         }
         assert!(report.summary().contains("stored only") || report.summary().contains("partially"));
+    }
+
+    #[test]
+    fn proof4_verify_failed_step_is_rolled_back() {
+        // The command applied, then read-back disagreed:
+        // rollback must still run the inverse for that step,
+        // not leave the unverified change in place.
+        let steps = vec![ApplyStep::new(plan("a", &["tool", "a-on"]))
+            .with_inverse(plan("a.off", &["tool", "a-off"]))
+            .verify("a=on")];
+        let r = runner_ok(&["tool a-on", "tool a-off"]);
+        let verifier = |_: &str| -> Result<(), String> { Err("read back a=off".into()) };
+        let report = run_batch(&r, &steps, BatchOptions::default(), &verifier).unwrap();
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::RolledBack { .. }),
+            "got {:?}",
+            report.steps[0].outcome
+        );
+    }
+
+    #[test]
+    fn proof4_apply_journal_partial_and_hostile_lines() {
+        let mut journal = ApplyJournal::default();
+        journal.record(
+            &BatchReport {
+                steps: vec![StepReport {
+                    id: "host.display",
+                    label: "display".into(),
+                    outcome: StepOutcome::Partial {
+                        detail: "some legs".into(),
+                    },
+                }],
+                dry_run: false,
+            },
+            7,
+        );
+        let back = ApplyJournal::from_text(&journal.to_text());
+        assert_eq!(back.last_outcome("host.display"), Some("partial"));
+        // Extra fields / padded ids are not our format and
+        // must not forge an applied outcome.
+        let hostile = "7\thost.display\tapplied\textra\n8\t host.display\tapplied\n9\thost.display\tapplied\n";
+        let loaded = ApplyJournal::from_text(hostile);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].at_unix, 9);
     }
 }

@@ -155,7 +155,9 @@ fn local_permission() -> Permission {
     // agent API will honestly refuse admin actions.
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024).ok_or(()) {
+        if let Ok(status) =
+            read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024).ok_or(())
+        {
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix("Uid:") {
                     if rest.split_whitespace().next() == Some("0") {

@@ -289,7 +289,31 @@ pub struct SiteRow {
 /// (non-http(s), hostless, unparseable). Path, query,
 /// fragment and userinfo never survive into the key.
 pub fn origin_key(input: &str) -> Option<String> {
-    let parsed = parse_absolute(input.trim())?;
+    // No trim/repair: a spelling that needs whitespace,
+    // control, bidi/zero-width format characters or a
+    // backslash to read as an origin is refused, matching
+    // the planner's canonical_origin. Another consumer may
+    // read such a spelling as a different origin, and a
+    // grant must never be reachable through it.
+    if input.is_empty()
+        || input.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || c == '\\'
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+    {
+        return None;
+    }
+    let parsed = parse_absolute(input)?;
     if !matches!(parsed.scheme.as_str(), "http" | "https") || parsed.host.is_empty() {
         return None;
     }
@@ -299,6 +323,13 @@ pub fn origin_key(input: &str) -> Option<String> {
 /// True when `origin` (already normalized) is a secure
 /// context: https anywhere, http only on a local host.
 pub fn is_secure_origin(origin: &str) -> bool {
+    // Exact normalized origins only: a path, credentials,
+    // padding or a default port means the caller is not
+    // holding an origin key, and guessing is how a grant
+    // widens. Fail closed instead.
+    if origin_key(origin).as_deref() != Some(origin) {
+        return false;
+    }
     match parse_absolute(origin) {
         Some(p) => p.scheme == "https" || is_local_host(&p.host),
         None => false,
@@ -392,7 +423,13 @@ impl SitePermissions {
         let expires_unix = match ttl_secs {
             None => None,
             Some(0) => return false,
-            Some(ttl) => Some(now.saturating_add(ttl.min(MAX_TTL_SECS))),
+            Some(ttl) => {
+                let expires = now.saturating_add(ttl.min(MAX_TTL_SECS));
+                if expires <= now {
+                    return false;
+                }
+                Some(expires)
+            }
         };
         self.entries
             .retain(|e| !(e.origin == origin && e.kind == kind));
@@ -606,6 +643,16 @@ impl SitePermissions {
         if text.len() > MAX_SERIALIZED_BYTES {
             return Err("permissions block exceeds size bound".into());
         }
+        // Exact writer grammar: LF-terminated lines only.
+        // CRLF, a missing final LF, reordered/interleaved
+        // sections, a written-out builtin default, unsorted
+        // site lines or non-canonical numbers are all
+        // spellings serialize() never emits; refusing them
+        // keeps a hand-planted block from being read more
+        // leniently here than anywhere else.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("permissions block is not LF-terminated".into());
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some(HEADER) => {}
@@ -613,6 +660,8 @@ impl SitePermissions {
         }
         let mut store = SitePermissions::new();
         let mut seen_defaults: Vec<PermissionKind> = Vec::new();
+        let mut seen_site = false;
+        let mut last_site: Option<(String, PermissionKind)> = None;
         for line in lines {
             if line.is_empty() {
                 return Err("blank line in permissions block".into());
@@ -623,17 +672,24 @@ impl SitePermissions {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
                 ["default", kind, decision] => {
+                    if seen_site {
+                        return Err("default line after site lines".into());
+                    }
                     let kind = PermissionKind::from_name(kind)
                         .ok_or_else(|| format!("unknown permission kind: {kind}"))?;
                     let decision = Decision::from_name(decision)
                         .ok_or_else(|| format!("unknown decision: {decision}"))?;
-                    if seen_defaults.contains(&kind) {
-                        return Err(format!("duplicate default for {}", kind.name()));
+                    if decision == kind.builtin_default() {
+                        return Err(format!("builtin default written for {}", kind.name()));
+                    }
+                    if seen_defaults.last().is_some_and(|last| *last >= kind) {
+                        return Err(format!("default lines out of order at {}", kind.name()));
                     }
                     seen_defaults.push(kind);
                     store.set_default(kind, decision);
                 }
                 ["site", origin, kind, decision, set, expires] => {
+                    seen_site = true;
                     let kind = PermissionKind::from_name(kind)
                         .ok_or_else(|| format!("unknown permission kind: {kind}"))?;
                     let decision = Decision::from_name(decision)
@@ -656,6 +712,21 @@ impl SitePermissions {
                             kind.name()
                         ));
                     }
+                    let canonical = |s: &str| {
+                        !s.is_empty()
+                            && s.bytes().all(|b| b.is_ascii_digit())
+                            && (s.len() == 1 || !s.starts_with('0'))
+                    };
+                    if !canonical(set) || (*expires != "-" && !canonical(expires)) {
+                        return Err("non-canonical number in permissions block".into());
+                    }
+                    if last_site
+                        .as_ref()
+                        .is_some_and(|(o, k)| (o.as_str(), *k) >= (*origin, kind))
+                    {
+                        return Err("site lines out of order".into());
+                    }
+                    last_site = Some(((*origin).to_string(), kind));
                     let set_unix: u64 = set.parse().map_err(|_| format!("bad set time: {set}"))?;
                     let expires_unix = if *expires == "-" {
                         None
@@ -1174,5 +1245,67 @@ mod tests {
             "expires in 5h"
         );
         assert_eq!(entry(Some(NOW + 60)).expiry_label(NOW), "expires soon");
+    }
+
+    #[test]
+    fn chief0100_origin_spelling_and_secure_exactness() {
+        for bad in [
+            " https://example.com",
+            "https://example.com ",
+            "\u{a0}https://example.com",
+            "https://example.com/a b",
+            "https://example.com\\@evil.example",
+            "https://exa\u{200b}mple.com",
+            "https://example.com/\u{202e}",
+            "https://example.com/\u{7}",
+        ] {
+            assert_eq!(origin_key(bad), None, "{bad:?}");
+        }
+        assert!(is_secure_origin("https://example.com"));
+        assert!(is_secure_origin("http://localhost:3000"));
+        for bad in [
+            "https://example.com/path",
+            "https://user@example.com",
+            " https://example.com",
+            "https://EXAMPLE.com",
+            "https://example.com:443",
+        ] {
+            assert!(!is_secure_origin(bad), "{bad:?}");
+        }
+        let mut store = SitePermissions::new();
+        assert!(!store.set(
+            "https://example.com",
+            PermissionKind::Camera,
+            Decision::Allow,
+            u64::MAX,
+            Some(60)
+        ));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn chief0100_deserialize_exact_writer_grammar() {
+        let site = "site\thttps://example.com\tcamera\tallow\t1700000000\t-\n";
+        for bad in [
+            "crabby-permissions v1".to_string(),
+            format!("crabby-permissions v1\n{}", site.trim_end()),
+            "crabby-permissions v1\r\n".to_string(),
+            format!("crabby-permissions v1\r\n{site}"),
+            "crabby-permissions v1\ndefault\tcamera\task\n".to_string(),
+            "crabby-permissions v1\ndefault\tautoplay\tblock\n".to_string(),
+            "crabby-permissions v1\ndefault\tautoplay\task\ndefault\tcamera\tblock\n"
+                .to_string(),
+            format!("crabby-permissions v1\n{site}default\tcamera\tblock\n"),
+            "crabby-permissions v1\nsite\thttps://b.example\tcamera\tblock\t1\t-\nsite\thttps://a.example\tcamera\tblock\t1\t-\n".to_string(),
+            "crabby-permissions v1\nsite\thttps://a.example\tmicrophone\tblock\t1\t-\nsite\thttps://a.example\tcamera\tblock\t1\t-\n".to_string(),
+            "crabby-permissions v1\nsite\thttps://example.com\tcamera\tallow\t+1700000000\t-\n".to_string(),
+            "crabby-permissions v1\nsite\thttps://example.com\tcamera\tallow\t01700000000\t-\n".to_string(),
+            "crabby-permissions v1\nsite\thttps://example.com\tcamera\tallow\t1700000000\t01700001000\n".to_string(),
+        ] {
+            assert!(SitePermissions::try_deserialize(&bad).is_err(), "{bad:?}");
+        }
+        let good = format!("crabby-permissions v1\ndefault\tcamera\tblock\n{site}");
+        let store = SitePermissions::try_deserialize(&good).unwrap();
+        assert_eq!(store.serialize(), good);
     }
 }

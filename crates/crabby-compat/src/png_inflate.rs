@@ -204,7 +204,51 @@ fn run_zlib(idat: &[u8], sink: &mut impl ByteSink, what: &str) -> Result<(), Str
     // CINFO declares the LZ77 window: a distance past it is a
     // stream no decoder honouring the header can open.
     sink.set_max_distance(1usize << (u32::from(cmf >> 4) + 8));
-    let mut reader = BitReader::new(&idat[2..]);
+    let consumed = run_deflate(&idat[2..], sink, what)?;
+    let trailer = &idat[2 + consumed..];
+    if trailer.len() < 4 {
+        return Err(format!(
+            "clipboard PNG {what} is truncated before the zlib Adler-32"
+        ));
+    }
+    if trailer.len() > 4 {
+        return Err(format!(
+            "clipboard PNG {what} has trailing bytes after the zlib stream"
+        ));
+    }
+    let stored_adler = u32::from_be_bytes(trailer.try_into().unwrap());
+    if sink.adler32() != stored_adler {
+        return Err(format!("clipboard PNG {what} zlib Adler-32 does not match"));
+    }
+    Ok(())
+}
+
+/// Validate `data` as one zlib stream inflating to exactly
+/// `expected` bytes, consuming all of `data` (header, DEFLATE,
+/// Adler-32, no trailing bytes). For VM-image compressed
+/// grains, whose marker size claims the exact stream length.
+pub(crate) fn validate_zlib_exact(data: &[u8], expected: u64) -> bool {
+    let mut sink = GenericSink::new(expected, false);
+    run_zlib(data, &mut sink, "compressed grain").is_ok() && sink.produced == expected
+}
+
+/// Validate `data` as one raw DEFLATE stream (RFC 1951, no
+/// zlib wrapper -- qcow2 compression type 0) inflating to
+/// exactly `expected` bytes. Returns the stream's exact byte
+/// length, which may be shorter than `data` (sector padding /
+/// a packed neighbouring cluster follows it in the file).
+pub(crate) fn validate_raw_deflate_exact(data: &[u8], expected: u64) -> Option<usize> {
+    let mut sink = GenericSink::new(expected, false);
+    let consumed = run_deflate(data, &mut sink, "compressed cluster").ok()?;
+    (sink.produced == expected).then_some(consumed)
+}
+
+/// Run DEFLATE blocks from `data` into `sink` until the final
+/// block; returns the stream's exact byte length. The bit
+/// reader never buffers past the byte holding the final
+/// block's last bit, so this is exact, not an upper bound.
+fn run_deflate(data: &[u8], sink: &mut impl ByteSink, what: &str) -> Result<usize, String> {
+    let mut reader = BitReader::new(data);
     loop {
         let final_block = reader.bits(1)?;
         match reader.bits(2)? {
@@ -239,27 +283,7 @@ fn run_zlib(idat: &[u8], sink: &mut impl ByteSink, what: &str) -> Result<(), Str
             break;
         }
     }
-    // The bit reader never buffers past the byte holding the
-    // final block's last bit, so this is the DEFLATE stream's
-    // exact byte length and the Adler-32 must follow it with
-    // nothing after.
-    let consumed = reader.pos - (reader.bit_len as usize / 8);
-    let trailer = &idat[2 + consumed..];
-    if trailer.len() < 4 {
-        return Err(format!(
-            "clipboard PNG {what} is truncated before the zlib Adler-32"
-        ));
-    }
-    if trailer.len() > 4 {
-        return Err(format!(
-            "clipboard PNG {what} has trailing bytes after the zlib stream"
-        ));
-    }
-    let stored_adler = u32::from_be_bytes(trailer.try_into().unwrap());
-    if sink.adler32() != stored_adler {
-        return Err(format!("clipboard PNG {what} zlib Adler-32 does not match"));
-    }
-    Ok(())
+    Ok(reader.pos - (reader.bit_len as usize / 8))
 }
 
 /// Bounded generic sink for compressed ancillary chunks:

@@ -298,8 +298,38 @@ impl AddressSpace {
             self.live_vmas().iter().flatten().all(|v| {
                 v.kind == VmaKind::Brk || v.end <= self.brk_start || v.start >= self.brk_max
             });
+        // The break and its VMA must describe one heap: a
+        // brk_current advanced by hand with no Brk VMA (or a
+        // VMA shrunk/duplicated out from under it) is a forged
+        // heap the shell must not map. The VMA may extend past
+        // the current break's page (mapping rollback leaves it
+        // describing the requested heap) but never past the
+        // ceiling, and the ceiling itself is page-aligned as
+        // from_image derives it, so page rounding a request
+        // at the ceiling cannot map past it.
+        let brk_page_end = self
+            .brk_current
+            .div_ceil(PAGE_SIZE)
+            .saturating_mul(PAGE_SIZE);
+        let mut brk_vma_count = 0usize;
+        let mut brk_vma_shape_ok = true;
+        for v in self.live_vmas().iter().flatten() {
+            if v.kind == VmaKind::Brk {
+                brk_vma_count += 1;
+                brk_vma_shape_ok &= v.start == self.brk_start
+                    && v.end >= brk_page_end
+                    && v.end <= self.brk_max
+                    && v.end.is_multiple_of(PAGE_SIZE)
+                    && v.flags == pf::R | pf::W;
+            }
+        }
+        let brk_vma_ok = brk_vma_count <= 1
+            && brk_vma_shape_ok
+            && (self.brk_current == self.brk_start || brk_vma_count == 1);
         anchored
             && no_overlap
+            && brk_vma_ok
+            && self.brk_max.is_multiple_of(PAGE_SIZE)
             && self.brk_start.is_multiple_of(PAGE_SIZE)
             && self.brk_start >= USER_VA_MIN
             && self.brk_start <= guard_start
@@ -1211,5 +1241,90 @@ mod proof12_tests {
             dispatch(sys::GETPID, 0, 0, 0, &mut ctx),
             SyscallAction::Return(errno::EINVAL)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof22_tests {
+    use super::*;
+    use crate::elf;
+
+    fn image() -> elf::ElfImage {
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::X,
+        });
+        segments[1] = Some(elf::LoadSegment {
+            vaddr: 0x401000,
+            memsz: 0x1000,
+            file_offset: 0x1000,
+            filesz: 0x1000,
+            flags: pf::R | pf::W,
+        });
+        elf::ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 2,
+            map_start: 0x400000,
+            map_end: 0x402000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 2,
+        }
+    }
+
+    #[test]
+    fn forged_brk_current_without_matching_vma_fails_closed() {
+        // Break advanced by hand with no Brk VMA describing the
+        // heap: query/sync must not treat it as a real heap.
+        let mut space = AddressSpace::from_image(&image());
+        space.brk_current = space.brk_start + 0x1000;
+        assert!(!space.brk_invariants_ok());
+        assert_eq!(space.brk(0), 0);
+        assert!(!space.validate_range(space.brk_start, 16, pf::R | pf::W));
+
+        // Legit growth, then the Brk VMA is shrunk out from
+        // under the break: fields no longer describe one heap.
+        let mut space = AddressSpace::from_image(&image());
+        assert_eq!(space.brk(0x403000), 0x403000);
+        assert!(space.brk_invariants_ok());
+        for v in space.vmas.iter_mut().flatten() {
+            if v.kind == VmaKind::Brk {
+                v.end = v.start;
+            }
+        }
+        assert!(!space.brk_invariants_ok());
+        assert_eq!(space.brk(0), 0);
+
+        // A second Brk VMA is two heaps claiming one break.
+        let mut space = AddressSpace::from_image(&image());
+        assert_eq!(space.brk(0x403000), 0x403000);
+        let slot = space.vma_count;
+        space.vmas[slot] = Some(Vma {
+            start: 0x402000,
+            end: 0x403000,
+            flags: pf::R | pf::W,
+            kind: VmaKind::Brk,
+        });
+        space.vma_count += 1;
+        assert!(!space.brk_invariants_ok());
+        assert_eq!(space.brk(0), 0);
+    }
+
+    #[test]
+    fn unaligned_brk_ceiling_fails_closed() {
+        // from_image derives a page-aligned ceiling; an
+        // unaligned one lets page rounding map past the
+        // declared ceiling (into whatever follows it).
+        let mut space = AddressSpace::from_image(&image());
+        space.brk_max = space.brk_start + 0x801;
+        assert!(!space.brk_invariants_ok());
+        assert_eq!(space.brk(space.brk_start + 0x801), 0);
     }
 }

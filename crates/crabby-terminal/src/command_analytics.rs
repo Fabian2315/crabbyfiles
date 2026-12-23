@@ -164,65 +164,255 @@ const SECRET_MARKERS: &[&str] = &[
     "secret",
     "api_key",
     "apikey",
+    "api-key",
     "access_token",
     "auth_token",
+    "token",
     "bearer ",
+    "authorization",
     "private_key",
+    "private-key",
     "-----begin",
     "aws_secret",
     "client_secret",
     "credential",
+    "cookie",
+    "session_id",
+    "sessionid",
 ];
+
+/// Command prefix examined by analytics extractors. Past
+/// this, extraction refuses / redacts instead of scanning
+/// (and lowercasing) an unbounded string (proof14 late
+/// audit).
+pub const MAX_ANALYSED_COMMAND_CHARS: usize = 8192;
 
 /// True when a command carries a secret marker. The check
 /// is substring-based and deliberately over-broad: a false
 /// redaction costs a program count, a false negative leaks.
+/// Bounded and allocation-free; a command past the examined
+/// cap is treated as secret-bearing (fail closed).
 pub fn contains_secret_marker(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    SECRET_MARKERS.iter().any(|marker| lower.contains(marker))
+    let mut end = command.len();
+    for (i, (idx, _)) in command.char_indices().enumerate() {
+        if i == MAX_ANALYSED_COMMAND_CHARS {
+            end = idx;
+            break;
+        }
+    }
+    if end < command.len() {
+        return true;
+    }
+    let hay = command.as_bytes();
+    SECRET_MARKERS.iter().any(|marker| {
+        let needle = marker.as_bytes();
+        hay.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    })
 }
 
 /// Wrappers skipped to find the real program (`sudo make`
 /// counts as `make`). Kept small and explicit.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "builtin", "exec", "nice", "time",
+    "sudo", "doas", "env", "command", "builtin", "exec", "nice", "time", "nohup", "stdbuf",
 ];
 
-/// Extract the program basename from a command line, or
-/// `None` when there is no usable token. Skips leading
-/// `VAR=value` assignments and wrappers; strips directory
-/// prefixes (`/usr/bin/git` → `git`, `.\build.ps1` →
-/// `build.ps1`); refuses tokens with shell metacharacters
-/// or control characters. Arguments are never returned.
-pub fn program_name(command: &str) -> Option<String> {
-    if contains_secret_marker(command) {
-        return None;
-    }
-    for token in command.split_whitespace() {
-        // VAR=value prefix (but a bare `=` or `=x` is not).
-        if let Some((name, _)) = token.split_once('=') {
-            if !name.is_empty()
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !name.chars().next().unwrap().is_ascii_digit()
-            {
-                continue;
-            }
+                && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// (boolean short flags, value-taking short flags,
+/// boolean long flags, value-taking long flags) per wrapper.
+/// Unknown wrapper flags refuse extraction rather than
+/// guessing the next token is the program.
+fn wrapper_flags(
+    wrapper: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+) {
+    match wrapper {
+        "sudo" => (
+            "ABbEHKnSsv",
+            "CcDghpRTtUu",
+            &[
+                "askpass",
+                "background",
+                "bell",
+                "preserve-env",
+                "set-home",
+                "non-interactive",
+                "stdin",
+                "shell",
+                "validate",
+                "remove-timestamp",
+                "reset-timestamp",
+                "list",
+            ],
+            &[
+                "close-from",
+                "chdir",
+                "group",
+                "host",
+                "prompt",
+                "chroot",
+                "command-timeout",
+                "type",
+                "other-user",
+                "user",
+            ],
+        ),
+        "doas" => ("Lns", "Cu", &[], &[]),
+        "env" => (
+            "i0",
+            "uCS",
+            &["ignore-environment", "null"],
+            &["unset", "chdir", "split-string"],
+        ),
+        "command" => ("pvV", "", &[], &[]),
+        "exec" => ("cl", "a", &[], &[]),
+        "nice" => ("", "n", &[], &["adjustment"]),
+        "time" => ("pv", "fo", &["portable", "verbose"], &["format", "output"]),
+        "stdbuf" => ("", "ioe", &[], &["input", "output", "error"]),
+        _ => ("", "", &[], &[]),
+    }
+}
+
+/// Shared program extractor for both analytics modules.
+/// Skips leading `NAME=value` assignments and wrappers
+/// (consuming known wrapper flag values), strips directory
+/// prefixes, and refuses assignment-shaped secrets, leading
+/// dashes, controls/spoof-format, shell metacharacters, and
+/// overlong names instead of truncating them.
+pub(crate) fn extract_program(command: &str) -> Option<String> {
+    // Bounded examined prefix; a token cut by the cap is
+    // incomplete and must not be guessed at.
+    let mut prefix_end = command.len();
+    for (i, (idx, _)) in command.char_indices().enumerate() {
+        if i == MAX_ANALYSED_COMMAND_CHARS {
+            prefix_end = idx;
+            break;
+        }
+    }
+    let prefix = &command[..prefix_end];
+    let truncated = prefix_end < command.len();
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    let mut i = 0usize;
+    let mut steps = 0usize;
+    while i < tokens.len() {
+        steps += 1;
+        if steps > 64 {
+            return None;
+        }
+        if truncated && i + 1 == tokens.len() && !prefix.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let token = tokens[i].trim_matches(|c| c == '"' || c == '\'');
+        i += 1;
+        if token.is_empty() {
+            continue;
+        }
+        if is_env_assignment(token) {
+            continue;
+        }
+        if token.contains('=') || token.starts_with('-') {
+            return None;
         }
         let base = token
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(token)
             .trim_matches(|c| c == '"' || c == '\'');
+        let base = base.strip_suffix(".exe").unwrap_or(base);
         if base.is_empty() {
+            return None;
+        }
+        let wrapper = base.to_ascii_lowercase();
+        if WRAPPERS.contains(&wrapper.as_str()) {
+            let (bool_short, value_short, bool_long, value_long) = wrapper_flags(&wrapper);
+            // Consume wrapper options / assignments.
+            loop {
+                let Some(&raw) = tokens.get(i) else {
+                    return None;
+                };
+                if truncated && i + 1 == tokens.len() && !prefix.ends_with(char::is_whitespace) {
+                    return None;
+                }
+                let next = raw.trim_matches(|c| c == '"' || c == '\'');
+                if next == "--" {
+                    i += 1;
+                    break;
+                }
+                if is_env_assignment(next) {
+                    i += 1;
+                    continue;
+                }
+                if let Some(long) = next.strip_prefix("--") {
+                    let (name, attached) = match long.split_once('=') {
+                        Some((name, value)) => (name, Some(value)),
+                        None => (long, None),
+                    };
+                    if bool_long.contains(&name) && attached.is_none() {
+                        i += 1;
+                    } else if value_long.contains(&name) {
+                        i += 1;
+                        if attached.is_none() {
+                            if i >= tokens.len() {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        return None;
+                    }
+                    continue;
+                }
+                if next.starts_with('-') && next.len() > 1 {
+                    let cluster: Vec<char> = next[1..].chars().collect();
+                    let mut consumed_value = false;
+                    let mut valid = true;
+                    for (j, flag) in cluster.iter().enumerate() {
+                        if bool_short.contains(*flag) {
+                            continue;
+                        }
+                        if value_short.contains(*flag) {
+                            if j + 1 == cluster.len() {
+                                // Value is the next token.
+                                if i + 1 >= tokens.len() {
+                                    return None;
+                                }
+                                consumed_value = true;
+                            }
+                            break;
+                        }
+                        valid = false;
+                        break;
+                    }
+                    if !valid {
+                        return None;
+                    }
+                    i += 1;
+                    if consumed_value {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
             continue;
         }
-        if WRAPPERS.contains(&base) {
-            continue;
-        }
-        // A program name is a plain word; anything with
-        // shell syntax is not a name we will retain.
         if base.chars().any(|c| {
             c.is_control()
+                || crate::proof3::is_spoof_format(c)
                 || matches!(
                     c,
                     ';' | '|'
@@ -239,17 +429,29 @@ pub fn program_name(command: &str) -> Option<String> {
                         | '?'
                         | '~'
                         | '#'
+                        | '='
+                        | '"'
+                        | '\''
                 )
         }) {
             return None;
         }
-        // Cap length: a 500-char "program" is data, not a name.
         if base.chars().count() > 64 {
             return None;
         }
         return Some(base.to_string());
     }
     None
+}
+
+/// Extract the program basename from a command line, or
+/// `None` when there is no usable token. Secret-marker
+/// commands refuse wholesale; arguments are never returned.
+pub fn program_name(command: &str) -> Option<String> {
+    if contains_secret_marker(command) {
+        return None;
+    }
+    extract_program(command)
 }
 
 /// Analyse blocks with the default slow threshold.
@@ -344,7 +546,9 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     let mut codes: Vec<(i32, usize)> = exit_counts.into_iter().collect();
     codes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     if codes.len() > MAX_EXIT_CODES {
-        report.other_exit_codes = codes[MAX_EXIT_CODES..].iter().map(|(_, n)| n).sum();
+        report.other_exit_codes = codes[MAX_EXIT_CODES..]
+            .iter()
+            .fold(0usize, |a, (_, n)| a.saturating_add(*n));
         codes.truncate(MAX_EXIT_CODES);
     }
     report.exit_codes = codes;
@@ -352,7 +556,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     if !durations.is_empty() {
         durations.sort_unstable();
         let count = durations.len();
-        let total: u64 = durations.iter().sum();
+        let total: u64 = durations.iter().fold(0u64, |a, &d| a.saturating_add(d));
         let quantile = |permille: usize| -> u64 {
             // Nearest-rank, clamped into range.
             let rank = (permille * count).div_ceil(1000).max(1).min(count);

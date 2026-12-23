@@ -17,7 +17,10 @@
 //!
 //! Keyboard-first: type to search, Up/Down select, Enter
 //! executes, Tab cycles category, Ctrl+1..9 quick-executes,
-//! Ctrl+Z undoes, Esc clears then closes. Honest labels:
+//! Ctrl+Z undoes, Esc clears then closes. Query-understanding
+//! chips (`overlay_chips`) show scope/terms/operators with
+//! facet counts, diagnostics with clickable fixes, and
+//! zero-result recovery rewrites (click or Alt+1..8). Honest labels:
 //! catalog/demo providers say so on every result; Enter acts:
 //! calculator/clipboard copy, theme, clear-recents in-overlay,
 //! and launch/open/settings/system actions via the validated
@@ -32,6 +35,9 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_search::index_executor::{manifest_path_for, HostTick, IndexHost, ManagedRoot};
 use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
+use crabby_search::overlay_chips::{
+    build_overlay_chips, facet_chip_labels, ChipAction, ChipTone, OverlayChip, OverlayChips,
+};
 use crabby_search::{
     demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
     live_providers_with_clipboard, AgentApi, AgentPermissions, HostPlan,
@@ -72,6 +78,24 @@ struct App {
     /// Index maintenance host (watcher + armed timer), live
     /// mode with a scan root / index only; demo never ticks.
     index_host: Option<IndexHost>,
+    /// Query-understanding chips + facet labels, cached per
+    /// (query, filter, visible result count) so a redraw does
+    /// not re-diagnose or re-harvest suggestion titles. A
+    /// provider change that keeps all three identical (rare:
+    /// clipboard refresh under an unchanged query) refreshes
+    /// on the next keystroke.
+    chip_cache: Option<ChipCache>,
+    /// Actionable chips from the last drawn frame, in
+    /// Alt+1.. order, for click/shortcut resolution.
+    chip_actions: Vec<ChipAction>,
+}
+
+struct ChipCache {
+    query: String,
+    filter: Option<Category>,
+    result_count: usize,
+    chips: OverlayChips,
+    facets: Vec<(Option<Category>, String, bool)>,
 }
 
 impl App {
@@ -114,8 +138,15 @@ impl App {
         if demo {
             engine.history = demo_history(now);
         } else if let Some(path) = &store_path {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                engine.history = History::deserialize(&text);
+            // Bounded lossy read: a hostile/runaway store file
+            // must not be slurped whole at startup.
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if std::fs::File::open(path)
+                .and_then(|f| f.take(4 * 1024 * 1024).read_to_end(&mut bytes))
+                .is_ok()
+            {
+                engine.history = History::deserialize(&String::from_utf8_lossy(&bytes));
             }
         }
         let perms = AgentPermissions {
@@ -150,6 +181,8 @@ impl App {
             store_path,
             close_requested: false,
             index_host: None,
+            chip_cache: None,
+            chip_actions: Vec::new(),
         }
     }
 
@@ -161,6 +194,79 @@ impl App {
         self.api
             .engine
             .search(&self.query, self.filter, 60, self.now())
+    }
+
+    /// Query-understanding chips + facet labels for the
+    /// current query state (see `overlay_chips`). Facets are
+    /// counted over the unfiltered top-60 so a category
+    /// filter does not zero the other chips; counts are
+    /// lower bounds (`60+`) when that list is capped.
+    fn chips(
+        &mut self,
+        results: &[ScoredItem],
+    ) -> (OverlayChips, Vec<(Option<Category>, String, bool)>) {
+        if let Some(cache) = &self.chip_cache {
+            if cache.query == self.query
+                && cache.filter == self.filter
+                && cache.result_count == results.len()
+            {
+                return (cache.chips.clone(), cache.facets.clone());
+            }
+        }
+        let unfiltered;
+        let facet_base: &[ScoredItem] = if self.filter.is_none() {
+            results
+        } else {
+            unfiltered = self.api.engine.search(&self.query, None, 60, self.now());
+            &unfiltered
+        };
+        let facets = facet_chip_labels(facet_base, facet_base.len() >= 60);
+        let titles: Vec<String> = if results.is_empty() && !self.query.trim().is_empty() {
+            // Non-clipboard, non-sensitive titles only: clipboard
+            // text must never leak into a suggestion chip.
+            let scope = crabby_search::parse_query(&self.query).scope;
+            self.api.engine.suggestion_titles(scope)
+        } else {
+            Vec::new()
+        };
+        let title_refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let chips = build_overlay_chips(
+            &self.query,
+            results.len(),
+            facet_base.len(),
+            self.filter,
+            &title_refs,
+        );
+        self.chip_cache = Some(ChipCache {
+            query: self.query.clone(),
+            filter: self.filter,
+            result_count: results.len(),
+            chips: chips.clone(),
+            facets: facets.clone(),
+        });
+        (chips, facets)
+    }
+
+    /// Apply actionable chip `index` (Alt+index+1 / click).
+    /// Chips only rewrite the query or clear the filter;
+    /// they never execute a result.
+    fn apply_chip(&mut self, index: usize) {
+        let Some(action) = self.chip_actions.get(index).cloned() else {
+            return;
+        };
+        match action {
+            ChipAction::ApplyQuery(query) => {
+                self.status = format!("Query updated: {query}");
+                self.set_query(query);
+            }
+            ChipAction::ClearFilter => {
+                self.filter = None;
+                self.selected = 0;
+                self.scroll = 0;
+                self.pending_confirm = None;
+                self.status = "Showing all categories.".into();
+            }
+        }
     }
 
     fn persist(&mut self) {
@@ -233,7 +339,8 @@ impl App {
         if len == 0 {
             return;
         }
-        self.selected = (self.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.selected = (self.selected.min(len - 1) as i64 + i64::from(delta))
+            .clamp(0, len as i64 - 1) as usize;
         self.pending_confirm = None;
     }
 
@@ -264,6 +371,12 @@ impl App {
                 self.filter = CHIPS.get(i).copied().flatten();
                 self.selected = 0;
                 self.scroll = 0;
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("qchip:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.apply_chip(i);
             }
             return;
         }
@@ -528,11 +641,31 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 26.0;
 
-    // Category chips.
+    // Results first: category facet counts and the
+    // query-understanding chips describe this exact list.
+    let results = app.results();
+    if app.selected >= results.len() {
+        app.selected = results.len().saturating_sub(1);
+    }
+    let (chips, facets) = app.chips(&results);
+    app.chip_actions = chips.actions();
+
+    // Category chips, with facet counts for a non-empty query
+    // (zero-count categories render disabled but stay
+    // clickable for scope browsing). Empty query keeps plain
+    // labels: recents counts would misdescribe the catalog.
     let mut cx = x;
     for (i, chip) in CHIPS.iter().enumerate() {
-        let label = chip.map(|c| c.label()).unwrap_or("All");
-        let cw = text.width(label, 13.0) + 30.0;
+        let (label, enabled) = if app.query.trim().is_empty() {
+            (chip.map(|c| c.label()).unwrap_or("All").to_string(), true)
+        } else {
+            facets
+                .iter()
+                .find(|(cat, _, _)| cat == chip)
+                .map(|(_, label, enabled)| (label.clone(), *enabled))
+                .unwrap_or_else(|| (chip.map(|c| c.label()).unwrap_or("All").to_string(), true))
+        };
+        let cw = text.width(&label, 13.0) + 30.0;
         let r = Rect::new(cx, y, cw, 32.0);
         let active = app.filter == *chip;
         if active {
@@ -549,11 +682,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         text.draw_center(
             &mut p,
-            label,
+            &label,
             cx + cw / 2.0,
             y + 21.0,
             13.0,
-            if active { Color::WHITE } else { pal.muted },
+            if active {
+                Color::WHITE
+            } else if enabled {
+                pal.muted
+            } else {
+                pal.disabled_ink
+            },
             active,
         );
         app.hits.push(r, format!("chip:{i}"));
@@ -570,14 +709,60 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
     y += 46.0;
 
-    let results = app.results();
-    if app.selected >= results.len() {
-        app.selected = results.len().saturating_sub(1);
+    // Query-understanding row: how the query was parsed, plus
+    // diagnostics and clickable fixes. Recovery chips live in
+    // the empty-state panel (draw_list) and continue the
+    // Alt+numbering after any fix chips here.
+    let mut action_index = 0usize;
+    if !chips.explanation.is_empty() || !chips.diagnostics.is_empty() {
+        let row_chips: Vec<&OverlayChip> = chips
+            .explanation
+            .iter()
+            .chain(chips.diagnostics.iter())
+            .collect();
+        y += draw_query_chips(
+            app,
+            text,
+            &mut p,
+            &row_chips,
+            x,
+            y,
+            width,
+            &pal,
+            &mut action_index,
+        );
+        if let Some(headline) = &chips.headline {
+            // On zero results the empty-state panel carries
+            // the headline; do not repeat it here.
+            if !chips.diagnostics.is_empty() && !results.is_empty() {
+                text.draw(
+                    &mut p,
+                    &text.fit(headline, 12.5, width),
+                    x + 2.0,
+                    y + 14.0,
+                    12.5,
+                    pal.muted,
+                );
+                y += 24.0;
+            }
+        }
     }
+
     let list_w = (width * 0.545).min(660.0);
     let main_h = h - chrome::status_h() - y - 16.0;
     draw_list(
-        app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass,
+        app,
+        text,
+        &mut p,
+        &results,
+        &chips,
+        action_index,
+        x,
+        y,
+        list_w,
+        main_h,
+        &pal,
+        glass,
     );
     draw_preview(
         app,
@@ -598,10 +783,96 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w,
         h,
         &app.status.clone(),
-        "Up/Down select  ·  Enter run  ·  Ctrl+1-9 quick  ·  Esc clear/close",
+        "Up/Down select  ·  Enter run  ·  Ctrl+1-9 quick  ·  Alt+1-8 fix/try  ·  Esc clear/close",
         app.kind,
         &pal,
     );
+}
+
+/// Chip colours by tone: (fill, border, ink). Actionable
+/// chips (fix/relaxation/suggestion) get the accent outline
+/// so they read as buttons; errors/warnings carry their
+/// severity colour; the rest stay quiet chrome.
+fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
+    match tone {
+        ChipTone::Scope => (CRAB.with_alpha(36), CRAB.with_alpha(140), pal.accent_ink),
+        ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
+        ChipTone::Exclusion => (
+            pal.danger.with_alpha(28),
+            pal.danger.with_alpha(120),
+            pal.danger,
+        ),
+        ChipTone::Operator => (pal.warn.with_alpha(28), pal.warn.with_alpha(120), pal.warn),
+        ChipTone::Conversion => (pal.good.with_alpha(28), pal.good.with_alpha(120), pal.good),
+        ChipTone::Error => (pal.danger.with_alpha(36), pal.danger, pal.danger),
+        ChipTone::Warning => (pal.warn.with_alpha(36), pal.warn, pal.warn),
+        ChipTone::Info => (pal.info.with_alpha(28), pal.info.with_alpha(120), pal.info),
+        ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
+            (pal.accent_soft, pal.accent, pal.accent_ink)
+        }
+    }
+}
+
+/// Draw query-understanding chips left-to-right, wrapping to
+/// further rows inside `width`. Actionable chips are
+/// numbered in display order (`Alt+1` first, continuing
+/// across calls via `action_index`), labelled with that
+/// number, and registered as `qchip:{index}` hits. Returns
+/// the height consumed (0 for no chips).
+#[allow(clippy::too_many_arguments)]
+fn draw_query_chips(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    chips: &[&OverlayChip],
+    x: f32,
+    y: f32,
+    width: f32,
+    pal: &Pal,
+    action_index: &mut usize,
+) -> f32 {
+    if chips.is_empty() {
+        return 0.0;
+    }
+    let chip_h = 26.0;
+    let row_gap = 8.0;
+    let mut cx = x;
+    let mut cy = y;
+    for chip in chips {
+        let label = if chip.action.is_some() {
+            *action_index += 1;
+            format!("Alt+{}  {}", action_index, chip.label)
+        } else {
+            chip.label.clone()
+        };
+        let label = text.fit(&label, 12.5, width - 28.0);
+        let cw = text.width(&label, 12.5) + 24.0;
+        if cx > x && cx + cw > x + width {
+            cx = x;
+            cy += chip_h + row_gap;
+        }
+        let r = Rect::new(cx, cy, cw, chip_h);
+        let (fill, border, ink) = chip_colors(chip.tone, pal);
+        p.rounded_rect(r, chip_h / 2.0, fill);
+        p.border(r, chip_h / 2.0, 1.0, border);
+        if chip.action.is_some() && r.contains(app.hover) {
+            p.border(r, chip_h / 2.0, 1.8, pal.focus);
+        }
+        text.draw_center(
+            p,
+            &label,
+            cx + cw / 2.0,
+            cy + 17.5,
+            12.5,
+            ink,
+            chip.action.is_some(),
+        );
+        if chip.action.is_some() {
+            app.hits.push(r, format!("qchip:{}", *action_index - 1));
+        }
+        cx += cw + 8.0;
+    }
+    cy - y + chip_h + 10.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,6 +881,8 @@ fn draw_list(
     text: &Text,
     p: &mut Painter,
     results: &[ScoredItem],
+    chips: &OverlayChips,
+    mut action_index: usize,
     x: f32,
     y: f32,
     w: f32,
@@ -641,21 +914,43 @@ fn draw_list(
     if results.is_empty() {
         let panel = Rect::new(x, y + 28.0, w, h - 28.0);
         chrome::card(p, panel, pal, glass);
-        let lines = text.wrap(
-            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries need --clipboard-store PATH (or demo mode); sensitive entries are always hidden.",
-            14.0,
-            w - 44.0,
-            6,
-        );
-        for (i, line) in lines.iter().enumerate() {
-            text.draw(
+        // Why nothing matched (diagnostic/recovery headline),
+        // then clickable widening rewrites, then the generic
+        // hint. A clean zero-result query still gets recovery
+        // chips; only a query with neither keeps the old text.
+        let mut cy = y + 62.0;
+        if let Some(headline) = &chips.headline {
+            for line in text.wrap(headline, 14.5, w - 44.0, 3) {
+                text.draw_bold(p, &line, x + 22.0, cy, 14.5, pal.ink);
+                cy += 22.0;
+            }
+            cy += 6.0;
+        }
+        if !chips.recovery.is_empty() {
+            let recovery: Vec<&OverlayChip> = chips.recovery.iter().collect();
+            cy += draw_query_chips(
+                app,
+                text,
                 p,
-                line,
+                &recovery,
                 x + 22.0,
-                y + 62.0 + i as f32 * 21.0,
-                14.0,
-                pal.muted,
-            );
+                cy - 14.0,
+                w - 44.0,
+                pal,
+                &mut action_index,
+            ) + 8.0;
+        }
+        let hint = if chips.headline.is_some() || !chips.recovery.is_empty() {
+            "Click a suggestion or press its Alt+number to apply it. Prefixes scope results: file: clip: app: set: act:, > for actions, = for calculator. Clipboard entries need --clipboard-store PATH (or demo mode); sensitive entries are always hidden."
+        } else {
+            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries need --clipboard-store PATH (or demo mode); sensitive entries are always hidden."
+        };
+        for line in text.wrap(hint, 14.0, w - 44.0, 6) {
+            if cy > y + h - 24.0 {
+                break;
+            }
+            text.draw(p, &line, x + 22.0, cy, 14.0, pal.muted);
+            cy += 21.0;
         }
         return;
     }
@@ -1189,13 +1484,19 @@ fn default_index_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
         return PathBuf::from(dir);
     }
+    // Relative env dirs are invalid (XDG spec): never anchor
+    // state under a cwd-planted relative path.
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("crabby-search");
+        let p = PathBuf::from(&xdg);
+        if p.is_absolute() {
+            return p.join("crabby-search");
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/crabby-search")
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if home.is_absolute() {
+        return home.join(".local/share/crabby-search");
+    }
+    std::env::temp_dir().join("crabby-search-state")
 }
 
 /// Battery discharging, from /sys where present. Unknown
@@ -1325,8 +1626,9 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --store <path>   Persist recents/frequents history here
   --clipboard-store <path>
                    Read Crabby Clipboard history from this store
-                   file (loaded once at startup, read-only;
-                   sensitive entries are hidden). Without it,
+                   file (read-only, refreshes when the store
+                   changes; sensitive entries are hidden).
+                   Without it,
                    clipboard shows no entries: Crabby Clipboard
                    has no default store path
   --scan-root <p>  Live-scan this folder instead of home folders
@@ -1347,7 +1649,12 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
 Type to search. Prefixes scope results: app: file: set: act:
 clip:, > for actions, = for calculator (bare math works too).
 Up/Down select, Enter runs, Tab cycles category, Ctrl+1-9
-quick-runs, Ctrl+Z undoes, Esc clears then closes.
+quick-runs, Ctrl+Z undoes, Esc clears then closes. The row
+under the category chips shows how the query was understood
+(scope, terms, phrases, exclusions, operators) with facet
+counts on the category chips; a broken operator or an empty
+result list offers fix/widening chips - click one or press
+its Alt+1..8 number to apply the rewritten query.
 
 Honest limits: apps/settings/system actions are catalogs
 whose Enter runs a validated host plan (spawn/open; a missing
@@ -1358,8 +1665,8 @@ default, or the persistent index with --index/--index-cache
 the overlay loop with a native watcher (polling fallback) and an armed
 next-run timer (--index-maintain for a one-shot pass);
 clipboard
-entries come from --clipboard-store, loaded once at startup
-(restart to refresh), with sensitive entries always hidden.
+entries come from --clipboard-store and refresh when the
+store changes, with sensitive entries always hidden.
 ";
 
 fn main() {
@@ -1548,6 +1855,11 @@ fn main() {
                     PKey::Char(c) if primary && ('1'..='9').contains(&c) => {
                         app.selected = c as usize - '1' as usize;
                         app.execute_selected();
+                    }
+                    // Alt+1..8 applies a fix/recovery chip
+                    // (query rewrite or clear filter only).
+                    PKey::Char(c) if modifiers.alt && ('1'..='8').contains(&c) => {
+                        app.apply_chip(c as usize - '1' as usize);
                     }
                     PKey::Backspace => {
                         let mut q = app.query.clone();

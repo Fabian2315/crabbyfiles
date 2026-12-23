@@ -112,8 +112,16 @@ pub fn parse_params(params: &str) -> Osc8Params {
     if params.is_empty() {
         return out;
     }
+    // Bounded work: an over-long parameter string is
+    // refused whole (no trusted id from its prefix, dropped
+    // count does not grow with the hostile tail).
+    if params.len() > 4096 {
+        out.dropped = 1;
+        return out;
+    }
     for pair in params.split(':') {
         if pair.is_empty() {
+            out.dropped += 1;
             continue;
         }
         let Some((key, value)) = pair.split_once('=') else {
@@ -125,7 +133,9 @@ pub fn parse_params(params: &str) -> Osc8Params {
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || value.chars().any(|c| c.is_control())
+            || value
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
         {
             out.dropped += 1;
             continue;
@@ -138,6 +148,8 @@ pub fn parse_params(params: &str) -> Osc8Params {
             } else {
                 out.dropped += 1; // duplicate id: first wins
             }
+        } else if out.custom.iter().any(|(k, _)| k == key) {
+            out.dropped += 1; // duplicate custom key
         } else if out.custom.len() < MAX_PARAMS && value.len() <= MAX_ID_BYTES {
             out.custom.push((key.to_string(), value.to_string()));
         } else {
@@ -232,14 +244,28 @@ impl Osc8Registry {
             return self.close(row, col);
         }
         if uri.len() > MAX_URI_BYTES
-            || uri.chars().any(|c| c.is_control() || c == '\u{7f}')
+            || uri
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
             || self.spans.len() >= MAX_SPANS
         {
             self.rejected = self.rejected.saturating_add(1);
+            // A rejected open still ends the previous link:
+            // otherwise following text is recorded under the
+            // old URI the program meant to replace (proof
+            // round 6).
+            if self.active.is_some() {
+                self.finish_active(row, col);
+                self.implicit_closes = self.implicit_closes.saturating_add(1);
+            }
             return RegistryEvent::Rejected;
         }
         let Some(uri_id) = self.intern(uri) else {
             self.rejected = self.rejected.saturating_add(1);
+            if self.active.is_some() {
+                self.finish_active(row, col);
+                self.implicit_closes = self.implicit_closes.saturating_add(1);
+            }
             return RegistryEvent::Rejected;
         };
         let parsed = parse_params(params);
@@ -335,8 +361,13 @@ impl Osc8Registry {
                         explicit_id: a.explicit_id,
                     });
                 }
+                // A close a million rows later must not
+                // fill the registry with sentinel spans
+                // (proof 13): record at most a bounded
+                // run of intermediate rows.
                 let mut r = a.start_row.saturating_add(1);
-                while r < row && self.spans.len() < MAX_SPANS {
+                let row_cap = row.min(a.start_row.saturating_add(512));
+                while r < row_cap && self.spans.len() < MAX_SPANS {
                     self.spans.push(LinkSpan {
                         row: r,
                         col_start: 0,
@@ -364,6 +395,14 @@ impl Osc8Registry {
     /// Grid hook: the active link wrapped to a new row; record
     /// the finished row's exact end column.
     pub fn row_break(&mut self, row: usize, end_col: usize, next_row: usize) {
+        // Only the exact wrap the grid reports is honoured: the
+        // row the active link currently occupies, advancing one
+        // row. A backwards or duplicate hook (caller mishandled
+        // a scroll) must not fabricate spans (proof round 10).
+        match &self.active {
+            Some(a) if a.start_row == row && next_row == row.saturating_add(1) => {}
+            _ => return,
+        }
         if let Some(a) = &self.active {
             let span = LinkSpan {
                 row,
@@ -406,7 +445,16 @@ impl Osc8Registry {
             span.row -= first_kept_row;
         }
         if let Some(a) = &mut self.active {
-            a.start_row = a.start_row.saturating_sub(first_kept_row);
+            if a.start_row < first_kept_row {
+                // Start row evicted: the link continues from
+                // the top of the kept window. Keeping the
+                // stale column fabricated a span over cells
+                // that were never link text (proof 12).
+                a.start_row = 0;
+                a.start_col = 0;
+            } else {
+                a.start_row -= first_kept_row;
+            }
         }
         let live_groups: std::collections::HashSet<u64> =
             self.spans.iter().map(|s| s.group).collect();
