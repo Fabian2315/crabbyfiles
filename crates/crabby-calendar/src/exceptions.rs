@@ -22,6 +22,10 @@ pub enum ExceptionError {
     /// The start is not a generated occurrence of the series
     /// (wrong time, past COUNT/UNTIL, or already excluded).
     NoSuchOccurrence(DateTime),
+    /// The occurrence is replaced by a RANGE=THISANDFUTURE tail
+    /// component; editing it through the master would duplicate
+    /// it (the tail keeps showing). Edit the tail instead.
+    CoveredByFutureTail(DateTime),
     AlreadyExcluded(DateTime),
     NotExcluded(DateTime),
     NewIdEmpty,
@@ -36,6 +40,13 @@ impl std::fmt::Display for ExceptionError {
             Self::NotRecurring(id) => write!(f, "event {id} does not recur"),
             Self::NoSuchOccurrence(dt) => {
                 write!(f, "{} is not an occurrence of this series", dt.iso())
+            }
+            Self::CoveredByFutureTail(dt) => {
+                write!(
+                    f,
+                    "occurrence {} is replaced by a this-and-following-events tail; edit that component instead",
+                    dt.iso()
+                )
             }
             Self::AlreadyExcluded(dt) => {
                 write!(f, "occurrence {} is already excluded", dt.iso())
@@ -121,6 +132,33 @@ fn is_live_occurrence(event: &Event, start: DateTime) -> bool {
         .any(|o| o.start == start)
 }
 
+/// Refuse master-side exception edits for occurrences a
+/// `RANGE=THISANDFUTURE` tail already replaces: the tail would
+/// keep showing alongside any EXDATE/override added here.
+fn require_not_covered_by_future_tail(
+    store: &CalendarStore,
+    series: &Event,
+    start: DateTime,
+) -> Result<()> {
+    let covered = store.events.iter().any(|e| {
+        e.uid() == series.uid()
+            && e.id != series.id
+            && e.recurrence_id_range_future
+            && e.recurrence_id.is_some_and(|rid| {
+                crate::model::absolute_trigger_wall(
+                    rid,
+                    &e.recurrence_id_timezone,
+                    &series.timezone,
+                )
+                .is_some_and(|wall| start >= wall)
+            })
+    });
+    if covered {
+        return Err(ExceptionError::CoveredByFutureTail(start));
+    }
+    Ok(())
+}
+
 fn require_live_occurrence(event: &Event, start: DateTime) -> Result<()> {
     if event.exdates.contains(&start) {
         return Err(ExceptionError::AlreadyExcluded(start));
@@ -147,6 +185,7 @@ pub fn detach_occurrence(
         return Err(ExceptionError::NewIdTaken(new_id.to_string()));
     }
     let original = series(store, series_id)?.clone();
+    require_not_covered_by_future_tail(store, &original, occurrence_start)?;
     require_live_occurrence(&original, occurrence_start)?;
 
     let duration = original.duration_seconds();
@@ -155,6 +194,7 @@ pub fn detach_occurrence(
     detached.uid = original.uid().to_string();
     detached.recurrence_id = Some(occurrence_start);
     detached.recurrence_id_timezone = original.timezone.clone();
+    detached.recurrence_id_range_future = false;
     detached.recurrence = None;
     detached.exdates.clear();
     detached.rdates.clear();
@@ -213,6 +253,7 @@ pub fn cancel_occurrence(
     occurrence_start: DateTime,
 ) -> Result<()> {
     let original = series(store, series_id)?.clone();
+    require_not_covered_by_future_tail(store, &original, occurrence_start)?;
     require_live_occurrence(&original, occurrence_start)?;
     let series_mut = store
         .events

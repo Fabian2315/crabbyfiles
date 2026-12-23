@@ -1370,12 +1370,7 @@ impl MatroskaSubtitleExtraction {
 pub fn embedded_subtitle_codec_supported(codec_id: &str) -> bool {
     matches!(
         codec_id,
-        "S_TEXT/UTF8"
-            | "S_TEXT/WEBVTT"
-            | "S_TEXT/ASS"
-            | "S_TEXT/SSA"
-            | "S_ASS"
-            | "S_SSA"
+        "S_TEXT/UTF8" | "S_TEXT/WEBVTT" | "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA"
     )
 }
 
@@ -1552,9 +1547,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> 
         match cue_text(plan.codec, &data[frame.start..frame.end]) {
             Some(text) => {
                 if cues_seen >= MAX_CUES {
-                    return invalid(format!(
-                        "more than {MAX_CUES} embedded subtitle cues"
-                    ));
+                    return invalid(format!("more than {MAX_CUES} embedded subtitle cues"));
                 }
                 let end_secs = duration_secs.map(|d| pts_secs + d);
                 if end_secs.is_some_and(|e| !e.is_finite()) {
@@ -1705,9 +1698,7 @@ fn walk_clusters(
                 Some(size) => {
                     let claimed = element.body_start.saturating_add(size as usize);
                     if claimed > segment_end && !may_truncate {
-                        return invalid(format!(
-                            "Cluster size {size} extends past the Segment"
-                        ));
+                        return invalid(format!("Cluster size {size} extends past the Segment"));
                     }
                     (claimed.min(segment_end), claimed > segment_end)
                 }
@@ -2066,10 +2057,7 @@ fn lace_frames(data: &[u8], start: usize, end: usize, flags: u8) -> Result<Vec<(
 fn webvtt_cue_text(raw: &str) -> String {
     let raw = raw.trim_start_matches('\u{feff}');
     let normalized = raw.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized
-        .split('\n')
-        .map(|l| l.trim_end())
-        .collect();
+    let mut lines: Vec<&str> = normalized.split('\n').map(|l| l.trim_end()).collect();
     // Timing preamble only: a timing line first, or an
     // identifier line then a timing line. A later text line
     // containing "-->" is cue text, not framing, and must
@@ -2079,10 +2067,7 @@ fn webvtt_cue_text(raw: &str) -> String {
         match (parts.next(), parts.next()) {
             (Some(start), Some(_)) => {
                 let start = start.trim();
-                start
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
+                start.chars().next().is_some_and(|c| c.is_ascii_digit())
                     && start.contains(':')
                     && start
                         .chars()
@@ -2806,7 +2791,10 @@ mod tests {
             ),
         ]);
         let info = parse_matroska(&file).unwrap();
-        assert_eq!(info.tracks[0].codec_private.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(
+            info.tracks[0].codec_private.as_deref(),
+            Some(&[1, 2, 3, 4][..])
+        );
         let extraction = extract_subtitle_cues(&file).unwrap();
         assert!(!extraction.truncated);
         assert_eq!(extraction.dropped_cues, 0);
@@ -2996,21 +2984,14 @@ mod tests {
         assert_eq!(all.frames.len(), 5);
         assert!(!all.truncated);
         assert_eq!(all.duration_secs, Some(2.0));
-        let v: Vec<_> = all
-            .frames
-            .iter()
-            .filter(|f| f.track_number == 1)
-            .collect();
+        let v: Vec<_> = all.frames.iter().filter(|f| f.track_number == 1).collect();
         assert_eq!(v.len(), 3);
         assert!(v[0].keyframe && !v[1].keyframe && v[2].keyframe);
         assert_eq!(v[0].pts_secs, 1.0);
         assert_eq!(v[1].pts_secs, 1.04);
         assert_eq!(v[1].duration_secs, Some(0.04));
         assert_eq!(v[2].pts_secs, 2.0);
-        assert_eq!(
-            &file[v[0].offset..v[0].offset + v[0].len],
-            b"jpegframe1"
-        );
+        assert_eq!(&file[v[0].offset..v[0].offset + v[0].len], b"jpegframe1");
         // Per-track extraction skips other tracks' payloads.
         let audio = extract_frames(&file, Some(2)).unwrap();
         assert_eq!(audio.frames.len(), 2);
@@ -3036,10 +3017,7 @@ mod tests {
             webvtt_cue_text("align:start position:0%\nHello\nworld"),
             "Hello\nworld"
         );
-        assert_eq!(
-            webvtt_cue_text("\u{feff}<i>Hello</i>"),
-            "<i>Hello</i>"
-        );
+        assert_eq!(webvtt_cue_text("\u{feff}<i>Hello</i>"), "<i>Hello</i>");
         // A text line that merely contains a colon is kept.
         assert_eq!(webvtt_cue_text("Note: hello\nworld"), "Note: hello\nworld");
     }
@@ -3050,7 +3028,7 @@ mod tests {
         // the size sum must be checked, not wrap (release) /
         // panic (debug) into in-range-looking frame ranges.
         let mut payload = vec![255u8]; // 256 frames
-        // First size: 8-byte vint, value near 2^56.
+                                       // First size: 8-byte vint, value near 2^56.
         payload.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
         // Signed diffs at the 8-byte maximum (+2^55 each)
         // grow every following size further, so the size
@@ -3071,10 +3049,7 @@ mod tests {
             webvtt_cue_text("first line\nhe said a --> b\nthird"),
             "first line\nhe said a --> b\nthird"
         );
-        assert_eq!(
-            webvtt_cue_text("00:01.000 --> 00:02.000\nHello"),
-            "Hello"
-        );
+        assert_eq!(webvtt_cue_text("00:01.000 --> 00:02.000\nHello"), "Hello");
     }
 
     #[test]

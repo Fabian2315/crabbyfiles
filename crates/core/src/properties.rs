@@ -25,11 +25,14 @@
 //!   text chunks (CRC-validated walk, writes as uncompressed
 //!   `iTXt`), and JPEG `COM` comment editing plus privacy
 //!   stripping of EXIF/XMP (`APP1`), Photoshop (`APP13`) and ICC
-//!   (`APP2`) segments. Rewrites are atomic (temp file in the same
-//!   folder + rename), preserve permissions, and can preserve the
-//!   modification time. Unsupported shapes (ID3v2.2, ID3 extended
-//!   header/footer/unsynchronisation, corrupt PNG CRCs, PDF info
-//!   dictionaries) are refused with a typed error, never guessed.
+//!   (`APP2`) segments, and PDF document-information dictionaries
+//!   (incremental-update append: original bytes are never touched,
+//!   unknown info keys preserved, encrypted/signed PDFs refused).
+//!   Rewrites are atomic (temp file in the same folder + rename),
+//!   preserve permissions, and can preserve the modification time.
+//!   Unsupported shapes (ID3v2.2, ID3 extended
+//!   header/footer/unsynchronisation, corrupt PNG CRCs) are
+//!   refused with a typed error, never guessed.
 //!
 //! Pure `std`, no new dependencies, no telemetry.
 
@@ -936,6 +939,8 @@ pub enum TagFormat {
     Jpeg,
     /// Bare MP3 frame stream with no tag yet (a tag can be created).
     Mp3NoTag,
+    /// PDF document-information dictionary (incremental update).
+    Pdf,
 }
 
 impl TagFormat {
@@ -946,6 +951,7 @@ impl TagFormat {
             TagFormat::Png => "PNG text chunks",
             TagFormat::Jpeg => "JPEG segments",
             TagFormat::Mp3NoTag => "MP3 (no tag yet)",
+            TagFormat::Pdf => "PDF info dictionary",
         }
     }
 }
@@ -1102,6 +1108,8 @@ fn detect_tag_format(data: &[u8]) -> Option<TagFormat> {
         Some(TagFormat::Png)
     } else if data.starts_with(&[0xFF, 0xD8]) {
         Some(TagFormat::Jpeg)
+    } else if data.starts_with(b"%PDF-") {
+        Some(TagFormat::Pdf)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] & 0xE0 == 0xE0 {
         // MPEG audio frame sync.
         Some(TagFormat::Mp3NoTag)
@@ -1904,6 +1912,2302 @@ fn read_jpeg_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     })
 }
 
+// --- PDF info dictionary ---------------------------------------------------
+//
+// The document-information dictionary (Title/Author/Subject/
+// Keywords/Creator/Producer/dates) edited the way PDF requires:
+// an incremental update appended to the file. Original bytes are
+// never modified, so content streams, signatures over earlier
+// revisions, and xref offsets stay valid; a new revision of the
+// info object (and of the catalog, when stripping XMP) plus a
+// classic xref section and trailer chained via /Prev are appended.
+// Unknown info keys are preserved as parsed values (strings
+// byte-exact via hex serialization). Encrypted PDFs (info strings
+// are encrypted) and signed PDFs (an appended revision would
+// silently change a signed document) are refused, never guessed.
+
+#[derive(Debug, Clone, PartialEq)]
+enum PdfValue {
+    Name(String),
+    /// Number token kept verbatim (integers and reals).
+    Number(String),
+    Str(Vec<u8>),
+    Array(Vec<PdfValue>),
+    Dict(Vec<(String, PdfValue)>),
+    Ref(u32, u32),
+    Bool(bool),
+    Null,
+    Keyword(String),
+}
+
+impl PdfValue {
+    fn as_ref(&self) -> Option<(u32, u32)> {
+        match self {
+            PdfValue::Ref(n, g) => Some((*n, *g)),
+            _ => None,
+        }
+    }
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            PdfValue::Number(tok) => tok.parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+fn pdf_dict_get<'a>(dict: &'a [(String, PdfValue)], key: &str) -> Option<&'a PdfValue> {
+    // Last occurrence wins, as in PDF readers.
+    dict.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+struct PdfParser<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+const PDF_MAX_DEPTH: usize = 32;
+const PDF_MAX_ENTRIES: usize = 4096;
+
+fn pdf_invalid(msg: &str) -> PropertiesError {
+    PropertiesError::Invalid(format!("malformed PDF: {msg}"))
+}
+
+impl<'a> PdfParser<'a> {
+    fn new(data: &'a [u8], pos: usize) -> PdfParser<'a> {
+        PdfParser { data, pos }
+    }
+
+    fn skip_ws_comments(&mut self) {
+        loop {
+            while self.pos < self.data.len()
+                && matches!(self.data[self.pos], 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+            {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() && self.data[self.pos] == b'%' {
+                while self.pos < self.data.len() && !matches!(self.data[self.pos], b'\n' | b'\r') {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek_token(&mut self) -> &'a [u8] {
+        let save = self.pos;
+        self.skip_ws_comments();
+        let start = self.pos;
+        let mut end = start;
+        while end < self.data.len()
+            && !matches!(
+                self.data[end],
+                0 | b'\t'
+                    | b'\n'
+                    | 0x0C
+                    | b'\r'
+                    | b' '
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b'%'
+            )
+        {
+            end += 1;
+        }
+        self.pos = save;
+        &self.data[start..end]
+    }
+
+    fn parse_value(&mut self, depth: usize) -> PropertiesResult<PdfValue> {
+        if depth > PDF_MAX_DEPTH {
+            return Err(pdf_invalid("object nesting too deep"));
+        }
+        self.skip_ws_comments();
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| pdf_invalid("unexpected end of file"))?;
+        match byte {
+            b'<' if self.data.get(self.pos + 1) == Some(&b'<') => {
+                self.pos += 2;
+                let mut entries = Vec::new();
+                loop {
+                    self.skip_ws_comments();
+                    if self.data[self.pos..].starts_with(b">>") {
+                        self.pos += 2;
+                        break;
+                    }
+                    if entries.len() >= PDF_MAX_ENTRIES {
+                        return Err(pdf_invalid("dictionary too large"));
+                    }
+                    let key = match self.parse_value(depth + 1)? {
+                        PdfValue::Name(name) => name,
+                        _ => return Err(pdf_invalid("dictionary key is not a name")),
+                    };
+                    let value = self.parse_value(depth + 1)?;
+                    entries.push((key, value));
+                }
+                Ok(PdfValue::Dict(entries))
+            }
+            b'<' => {
+                // Hex string; odd nibble count pads a trailing 0.
+                self.pos += 1;
+                let mut nibbles: Vec<u8> = Vec::new();
+                loop {
+                    let c = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| pdf_invalid("unterminated hex string"))?;
+                    self.pos += 1;
+                    if c == b'>' {
+                        break;
+                    }
+                    if c.is_ascii_whitespace() {
+                        continue;
+                    }
+                    let v = (c as char)
+                        .to_digit(16)
+                        .ok_or_else(|| pdf_invalid("bad hex string digit"))?
+                        as u8;
+                    nibbles.push(v);
+                    if nibbles.len() > 2 * 1024 * 1024 {
+                        return Err(pdf_invalid("hex string too large"));
+                    }
+                }
+                if nibbles.len() % 2 == 1 {
+                    nibbles.push(0);
+                }
+                Ok(PdfValue::Str(
+                    nibbles
+                        .chunks_exact(2)
+                        .map(|p| (p[0] << 4) | p[1])
+                        .collect(),
+                ))
+            }
+            b'(' => Ok(PdfValue::Str(self.parse_literal_string()?)),
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_comments();
+                    if self.data.get(self.pos) == Some(&b']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    if items.len() >= PDF_MAX_ENTRIES {
+                        return Err(pdf_invalid("array too large"));
+                    }
+                    items.push(self.parse_value(depth + 1)?);
+                }
+                Ok(PdfValue::Array(items))
+            }
+            b'/' => {
+                self.pos += 1;
+                let mut name = Vec::new();
+                while let Some(&c) = self.data.get(self.pos) {
+                    if matches!(
+                        c,
+                        0 | b'\t'
+                            | b'\n'
+                            | 0x0C
+                            | b'\r'
+                            | b' '
+                            | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b'/'
+                            | b'%'
+                    ) {
+                        break;
+                    }
+                    if c == b'#' {
+                        let hex = self
+                            .data
+                            .get(self.pos + 1..self.pos + 3)
+                            .ok_or_else(|| pdf_invalid("truncated name escape"))?;
+                        let text =
+                            std::str::from_utf8(hex).map_err(|_| pdf_invalid("bad name escape"))?;
+                        let v = u8::from_str_radix(text, 16)
+                            .map_err(|_| pdf_invalid("bad name escape"))?;
+                        name.push(v);
+                        self.pos += 3;
+                    } else {
+                        name.push(c);
+                        self.pos += 1;
+                    }
+                    if name.len() > 1024 {
+                        return Err(pdf_invalid("name too long"));
+                    }
+                }
+                Ok(PdfValue::Name(String::from_utf8_lossy(&name).into_owned()))
+            }
+            _ => {
+                // Bare token: number, boolean, null, keyword, or the
+                // start of an indirect reference `n g R`.
+                let start = self.pos;
+                while let Some(&c) = self.data.get(self.pos) {
+                    if matches!(
+                        c,
+                        0 | b'\t'
+                            | b'\n'
+                            | 0x0C
+                            | b'\r'
+                            | b' '
+                            | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b'/'
+                            | b'%'
+                    ) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if start == self.pos {
+                    return Err(pdf_invalid("unexpected delimiter"));
+                }
+                let token = String::from_utf8_lossy(&self.data[start..self.pos]).into_owned();
+                match token.as_str() {
+                    "true" => return Ok(PdfValue::Bool(true)),
+                    "false" => return Ok(PdfValue::Bool(false)),
+                    "null" => return Ok(PdfValue::Null),
+                    _ => {}
+                }
+                let is_number = {
+                    let t = token.strip_prefix(['+', '-']).unwrap_or(&token);
+                    !t.is_empty()
+                        && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                        && t.bytes().any(|b| b.is_ascii_digit())
+                };
+                if !is_number {
+                    return Ok(PdfValue::Keyword(token));
+                }
+                // Indirect reference lookahead: `<int> <int> R`.
+                if let Ok(num) = token.parse::<u32>() {
+                    let save = self.pos;
+                    let gen_token = self.peek_token().to_vec();
+                    if let Ok(gen) = std::str::from_utf8(&gen_token).unwrap_or("").parse::<u32>() {
+                        let mut probe = PdfParser::new(self.data, self.pos);
+                        probe.skip_ws_comments();
+                        probe.pos += gen_token.len();
+                        if probe.peek_token() == b"R" {
+                            probe.skip_ws_comments();
+                            probe.pos += 1;
+                            self.pos = probe.pos;
+                            return Ok(PdfValue::Ref(num, gen));
+                        }
+                    }
+                    self.pos = save;
+                }
+                Ok(PdfValue::Number(token))
+            }
+        }
+    }
+
+    fn parse_literal_string(&mut self) -> PropertiesResult<Vec<u8>> {
+        // self.pos at '('.
+        self.pos += 1;
+        let mut out = Vec::new();
+        let mut depth = 1usize;
+        while self.pos < self.data.len() {
+            let c = self.data[self.pos];
+            self.pos += 1;
+            match c {
+                b'\\' => {
+                    let e = *self
+                        .data
+                        .get(self.pos)
+                        .ok_or_else(|| pdf_invalid("unterminated string escape"))?;
+                    self.pos += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'(' | b')' | b'\\' => out.push(e),
+                        b'\r' => {
+                            if self.data.get(self.pos) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        }
+                        b'\n' => {}
+                        b'0'..=b'7' => {
+                            let mut value = (e - b'0') as u32;
+                            for _ in 0..2 {
+                                match self.data.get(self.pos) {
+                                    Some(&d @ b'0'..=b'7') => {
+                                        value = value * 8 + (d - b'0') as u32;
+                                        self.pos += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            out.push((value & 0xFF) as u8);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    out.push(c);
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(out);
+                    }
+                    out.push(c);
+                }
+                b'\r' => {
+                    // CR / CRLF inside a literal string normalize to LF.
+                    if self.data.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                    out.push(b'\n');
+                }
+                _ => out.push(c),
+            }
+            if out.len() > 1024 * 1024 {
+                return Err(pdf_invalid("string too large"));
+            }
+        }
+        Err(pdf_invalid("unterminated literal string"))
+    }
+}
+
+fn pdf_write_value(out: &mut Vec<u8>, value: &PdfValue) {
+    match value {
+        PdfValue::Name(name) => {
+            out.push(b'/');
+            for &b in name.as_bytes() {
+                if matches!(
+                    b,
+                    0..=0x20
+                        | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'/'
+                        | b'%'
+                        | b'#'
+                ) {
+                    out.extend_from_slice(format!("#{b:02X}").as_bytes());
+                } else {
+                    out.push(b);
+                }
+            }
+        }
+        PdfValue::Number(tok) => out.extend_from_slice(tok.as_bytes()),
+        PdfValue::Str(bytes) => {
+            // Hex form: byte-exact for any preserved string.
+            out.push(b'<');
+            for b in bytes {
+                out.extend_from_slice(format!("{b:02X}").as_bytes());
+            }
+            out.push(b'>');
+        }
+        PdfValue::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                pdf_write_value(out, item);
+            }
+            out.push(b']');
+        }
+        PdfValue::Dict(entries) => {
+            out.extend_from_slice(b"<<");
+            for (key, val) in entries {
+                out.push(b' ');
+                pdf_write_value(out, &PdfValue::Name(key.clone()));
+                out.push(b' ');
+                pdf_write_value(out, val);
+            }
+            out.extend_from_slice(b" >>");
+        }
+        PdfValue::Ref(n, g) => out.extend_from_slice(format!("{n} {g} R").as_bytes()),
+        PdfValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        PdfValue::Null => out.extend_from_slice(b"null"),
+        PdfValue::Keyword(k) => out.extend_from_slice(k.as_bytes()),
+    }
+}
+
+/// PDF text string bytes -> String: UTF-16BE/LE with BOM, else
+/// PDFDocEncoding (Latin-1 above 0xA0, the standard 0x80..=0xA0
+/// specials below it).
+fn pdf_decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // PDFDocEncoding 0x80..=0xA0.
+    const SPECIALS: [char; 33] = [
+        '\u{2022}', '\u{2020}', '\u{2021}', '\u{2026}', '\u{2014}', '\u{2013}', '\u{0192}',
+        '\u{2044}', '\u{2039}', '\u{203A}', '\u{2212}', '\u{2030}', '\u{201E}', '\u{201C}',
+        '\u{201D}', '\u{2018}', '\u{2019}', '\u{201A}', '\u{2122}', '\u{FB01}', '\u{FB02}',
+        '\u{0141}', '\u{0152}', '\u{0160}', '\u{0178}', '\u{017D}', '\u{0131}', '\u{0142}',
+        '\u{0153}', '\u{0161}', '\u{017E}', '\u{FFFD}', '\u{20AC}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80..=0xA0 => SPECIALS[(b - 0x80) as usize],
+            _ => b as char,
+        })
+        .collect()
+}
+
+/// String -> PDF text string bytes: PDFDocEncoding when every char
+/// fits it, UTF-16BE with BOM otherwise.
+fn pdf_encode_text(value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in value.chars() {
+        let code = c as u32;
+        if code < 0x80 || (0xA1..=0xFF).contains(&code) {
+            out.push(code as u8);
+        } else {
+            let mut utf16 = vec![0xFE, 0xFF];
+            for unit in value.encode_utf16() {
+                utf16.extend_from_slice(&unit.to_be_bytes());
+            }
+            return utf16;
+        }
+    }
+    out
+}
+
+struct PdfTrailer {
+    dict: Vec<(String, PdfValue)>,
+    /// Offset of the newest xref section (for /Prev chaining).
+    startxref: usize,
+    /// Classic-xref offsets by object number (newest section wins),
+    /// gathered along the /Prev chain when sections are tables.
+    xref_offsets: std::collections::BTreeMap<u32, usize>,
+}
+
+fn pdf_find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// Parse the newest trailer (classic xref table or xref stream)
+/// and validate the file tail. Refuses encrypted PDFs: their info
+/// strings are encrypted, so reading them as plain text would lie.
+fn pdf_parse_trailer(data: &[u8]) -> PropertiesResult<PdfTrailer> {
+    if !data.starts_with(b"%PDF-") {
+        return Err(pdf_invalid("missing %PDF- header"));
+    }
+    let eof = pdf_find_last(data, b"%%EOF").ok_or_else(|| pdf_invalid("missing %%EOF marker"))?;
+    if data[eof + 5..].iter().any(|b| !b.is_ascii_whitespace()) {
+        return Err(pdf_invalid("trailing data after %%EOF"));
+    }
+    let sx = pdf_find_last(&data[..eof], b"startxref")
+        .ok_or_else(|| pdf_invalid("missing startxref"))?;
+    let mut parser = PdfParser::new(data, sx + b"startxref".len());
+    let startxref = match parser.parse_value(0)? {
+        PdfValue::Number(tok) => tok
+            .parse::<usize>()
+            .map_err(|_| pdf_invalid("bad startxref value"))?,
+        _ => return Err(pdf_invalid("bad startxref value")),
+    };
+    if startxref >= data.len() {
+        return Err(pdf_invalid("startxref past end of file"));
+    }
+    let mut offsets = std::collections::BTreeMap::new();
+    let dict = pdf_trailer_at(data, startxref, &mut offsets, 0)?;
+    if pdf_dict_get(&dict, "Encrypt").is_some() {
+        return Err(PropertiesError::Unsupported(
+            "encrypted PDF metadata (info strings are encrypted)".to_string(),
+        ));
+    }
+    if pdf_dict_get(&dict, "Root").is_none() {
+        return Err(pdf_invalid("trailer has no /Root"));
+    }
+    Ok(PdfTrailer {
+        dict,
+        startxref,
+        xref_offsets: offsets,
+    })
+}
+
+/// Trailer dict at one xref section; classic tables also record
+/// object offsets and follow /Prev for older sections (newest
+/// entries already recorded win).
+fn pdf_trailer_at(
+    data: &[u8],
+    offset: usize,
+    offsets: &mut std::collections::BTreeMap<u32, usize>,
+    depth: usize,
+) -> PropertiesResult<Vec<(String, PdfValue)>> {
+    if depth > 32 || offset >= data.len() {
+        return Err(pdf_invalid("xref chain too deep or out of range"));
+    }
+    let mut parser = PdfParser::new(data, offset);
+    parser.skip_ws_comments();
+    if data[parser.pos..].starts_with(b"xref") && !data[parser.pos + 4..].starts_with(b"stream") {
+        parser.pos += 4;
+        loop {
+            parser.skip_ws_comments();
+            if data[parser.pos..].starts_with(b"trailer") {
+                parser.pos += b"trailer".len();
+                break;
+            }
+            let first = match parser.parse_value(0)? {
+                PdfValue::Number(tok) => tok
+                    .parse::<u32>()
+                    .map_err(|_| pdf_invalid("bad xref subsection"))?,
+                _ => return Err(pdf_invalid("bad xref subsection")),
+            };
+            let count = match parser.parse_value(0)? {
+                PdfValue::Number(tok) => tok
+                    .parse::<u32>()
+                    .map_err(|_| pdf_invalid("bad xref subsection"))?,
+                _ => return Err(pdf_invalid("bad xref subsection")),
+            };
+            if count > 10_000_000 {
+                return Err(pdf_invalid("implausible xref subsection size"));
+            }
+            for i in 0..count {
+                let entry_offset = match parser.parse_value(0)? {
+                    PdfValue::Number(tok) => tok.parse::<usize>().unwrap_or(0),
+                    _ => return Err(pdf_invalid("bad xref entry")),
+                };
+                let _gen = parser.parse_value(0)?;
+                let kind = parser.parse_value(0)?;
+                if kind == PdfValue::Keyword("n".to_string()) && entry_offset > 0 {
+                    offsets.entry(first + i).or_insert(entry_offset);
+                }
+            }
+        }
+        let dict = match parser.parse_value(0)? {
+            PdfValue::Dict(entries) => entries,
+            _ => return Err(pdf_invalid("trailer is not a dictionary")),
+        };
+        if depth == 0 {
+            // Follow /Prev only to collect older object offsets;
+            // the newest trailer dict is authoritative. A broken
+            // older section does not block the newest revision.
+            let mut prev = pdf_dict_get(&dict, "Prev").and_then(PdfValue::as_int);
+            let mut hops = 0;
+            while let Some(p) = prev {
+                hops += 1;
+                if hops > 32 || p < 0 {
+                    break;
+                }
+                match pdf_trailer_at(data, p as usize, offsets, depth + 1) {
+                    Ok(older) => {
+                        prev = pdf_dict_get(&older, "Prev").and_then(PdfValue::as_int);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(dict)
+    } else {
+        // Xref stream: an indirect object whose dict is the trailer.
+        let (_num, _gen, dict) = pdf_parse_indirect_at(data, offset)?;
+        match pdf_dict_get(&dict, "Type") {
+            Some(PdfValue::Name(name)) if name == "XRef" => Ok(dict),
+            _ => Err(pdf_invalid(
+                "startxref points at neither xref table nor xref stream",
+            )),
+        }
+    }
+}
+
+/// Parse `n g obj <dict>` at a byte offset.
+fn pdf_parse_indirect_at(
+    data: &[u8],
+    offset: usize,
+) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>)> {
+    let (num, gen, dict, _pos) = pdf_parse_indirect_full(data, offset)?;
+    Ok((num, gen, dict))
+}
+
+/// As [`pdf_parse_indirect_at`], plus the offset just past the
+/// dictionary (where a `stream` keyword would start).
+fn pdf_parse_indirect_full(
+    data: &[u8],
+    offset: usize,
+) -> PropertiesResult<(u32, u32, Vec<(String, PdfValue)>, usize)> {
+    let mut parser = PdfParser::new(data, offset);
+    let num = match parser.parse_value(0)? {
+        PdfValue::Number(tok) => tok
+            .parse::<u32>()
+            .map_err(|_| pdf_invalid("bad object number"))?,
+        _ => return Err(pdf_invalid("expected indirect object")),
+    };
+    let gen = match parser.parse_value(0)? {
+        PdfValue::Number(tok) => tok
+            .parse::<u32>()
+            .map_err(|_| pdf_invalid("bad generation number"))?,
+        _ => return Err(pdf_invalid("expected indirect object")),
+    };
+    parser.skip_ws_comments();
+    if !data[parser.pos..].starts_with(b"obj") {
+        return Err(pdf_invalid("expected indirect object"));
+    }
+    parser.pos += 3;
+    match parser.parse_value(0)? {
+        PdfValue::Dict(entries) => Ok((num, gen, entries, parser.pos)),
+        _ => Err(pdf_invalid("indirect object is not a dictionary")),
+    }
+}
+
+/// Locate the newest plain (uncompressed) definition of an object
+/// dictionary. Trailer-referenced objects (info, catalog) may not
+/// live in object streams, so a plain definition must exist;
+/// classic-xref offsets are tried first, then a header scan
+/// (newest definition last in the file wins).
+fn pdf_find_object_dict(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    num: u32,
+    gen: u32,
+) -> Option<Vec<(String, PdfValue)>> {
+    if let Some(&offset) = trailer.xref_offsets.get(&num) {
+        if let Ok((n, _g, dict)) = pdf_parse_indirect_at(data, offset) {
+            if n == num {
+                return Some(dict);
+            }
+        }
+    }
+    let mut found = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        // Object headers start with a digit after whitespace/BOL.
+        if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
+            if let Ok((n, g, dict)) = pdf_parse_indirect_at(data, i) {
+                if n == num && g == gen {
+                    found = Some(dict);
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Current info dictionary plus its object reference when indirect.
+fn pdf_info_dict(
+    data: &[u8],
+    trailer: &PdfTrailer,
+) -> PropertiesResult<(Vec<(String, PdfValue)>, Option<(u32, u32)>)> {
+    match pdf_dict_get(&trailer.dict, "Info") {
+        None => Ok((Vec::new(), None)),
+        Some(PdfValue::Dict(entries)) => Ok((entries.clone(), None)),
+        Some(value) => {
+            let (num, gen) = value
+                .as_ref()
+                .ok_or_else(|| pdf_invalid("/Info is not a reference or dictionary"))?;
+            let dict = pdf_find_object_dict(data, trailer, num, gen).ok_or_else(|| {
+                PropertiesError::Unsupported(format!(
+                    "PDF info object {num} {gen} is not a plain object (compressed or missing)"
+                ))
+            })?;
+            Ok((dict, Some((num, gen))))
+        }
+    }
+}
+
+fn pdf_field_key(field: TagField) -> Option<&'static str> {
+    match field {
+        TagField::Title => Some("Title"),
+        TagField::Artist => Some("Author"),
+        TagField::Comment => Some("Subject"),
+        TagField::Genre => Some("Keywords"),
+        TagField::Year => Some("CreationDate"),
+        // Album/Track/Composer have no info-dictionary equivalent.
+        TagField::Album | TagField::Track | TagField::Composer => None,
+    }
+}
+
+fn pdf_info_string(dict: &[(String, PdfValue)], key: &str) -> Option<String> {
+    match pdf_dict_get(dict, key) {
+        Some(PdfValue::Str(bytes)) => {
+            let text = pdf_decode_text(bytes).trim().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn read_pdf_tags(data: &[u8]) -> PropertiesResult<TagSet> {
+    let trailer = pdf_parse_trailer(data)?;
+    let (info, _reference) = pdf_info_dict(data, &trailer)?;
+    // XMP fills fields the info dictionary lacks (many producers
+    // write only one of the two); where both exist the info
+    // dictionary wins, matching this module's edit target. A
+    // hostile/unreadable packet never blocks info reading.
+    let xmp = match pdf_xmp_state(data, &trailer) {
+        PdfXmpState::Packet(packet) => packet.fields,
+        _ => PdfXmpFields::default(),
+    };
+    let mut fields = Vec::new();
+    for field in [
+        TagField::Title,
+        TagField::Artist,
+        TagField::Album,
+        TagField::Year,
+        TagField::Track,
+        TagField::Genre,
+        TagField::Composer,
+        TagField::Comment,
+    ] {
+        // Album/Track/Composer have no info-dictionary equivalent:
+        // their only home is the XMP Dynamic Media properties.
+        // Artist/Genre/Year fall back info -> dc/pdf/xmp -> xmpDM
+        // (xmpDM:artist / xmpDM:genre / xmpDM:releaseDate), the
+        // order media tools write them in.
+        let from_xmp = match field {
+            TagField::Title => xmp.title.clone(),
+            TagField::Artist => xmp.creator.clone().or_else(|| xmp.dm_artist.clone()),
+            TagField::Album => xmp.album.clone(),
+            TagField::Comment => xmp.description.clone(),
+            TagField::Genre => xmp.keywords.clone().or_else(|| xmp.dm_genre.clone()),
+            TagField::Year => xmp
+                .create_date
+                .clone()
+                .or_else(|| xmp.dm_release_date.clone()),
+            TagField::Track => xmp.track_number.clone(),
+            TagField::Composer => xmp.composer.clone(),
+        };
+        let from_info = pdf_field_key(field).and_then(|key| pdf_info_string(&info, key));
+        if let Some(value) = from_info.or(from_xmp) {
+            let value = if field == TagField::Year {
+                // D:YYYYMMDDHHmmSS... -> the year the Details tab shows.
+                let digits: String = value
+                    .strip_prefix("D:")
+                    .unwrap_or(&value)
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if digits.len() >= 4 {
+                    digits[..4].to_string()
+                } else {
+                    continue;
+                }
+            } else {
+                value
+            };
+            fields.push((field, value));
+        }
+    }
+    Ok(TagSet {
+        format: TagFormat::Pdf,
+        fields,
+    })
+}
+
+fn pdf_now_date() -> String {
+    let unix = crate::entry::now_unix();
+    let date = format_date_utc(unix).replace('-', "");
+    let secs = unix.rem_euclid(86_400);
+    format!(
+        "D:{date}{:02}{:02}{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Year edit -> /CreationDate value, preserving the existing
+/// month/day/time when the edit names only a year.
+fn pdf_creation_date(value: &str, existing: Option<&str>) -> PropertiesResult<String> {
+    let parts: Vec<&str> = value.split('-').collect();
+    let year: u32 = parts[0]
+        .parse()
+        .map_err(|_| PropertiesError::Invalid(format!("bad year {value:?}")))?;
+    let (mut month, mut day) = (1u32, 1u32);
+    let mut tail = "000000Z".to_string();
+    if let Some(existing) = existing {
+        let digits: String = existing
+            .strip_prefix("D:")
+            .unwrap_or(existing)
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() >= 8 {
+            month = digits[4..6].parse().unwrap_or(1);
+            day = digits[6..8].parse().unwrap_or(1);
+            if digits.len() > 8 {
+                tail = format!("{}Z", &digits[8..digits.len().min(14)]);
+            }
+        }
+    }
+    if parts.len() >= 2 {
+        month = parts[1]
+            .parse()
+            .map_err(|_| PropertiesError::Invalid(format!("bad year {value:?}")))?;
+    }
+    if parts.len() >= 3 {
+        day = parts[2]
+            .parse()
+            .map_err(|_| PropertiesError::Invalid(format!("bad year {value:?}")))?;
+        tail = "000000Z".to_string();
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(PropertiesError::Invalid(format!(
+            "Year date out of range: {value:?}"
+        )));
+    }
+    Ok(format!("D:{year:04}{month:02}{day:02}{tail}"))
+}
+
+fn pdf_refuse_signed(data: &[u8]) -> PropertiesResult<()> {
+    // A signature dictionary carries /ByteRange; appending a
+    // revision would change a signed document under its signature.
+    if pdf_find_last(data, b"/ByteRange").is_some() {
+        return Err(PropertiesError::Unsupported(
+            "signed PDF metadata editing (appended revision would alter a signed document)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// One revised object in an incremental update: a dictionary,
+/// optionally with a stream body (the XMP metadata object).
+struct PdfAppendObject {
+    num: u32,
+    gen: u32,
+    dict: Vec<(String, PdfValue)>,
+    stream: Option<Vec<u8>>,
+}
+
+impl PdfAppendObject {
+    fn dict(num: u32, gen: u32, dict: Vec<(String, PdfValue)>) -> PdfAppendObject {
+        PdfAppendObject {
+            num,
+            gen,
+            dict,
+            stream: None,
+        }
+    }
+}
+
+/// Append one incremental update: the given revised objects, a
+/// classic xref section, and a trailer chained to the previous
+/// revision. `info_ref` / `root` are the trailer values to carry.
+fn pdf_append_update(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    objects: &[PdfAppendObject],
+    info_ref: (u32, u32),
+    root: PdfValue,
+    size: u32,
+) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let mut entries: Vec<(u32, u32, usize)> = Vec::new();
+    for object in objects {
+        entries.push((object.num, object.gen, out.len()));
+        out.extend_from_slice(format!("{} {} obj\n", object.num, object.gen).as_bytes());
+        pdf_write_value(&mut out, &PdfValue::Dict(object.dict.clone()));
+        if let Some(stream) = &object.stream {
+            out.extend_from_slice(b"\nstream\n");
+            out.extend_from_slice(stream);
+            out.extend_from_slice(b"\nendstream");
+        }
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    entries.sort_by_key(|(num, _, _)| *num);
+    let xref_offset = out.len();
+    out.extend_from_slice(b"xref\n");
+    // Group contiguous object numbers into subsections.
+    let mut i = 0;
+    while i < entries.len() {
+        let start = entries[i].0;
+        let mut j = i;
+        while j + 1 < entries.len() && entries[j + 1].0 == entries[j].0 + 1 {
+            j += 1;
+        }
+        out.extend_from_slice(format!("{start} {}\n", j - i + 1).as_bytes());
+        for (_num, gen, offset) in &entries[i..=j] {
+            out.extend_from_slice(format!("{offset:010} {gen:05} n\r\n").as_bytes());
+        }
+        i = j + 1;
+    }
+    let mut trailer_dict: Vec<(String, PdfValue)> = vec![
+        ("Size".to_string(), PdfValue::Number(size.to_string())),
+        ("Root".to_string(), root),
+        ("Info".to_string(), PdfValue::Ref(info_ref.0, info_ref.1)),
+        (
+            "Prev".to_string(),
+            PdfValue::Number(trailer.startxref.to_string()),
+        ),
+    ];
+    if let Some(id) = pdf_dict_get(&trailer.dict, "ID") {
+        trailer_dict.push(("ID".to_string(), id.clone()));
+    }
+    out.extend_from_slice(b"trailer\n");
+    pdf_write_value(&mut out, &PdfValue::Dict(trailer_dict));
+    out.extend_from_slice(format!("\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// Choose the (num, gen) for the revised info object and the new
+/// trailer /Size: reuse the existing object with gen+1, else
+/// allocate at /Size (skipping numbers already defined).
+fn pdf_info_target(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    existing: Option<(u32, u32)>,
+) -> (u32, u32, u32) {
+    let size = pdf_dict_get(&trailer.dict, "Size")
+        .and_then(PdfValue::as_int)
+        .filter(|s| *s > 0)
+        .unwrap_or(1) as u32;
+    match existing {
+        Some((num, gen)) if gen < 65_535 => (num, gen + 1, size.max(num + 1)),
+        _ => {
+            let mut num = size.max(1);
+            while pdf_find_object_dict(data, trailer, num, 0).is_some() {
+                num += 1;
+            }
+            (num, 0, num + 1)
+        }
+    }
+}
+
+// --- PDF XMP metadata packet ---------------------------------------------
+//
+// The catalog /Metadata stream carries the same five fields as the
+// info dictionary in XMP form (dc:title / dc:creator /
+// dc:description / pdf:Keywords / xmp:CreateDate), plus the three
+// Details fields with no info equivalent in XMP Dynamic Media form
+// (xmpDM:album / xmpDM:trackNumber / xmpDM:composer) and the
+// xmpDM:artist / xmpDM:genre / xmpDM:releaseDate fallbacks media
+// tools write. Readers that
+// prefer XMP would otherwise keep showing pre-edit values, and
+// XMP-only documents would read as untagged. Reading fills info
+// gaps from XMP; editing rewrites the managed properties to match
+// the revised info dictionary in the same incremental update,
+// preserving unknown RDF properties verbatim. A packet that is not
+// RDF at all is replaced with a fresh valid packet; a metadata
+// stream we cannot decode (unknown filter, predictor parameters)
+// refuses the edit rather than leaving stale XMP behind. Packets
+// are size-capped both compressed and inflated.
+
+const PDF_XMP_MAX_BYTES: usize = 4 * 1024 * 1024;
+const XMP_NS_DC: &str = "http://purl.org/dc/elements/1.1/";
+const XMP_NS_PDF: &str = "http://ns.adobe.com/pdf/1.3/";
+const XMP_NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
+const XMP_NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const XMP_NS_DM: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PdfXmpFields {
+    title: Option<String>,
+    creator: Option<String>,
+    description: Option<String>,
+    keywords: Option<String>,
+    /// ISO 8601 as written in the packet.
+    create_date: Option<String>,
+    album: Option<String>,
+    /// Normalized decimal integer (xmpDM:trackNumber has no total,
+    /// unlike ID3 TRCK's N/M).
+    track_number: Option<String>,
+    composer: Option<String>,
+    dm_artist: Option<String>,
+    dm_genre: Option<String>,
+    /// ISO 8601 as written in the packet.
+    dm_release_date: Option<String>,
+}
+
+impl PdfXmpFields {
+    fn any(&self) -> bool {
+        self.title.is_some()
+            || self.creator.is_some()
+            || self.description.is_some()
+            || self.keywords.is_some()
+            || self.create_date.is_some()
+            || self.album.is_some()
+            || self.track_number.is_some()
+            || self.composer.is_some()
+            || self.dm_artist.is_some()
+            || self.dm_genre.is_some()
+            || self.dm_release_date.is_some()
+    }
+}
+
+struct PdfXmpPacket {
+    reference: (u32, u32),
+    /// Existing metadata-stream dictionary (unknown keys preserved
+    /// on rewrite, /Length and /Filter replaced).
+    dict: Vec<(String, PdfValue)>,
+    text: String,
+    fields: PdfXmpFields,
+}
+
+enum PdfXmpState {
+    Absent,
+    Packet(Box<PdfXmpPacket>),
+    /// /Metadata exists but its stream cannot be decoded here.
+    Unreadable(String),
+}
+
+/// Catalog dictionary plus its reference, when /Root is a plain
+/// indirect object.
+fn pdf_catalog(data: &[u8], trailer: &PdfTrailer) -> Option<((u32, u32), Vec<(String, PdfValue)>)> {
+    let (num, gen) = pdf_dict_get(&trailer.dict, "Root")?.as_ref()?;
+    let dict = pdf_find_object_dict(data, trailer, num, gen)?;
+    Some(((num, gen), dict))
+}
+
+/// Newest plain definition of an object with its stream body
+/// decoded (no filter, or FlateDecode via core inflate, capped).
+fn pdf_object_stream(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    num: u32,
+    gen: u32,
+) -> Result<(Vec<(String, PdfValue)>, Vec<u8>), String> {
+    let mut offsets: Vec<usize> = Vec::new();
+    if let Some(&offset) = trailer.xref_offsets.get(&num) {
+        offsets.push(offset);
+    }
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i].is_ascii_digit() && (i == 0 || data[i - 1].is_ascii_whitespace()) {
+            if let Ok((n, g, _, _)) = pdf_parse_indirect_full(data, i) {
+                if n == num && g == gen && !offsets.contains(&i) {
+                    offsets.push(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    // Newest definition last in the file wins; xref offset first
+    // only when it is also the newest, so try by descending offset.
+    offsets.sort_unstable_by(|a, b| b.cmp(a));
+    let mut last_err = "metadata object is not a plain object".to_string();
+    for offset in offsets {
+        match pdf_stream_at(data, offset, num, gen) {
+            Ok(found) => return Ok(found),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn pdf_stream_at(
+    data: &[u8],
+    offset: usize,
+    num: u32,
+    gen: u32,
+) -> Result<(Vec<(String, PdfValue)>, Vec<u8>), String> {
+    let (n, g, dict, mut pos) =
+        pdf_parse_indirect_full(data, offset).map_err(|_| "unparseable object".to_string())?;
+    if n != num || g != gen {
+        return Err("object number mismatch".to_string());
+    }
+    while pos < data.len() && data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if !data[pos..].starts_with(b"stream") {
+        return Err("metadata object has no stream".to_string());
+    }
+    pos += b"stream".len();
+    // Stream data starts after CRLF or a single LF.
+    if data[pos..].starts_with(b"\r\n") {
+        pos += 2;
+    } else if data.get(pos) == Some(&b'\n') {
+        pos += 1;
+    } else {
+        return Err("malformed stream keyword".to_string());
+    }
+    let raw: &[u8] = match pdf_dict_get(&dict, "Length").and_then(PdfValue::as_int) {
+        Some(len) if len >= 0 => {
+            let len = len as usize;
+            if len > PDF_XMP_MAX_BYTES {
+                return Err("metadata stream too large".to_string());
+            }
+            data.get(pos..pos + len)
+                .ok_or_else(|| "metadata stream truncated".to_string())?
+        }
+        _ => {
+            let end = data[pos..]
+                .windows(b"endstream".len())
+                .position(|w| w == b"endstream")
+                .ok_or_else(|| "metadata stream has no endstream".to_string())?;
+            let mut slice = &data[pos..pos + end];
+            while matches!(slice.last(), Some(b'\n' | b'\r')) {
+                slice = &slice[..slice.len() - 1];
+            }
+            if slice.len() > PDF_XMP_MAX_BYTES {
+                return Err("metadata stream too large".to_string());
+            }
+            slice
+        }
+    };
+    if pdf_dict_get(&dict, "DecodeParms").is_some() || pdf_dict_get(&dict, "DP").is_some() {
+        return Err("metadata stream uses decode parameters".to_string());
+    }
+    let flate = match pdf_dict_get(&dict, "Filter") {
+        None => false,
+        Some(PdfValue::Name(name)) if name == "FlateDecode" || name == "Fl" => true,
+        Some(PdfValue::Array(items)) if items.len() == 1 => match &items[0] {
+            PdfValue::Name(name) if name == "FlateDecode" || name == "Fl" => true,
+            _ => return Err("metadata stream filter is not FlateDecode".to_string()),
+        },
+        _ => return Err("metadata stream filter is not FlateDecode".to_string()),
+    };
+    let decoded = if flate {
+        // FlateDecode is zlib-wrapped DEFLATE; core inflate is raw,
+        // so unwrap and verify the Adler-32 trailer. A bare raw
+        // stream (seen from some producers) is tried as-is.
+        let zlib = raw.len() >= 6
+            && raw[0] & 0x0F == 8
+            && ((raw[0] as u32) << 8 | raw[1] as u32) % 31 == 0
+            && raw[1] & 0x20 == 0;
+        if zlib {
+            let out =
+                crate::archive::inflate_capped(&raw[2..raw.len() - 4], PDF_XMP_MAX_BYTES as u64)
+                    .map_err(|_| "metadata stream does not inflate".to_string())?;
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in &out {
+                a = (a + byte as u32) % 65_521;
+                b = (b + a) % 65_521;
+            }
+            let expected = u32::from_be_bytes([
+                raw[raw.len() - 4],
+                raw[raw.len() - 3],
+                raw[raw.len() - 2],
+                raw[raw.len() - 1],
+            ]);
+            if (b << 16 | a) != expected {
+                return Err("metadata stream Adler-32 mismatch".to_string());
+            }
+            out
+        } else {
+            crate::archive::inflate_capped(raw, PDF_XMP_MAX_BYTES as u64)
+                .map_err(|_| "metadata stream does not inflate".to_string())?
+        }
+    } else {
+        raw.to_vec()
+    };
+    Ok((dict, decoded))
+}
+
+fn pdf_xmp_state(data: &[u8], trailer: &PdfTrailer) -> PdfXmpState {
+    let Some((_, catalog)) = pdf_catalog(data, trailer) else {
+        return PdfXmpState::Absent;
+    };
+    let Some(metadata) = pdf_dict_get(&catalog, "Metadata") else {
+        return PdfXmpState::Absent;
+    };
+    let Some(reference) = metadata.as_ref() else {
+        return PdfXmpState::Unreadable("/Metadata is not an indirect stream".to_string());
+    };
+    match pdf_object_stream(data, trailer, reference.0, reference.1) {
+        Ok((dict, bytes)) => {
+            let text = String::from_utf8_lossy(&bytes)
+                .trim_start_matches('\u{FEFF}')
+                .to_string();
+            let fields = xmp_parse_fields(&text);
+            PdfXmpState::Packet(Box::new(PdfXmpPacket {
+                reference,
+                dict,
+                text,
+                fields,
+            }))
+        }
+        Err(e) => PdfXmpState::Unreadable(e),
+    }
+}
+
+// Minimal bounded XML scanning for XMP packets: tags with quoted
+// attributes, comments/CDATA/processing instructions skipped. This
+// is deliberately not a general XML parser; it only needs to find
+// and excise the managed properties while leaving every other byte
+// of the packet untouched.
+
+struct XmlTag {
+    start: usize,
+    /// Offset just past `>`.
+    end: usize,
+    name: String,
+    closing: bool,
+    self_closing: bool,
+    /// (qname, raw value, span incl. preceding whitespace)
+    attrs: Vec<(String, String, usize, usize)>,
+}
+
+fn xmp_scan_tags(text: &str) -> Vec<XmlTag> {
+    let bytes = text.as_bytes();
+    let mut tags = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && tags.len() < 65_536 {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        if rest.starts_with("<!--") {
+            i += rest.find("-->").map(|e| e + 3).unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            i += rest.find("]]>").map(|e| e + 3).unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with("<?") {
+            i += rest.find("?>").map(|e| e + 2).unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with("<!") {
+            i += rest.find('>').map(|e| e + 1).unwrap_or(rest.len());
+            continue;
+        }
+        // Find the closing '>' respecting quoted attribute values.
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            match (quote, bytes[j]) {
+                (Some(q), b) if b == q => quote = None,
+                (None, q @ (b'"' | b'\'')) => quote = Some(q),
+                (None, b'>') => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let inner = &text[i + 1..j];
+        let (closing, inner) = match inner.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, inner),
+        };
+        let self_closing = !closing && inner.trim_end().ends_with('/');
+        let name_end = inner
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(inner.len());
+        let name = inner[..name_end].to_string();
+        if name.is_empty() {
+            i = j + 1;
+            continue;
+        }
+        let mut attrs = Vec::new();
+        if !closing {
+            let attr_base = i + 1 + usize::from(closing) + name_end;
+            let attr_text = &inner[name_end..];
+            let ab = attr_text.as_bytes();
+            let mut k = 0usize;
+            while k < ab.len() {
+                let ws_start = k;
+                while k < ab.len() && ab[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k >= ab.len() || ab[k] == b'/' {
+                    break;
+                }
+                let name_start = k;
+                while k < ab.len() && !ab[k].is_ascii_whitespace() && ab[k] != b'=' && ab[k] != b'/'
+                {
+                    k += 1;
+                }
+                let attr_name = &attr_text[name_start..k];
+                while k < ab.len() && ab[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let mut value = String::new();
+                if k < ab.len() && ab[k] == b'=' {
+                    k += 1;
+                    while k < ab.len() && ab[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < ab.len() && (ab[k] == b'"' || ab[k] == b'\'') {
+                        let q = ab[k];
+                        k += 1;
+                        let value_start = k;
+                        while k < ab.len() && ab[k] != q {
+                            k += 1;
+                        }
+                        value = attr_text[value_start..k].to_string();
+                        k = (k + 1).min(ab.len());
+                    }
+                }
+                if !attr_name.is_empty() {
+                    attrs.push((
+                        attr_name.to_string(),
+                        value,
+                        attr_base + ws_start,
+                        attr_base + k,
+                    ));
+                }
+            }
+        }
+        tags.push(XmlTag {
+            start: i,
+            end: j + 1,
+            name,
+            closing,
+            self_closing,
+            attrs,
+        });
+        i = j + 1;
+    }
+    tags
+}
+
+/// xmlns prefix -> namespace URI declarations anywhere in the packet.
+fn xmp_namespaces(tags: &[XmlTag]) -> Vec<(String, String)> {
+    let mut map: Vec<(String, String)> = Vec::new();
+    for tag in tags {
+        for (name, value, _, _) in &tag.attrs {
+            if let Some(prefix) = name.strip_prefix("xmlns:") {
+                if !map.iter().any(|(p, _)| p == prefix) {
+                    map.push((prefix.to_string(), value.clone()));
+                }
+            }
+        }
+    }
+    map
+}
+
+/// True when `qname` names `local` in namespace `uri` (conventional
+/// prefix accepted when the packet never declares it).
+fn xmp_qname_is(
+    qname: &str,
+    namespaces: &[(String, String)],
+    conventional: &str,
+    uri: &str,
+    local: &str,
+) -> bool {
+    let Some((prefix, name)) = qname.split_once(':') else {
+        return false;
+    };
+    if name != local {
+        return false;
+    }
+    match namespaces.iter().find(|(p, _)| p == prefix) {
+        Some((_, declared)) => declared == uri,
+        None => prefix == conventional,
+    }
+}
+
+/// Managed properties: (conventional prefix, namespace, local name).
+/// ModifyDate/MetadataDate are removal-only (restamped on write).
+const XMP_MANAGED: [(&str, &str, &str); 13] = [
+    ("dc", XMP_NS_DC, "title"),
+    ("dc", XMP_NS_DC, "creator"),
+    ("dc", XMP_NS_DC, "description"),
+    ("pdf", XMP_NS_PDF, "Keywords"),
+    ("xmp", XMP_NS_XMP, "CreateDate"),
+    ("xmpDM", XMP_NS_DM, "album"),
+    ("xmpDM", XMP_NS_DM, "trackNumber"),
+    ("xmpDM", XMP_NS_DM, "composer"),
+    ("xmpDM", XMP_NS_DM, "artist"),
+    ("xmpDM", XMP_NS_DM, "genre"),
+    ("xmpDM", XMP_NS_DM, "releaseDate"),
+    ("xmp", XMP_NS_XMP, "ModifyDate"),
+    ("xmp", XMP_NS_XMP, "MetadataDate"),
+];
+/// Value-bearing managed properties (all but the removal-only
+/// ModifyDate/MetadataDate stamps).
+const XMP_VALUE_FIELDS: usize = 11;
+
+fn xmp_is_managed(qname: &str, namespaces: &[(String, String)]) -> bool {
+    XMP_MANAGED
+        .iter()
+        .any(|(prefix, uri, local)| xmp_qname_is(qname, namespaces, prefix, uri, local))
+}
+
+fn xmp_decode_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let Some(semi) = tail.find(';').filter(|e| *e <= 12) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => out.push(c),
+            None => out.push_str(&tail[..=semi]),
+        }
+        rest = &tail[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Text content of an XML fragment: CDATA verbatim, tags dropped,
+/// entities decoded.
+fn xmp_inner_text(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut rest = fragment;
+    loop {
+        if let Some(at) = rest.find("<![CDATA[") {
+            out.push_str(&xmp_strip_tags(&rest[..at]));
+            let tail = &rest[at + 9..];
+            match tail.find("]]>") {
+                Some(end) => {
+                    out.push_str(&tail[..end]);
+                    rest = &tail[end + 3..];
+                }
+                None => {
+                    out.push_str(tail);
+                    break;
+                }
+            }
+        } else {
+            out.push_str(&xmp_strip_tags(rest));
+            break;
+        }
+    }
+    xmp_decode_entities(&out)
+}
+
+fn xmp_strip_tags(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut rest = fragment;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        match rest[at..].find('>') {
+            Some(end) => rest = &rest[at + end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn xmp_clean_value(raw: String) -> Option<String> {
+    let value = raw.trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.chars().take(MAX_TAG_VALUE_CHARS).collect())
+    }
+}
+
+/// Value of one managed element's inner XML: rdf:Alt/Seq/Bag items
+/// (x-default preferred, creator items joined), else plain text.
+fn xmp_element_value(inner: &str, join_items: bool) -> Option<String> {
+    let tags = xmp_scan_tags(inner);
+    let namespaces = xmp_namespaces(&tags);
+    let mut items: Vec<(Option<String>, String)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < tags.len() {
+        let tag = &tags[idx];
+        if !tag.closing
+            && !tag.self_closing
+            && xmp_qname_is(&tag.name, &namespaces, "rdf", XMP_NS_RDF, "li")
+        {
+            let lang = tag
+                .attrs
+                .iter()
+                .find(|(name, _, _, _)| name == "xml:lang")
+                .map(|(_, value, _, _)| value.clone());
+            let mut depth = 1usize;
+            let mut close_start = inner.len();
+            let mut j = idx + 1;
+            while j < tags.len() {
+                if tags[j].name == tag.name {
+                    if tags[j].closing {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_start = tags[j].start;
+                            break;
+                        }
+                    } else if !tags[j].self_closing {
+                        depth += 1;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(value) = xmp_clean_value(xmp_inner_text(&inner[tag.end..close_start])) {
+                items.push((lang, value));
+            }
+            idx = j;
+        }
+        idx += 1;
+    }
+    if items.is_empty() {
+        return xmp_clean_value(xmp_inner_text(inner));
+    }
+    if join_items {
+        return xmp_clean_value(
+            items
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if let Some((_, value)) = items
+        .iter()
+        .find(|(lang, _)| lang.as_deref() == Some("x-default"))
+    {
+        return Some(value.clone());
+    }
+    items.into_iter().next().map(|(_, value)| value)
+}
+
+/// xmpDM:trackNumber is a bare integer: normalize leading zeros,
+/// reject anything else (signs, N/M totals, overflow) as absent
+/// rather than guessing a track the packet does not state.
+fn xmp_clean_track(value: Option<String>) -> Option<String> {
+    let value = value?;
+    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok().map(|n| n.to_string())
+}
+
+fn xmp_parse_fields(text: &str) -> PdfXmpFields {
+    let tags = xmp_scan_tags(text);
+    let namespaces = xmp_namespaces(&tags);
+    let mut fields = PdfXmpFields::default();
+    fn slot<'a>(fields: &'a mut PdfXmpFields, local: &str) -> &'a mut Option<String> {
+        match local {
+            "title" => &mut fields.title,
+            "creator" => &mut fields.creator,
+            "description" => &mut fields.description,
+            "Keywords" => &mut fields.keywords,
+            "album" => &mut fields.album,
+            "trackNumber" => &mut fields.track_number,
+            "composer" => &mut fields.composer,
+            "artist" => &mut fields.dm_artist,
+            "genre" => &mut fields.dm_genre,
+            "releaseDate" => &mut fields.dm_release_date,
+            _ => &mut fields.create_date,
+        }
+    }
+    fn clean(local: &str, value: Option<String>) -> Option<String> {
+        if local == "trackNumber" {
+            xmp_clean_track(value)
+        } else {
+            value
+        }
+    }
+    for (idx, tag) in tags.iter().enumerate() {
+        // Attribute forms on rdf:Description and friends.
+        for (name, value, _, _) in &tag.attrs {
+            for (prefix, uri, local) in XMP_MANAGED[..XMP_VALUE_FIELDS].iter() {
+                if xmp_qname_is(name, &namespaces, prefix, uri, local) {
+                    let target = slot(&mut fields, local);
+                    if target.is_none() {
+                        *target = clean(local, xmp_clean_value(xmp_decode_entities(value)));
+                    }
+                }
+            }
+        }
+        if tag.closing || tag.self_closing {
+            continue;
+        }
+        for (prefix, uri, local) in XMP_MANAGED[..XMP_VALUE_FIELDS].iter() {
+            if !xmp_qname_is(&tag.name, &namespaces, prefix, uri, local) {
+                continue;
+            }
+            let mut depth = 1usize;
+            let mut close_start = text.len();
+            for later in &tags[idx + 1..] {
+                if later.name == tag.name {
+                    if later.closing {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_start = later.start;
+                            break;
+                        }
+                    } else if !later.self_closing {
+                        depth += 1;
+                    }
+                }
+            }
+            let target = slot(&mut fields, local);
+            if target.is_none() {
+                *target = clean(
+                    local,
+                    xmp_element_value(
+                        &text[tag.end..close_start],
+                        matches!(*local, "creator" | "composer"),
+                    ),
+                );
+            }
+        }
+    }
+    fields
+}
+
+fn xmp_escape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn xmp_now_iso() -> String {
+    let unix = crate::entry::now_unix();
+    let secs = unix.rem_euclid(86_400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        format_date_utc(unix),
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// PDF date `D:YYYYMMDDHHmmSS+HH'mm'` -> ISO 8601, preserving the
+/// precision the info dictionary actually carries.
+fn pdf_date_to_iso(value: &str) -> Option<String> {
+    let body = value.strip_prefix("D:").unwrap_or(value);
+    let digits: String = body.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    let mut out = digits[..4].to_string();
+    if digits.len() >= 6 {
+        out.push_str(&format!("-{}", &digits[4..6]));
+    }
+    if digits.len() >= 8 {
+        out.push_str(&format!("-{}", &digits[6..8]));
+    }
+    if digits.len() >= 10 {
+        out.push_str(&format!("T{}", &digits[8..10]));
+    }
+    if digits.len() >= 12 {
+        out.push_str(&format!(":{}", &digits[10..12]));
+    }
+    if digits.len() >= 14 {
+        out.push_str(&format!(":{}", &digits[12..14]));
+    }
+    let tail = &body[digits.len()..];
+    if tail.starts_with('Z') {
+        out.push('Z');
+    } else if (tail.starts_with('+') || tail.starts_with('-')) && tail.len() >= 3 {
+        let sign = &tail[..1];
+        let hh = &tail[1..3];
+        let mm: String = tail[3..]
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(2)
+            .collect();
+        out.push_str(&format!("{sign}{hh}:{:0<2}", mm));
+    }
+    Some(out)
+}
+
+fn xmp_description(fields: &PdfXmpFields) -> String {
+    let mut out = String::from(
+        "<rdf:Description rdf:about=\"\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" \
+         xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+         xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\">",
+    );
+    if let Some(title) = &fields.title {
+        out.push_str(&format!(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>",
+            xmp_escape_text(title)
+        ));
+    }
+    if let Some(creator) = &fields.creator {
+        out.push_str(&format!(
+            "<dc:creator><rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq></dc:creator>",
+            xmp_escape_text(creator)
+        ));
+    }
+    if let Some(description) = &fields.description {
+        out.push_str(&format!(
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:description>",
+            xmp_escape_text(description)
+        ));
+    }
+    if let Some(keywords) = &fields.keywords {
+        out.push_str(&format!(
+            "<pdf:Keywords>{}</pdf:Keywords>",
+            xmp_escape_text(keywords)
+        ));
+    }
+    if let Some(create_date) = &fields.create_date {
+        out.push_str(&format!(
+            "<xmp:CreateDate>{}</xmp:CreateDate>",
+            xmp_escape_text(create_date)
+        ));
+    }
+    if let Some(album) = &fields.album {
+        out.push_str(&format!(
+            "<xmpDM:album>{}</xmpDM:album>",
+            xmp_escape_text(album)
+        ));
+    }
+    if let Some(track) = &fields.track_number {
+        out.push_str(&format!(
+            "<xmpDM:trackNumber>{}</xmpDM:trackNumber>",
+            xmp_escape_text(track)
+        ));
+    }
+    if let Some(composer) = &fields.composer {
+        out.push_str(&format!(
+            "<xmpDM:composer>{}</xmpDM:composer>",
+            xmp_escape_text(composer)
+        ));
+    }
+    if let Some(artist) = &fields.dm_artist {
+        out.push_str(&format!(
+            "<xmpDM:artist>{}</xmpDM:artist>",
+            xmp_escape_text(artist)
+        ));
+    }
+    if let Some(genre) = &fields.dm_genre {
+        out.push_str(&format!(
+            "<xmpDM:genre>{}</xmpDM:genre>",
+            xmp_escape_text(genre)
+        ));
+    }
+    if let Some(release_date) = &fields.dm_release_date {
+        out.push_str(&format!(
+            "<xmpDM:releaseDate>{}</xmpDM:releaseDate>",
+            xmp_escape_text(release_date)
+        ));
+    }
+    let now = xmp_now_iso();
+    out.push_str(&format!(
+        "<xmp:ModifyDate>{now}</xmp:ModifyDate><xmp:MetadataDate>{now}</xmp:MetadataDate>"
+    ));
+    out.push_str("</rdf:Description>");
+    out
+}
+
+fn xmp_fresh_packet(fields: &PdfXmpFields) -> String {
+    format!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{}</rdf:RDF>\
+         </x:xmpmeta>\n<?xpacket end=\"w\"?>",
+        xmp_description(fields)
+    )
+}
+
+/// Rewrite a packet's managed properties to `fields`, preserving
+/// every other byte. Non-RDF packets become a fresh valid packet.
+fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields) -> String {
+    let tags = xmp_scan_tags(text);
+    let namespaces = xmp_namespaces(&tags);
+    let rdf_qname = tags
+        .iter()
+        .find(|tag| !tag.closing && xmp_qname_is(&tag.name, &namespaces, "rdf", XMP_NS_RDF, "RDF"))
+        .map(|tag| tag.name.clone());
+    let Some(rdf_qname) = rdf_qname else {
+        return xmp_fresh_packet(fields);
+    };
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    for (idx, tag) in tags.iter().enumerate() {
+        for (name, _, span_start, span_end) in &tag.attrs {
+            if xmp_is_managed(name, &namespaces) {
+                removals.push((*span_start, *span_end));
+            }
+        }
+        if tag.closing || !xmp_is_managed(&tag.name, &namespaces) {
+            continue;
+        }
+        if tag.self_closing {
+            removals.push((tag.start, tag.end));
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut span_end = tag.end;
+        for later in &tags[idx + 1..] {
+            if later.name == tag.name {
+                if later.closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        span_end = later.end;
+                        break;
+                    }
+                } else if !later.self_closing {
+                    depth += 1;
+                }
+            }
+        }
+        removals.push((tag.start, span_end));
+    }
+    removals.sort_unstable();
+    let mut cleaned = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in removals {
+        if start < cursor {
+            continue;
+        }
+        cleaned.push_str(&text[cursor..start]);
+        cursor = end;
+    }
+    cleaned.push_str(&text[cursor..]);
+    let closing = format!("</{rdf_qname}>");
+    match cleaned.rfind(&closing) {
+        Some(at) => {
+            cleaned.insert_str(at, &xmp_description(fields));
+            cleaned
+        }
+        None => xmp_fresh_packet(fields),
+    }
+}
+
+/// Desired XMP state after an edit: edited fields follow the
+/// revised info dictionary exactly (removals included); unedited
+/// fields keep the info value, falling back to the existing XMP
+/// value so an unrelated edit never drops XMP-only metadata.
+fn pdf_xmp_desired(
+    revised: &[(String, PdfValue)],
+    existing: &PdfXmpFields,
+    edits: &[TagEdit],
+) -> PdfXmpFields {
+    let edited = |field: TagField| edits.iter().any(|edit| edit.field == field);
+    let pick = |field: TagField, key: &str, current: &Option<String>| -> Option<String> {
+        if edited(field) {
+            pdf_info_string(revised, key)
+        } else {
+            pdf_info_string(revised, key).or_else(|| current.clone())
+        }
+    };
+    // Album/Track/Composer live only in XMP: an edit sets/removes
+    // them there, an unrelated edit preserves them verbatim.
+    let pick_dm = |field: TagField, current: &Option<String>| -> Option<String> {
+        match edits.iter().find(|edit| edit.field == field) {
+            Some(edit) => edit.value.clone(),
+            None => current.clone(),
+        }
+    };
+    // xmpDM artist/genre/releaseDate mirror their canonical field
+    // when the packet already carries them (so no stale copy
+    // resurrects) or when that field is the one being edited;
+    // otherwise they are not invented.
+    let mirror =
+        |field: TagField, current: &Option<String>, canonical: &Option<String>| -> Option<String> {
+            if edited(field) {
+                canonical.clone()
+            } else if current.is_some() {
+                canonical.clone().or_else(|| current.clone())
+            } else {
+                None
+            }
+        };
+    let create_date = if edited(TagField::Year) {
+        pdf_info_string(revised, "CreationDate").and_then(|value| pdf_date_to_iso(&value))
+    } else {
+        pdf_info_string(revised, "CreationDate")
+            .and_then(|value| pdf_date_to_iso(&value))
+            .or_else(|| existing.create_date.clone())
+    };
+    let creator = pick(TagField::Artist, "Author", &existing.creator);
+    let keywords = pick(TagField::Genre, "Keywords", &existing.keywords);
+    PdfXmpFields {
+        title: pick(TagField::Title, "Title", &existing.title),
+        dm_artist: mirror(TagField::Artist, &existing.dm_artist, &creator),
+        creator,
+        description: pick(TagField::Comment, "Subject", &existing.description),
+        dm_genre: mirror(TagField::Genre, &existing.dm_genre, &keywords),
+        keywords,
+        dm_release_date: mirror(TagField::Year, &existing.dm_release_date, &create_date),
+        create_date,
+        album: pick_dm(TagField::Album, &existing.album),
+        track_number: pick_dm(TagField::Track, &existing.track_number)
+            .and_then(|value| xmp_clean_track(Some(value))),
+        composer: pick_dm(TagField::Composer, &existing.composer),
+    }
+}
+
+/// Allocate a fresh object number at/after /Size, skipping defined
+/// objects and numbers already claimed by this update.
+fn pdf_allocate_object(data: &[u8], trailer: &PdfTrailer, taken: &[u32]) -> u32 {
+    let size = pdf_dict_get(&trailer.dict, "Size")
+        .and_then(PdfValue::as_int)
+        .filter(|s| *s > 0)
+        .unwrap_or(1) as u32;
+    let mut num = size.max(1);
+    while taken.contains(&num) || pdf_find_object_dict(data, trailer, num, 0).is_some() {
+        num += 1;
+    }
+    num
+}
+
+/// Objects revising the catalog + metadata stream so the packet
+/// reads as `fields`. Returns (objects, new /Root value).
+fn pdf_xmp_sync_objects(
+    data: &[u8],
+    trailer: &PdfTrailer,
+    state: &PdfXmpState,
+    fields: &PdfXmpFields,
+    taken: &[u32],
+) -> Option<(Vec<PdfAppendObject>, PdfValue)> {
+    let ((root_num, root_gen), catalog) = pdf_catalog(data, trailer)?;
+    let (packet_text, metadata_ref, mut metadata_dict) = match state {
+        PdfXmpState::Packet(packet) => (
+            xmp_rewrite_packet(&packet.text, fields),
+            if packet.reference.1 < 65_535 {
+                (packet.reference.0, packet.reference.1 + 1)
+            } else {
+                packet.reference
+            },
+            packet.dict.clone(),
+        ),
+        PdfXmpState::Absent => (
+            xmp_fresh_packet(fields),
+            (pdf_allocate_object(data, trailer, taken), 0),
+            Vec::new(),
+        ),
+        PdfXmpState::Unreadable(_) => return None,
+    };
+    metadata_dict
+        .retain(|(key, _)| !matches!(key.as_str(), "Length" | "Filter" | "DecodeParms" | "DP"));
+    if pdf_dict_get(&metadata_dict, "Type").is_none() {
+        metadata_dict.push(("Type".to_string(), PdfValue::Name("Metadata".to_string())));
+    }
+    if pdf_dict_get(&metadata_dict, "Subtype").is_none() {
+        metadata_dict.push(("Subtype".to_string(), PdfValue::Name("XML".to_string())));
+    }
+    metadata_dict.push((
+        "Length".to_string(),
+        PdfValue::Number(packet_text.len().to_string()),
+    ));
+    let mut cleaned_catalog: Vec<(String, PdfValue)> = catalog
+        .into_iter()
+        .filter(|(key, _)| key != "Metadata")
+        .collect();
+    cleaned_catalog.push((
+        "Metadata".to_string(),
+        PdfValue::Ref(metadata_ref.0, metadata_ref.1),
+    ));
+    let new_root_gen = if root_gen < 65_535 {
+        root_gen + 1
+    } else {
+        root_gen
+    };
+    Some((
+        vec![
+            PdfAppendObject {
+                num: metadata_ref.0,
+                gen: metadata_ref.1,
+                dict: metadata_dict,
+                stream: Some(packet_text.into_bytes()),
+            },
+            PdfAppendObject::dict(root_num, new_root_gen, cleaned_catalog),
+        ],
+        PdfValue::Ref(root_num, new_root_gen),
+    ))
+}
+
+fn edit_pdf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
+    // Album/Track/Composer have no info-dictionary equivalent and
+    // are stored in XMP Dynamic Media; Track there is a bare
+    // integer, so an N/M total is refused rather than truncated.
+    let mut edits: Vec<TagEdit> = edits.to_vec();
+    for edit in &mut edits {
+        if edit.field == TagField::Track {
+            if let Some(value) = &edit.value {
+                if value.contains('/') {
+                    return Err(PropertiesError::Unsupported(format!(
+                        "PDF Track total in {value:?} (xmpDM:trackNumber is a single integer with no total)"
+                    )));
+                }
+                edit.value = Some(xmp_clean_track(Some(value.clone())).ok_or_else(|| {
+                    PropertiesError::Invalid(format!("Track must be a number, got {value:?}"))
+                })?);
+            }
+        }
+    }
+    let edits = &edits[..];
+    pdf_refuse_signed(data)?;
+    let trailer = pdf_parse_trailer(data)?;
+    // Setting an XMP-only field needs a catalog to hang /Metadata
+    // off; without one the edit would silently vanish.
+    if edits
+        .iter()
+        .any(|edit| pdf_field_key(edit.field).is_none() && edit.value.is_some())
+        && pdf_catalog(data, &trailer).is_none()
+    {
+        return Err(PropertiesError::Unsupported(
+            "PDF Album/Track/Composer editing (catalog is not a plain object, nowhere to store XMP)"
+                .to_string(),
+        ));
+    }
+    let (info, existing_ref) = pdf_info_dict(data, &trailer)?;
+    let mut revised: Vec<(String, PdfValue)> = info.clone();
+    for edit in edits {
+        let Some(key) = pdf_field_key(edit.field) else {
+            continue;
+        };
+        let existing_value = pdf_info_string(&info, key);
+        revised.retain(|(k, _)| k != key);
+        if let Some(value) = &edit.value {
+            let stored = if edit.field == TagField::Year {
+                pdf_creation_date(value, existing_value.as_deref())?
+            } else {
+                value.clone()
+            };
+            revised.push((key.to_string(), PdfValue::Str(pdf_encode_text(&stored))));
+        }
+    }
+    let normalized = |dict: &[(String, PdfValue)]| {
+        let mut rows: Vec<(String, PdfValue)> = dict.to_vec();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let info_changed = normalized(&revised) != normalized(&info);
+    // Keep the XMP packet in step: XMP-preferring readers must not
+    // keep showing pre-edit values, and a stale packet is repaired
+    // even when the info edit itself is a no-op.
+    let xmp_state = pdf_xmp_state(data, &trailer);
+    let existing_xmp = match &xmp_state {
+        PdfXmpState::Packet(packet) => packet.fields.clone(),
+        _ => PdfXmpFields::default(),
+    };
+    let desired_xmp = pdf_xmp_desired(&revised, &existing_xmp, edits);
+    // An XMP-only field being set is a change even when the info
+    // dictionary does not move; removing one from a packetless
+    // file is a no-op that appends nothing.
+    let xmp_only_set = edits
+        .iter()
+        .any(|edit| pdf_field_key(edit.field).is_none() && edit.value.is_some());
+    let xmp_only_edited = edits.iter().any(|edit| pdf_field_key(edit.field).is_none());
+    let xmp_needed = match &xmp_state {
+        PdfXmpState::Packet(packet) => packet.fields != desired_xmp,
+        PdfXmpState::Absent => {
+            (info_changed || xmp_only_set)
+                && desired_xmp.any()
+                && pdf_catalog(data, &trailer).is_some()
+        }
+        PdfXmpState::Unreadable(reason) => {
+            if info_changed || xmp_only_edited {
+                return Err(PropertiesError::Unsupported(format!(
+                    "PDF XMP metadata cannot be synced ({reason}); refusing to leave it stale"
+                )));
+            }
+            false
+        }
+    };
+    if !info_changed && !xmp_needed {
+        return Ok(data.to_vec());
+    }
+    let root = pdf_dict_get(&trailer.dict, "Root")
+        .cloned()
+        .ok_or_else(|| pdf_invalid("trailer has no /Root"))?;
+    let mut objects: Vec<PdfAppendObject> = Vec::new();
+    let (num, gen, mut size) = pdf_info_target(data, &trailer, existing_ref);
+    let info_ref = if info_changed {
+        revised.retain(|(k, _)| k != "ModDate");
+        revised.push((
+            "ModDate".to_string(),
+            PdfValue::Str(pdf_now_date().into_bytes()),
+        ));
+        objects.push(PdfAppendObject::dict(num, gen, revised));
+        (num, gen)
+    } else if let Some(reference) = existing_ref {
+        reference
+    } else {
+        // XMP-only repair with no info object yet: append the
+        // (unchanged) info dictionary so the trailer /Info the
+        // update carries points at a real object.
+        objects.push(PdfAppendObject::dict(num, gen, revised));
+        (num, gen)
+    };
+    let mut new_root = root;
+    if xmp_needed {
+        match pdf_xmp_sync_objects(data, &trailer, &xmp_state, &desired_xmp, &[info_ref.0]) {
+            Some((xmp_objects, synced_root)) => {
+                objects.extend(xmp_objects);
+                new_root = synced_root;
+            }
+            None => {
+                return Err(PropertiesError::Unsupported(
+                    "PDF XMP metadata cannot be synced (catalog is not a plain object)".to_string(),
+                ));
+            }
+        }
+    }
+    size = objects
+        .iter()
+        .map(|object| object.num + 1)
+        .max()
+        .unwrap_or(0)
+        .max(size);
+    Ok(pdf_append_update(
+        data, &trailer, &objects, info_ref, new_root, size,
+    ))
+}
+
+fn strip_pdf(
+    data: &[u8],
+    options: StripOptions,
+    removed: &mut Vec<String>,
+) -> PropertiesResult<Vec<u8>> {
+    pdf_refuse_signed(data)?;
+    let trailer = pdf_parse_trailer(data)?;
+    let (info, existing_ref) = pdf_info_dict(data, &trailer)?;
+    let mut revised = info.clone();
+    if options.all_tags {
+        for (key, _) in &info {
+            removed.push(format!("PDF info /{key}"));
+        }
+        revised.clear();
+    } else if options.comments {
+        if pdf_dict_get(&info, "Subject").is_some() {
+            removed.push("PDF info /Subject".to_string());
+        }
+        revised.retain(|(k, _)| k != "Subject");
+    }
+    // XMP metadata (may carry EXIF/GPS) hangs off the catalog.
+    let root = pdf_dict_get(&trailer.dict, "Root")
+        .cloned()
+        .ok_or_else(|| pdf_invalid("trailer has no /Root"))?;
+    let mut objects: Vec<PdfAppendObject> = Vec::new();
+    let mut new_root = root.clone();
+    if options.exif || options.all_tags {
+        if let Some((root_num, root_gen)) = root.as_ref() {
+            if let Some(catalog) = pdf_find_object_dict(data, &trailer, root_num, root_gen) {
+                if pdf_dict_get(&catalog, "Metadata").is_some() {
+                    let cleaned: Vec<(String, PdfValue)> = catalog
+                        .into_iter()
+                        .filter(|(k, _)| k != "Metadata")
+                        .collect();
+                    let gen = if root_gen < 65_535 {
+                        root_gen + 1
+                    } else {
+                        root_gen
+                    };
+                    objects.push(PdfAppendObject::dict(root_num, gen, cleaned));
+                    new_root = PdfValue::Ref(root_num, gen);
+                    removed.push("PDF XMP /Metadata stream reference".to_string());
+                    // Name the Dynamic Media fields that go with
+                    // it when the packet is readable; an
+                    // unreadable packet still strips by reference.
+                    if let PdfXmpState::Packet(packet) = pdf_xmp_state(data, &trailer) {
+                        for (present, name) in [
+                            (packet.fields.album.is_some(), "PDF XMP xmpDM:album"),
+                            (
+                                packet.fields.track_number.is_some(),
+                                "PDF XMP xmpDM:trackNumber",
+                            ),
+                            (packet.fields.composer.is_some(), "PDF XMP xmpDM:composer"),
+                        ] {
+                            if present {
+                                removed.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if options.comments {
+        // The subject also lives in XMP as dc:description; leaving
+        // it would resurrect the comment on the next read.
+        let xmp_state = pdf_xmp_state(data, &trailer);
+        match &xmp_state {
+            PdfXmpState::Packet(packet) if packet.fields.description.is_some() => {
+                let mut fields = packet.fields.clone();
+                fields.description = None;
+                if let Some((xmp_objects, synced_root)) =
+                    pdf_xmp_sync_objects(data, &trailer, &xmp_state, &fields, &[])
+                {
+                    objects.extend(xmp_objects);
+                    new_root = synced_root;
+                    removed.push("PDF XMP dc:description".to_string());
+                }
+            }
+            PdfXmpState::Unreadable(reason) => {
+                return Err(PropertiesError::Unsupported(format!(
+                    "PDF XMP metadata cannot be checked for a description ({reason})"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if revised == info && objects.is_empty() {
+        return Ok(data.to_vec());
+    }
+    let (num, gen, size) = pdf_info_target(data, &trailer, existing_ref);
+    let size = objects
+        .iter()
+        .map(|object| object.num + 1)
+        .max()
+        .unwrap_or(0)
+        .max(size);
+    // XMP-only strip: keep pointing at the existing info object
+    // instead of appending an unchanged revision of it.
+    let info_ref = if revised == info {
+        existing_ref.unwrap_or((num, gen))
+    } else {
+        objects.push(PdfAppendObject::dict(num, gen, revised));
+        (num, gen)
+    };
+    Ok(pdf_append_update(
+        data, &trailer, &objects, info_ref, new_root, size,
+    ))
+}
+
 // --- Dispatch --------------------------------------------------------------
 
 /// Read embedded tags (Details tab values) by magic bytes.
@@ -1931,8 +4235,9 @@ pub fn read_tags_from_bytes(data: &[u8]) -> PropertiesResult<TagSet> {
         Some(TagFormat::Flac) => read_flac_tags(data),
         Some(TagFormat::Png) => read_png_tags(data),
         Some(TagFormat::Jpeg) => read_jpeg_tags(data),
+        Some(TagFormat::Pdf) => read_pdf_tags(data),
         None => Err(PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG only)".to_string(),
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
         )),
     }
 }
@@ -1948,7 +4253,7 @@ pub fn edit_tags(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG only)".to_string(),
+            "no editable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
         )
     })?;
     let new_data = match format {
@@ -1956,6 +4261,7 @@ pub fn edit_tags(
         TagFormat::Flac => edit_flac(&data, &edits)?,
         TagFormat::Png => edit_png(&data, &edits)?,
         TagFormat::Jpeg => edit_jpeg(&data, &edits)?,
+        TagFormat::Pdf => edit_pdf(&data, &edits)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -2023,7 +4329,7 @@ pub fn strip_metadata(
     let (data, meta) = read_for_tag_edit(path)?;
     let format = detect_tag_format(&data).ok_or_else(|| {
         PropertiesError::Unsupported(
-            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG only)".to_string(),
+            "no strippable embedded metadata (ID3v2/FLAC/PNG/JPEG/PDF only)".to_string(),
         )
     })?;
     let mut removed: Vec<String> = Vec::new();
@@ -2137,6 +4443,7 @@ pub fn strip_metadata(
             });
             write_jpeg(&segments)
         }
+        TagFormat::Pdf => strip_pdf(&data, options, &mut removed)?,
     };
     let bytes_before = data.len() as u64;
     let bytes_after = new_data.len() as u64;
@@ -2659,5 +4966,976 @@ mod tests {
             Err(PropertiesError::Unsupported(_))
         ));
         assert!(strip_metadata(&a, StripOptions::default(), TagEditOptions::default()).is_err());
+    }
+
+    /// Minimal classic-xref PDF: catalog 1, pages 2, info 3
+    /// (when `info` is Some), optional XMP metadata object 4.
+    fn pdf_fixture(info: Option<&str>, with_xmp: bool) -> Vec<u8> {
+        pdf_fixture_trailer(info, with_xmp, None)
+    }
+
+    fn pdf_fixture_trailer(
+        info: Option<&str>,
+        with_xmp: bool,
+        trailer_info: Option<&str>,
+    ) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets: Vec<(u32, usize)> = Vec::new();
+        let mut push_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
+            offsets.push((num, out.len()));
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        let metadata = if with_xmp { " /Metadata 4 0 R" } else { "" };
+        push_obj(
+            &mut out,
+            1,
+            &format!("<< /Type /Catalog /Pages 2 0 R{metadata} >>"),
+        );
+        push_obj(&mut out, 2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        if let Some(info) = info {
+            push_obj(&mut out, 3, info);
+        }
+        if with_xmp {
+            push_obj(
+                &mut out,
+                4,
+                "<< /Type /Metadata /Subtype /XML /Length 5 >>\nstream\n<x/>\nendstream",
+            );
+        }
+        let size = offsets.iter().map(|(n, _)| n + 1).max().unwrap_or(1);
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f\r\n");
+        for num in 1..size {
+            let offset = offsets
+                .iter()
+                .find(|(n, _)| *n == num)
+                .map(|(_, o)| *o)
+                .unwrap_or(0);
+            out.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
+        }
+        let info_ref = match trailer_info {
+            Some(text) => text.to_string(),
+            None if info.is_some() => " /Info 3 0 R".to_string(),
+            None => String::new(),
+        };
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {size} /Root 1 0 R{info_ref} /ID [<0123456789ABCDEF0123456789ABCDEF> <0123456789ABCDEF0123456789ABCDEF>] >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    const PDF_INFO: &str = "<< /Title (Old \\(Title\\)) /Author <FEFF0041007500740068006F0072> \
+        /Subject (A subject) /Keywords (alpha, beta) /Creator (Crabby Test) \
+        /Producer (Keep Me) /CreationDate (D:20240305112233Z) /Trapped /False \
+        /CustomKey (keep (me)) /Nested << /Inner [1 2.5 /Name#20X] >> >>";
+
+    #[test]
+    fn pdf_read_info_fields() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.format, TagFormat::Pdf);
+        assert_eq!(tags.format.label(), "PDF info dictionary");
+        assert_eq!(tags.get(TagField::Title), Some("Old (Title)"));
+        assert_eq!(tags.get(TagField::Artist), Some("Author"));
+        assert_eq!(tags.get(TagField::Comment), Some("A subject"));
+        assert_eq!(tags.get(TagField::Genre), Some("alpha, beta"));
+        assert_eq!(tags.get(TagField::Year), Some("2024"));
+        // No info dictionary at all: empty set, not an error.
+        let bare = pdf_fixture(None, false);
+        assert!(read_tags_from_bytes(&bare).unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn pdf_edit_appends_incremental_update() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "New Title"),
+                TagEdit::set(TagField::Artist, "作者"),
+                TagEdit::remove(TagField::Comment),
+            ],
+        )
+        .unwrap();
+        // Original revision byte-exact prefix; update appended.
+        assert!(edited.starts_with(&data));
+        assert!(edited.len() > data.len());
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("New Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("作者"));
+        assert_eq!(tags.get(TagField::Comment), None);
+        assert_eq!(tags.get(TagField::Genre), Some("alpha, beta"));
+        // Unknown keys survive; ModDate stamped; /ID carried over.
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, reference) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(reference, Some((3, 1)));
+        assert_eq!(
+            pdf_info_string(&info, "Producer").as_deref(),
+            Some("Keep Me")
+        );
+        assert_eq!(
+            pdf_info_string(&info, "CustomKey").as_deref(),
+            Some("keep (me)")
+        );
+        assert!(pdf_info_string(&info, "ModDate").is_some());
+        assert!(pdf_dict_get(&info, "Nested").is_some());
+        assert!(pdf_dict_get(&trailer.dict, "ID").is_some());
+        assert!(pdf_dict_get(&trailer.dict, "Prev").is_some());
+        // A second edit chains on the first revision.
+        let again = edit_pdf(&edited, &[TagEdit::set(TagField::Title, "Third")]).unwrap();
+        assert!(again.starts_with(&edited));
+        assert_eq!(
+            read_tags_from_bytes(&again).unwrap().get(TagField::Title),
+            Some("Third")
+        );
+        let trailer = pdf_parse_trailer(&again).unwrap();
+        assert_eq!(pdf_info_dict(&again, &trailer).unwrap().1, Some((3, 2)));
+    }
+
+    #[test]
+    fn pdf_edit_creates_missing_info_and_noop_appends_nothing() {
+        let data = pdf_fixture(None, false);
+        // Removing an absent field is a no-op: identical bytes.
+        let noop = edit_pdf(&data, &[TagEdit::remove(TagField::Title)]).unwrap();
+        assert_eq!(noop, data);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Created")]).unwrap();
+        assert!(edited.starts_with(&data));
+        assert_eq!(
+            read_tags_from_bytes(&edited).unwrap().get(TagField::Title),
+            Some("Created")
+        );
+        // Setting the same value again appends nothing.
+        let same = edit_pdf(&edited, &[TagEdit::set(TagField::Title, "Created")]).unwrap();
+        assert_eq!(same, edited);
+    }
+
+    #[test]
+    fn pdf_year_edit_preserves_date_tail() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Year, "1999")]).unwrap();
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, _) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(
+            pdf_info_string(&info, "CreationDate").as_deref(),
+            Some("D:19990305112233Z")
+        );
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Year, "2001-02-03")]).unwrap();
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, _) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(
+            pdf_info_string(&info, "CreationDate").as_deref(),
+            Some("D:20010203000000Z")
+        );
+        assert!(edit_pdf(&data, &[TagEdit::set(TagField::Year, "2001-13-40")]).is_err());
+    }
+
+    #[test]
+    fn pdf_xref_stream_trailer() {
+        // Catalog/info objects, then an xref-stream object as trailer.
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (num, body) in [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+            (3, "<< /Title (Streamed) >>"),
+        ] {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref_at = out.len();
+        let mut stream = vec![0u8; 5 * 7];
+        for (i, offset) in offsets.iter().enumerate() {
+            let row = (i + 1) * 7;
+            stream[row] = 1;
+            stream[row + 1..row + 5].copy_from_slice(&(*offset as u32).to_be_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /Root 1 0 R /Info 3 0 R /W [1 4 2] /Length {} >>\nstream\n",
+                stream.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&stream);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Title),
+            Some("Streamed")
+        );
+        let edited = edit_pdf(&out, &[TagEdit::set(TagField::Artist, "Ada")]).unwrap();
+        assert!(edited.starts_with(&out));
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Streamed"));
+        assert_eq!(tags.get(TagField::Artist), Some("Ada"));
+    }
+
+    #[test]
+    fn pdf_refusals_are_typed_and_leave_bytes_alone() {
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        // Track with a total: xmpDM:trackNumber has no total slot.
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Track, "3/12")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Track, "three")]),
+            Err(PropertiesError::Invalid(_))
+        ));
+        // Encrypted: trailer /Encrypt refuses read and edit.
+        let mut encrypted = data.clone();
+        let at = pdf_find_last(&encrypted, b" /Info 3 0 R").unwrap();
+        encrypted[at..at + 12].copy_from_slice(b" /Encrypt 9 ");
+        assert!(matches!(
+            read_tags_from_bytes(&encrypted),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        // Signed: /ByteRange refuses edit/strip, read still works.
+        let signed = pdf_fixture(
+            Some("<< /Title (Signed) /ByteRange [0 100 200 100] >>"),
+            false,
+        );
+        assert_eq!(
+            read_tags_from_bytes(&signed).unwrap().get(TagField::Title),
+            Some("Signed")
+        );
+        assert!(matches!(
+            edit_pdf(&signed, &[TagEdit::set(TagField::Title, "x")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        let mut removed = Vec::new();
+        assert!(strip_pdf(
+            &signed,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed
+        )
+        .is_err());
+        // Malformed tails are Invalid, never guessed.
+        assert!(matches!(
+            read_tags_from_bytes(b"%PDF-1.7\nno xref here"),
+            Err(PropertiesError::Invalid(_))
+        ));
+        let mut trailing = data.clone();
+        trailing.extend_from_slice(b"garbage");
+        assert!(read_tags_from_bytes(&trailing).is_err());
+        let mut bad_startxref = data.clone();
+        let at = pdf_find_last(&bad_startxref, b"startxref\n").unwrap() + b"startxref\n".len();
+        let mut i = at;
+        while bad_startxref[i].is_ascii_digit() {
+            bad_startxref[i] = b'9';
+            i += 1;
+        }
+        assert!(read_tags_from_bytes(&bad_startxref).is_err());
+    }
+
+    #[test]
+    fn pdf_strip_scopes() {
+        let data = pdf_fixture(Some(PDF_INFO), true);
+        // Comments: only /Subject goes, XMP stays.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed, vec!["PDF info /Subject".to_string()]);
+        assert!(out.starts_with(&data));
+        let tags = read_tags_from_bytes(&out).unwrap();
+        assert_eq!(tags.get(TagField::Comment), None);
+        assert_eq!(tags.get(TagField::Title), Some("Old (Title)"));
+        // EXIF scope: XMP reference goes, info stays.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                exif: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        let trailer = pdf_parse_trailer(&out).unwrap();
+        let (root_num, root_gen) = pdf_dict_get(&trailer.dict, "Root")
+            .and_then(PdfValue::as_ref)
+            .unwrap();
+        let catalog = pdf_find_object_dict(&out, &trailer, root_num, root_gen).unwrap();
+        assert!(pdf_dict_get(&catalog, "Metadata").is_none());
+        assert!(pdf_dict_get(&catalog, "Pages").is_some());
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Title),
+            Some("Old (Title)")
+        );
+        // All tags: info emptied and XMP reference removed.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(removed.iter().any(|r| r == "PDF info /Title"));
+        assert!(removed.iter().any(|r| r.contains("XMP")));
+        assert!(read_tags_from_bytes(&out).unwrap().fields.is_empty());
+        // Stripping again appends nothing.
+        let mut removed = Vec::new();
+        let again = strip_pdf(
+            &out,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(again, out);
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn pdf_hostile_info_shapes() {
+        // Duplicate keys: last wins on read, edit removes both.
+        let data = pdf_fixture(
+            Some("<< /Title (First) /Title (Second) /Author (A\\050B\\051) >>"),
+            false,
+        );
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Second"));
+        assert_eq!(tags.get(TagField::Artist), Some("A(B)"));
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Only")]).unwrap();
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (info, _) = pdf_info_dict(&edited, &trailer).unwrap();
+        assert_eq!(info.iter().filter(|(k, _)| k == "Title").count(), 1);
+        // Direct info dictionary in the trailer (nonstandard but seen).
+        let direct = pdf_fixture_trailer(None, false, Some(" /Info << /Title (Direct) >>"));
+        assert_eq!(
+            read_tags_from_bytes(&direct).unwrap().get(TagField::Title),
+            Some("Direct")
+        );
+        let edited = edit_pdf(&direct, &[TagEdit::set(TagField::Artist, "Ada")]).unwrap();
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Direct"));
+        assert_eq!(tags.get(TagField::Artist), Some("Ada"));
+        // PDFDocEncoding specials round-trip through read.
+        let doc_enc = pdf_fixture(Some("<< /Title <93> >>"), false);
+        assert_eq!(
+            read_tags_from_bytes(&doc_enc).unwrap().get(TagField::Title),
+            Some("\u{FB01}")
+        );
+    }
+
+    #[test]
+    fn pdf_tags_via_file_and_batch() {
+        let dir = TempDir::new("props-pdf");
+        let pdf = dir.write("doc.pdf", &pdf_fixture(Some(PDF_INFO), true));
+        let report = edit_tags(
+            &pdf,
+            &[TagEdit::set(TagField::Title, "File Title")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, TagFormat::Pdf);
+        assert!(report.bytes_after > report.bytes_before);
+        assert_eq!(
+            read_tags(&pdf).unwrap().get(TagField::Title),
+            Some("File Title")
+        );
+        let strip = strip_metadata(
+            &pdf,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(strip.format, TagFormat::Pdf);
+        assert!(!strip.removed.is_empty());
+        assert!(read_tags(&pdf).unwrap().fields.is_empty());
+        // Batch across formats: PDF + PNG in one call.
+        let png = dir.write("img.png", &png_fixture());
+        let batch = batch_edit_tags(
+            &[pdf.clone(), png],
+            &[TagEdit::set(TagField::Title, "Batch")],
+            TagEditOptions::default(),
+        );
+        assert_eq!(batch.succeeded(), 2);
+        assert_eq!(batch.failed(), 0);
+        assert_eq!(read_tags(&pdf).unwrap().get(TagField::Title), Some("Batch"));
+    }
+    /// PDF with a real XMP packet in object 4 (plain or FlateDecode).
+    fn pdf_fixture_xmp(info: Option<&str>, packet: &str, flate: bool) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets: Vec<(u32, usize)> = Vec::new();
+        let mut push = |out: &mut Vec<u8>, num: u32, body: &[u8]| {
+            offsets.push((num, out.len()));
+            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        push(
+            &mut out,
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R /Lang (en) >>",
+        );
+        push(&mut out, 2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+        if let Some(info) = info {
+            push(&mut out, 3, info.as_bytes());
+        }
+        let stream: Vec<u8> = if flate {
+            let mut zlib = vec![0x78, 0x9C];
+            zlib.extend_from_slice(&crate::archive::deflate(packet.as_bytes()));
+            let mut adler: u32 = 1;
+            for &b in packet.as_bytes() {
+                let a = (adler & 0xFFFF) + b as u32;
+                let bb = (adler >> 16) + a;
+                adler = ((bb % 65_521) << 16) | (a % 65_521);
+            }
+            zlib.extend_from_slice(&adler.to_be_bytes());
+            zlib
+        } else {
+            packet.as_bytes().to_vec()
+        };
+        let filter = if flate { " /Filter /FlateDecode" } else { "" };
+        let mut body = format!(
+            "<< /Type /Metadata /Subtype /XML /Length {}{filter} >>\nstream\n",
+            stream.len()
+        )
+        .into_bytes();
+        body.extend_from_slice(&stream);
+        body.extend_from_slice(b"\nendstream");
+        push(&mut out, 4, &body);
+        let size = 5;
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f\r\n").as_bytes());
+        for num in 1..size {
+            let offset = offsets
+                .iter()
+                .find(|(n, _)| *n == num)
+                .map(|(_, o)| *o)
+                .unwrap_or(0);
+            out.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
+        }
+        let info_ref = if info.is_some() { " /Info 3 0 R" } else { "" };
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {size} /Root 1 0 R{info_ref} >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    const XMP_PACKET: &str = "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+        <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+        <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+        <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+        xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+        xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\" \
+        photoshop:Credit=\"Keep &amp; Credit\">\
+        <dc:title><rdf:Alt><rdf:li xml:lang=\"fr\">Titre</rdf:li>\
+        <rdf:li xml:lang=\"x-default\">XMP &lt;Title&gt;</rdf:li></rdf:Alt></dc:title>\
+        <dc:creator><rdf:Seq><rdf:li>Ada</rdf:li><rdf:li>Bo</rdf:li></rdf:Seq></dc:creator>\
+        <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">XMP subject</rdf:li></rdf:Alt></dc:description>\
+        <pdf:Keywords>xmp, keys</pdf:Keywords>\
+        <xmp:CreateDate>2019-05-06T07:08:09Z</xmp:CreateDate>\
+        <xmp:CreatorTool>KeepTool 1.0</xmp:CreatorTool>\
+        </rdf:Description></rdf:RDF></x:xmpmeta>\n<?xpacket end=\"w\"?>";
+
+    fn xmp_fields_of(data: &[u8]) -> PdfXmpFields {
+        let trailer = pdf_parse_trailer(data).unwrap();
+        match pdf_xmp_state(data, &trailer) {
+            PdfXmpState::Packet(packet) => packet.fields,
+            _ => panic!("expected an XMP packet"),
+        }
+    }
+
+    fn xmp_text_of(data: &[u8]) -> String {
+        let trailer = pdf_parse_trailer(data).unwrap();
+        match pdf_xmp_state(data, &trailer) {
+            PdfXmpState::Packet(packet) => packet.text,
+            _ => panic!("expected an XMP packet"),
+        }
+    }
+
+    #[test]
+    fn chief1511_pdf_xmp_read_fills_info_gaps() {
+        // No info dictionary: every field comes from XMP.
+        let data = pdf_fixture_xmp(None, XMP_PACKET, false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("XMP <Title>"));
+        assert_eq!(tags.get(TagField::Artist), Some("Ada, Bo"));
+        assert_eq!(tags.get(TagField::Comment), Some("XMP subject"));
+        assert_eq!(tags.get(TagField::Genre), Some("xmp, keys"));
+        assert_eq!(tags.get(TagField::Year), Some("2019"));
+        // Info wins where both exist; XMP fills the rest.
+        let data = pdf_fixture_xmp(Some("<< /Title (Info Title) >>"), XMP_PACKET, false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Info Title"));
+        assert_eq!(tags.get(TagField::Artist), Some("Ada, Bo"));
+        // FlateDecode packet reads the same.
+        let data = pdf_fixture_xmp(None, XMP_PACKET, true);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Title),
+            Some("XMP <Title>")
+        );
+        // Attribute forms and renamed prefixes bound to the real URIs.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:d=\"http://purl.org/dc/elements/1.1/\" \
+            xmlns:p=\"http://ns.adobe.com/pdf/1.3/\" p:Keywords=\"attr keys\">\
+            <d:title>Renamed</d:title></rdf:Description></rdf:RDF>";
+        let data = pdf_fixture_xmp(None, packet, false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Renamed"));
+        assert_eq!(tags.get(TagField::Genre), Some("attr keys"));
+        // A dc prefix bound to a different URI is not Dublin Core.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:dc=\"http://example.invalid/not-dc/\">\
+            <dc:title>Impostor</dc:title></rdf:Description></rdf:RDF>";
+        let data = pdf_fixture_xmp(None, packet, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Title),
+            None
+        );
+        // Hostile packet never blocks info reading.
+        let data = pdf_fixture_xmp(Some(PDF_INFO), "<dc:title>unclosed", false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Title),
+            Some("Old (Title)")
+        );
+    }
+
+    #[test]
+    fn chief1511_pdf_xmp_edit_syncs_and_preserves_unknown() {
+        let data = pdf_fixture_xmp(Some(PDF_INFO), XMP_PACKET, false);
+        let edited = edit_pdf(
+            &data,
+            &[
+                TagEdit::set(TagField::Title, "New & <Title>"),
+                TagEdit::remove(TagField::Comment),
+            ],
+        )
+        .unwrap();
+        assert!(edited.starts_with(&data));
+        let fields = xmp_fields_of(&edited);
+        assert_eq!(fields.title.as_deref(), Some("New & <Title>"));
+        // Author was unedited: info value wins over the XMP pair.
+        assert_eq!(fields.creator.as_deref(), Some("Author"));
+        // Removed subject is gone from XMP too, not just info.
+        assert_eq!(fields.description, None);
+        assert_eq!(fields.keywords.as_deref(), Some("alpha, beta"));
+        assert_eq!(fields.create_date.as_deref(), Some("2024-03-05T11:22:33Z"));
+        // Unknown properties and catalog keys survive verbatim.
+        let text = xmp_text_of(&edited);
+        assert!(
+            text.contains("photoshop:Credit=\"Keep &amp; Credit\""),
+            "{text}"
+        );
+        assert!(text.contains("<xmp:CreatorTool>KeepTool 1.0</xmp:CreatorTool>"));
+        assert!(text.contains("<xmp:ModifyDate>"));
+        let trailer = pdf_parse_trailer(&edited).unwrap();
+        let (_, catalog) = pdf_catalog(&edited, &trailer).unwrap();
+        assert!(pdf_dict_get(&catalog, "Lang").is_some());
+        assert!(pdf_dict_get(&catalog, "Metadata").is_some());
+        // Read-back agrees, and re-applying the same edit is a no-op.
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("New & <Title>"));
+        assert_eq!(tags.get(TagField::Comment), None);
+        let again = edit_pdf(
+            &edited,
+            &[
+                TagEdit::set(TagField::Title, "New & <Title>"),
+                TagEdit::remove(TagField::Comment),
+            ],
+        )
+        .unwrap();
+        assert_eq!(again, edited);
+        // Year edit converts to ISO CreateDate.
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Year, "2001-02-03")]).unwrap();
+        assert_eq!(
+            xmp_fields_of(&edited).create_date.as_deref(),
+            Some("2001-02-03T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn chief1511_pdf_xmp_created_and_stale_packet_repaired() {
+        // No packet: an info-changing edit creates one.
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Created")]).unwrap();
+        let fields = xmp_fields_of(&edited);
+        assert_eq!(fields.title.as_deref(), Some("Created"));
+        assert_eq!(fields.creator.as_deref(), Some("Author"));
+        assert_eq!(fields.create_date.as_deref(), Some("2024-03-05T11:22:33Z"));
+        assert!(xmp_text_of(&edited).starts_with("<?xpacket"));
+        // A no-op edit on a packetless file appends nothing.
+        assert_eq!(
+            edit_pdf(&data, &[TagEdit::remove(TagField::Album)]).unwrap(),
+            data
+        );
+        let bare = pdf_fixture(None, false);
+        assert_eq!(
+            edit_pdf(&bare, &[TagEdit::remove(TagField::Title)]).unwrap(),
+            bare
+        );
+        // Stale packet + info no-op edit: packet is repaired.
+        let stale = pdf_fixture_xmp(Some("<< /Title (Info Title) >>"), XMP_PACKET, false);
+        let repaired = edit_pdf(&stale, &[TagEdit::set(TagField::Title, "Info Title")]).unwrap();
+        assert!(repaired.starts_with(&stale));
+        assert!(repaired.len() > stale.len());
+        assert_eq!(
+            xmp_fields_of(&repaired).title.as_deref(),
+            Some("Info Title")
+        );
+        // Unedited XMP-only fields survive the repair.
+        assert_eq!(xmp_fields_of(&repaired).creator.as_deref(), Some("Ada, Bo"));
+        // Non-RDF packet is replaced with a fresh valid one on edit.
+        let junk = pdf_fixture(Some(PDF_INFO), true);
+        let edited = edit_pdf(&junk, &[TagEdit::set(TagField::Title, "Fresh")]).unwrap();
+        assert_eq!(xmp_fields_of(&edited).title.as_deref(), Some("Fresh"));
+        assert!(xmp_text_of(&edited).contains("<rdf:RDF"));
+    }
+
+    #[test]
+    fn chief1511_pdf_xmp_strip_comments_removes_description() {
+        // Subject only in XMP: comments strip removes it there.
+        let data = pdf_fixture_xmp(Some("<< /Title (T) >>"), XMP_PACKET, false);
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed, vec!["PDF XMP dc:description".to_string()]);
+        assert_eq!(xmp_fields_of(&out).description, None);
+        assert_eq!(xmp_fields_of(&out).title.as_deref(), Some("XMP <Title>"));
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Comment),
+            None
+        );
+        // Subject in both: both entries reported, nothing resurrects.
+        let data = pdf_fixture_xmp(Some(PDF_INFO), XMP_PACKET, false);
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(
+            removed,
+            vec![
+                "PDF info /Subject".to_string(),
+                "PDF XMP dc:description".to_string()
+            ]
+        );
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Comment),
+            None
+        );
+        // Stripping again appends nothing.
+        let mut removed = Vec::new();
+        let again = strip_pdf(
+            &out,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(again, out);
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn chief1511_pdf_xmp_unreadable_stream_refuses_edit() {
+        // Unknown filter: edit refuses rather than leaving stale XMP;
+        // read still serves the info dictionary.
+        let mut data = pdf_fixture_xmp(Some(PDF_INFO), XMP_PACKET, true);
+        let at = data
+            .windows(b"FlateDecode".len())
+            .position(|w| w == b"FlateDecode")
+            .unwrap();
+        data[at..at + 11].copy_from_slice(b"JBIG2Decode");
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Title),
+            Some("Old (Title)")
+        );
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Title, "x")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        let mut removed = Vec::new();
+        assert!(strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed
+        )
+        .is_err());
+        // All-tags strip still works: it drops the reference itself.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(read_tags_from_bytes(&out).unwrap().fields.is_empty());
+    }
+
+    const XMP_DM_PACKET: &str = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+        <rdf:Description rdf:about=\"\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\" \
+        xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmpDM:genre=\"Attr Genre\">\
+        <xmpDM:album>Kind of &amp; Blue</xmpDM:album>\
+        <xmpDM:trackNumber>03</xmpDM:trackNumber>\
+        <xmpDM:composer><rdf:Bag><rdf:li>Miles</rdf:li><rdf:li>Bill</rdf:li></rdf:Bag></xmpDM:composer>\
+        <xmpDM:artist>DM Artist</xmpDM:artist>\
+        <xmpDM:releaseDate>1959-08-17</xmpDM:releaseDate>\
+        <xmpDM:discNumber>1</xmpDM:discNumber>\
+        </rdf:Description></rdf:RDF>";
+
+    #[test]
+    fn chief1641_pdf_xmpdm_read_album_track_composer() {
+        let data = pdf_fixture_xmp(None, XMP_DM_PACKET, false);
+        let tags = read_tags_from_bytes(&data).unwrap();
+        assert_eq!(tags.get(TagField::Album), Some("Kind of & Blue"));
+        // Leading zero normalized to the integer the packet states.
+        assert_eq!(tags.get(TagField::Track), Some("3"));
+        assert_eq!(tags.get(TagField::Composer), Some("Miles, Bill"));
+        // xmpDM fallbacks fill Artist/Genre/Year with no info/dc.
+        assert_eq!(tags.get(TagField::Artist), Some("DM Artist"));
+        assert_eq!(tags.get(TagField::Genre), Some("Attr Genre"));
+        assert_eq!(tags.get(TagField::Year), Some("1959"));
+        // Info and dc outrank xmpDM where both exist.
+        let data = pdf_fixture_xmp(Some("<< /Author (Info Author) >>"), XMP_DM_PACKET, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Artist),
+            Some("Info Author")
+        );
+        // Renamed prefix bound to the Dynamic Media URI reads;
+        // the conventional prefix bound elsewhere does not.
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:dm=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\">\
+            <dm:album>Renamed Album</dm:album></rdf:Description></rdf:RDF>";
+        let data = pdf_fixture_xmp(None, packet, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Album),
+            Some("Renamed Album")
+        );
+        let packet = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description rdf:about=\"\" xmlns:xmpDM=\"http://example.invalid/not-dm/\">\
+            <xmpDM:album>Impostor</xmpDM:album></rdf:Description></rdf:RDF>";
+        let data = pdf_fixture_xmp(None, packet, false);
+        assert_eq!(
+            read_tags_from_bytes(&data).unwrap().get(TagField::Album),
+            None
+        );
+        // Hostile track shapes read as absent, never guessed.
+        for bad in ["3/12", "-1", "99999999999", "three", ""] {
+            let packet = format!(
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+                 <rdf:Description rdf:about=\"\" xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\">\
+                 <xmpDM:trackNumber>{bad}</xmpDM:trackNumber></rdf:Description></rdf:RDF>"
+            );
+            let data = pdf_fixture_xmp(None, &packet, false);
+            assert_eq!(
+                read_tags_from_bytes(&data).unwrap().get(TagField::Track),
+                None,
+                "track {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief1641_pdf_xmpdm_edit_create_remove_preserve() {
+        // Packetless file: setting the trio creates the packet,
+        // info fields ride along, read-back agrees, re-edit no-ops.
+        let data = pdf_fixture(Some(PDF_INFO), false);
+        let edited = edit_pdf(
+            &data,
+            &[
+                TagEdit::set(TagField::Album, "New <Album>"),
+                TagEdit::set(TagField::Track, "07"),
+                TagEdit::set(TagField::Composer, "Ada & Bo"),
+            ],
+        )
+        .unwrap();
+        assert!(edited.starts_with(&data));
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Album), Some("New <Album>"));
+        assert_eq!(tags.get(TagField::Track), Some("7"));
+        assert_eq!(tags.get(TagField::Composer), Some("Ada & Bo"));
+        assert_eq!(tags.get(TagField::Title), Some("Old (Title)"));
+        let text = xmp_text_of(&edited);
+        assert!(text.contains("xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\""));
+        assert!(text.contains("<xmpDM:trackNumber>7</xmpDM:trackNumber>"));
+        let again = edit_pdf(
+            &edited,
+            &[
+                TagEdit::set(TagField::Album, "New <Album>"),
+                TagEdit::set(TagField::Track, "7"),
+                TagEdit::set(TagField::Composer, "Ada & Bo"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(again, edited);
+        // Removal drops only the named property.
+        let removed = edit_pdf(&edited, &[TagEdit::remove(TagField::Track)]).unwrap();
+        let tags = read_tags_from_bytes(&removed).unwrap();
+        assert_eq!(tags.get(TagField::Track), None);
+        assert_eq!(tags.get(TagField::Album), Some("New <Album>"));
+        // Unrelated info edit preserves the trio and unknown
+        // xmpDM properties verbatim.
+        let data = pdf_fixture_xmp(Some(PDF_INFO), XMP_DM_PACKET, false);
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Title, "Retitled")]).unwrap();
+        let tags = read_tags_from_bytes(&edited).unwrap();
+        assert_eq!(tags.get(TagField::Album), Some("Kind of & Blue"));
+        assert_eq!(tags.get(TagField::Track), Some("3"));
+        assert_eq!(tags.get(TagField::Composer), Some("Miles, Bill"));
+        assert!(xmp_text_of(&edited).contains("<xmpDM:discNumber>1</xmpDM:discNumber>"));
+        // Editing Artist syncs the existing xmpDM:artist copy so
+        // it cannot resurrect; removing Artist removes both.
+        let edited = edit_pdf(&data, &[TagEdit::set(TagField::Artist, "New Artist")]).unwrap();
+        assert_eq!(
+            xmp_fields_of(&edited).dm_artist.as_deref(),
+            Some("New Artist")
+        );
+        assert_eq!(
+            xmp_fields_of(&edited).creator.as_deref(),
+            Some("New Artist")
+        );
+        let edited = edit_pdf(&data, &[TagEdit::remove(TagField::Artist)]).unwrap();
+        assert_eq!(xmp_fields_of(&edited).dm_artist, None);
+        assert_eq!(
+            read_tags_from_bytes(&edited).unwrap().get(TagField::Artist),
+            None
+        );
+        // No info object at all: trio edit still lands.
+        let bare = pdf_fixture(None, false);
+        let edited = edit_pdf(&bare, &[TagEdit::set(TagField::Album, "Bare Album")]).unwrap();
+        assert_eq!(
+            read_tags_from_bytes(&edited).unwrap().get(TagField::Album),
+            Some("Bare Album")
+        );
+    }
+
+    #[test]
+    fn chief1641_pdf_xmpdm_strip_and_unreadable() {
+        let data = pdf_fixture_xmp(Some(PDF_INFO), XMP_DM_PACKET, false);
+        // Comments-only strip leaves the trio alone.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(
+            read_tags_from_bytes(&out).unwrap().get(TagField::Album),
+            Some("Kind of & Blue")
+        );
+        // All-tags strip names the Dynamic Media fields it drops.
+        let mut removed = Vec::new();
+        let out = strip_pdf(
+            &data,
+            StripOptions {
+                all_tags: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        for name in [
+            "PDF XMP xmpDM:album",
+            "PDF XMP xmpDM:trackNumber",
+            "PDF XMP xmpDM:composer",
+        ] {
+            assert!(removed.iter().any(|r| r == name), "{removed:?}");
+        }
+        assert!(read_tags_from_bytes(&out).unwrap().fields.is_empty());
+        // Unreadable packet: trio edit refuses, all-tags strip works.
+        let mut data = pdf_fixture_xmp(Some(PDF_INFO), XMP_DM_PACKET, true);
+        let at = data
+            .windows(b"FlateDecode".len())
+            .position(|w| w == b"FlateDecode")
+            .unwrap();
+        data[at..at + 11].copy_from_slice(b"JBIG2Decode");
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::set(TagField::Album, "x")]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        assert!(matches!(
+            edit_pdf(&data, &[TagEdit::remove(TagField::Composer)]),
+            Err(PropertiesError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn chief1641_pdf_xmpdm_via_file_and_batch() {
+        let dir = TempDir::new("props-pdf-dm");
+        let pdf = dir.write("doc.pdf", &pdf_fixture(Some(PDF_INFO), false));
+        let report = edit_tags(
+            &pdf,
+            &[
+                TagEdit::set(TagField::Album, "File Album"),
+                TagEdit::set(TagField::Composer, "File Composer"),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.format, TagFormat::Pdf);
+        assert_eq!(
+            read_tags(&pdf).unwrap().get(TagField::Album),
+            Some("File Album")
+        );
+        // Batch PDF + PNG with Album: both formats now accept it.
+        let png = dir.write("img.png", &png_fixture());
+        let batch = batch_edit_tags(
+            &[pdf.clone(), png.clone()],
+            &[TagEdit::set(TagField::Album, "Batch Album")],
+            TagEditOptions::default(),
+        );
+        assert_eq!(batch.succeeded(), 2);
+        assert_eq!(batch.failed(), 0);
+        assert_eq!(
+            read_tags(&pdf).unwrap().get(TagField::Album),
+            Some("Batch Album")
+        );
+        assert_eq!(
+            read_tags(&png).unwrap().get(TagField::Album),
+            Some("Batch Album")
+        );
     }
 }

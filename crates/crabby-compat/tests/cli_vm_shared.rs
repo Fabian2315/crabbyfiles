@@ -124,8 +124,8 @@ fn plan_prints_both_backends_read_only() {
     assert!(text.contains(&vfs_tag), "{text}");
     assert!(text.contains("9p"), "{text}");
     assert!(text.contains("virtiofs"), "{text}");
-    assert!(text.contains(&nine_host), "{text}");
-    assert!(text.contains(&vfs_host), "{text}");
+    assert!(text.contains(&nine_host.replace('\\', "\\\\")), "{text}");
+    assert!(text.contains(&vfs_host.replace('\\', "\\\\")), "{text}");
     assert!(text.contains("vm shared"), "{text}");
     // Plan spawns nothing: the virtiofs socket the daemon
     // would bind is still absent afterwards.

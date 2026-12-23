@@ -134,6 +134,13 @@ pub struct PlanSummary {
 
 impl PagePlan {
     pub fn identity(page_count: usize) -> PagePlan {
+        // Past the plan cap an identity plan cannot exist:
+        // return an empty (invalid) plan rather than a
+        // truncated one validate() would accept, which would
+        // silently drop the pages past the cap on organize.
+        if page_count > MAX_PLAN_PAGES {
+            return PagePlan::default();
+        }
         PagePlan {
             entries: (0..page_count).map(PageEntry::source).collect(),
         }
@@ -142,6 +149,9 @@ impl PagePlan {
     /// Extract a subset (in the given order) — the plan form
     /// of "save these pages as a new document".
     pub fn extract(pages: &[usize]) -> PagePlan {
+        if pages.len() > MAX_PLAN_PAGES {
+            return PagePlan::default();
+        }
         PagePlan {
             entries: pages.iter().map(|p| PageEntry::source(*p)).collect(),
         }
@@ -172,7 +182,7 @@ impl PagePlan {
                     if page >= page_count {
                         return err(format!(
                             "page {} is out of range (document has {page_count} pages)",
-                            page + 1
+                            page.saturating_add(1)
                         ));
                     }
                     if rotate_delta % 90 != 0 {
@@ -205,7 +215,9 @@ impl PagePlan {
     }
 
     pub fn summary(&self, page_count: usize) -> PlanSummary {
-        let mut seen = vec![false; page_count];
+        // Set of kept pages, not a bool per page: a forged
+        // page_count must not force a giant allocation.
+        let mut seen = std::collections::HashSet::new();
         let mut s = PlanSummary {
             output_pages: self.entries.len(),
             ..PlanSummary::default()
@@ -214,10 +226,10 @@ impl PagePlan {
             match *entry {
                 PageEntry::Source { page, .. } => {
                     if page < page_count {
-                        if seen[page] {
+                        if seen.contains(&page) {
                             s.duplicates += 1;
                         } else {
-                            seen[page] = true;
+                            seen.insert(page);
                             s.kept += 1;
                         }
                     }
@@ -238,8 +250,9 @@ impl PagePlan {
         if index >= self.entries.len() {
             return None;
         }
-        let target = index as isize + delta;
-        if target < 0 || target as usize >= self.entries.len() {
+        // i128: index + isize::MAX must not overflow.
+        let target = index as i128 + delta as i128;
+        if target < 0 || target >= self.entries.len() as i128 {
             return None;
         }
         let target = target as usize;
@@ -249,13 +262,24 @@ impl PagePlan {
     }
 
     pub fn rotate_entry(&mut self, index: usize, delta: i32) -> bool {
+        // A non-right-angle delta would make the plan invalid
+        // at organize time; refuse it here instead of
+        // reporting success. i64 math: current + i32::MAX
+        // must not overflow.
+        if delta % 90 != 0 {
+            return false;
+        }
+        let rotate = |current: i32| {
+            let sum = current as i64 + delta as i64;
+            (((sum % 360) + 360) % 360) as i32
+        };
         match self.entries.get_mut(index) {
             Some(PageEntry::Source { rotate_delta, .. }) => {
-                *rotate_delta = normalize_rotation(*rotate_delta + delta);
+                *rotate_delta = rotate(*rotate_delta);
                 true
             }
-            Some(PageEntry::Blank { rotate, .. }) => {
-                *rotate = normalize_rotation(*rotate + delta);
+            Some(PageEntry::Blank { rotate: r, .. }) => {
+                *r = rotate(*r);
                 true
             }
             None => false,
@@ -281,7 +305,15 @@ impl PagePlan {
     }
 
     pub fn insert_blank_after(&mut self, index: usize, width: f32, height: f32) -> Option<usize> {
-        if index >= self.entries.len() || self.entries.len() >= MAX_PLAN_PAGES {
+        // Same size rule validate() enforces, checked here so
+        // success never means "plan is now invalid".
+        if index >= self.entries.len()
+            || self.entries.len() >= MAX_PLAN_PAGES
+            || !width.is_finite()
+            || !height.is_finite()
+            || !(36.0..=14400.0).contains(&width)
+            || !(36.0..=14400.0).contains(&height)
+        {
             return None;
         }
         self.entries
@@ -295,6 +327,11 @@ impl PagePlan {
     /// removed pages are dropped and counted. Returns
     /// (remapped store, dropped count).
     pub fn remap_annotations(&self, store: &AnnotationStore) -> (AnnotationStore, usize) {
+        if self.entries.len() > MAX_PLAN_PAGES {
+            // Invalid plan: nothing remaps, everything counts
+            // dropped, and the entry flood is not walked.
+            return (AnnotationStore::new(), store.items.len());
+        }
         // Group kept-page annotations once and stop producing
         // copies at the store cap: a plan repeating one page
         // 100x over a full store would otherwise clone 100x
@@ -771,7 +808,11 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
                 let base_rotate = inherited_value(page_obj, &objects, "Rotate")
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .unwrap_or(0);
-                let rot = normalize_rotation(base_rotate + rotate_delta);
+                // i64 math: a hostile /Rotate near i32::MAX
+                // plus a delta overflowed i32 (panic/wrap).
+                let rot = normalize_rotation(
+                    (base_rotate as i64 + rotate_delta as i64).rem_euclid(360) as i32,
+                );
                 new_dict = dict_set(&new_dict, "Parent", &format!("{pages_root} 0 R"))?;
                 new_dict = if rot == 0 {
                     dict_remove(&new_dict, "Rotate")?.0
@@ -1194,5 +1235,44 @@ mod proof13_tests {
             dropped,
             100 * crate::annotations::MAX_ANNOTATIONS - crate::annotations::MAX_ANNOTATIONS
         );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_plan_editing_rejects_invalid_and_never_overflows() {
+        let mut plan = PagePlan::identity(3);
+        assert_eq!(plan.move_entry(0, isize::MAX), None);
+        assert_eq!(plan.move_entry(2, isize::MIN), None);
+        assert!(
+            !plan.rotate_entry(0, 45),
+            "non-right-angle rotation accepted"
+        );
+        assert!(!plan.rotate_entry(0, i32::MAX));
+        assert!(plan.rotate_entry(0, 90));
+        assert_eq!(plan.insert_blank_after(0, f32::NAN, 100.0), None);
+        assert_eq!(plan.insert_blank_after(0, 10.0, 100.0), None);
+        assert!(plan.validate(3).is_ok(), "{:?}", plan.validate(3));
+        // Out-of-range page at usize::MAX: error, not overflow.
+        let plan = PagePlan {
+            entries: vec![PageEntry::source(usize::MAX)],
+        };
+        assert!(plan.validate(3).is_err());
+        // Identity/extract past the cap yield an invalid plan,
+        // not a silently truncated valid one.
+        assert!(PagePlan::identity(MAX_PLAN_PAGES + 1)
+            .validate(MAX_PLAN_PAGES + 1)
+            .is_err());
+        let many: Vec<usize> = (0..MAX_PLAN_PAGES + 1).collect();
+        assert!(PagePlan::extract(&many)
+            .validate(MAX_PLAN_PAGES + 1)
+            .is_err());
+        // Summary over a forged huge page count allocates nothing.
+        let plan = PagePlan::identity(2);
+        let s = plan.summary(usize::MAX);
+        assert_eq!(s.kept, 2);
+        assert_eq!(s.removed, usize::MAX - 2);
     }
 }

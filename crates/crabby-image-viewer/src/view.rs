@@ -78,16 +78,26 @@ impl ViewTransform {
 
     pub fn displayed_size(&self, img_w: u32, img_h: u32) -> (f32, f32) {
         let (rw, rh) = self.rotation.dims(img_w, img_h);
-        (rw as f32 * self.scale, rh as f32 * self.scale)
+        // Forged scale reported NaN/inf geometry to
+        // layout: past MAX_SCALE is forged state (fit and
+        // zoom never produce it), so clamp like the agent
+        // facade's sane_scale.
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale.min(MAX_SCALE)
+        } else {
+            1.0
+        };
+        (rw as f32 * scale, rh as f32 * scale)
     }
 
     /// Where the rotated image lands on screen (logical px).
     pub fn display_rect(&self, vp: Rect, img_w: u32, img_h: u32) -> Rect {
         let (dw, dh) = self.displayed_size(img_w, img_h);
         let c = vp.center();
+        let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
         Rect::new(
-            c.x + self.pan.x - dw / 2.0,
-            c.y + self.pan.y - dh / 2.0,
+            sane(c.x) + sane(self.pan.x) - dw / 2.0,
+            sane(c.y) + sane(self.pan.y) - dh / 2.0,
             dw,
             dh,
         )
@@ -97,23 +107,90 @@ impl ViewTransform {
     /// viewport is centred (pan 0); a larger axis may pan only until
     /// its edge meets the viewport edge, never past it into void.
     pub fn clamp_pan(&mut self, vp: Rect, img_w: u32, img_h: u32) {
+        // An invalid viewport/image is a no-op (as in
+        // zoom_at): NaN geometry collapsed the pan limits
+        // to 0 and destroyed a valid pan.
+        if img_w == 0
+            || img_h == 0
+            || !vp.x().is_finite()
+            || !vp.y().is_finite()
+            || !vp.width().is_finite()
+            || !vp.height().is_finite()
+            || vp.width() <= 0.0
+            || vp.height() <= 0.0
+        {
+            return;
+        }
+        // Non-finite scale/pan (hostile state) must not
+        // propagate: NaN pan survived clamp and poisoned
+        // every later transform.
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            self.scale = 1.0;
+        }
+        self.scale = self.scale.min(MAX_SCALE);
         let (dw, dh) = self.displayed_size(img_w, img_h);
         let max_x = ((dw - vp.width()) / 2.0).max(0.0);
         let max_y = ((dh - vp.height()) / 2.0).max(0.0);
-        self.pan.x = self.pan.x.clamp(-max_x, max_x);
-        self.pan.y = self.pan.y.clamp(-max_y, max_y);
+        let clamp_axis = |v: f32, max: f32| {
+            if v.is_finite() && max.is_finite() {
+                v.clamp(-max, max)
+            } else {
+                0.0
+            }
+        };
+        self.pan.x = clamp_axis(self.pan.x, max_x);
+        self.pan.y = clamp_axis(self.pan.y, max_y);
     }
 
     /// Multiply scale by `factor`, keeping the image point under
     /// `anchor` (screen logical px) fixed under the cursor — the
     /// behaviour that makes wheel zoom feel right.
     pub fn zoom_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, factor: f32) {
-        if img_w == 0 || img_h == 0 || factor <= 0.0 {
+        if img_w == 0
+            || img_h == 0
+            || !vp.x().is_finite()
+            || !vp.y().is_finite()
+            || !vp.width().is_finite()
+            || !vp.height().is_finite()
+            || vp.width() <= 0.0
+            || vp.height() <= 0.0
+            || !factor.is_finite()
+            || factor <= 0.0
+            || !anchor.x.is_finite()
+            || !anchor.y.is_finite()
+            // The anchor is a screen point: outside the
+            // viewport it overflowed the pan arithmetic and
+            // the image jumped instead of zooming in place.
+            || anchor.x < vp.left()
+            || anchor.x > vp.right()
+            || anchor.y < vp.top()
+            || anchor.y > vp.bottom()
+        {
             return;
         }
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            self.scale = 1.0;
+        }
+        self.scale = self.scale.min(MAX_SCALE);
+        if !self.pan.x.is_finite() {
+            self.pan.x = 0.0;
+        }
+        if !self.pan.y.is_finite() {
+            self.pan.y = 0.0;
+        }
         let old = self.scale;
-        let new = (old * factor).clamp(MIN_SCALE, MAX_SCALE);
-        if (new - old).abs() < f32::EPSILON {
+        // Fit legitimately sits below MIN_SCALE for huge
+        // images: the floor must not snap a zoom-out (or
+        // factor 1.0) into a zoom-in, nor freeze it.
+        let floor = if old < MIN_SCALE {
+            f32::MIN_POSITIVE
+        } else {
+            MIN_SCALE
+        };
+        let new = (old * factor).clamp(floor, MAX_SCALE);
+        // Relative, not absolute: at a tiny fit scale an
+        // absolute epsilon froze every zoom step.
+        if new == old {
             return;
         }
         let c = vp.center();
@@ -130,30 +207,89 @@ impl ViewTransform {
 
     /// Set an absolute scale (1.0 = 100%), zooming around `anchor`.
     pub fn set_scale_at(&mut self, vp: Rect, img_w: u32, img_h: u32, anchor: Point, scale: f32) {
-        if self.scale > 0.0 {
-            self.zoom_at(vp, img_w, img_h, anchor, scale / self.scale);
+        if scale.is_finite()
+            && scale > 0.0
+            && vp.x().is_finite()
+            && vp.y().is_finite()
+            && vp.width().is_finite()
+            && vp.height().is_finite()
+            && vp.width() > 0.0
+            && vp.height() > 0.0
+            && anchor.x.is_finite()
+            && anchor.y.is_finite()
+            && anchor.x >= vp.left()
+            && anchor.x <= vp.right()
+            && anchor.y >= vp.top()
+            && anchor.y <= vp.bottom()
+        {
+            // Repair forged scale like zoom_at/clamp_pan do:
+            // NaN made this a permanent no-op, and a
+            // subnormal scale overflowed the factor to inf.
+            if !self.scale.is_finite() || self.scale <= 0.0 {
+                self.scale = 1.0;
+            }
+            self.scale = self.scale.min(MAX_SCALE);
+            let factor = scale / self.scale;
+            if factor.is_finite() && factor > 0.0 {
+                self.zoom_at(vp, img_w, img_h, anchor, factor);
+            } else {
+                // Direct set: zoom_at's factor path cannot
+                // represent this ratio.
+                self.scale = scale.clamp(MIN_SCALE.min(self.scale), MAX_SCALE);
+                self.clamp_pan(vp, img_w, img_h);
+            }
         }
     }
 
     /// Image-space (rotated) coordinates under a screen point.
     pub fn screen_to_image(&self, vp: Rect, img_w: u32, img_h: u32, p: Point) -> Point {
+        if !self.scale.is_finite()
+            || self.scale <= 0.0
+            || !self.pan.x.is_finite()
+            || !self.pan.y.is_finite()
+            || !p.x.is_finite()
+            || !p.y.is_finite()
+            || !vp.x().is_finite()
+            || !vp.y().is_finite()
+            || !vp.width().is_finite()
+            || !vp.height().is_finite()
+        {
+            return Point::ZERO;
+        }
         let (rw, rh) = self.rotation.dims(img_w, img_h);
         let c = vp.center();
-        Point::new(
-            (p.x - (c.x + self.pan.x)) / self.scale + rw as f32 / 2.0,
-            (p.y - (c.y + self.pan.y)) / self.scale + rh as f32 / 2.0,
-        )
+        let scale = self.scale.min(MAX_SCALE);
+        let out = Point::new(
+            (p.x - (c.x + self.pan.x)) / scale + rw as f32 / 2.0,
+            (p.y - (c.y + self.pan.y)) / scale + rh as f32 / 2.0,
+        );
+        // A far-away point divided by a tiny scale
+        // overflowed to inf image coordinates.
+        if out.x.is_finite() && out.y.is_finite() {
+            out
+        } else {
+            Point::ZERO
+        }
     }
 }
 
 pub fn fit_scale(vp: Rect, img_w: u32, img_h: u32, rotation: Rotation) -> f32 {
     let (rw, rh) = rotation.dims(img_w, img_h);
-    if rw == 0 || rh == 0 || vp.width() <= 0.0 || vp.height() <= 0.0 {
+    if rw == 0
+        || rh == 0
+        || !vp.width().is_finite()
+        || !vp.height().is_finite()
+        || vp.width() <= 0.0
+        || vp.height() <= 0.0
+    {
         return 1.0;
     }
+    // Fit means the whole image inside the viewport: the
+    // interactive zoom floor must not clamp fit, or a huge
+    // image "fits" overflowing the window many times over.
     (vp.width() / rw as f32)
         .min(vp.height() / rh as f32)
-        .clamp(MIN_SCALE, MAX_SCALE)
+        .clamp(f32::MIN_POSITIVE, MAX_SCALE)
 }
 
 /// Map rotated-image coordinates back to original-image coordinates.
@@ -202,10 +338,31 @@ pub fn blit_transformed(
     t: &ViewTransform,
     device_scale: f32,
 ) {
-    if img.width == 0 || img.height == 0 || t.scale <= 0.0 {
+    if img.width == 0
+        || img.height == 0
+        || !t.scale.is_finite()
+        || t.scale <= 0.0
+        // A non-finite pan/viewport used to slip past the
+        // clip math (NaN comparisons are all false) and
+        // paint the corner pixel across the viewport.
+        || !t.pan.x.is_finite()
+        || !t.pan.y.is_finite()
+        || !vp.left().is_finite()
+        || !vp.top().is_finite()
+        || !vp.width().is_finite()
+        || !vp.height().is_finite()
+        || vp.width() <= 0.0
+        || vp.height() <= 0.0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
         return;
     }
-    let k = device_scale.max(0.25);
+    // A non-positive/non-finite device scale is forged
+    // state, not a request to paint at a clamped scale.
+    if !device_scale.is_finite() || device_scale <= 0.0 {
+        return;
+    }
+    let k = device_scale.clamp(0.25, 16.0);
     let rect = t.display_rect(vp, img.width, img.height);
     let clip = match rect.intersect(vp) {
         Some(r) => r,
@@ -254,7 +411,15 @@ pub fn blit_fit(fb: &mut Framebuffer, img: &Image, rect: Rect, device_scale: f32
     let sy = rect.height() / img.height as f32;
     let scale = if cover { sx.max(sy) } else { sx.min(sy) };
     let t = ViewTransform {
-        scale: scale.clamp(MIN_SCALE, MAX_SCALE),
+        // No interactive-zoom floor here: fitting a huge
+        // image into a small cell needs a scale below
+        // MIN_SCALE, or the thumbnail centre-crops instead
+        // of fitting whole (see fit_scale).
+        scale: if scale.is_finite() && scale > 0.0 {
+            scale.min(MAX_SCALE)
+        } else {
+            1.0
+        },
         pan: Point::ZERO,
         rotation: Rotation::Deg0,
     };

@@ -32,7 +32,7 @@
 //! closed; forged public-field values are re-validated
 //! iteratively before bounded recursion; slicing is char-boundary
 //! safe and inflatable arithmetic is checked/saturating.
-use crate::leap17::{validate_json_value, JsonValue};
+use crate::leap17::{json_scalar_bytes, validate_json_value, JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -491,7 +491,9 @@ fn toml_scalar(raw: &str) -> Option<JsonValue> {
     }
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(digits) = clean.strip_prefix(prefix) {
-            if digits.is_empty() {
+            // `from_str_radix` accepts a sign after the prefix
+            // (`0x-1`); TOML does not (proof9).
+            if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
                 return None;
             }
             let v = i64::from_str_radix(digits, radix).ok()?;
@@ -512,12 +514,25 @@ fn toml_scalar(raw: &str) -> Option<JsonValue> {
     None
 }
 fn valid_underscores(raw: &str) -> bool {
-    // Underscores must sit between digits (or after 0x/0o/0b).
+    // Underscores must sit between digits of the value's own
+    // radix (proof9: alphanumeric neighbours let `1_e2` and
+    // `0x_ff` through; TOML allows neither).
     let b = raw.as_bytes();
+    let digit = |c: u8| -> bool {
+        if raw.starts_with("0x") {
+            c.is_ascii_hexdigit()
+        } else if raw.starts_with("0o") {
+            (b'0'..=b'7').contains(&c)
+        } else if raw.starts_with("0b") {
+            c == b'0' || c == b'1'
+        } else {
+            c.is_ascii_digit()
+        }
+    };
     for (i, &c) in b.iter().enumerate() {
         if c == b'_' {
-            let prev_ok = i > 0 && (b[i - 1].is_ascii_alphanumeric());
-            let next_ok = i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric();
+            let prev_ok = i > 0 && digit(b[i - 1]);
+            let next_ok = i + 1 < b.len() && digit(b[i + 1]);
             if !prev_ok || !next_ok {
                 return false;
             }
@@ -879,6 +894,8 @@ struct YamlParser {
     pos: usize,
     anchors: HashMap<String, JsonValue>,
     nodes: usize,
+    /// Aggregate scalar bytes copied by alias expansion.
+    alias_scalar_bytes: usize,
 }
 fn strip_yaml_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
@@ -994,6 +1011,7 @@ fn parse_yaml_one(text: &str) -> Res<JsonValue> {
         pos: 0,
         anchors: HashMap::new(),
         nodes: 0,
+        alias_scalar_bytes: 0,
     };
     let value = p.parse_block(0, 0)?;
     p.skip_blank();
@@ -1292,15 +1310,27 @@ impl YamlParser {
             if !valid_anchor_name(name) {
                 return Err(err("bad alias"));
             }
-            let target = self
-                .anchors
+            let (scalar_bytes, nodes) = {
+                let target = self
+                    .anchors
+                    .get(name)
+                    .ok_or_else(|| err(format!("unknown alias *{name}")))?;
+                (json_scalar_bytes(target), count_nodes(target))
+            };
+            // Alias expansion is charged per node copied, so
+            // exponential anchor bombs hit the cap — and per
+            // scalar byte copied, checked *before* cloning:
+            // node count alone let a 400KB anchored scalar be
+            // aliased 50k times (~20GB) inside the input cap.
+            if self.alias_scalar_bytes.saturating_add(scalar_bytes) > MAX_LEAP18_BYTES {
+                return Err(err("alias expansion exceeds scalar byte cap"));
+            }
+            self.charge(nodes)?;
+            self.alias_scalar_bytes += scalar_bytes;
+            self.anchors
                 .get(name)
                 .cloned()
-                .ok_or_else(|| err(format!("unknown alias *{name}")))?;
-            // Alias expansion is charged per node copied, so
-            // exponential anchor bombs hit the cap.
-            self.charge(count_nodes(&target))?;
-            target
+                .ok_or_else(|| err(format!("unknown alias *{name}")))?
         } else if body.starts_with('[') {
             if !body.ends_with(']') {
                 return Err(err("unterminated flow sequence"));
@@ -1552,15 +1582,30 @@ fn yaml_plain_scalar(body: &str) -> Res<JsonValue> {
     if s.contains(": ") || s.ends_with(':') {
         return Err(err(format!("bad plain scalar {s:?}")));
     }
-    let clean: String = s.chars().filter(|c| *c != '_').collect();
+    // Underscores only between digits (proof9: `_1`, `1__2`,
+    // `1_`, `0_x10` decoded as numbers); a leading '+' is not
+    // YAML 1.2 core-schema numeric either, and a sign after a
+    // radix prefix (`0x-1`) is a plain string.
+    if s.starts_with('+') {
+        return Ok(JsonValue::String(s.to_string()));
+    }
+    let clean: String = if valid_underscores(s) {
+        s.chars().filter(|c| *c != '_').collect()
+    } else {
+        s.to_string()
+    };
     if let Some(hex) = clean.strip_prefix("0x") {
-        if let Ok(v) = i64::from_str_radix(hex, 16) {
-            return Ok(JsonValue::Number(v.to_string()));
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(v) = i64::from_str_radix(hex, 16) {
+                return Ok(JsonValue::Number(v.to_string()));
+            }
         }
     }
     if let Some(oct) = clean.strip_prefix("0o") {
-        if let Ok(v) = i64::from_str_radix(oct, 8) {
-            return Ok(JsonValue::Number(v.to_string()));
+        if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            if let Ok(v) = i64::from_str_radix(oct, 8) {
+                return Ok(JsonValue::Number(v.to_string()));
+            }
         }
     }
     if is_toml_decimal_int(&clean)
@@ -1580,7 +1625,11 @@ fn yaml_plain_scalar(body: &str) -> Res<JsonValue> {
     Ok(JsonValue::String(s.to_string()))
 }
 fn is_yaml_float(s: &str) -> bool {
-    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    // No leading '+' in the YAML 1.2 core schema (proof9).
+    if s.starts_with('+') {
+        return false;
+    }
+    let body = s.strip_prefix('-').unwrap_or(s);
     if body.is_empty() {
         return false;
     }
@@ -1618,7 +1667,21 @@ fn fold_block_lines(lines: &[String]) -> String {
 /// Emit a data value as block-style YAML.
 pub fn emit_yaml(value: &JsonValue) -> Res<String> {
     validate_json_value(value).map_err(|e| err(e.message))?;
+    // Aggregate scalar precheck, as in serialize_json: the
+    // post-write cap alone let forged values expand to
+    // nodes x string-cap bytes first.
+    if json_scalar_bytes(value) > MAX_LEAP18_BYTES {
+        return Err(err("emitted YAML exceeds cap"));
+    }
     let mut out = String::new();
+    // Empty root containers are scalars ({} / []): the block
+    // emitter wrote nothing for them, which parses back as
+    // null (proof14).
+    if let Some(scalar) = yaml_scalar_text(value) {
+        out.push_str(&scalar);
+        out.push('\n');
+        return Ok(out);
+    }
     emit_yaml_block(value, 0, &mut out)?;
     if out.len() > MAX_LEAP18_BYTES {
         return Err(err("emitted YAML exceeds cap"));
@@ -4178,5 +4241,61 @@ mod tests {
         };
         assert!(bad_date.add_days(1).is_none());
         assert!(parse_duration("P999999999999999999Y").is_none());
+    }
+    #[test]
+    fn proof8_yaml_alias_charges_scalar_bytes() {
+        // Alias expansion charged node count only: a 400KB
+        // anchored scalar aliased 50k times cloned ~20GB
+        // inside the 1MiB input cap.
+        let yaml = format!(
+            "a: &a \"{}\"\nb: [{}]\n",
+            "x".repeat(400_000),
+            vec!["*a"; 50_000].join(",")
+        );
+        assert!(parse_yaml(&yaml).is_err());
+        // Ordinary aliases still work.
+        let v = parse_yaml("a: &a hello\nb: *a\n").unwrap();
+        assert_eq!(v.get("b").and_then(|v| v.as_str()), Some("hello"));
+    }
+    #[test]
+    fn proof9_radix_sign_and_underscore_laxity() {
+        // A sign after the radix prefix is not a number in
+        // TOML or YAML; Rust's from_str_radix accepts one.
+        for bad in [
+            "a = 0x-1\n",
+            "a = 0b-1\n",
+            "a = 0o+17\n",
+            "a = 1_e2\n",
+            "a = 0x_ff\n",
+        ] {
+            assert!(parse_toml(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse_toml("a = 0xff\n").is_ok());
+        assert!(parse_toml("a = 1_000\n").is_ok());
+        for (doc, want) in [
+            ("a: 0x-1\n", "0x-1"),
+            ("a: 0x+ff\n", "0x+ff"),
+            ("a: _1\n", "_1"),
+            ("a: 1__2\n", "1__2"),
+            ("a: 1_\n", "1_"),
+            ("a: +12\n", "+12"),
+        ] {
+            let v = parse_yaml(doc).unwrap();
+            assert_eq!(v.get("a").and_then(|v| v.as_str()), Some(want), "{doc:?}");
+        }
+        let v = parse_yaml("a: 0xff\n").unwrap();
+        assert_eq!(v.get("a").and_then(|v| v.as_f64()), Some(255.0));
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_yaml_empty_root_containers_roundtrip() {
+        for value in [JsonValue::Object(vec![]), JsonValue::Array(vec![])] {
+            let text = emit_yaml(&value).unwrap();
+            assert_eq!(parse_yaml(&text).unwrap(), value, "emitted {text:?}");
+        }
     }
 }
