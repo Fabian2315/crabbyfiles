@@ -6465,3 +6465,23 @@ app, the testing still owed before the app can be called done.
 - [ ] GUI surface unchanged in this bundle; any future Sieve
       extension editor UI owes Light/Dark/Glass screenshots.
       Mail real-Windows launch retest still owed.
+## Backup partial/catalog surfaces (2026-12-22, chief lane 4, 18:11 cycle)
+- [x] Offline VM: `cargo test -p crabby-backup --offline -j2`
+      (isolated target, debuginfo=0) exit 0 -- 482 lib + 34
+      bin. New: job-shell hostile refusal (symlinked job /
+      snapshots dirs, bad slug, missing dir), sanitized
+      bounded report rows with exact totals (1,005 partials),
+      agent gating (discard needs can_prune), CLI arg
+      validation. CLI smoke on a fixture job dir: --partials
+      exit 1 with partial present / 0 clean, --catalog-check
+      exit 1 UNSOUND naming partial/unparseable/stray file,
+      --discard-partials min-age refusal exit 1 then discard
+      exit 0, missing job dir exit 2.
+- [ ] GUI partial/catalog dialog (Light/Dark/Glass
+      screenshots) and bus registration for
+      backup.partial_snapshots / catalog_check /
+      discard_partials still owed; facade + CLI only here.
+- [ ] Real Windows/macOS proof owed: discard a partial on a
+      real job directory (reparse-point snapshots refusal,
+      lock contention with a live backup), catalog check on
+      a pruned-prefix catalog. VM unit tests only so far.

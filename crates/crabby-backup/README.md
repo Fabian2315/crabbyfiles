@@ -81,7 +81,17 @@ temp directories:
   checkpoints fall through to normal ingest or a fresh partial;
   non-matching partials are never adopted or deleted implicitly.
   Cooperative cancel and ordinary errors still remove the
-  partial. The scan still hashes every source -- resume saves
+  partial. Partials and catalog health are operator-visible:
+  `--partials <job-dir>` lists interrupted backup/import
+  partials with checkpoint state, `--catalog-check <job-dir>`
+  reports chain issues/warnings, partials, unparseable
+  snapshot dirs and non-directory entries by name, and
+  `--discard-partials <job-dir> [--min-age-secs <n>]`
+  explicitly discards partials under the job lock (symlinks
+  and malformed names refuse by name; chunks stay in the
+  store). Agent facade mirrors: `partial_snapshots` /
+  `catalog_check` reads, prune-gated `discard_partials`.
+  GUI dialog and bus registration remain owed. The scan still hashes every source -- resume saves
   the second read (chunking) of already-ingested files.
   Symlinks are preserved as links, never followed: verbatim
   target (relative/absolute/dangling) plus file/dir kind in a
