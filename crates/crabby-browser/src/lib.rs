@@ -170,6 +170,17 @@
 //! `commands.getAll` shaping, and bounded persistence; it
 //! draws no native menu, installs no key listener, and
 //! executes no extension code.
+//! [`extension_bookmarks`] is the `chrome.bookmarks`
+//! backing model: one profile-global bookmark tree with the
+//! permanent folders (root / Bookmarks bar / Other / Mobile),
+//! stable string IDs and `parentId`/`index` ordering,
+//! create/update/move/remove/removeTree, get/getChildren/
+//! getRecent/getSubTree/getTree/search, policy-managed
+//! unmodifiable nodes, import-bracket event suppression, a
+//! bridge to and from the flat [`library`] bookmarks model,
+//! and bounded persistence re-validated whole on load; the
+//! dispatch core delivers its `bookmarks.on*` events, and no
+//! extension code executes.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -216,6 +227,7 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_background;
+pub mod extension_bookmarks;
 pub mod extension_menus;
 pub mod extension_api;
 pub mod extension_cookies;
@@ -370,6 +382,13 @@ pub use extension_action::{
     MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
     MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
     POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
+};
+pub use extension_bookmarks::{
+    BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch,
+    BookmarkTree, BookmarkUnmodifiable, BookmarkUpdate, BOOKMARKS_BAR_ID, MANAGED_BOOKMARKS_ID,
+    MAX_BOOKMARK_DEPTH, MAX_BOOKMARK_NODES, MAX_BOOKMARK_RECENT, MAX_BOOKMARK_STATE_BYTES,
+    MAX_BOOKMARK_TITLE_CHARS, MAX_MANAGED_BOOKMARKS, MOBILE_BOOKMARKS_ID, OTHER_BOOKMARKS_ID,
+    ROOT_ID as BOOKMARK_ROOT_ID,
 };
 pub use extension_install::{
     AckKind, AuditEntry, AuditEvent, CapabilityInventory, CleanupStep, ConsentItem,

@@ -547,6 +547,20 @@ Real today:
   shaping, and bounded persistence re-validated on load.
   Model only: no native menu is drawn, no key listener is
   installed, and no extension code executes (see GAPS.md).
+- **Extension bookmarks model**
+  (`src/extension_bookmarks.rs`): the `chrome.bookmarks`
+  backing model -- one profile-global tree with the
+  permanent folders (root, Bookmarks bar, Other, Mobile),
+  stable string IDs, `parentId`/`index` ordering,
+  create/update/move/remove/removeTree, get/getChildren/
+  getRecent/getSubTree/getTree/search (free-text and exact
+  query-object forms), policy-managed unmodifiable nodes,
+  import-bracket event suppression, change events
+  broadcast through the dispatch core, a bridge to/from
+  the flat library bookmarks model, and bounded
+  persistence re-validated whole on load. Model only: the
+  shell bookmarks page still reads the flat model, no sync
+  transport, and no extension code executes (see GAPS.md).
 - **Extension API dispatch core**
   (`src/extension_api.rs`): the `chrome.*`/`browser.*`
   surface as a deterministic dispatch model -- a catalog of
@@ -600,6 +614,19 @@ Real today:
   Decision/model layer: live fetch/`document.cookie` sync,
   web `Set-Cookie` onChanged firing, and executing extension
   code remain owed (see GAPS.md).
+  `i18n` predefined messages + UI language,
+  `tabs.sendMessage`/`connect`/`getCurrent`,
+  `contextMenus.*`/`commands.getAll`, and `bookmarks.*`
+  into the profile-global bookmark tree (events broadcast
+  to every listening extension). Namespaces
+  without a backing model (cookies, history,
+  downloads, notifications, scripting, tabs inventory, ...)
+  are catalogued and refuse by name after gating, never fake
+  success. Alarms, global action state, menus/commands,
+  and the bookmark tree persist bounded and
+  re-validated; listeners/ports/pending/per-tab state are
+  session-only. Dispatch/planning only: no extension script
+  executes and no JS facade is injected yet (see GAPS.md).
 - **Extension action/popup/options/side-panel UI model**
   (`src/extension_action.rs`): per-extension toolbar state
   over the manifest -- global vs per-tab overrides for

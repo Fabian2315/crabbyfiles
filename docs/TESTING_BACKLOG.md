@@ -6501,3 +6501,28 @@ app, the testing still owed before the app can be called done.
       real job directory (reparse-point snapshots refusal,
       lock contention with a live backup), catalog check on
       a pruned-prefix catalog. VM unit tests only so far.
+## Browser extension bookmarks backing model (2026-12-22, chief/2311-1222-lane2)
+      --offline -j2 --lib -- extension_bookmarks
+      extension_api extension_background` -- 33 passed,
+      0 failed (9 new bookmark-tree tests: permanent
+      folders/create defaults, hostile URL/parent/index/
+      title/depth refusals, update/move/remove/reorder
+      events, search + recent, managed unmodifiable,
+      import-bracket suppression, library bridge +
+      import dedupe, persistence round-trip + tamper/
+      truncation/mutation refusal, seeded operation sweep;
+      1 new dispatch test: permission/context gating,
+      event broadcast to both listening extensions,
+      hostile argument shapes, API state v3 round-trip,
+      forget-extension keeps profile bookmarks).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      953 passed, 0 failed (943 base + 10 new); `rustfmt`
+      clean on touched modules, no new warnings in touched
+      files (pre-existing warnings elsewhere untouched).
+- [ ] Shell proof owed: bookmarks page adopting the tree
+      model (Light/Dark/Glass), user reorder/import/managed
+      policy feeding `deliver_bookmark_events`, and a real
+      extension runtime executing handlers on
+      Windows/macOS/Linux; offline model + dispatch only.
+- [ ] Real-Windows Browser proof incl. TLS ROOT-store
+      retest (still owed by Roshan; not claimed here).

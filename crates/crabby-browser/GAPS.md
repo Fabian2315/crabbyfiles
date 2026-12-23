@@ -422,7 +422,29 @@ what is real today; this file is the owed list.
   `commands.getAll`, and bounded persistence re-validated
   whole on load. Still owed there: shell rendering of the
   menu plan (Light/Dark/Glass), a native key listener, and
-  executing extension handlers.
+  executing extension handlers. The bookmarks backing model
+  landed 2026-12-22 (`src/extension_bookmarks.rs`): one
+  profile-global `chrome.bookmarks` tree (permanent root /
+  Bookmarks bar / Other / Mobile folders, stable string
+  IDs, `parentId`/`index` ordering, `dateAdded` /
+  `dateGroupModified`), create/update/move/remove/
+  removeTree, get/getChildren/getRecent/getSubTree/
+  getTree/search (free-text token-AND and exact
+  `{title, url}` query objects), policy-managed
+  `unmodifiable: "managed"` nodes extensions cannot touch,
+  import-bracket event suppression
+  (onImportBegan/onImportEnded), onCreated/onRemoved/
+  onChanged/onMoved/onChildrenReordered deliveries
+  broadcast to every listening extension through the
+  dispatch core, a bridge to/from the flat
+  `library::Bookmarks` shell model (import dedupes by URL),
+  and bounded persistence re-validated whole on load (API
+  host state v3; v1/v2 states still load). Still owed
+  there: the shell bookmarks page adopting the tree (it
+  still reads the flat library model), executing extension
+  handlers, sync transport, and `javascript:` bookmarklets
+  (refused by the library model's click-to-run rule, a
+  labeled subset choice).
   The declarativeNetRequest static-ruleset model landed on top
   of the manifest model (2026-12-22,
   `src/declarative_net.rs`): ruleset parse/validate with
@@ -444,8 +466,10 @@ what is real today; this file is the owed list.
   connect port routing with sender validation, alarms
   scheduling/firing, action/browserAction/pageAction
   per-tab state with click planning, i18n predefined
-  messages, and tabs messaging; namespaces without a
-  backing model (cookies, history, bookmarks, downloads,
+  messages, tabs messaging, contextMenus/commands, and
+  bookmarks (profile-global tree, events broadcast to all
+  listeners); namespaces without a
+  backing model (cookies, history, downloads,
   notifications, webNavigation, webRequest,
   messages, tabs messaging, and (2026-12-22,
   `src/extension_cookies.rs`) `cookies.get`/`getAll`/`set`/

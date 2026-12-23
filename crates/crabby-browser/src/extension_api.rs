@@ -44,8 +44,11 @@
 //!   `pageAction.*` (MV2) per-tab badge/title/popup/enable
 //!   state, `contextMenus.create/update/remove/removeAll`
 //!   and `commands.getAll` into
-//!   [`crate::extension_menus`], and `i18n` predefined
-//!   messages plus UI language.
+//!   [`crate::extension_menus`], `bookmarks.*` into the
+//!   profile-global tree in [`crate::extension_bookmarks`]
+//!   (with `bookmarks.on*` deliveries broadcast to every
+//!   listening extension, since the tree is shared), and
+//!   `i18n` predefined messages plus UI language.
 //! - Event listeners are registered per context and gated by
 //!   the same catalog; deliveries are planned values the
 //!   runtime would hand to those contexts. Alarms and global
@@ -65,6 +68,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::extension_cookies::{
     CookieCaller, CookieChange, ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails,
     GetDetails, PartitionFilter, PartitionKeyInput, RemoveDetails, SetDetails,
+};
+use crate::extension_bookmarks::{
+    BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch, BookmarkTree,
+    BookmarkUnmodifiable, BookmarkUpdate,
 };
 use crate::extension_menus::{
     ExtensionMenus, MenuContext, MenuCreate, MenuItemType, MenuUpdate, ShortcutPlatform,
@@ -730,13 +737,48 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         false,
     ),
+    // bookmarks: backed by the profile-global tree in
+    // extension_bookmarks (see dispatch_bookmarks).
+    api("bookmarks", "get", Some("bookmarks"), Both, CTX_MAIN, true),
+    api(
+        "bookmarks",
+        "getChildren",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "bookmarks",
+        "getRecent",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
     api(
         "bookmarks",
         "getTree",
         Some("bookmarks"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "bookmarks",
+        "getSubTree",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "bookmarks",
+        "search",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "bookmarks",
@@ -744,7 +786,16 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("bookmarks"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api("bookmarks", "move", Some("bookmarks"), Both, CTX_MAIN, true),
+    api(
+        "bookmarks",
+        "update",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "bookmarks",
@@ -752,7 +803,71 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("bookmarks"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "bookmarks",
+        "removeTree",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onCreated",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onRemoved",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onChanged",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onMoved",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onChildrenReordered",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onImportBegan",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "bookmarks",
+        "onImportEnded",
+        Some("bookmarks"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "downloads",
@@ -1296,8 +1411,9 @@ struct PendingPermissionRequest {
 }
 
 /// The dispatch host: alarms, action state, listeners,
-/// ports, pending messages/requests, and per-extension
-/// `lastError`. One per browser profile; the registry and
+/// ports, pending messages/requests, the profile bookmark
+/// tree, and per-extension `lastError`. One per browser
+/// profile; the registry and
 /// storage store are passed to each dispatch so grants and
 /// data always come from their owning models.
 pub struct ExtensionApiHost {
@@ -1309,6 +1425,7 @@ pub struct ExtensionApiHost {
     pending_messages: BTreeMap<u64, PendingMessage>,
     pending_requests: BTreeMap<u64, PendingPermissionRequest>,
     menus: ExtensionMenus,
+    bookmarks: BookmarkTree,
     last_error: BTreeMap<String, String>,
     cookies: ExtensionCookies,
     next_port_id: u64,
@@ -1338,6 +1455,7 @@ impl ExtensionApiHost {
             pending_messages: BTreeMap::new(),
             pending_requests: BTreeMap::new(),
             menus: ExtensionMenus::new(ShortcutPlatform::host()),
+            bookmarks: BookmarkTree::new(),
             last_error: BTreeMap::new(),
             cookies: ExtensionCookies::new(),
             next_port_id: 1,
@@ -1361,6 +1479,23 @@ impl ExtensionApiHost {
     pub fn menus(&self) -> &ExtensionMenus {
         &self.menus
     }
+    /// The profile-global bookmark tree dispatch writes
+    /// into; the shell renders it and feeds user edits
+    /// (reorder, managed policy, library import) through
+    /// [`Self::deliver_bookmark_events`].
+    pub fn bookmarks_mut(&mut self) -> &mut BookmarkTree {
+        &mut self.bookmarks
+    }
+    pub fn bookmarks(&self) -> &BookmarkTree {
+        &self.bookmarks
+    }
+    /// Listener deliveries for bookmark changes made outside
+    /// dispatch (shell edits, policy, import): every
+    /// registered `bookmarks.on*` listener hears them, as
+    /// the tree is profile-global.
+    pub fn deliver_bookmark_events(&self, events: &[BookmarkEvent]) -> Vec<ApiEventDelivery> {
+        self.bookmark_deliveries(events)
+    }
     pub fn alarm_count(&self, extension_id: &str) -> usize {
         self.alarms
             .keys()
@@ -1377,6 +1512,9 @@ impl ExtensionApiHost {
         self.alarms.retain(|(id, _), _| id != extension_id);
         self.action.remove(extension_id);
         self.menus.forget_extension(extension_id);
+        // The bookmark tree is profile data, not extension
+        // state: uninstalling an extension never deletes the
+        // user's bookmarks.
         self.last_error.remove(extension_id);
         self.pending_messages
             .retain(|_, m| m.receiver_id != extension_id);
@@ -1464,6 +1602,7 @@ impl ExtensionApiHost {
         for state in self.action.values_mut() {
             state.tabs.clear();
         }
+        self.bookmarks.cancel_import();
     }
 }
 
@@ -1782,6 +1921,8 @@ impl ExtensionApiHost {
             self.dispatch_context_menus(ext, call)
         } else if path.starts_with("commands.") {
             self.dispatch_commands(registry, ext, call)
+        } else if path.starts_with("bookmarks.") {
+            self.dispatch_bookmarks(call, now_ms)
         } else if path.starts_with("i18n.") {
             self.dispatch_i18n(ext, call)
         } else if path.starts_with("tabs.") {
@@ -3844,6 +3985,35 @@ fn cookie_value(cookie: &ExtCookie) -> StorageValue {
                     StorageValue::Bool(key.has_cross_site_ancestor),
                 ),
             ]),
+// ---------------------------------------------------------------- bookmarks dispatch
+
+/// Chrome's `BookmarkTreeNode` shape: `parentId`/`index`
+/// absent on the root, `url` absent on folders,
+/// `dateGroupModified` only on folders whose contents have
+/// changed, `unmodifiable: "managed"` only on policy nodes
+/// (permanent folders carry no marker, as in Chrome),
+/// `children` only on tree reads.
+fn bookmark_node_value(node: &BookmarkNode) -> StorageValue {
+    let mut pairs: Vec<(&str, StorageValue)> = vec![("id", s(&node.id))];
+    if let Some(parent) = &node.parent_id {
+        pairs.push(("parentId", s(parent)));
+        pairs.push(("index", StorageValue::Num(node.index as f64)));
+    }
+    pairs.push(("title", s(&node.title)));
+    if let Some(url) = &node.url {
+        pairs.push(("url", s(url)));
+    }
+    pairs.push(("dateAdded", StorageValue::Num(node.date_added_ms as f64)));
+    if let Some(modified) = node.date_group_modified_ms {
+        pairs.push(("dateGroupModified", StorageValue::Num(modified as f64)));
+    }
+    if node.unmodifiable == Some(BookmarkUnmodifiable::Managed) {
+        pairs.push(("unmodifiable", s("managed")));
+    }
+    if let Some(children) = &node.children {
+        pairs.push((
+            "children",
+            arr(children.iter().map(bookmark_node_value).collect()),
         ));
     }
     obj(pairs)
@@ -4109,6 +4279,232 @@ impl ExtensionApiHost {
             }
             _ => return Err(format!("no such API: {}", call.path)),
         }
+fn bookmark_event_payload(event: &BookmarkEvent) -> StorageValue {
+    match event {
+        BookmarkEvent::Created { node } => obj(vec![
+            ("id", s(&node.id)),
+            ("bookmark", bookmark_node_value(node)),
+        ]),
+        BookmarkEvent::Removed {
+            id,
+            parent_id,
+            index,
+            node,
+        } => obj(vec![
+            ("id", s(id)),
+            (
+                "removeInfo",
+                obj(vec![
+                    ("parentId", s(parent_id)),
+                    ("index", StorageValue::Num(*index as f64)),
+                    ("node", bookmark_node_value(node)),
+                ]),
+            ),
+        ]),
+        BookmarkEvent::Changed { id, title, url } => {
+            let mut change: Vec<(&str, StorageValue)> = vec![("title", s(title))];
+            if let Some(url) = url {
+                change.push(("url", s(url)));
+            }
+            obj(vec![("id", s(id)), ("changeInfo", obj(change))])
+        }
+        BookmarkEvent::Moved {
+            id,
+            parent_id,
+            index,
+            old_parent_id,
+            old_index,
+        } => obj(vec![
+            ("id", s(id)),
+            (
+                "moveInfo",
+                obj(vec![
+                    ("parentId", s(parent_id)),
+                    ("index", StorageValue::Num(*index as f64)),
+                    ("oldParentId", s(old_parent_id)),
+                    ("oldIndex", StorageValue::Num(*old_index as f64)),
+                ]),
+            ),
+        ]),
+        BookmarkEvent::ChildrenReordered { id, child_ids } => obj(vec![
+            ("id", s(id)),
+            ("reorderInfo", obj(vec![("childIds", str_arr(child_ids))])),
+        ]),
+        BookmarkEvent::ImportBegan | BookmarkEvent::ImportEnded => obj(vec![]),
+    }
+}
+
+fn bookmark_index(map: &BTreeMap<String, StorageValue>) -> Result<Option<usize>, String> {
+    match map.get("index") {
+        None => Ok(None),
+        Some(value) => {
+            let n = as_num(value, "index")?;
+            if n < 0.0 || n.fract() != 0.0 || n > 1_000_000.0 {
+                return Err("index must be a non-negative integer".into());
+            }
+            Ok(Some(n as usize))
+        }
+    }
+}
+
+fn bookmark_opt_str(
+    map: &BTreeMap<String, StorageValue>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(value) => Ok(Some(as_str(value, key)?.to_string())),
+    }
+}
+
+impl ExtensionApiHost {
+    /// Deliveries for bookmark events: the tree is
+    /// profile-global, so every registered listener for the
+    /// event hears it (the caller included, as in Chrome).
+    /// Registration was permission-gated; a listener whose
+    /// extension has since been forgotten is already gone.
+    fn bookmark_deliveries(&self, events: &[BookmarkEvent]) -> Vec<ApiEventDelivery> {
+        let mut out = Vec::new();
+        for event in events {
+            let name = event.event_name();
+            let payload = bookmark_event_payload(event);
+            for listener in self.listeners.iter().filter(|l| l.event == name) {
+                out.push(ApiEventDelivery {
+                    extension_id: listener.extension_id.clone(),
+                    context: listener.kind,
+                    tab_id: listener.tab_id,
+                    event: name.to_string(),
+                    payload: payload.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn dispatch_bookmarks(&mut self, call: &ApiCall, now_ms: u64) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("bookmarks.").unwrap_or_default();
+        let args = &call.args;
+        let mut outcome = ApiOutcome::ok(None);
+        let mut events: Vec<BookmarkEvent> = Vec::new();
+        match method {
+            "get" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let ids = match &args[0] {
+                    StorageValue::Str(id) => vec![id.clone()],
+                    StorageValue::Arr(_) => as_str_list(&args[0], "idOrIdList")?,
+                    _ => return Err("idOrIdList must be a string or array of strings".into()),
+                };
+                if ids.len() > 1_000 {
+                    return Err("bookmarks.get ID list past the 1000 cap".into());
+                }
+                let nodes = self.bookmarks.get(&ids)?;
+                outcome.value = Some(arr(nodes.iter().map(bookmark_node_value).collect()));
+            }
+            "getChildren" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let nodes = self.bookmarks.get_children(as_str(&args[0], "id")?)?;
+                outcome.value = Some(arr(nodes.iter().map(bookmark_node_value).collect()));
+            }
+            "getRecent" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let n = as_num(&args[0], "numberOfItems")?;
+                if n < 0.0 || n.fract() != 0.0 || n > 1_000_000.0 {
+                    return Err("numberOfItems must be a non-negative integer".into());
+                }
+                let nodes = self.bookmarks.get_recent(n as usize)?;
+                outcome.value = Some(arr(nodes.iter().map(bookmark_node_value).collect()));
+            }
+            "getTree" => {
+                arg_count(args, 0, 0, &call.path)?;
+                let nodes = self.bookmarks.get_tree();
+                outcome.value = Some(arr(nodes.iter().map(bookmark_node_value).collect()));
+            }
+            "getSubTree" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let nodes = self.bookmarks.get_sub_tree(as_str(&args[0], "id")?)?;
+                outcome.value = Some(arr(nodes.iter().map(bookmark_node_value).collect()));
+            }
+            "search" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let query = match &args[0] {
+                    StorageValue::Str(text) => BookmarkSearch::Text(text.clone()),
+                    StorageValue::Obj(map) => {
+                        check_keys(map, &["title", "url"], "search query")?;
+                        BookmarkSearch::Query {
+                            title: bookmark_opt_str(map, "title")?,
+                            url: bookmark_opt_str(map, "url")?,
+                        }
+                    }
+                    _ => return Err("query must be a string or an object".into()),
+                };
+                let nodes = self.bookmarks.search(&query)?;
+                outcome.value = Some(arr(nodes.iter().map(bookmark_node_value).collect()));
+            }
+            "create" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let map = as_obj(&args[0], "create properties")?;
+                check_keys(
+                    map,
+                    &["parentId", "index", "title", "url"],
+                    "create properties",
+                )?;
+                let (node, fired) = self.bookmarks.create(
+                    &BookmarkCreate {
+                        parent_id: bookmark_opt_str(map, "parentId")?,
+                        index: bookmark_index(map)?,
+                        title: bookmark_opt_str(map, "title")?,
+                        url: bookmark_opt_str(map, "url")?,
+                    },
+                    now_ms,
+                )?;
+                outcome.value = Some(bookmark_node_value(&node));
+                events = fired;
+            }
+            "move" => {
+                arg_count(args, 2, 2, &call.path)?;
+                let id = as_str(&args[0], "id")?.to_string();
+                let map = as_obj(&args[1], "destination")?;
+                check_keys(map, &["parentId", "index"], "destination")?;
+                let (node, fired) = self.bookmarks.move_node(
+                    &id,
+                    &BookmarkDestination {
+                        parent_id: bookmark_opt_str(map, "parentId")?,
+                        index: bookmark_index(map)?,
+                    },
+                    now_ms,
+                )?;
+                outcome.value = Some(bookmark_node_value(&node));
+                events = fired;
+            }
+            "update" => {
+                arg_count(args, 2, 2, &call.path)?;
+                let id = as_str(&args[0], "id")?.to_string();
+                let map = as_obj(&args[1], "changes")?;
+                check_keys(map, &["title", "url"], "changes")?;
+                let (node, fired) = self.bookmarks.update(
+                    &id,
+                    &BookmarkUpdate {
+                        title: bookmark_opt_str(map, "title")?,
+                        url: bookmark_opt_str(map, "url")?,
+                    },
+                    now_ms,
+                )?;
+                outcome.value = Some(bookmark_node_value(&node));
+                events = fired;
+            }
+            "remove" => {
+                arg_count(args, 1, 1, &call.path)?;
+                events = self.bookmarks.remove(as_str(&args[0], "id")?, now_ms)?;
+            }
+            "removeTree" => {
+                arg_count(args, 1, 1, &call.path)?;
+                events = self
+                    .bookmarks
+                    .remove_tree(as_str(&args[0], "id")?, now_ms)?;
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        outcome.events = self.bookmark_deliveries(&events);
         Ok(outcome)
     }
 }
@@ -4116,14 +4512,15 @@ impl ExtensionApiHost {
 // ---------------------------------------------------------------- persistence
 
 impl ExtensionApiHost {
-    /// Serialize alarms + global action state. Listeners,
+    /// Serialize alarms, global action state, menus/
+    /// commands, and the profile bookmark tree. Listeners,
     /// ports, pending messages/requests, per-tab action
     /// state, and lastError are session-only by design.
     /// Length-prefixed fields; [`Self::from_state`]
     /// re-validates everything, so a tampered file cannot
     /// smuggle in state dispatch would refuse.
     pub fn save_state(&self) -> String {
-        let mut out = String::from("CRABBY-EXTENSION-API 2\n");
+        let mut out = String::from("CRABBY-EXTENSION-API 3\n");
         let field = |out: &mut String, value: &str| {
             out.push_str(&value.len().to_string());
             out.push('\n');
@@ -4157,6 +4554,7 @@ impl ExtensionApiHost {
             field(&mut out, if state.enabled { "1" } else { "0" });
         }
         field(&mut out, &self.menus.save_state());
+        field(&mut out, &self.bookmarks.save_state());
         out
     }
 
@@ -4168,10 +4566,19 @@ impl ExtensionApiHost {
         }
         let mut reader = StateReader { rest: state };
         let header = reader.line()?;
-        if header != "CRABBY-EXTENSION-API 1" && header != "CRABBY-EXTENSION-API 2" {
+        if header != "CRABBY-EXTENSION-API 1"
+            && header != "CRABBY-EXTENSION-API 2"
+            && header != "CRABBY-EXTENSION-API 3"
+        {
             return Err(format!("unknown extension API state header \"{header}\""));
         }
-        let version2 = header == "CRABBY-EXTENSION-API 2";
+        // v1: alarms + action. v2: + menus/commands.
+        // v3: + the profile bookmark tree.
+        let version = match header {
+            "CRABBY-EXTENSION-API 1" => 1,
+            "CRABBY-EXTENSION-API 2" => 2,
+            _ => 3,
+        };
         let ui_locale = reader.field()?;
         if ui_locale.is_empty() || ui_locale.len() > 64 {
             return Err("invalid UI locale in extension API state".into());
@@ -4299,9 +4706,13 @@ impl ExtensionApiHost {
                 return Err("duplicate action state in extension API state".into());
             }
         }
-        if version2 {
+        if version >= 2 {
             let menus_state = reader.field()?;
             host.menus = ExtensionMenus::from_state(&menus_state)?;
+        }
+        if version >= 3 {
+            let bookmarks_state = reader.field()?;
+            host.bookmarks = BookmarkTree::from_state(&bookmarks_state)?;
         }
         if !reader.rest.is_empty() {
             return Err("trailing data in extension API state".into());
@@ -5614,12 +6025,195 @@ mod tests {
         )
         .is_ok());
         let state = host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 2"));
+        assert!(state.starts_with("CRABBY-EXTENSION-API 3"));
         let loaded = ExtensionApiHost::from_state(&state).unwrap();
         assert!(loaded.menus().menus.get(&id, "keep").is_some());
         assert_eq!(
             loaded.menus().commands.get_all(&id)[0].shortcut.as_deref(),
             Some("Ctrl+Shift+K")
         );
+    }
+
+    #[test]
+    fn bookmarks_dispatch_events_and_persistence() {
+        let mut registry = ExtensionRegistry::new();
+        let manifest = r#"{"manifest_version":3,"name":"Marks","version":"1.0",
+            "permissions":["bookmarks"],
+            "background":{"service_worker":"bg.js"}}"#;
+        let id = install(&mut registry, manifest, "/ext/marks");
+        let other = install(&mut registry, manifest, "/ext/marks-two");
+        let plain = install(
+            &mut registry,
+            r#"{"manifest_version":3,"name":"Plain","version":"1.0",
+                "background":{"service_worker":"bg.js"}}"#,
+            "/ext/plain",
+        );
+        let mut storage = ExtensionStorage::new();
+        let mut host = ExtensionApiHost::new("en-US");
+        let bg = ApiCaller::background(&id);
+        let bg_other = ApiCaller::background(&other);
+        // Permission gating: no bookmarks permission, no API;
+        // content scripts never get the namespace.
+        let plain_bg = ApiCaller::background(&plain);
+        let denied = host.dispatch(
+            &mut registry,
+            &mut storage,
+            &plain_bg,
+            &ApiCall::new("bookmarks.getTree", vec![]),
+            60_000,
+        );
+        assert!(denied
+            .error
+            .unwrap()
+            .contains("requires the \"bookmarks\" permission"));
+        let content = ApiCaller::content_script(&id, 3, 0, "https://example.com/");
+        assert!(host
+            .register_listener(&registry, &content, "bookmarks.onCreated")
+            .is_err());
+        // Both bookmark extensions listen; events broadcast
+        // to every listener, caller included.
+        host.register_listener(&registry, &bg, "bookmarks.onCreated")
+            .unwrap();
+        host.register_listener(&registry, &bg_other, "bookmarks.onCreated")
+            .unwrap();
+        host.register_listener(&registry, &bg, "bookmarks.onRemoved")
+            .unwrap();
+        let mut now = 60_000u64;
+        let mut call = |host: &mut ExtensionApiHost,
+                        caller: &ApiCaller,
+                        path: &str,
+                        args: Vec<StorageValue>| {
+            now += 1;
+            host.dispatch(
+                &mut registry,
+                &mut storage,
+                caller,
+                &ApiCall::new(path, args),
+                now,
+            )
+        };
+        let created = call(
+            &mut host,
+            &bg,
+            "bookmarks.create",
+            vec![v(
+                r#"{"parentId":"1","title":"Example","url":"https://example.com/"}"#,
+            )],
+        );
+        assert!(created.is_ok(), "{:?}", created.error);
+        let text = created.value.clone().unwrap().to_canonical_json();
+        assert!(text.contains(r#""parentId":"1""#), "{text}");
+        assert!(text.contains(r#""dateAdded":"#), "{text}");
+        assert_eq!(created.events.len(), 2, "broadcast to both listeners");
+        assert!(created
+            .events
+            .iter()
+            .all(|e| e.event == "bookmarks.onCreated"));
+        let node_id = match created.value.unwrap() {
+            StorageValue::Obj(map) => match map.get("id") {
+                Some(StorageValue::Str(id)) => id.clone(),
+                _ => panic!("created node carries an id"),
+            },
+            _ => panic!("created node is an object"),
+        };
+        // Reads: get (string + list), getChildren, getTree,
+        // getSubTree, getRecent, search both forms.
+        assert!(call(&mut host, &bg, "bookmarks.get", vec![s(&node_id)]).is_ok());
+        assert!(call(
+            &mut host,
+            &bg,
+            "bookmarks.get",
+            vec![v(&format!(r#"["{node_id}","1"]"#))],
+        )
+        .is_ok());
+        assert!(call(&mut host, &bg, "bookmarks.getChildren", vec![s("1")]).is_ok());
+        let tree = call(&mut host, &bg, "bookmarks.getTree", vec![]);
+        let text = tree.value.unwrap().to_canonical_json();
+        assert!(text.contains("Bookmarks bar"), "{text}");
+        assert!(text.contains("Example"), "{text}");
+        assert!(call(&mut host, &bg, "bookmarks.getSubTree", vec![s("1")]).is_ok());
+        assert!(call(&mut host, &bg, "bookmarks.getRecent", vec![v("5")]).is_ok());
+        let hits = call(&mut host, &bg_other, "bookmarks.search", vec![s("example")]);
+        assert_eq!(
+            hits.value
+                .unwrap()
+                .to_canonical_json()
+                .matches("Example")
+                .count(),
+            1,
+            "the other extension sees the same profile tree"
+        );
+        assert!(call(
+            &mut host,
+            &bg,
+            "bookmarks.search",
+            vec![v(r#"{"url":"https://example.com/"}"#)],
+        )
+        .is_ok());
+        // Update / move / remove with events; hostile shapes
+        // refuse by name and mutate nothing.
+        assert!(call(
+            &mut host,
+            &bg,
+            "bookmarks.update",
+            vec![s(&node_id), v(r#"{"title":"Example 2"}"#)],
+        )
+        .is_ok());
+        assert!(call(
+            &mut host,
+            &bg,
+            "bookmarks.move",
+            vec![s(&node_id), v(r#"{"parentId":"2","index":0}"#)],
+        )
+        .is_ok());
+        for (path, args) in [
+            (
+                "bookmarks.create",
+                vec![v(r#"{"url":"javascript:alert(1)"}"#)],
+            ),
+            (
+                "bookmarks.create",
+                vec![v(r#"{"parentId":"0","title":"x"}"#)],
+            ),
+            ("bookmarks.create", vec![v(r#"{"bogus":1}"#)]),
+            ("bookmarks.create", vec![v(r#"{"index":-1}"#)]),
+            ("bookmarks.create", vec![v(r#"{"index":1.5}"#)]),
+            ("bookmarks.get", vec![v("42")]),
+            ("bookmarks.getRecent", vec![s("five")]),
+            ("bookmarks.search", vec![v("{}")]),
+            ("bookmarks.remove", vec![s("1")]),
+            ("bookmarks.removeTree", vec![s("999")]),
+        ] {
+            let outcome = call(&mut host, &bg, path, args);
+            assert!(outcome.error.is_some(), "{path} must refuse");
+        }
+        let removed = call(&mut host, &bg, "bookmarks.remove", vec![s(&node_id)]);
+        assert!(removed.is_ok(), "{:?}", removed.error);
+        assert_eq!(removed.events.len(), 1);
+        assert_eq!(removed.events[0].event, "bookmarks.onRemoved");
+        // Persistence v3 round-trips the tree; a v2 state
+        // (no bookmark field) still loads with an empty tree.
+        call(
+            &mut host,
+            &bg,
+            "bookmarks.create",
+            vec![v(r#"{"title":"Kept","url":"https://kept.example/"}"#)],
+        );
+        let state = host.save_state();
+        assert!(state.starts_with("CRABBY-EXTENSION-API 3"));
+        let loaded = ExtensionApiHost::from_state(&state).unwrap();
+        assert_eq!(loaded.bookmarks().len(), host.bookmarks().len());
+        assert!(
+            loaded
+                .bookmarks()
+                .search(&BookmarkSearch::Text("kept".into()))
+                .unwrap()
+                .len()
+                == 1
+        );
+        // Forget-extension never deletes profile bookmarks.
+        let mut host = host;
+        host.forget_extension(&id);
+        assert_eq!(host.bookmarks().len(), loaded.bookmarks().len());
     }
 }

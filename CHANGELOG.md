@@ -36,7 +36,30 @@ version (currently 0.2.0, pre-release; packaging prep on
   before writing, corrupt EXIF still allows Comment-via-COM;
   synthetic fixtures only, no camera corpus or
   Windows/Finder proof yet.
-
+### Browser: extension bookmarks backing model (2026-12-22)
+- **`chrome.bookmarks` now has a backing model**
+  (AI-assisted, Roshan-directed; chief lane 2), closing
+  the documented owed-namespace gap in
+  `crates/crabby-browser` (`src/extension_bookmarks.rs`,
+  dispatch wiring in `src/extension_api.rs`). One
+  profile-global bookmark tree with the permanent folders
+  (root / Bookmarks bar / Other / Mobile), stable string
+  IDs, `parentId`/`index` ordering, `dateAdded` /
+  `dateGroupModified`, create/update/move/remove/
+  removeTree, get/getChildren/getRecent/getSubTree/
+  getTree/search (free-text token-AND and exact
+  `{title, url}` query objects), policy-managed
+  `unmodifiable: "managed"` nodes, import-bracket event
+  suppression, onCreated/onRemoved/onChanged/onMoved/
+  onChildrenReordered/onImportBegan/onImportEnded
+  deliveries broadcast to every listening extension, a
+  bridge to/from the flat library bookmarks model, and
+  bounded persistence re-validated whole on load (API host
+  state v3, v1/v2 still load). Honest limits: the shell
+  bookmarks page still reads the flat library model, no
+  sync transport, `javascript:` bookmarklets refuse
+  (library click-to-run rule), and no extension code
+  executes yet.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
