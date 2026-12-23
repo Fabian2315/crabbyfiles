@@ -1239,6 +1239,13 @@ fn png_crc32(data: &[u8]) -> u32 {
 /// tRNS is exact for its colour type (after PLTE,
 /// before IDAT, no longer than the palette; sample
 /// values in range for gray/RGB; never with alpha).
+/// The ancillary colour chunks bKGD, gAMA, cHRM,
+/// sRGB, iCCP, and sBIT are singletons in their
+/// stated position with their stated lengths and
+/// value ranges, iCCP inflating to an exact ICC
+/// profile of the image's colour space; an unknown
+/// critical chunk is refused and an unknown
+/// ancillary chunk ignored.
 fn png_value_exact(value: &[u8]) -> bool {
     if !value.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
@@ -1249,6 +1256,11 @@ fn png_value_exact(value: &[u8]) -> bool {
     let mut saw_plte = false;
     let mut plte_entries = 0u32;
     let mut saw_trns = false;
+    let mut saw_bkgd = false;
+    // bKGD/tRNS precede PLTE only when no PLTE follows:
+    // both follow the PLTE chunk if one is present.
+    let mut bkgd_or_trns_before_plte = false;
+    let mut saw_colour_chunk = [false; 5]; // gAMA cHRM sRGB iCCP sBIT
     let mut saw_idat = false;
     let mut idat_done = false;
     let mut idat: Vec<u8> = Vec::new();
@@ -1302,6 +1314,7 @@ fn png_value_exact(value: &[u8]) -> bool {
                 };
                 if saw_plte
                     || saw_idat
+                    || bkgd_or_trns_before_plte
                     || !matches!(colour, 2 | 3 | 6)
                     || len == 0
                     || len % 3 != 0
@@ -1320,6 +1333,9 @@ fn png_value_exact(value: &[u8]) -> bool {
                 if saw_trns || saw_idat {
                     return false;
                 }
+                if !saw_plte {
+                    bkgd_or_trns_before_plte = true;
+                }
                 let sample_ok = |at: usize| {
                     depth == 16
                         || u32::from(u16::from_be_bytes(data[at..at + 2].try_into().unwrap()))
@@ -1335,6 +1351,142 @@ fn png_value_exact(value: &[u8]) -> bool {
                     return false;
                 }
                 saw_trns = true;
+            }
+            b"gAMA" | b"cHRM" | b"sRGB" | b"iCCP" | b"sBIT" => {
+                let Some((_, _, depth, colour, _)) = ihdr else {
+                    return false;
+                };
+                let slot = match &kind {
+                    b"gAMA" => 0,
+                    b"cHRM" => 1,
+                    b"sRGB" => 2,
+                    b"iCCP" => 3,
+                    _ => 4,
+                };
+                // Singletons before PLTE and IDAT.
+                if saw_colour_chunk[slot] || saw_plte || saw_idat {
+                    return false;
+                }
+                saw_colour_chunk[slot] = true;
+                let u32_at = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+                let ok = match &kind {
+                    // Gamma times 100000, a positive PNG
+                    // unsigned integer.
+                    b"gAMA" => len == 4 && (1..=0x7FFF_FFFF).contains(&u32_at(0)),
+                    // White and RGB primary chromaticities,
+                    // x/y times 100000: each pair names a
+                    // point of the CIE xy diagram (x, y in
+                    // range, x + y at most one, not both
+                    // zero).
+                    b"cHRM" => {
+                        len == 32
+                            && (0..4).all(|i| {
+                                let (x, y) = (u32_at(8 * i), u32_at(8 * i + 4));
+                                x <= 100_000 && y <= 100_000 && x + y <= 100_000 && (x, y) != (0, 0)
+                            })
+                    }
+                    // One rendering-intent byte, 0..=3.
+                    b"sRGB" => len == 1 && data[0] <= 3,
+                    // Significant bits per channel, each
+                    // 1..=sample depth (8 for palette).
+                    b"sBIT" => {
+                        let channels = match colour {
+                            0 => 1,
+                            4 => 2,
+                            2 | 3 => 3,
+                            _ => 4,
+                        };
+                        let sample_depth = if colour == 3 { 8 } else { depth };
+                        len as usize == channels
+                            && data.iter().all(|b| (1..=sample_depth).contains(b))
+                    }
+                    // iCCP: a profile name (1..=79 Latin-1
+                    // printable bytes, no leading, trailing,
+                    // or consecutive spaces), a NUL, a zero
+                    // compression method, and a zlib stream
+                    // inflating exactly (Adler-32 matching,
+                    // 64 MiB bound as for IDAT) to an ICC
+                    // profile whose colour space is RGB for
+                    // colour images and GRAY for greyscale.
+                    _ => {
+                        let Some(nul) = data.iter().position(|b| *b == 0) else {
+                            return false;
+                        };
+                        let name = &data[..nul];
+                        if name.is_empty()
+                            || name.len() > 79
+                            || name.first() == Some(&b' ')
+                            || name.last() == Some(&b' ')
+                            || name.windows(2).any(|pair| pair == b"  ")
+                            || !name.iter().all(|b| (0x20..=0x7E).contains(b) || *b >= 0xA1)
+                            || data.get(nul + 1) != Some(&0)
+                        {
+                            return false;
+                        }
+                        let stream = &data[nul + 2..];
+                        if stream.len() < 7 {
+                            return false;
+                        }
+                        let (cmf, flg) = (stream[0], stream[1]);
+                        if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0
+                            || cmf & 0x0F != 8
+                            || cmf >> 4 > 7
+                            || flg & 0x20 != 0
+                        {
+                            return false;
+                        }
+                        let Ok((profile, consumed)) = crabby_core::archive::inflate_consumed_capped(
+                            &stream[2..],
+                            64 * 1024 * 1024,
+                        ) else {
+                            return false;
+                        };
+                        if stream.len() != 2 + consumed + 4
+                            || adler32(&profile)
+                                != u32::from_be_bytes(
+                                    stream[stream.len() - 4..].try_into().unwrap(),
+                                )
+                            || icc_profile_exact(&profile).is_none()
+                        {
+                            return false;
+                        }
+                        let space = &profile[16..20];
+                        if matches!(colour, 0 | 4) {
+                            space == b"GRAY"
+                        } else {
+                            space == b"RGB "
+                        }
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            b"bKGD" => {
+                let Some((_, _, depth, colour, _)) = ihdr else {
+                    return false;
+                };
+                if saw_bkgd || saw_idat || (colour == 3 && !saw_plte) {
+                    return false;
+                }
+                if !saw_plte {
+                    bkgd_or_trns_before_plte = true;
+                }
+                let sample_ok = |at: usize| {
+                    depth == 16
+                        || u32::from(u16::from_be_bytes(data[at..at + 2].try_into().unwrap()))
+                            < 1u32 << depth
+                };
+                let ok = match colour {
+                    // A palette index naming a PLTE entry.
+                    3 => len == 1 && u32::from(data[0]) < plte_entries,
+                    0 | 4 => len == 2 && sample_ok(0),
+                    _ => len == 6 && sample_ok(0) && sample_ok(2) && sample_ok(4),
+                };
+                if !ok {
+                    return false;
+                }
+                saw_bkgd = true;
             }
             b"IDAT" => {
                 let Some((_, _, _, colour, _)) = ihdr else {
@@ -1355,7 +1507,15 @@ fn png_value_exact(value: &[u8]) -> bool {
                     && end == value.len()
                     && png_idat_exact(&idat, w, h, depth, colour, interlace, plte_entries);
             }
-            _ => {}
+            // An unknown ancillary chunk is ignored; an
+            // unknown critical chunk (uppercase first
+            // letter) names data a decoder cannot render
+            // past, and no chunk precedes IHDR.
+            _ => {
+                if ihdr.is_none() || kind[0].is_ascii_uppercase() {
+                    return false;
+                }
+            }
         }
         if saw_idat && &kind != b"IDAT" {
             idat_done = true;
@@ -1441,24 +1601,29 @@ fn png_idat_exact(
     if adler32(&plain) != stated_adler {
         return false;
     }
+    // Every row is unfiltered with the bytes-per-pixel
+    // its colour type and depth state (one at palette
+    // and packed-gray depths, up to eight for RGBA16);
+    // the prior row is the previous row of the same
+    // pass. Palette indices are then checked against
+    // PLTE; non-palette sample values are in range by
+    // construction at every depth.
+    let bpp = ((channels * depth as u64).div_ceil(8)).max(1) as usize;
     let mut at = 0usize;
     for (n, pass_w, len) in rows {
-        // Palette reconstruction: bytes-per-pixel is
-        // one at every palette depth, the prior row is
-        // the previous row of the same pass.
         let mut prior = vec![0u8; len as usize - 1];
         for _ in 0..n {
             let filter = plain[at];
             if filter > 4 {
                 return false;
             }
-            if colour == 3 {
+            {
                 let filtered = &plain[at + 1..at + len as usize];
                 let mut recon = vec![0u8; filtered.len()];
                 for i in 0..filtered.len() {
-                    let left = if i == 0 { 0 } else { recon[i - 1] } as u32;
+                    let left = if i < bpp { 0 } else { recon[i - bpp] } as u32;
                     let up = prior[i] as u32;
-                    let up_left = if i == 0 { 0 } else { prior[i - 1] } as u32;
+                    let up_left = if i < bpp { 0 } else { prior[i - bpp] } as u32;
                     let predictor = match filter {
                         0 => 0,
                         1 => left,
@@ -1483,6 +1648,9 @@ fn png_idat_exact(
                     recon[i] = filtered[i].wrapping_add(predictor as u8);
                 }
                 for x in 0..pass_w {
+                    if colour != 3 {
+                        break;
+                    }
                     let bit = x * depth as u64;
                     let byte = recon[(bit / 8) as usize];
                     let shift = 8 - depth as u64 - bit % 8;
@@ -2071,6 +2239,7 @@ fn icc_tag_element_exact(
             return false;
         }
         let mut seen: Vec<([u8; 2], [u8; 2])> = Vec::new();
+        let mut strings: Vec<(usize, usize)> = Vec::new();
         for i in 0..count {
             let at = 16 + 12 * i;
             let language: [u8; 2] = e[at..at + 2].try_into().unwrap();
@@ -2091,8 +2260,20 @@ fn icc_tag_element_exact(
                 return false;
             }
             seen.push((language, country));
+            strings.push((offset, offset + len));
         }
-        true
+        // Bytes outside the header, records, and strings
+        // are zero padding, and trailing padding past
+        // the last string is under one four-byte
+        // alignment step.
+        let end = strings.iter().map(|(_, end)| *end).max().unwrap_or(0);
+        e.len() - end < 4
+            && (16 + 12 * count..e.len()).all(|at| {
+                e[at] == 0
+                    || strings
+                        .iter()
+                        .any(|(start, stop)| (*start..*stop).contains(&at))
+            })
     };
     let desc_exact = |e: &[u8]| {
         // ASCII count including its NUL terminator,
@@ -2156,7 +2337,22 @@ fn icc_tag_element_exact(
             }
             _ => false,
         },
-        b"chad" => kind == b"sf32" && element.len() == 44,
+        b"chad" => {
+            // A 3x3 s15Fixed16 chromatic adaptation
+            // matrix; an adaptation is invertible, so a
+            // zero or singular matrix states none.
+            if kind != b"sf32" || element.len() != 44 {
+                return false;
+            }
+            let m: Vec<i128> = (0..9)
+                .map(|i| {
+                    i32::from_be_bytes(element[8 + 4 * i..12 + 4 * i].try_into().unwrap()) as i128
+                })
+                .collect();
+            m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+                + m[2] * (m[3] * m[7] - m[4] * m[6])
+                != 0
+        }
         b"A2B0" | b"A2B1" | b"A2B2" | b"B2A0" | b"B2A1" | b"B2A2" | b"gamt" | b"pre0" | b"pre1"
         | b"pre2" => match kind {
             b"mft1" | b"mft2" => {
@@ -2374,7 +2570,20 @@ fn icc_tag_element_exact(
                         u32::from_be_bytes(e[rec + 8..rec + 12].try_into().unwrap()) as usize;
                     end = end.max(offset.checked_add(len)?);
                 }
-                (end <= e.len() && mluc_exact(&e[..end])).then_some(end)
+                if end > e.len() || !mluc_exact(&e[..end]) {
+                    return None;
+                }
+                // Zero padding to the four-byte boundary
+                // before the next field; the element may
+                // end at the unpadded description.
+                let aligned = (end + 3) & !3;
+                if end == e.len() {
+                    Some(end)
+                } else if aligned <= e.len() && e[end..aligned].iter().all(|b| *b == 0) {
+                    Some(aligned)
+                } else {
+                    None
+                }
             };
             let count = u32_at(8) as usize;
             if count == 0 {
@@ -2450,7 +2659,9 @@ fn icc_tag_element_exact(
 /// in 0..=3, the D50 PCS illuminant, and zero reserved
 /// bytes. A tag table follows: a bounded count of
 /// distinct tag signatures naming the required `desc`
-/// (and `wtpt`, except device-link) tags, each element
+/// and `cprt` tags (and `wtpt`, except device-link; a
+/// v4-or-later non-D50 `wtpt` also requires `chad`),
+/// each element
 /// lying whole after the table at a four-byte offset,
 /// its type signature matching the tag where the type
 /// is fixed (transform tags carry their exact LUT/
@@ -2601,8 +2812,24 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         tags.push((sig, offset, size));
     }
     let has = |sig: &[u8; 4]| tags.iter().any(|(s, ..)| s == sig);
-    if !has(b"desc") || (class != b"link" && !has(b"wtpt")) {
+    // desc and cprt are required for every class, and
+    // wtpt for every class but device link. A v4-or-
+    // later profile whose media white point is not
+    // D50 carries chad, the chromatic adaptation from
+    // that white to the D50 PCS.
+    if !has(b"desc") || !has(b"cprt") || (class != b"link" && !has(b"wtpt")) {
         return None;
+    }
+    if profile[8] >= 4 {
+        if let Some((_, offset, _)) = tags.iter().find(|(s, ..)| s == b"wtpt") {
+            let d50: Vec<u8> = [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect();
+            if profile[offset + 8..offset + 20] != d50[..] && !has(b"chad") {
+                return None;
+            }
+        }
     }
     // Required tags per class: a device link states
     // its transform and profile sequence, an abstract
@@ -13147,9 +13374,9 @@ mod proof223b_tests {
     // ---- proof233 seeded helpers ----
     /// A structurally exact ICC profile: 128-byte header
     /// (v4.3, `mntr`, RGB, XYZ PCS, D50 illuminant,
-    /// intent 1), an eight-entry tag table (`desc`,
-    /// `wtpt`, and the whole matrix model), and the tag
-    /// elements after it, 376 bytes whole.
+    /// intent 1), a nine-entry tag table (`desc`,
+    /// `cprt`, `wtpt`, and the whole matrix model), and
+    /// the tag elements after it.
     fn p233_icc_profile() -> Vec<u8> {
         let curv0 = {
             let mut e = b"curv".to_vec();
@@ -13158,6 +13385,7 @@ mod proof223b_tests {
         };
         p234_icc(&[
             (b"desc", p234_mluc()),
+            (b"cprt", p234_mluc()),
             (b"wtpt", p234_d50()),
             (b"rXYZ", p234_xyz(0x6FA2, 0x38F5, 0x0390)),
             (b"gXYZ", p234_xyz(0x6299, 0xB785, 0x18DA)),
@@ -13228,6 +13456,7 @@ mod proof223b_tests {
                     b"RGB ",
                     &[
                         (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
                         (b"wtpt", p234_d50()),
                         (b"A2B0", p236_mft2(3, 3)),
                         (b"B2A0", p236_mft2(3, 3)),
@@ -13245,6 +13474,7 @@ mod proof223b_tests {
                     b"RGB ",
                     &[
                         (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
                         (b"wtpt", p234_d50()),
                         (b"A2B0", p236_mft2(3, 3)),
                         (b"B2A0", p236_mft2(3, 3)),
@@ -13263,6 +13493,7 @@ mod proof223b_tests {
                     b"GRAY",
                     &[
                         (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
                         (b"wtpt", p234_d50()),
                         (b"kTRC", p236_curv0()),
                     ],
@@ -13279,6 +13510,7 @@ mod proof223b_tests {
                     b"CMYK",
                     &[
                         (b"desc", p234_mluc()),
+                        (b"cprt", p234_mluc()),
                         (b"wtpt", p234_d50()),
                         (b"A2B0", p236_mft2(4, 3)),
                         (b"B2A0", p236_mft2(3, 4)),
@@ -13306,11 +13538,12 @@ mod proof223b_tests {
             (12, b"\0\0\0\0", "class zero"),
             (16, b"xxxx", "colour space undefined"),
             (20, b"RGB ", "PCS not XYZ/Lab"),
-            (144, b"cprt", "wtpt tag missing"),
-            (132, b"cprt", "desc tag missing"),
-            (144, b"desc", "duplicate tag signature"),
-            (228, b"text", "desc element type text"),
-            (260, b"mluc", "wtpt element type not XYZ"),
+            (156, b"bkpt", "wtpt tag missing"),
+            (132, b"bkpt", "desc tag missing"),
+            (144, b"bkpt", "cprt tag missing"),
+            (156, b"desc", "duplicate tag signature"),
+            (240, b"text", "desc element type text"),
+            (304, b"mluc", "wtpt element type not XYZ"),
         ] {
             add(
                 &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
@@ -13327,7 +13560,7 @@ mod proof223b_tests {
             (136, 157, "desc offset unaligned"),
             (140, 4, "desc size under element header"),
             (140, 1000, "desc size past profile"),
-            (148, 228, "wtpt overlaps desc element"),
+            (160, 240, "wtpt overlaps desc element"),
         ] {
             add(
                 &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(&v.to_be_bytes())),
@@ -13361,7 +13594,7 @@ mod proof223b_tests {
             "date month 13",
         );
         add(
-            &mutated(&|p: &mut Vec<u8>| p[232] = 1),
+            &mutated(&|p: &mut Vec<u8>| p[244] = 1),
             false,
             "tag element reserved byte",
         );
@@ -13423,6 +13656,7 @@ mod proof223b_tests {
             b"GRAY",
             &[
                 (b"desc", p234_mluc()),
+                (b"cprt", p234_mluc()),
                 (b"wtpt", p234_d50()),
                 (b"kTRC", p236_curv0()),
             ],
@@ -13803,8 +14037,8 @@ mod proof223b_tests {
         // MD5 of the p233 fixture under the zeroing rule,
         // computed independently of this crate.
         let id: [u8; 16] = [
-            0x78, 0xFB, 0x62, 0x76, 0x2D, 0x75, 0x5E, 0x0F, 0x37, 0x5D, 0x37, 0x54, 0x07, 0x94,
-            0x65, 0xEC,
+            0x3A, 0xD4, 0x03, 0xF1, 0x86, 0x7C, 0x1C, 0xBA, 0x78, 0xC4, 0x65, 0xBA, 0xB3, 0xB3,
+            0xA7, 0x05,
         ];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |profile: &[u8], want: bool, label: &'static str| {
@@ -13988,7 +14222,7 @@ mod proof223b_tests {
                 (b"lumi", p234_xyz(0, 0x50_0000, 0)),
                 (b"rTRC", para(0, &[0x2_3333])),
                 (b"gTRC", curv(1, &[0x0200])),
-                (b"chad", sf32(9)),
+                (b"chad", p237_sf32_identity()),
                 (b"A2B0", mft1(124, 3)),
                 (b"cprt", p234_mluc()),
             ]),
@@ -15013,7 +15247,11 @@ mod proof223b_tests {
         ]
     }
     fn p236_base() -> Vec<(&'static [u8; 4], Vec<u8>)> {
-        vec![(b"desc", p234_mluc()), (b"wtpt", p234_d50())]
+        vec![
+            (b"desc", p234_mluc()),
+            (b"cprt", p234_mluc()),
+            (b"wtpt", p234_d50()),
+        ]
     }
     fn p236_profile(class: &[u8; 4], space: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let mut p = p234_icc(tags);
@@ -15760,5 +15998,764 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "PNG palette/tRNS cases wrong: {bad:?}");
+    }
+
+    // ---- proof237 seeded helpers ----
+    fn p237_sf32_identity() -> Vec<u8> {
+        let mut e = b"sf32".to_vec();
+        e.extend_from_slice(&[0; 4]);
+        for v in [0x1_0000i32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000] {
+            e.extend_from_slice(&v.to_be_bytes());
+        }
+        e
+    }
+    /// An mluc whose one string is `chars` UTF-16 units,
+    /// followed by `pad` zero bytes inside the element.
+    fn p237_mluc_padded(chars: usize, pad: usize) -> Vec<u8> {
+        let mut e = b"mluc".to_vec();
+        e.extend_from_slice(&[0; 4]);
+        e.extend_from_slice(&1u32.to_be_bytes());
+        e.extend_from_slice(&12u32.to_be_bytes());
+        e.extend_from_slice(b"enUS");
+        e.extend_from_slice(&((2 * chars) as u32).to_be_bytes());
+        e.extend_from_slice(&28u32.to_be_bytes());
+        for _ in 0..chars {
+            e.extend_from_slice(&[0, b'x']);
+        }
+        e.resize(e.len() + pad, 0);
+        e
+    }
+
+    #[test]
+    fn proof237_heif_icc_cprt_chad_pseq_padded_mluc() {
+        // cprt is a required tag for every profile class,
+        // not only link/abst/nmcl. A v4 profile whose
+        // media white point is not D50 carries chad (the
+        // chromatic adaptation to the D50 PCS), and the
+        // chad matrix is invertible. pseq descriptions
+        // are mluc elements padded with zero bytes to a
+        // four-byte boundary before the next field; an
+        // mluc element's own trailing bytes are only
+        // that zero padding.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let no_cprt = p236_joined(&[
+            vec![(b"desc" as &[u8; 4], p234_mluc()), (b"wtpt", p234_d50())],
+            p236_matrix(),
+        ]);
+        let with_cprt = p236_joined(&[
+            vec![
+                (b"desc" as &[u8; 4], p234_mluc()),
+                (b"cprt", p234_mluc()),
+                (b"wtpt", p234_d50()),
+            ],
+            p236_matrix(),
+        ]);
+        add(
+            &p236_profile(b"mntr", b"RGB ", &with_cprt),
+            true,
+            "pin: mntr matrix with cprt, D50 wtpt, no chad",
+        );
+        for class in [b"mntr" as &[u8; 4], b"scnr"] {
+            add(
+                &p236_profile(class, b"RGB ", &no_cprt),
+                false,
+                "matrix profile without cprt",
+            );
+        }
+        add(
+            &p236_profile(
+                b"prtr",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                    (b"B2A0", p236_mft2(3, 3)),
+                    (b"gamt", p236_mft2(3, 1)),
+                ],
+            ),
+            false,
+            "prtr LUT without cprt",
+        );
+        add(
+            &p236_profile(
+                b"spac",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                    (b"B2A0", p236_mft2(3, 3)),
+                ],
+            ),
+            false,
+            "spac LUT without cprt",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"GRAY",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"kTRC", p236_curv0()),
+                ],
+            ),
+            false,
+            "gray mntr without cprt",
+        );
+        // Non-D50 media white (D65 XYZ) requires chad.
+        let d65 = p234_xyz(0xF351, 0x1_0000, 0x1_16CC);
+        let d65_tags = |extra: &[(&[u8; 4], Vec<u8>)]| {
+            let mut tags = vec![
+                (b"desc" as &[u8; 4], p234_mluc()),
+                (b"cprt", p234_mluc()),
+                (b"wtpt", d65.clone()),
+            ];
+            tags.extend_from_slice(&p236_matrix());
+            tags.extend_from_slice(extra);
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        add(&d65_tags(&[]), false, "non-D50 wtpt without chad");
+        add(
+            &d65_tags(&[(b"chad", p237_sf32_identity())]),
+            true,
+            "pin: non-D50 wtpt with identity chad",
+        );
+        let zero_chad = {
+            let mut e = b"sf32".to_vec();
+            e.resize(44, 0);
+            e
+        };
+        add(
+            &d65_tags(&[(b"chad", zero_chad)]),
+            false,
+            "chad zero matrix",
+        );
+        let singular_chad = {
+            // Rows 1 and 2 identical: determinant zero.
+            let mut e = b"sf32".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            for v in [0x1_0000i32, 0, 0, 0x1_0000, 0, 0, 0, 0, 0x1_0000] {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        add(
+            &d65_tags(&[(b"chad", singular_chad)]),
+            false,
+            "chad singular matrix",
+        );
+        // pseq with padded mluc descriptions: a 3-char
+        // string makes a 34-byte mluc, padded by two
+        // zero bytes to the four-byte boundary.
+        let pseq_entry = |first: Vec<u8>, second: Vec<u8>| {
+            let mut e = b"mnfr".to_vec();
+            e.extend_from_slice(b"modl");
+            e.extend_from_slice(&[0; 8]);
+            e.extend_from_slice(b"CRT ");
+            e.extend_from_slice(&first);
+            e.extend_from_slice(&second);
+            e
+        };
+        let link = |entries: &[Vec<u8>]| {
+            let mut pseq = b"pseq".to_vec();
+            pseq.extend_from_slice(&[0; 4]);
+            pseq.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for entry in entries {
+                pseq.extend_from_slice(entry);
+            }
+            p236_profile(
+                b"link",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                    (b"pseq", pseq),
+                ],
+            )
+        };
+        add(
+            &link(&[pseq_entry(p237_mluc_padded(3, 2), p237_mluc_padded(3, 2))]),
+            true,
+            "pseq mluc descriptions zero-padded to 4",
+        );
+        add(
+            &link(&[
+                pseq_entry(p237_mluc_padded(3, 2), p237_mluc_padded(1, 2)),
+                pseq_entry(p237_mluc_padded(5, 2), p237_mluc_padded(2, 0)),
+            ]),
+            true,
+            "pseq two entries, padded mlucs",
+        );
+        let mut nonzero_pad = p237_mluc_padded(3, 2);
+        let n = nonzero_pad.len();
+        nonzero_pad[n - 1] = 1;
+        add(
+            &link(&[pseq_entry(nonzero_pad, p237_mluc_padded(1, 0))]),
+            false,
+            "pseq mluc nonzero padding",
+        );
+        add(
+            &link(&[pseq_entry(p237_mluc_padded(3, 6), p237_mluc_padded(1, 0))]),
+            false,
+            "pseq mluc padding past alignment",
+        );
+        add(
+            &link(&[pseq_entry(p237_mluc_padded(3, 1), p237_mluc_padded(1, 0))]),
+            false,
+            "pseq mluc padding short of alignment",
+        );
+        // Standalone mluc element trailing bytes.
+        let desc_with = |desc: Vec<u8>| {
+            let mut tags = with_cprt.clone();
+            tags.retain(|(s, _)| *s != b"desc");
+            tags.push((b"desc", desc));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        add(
+            &desc_with(p237_mluc_padded(3, 2)),
+            true,
+            "pin: desc mluc zero pad to alignment",
+        );
+        let mut desc_garbage = p234_mluc();
+        desc_garbage.extend_from_slice(&[1, 0, 0, 0]);
+        add(
+            &desc_with(desc_garbage),
+            false,
+            "desc mluc trailing garbage",
+        );
+        let mut desc_long_pad = p234_mluc();
+        desc_long_pad.extend_from_slice(&[0; 4]);
+        add(
+            &desc_with(desc_long_pad),
+            false,
+            "desc mluc trailing zero block past alignment",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC cprt/chad/pseq cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof237_heif_ilst_png_ancillary_chunks() {
+        // Ancillary colour chunks are exact, not opaque:
+        // bKGD/gAMA/cHRM/sRGB/iCCP/sBIT are singletons in
+        // their stated position (colour chunks before
+        // PLTE and IDAT, bKGD after PLTE if any and
+        // before IDAT) with their stated length and
+        // value ranges; iCCP carries a named, zlib-
+        // compressed ICC profile whose colour space
+        // matches the image. An unknown critical chunk
+        // is refused; an unknown ancillary chunk is
+        // ignored as the format states.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+            chunks.extend_from_slice(rest);
+            chunks.push((b"IEND", Vec::new()));
+            p234_png(&chunks)
+        };
+        // 1x1 RGB8, gray8, palette8 (2 entries) images.
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let gray_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 7]));
+        let pal_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1]));
+        let plte2 = (b"PLTE" as &[u8; 4], vec![0u8; 6]);
+        let rgb = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 2), rest);
+        let gray = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 0), rest);
+        let pal = |rest: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 3), rest);
+        let u32s = |values: &[u32]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_be_bytes());
+            }
+            d
+        };
+        // gAMA
+        add(
+            &rgb(&[(b"gAMA", u32s(&[45455])), rgb_idat.clone()]),
+            true,
+            "pin: gAMA 45455",
+        );
+        add(
+            &rgb(&[(b"gAMA", u32s(&[0])), rgb_idat.clone()]),
+            false,
+            "gAMA zero",
+        );
+        add(
+            &rgb(&[(b"gAMA", vec![0, 0, 1]), rgb_idat.clone()]),
+            false,
+            "gAMA three bytes",
+        );
+        add(
+            &rgb(&[
+                (b"gAMA", u32s(&[45455])),
+                (b"gAMA", u32s(&[45455])),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "gAMA twice",
+        );
+        add(
+            &pal(&[plte2.clone(), (b"gAMA", u32s(&[45455])), pal_idat.clone()]),
+            false,
+            "gAMA after PLTE",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"gAMA", u32s(&[45455]))]),
+            false,
+            "gAMA after IDAT",
+        );
+        // cHRM: sRGB primaries and D65 white.
+        let chrm = u32s(&[31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]);
+        add(
+            &rgb(&[(b"cHRM", chrm.clone()), rgb_idat.clone()]),
+            true,
+            "pin: cHRM sRGB",
+        );
+        let mut chrm_big = chrm.clone();
+        chrm_big[..4].copy_from_slice(&100001u32.to_be_bytes());
+        add(
+            &rgb(&[(b"cHRM", chrm_big), rgb_idat.clone()]),
+            false,
+            "cHRM x past 1.0",
+        );
+        let mut chrm_sum = chrm.clone();
+        chrm_sum[..4].copy_from_slice(&80000u32.to_be_bytes());
+        add(
+            &rgb(&[(b"cHRM", chrm_sum), rgb_idat.clone()]),
+            false,
+            "cHRM x+y past 1.0",
+        );
+        add(
+            &rgb(&[(b"cHRM", vec![0u8; 32]), rgb_idat.clone()]),
+            false,
+            "cHRM all zero",
+        );
+        add(
+            &rgb(&[(b"cHRM", chrm[..31].to_vec()), rgb_idat.clone()]),
+            false,
+            "cHRM 31 bytes",
+        );
+        add(
+            &pal(&[plte2.clone(), (b"cHRM", chrm.clone()), pal_idat.clone()]),
+            false,
+            "cHRM after PLTE",
+        );
+        add(
+            &rgb(&[
+                (b"cHRM", chrm.clone()),
+                (b"cHRM", chrm.clone()),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "cHRM twice",
+        );
+        // sRGB
+        for intent in 0..=3u8 {
+            add(
+                &rgb(&[(b"sRGB", vec![intent]), rgb_idat.clone()]),
+                true,
+                "pin: sRGB intent 0..=3",
+            );
+        }
+        add(
+            &rgb(&[(b"sRGB", vec![4]), rgb_idat.clone()]),
+            false,
+            "sRGB intent 4",
+        );
+        add(
+            &rgb(&[(b"sRGB", vec![0, 0]), rgb_idat.clone()]),
+            false,
+            "sRGB two bytes",
+        );
+        add(
+            &pal(&[plte2.clone(), (b"sRGB", vec![0]), pal_idat.clone()]),
+            false,
+            "sRGB after PLTE",
+        );
+        add(
+            &rgb(&[(b"sRGB", vec![0]), (b"sRGB", vec![0]), rgb_idat.clone()]),
+            false,
+            "sRGB twice",
+        );
+        // bKGD
+        add(
+            &pal(&[plte2.clone(), (b"bKGD", vec![1]), pal_idat.clone()]),
+            true,
+            "pin: palette bKGD index",
+        );
+        add(
+            &pal(&[plte2.clone(), (b"bKGD", vec![2]), pal_idat.clone()]),
+            false,
+            "palette bKGD index past PLTE",
+        );
+        add(
+            &pal(&[(b"bKGD", vec![0]), plte2.clone(), pal_idat.clone()]),
+            false,
+            "palette bKGD before PLTE",
+        );
+        add(
+            &gray(&[(b"bKGD", vec![0, 255]), gray_idat.clone()]),
+            true,
+            "pin: gray bKGD sample",
+        );
+        add(
+            &gray(&[(b"bKGD", vec![1, 0]), gray_idat.clone()]),
+            false,
+            "gray bKGD sample past depth",
+        );
+        add(
+            &gray(&[(b"bKGD", vec![0, 1, 0, 2, 0, 3]), gray_idat.clone()]),
+            false,
+            "gray bKGD six bytes",
+        );
+        add(
+            &rgb(&[(b"bKGD", vec![0, 1, 0, 2, 0, 3]), rgb_idat.clone()]),
+            true,
+            "pin: rgb bKGD samples",
+        );
+        add(
+            &rgb(&[(b"bKGD", vec![0, 1, 0, 2, 1, 0]), rgb_idat.clone()]),
+            false,
+            "rgb bKGD sample past depth",
+        );
+        add(
+            &rgb(&[(b"bKGD", vec![0]), rgb_idat.clone()]),
+            false,
+            "rgb bKGD one byte",
+        );
+        add(
+            &rgb(&[
+                (b"bKGD", vec![0, 1, 0, 2, 0, 3]),
+                (b"bKGD", vec![0, 1, 0, 2, 0, 3]),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "bKGD twice",
+        );
+        add(
+            &rgb(&[rgb_idat.clone(), (b"bKGD", vec![0, 1, 0, 2, 0, 3])]),
+            false,
+            "bKGD after IDAT",
+        );
+        // Suggested palette in RGB: bKGD follows PLTE.
+        add(
+            &rgb(&[
+                (b"bKGD", vec![0, 1, 0, 2, 0, 3]),
+                plte2.clone(),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "rgb bKGD before suggested PLTE",
+        );
+        add(
+            &rgb(&[
+                plte2.clone(),
+                (b"bKGD", vec![0, 1, 0, 2, 0, 3]),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: rgb bKGD after suggested PLTE",
+        );
+        // sBIT
+        add(
+            &rgb(&[(b"sBIT", vec![5, 6, 5]), rgb_idat.clone()]),
+            true,
+            "pin: rgb sBIT",
+        );
+        add(
+            &rgb(&[(b"sBIT", vec![5, 6]), rgb_idat.clone()]),
+            false,
+            "rgb sBIT two bytes",
+        );
+        add(
+            &rgb(&[(b"sBIT", vec![5, 6, 9]), rgb_idat.clone()]),
+            false,
+            "rgb sBIT past depth",
+        );
+        add(
+            &rgb(&[(b"sBIT", vec![5, 0, 5]), rgb_idat.clone()]),
+            false,
+            "rgb sBIT zero",
+        );
+        add(
+            &pal(&[(b"sBIT", vec![8, 8, 8]), plte2.clone(), pal_idat.clone()]),
+            true,
+            "pin: palette sBIT at sample depth 8",
+        );
+        add(
+            &pal(&[plte2.clone(), (b"sBIT", vec![8, 8, 8]), pal_idat.clone()]),
+            false,
+            "sBIT after PLTE",
+        );
+        // iCCP
+        let iccp = |name: &[u8], method: u8, profile: &[u8]| {
+            let mut d = name.to_vec();
+            d.push(0);
+            d.push(method);
+            d.extend_from_slice(&zlib(profile));
+            d
+        };
+        let rgb_profile = p233_icc_profile();
+        let gray_profile = p236_profile(
+            b"mntr",
+            b"GRAY",
+            &[
+                (b"desc", p234_mluc()),
+                (b"cprt", p234_mluc()),
+                (b"wtpt", p234_d50()),
+                (b"kTRC", p236_curv0()),
+            ],
+        );
+        add(
+            &rgb(&[
+                (b"iCCP", iccp(b"test profile", 0, &rgb_profile)),
+                rgb_idat.clone(),
+            ]),
+            true,
+            "pin: rgb iCCP RGB profile",
+        );
+        add(
+            &gray(&[
+                (b"iCCP", iccp(b"gray", 0, &gray_profile)),
+                gray_idat.clone(),
+            ]),
+            true,
+            "pin: gray iCCP GRAY profile",
+        );
+        add(
+            &gray(&[(b"iCCP", iccp(b"rgb", 0, &rgb_profile)), gray_idat.clone()]),
+            false,
+            "gray iCCP RGB profile",
+        );
+        add(
+            &rgb(&[(b"iCCP", iccp(b"gray", 0, &gray_profile)), rgb_idat.clone()]),
+            false,
+            "rgb iCCP GRAY profile",
+        );
+        add(
+            &rgb(&[(b"iCCP", iccp(b"", 0, &rgb_profile)), rgb_idat.clone()]),
+            false,
+            "iCCP empty name",
+        );
+        add(
+            &rgb(&[
+                (b"iCCP", iccp(b" leading", 0, &rgb_profile)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iCCP name leading space",
+        );
+        add(
+            &rgb(&[
+                (b"iCCP", iccp(b"two  spaces", 0, &rgb_profile)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iCCP name consecutive spaces",
+        );
+        add(
+            &rgb(&[
+                (b"iCCP", iccp(&[b'x'; 80], 0, &rgb_profile)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iCCP name 80 bytes",
+        );
+        add(
+            &rgb(&[(b"iCCP", iccp(b"test", 1, &rgb_profile)), rgb_idat.clone()]),
+            false,
+            "iCCP compression method 1",
+        );
+        add(
+            &rgb(&[(b"iCCP", iccp(b"test", 0, &[0u8; 200])), rgb_idat.clone()]),
+            false,
+            "iCCP profile not ICC",
+        );
+        let mut iccp_truncated = iccp(b"test", 0, &rgb_profile);
+        iccp_truncated.truncate(iccp_truncated.len() - 6);
+        add(
+            &rgb(&[(b"iCCP", iccp_truncated), rgb_idat.clone()]),
+            false,
+            "iCCP zlib truncated",
+        );
+        let mut iccp_adler = iccp(b"test", 0, &rgb_profile);
+        let n = iccp_adler.len();
+        iccp_adler[n - 1] ^= 1;
+        add(
+            &rgb(&[(b"iCCP", iccp_adler), rgb_idat.clone()]),
+            false,
+            "iCCP adler mismatch",
+        );
+        add(
+            &pal(&[
+                plte2.clone(),
+                (b"iCCP", iccp(b"test", 0, &rgb_profile)),
+                pal_idat.clone(),
+            ]),
+            false,
+            "iCCP after PLTE",
+        );
+        add(
+            &rgb(&[
+                (b"iCCP", iccp(b"one", 0, &rgb_profile)),
+                (b"iCCP", iccp(b"two", 0, &rgb_profile)),
+                rgb_idat.clone(),
+            ]),
+            false,
+            "iCCP twice",
+        );
+        // Unknown chunks: ancillary ignored, critical refused.
+        add(
+            &rgb(&[(b"vpAg", vec![1, 2, 3]), rgb_idat.clone()]),
+            true,
+            "pin: unknown ancillary chunk ignored",
+        );
+        add(
+            &rgb(&[(b"ABCD", vec![1, 2, 3]), rgb_idat.clone()]),
+            false,
+            "unknown critical chunk",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG ancillary cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof237_heif_ilst_png_nonpalette_unfilter() {
+        // Non-palette rows are unfiltered with the
+        // bytes-per-pixel their colour type and depth
+        // state (packed gray below depth 8, 16-bit
+        // samples, alpha channels, Adam7 passes). Every
+        // reconstructed sample value is in range by
+        // construction, so these pin acceptance under
+        // every filter type rather than a rejection.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, raw: &[u8]| {
+            p234_png(&[(b"IHDR", ihdr), (b"IDAT", zlib(raw)), (b"IEND", Vec::new())])
+        };
+        // RGB8 2x2 under Sub/Up/Average/Paeth.
+        add(
+            &png(
+                p234_ihdr(2, 2, 8, 2),
+                &[1, 10, 20, 30, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1],
+            ),
+            true,
+            "pin: rgb8 Sub then Up",
+        );
+        add(
+            &png(
+                p234_ihdr(2, 2, 8, 2),
+                &[3, 10, 20, 30, 5, 5, 5, 4, 1, 1, 1, 1, 1, 1],
+            ),
+            true,
+            "pin: rgb8 Average then Paeth",
+        );
+        // RGBA16 2x1 Sub (bpp 8), gray-alpha16, gray depth2 packed.
+        add(
+            &png(
+                p234_ihdr(2, 1, 16, 6),
+                &[1, 0, 1, 0, 2, 0, 3, 0, 4, 0, 1, 0, 1, 0, 1, 0, 1],
+            ),
+            true,
+            "pin: rgba16 Sub",
+        );
+        add(
+            &png(
+                p234_ihdr(1, 2, 16, 4),
+                &[0, 0x12, 0x34, 0xFF, 0xFF, 2, 1, 1, 0, 0],
+            ),
+            true,
+            "pin: gray-alpha16 Up",
+        );
+        add(
+            &png(p234_ihdr(4, 2, 2, 0), &[1, 0b00_01_10_11, 2, 0b01_01_01_01]),
+            true,
+            "pin: gray depth2 packed Sub/Up",
+        );
+        add(
+            &png(p234_ihdr(8, 1, 1, 0), &[0, 0xA5]),
+            true,
+            "pin: gray depth1 packed",
+        );
+        // Interlaced RGB8 8x8: Adam7 pass rows as in
+        // proof236, three bytes per pixel.
+        let mut raw = Vec::new();
+        for (rows, pass_w) in [
+            (1usize, 1usize),
+            (1, 1),
+            (1, 2),
+            (2, 2),
+            (2, 4),
+            (4, 4),
+            (4, 8),
+        ] {
+            for _ in 0..rows {
+                raw.push(4); // Paeth every row
+                raw.resize(raw.len() + 3 * pass_w, 0x7F);
+            }
+        }
+        let mut ihdr = p234_ihdr(8, 8, 8, 2);
+        ihdr[12] = 1;
+        add(&png(ihdr, &raw), true, "pin: rgb8 interlaced Paeth");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG non-palette unfilter cases wrong: {bad:?}"
+        );
     }
 }
