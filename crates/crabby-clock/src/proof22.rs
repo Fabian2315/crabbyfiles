@@ -660,4 +660,202 @@ mod tests {
         .month_name()
         .is_some());
     }
+    // ---- second seeded batch (late leap11-13 hunt
+    // ---- handoff): each reproduced failing before fix.
+
+    #[test]
+    fn proof22_temporal_hours_forged_lengths_refused() {
+        use crate::leap11::{temporal_hours, TemporalHours};
+        // Hour lengths not tied to sunrise/sunset: a
+        // 60-minute day with 60-minute day hours.
+        let forged = TemporalHours {
+            sunrise_min: 0.0,
+            sunset_min: 60.0,
+            day_hour_min: 60.0,
+            night_hour_min: 60.0,
+        };
+        assert_eq!(forged.hour_at(700.0), None);
+        assert_eq!(forged.hour_start(false, 1), None);
+        let real = temporal_hours(360.0, 1080.0).unwrap();
+        assert!(real.hour_at(700.0).is_some());
+        assert_eq!(real.hour_start(false, 1), Some(1080.0));
+    }
+
+    #[test]
+    fn proof22_pending_announcement_text_must_be_clean() {
+        use crate::leap11::{coalesce_announcements, PendingAnnouncement};
+        for text in ["", "  ", " hi", "hi\u{7}", "hi\u{200b}"] {
+            let pending = vec![PendingAnnouncement {
+                at_unix: 0,
+                priority: 1,
+                text: text.to_string(),
+            }];
+            assert!(
+                coalesce_announcements(&pending, 60).is_none(),
+                "text {text:?} coalesced"
+            );
+        }
+        let pending = vec![PendingAnnouncement {
+            at_unix: 0,
+            priority: 1,
+            text: "Timer done".to_string(),
+        }];
+        assert_eq!(coalesce_announcements(&pending, 60).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn proof22_roman_date_label_impossible_refused() {
+        use crate::leap11::{RomanDate, RomanMarker};
+        // No year has ante diem XIX before February Nones.
+        let forged = RomanDate {
+            count: Some(19),
+            marker: RomanMarker::Nones,
+            marker_month: 2,
+        };
+        assert_eq!(forged.label(), None);
+        let real = RomanDate {
+            count: Some(2),
+            marker: RomanMarker::Kalends,
+            marker_month: 3,
+        };
+        assert!(real.label().is_some());
+    }
+
+    #[test]
+    fn proof22_leap12_planning_catalogue_offset_mismatch_refused() {
+        use crate::leap12::{date_spread, offset_clusters};
+        use crate::model::WorldCity;
+        // Catalogue name with a forged standard offset:
+        // London at UTC+13/+14 read as fact.
+        let forged = WorldCity {
+            name: "London",
+            country: "United Kingdom",
+            offset_min: 780,
+            lat_deg: 51.51,
+            lon_deg: -0.13,
+            aliases: "",
+        };
+        assert!(offset_clusters(&[&forged], 1_782_907_200).is_none());
+        assert!(date_spread(&[&forged], 1_782_907_200).is_none());
+        // Padded/control name and empty country refuse too.
+        let padded = WorldCity {
+            name: " London",
+            country: "",
+            offset_min: 0,
+            lat_deg: 51.51,
+            lon_deg: -0.13,
+            aliases: "",
+        };
+        assert!(offset_clusters(&[&padded], 1_782_907_200).is_none());
+    }
+
+    #[test]
+    fn proof22_recurrence_set_forged_rdates_refused() {
+        use crate::leap12::{expand_recurrence_set, next_in_recurrence_set, RecurrenceSet};
+        let forged = RecurrenceSet {
+            rules: vec![],
+            rdates: vec![i64::MAX],
+            exdates: vec![],
+            exrules: vec![],
+        };
+        assert!(expand_recurrence_set(&forged, 0, 10).is_none());
+        assert!(next_in_recurrence_set(&forged, 0, 0).is_none());
+        let forged_ex = RecurrenceSet {
+            rules: vec![],
+            rdates: vec![1_700_000_000],
+            exdates: vec![i64::MIN],
+            exrules: vec![],
+        };
+        assert!(expand_recurrence_set(&forged_ex, 0, 10).is_none());
+        let real = RecurrenceSet {
+            rules: vec![],
+            rdates: vec![1_700_000_000],
+            exdates: vec![],
+            exrules: vec![],
+        };
+        assert_eq!(
+            expand_recurrence_set(&real, 0, 10),
+            Some(vec![1_700_000_000])
+        );
+    }
+
+    #[test]
+    fn proof22_holiday_def_forged_refused() {
+        use crate::leap13::{
+            holidays_in_year, resolve_holiday, HolidayDef, HolidayRule, ObservedShift,
+        };
+        let fixed = |month: u32, day: u32| HolidayRule::Fixed {
+            month,
+            day,
+            observed: ObservedShift::None,
+        };
+        // Empty name resolves as a nameless holiday.
+        assert!(resolve_holiday(
+            HolidayDef {
+                name: "",
+                rule: fixed(1, 1)
+            },
+            2026
+        )
+        .is_none());
+        // Structurally impossible rules read as "no
+        // holidays" instead of refusing.
+        for def in [
+            HolidayDef {
+                name: "Never",
+                rule: fixed(2, 30),
+            },
+            HolidayDef {
+                name: "Never",
+                rule: fixed(4, 31),
+            },
+            HolidayDef {
+                name: "Never",
+                rule: HolidayRule::NthWeekday {
+                    month: 13,
+                    weekday: 1,
+                    n: 1,
+                },
+            },
+        ] {
+            assert!(holidays_in_year(&[def], 2026).is_none(), "{def:?}");
+        }
+        // Duplicate defs produce duplicate holidays.
+        let christmas = HolidayDef {
+            name: "Christmas",
+            rule: fixed(12, 25),
+        };
+        assert!(holidays_in_year(&[christmas, christmas], 2026).is_none());
+        // Feb 29 is sparse, not invalid: empty in 2026,
+        // present in 2028.
+        let leap = HolidayDef {
+            name: "Leap Day",
+            rule: fixed(2, 29),
+        };
+        assert_eq!(holidays_in_year(&[leap], 2026), Some(vec![]));
+        assert_eq!(holidays_in_year(&[leap], 2028).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn proof22_sim_alarm_duplicate_ids_refused() {
+        use crate::leap13::{simulate_alarms, SimAlarm, SimPolicy};
+        let alarm = SimAlarm {
+            id: 7,
+            fire_unix: 1000,
+            ring_secs: 60,
+            snooze_secs: 0,
+            max_snoozes: 0,
+            planned_snoozes: 0,
+            priority: 0,
+            repeat_every_secs: 0,
+            max_fires: 1,
+        };
+        let policy = SimPolicy {
+            max_concurrent_rings: 2,
+            coalesce_window_secs: 0,
+            miss_grace_secs: 0,
+        };
+        assert!(simulate_alarms(&[alarm, alarm], &[], policy, 2000).is_none());
+        assert!(simulate_alarms(&[alarm], &[], policy, 2000).is_some());
+    }
 }
