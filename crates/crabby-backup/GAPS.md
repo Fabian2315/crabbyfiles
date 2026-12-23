@@ -512,15 +512,30 @@ Honest limits / not yet:
   over recorded estimates). Real restore execution and
   scheduler enforcement remain owed.
 
-- Leap-40 job hooks and media rotation are recorded
-  plans (0600 books beside one job): hooks record
-  pre/post/on-failure program labels with env names only
-  (shell metacharacters and secret-shaped material
-  refuse) but nothing executes them and the daemon does
-  not run hooks yet; media rotation records pool facts
-  (capacity/state/last-used) and a next-media plan but
-  probes no drive and mounts/writes/ejects nothing.
-  Hook execution and media handling remain owed.
+- Leap-40 job hooks record pre/post/on-failure program
+  labels with env names only (0600 book beside one job;
+  shell metacharacters and secret-shaped material
+  refuse). Hook execution landed (chief lane 4,
+  2026-12-23): `--job-hooks <dir> --hook-run <phase>` and
+  agent `job_hooks_run` (control + confirmation) execute
+  that phase's enabled hooks in recorded order — no
+  shell (whitespace argv, quoted/backslash arguments
+  refuse), absolute program path required (no PATH
+  search), environment cleared except the recorded
+  env-name allowlist filled from the caller environment
+  (a missing named var refuses before spawn; values are
+  never stored) plus hook id/phase context, per-hook
+  timeout with kill, bounded sanitized stdout/stderr in
+  the report, abort stops the phase naming not-run hooks
+  and continue proceeds; CLI exits nonzero on any
+  failed/timed-out/refused hook. Honest limits: the
+  daemon/service does not yet run hooks automatically
+  around a backup, no GUI run surface, and real
+  Windows/macOS execution proof is owed. Media rotation
+  remains a recorded plan: pool facts
+  (capacity/state/last-used) and a next-media plan, but
+  it probes no drive and mounts/writes/ejects nothing;
+  media handling remains owed.
 
 - Leap-41 encryption audit is a recorded posture book
   (0600 beside one job): algorithm/key-age/coverage/

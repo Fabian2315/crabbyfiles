@@ -203,6 +203,22 @@ version (currently 0.2.0, pre-release; packaging prep on
   chip screenshots (Light/Dark/Glass) owed,
   ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI
   field (they persist and send when set on the draft).
+### Backup: job hook execution (2026-12-23)
+- **Leap-40 hooks now execute** (AI-assisted,
+  Roshan-directed; chief lane 4): recorded pre/post/
+  on-failure hooks were plan-only; `--job-hooks <dir>
+  --hook-run <phase>` and agent `job_hooks_run`
+  (control + confirmation) now run that phase's enabled
+  hooks in recorded order with no shell (whitespace
+  argv, quoted arguments refuse), absolute program path
+  required, environment cleared except the recorded
+  env-name allowlist from the caller environment,
+  per-hook timeout with kill, bounded sanitized output,
+  and abort/continue failure-policy semantics (abort
+  names not-run hooks; CLI exits nonzero on any
+  failure). Honest limits: the daemon does not yet run
+  hooks automatically around a backup, no GUI run
+  surface, Windows/macOS execution proof owed.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

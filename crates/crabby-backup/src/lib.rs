@@ -323,7 +323,10 @@ pub use encryption_audit::{
     encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
     EncryptionAuditBook,
 };
-pub use hooks::{hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase, HooksBook};
+pub use hooks::{
+    hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase, HookRunOutcome,
+    HookRunReport, HookRunStatus, HooksBook,
+};
 pub use job_deps::{
     job_deps_path, load_job_deps, save_job_deps, JobDepsBook, JobNode as DepJobNode,
 };
@@ -6565,12 +6568,14 @@ pub struct Args {
     /// `--job-hooks <dir>` (Leap-40): list recorded job
     /// hooks; with `--hook-add <spec>` record one, with
     /// `--hook-plan <phase>` print the run-order plan,
-    /// with `--hook-enable <id>=yes|no` flip one hook.
-    /// Plan only: nothing executes.
+    /// with `--hook-enable <id>=yes|no` flip one hook,
+    /// with `--hook-run <phase>` execute that phase's
+    /// enabled hooks (no shell, timeouts enforced).
     pub job_hooks: Option<String>,
     pub hook_add: Option<String>,
     pub hook_plan: Option<String>,
     pub hook_enable: Option<String>,
+    pub hook_run: Option<String>,
     /// `--media-rotation <dir>` (Leap-40): list the
     /// recorded media pool; with `--media-add <spec>`
     /// record one item, with `--media-next <day>` print
@@ -7417,6 +7422,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--hook-add"
             | "--hook-plan"
             | "--hook-enable"
+            | "--hook-run"
             | "--media-rotation"
             | "--media-add"
             | "--media-next"
@@ -7515,6 +7521,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--hook-add" => a.hook_add = Some(v),
                     "--hook-plan" => a.hook_plan = Some(v),
                     "--hook-enable" => a.hook_enable = Some(v),
+                    "--hook-run" => a.hook_run = Some(v),
                     "--media-rotation" => a.media_rotation = Some(v),
                     "--media-add" => a.media_add = Some(v),
                     "--media-next" => a.media_next = Some(v),
@@ -7836,9 +7843,15 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         }
     }
     if a.job_hooks.is_none()
-        && (a.hook_add.is_some() || a.hook_plan.is_some() || a.hook_enable.is_some())
+        && (a.hook_add.is_some()
+            || a.hook_plan.is_some()
+            || a.hook_enable.is_some()
+            || a.hook_run.is_some())
     {
-        return invalid("--hook-add/--hook-plan/--hook-enable need --job-hooks <dir>");
+        return invalid("--hook-add/--hook-plan/--hook-enable/--hook-run need --job-hooks <dir>");
+    }
+    if let Some(phase) = &a.hook_run {
+        crate::hooks::HookPhase::parse(phase).map_err(BackupError::Invalid)?;
     }
     if let Some(spec) = &a.hook_add {
         crate::hooks::Hook::parse_spec(spec).map_err(BackupError::Invalid)?;
@@ -8473,15 +8486,20 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --job-hooks <dir> [--hook-add <spec>]
                    [--hook-plan pre|post|on-failure]
                    [--hook-enable <hook-id>=yes|no]
+                   [--hook-run pre|post|on-failure]
                    Recorded job hooks (Leap-40). Spec:
                    id|phase|program|timeout|abort|
                    continue|enabled|env-names (names
                    only, values refuse; shell
                    metacharacters refuse). --hook-add
                    records one hook; --hook-plan prints
-                   the exact run-order plan. Plan only:
-                   nothing is executed and the daemon
-                   does not run hooks yet
+                   the exact run-order plan; --hook-run
+                   executes that phase's enabled hooks
+                   (no shell, absolute program path,
+                   env-name allowlist, timeout kill,
+                   abort/continue policy; nonzero exit
+                   if any hook fails). The daemon does
+                   not run hooks automatically yet
   --media-rotation <dir> [--media-add <spec>]
                    [--media-next <day>]
                    [--media-transition <id>=<state>]
