@@ -1016,10 +1016,30 @@ pub fn is_normalized(text: &str, form: NormForm) -> bool {
 /// so segment-wise decomposition equals whole-string NFD/
 /// NFKD without materialising either side.
 fn decomposed_equivalent(a: &str, b: &str, compat: bool) -> bool {
+    // Proof19: no cap at all — a segment (starter plus
+    // every following combining mark) was collected,
+    // decomposed and sorted whole, and the comparison
+    // streamed unbounded input. Bound both: total chars
+    // and one segment's mark run, failing closed (false)
+    // past either; exact equality is still handled by
+    // the callers. The total cap is 1 Mi chars rather
+    // than MAX_LEAP15_CHARS because proof16 pins
+    // equivalence just past that cap (streaming does not
+    // materialise either side, so it can afford slightly
+    // more than `normalize`), while proof19 pins
+    // fail-closed at 1.5M chars.
+    const MAX_EQUIVALENCE_CHARS: usize = 1_048_576;
+    const MAX_SEGMENT_CHARS: usize = 4_096;
+    if a.chars().take(MAX_EQUIVALENCE_CHARS + 1).count() > MAX_EQUIVALENCE_CHARS
+        || b.chars().take(MAX_EQUIVALENCE_CHARS + 1).count() > MAX_EQUIVALENCE_CHARS
+    {
+        return false;
+    }
     struct Stream<'a> {
         chars: std::iter::Peekable<std::str::Chars<'a>>,
         buffer: std::collections::VecDeque<char>,
         compat: bool,
+        failed: bool,
     }
     impl Stream<'_> {
         fn next_char(&mut self) -> Option<char> {
@@ -1029,6 +1049,13 @@ fn decomposed_equivalent(a: &str, b: &str, compat: bool) -> bool {
                 while let Some(&c) = self.chars.peek() {
                     if combining_class(c) == 0 {
                         break;
+                    }
+                    if segment.len() >= MAX_SEGMENT_CHARS {
+                        // Hostile mark run: refuse the whole
+                        // comparison instead of collecting,
+                        // decomposing and sorting it.
+                        self.failed = true;
+                        return None;
                     }
                     segment.push(c);
                     self.chars.next();
@@ -1047,15 +1074,17 @@ fn decomposed_equivalent(a: &str, b: &str, compat: bool) -> bool {
         chars: a.chars().peekable(),
         buffer: Default::default(),
         compat,
+        failed: false,
     };
     let mut sb = Stream {
         chars: b.chars().peekable(),
         buffer: Default::default(),
         compat,
+        failed: false,
     };
     loop {
         match (sa.next_char(), sb.next_char()) {
-            (None, None) => return true,
+            (None, None) => return !sa.failed && !sb.failed,
             (x, y) if x == y && x.is_some() => {}
             _ => return false,
         }

@@ -821,71 +821,190 @@ pub fn code_metrics(text: &str) -> CodeMetrics {
         max_nesting = max_nesting.max(peak.max(0) as usize);
         line_max_depth.push(peak.max(0) as usize);
     }
-    // Functions and their extents.
+    // Functions and their extents. Proof19: every nested
+    // function re-scanned its whole extent (brace deltas,
+    // `;` search, indent widths, aggregate loop), so
+    // 2,048 nested functions over ~66k lines was
+    // quadratic. Precompute per-line arrays, prefix sums,
+    // a next-less-or-equal indent stack (Python extents)
+    // and segment trees (brace-depth first-return and
+    // range-max nesting) so each function is O(log n).
+    let n = stripped.len();
+    let indents: Vec<usize> = lines.iter().map(|l| indent_width(l)).collect();
+    let nonempty: Vec<bool> = stripped.iter().map(|l| !l.code.trim().is_empty()).collect();
+    // prev_nonempty[i]: largest nonempty index <= i.
+    let mut prev_nonempty: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut last_nonempty: Option<usize> = None;
+    for i in 0..n {
+        if nonempty[i] {
+            last_nonempty = Some(i);
+        }
+        prev_nonempty.push(last_nonempty);
+    }
+    // next_le[i]: first j > i, nonempty, indent[j] <= indent[i].
+    let mut next_le: Vec<Option<usize>> = vec![None; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for i in (0..n).rev() {
+        // Blank lines neither answer nor disturb the stack:
+        // letting a shallow blank pop deeper entries made a
+        // nested def's extent swallow its sibling def.
+        if !nonempty[i] {
+            continue;
+        }
+        while let Some(&top) = stack.last() {
+            if indents[top] <= indents[i] {
+                break;
+            }
+            stack.pop();
+        }
+        next_le[i] = stack.last().copied();
+        stack.push(i);
+    }
+    // Brace deltas and their prefix sums.
+    let mut brace_prefix: Vec<i64> = Vec::with_capacity(n + 1);
+    brace_prefix.push(0);
+    let mut has_brace: Vec<bool> = Vec::with_capacity(n);
+    let mut has_semi: Vec<bool> = Vec::with_capacity(n);
+    for line in &stripped {
+        let (delta, _) = bracket_deltas(&line.code);
+        brace_prefix.push(brace_prefix.last().copied().unwrap_or(0) + delta);
+        has_brace.push(line.code.contains('{'));
+        has_semi.push(line.code.contains(';'));
+    }
+    // Iterative segment tree over brace_prefix for
+    // first-position-with-value <= threshold searches.
+    let seg_size = (n + 1).next_power_of_two().max(1);
+    let mut seg_min = vec![i64::MAX; 2 * seg_size];
+    seg_min[seg_size..seg_size + n + 1].copy_from_slice(&brace_prefix);
+    for i in (1..seg_size).rev() {
+        seg_min[i] = seg_min[2 * i].min(seg_min[2 * i + 1]);
+    }
+    // First index >= from with brace_prefix[index] <=
+    // threshold. A plain descent preferring the left child
+    // is wrong when `from` falls inside that child: its
+    // minimum may come from a position before `from`, and
+    // the descent then lands before the search start
+    // (proof19 nested functions reported end_line 15).
+    // Prune segments that end at/before `from` or whose
+    // minimum exceeds the threshold; depth is O(log n).
+    fn first_prefix_le(
+        seg_min: &[i64],
+        node: usize,
+        lo: usize,
+        hi: usize,
+        from: usize,
+        threshold: i64,
+        n: usize,
+    ) -> Option<usize> {
+        if hi <= from || lo > n || seg_min[node] > threshold {
+            return None;
+        }
+        if hi - lo == 1 {
+            return Some(lo);
+        }
+        let mid = (lo + hi) / 2;
+        first_prefix_le(seg_min, 2 * node, lo, mid, from, threshold, n)
+            .or_else(|| first_prefix_le(seg_min, 2 * node + 1, mid, hi, from, threshold, n))
+    }
+    let first_prefix_le = |from: usize, threshold: i64| -> Option<usize> {
+        if from > n {
+            return None;
+        }
+        first_prefix_le(&seg_min, 1, 0, seg_size, from, threshold, n)
+    };
+    // Prefix sums for per-function aggregates.
+    let mut pref_code = vec![0usize; n + 1];
+    let mut pref_comment = vec![0usize; n + 1];
+    let mut pref_blank = vec![0usize; n + 1];
+    let mut pref_decisions = vec![0usize; n + 1];
+    for i in 0..n {
+        pref_code[i + 1] = pref_code[i] + usize::from(stripped[i].has_code);
+        pref_comment[i + 1] =
+            pref_comment[i] + usize::from(!stripped[i].has_code && stripped[i].has_comment);
+        pref_blank[i + 1] =
+            pref_blank[i] + usize::from(!stripped[i].has_code && !stripped[i].has_comment);
+        pref_decisions[i + 1] = pref_decisions[i] + decisions[i];
+    }
+    // Segment tree for range-max line_max_depth.
+    let mut seg_max = vec![0usize; 2 * seg_size];
+    seg_max[seg_size..seg_size + n].copy_from_slice(&line_max_depth);
+    for i in (1..seg_size).rev() {
+        seg_max[i] = seg_max[2 * i].max(seg_max[2 * i + 1]);
+    }
+    let range_max_depth = |lo: usize, hi: usize| -> usize {
+        // Inclusive range max.
+        let (mut l, mut r) = (lo + seg_size, hi + seg_size);
+        let mut best = 0usize;
+        while l <= r {
+            if l % 2 == 1 {
+                best = best.max(seg_max[l]);
+                l += 1;
+            }
+            if r % 2 == 0 {
+                best = best.max(seg_max[r]);
+                r = r.saturating_sub(1);
+            }
+            l /= 2;
+            r /= 2;
+        }
+        best
+    };
     let mut functions: Vec<FunctionMetric> = Vec::new();
     let mut idx = 0usize;
-    while idx < stripped.len() && functions.len() < MAX_METRIC_FUNCTIONS {
+    while idx < n && functions.len() < MAX_METRIC_FUNCTIONS {
         let Some((name, params, is_python)) = function_declaration(&stripped[idx].code) else {
             idx += 1;
             continue;
         };
         let end = if is_python {
-            let base = indent_width(lines[idx]);
-            let mut end = idx;
-            for j in idx + 1..stripped.len() {
-                if stripped[j].code.trim().is_empty() {
-                    continue;
+            match next_le[idx] {
+                Some(break_j) if break_j > idx + 1 => {
+                    prev_nonempty[break_j - 1].unwrap_or(idx).max(idx)
                 }
-                if indent_width(lines[j]) <= base {
-                    break;
-                }
-                end = j;
+                Some(_) => idx,
+                None => prev_nonempty[n - 1].unwrap_or(idx).max(idx),
             }
-            end
         } else {
-            // Brace extent: find the opening brace within the
-            // next few lines (signature wrapping); a `;` first
+            // Brace extent: opening brace within the next
+            // few lines (signature wrapping); a `;` first
             // means a declaration without a body.
-            let mut brace_depth: i64 = 0;
+            let window_end = (idx + 8).min(n - 1);
             let mut seen_open = false;
             let mut end = idx;
+            let mut declaration = false;
             let mut j = idx;
-            while j < stripped.len() && j <= idx + 8 || seen_open && j < stripped.len() {
-                let (delta, _) = bracket_deltas(&stripped[j].code);
-                if !seen_open && stripped[j].code.contains(';') && delta <= 0 {
+            while j <= window_end {
+                let delta = brace_prefix[j + 1] - brace_prefix[j];
+                if !seen_open && has_semi[j] && delta <= 0 {
                     end = idx;
+                    declaration = true;
                     break;
                 }
-                brace_depth += delta;
-                if delta > 0 || stripped[j].code.contains('{') {
+                if delta > 0 || has_brace[j] {
                     seen_open = true;
                 }
                 end = j;
-                if seen_open && brace_depth <= 0 {
+                if seen_open && brace_prefix[j + 1] <= brace_prefix[idx] {
                     break;
                 }
                 j += 1;
-                if j >= stripped.len() {
-                    end = stripped.len() - 1;
-                    break;
-                }
+            }
+            if !declaration && seen_open && brace_prefix[end + 1] > brace_prefix[idx] {
+                // Still open past the window: first line
+                // where cumulative depth returns to start.
+                end = match first_prefix_le(end + 2, brace_prefix[idx]) {
+                    Some(p) => p - 1,
+                    None => n - 1,
+                };
             }
             end
         };
-        let (mut fc, mut fcomment, mut fblank) = (0usize, 0usize, 0usize);
-        let mut fdecisions = 0usize;
-        let mut fnesting = 0usize;
-        for k in idx..=end.min(stripped.len().saturating_sub(1)) {
-            if stripped[k].has_code {
-                fc += 1;
-            } else if stripped[k].has_comment {
-                fcomment += 1;
-            } else {
-                fblank += 1;
-            }
-            fdecisions += decisions[k];
-            fnesting = fnesting.max(line_max_depth[k]);
-        }
+        let hi = end.min(n.saturating_sub(1));
+        let fc = pref_code[hi + 1] - pref_code[idx];
+        let fcomment = pref_comment[hi + 1] - pref_comment[idx];
+        let fblank = pref_blank[hi + 1] - pref_blank[idx];
+        let fdecisions = pref_decisions[hi + 1] - pref_decisions[idx];
+        let fnesting = range_max_depth(idx, hi);
         functions.push(FunctionMetric {
             name,
             start_line: idx + 1,

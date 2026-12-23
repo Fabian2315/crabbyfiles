@@ -1052,7 +1052,18 @@ impl GapBuf {
 
     fn move_caret(&mut self, caret: usize, kind: MacroMove, count: usize) -> Result<usize, String> {
         let mut caret = caret.min(self.len());
-        for _ in 0..count.min(MAX_REPEAT * 10) {
+        // Charge one work unit per move iteration, in bulk
+        // up front: scanning moves (word/line/up/down) also
+        // charge the bytes they scan, but Left/Right and
+        // DocStart/DocEnd charged nothing, so e.g. 100k
+        // steps of 10k no-progress Left moves at offset 0
+        // looped 1e9 times inside the budget. Bulk charging
+        // keeps the refusal itself O(1) per step instead of
+        // iterating up to the budget before erroring.
+        let iterations = count.min(MAX_REPEAT * 10);
+        self.charge(iterations)?;
+        for _ in 0..iterations {
+            let before = caret;
             caret = match kind {
                 MacroMove::Left => self.char_before(caret).map_or(0, |c| caret - c.len_utf8()),
                 MacroMove::Right => self
@@ -1098,6 +1109,14 @@ impl GapBuf {
                 MacroMove::DocStart => 0,
                 MacroMove::DocEnd => self.len(),
             };
+            // The text does not change during a move, so an
+            // iteration that leaves the caret where it was
+            // is a fixed point: every later iteration would
+            // repeat it exactly. Break instead of spinning
+            // (the iterations were already charged above).
+            if caret == before {
+                break;
+            }
         }
         Ok(caret.min(self.len()))
     }

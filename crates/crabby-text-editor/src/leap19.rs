@@ -328,6 +328,17 @@ pub fn pbkdf2_hmac_sha256(
         return Err(err("pbkdf2 output length out of range"));
     }
     let blocks = out_len.div_ceil(32);
+    // The salt is hashed once per output block, so cap the
+    // aggregate salt work, not just each input separately:
+    // a 4 MiB salt x 32 blocks hashed 128 MiB at iterations=1
+    // while passing both per-input caps (proof19).
+    if salt
+        .len()
+        .checked_mul(blocks)
+        .is_none_or(|total| total > MAX_HASH_BYTES)
+    {
+        return Err(err("pbkdf2 salt x blocks exceeds cap"));
+    }
     let mut out = Vec::with_capacity(blocks * 32);
     // Hash a long password once, not per iteration/block.
     let key = hmac_key(password)?;
@@ -367,6 +378,25 @@ pub fn base32_decode(text: &str) -> Res<Vec<u8>> {
     let trimmed = text.trim_end_matches('=');
     if trimmed.len() % 8 == 1 || trimmed.len() % 8 == 3 || trimmed.len() % 8 == 6 {
         return Err(err("invalid base32 length"));
+    }
+    // Padding, when present, must be exactly canonical: the
+    // total length is a multiple of 8 and the pad count is
+    // the one the data length dictates. Any other count was
+    // silently stripped and ignored (proof19). Unpadded input
+    // stays accepted.
+    let pad = text.len() - trimmed.len();
+    if pad > 0 {
+        let canonical = match trimmed.len() % 8 {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => return Err(err("invalid base32 length")),
+        };
+        if text.len() % 8 != 0 || pad != canonical {
+            return Err(err("non-canonical base32 padding"));
+        }
     }
     let mut out = Vec::with_capacity(trimmed.len() * 5 / 8);
     let mut acc: u32 = 0;
@@ -563,16 +593,25 @@ impl Ipv6 {
             }
             None => (text, None),
         };
-        fn parse_side(side: &str, groups: &mut Vec<u16>) -> Res<()> {
+        fn parse_side(side: &str, groups: &mut Vec<u16>, allow_embedded_v4: bool) -> Res<()> {
             if side.is_empty() {
                 return Ok(());
             }
-            for part in side.split(':') {
+            let parts: Vec<&str> = side.split(':').collect();
+            for (idx, part) in parts.iter().enumerate() {
+                let part = *part;
                 if part.is_empty() {
                     return Err(err("empty ipv6 group"));
                 }
                 if part.contains('.') {
-                    // Embedded IPv4 must be the final component.
+                    // Embedded IPv4 is only the final 32 bits:
+                    // the last component of the tail side (or of
+                    // the whole address without `::`), never in
+                    // the head side and never followed by more
+                    // groups (proof19).
+                    if !allow_embedded_v4 || idx + 1 != parts.len() {
+                        return Err(err("embedded ipv4 must be the final ipv6 component"));
+                    }
                     let v4 = Ipv4::parse(part)?;
                     groups.push(u16::from_be_bytes([v4.0[0], v4.0[1]]));
                     groups.push(u16::from_be_bytes([v4.0[2], v4.0[3]]));
@@ -589,7 +628,10 @@ impl Ipv6 {
             Ok(())
         }
         let mut head_groups = Vec::new();
-        parse_side(head, &mut head_groups)?;
+        // Without `::` the head is the whole address, so an
+        // embedded IPv4 may end it; with `::` it may only end
+        // the tail.
+        parse_side(head, &mut head_groups, tail.is_none())?;
         let mut all = [0u16; 8];
         match tail {
             None => {
@@ -600,7 +642,7 @@ impl Ipv6 {
             }
             Some(tail) => {
                 let mut tail_groups = Vec::new();
-                parse_side(tail, &mut tail_groups)?;
+                parse_side(tail, &mut tail_groups, true)?;
                 let total = head_groups.len() + tail_groups.len();
                 if total >= 8 {
                     return Err(err(":: must compress at least one group"));
@@ -1883,7 +1925,13 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         return Err(err("bodyless http status carries a body"));
     }
     for (name, value) in &message.trailers {
-        if !is_token(name) || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        // Match the parser's per-line framing cap (name +
+        // ": " + value), or the serializer emits lines its
+        // own parser rejects (proof19).
+        if !is_token(name)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            || name.len().saturating_add(value.len()).saturating_add(2) > MAX_HTTP_HEADER_LINE
+        {
             return Err(err("bad http trailer"));
         }
     }
@@ -1897,8 +1945,17 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         } => {
             if !is_token(method)
                 || target.is_empty()
+                || target.len() > 8192
+                // The whole start line must fit the parser's
+                // per-line cap, not just the target.
+                || method
+                    .len()
+                    .saturating_add(target.len())
+                    .saturating_add(10)
+                    > MAX_HTTP_HEADER_LINE
                 || target.bytes().any(|b| b <= 0x20 || b == 0x7f)
                 || version.0 != 1
+                || version.1 > 9
             {
                 return Err(err("bad http request line"));
             }
@@ -1913,7 +1970,9 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
             reason,
         } => {
             if version.0 != 1
+                || version.1 > 9
                 || !(100..=599).contains(status)
+                || reason.len().saturating_add(13) > MAX_HTTP_HEADER_LINE
                 || reason.bytes().any(|b| b < 0x20 || b == 0x7f)
             {
                 return Err(err("bad http status line"));
@@ -1925,7 +1984,10 @@ pub fn serialize_http_message(message: &HttpMessage) -> Res<Vec<u8>> {
         }
     }
     for (name, value) in &message.headers {
-        if !is_token(name) || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        if !is_token(name)
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            || name.len().saturating_add(value.len()).saturating_add(2) > MAX_HTTP_HEADER_LINE
+        {
             return Err(err("bad http header"));
         }
         if name.eq_ignore_ascii_case("content-length")

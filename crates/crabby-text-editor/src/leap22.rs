@@ -57,6 +57,25 @@ fn cap_output(mut s: String) -> String {
     s
 }
 fn collapse_ws(s: &str) -> String {
+    // Fast path: already collapsed ASCII (single spaces, no
+    // other whitespace, no leading/trailing space) is its
+    // own collapse. split_whitespace+join over a long field
+    // was a measurable per-entry cost in sort_entries'
+    // surname extraction (proof19); the `contains` probes
+    // are memchr-backed. Non-ASCII falls through, since
+    // Unicode whitespace is not just the ASCII set.
+    if s.is_ascii()
+        && !s.starts_with(' ')
+        && !s.ends_with(' ')
+        && !s.contains("  ")
+        && !s.contains('\t')
+        && !s.contains('\n')
+        && !s.contains('\u{b}')
+        && !s.contains('\u{c}')
+        && !s.contains('\r')
+    {
+        return s.to_string();
+    }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<i64> {
@@ -155,8 +174,12 @@ pub struct BibEntry {
 }
 impl BibEntry {
     pub fn get(&self, field: &str) -> Option<&str> {
+        // Proof19: forged entries could carry unbounded
+        // field lists; every get() was an unbounded scan
+        // and validate/dedupe call it repeatedly.
         self.fields
             .iter()
+            .take(MAX_FIELDS_PER_ENTRY)
             .find(|(n, _)| n.eq_ignore_ascii_case(field))
             .map(|(_, v)| v.as_str())
     }
@@ -443,40 +466,233 @@ pub fn parse_bibtex(input: &str) -> Result<BibDatabase, Leap22Error> {
     })
 }
 pub fn resolve_crossrefs(db: &mut BibDatabase) -> Diags {
-    let mut errors = Vec::new();
-    let index: HashMap<_, _> = db
+    // Proof19: each entry re-walked its whole crossref
+    // chain (lowercasing + hashing the target and
+    // re-scanning fields at every step), so a forged
+    // 6,000-entry chain was quadratic with allocations
+    // throughout. The crossref graph is functional (one
+    // outgoing edge per entry), so resolve it with
+    // memoised DP instead: each entry's inherited-field
+    // list is computed once from its parent's, shared by
+    // `Rc`, and capped at twice the per-entry field cap
+    // (enough that filtering out the entry's own names
+    // can still fill it to the cap, exactly as the
+    // chain-walking version did). Inherited names/values
+    // are truncated to the parser's field caps; a forged
+    // entry list longer than the parser's entry cap is
+    // still resolved in full, in linear time.
+    use std::rc::Rc;
+    // (lowercased name, name as written, value)
+    type Field = Rc<(String, String, String)>;
+    const MAX_INHERITED: usize = 2 * MAX_FIELDS_PER_ENTRY;
+    // Diagnostics were one duplicate per entry reaching a
+    // broken link, unbounded for a forged chain; cap them
+    // like the parser's other diagnostic lists.
+    const MAX_CROSSREF_ERRORS: usize = 256;
+    let n = db.entries.len();
+    let index: HashMap<String, usize> = db
         .entries
         .iter()
         .enumerate()
         .map(|(i, e)| (e.key.to_ascii_lowercase(), i))
         .collect();
-    let snapshot = db.entries.clone();
-    for i in 0..db.entries.len() {
-        let (mut chain, mut visited, mut current) = (Vec::new(), HashSet::from([i]), i);
-        while let Some(target) = snapshot[current].get("crossref") {
-            let Some(&next) = index.get(&target.to_ascii_lowercase()) else {
-                errors.push(err(0, format!("unknown crossref '{target}'")));
-                break;
-            };
-            if !visited.insert(next) {
-                let msg = format!("crossref cycle at '{}'", snapshot[next].key);
-                errors.push(err(0, msg));
+    // next[i]: resolved crossref target, or the diagnostic
+    // for i's own broken link.
+    let next: Vec<Option<Result<usize, String>>> = db
+        .entries
+        .iter()
+        .map(|e| {
+            e.get("crossref").map(|target| {
+                index
+                    .get(&target.to_ascii_lowercase())
+                    .copied()
+                    .ok_or_else(|| format!("unknown crossref '{}'", truncate_to(target, 128)))
+            })
+        })
+        .collect();
+    // Own inheritable fields, built only for entries some
+    // other entry actually references.
+    let mut targeted = vec![false; n];
+    for link in &next {
+        if let Some(Ok(parent)) = link {
+            targeted[*parent] = true;
+        }
+    }
+    let own_fields: Vec<Vec<Field>> = db
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            if !targeted[i] {
+                return Vec::new();
+            }
+            e.fields
+                .iter()
+                .take(MAX_FIELDS_PER_ENTRY)
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("crossref"))
+                .map(|(name, value)| {
+                    let name = truncate_to(name, 256);
+                    Rc::new((
+                        name.to_ascii_lowercase(),
+                        name.to_string(),
+                        truncate_to(value, MAX_FIELD_VALUE_BYTES).to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .collect();
+    // Merge `head` fields (nearest ancestor) in front of
+    // the already-resolved `tail` list, first occurrence
+    // of each name wins, capped at MAX_INHERITED.
+    fn merge(head: &[Field], tail: &Rc<Vec<Field>>) -> Rc<Vec<Field>> {
+        if head.is_empty() {
+            return Rc::clone(tail);
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(head.len() + tail.len());
+        let mut out: Vec<Field> = Vec::with_capacity((head.len() + tail.len()).min(MAX_INHERITED));
+        for field in head.iter().chain(tail.iter()) {
+            if out.len() >= MAX_INHERITED {
                 break;
             }
-            chain.push(next);
-            current = next;
+            if seen.insert(field.0.as_str()) {
+                out.push(Rc::clone(field));
+            }
         }
-        for &ancestor in &chain {
-            for (name, value) in &snapshot[ancestor].fields {
-                if name == "crossref" {
-                    continue;
+        Rc::new(out)
+    }
+    #[derive(Clone)]
+    enum Status {
+        Ok,
+        Unknown(String),
+        // Node whose key the chain-walking version named
+        // as the repeated node.
+        Cycle(usize),
+    }
+    let empty: Rc<Vec<Field>> = Rc::new(Vec::new());
+    let mut inherited: Vec<Option<Rc<Vec<Field>>>> = vec![None; n];
+    let mut status: Vec<Option<Status>> = vec![None; n];
+    // Position of a node in the current DFS path, if any.
+    let mut path_pos: Vec<Option<usize>> = vec![None; n];
+    // Work budget for the per-cycle-node rotation merges
+    // below (the one place DP cannot share): a huge cycle
+    // whose fields never fill the inherited cap would
+    // otherwise be quadratic in the cycle length. Past
+    // the budget, cycle inheritance is partial rather
+    // than unbounded; the cycle diagnostic still reports.
+    let mut cycle_budget = 4_000_000usize;
+    for start in 0..n {
+        if inherited[start].is_some() {
+            continue;
+        }
+        let mut path: Vec<usize> = Vec::new();
+        let mut cur = start;
+        // Terminal state for the unwind: the inherited
+        // list/status the last path node's parent implies.
+        let (mut acc, acc_status, unwind_from) = loop {
+            if let Some(done) = &inherited[cur] {
+                // Parent already resolved.
+                let acc = merge(&own_fields[cur], done);
+                let st = status[cur].clone().unwrap_or(Status::Ok);
+                break (acc, st, path.len());
+            }
+            if let Some(pos) = path_pos[cur] {
+                // Cycle: path[pos..] in edge order. Each
+                // cycle node's inherited list is the other
+                // cycle nodes' fields in rotation order
+                // (its own fields excluded, as the visited
+                // set excluded them when walking).
+                let cycle = &path[pos..];
+                for (offset, &node) in cycle.iter().enumerate() {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut out: Vec<Field> = Vec::new();
+                    'rotation: for step in 1..cycle.len() {
+                        let ancestor = cycle[(offset + step) % cycle.len()];
+                        for field in &own_fields[ancestor] {
+                            if out.len() >= MAX_INHERITED {
+                                break 'rotation;
+                            }
+                            if cycle_budget == 0 {
+                                break 'rotation;
+                            }
+                            cycle_budget -= 1;
+                            if seen.insert(field.0.clone()) {
+                                out.push(Rc::clone(field));
+                            }
+                        }
+                    }
+                    inherited[node] = Some(Rc::new(out));
+                    status[node] = Some(Status::Cycle(node));
                 }
-                let inherit = name.as_str();
-                if db.entries[i].get(inherit).is_none()
-                    && db.entries[i].fields.len() < MAX_FIELDS_PER_ENTRY
-                {
-                    db.entries[i].fields.push((inherit.into(), value.clone()));
+                // Nodes before the cycle inherit the whole
+                // cycle starting at its entry node, and
+                // report that entry as the repeated node.
+                let entry = path[pos];
+                let acc = merge(
+                    &own_fields[entry],
+                    inherited[entry].as_ref().unwrap_or(&empty),
+                );
+                break (acc, Status::Cycle(entry), pos);
+            }
+            path_pos[cur] = Some(path.len());
+            path.push(cur);
+            match &next[cur] {
+                Some(Ok(parent)) => cur = *parent,
+                Some(Err(msg)) => {
+                    // Broken link: this node inherits
+                    // nothing; earlier path nodes inherit
+                    // through it and report the same error.
+                    break (Rc::clone(&empty), Status::Unknown(msg.clone()), path.len());
                 }
+                None => break (Rc::clone(&empty), Status::Ok, path.len()),
+            }
+        };
+        for &node in path[..unwind_from].iter().rev() {
+            inherited[node] = Some(Rc::clone(&acc));
+            status[node] = Some(acc_status.clone());
+            acc = merge(&own_fields[node], &acc);
+        }
+        for &node in &path {
+            path_pos[node] = None;
+        }
+    }
+    let mut errors = Vec::new();
+    for i in 0..n {
+        if errors.len() >= MAX_CROSSREF_ERRORS {
+            break;
+        }
+        match &status[i] {
+            Some(Status::Unknown(msg)) => errors.push(err(0, msg.clone())),
+            Some(Status::Cycle(node)) => {
+                let key = truncate_to(&db.entries[*node].key, 1024);
+                errors.push(err(0, format!("crossref cycle at '{key}'")));
+            }
+            _ => {}
+        }
+    }
+    for i in 0..n {
+        if db.entries[i].fields.len() >= MAX_FIELDS_PER_ENTRY {
+            continue;
+        }
+        let Some(fields) = &inherited[i] else {
+            continue;
+        };
+        if fields.is_empty() {
+            continue;
+        }
+        let mut present: HashSet<String> = db.entries[i]
+            .fields
+            .iter()
+            .take(MAX_FIELDS_PER_ENTRY)
+            .map(|(name, _)| truncate_to(name, 256).to_ascii_lowercase())
+            .collect();
+        for field in fields.iter() {
+            if db.entries[i].fields.len() >= MAX_FIELDS_PER_ENTRY {
+                break;
+            }
+            if present.insert(field.0.clone()) {
+                db.entries[i]
+                    .fields
+                    .push((field.1.clone(), field.2.clone()));
             }
         }
     }
@@ -505,7 +721,16 @@ pub fn parse_authors(field: &str) -> AuthorList {
         if part.is_empty() || list.authors.len() >= MAX_AUTHORS {
             continue;
         }
-        let name = collapse_ws(part).replace(['{', '}'], "");
+        // Char-array replace scans char by char even when
+        // no braces exist (the common case, and the proof19
+        // sort_entries hot spot on long author fields);
+        // probe first with memchr-backed contains.
+        let collapsed = collapse_ws(part);
+        let name = if collapsed.contains('{') || collapsed.contains('}') {
+            collapsed.replace(['{', '}'], "")
+        } else {
+            collapsed
+        };
         let author = if let Some((last, rest)) = name.split_once(',') {
             let first = rest.rsplit(',').next().unwrap_or(rest).trim();
             Author {
@@ -561,15 +786,24 @@ pub fn entry_year(entry: &BibEntry) -> Option<i32> {
         .filter(|y| (1000..=2999).contains(y))
 }
 pub fn validate_entry(entry: &BibEntry) -> Diags {
-    let required: &[&str] = match entry.entry_type.as_str() {
-        "article" => &["author", "title", "journal", "year"],
-        "book" => &["title", "publisher", "year"],
-        "inproceedings" | "conference" | "incollection" => {
-            &["author", "title", "booktitle", "year"]
-        }
-        "phdthesis" | "mastersthesis" => &["author", "title", "school", "year"],
-        "techreport" => &["author", "title", "institution", "year"],
-        _ => &[],
+    // Proof19: the parser lowercases types, but a forged
+    // `Article` silently required nothing (false-ready).
+    let ty = entry.entry_type.as_str();
+    let required: &[&str] = if ty.eq_ignore_ascii_case("article") {
+        &["author", "title", "journal", "year"]
+    } else if ty.eq_ignore_ascii_case("book") {
+        &["title", "publisher", "year"]
+    } else if ty.eq_ignore_ascii_case("inproceedings")
+        || ty.eq_ignore_ascii_case("conference")
+        || ty.eq_ignore_ascii_case("incollection")
+    {
+        &["author", "title", "booktitle", "year"]
+    } else if ty.eq_ignore_ascii_case("phdthesis") || ty.eq_ignore_ascii_case("mastersthesis") {
+        &["author", "title", "school", "year"]
+    } else if ty.eq_ignore_ascii_case("techreport") {
+        &["author", "title", "institution", "year"]
+    } else {
+        &[]
     };
     let errors: Diags = required
         .iter()
@@ -614,15 +848,14 @@ pub fn sort_entries(entries: &mut [BibEntry]) {
             .first()
             .map_or(String::new(), |a| a.last.to_ascii_lowercase())
     }
-    entries.sort_by(|a, b| {
-        surname(a)
-            .cmp(&surname(b))
-            .then(
-                entry_year(a)
-                    .unwrap_or(i32::MAX)
-                    .cmp(&entry_year(b).unwrap_or(i32::MAX)),
-            )
-            .then(a.key.to_ascii_lowercase().cmp(&b.key.to_ascii_lowercase()))
+    // Proof19: surname() re-ran parse_authors on both
+    // sides of every comparison (O(n log n) parses).
+    entries.sort_by_cached_key(|e| {
+        (
+            surname(e),
+            entry_year(e).unwrap_or(i32::MAX),
+            e.key.to_ascii_lowercase(),
+        )
     });
 }
 pub fn serialize_bibtex(entries: &[BibEntry]) -> String {
@@ -710,12 +943,15 @@ pub fn cite_author_year(entry: &BibEntry, narrative: bool) -> String {
         .map(|a| a.last.as_str())
         .filter(|n| !n.is_empty())
         .collect();
+    // Proof19: a forged megabyte key/surname was cloned
+    // whole into the citation; cap the rendered name.
+    let cap_name = |n: &str| truncate_to(n, 256).to_string();
     let who = match names.len() {
-        0 => entry.key.clone(),
-        1 if list.et_al => format!("{} et al.", names[0]),
-        1 => names[0].to_string(),
-        2 if !list.et_al => format!("{} & {}", names[0], names[1]),
-        _ => format!("{} et al.", names[0]),
+        0 => cap_name(&entry.key),
+        1 if list.et_al => format!("{} et al.", cap_name(names[0])),
+        1 => cap_name(names[0]),
+        2 if !list.et_al => format!("{} & {}", cap_name(names[0]), cap_name(names[1])),
+        _ => format!("{} et al.", cap_name(names[0])),
     };
     let year = entry_year(entry).map_or("n.d.".into(), |y| y.to_string());
     if narrative {
@@ -768,6 +1004,7 @@ impl LogRecord {
     pub fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
+            .take(MAX_LOG_FIELDS)
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
@@ -1324,10 +1561,25 @@ pub fn fingerprint_message(message: &str) -> String {
                 text.replace_range(authority_start..at, "<redacted>");
             }
         }
-        // Query pairs (`?…&k=v`) and bare `a=1&k=v` tokens.
+        // Query pairs (`?…&k=v`), fragment pairs
+        // (`#access_token=…`, proof19: the OAuth
+        // implicit-flow shape was never scanned), and bare
+        // `a=1&k=v` / `a=1;k=v` tokens.
+        fn redact_pairs(span: &str) -> String {
+            let sep = if span.contains('&') { '&' } else { ';' };
+            span.split(sep)
+                .map(|pair| match pair.split_once('=') {
+                    Some((key, _)) if sensitive_key(key) => {
+                        format!("{key}=<redacted>")
+                    }
+                    _ => pair.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(&sep.to_string())
+        }
         let query_start = match text.find('?') {
             Some(i) => Some(i + 1),
-            None if text.contains('&') && text.contains('=') => Some(0),
+            None if (text.contains('&') || text.contains(';')) && text.contains('=') => Some(0),
             None => None,
         };
         if let Some(start) = query_start {
@@ -1335,18 +1587,81 @@ pub fn fingerprint_message(message: &str) -> String {
                 .find('#')
                 .map(|i| start + i)
                 .unwrap_or(text.len());
-            let pairs: Vec<String> = text[start..end]
-                .split('&')
-                .map(|pair| match pair.split_once('=') {
-                    Some((key, _)) if sensitive_key(key) => {
-                        format!("{key}=<redacted>")
-                    }
-                    _ => pair.to_string(),
-                })
-                .collect();
-            text.replace_range(start..end, &pairs.join("&"));
+            let redacted = redact_pairs(&text[start..end]);
+            text.replace_range(start..end, &redacted);
+        }
+        if let Some(hash) = text.find('#') {
+            let start = hash + 1;
+            if text[start..].contains('=') {
+                let redacted = redact_pairs(&text[start..]);
+                text.replace_range(start.., &redacted);
+            }
         }
         text
+    }
+    // JSON-like pairs in one token (`{"password":"…"}`,
+    // proof19): the key scan rejected the brace/quote
+    // prefix, so the secret passed through digit-masking
+    // verbatim. Redact sensitive quoted-key values.
+    fn redact_json_pairs(token: &str) -> String {
+        let bytes = token.as_bytes();
+        let mut out = String::with_capacity(token.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let quote = bytes[i];
+            if quote != b'"' && quote != b'\'' {
+                // Copy one char (UTF-8 safe via char_indices
+                // boundaries: token is a &str and i only
+                // advances by whole chars or ASCII spans).
+                let ch_len = token[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&token[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+            let Some(rel_end) = token[i + 1..].find(quote as char) else {
+                out.push_str(&token[i..]);
+                break;
+            };
+            let key_end = i + 1 + rel_end;
+            let key = &token[i + 1..key_end];
+            let mut j = key_end + 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b':' || !sensitive_key(key) {
+                out.push_str(&token[i..=key_end]);
+                i = key_end + 1;
+                continue;
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            out.push_str(&token[i..j]);
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let vq = bytes[j];
+                match token[j + 1..].find(vq as char) {
+                    Some(rel) => {
+                        out.push(vq as char);
+                        out.push_str("<redacted>");
+                        out.push(vq as char);
+                        i = j + 1 + rel + 1;
+                    }
+                    None => {
+                        out.push_str("<redacted>");
+                        i = bytes.len();
+                    }
+                }
+            } else {
+                let mut k = j;
+                while k < bytes.len() && !matches!(bytes[k], b',' | b'}' | b']') {
+                    k += 1;
+                }
+                out.push_str("<redacted>");
+                i = k;
+            }
+        }
+        out
     }
     let mut out: Vec<String> = Vec::new();
     // Previous token was `key:` / `key=` with a sensitive
@@ -1360,9 +1675,13 @@ pub fn fingerprint_message(message: &str) -> String {
         let owned;
         let t: &str = if raw_t.contains("://")
             || raw_t.contains('?')
-            || (raw_t.contains('&') && raw_t.contains('='))
+            || raw_t.contains('#')
+            || ((raw_t.contains('&') || raw_t.contains(';')) && raw_t.contains('='))
         {
-            owned = redact_url_parts(raw_t);
+            owned = redact_json_pairs(&redact_url_parts(raw_t));
+            &owned
+        } else if raw_t.contains("\":") || raw_t.contains("':") {
+            owned = redact_json_pairs(raw_t);
             &owned
         } else {
             raw_t
@@ -1503,14 +1822,23 @@ pub fn filter_records<'a>(
     to: Option<i64>,
     needle: Option<&str>,
 ) -> Vec<&'a LogRecord> {
+    // Proof19: every other log consumer caps at
+    // MAX_LOG_LINES; this scanned (and lowercased) the
+    // whole forged slice, however large.
+    if needle.is_some_and(|s| s.len() > MAX_LOG_LINE_BYTES) {
+        return Vec::new();
+    }
     let needle = needle.map(|s| s.to_ascii_lowercase());
     rs.iter()
+        .take(MAX_LOG_LINES)
         .filter(|r| {
             min.map_or(true, |m| r.level >= m)
                 && from.map_or(true, |f| r.epoch_seconds.map_or(false, |e| e >= f))
                 && to.map_or(true, |t| r.epoch_seconds.map_or(false, |e| e <= t))
                 && needle.as_ref().map_or(true, |n| {
-                    r.message.to_ascii_lowercase().contains(n.as_str())
+                    truncate_to(&r.message, MAX_LOG_LINE_BYTES)
+                        .to_ascii_lowercase()
+                        .contains(n.as_str())
                 })
         })
         .collect()

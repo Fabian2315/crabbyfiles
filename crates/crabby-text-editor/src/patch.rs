@@ -39,6 +39,23 @@ pub const MAX_SEARCH_OFFSET: usize = 100_000;
 /// Largest hunk start line accepted (a document with more
 /// lines than this is outside the patch model entirely).
 pub const MAX_HUNK_START: usize = 100_000_000;
+/// Aggregate budget for offset-search comparisons in one
+/// [`apply_patch`] call, charged in compared bytes (plus a
+/// small per-line charge so many tiny lines are bounded
+/// too) and shared across every hunk and fuzz level. A
+/// whole patch is at most [`MAX_PATCH_BYTES`], so an
+/// exact-match apply compares at most that many pattern
+/// bytes; this leaves ample room for drift/fuzz retries
+/// while bounding a hostile search (proof19: the old
+/// budget counted pattern *lines*, but each candidate
+/// memcmps whole lines, so 8,000 x 1KiB context lines
+/// differing in the last byte meant ~20GB of compares
+/// inside a nominal 20M-unit budget).
+const MAX_SEARCH_COMPARE_BYTES: usize = 128 * 1024 * 1024;
+/// Per-line charge added to the byte charge above: bounds
+/// the number of line comparisons when lines are tiny or
+/// empty (where the byte charge alone would be ~0).
+const SEARCH_LINE_CHARGE: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchLineKind {
@@ -685,7 +702,47 @@ pub fn apply_patch(
     if file.hunks.len() > MAX_HUNKS_PER_FILE {
         return Err("file patch has too many hunks".into());
     }
+    // The parser caps every patch line (headers included) at
+    // MAX_PATCH_LINE_BYTES and the whole patch text at
+    // MAX_PATCH_BYTES; a forged FilePatch must meet the same
+    // caps or one apply can materialise unbounded text
+    // (proof19: a single 2MiB insert line applied cleanly).
+    // Aggregate accounting mirrors the patch text the parser
+    // would have seen: line text plus its prefix/newline,
+    // section and path text likewise.
+    let mut patch_bytes = 0usize;
+    for path in [&file.old_path, &file.new_path].into_iter().flatten() {
+        if path.len() > MAX_PATCH_LINE_BYTES {
+            return Err("file patch path exceeds the line cap".into());
+        }
+        patch_bytes = patch_bytes.saturating_add(path.len() + 5);
+    }
     for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        if hunk.section.len() > MAX_PATCH_LINE_BYTES {
+            return Err(format!(
+                "hunk {} section exceeds the line cap",
+                hunk_idx + 1
+            ));
+        }
+        patch_bytes = patch_bytes.saturating_add(hunk.section.len() + 16);
+        for line in &hunk.lines {
+            if line.text.len() > MAX_PATCH_LINE_BYTES {
+                return Err(format!(
+                    "hunk {} has a line exceeding the line cap",
+                    hunk_idx + 1
+                ));
+            }
+            patch_bytes = patch_bytes.saturating_add(line.text.len() + 2);
+            // Checked per line, not per hunk, so a forged
+            // hunk with millions of empty lines is refused
+            // after ~MAX_PATCH_BYTES/2 of them, not scanned
+            // whole first.
+            if patch_bytes > MAX_PATCH_BYTES {
+                return Err(format!(
+                    "file patch exceeds {MAX_PATCH_BYTES} bytes in total"
+                ));
+            }
+        }
         let old_lines = hunk
             .lines
             .iter()
@@ -711,7 +768,26 @@ pub fn apply_patch(
             return Err(format!("hunk {} is malformed", hunk_idx + 1));
         }
     }
+    // The document lines are never spliced per hunk (proof19:
+    // 4,096 inserts near the top of a 500k-line document
+    // memmoved the Vec<String> tail 4,096 times). Hunks may
+    // not overlap and are searched at or after the previous
+    // hunk's replaced region, so every hunk's pattern lies
+    // in the still-untouched original tail: collect each
+    // edit in original coordinates and rebuild the lines in
+    // one forward pass at the end. Positions, offsets and
+    // the overlap rule are tracked in working (post-edit)
+    // coordinates exactly as the splicing version did;
+    // `delta` converts working -> original for a position at
+    // or after `prev_end`.
     let (mut lines, mut trailing) = split_doc(text);
+    let orig_len = lines.len();
+    let mut working_len = orig_len;
+    // (original start, original end, replacement lines).
+    let mut edits: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    // Remaining offset-search comparison budget, shared
+    // across all hunks and fuzz levels (never reset).
+    let mut search_budget = MAX_SEARCH_COMPARE_BYTES;
     let max_offset = options.max_offset.min(MAX_SEARCH_OFFSET);
     let mut outcome = ApplyOutcome {
         text: String::new(),
@@ -787,11 +863,13 @@ pub fn apply_patch(
                 .map(|l| l.text.as_str())
                 .collect();
             // Candidate positions in search order: expected,
-            // +1, -1, +2, -2, … The total comparison work is
-            // budgeted so a huge hunk against a huge document
-            // cannot turn the offset search quadratic-hostile:
-            // the expected position is always tried first.
-            let work_budget = 20_000_000usize / pattern.len().max(1);
+            // +1, -1, +2, -2, … Comparison work is charged
+            // in compared bytes against the aggregate
+            // `search_budget` (see MAX_SEARCH_COMPARE_BYTES),
+            // so a huge hunk against a huge document cannot
+            // turn the offset search quadratic-hostile; the
+            // expected position is always tried first.
+            //
             // An empty pattern (pure-insertion hunk, or fuzz
             // trimmed every context line) matches *every*
             // position, so drift search is meaningless: the
@@ -799,35 +877,90 @@ pub fn apply_patch(
             // must be exact and in range. Searching let
             // `@@ -100,0 +101 @@` insert at EOF of a 3-line
             // file and report success.
-            let steps = if pattern.is_empty() {
-                0
+            let steps = if pattern.is_empty() { 0 } else { max_offset };
+            if pattern.is_empty() && expected_signed < 0 {
+                continue;
+            }
+            // Feasible candidate range, clamped up front so
+            // out-of-range candidates are not iterated (and
+            // cannot be scanned uncharged across many hunks):
+            // pos = cand + trim_l must satisfy
+            // prev_end <= pos and pos + pattern.len() <=
+            // working_len, and cand itself must be >= 0.
+            // Steps whose two candidates are both infeasible
+            // are skipped arithmetically; the order of the
+            // feasible candidates is unchanged.
+            if pattern.len() > working_len {
+                continue;
+            }
+            let lo_cand = (prev_end as isize - trim_l as isize).max(0);
+            let hi_cand = (working_len - pattern.len()) as isize - trim_l as isize;
+            if hi_cand < lo_cand {
+                continue;
+            }
+            let expected_cand = expected as isize;
+            let first_step = if expected_cand < lo_cand {
+                (lo_cand - expected_cand) as usize
+            } else if expected_cand > hi_cand {
+                (expected_cand - hi_cand) as usize
             } else {
-                max_offset.min(work_budget.max(1))
+                0
             };
-            // Lazy candidate order (expected, +1, -1, ...):
-            // materialising 200k candidates per fuzz level
-            // before trying the expected position was pure
-            // waste on the common exact-match path.
-            let candidates = std::iter::once(expected as isize).chain(
-                (1..=steps as isize)
-                    .flat_map(|step| [expected as isize + step, expected as isize - step]),
+            let last_step = steps.min(
+                (lo_cand - expected_cand)
+                    .unsigned_abs()
+                    .max((hi_cand - expected_cand).unsigned_abs()),
             );
-            for cand in candidates {
-                if cand < 0 || (pattern.is_empty() && expected_signed < 0) {
-                    continue;
+            let mut step = first_step;
+            while step <= last_step {
+                // Search order within a step: +step, then
+                // -step (step 0 is just the expected spot).
+                let offsets: [isize; 2] = [step as isize, -(step as isize)];
+                let n_offsets = if step == 0 { 1 } else { 2 };
+                for &off in &offsets[..n_offsets] {
+                    let cand = expected_cand + off;
+                    if cand < lo_cand || cand > hi_cand {
+                        continue;
+                    }
+                    let pos = cand as usize + trim_l;
+                    // pos >= prev_end, so the pattern region
+                    // is untouched original text; convert to
+                    // original coordinates for the compare.
+                    let orig_pos = (pos as isize - delta) as usize;
+                    let mut matched = true;
+                    for (doc_line, pat_line) in lines[orig_pos..orig_pos + pattern.len()]
+                        .iter()
+                        .zip(&pattern)
+                    {
+                        // Charge the bytes the compare can
+                        // touch: equal-length lines memcmp up
+                        // to their length; unequal lengths
+                        // are rejected on length alone. The
+                        // per-line charge bounds tiny-line
+                        // iteration counts.
+                        let charge = if doc_line.len() == pat_line.len() {
+                            doc_line.len() + SEARCH_LINE_CHARGE
+                        } else {
+                            SEARCH_LINE_CHARGE
+                        };
+                        if charge > search_budget {
+                            return Err(format!(
+                                "hunk {} offset search exceeds the comparison budget",
+                                hunk_idx + 1
+                            ));
+                        }
+                        search_budget -= charge;
+                        if doc_line.as_str() != *pat_line {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched {
+                        applied = Some((pos, trim_l, trim_r, fuzz));
+                        break 'fuzz;
+                    }
                 }
-                let pos = cand as usize + trim_l;
-                if pos < prev_end || pos + pattern.len() > lines.len() {
-                    continue;
-                }
-                if lines[pos..pos + pattern.len()]
-                    .iter()
-                    .map(|s| s.as_str())
-                    .eq(pattern.iter().copied())
-                {
-                    applied = Some((pos, trim_l, trim_r, fuzz));
-                    break 'fuzz;
-                }
+                step += 1;
             }
         }
         let Some((pos, trim_l, trim_r, fuzz)) = applied else {
@@ -864,7 +997,7 @@ pub fn apply_patch(
             }
             out
         };
-        let reaches_eof = pos + pattern_len == lines.len();
+        let reaches_eof = pos + pattern_len == working_len;
         // "\ No newline" honesty on both sides.
         if let Some(last_old) = old_side.last() {
             if last_old.no_newline_after && trim_r == 0 {
@@ -904,10 +1037,15 @@ pub fn apply_patch(
             ));
         }
         let replacement_len = replacement.len();
-        lines.splice(pos..pos + pattern_len, replacement);
+        // Record the edit in original coordinates instead of
+        // splicing; the rebuild after the hunk loop applies
+        // every edit in one forward pass.
+        let orig_pos = (pos as isize - delta) as usize;
+        edits.push((orig_pos, orig_pos + pattern_len, replacement));
+        working_len = working_len - pattern_len + replacement_len;
         if reaches_eof {
             trailing = if replacement_len == 0 {
-                !lines.is_empty()
+                working_len > 0
             } else {
                 !(new_last_no_newline && trim_r == 0)
             };
@@ -920,7 +1058,27 @@ pub fn apply_patch(
         outcome.offsets.push(last_offset);
         outcome.fuzz_used.push(fuzz);
     }
-    outcome.text = join_doc(&lines, trailing);
+    // One forward pass: untouched original segments and
+    // hunk replacements interleaved. Edits are in order and
+    // non-overlapping in original coordinates (each hunk
+    // searched at or after the previous edit's end), so a
+    // single cursor suffices; original strings are moved,
+    // not cloned.
+    let mut rebuilt: Vec<String> = Vec::with_capacity(working_len);
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        debug_assert!(start >= cursor && end <= orig_len);
+        for line in &mut lines[cursor..start] {
+            rebuilt.push(std::mem::take(line));
+        }
+        rebuilt.extend(replacement);
+        cursor = end;
+    }
+    for line in &mut lines[cursor..] {
+        rebuilt.push(std::mem::take(line));
+    }
+    debug_assert_eq!(rebuilt.len(), working_len);
+    outcome.text = join_doc(&rebuilt, trailing);
     Ok(outcome)
 }
 

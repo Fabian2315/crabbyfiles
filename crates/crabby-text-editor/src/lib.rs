@@ -1995,11 +1995,15 @@ impl Document {
     /// with tens of millions of matches must not allocate a
     /// tuple per match just to report "3 of N".
     ///
-    /// Case-sensitive search streams `str::find`; the
-    /// case-insensitive path is KMP over chars (equivalence
-    /// classes are lowercase forms), so an adversarial
-    /// query like `a`*5000+`b` over `a`*200000 is linear,
-    /// not the old O(doc x query) naive scan.
+    /// Case-sensitive non-whole-word search streams
+    /// `str::find`; case-sensitive whole-word search is
+    /// KMP over bytes and the case-insensitive path is KMP
+    /// over chars (equivalence classes are lowercase
+    /// forms), so an adversarial query like `a`*5000+`b`
+    /// over `a`*200000 is linear, not the old
+    /// O(doc x query) naive scan. (Whole-word rejection
+    /// used to advance one char and re-run `find`,
+    /// re-verifying the whole query at every offset.)
     pub(crate) fn scan_matches(
         &self,
         query: &str,
@@ -2010,29 +2014,66 @@ impl Document {
         if query.is_empty() {
             return;
         }
-        if case_sensitive {
-            let mut pos = 0usize;
-            while let Some(off) = self.text[pos..].find(query) {
-                let (start, end) = (pos + off, pos + off + query.len());
-                let word_ok = !whole_word
-                    || (self.text[..start]
+        if case_sensitive && whole_word {
+            // Byte KMP: exact byte equality, mirroring the
+            // case-insensitive path's semantics — an accepted
+            // match continues non-overlapping after its end,
+            // a boundary-rejected match falls back via `pi`
+            // so overlapping candidates are still considered.
+            // A byte match of a valid-UTF-8 needle in valid
+            // text always starts/ends on char boundaries
+            // (UTF-8 is self-synchronising), so the boundary
+            // slices below are safe.
+            let hay = self.text.as_bytes();
+            let needle = query.as_bytes();
+            if needle.len() > hay.len() {
+                return;
+            }
+            let mut pi = vec![0usize; needle.len()];
+            let mut j = 0usize;
+            for i in 1..needle.len() {
+                while j > 0 && needle[i] != needle[j] {
+                    j = pi[j - 1];
+                }
+                if needle[i] == needle[j] {
+                    j += 1;
+                }
+                pi[i] = j;
+            }
+            let mut j = 0usize;
+            for i in 0..hay.len() {
+                while j > 0 && hay[i] != needle[j] {
+                    j = pi[j - 1];
+                }
+                if hay[i] == needle[j] {
+                    j += 1;
+                }
+                if j == needle.len() {
+                    let (start, end) = (i + 1 - needle.len(), i + 1);
+                    let word_ok = self.text[..start]
                         .chars()
                         .next_back()
                         .is_none_or(|c| !is_word_char(c))
                         && self.text[end..]
                             .chars()
                             .next()
-                            .is_none_or(|c| !is_word_char(c)));
-                if word_ok {
-                    visit((start, end));
-                    pos = end;
-                } else {
-                    pos = start
-                        + self.text[start..]
-                            .chars()
-                            .next()
-                            .map_or(1, |c| c.len_utf8());
+                            .is_none_or(|c| !is_word_char(c));
+                    if word_ok {
+                        visit((start, end));
+                        j = 0;
+                    } else {
+                        j = pi[j - 1];
+                    }
                 }
+            }
+            return;
+        }
+        if case_sensitive {
+            let mut pos = 0usize;
+            while let Some(off) = self.text[pos..].find(query) {
+                let (start, end) = (pos + off, pos + off + query.len());
+                visit((start, end));
+                pos = end;
             }
             return;
         }

@@ -348,11 +348,16 @@ mod tests {
         // Each hunk spliced the Vec<String> tail: 4,096
         // inserts near the top of a 500k-line document
         // memmoved ~49GB of String headers.
+        // Header honesty (proof10): new_start must equal
+        // old_start + prior delta + 1 for a pure insertion,
+        // i.e. 2i+1 here — the seeded fixture originally
+        // wrote i+1, which apply_patch rightly refused
+        // before the splice cost was ever reached.
         let hunks: Vec<PatchHunk> = (0..4_096)
             .map(|i| PatchHunk {
                 old_start: i,
                 old_count: 0,
-                new_start: i + 1,
+                new_start: 2 * i + 1,
                 new_count: 1,
                 section: String::new(),
                 lines: vec![PatchLine {

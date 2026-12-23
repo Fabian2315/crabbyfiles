@@ -352,14 +352,20 @@ impl SessionState {
         let mut recovery_escaped_budget = 24 * 1024 * 1024usize;
         for (i, tab) in tabs.iter().enumerate() {
             if let Some(text) = &tab.recovery {
-                let escaped = escape(text);
-                if text.len() <= MAX_RECOVERY_BYTES
-                    && text.len() <= recovery_budget
-                    && escaped.len() <= recovery_escaped_budget
-                {
-                    recovery_budget -= text.len();
-                    recovery_escaped_budget -= escaped.len();
-                    out.push_str(&format!("recovery\t{i}\t{escaped}\n"));
+                // Check the raw caps/budget before escaping:
+                // escaping first allocated a 4x copy of a forged
+                // 64 MiB recovery just to reject it (proof19).
+                // The escaped length is also measured (without
+                // allocating) before `escape` runs, so it only
+                // runs for text that will actually be emitted.
+                if text.len() <= MAX_RECOVERY_BYTES && text.len() <= recovery_budget {
+                    if let Some(escaped_len) = escaped_len_capped(text, recovery_escaped_budget) {
+                        let escaped = escape(text);
+                        debug_assert_eq!(escaped.len(), escaped_len);
+                        recovery_budget -= text.len();
+                        recovery_escaped_budget -= escaped_len;
+                        out.push_str(&format!("recovery\t{i}\t{escaped}\n"));
+                    }
                 }
             }
         }
@@ -1103,6 +1109,26 @@ fn unescape_bytes(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Length `escape(s)` would produce, or `None` as soon as it
+/// exceeds `cap` — measured without allocating the escaped
+/// copy, so over-budget text is rejected before `escape`
+/// runs. Must mirror `escape`'s expansion exactly.
+fn escaped_len_capped(s: &str, cap: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for c in s.chars() {
+        let piece = match c {
+            '\\' | '\t' | '\n' | '\r' => 2,
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => 4,
+            c => c.len_utf8(),
+        };
+        total = total.checked_add(piece)?;
+        if total > cap {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 fn escape(s: &str) -> String {
