@@ -176,6 +176,11 @@ fn alpha(px: u32) -> u32 {
 }
 
 fn pack(a: u32, c: [f32; 3]) -> u32 {
+    // Alpha 0 is canonical transparent: stored RGB under
+    // it is invisible and must not be emitted (proof16).
+    if a & 0xff == 0 {
+        return 0;
+    }
     let q = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -1741,8 +1746,14 @@ pub fn grabcut(
     if trimap.len() != n || components == 0 || components > MAX_GMM_COMPONENTS {
         return None;
     }
-    let gamma = sane(gamma, 0.0, 10_000.0, 50.0) as f64;
-    let iterations = iterations.clamp(1, MAX_GRABCUT_ITERATIONS);
+    // Refuse, never sanitise (proof16).
+    if !gamma.is_finite() || !(0.0..=10_000.0).contains(&gamma) {
+        return None;
+    }
+    if iterations == 0 || iterations > MAX_GRABCUT_ITERATIONS {
+        return None;
+    }
+    let gamma = gamma as f64;
     let colours: Vec<[f64; 3]> = canvas
         .pixels
         .iter()
@@ -2401,23 +2412,21 @@ impl HomographyMatrix {
         if !x.is_finite() || !y.is_finite() || self.m.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        // Scale-relative horizon test (proof round 15):
-        // 1e-13 * I is exactly identity projectively, but
-        // an absolute |w| threshold refused it. Power-of-
-        // two scaling is exact; the row dot products and
-        // divisions are then evaluated in double-double
-        // arithmetic so exactly-representable results
-        // (scaled identity, integer translations) stay
-        // exact instead of landing an ulp past a bound.
-        let max_entry = self.m.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        if max_entry == 0.0 {
+        if self.m.iter().all(|v| *v == 0.0) {
             return None;
         }
-        let scale = max_entry.log2().floor().exp2();
-        let mut m = [0.0f64; 9];
-        for (dst, src) in m.iter_mut().zip(self.m.iter()) {
-            *dst = src / scale;
-        }
+        // Per-row exponent scaling (proof16, extending
+        // proof15's global scaling): scaling every entry
+        // by the largest flushed entries ~1e308 times
+        // smaller to zero, refusing representable results
+        // (diag(1e308, 1e-308, 1) at (0, 1)). Each row dot
+        // is evaluated in double-double arithmetic on
+        // mantissas aligned to the row's largest term
+        // exponent, carrying the exponent separately; the
+        // quotient is rescaled by the exponent difference
+        // in exact power-of-two steps. Exactly
+        // representable results (scaled identity, integer
+        // translations) stay exact.
         fn two_sum(a: f64, b: f64) -> (f64, f64) {
             let s = a + b;
             let bb = s - a;
@@ -2427,33 +2436,95 @@ impl HomographyMatrix {
             let hi = a * b;
             (hi, a.mul_add(b, -hi))
         }
-        // Double-double dot product of one matrix row
-        // with (x, y, 1), plus the sum of |terms|.
-        let dot = |row: usize| -> ((f64, f64), f64) {
-            let terms = [
-                product(m[3 * row], x),
-                product(m[3 * row + 1], y),
-                (m[3 * row + 2], 0.0),
-            ];
-            let (s1, e1) = two_sum(terms[0].0, terms[1].0);
-            let (s, e2) = two_sum(s1, terms[2].0);
-            let lo = e1 + e2 + terms[0].1 + terms[1].1 + terms[2].1;
-            let hi = s + lo;
-            let mag = terms.iter().map(|t| t.0.abs() + t.1.abs()).sum();
-            ((hi, lo - (hi - s)), mag)
+        // (mantissa in [1, 2) or 0, exponent) with
+        // v = mantissa * 2^exponent, exact incl. subnormals.
+        fn decompose(v: f64) -> (f64, i32) {
+            if v == 0.0 {
+                return (0.0, 0);
+            }
+            let bits = v.to_bits();
+            let exp = ((bits >> 52) & 0x7ff) as i32;
+            if exp == 0 {
+                // Subnormal: scale into the normal range.
+                let (m, e) = decompose(v * 18446744073709551616.0); // 2^64
+                return (m, e - 64);
+            }
+            let mantissa = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+            (mantissa, exp - 1023)
+        }
+        // One product term as (double-double mantissa,
+        // exponent); the constant term has b = 1.
+        let term = |a: f64, b: f64| -> ((f64, f64), i32) {
+            let (ma, ea) = decompose(a);
+            let (mb, eb) = decompose(b);
+            if ma == 0.0 || mb == 0.0 {
+                return ((0.0, 0.0), i32::MIN / 2);
+            }
+            (product(ma, mb), ea + eb)
         };
-        let (w, w_terms) = dot(2);
+        // Row dot as (double-double mantissa, exponent,
+        // sum of |aligned terms|).
+        let dot = |row: usize| -> ((f64, f64), i32, f64) {
+            let terms = [
+                term(self.m[3 * row], x),
+                term(self.m[3 * row + 1], y),
+                term(self.m[3 * row + 2], 1.0),
+            ];
+            let emax = terms.iter().map(|t| t.1).max().unwrap_or(0);
+            let aligned: Vec<(f64, f64)> = terms
+                .iter()
+                .map(|&(dd, e)| {
+                    let shift = e - emax;
+                    if shift < -1200 {
+                        (0.0, 0.0)
+                    } else {
+                        let f = (shift as f64).exp2();
+                        (dd.0 * f, dd.1 * f)
+                    }
+                })
+                .collect();
+            let (s1, e1) = two_sum(aligned[0].0, aligned[1].0);
+            let (s, e2) = two_sum(s1, aligned[2].0);
+            let lo = e1 + e2 + aligned[0].1 + aligned[1].1 + aligned[2].1;
+            let hi = s + lo;
+            let mag = aligned.iter().map(|t| t.0.abs() + t.1.abs()).sum();
+            ((hi, lo - (hi - s)), emax, mag)
+        };
+        let (w, w_exp, w_terms) = dot(2);
         if !w.0.is_finite() || (w.0 + w.1).abs() <= 1e-12 * w_terms {
             return None;
         }
-        let divide = |n: (f64, f64)| -> f64 {
+        let divide = |row: usize| -> f64 {
+            let (n, n_exp, _) = dot(row);
+            if n.0 == 0.0 && n.1 == 0.0 {
+                return 0.0;
+            }
             let q1 = n.0 / w.0;
             let (ph, pl) = product(q1, w.0);
             let rem = (n.0 - ph) + (n.1 - pl - q1 * w.1);
-            q1 + rem / w.0
+            let mut q = q1 + rem / w.0;
+            // Rescale by 2^(n_exp - w_exp) in exact steps.
+            let mut shift = n_exp - w_exp;
+            while shift > 0 {
+                let step = shift.min(512);
+                q *= (step as f64).exp2();
+                shift -= step;
+                if !q.is_finite() {
+                    break;
+                }
+            }
+            while shift < 0 {
+                let step = shift.max(-512);
+                q *= (step as f64).exp2();
+                shift -= step;
+                if q == 0.0 {
+                    break;
+                }
+            }
+            q
         };
-        let u = divide(dot(0).0);
-        let v = divide(dot(1).0);
+        let u = divide(0);
+        let v = divide(1);
         if u.is_finite() && v.is_finite() {
             Some((u, v))
         } else {

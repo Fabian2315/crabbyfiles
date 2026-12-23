@@ -987,7 +987,10 @@ pub fn murray_davies_area(r_paper: f64, r_solid: f64, r_sample: f64) -> Option<f
     if denom <= 1e-12 {
         return None;
     }
-    Some((1.0 - r_sample / r_paper) / denom)
+    // Numerator can overflow for subnormal r_paper:
+    // Some(-inf) for in-range input (proof16).
+    let area = (1.0 - r_sample / r_paper) / denom;
+    area.is_finite().then_some(area)
 }
 
 /// Calibrate n from measured patches (`samples` =

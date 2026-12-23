@@ -316,7 +316,10 @@ impl DisparityMap {
                     && n == self.confidence.len()
                     && n == self.valid.len()
             })
-            && self.disparity.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && self
+                .disparity
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v <= (MAX_DISPARITY + 1) as f32)
             && self
                 .confidence
                 .iter()
@@ -751,10 +754,16 @@ pub fn stereo_report(map: &DisparityMap) -> Option<StereoReport> {
             count += 1;
         }
     }
+    // No valid pixels is no evidence: a report of 0.0
+    // disparity is indistinguishable from genuine zero
+    // disparity (proof16).
+    if count == 0 {
+        return None;
+    }
     Some(StereoReport {
         valid_fraction: map.valid_fraction()?,
-        median_disparity: map.median_disparity().unwrap_or(0.0),
-        mean_disparity: if count > 0 { sum / count as f64 } else { 0.0 },
+        median_disparity: map.median_disparity()?,
+        mean_disparity: sum / count as f64,
         max_disparity: max,
         mean_confidence: map.confidence.iter().map(|&c| c as f64).sum::<f64>()
             / map.confidence.len() as f64,
@@ -829,7 +838,11 @@ impl ReactionField {
             && w.checked_mul(h).map_or(false, |n| {
                 n <= MAX_LEAP20_PIXELS && n == self.u.len() && n == self.v.len()
             })
-            && self.u.iter().chain(&self.v).all(|x| x.is_finite())
+            && self
+                .u
+                .iter()
+                .chain(&self.v)
+                .all(|x| x.is_finite() && (0.0..=1.0).contains(x))
     }
 }
 
@@ -869,7 +882,7 @@ pub fn gray_scott(
     let mut u = vec![1f64; n];
     let mut v = vec![0f64; n];
     let mut rng = Rng::new(seed);
-    for _ in 0..seed_spots.max(1) {
+    for _ in 0..seed_spots {
         let cx = rng.below(w) as i64;
         let cy = rng.below(h) as i64;
         let radius = 2 + rng.below(4) as i64;
@@ -1403,7 +1416,8 @@ impl ScalarField {
         if !self.validate() || p.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        Some(self.gradient_unchecked(p))
+        let grad = self.gradient_unchecked(p);
+        grad.iter().all(|v| v.is_finite()).then_some(grad)
     }
 
     fn gradient_unchecked(&self, p: [f64; 3]) -> [f64; 3] {
@@ -1488,21 +1502,25 @@ impl SdfShape {
         if !self.validate() || p.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        Some(self.distance_unchecked(p))
+        let d = self.distance_unchecked(p);
+        // Representable distances stay finite via hypot
+        // norms below; anything still non-finite refuses
+        // instead of Some(inf) (proof16).
+        d.is_finite().then_some(d)
     }
 
     fn distance_unchecked(&self, p: [f64; 3]) -> f64 {
         match self {
             SdfShape::Sphere { center, radius } => {
                 let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - radius
+                d[0].hypot(d[1]).hypot(d[2]) - radius
             }
             SdfShape::Torus { center, ring, tube } => {
                 let dx = p[0] - center[0];
                 let dy = p[1] - center[1];
                 let dz = p[2] - center[2];
-                let q = (dx * dx + dz * dz).sqrt() - ring;
-                (q * q + dy * dy).sqrt() - tube
+                let q = dx.hypot(dz) - ring;
+                q.hypot(dy) - tube
             }
             SdfShape::RoundedBox {
                 center,
@@ -1514,8 +1532,7 @@ impl SdfShape {
                     (p[1] - center[1]).abs() - half[1],
                     (p[2] - center[2]).abs() - half[2],
                 ];
-                let outside =
-                    (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2) + q[2].max(0.0).powi(2)).sqrt();
+                let outside = q[0].max(0.0).hypot(q[1].max(0.0)).hypot(q[2].max(0.0));
                 let inside = q[0].max(q[1]).max(q[2]).min(0.0);
                 outside + inside - rounding
             }
@@ -1529,7 +1546,7 @@ impl SdfShape {
                     0.0
                 };
                 let d = [pa[0] - ba[0] * t, pa[1] - ba[1] * t, pa[2] - ba[2] * t];
-                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - radius
+                d[0].hypot(d[1]).hypot(d[2]) - radius
             }
         }
     }
@@ -3150,18 +3167,28 @@ pub fn jacobi_eigen(matrix: &[f64], n: usize) -> Option<EigenDecomp> {
     if n < 1 || n > MAX_EIGEN_DIM || matrix.len() != n.checked_mul(n)? {
         return None;
     }
-    if matrix.iter().any(|v| !v.is_finite() || v.abs() > 1.0e12) {
+    if matrix.iter().any(|v| !v.is_finite()) {
         return None;
     }
-    let scale = matrix.iter().fold(1f64, |m, &v| m.max(v.abs()));
+    // Scale-invariant (proof16): normalise by the largest
+    // entry before iterating and rescale eigenvalues after.
+    // The old absolute 1e12 entry cap refused trivially
+    // scalable PCA covariances / Gram matrices (squares of
+    // accepted 1e6-scale inputs).
+    let entry_scale = matrix.iter().fold(0f64, |m, &v| m.max(v.abs()));
+    let scale = 1.0f64;
     for i in 0..n {
         for j in i + 1..n {
-            if (matrix[i * n + j] - matrix[j * n + i]).abs() > 1.0e-9 * scale {
+            if (matrix[i * n + j] - matrix[j * n + i]).abs() > 1.0e-9 * entry_scale.max(1.0) {
                 return None;
             }
         }
     }
-    let mut a = matrix.to_vec();
+    let mut a: Vec<f64> = if entry_scale > 0.0 {
+        matrix.iter().map(|v| v / entry_scale).collect()
+    } else {
+        matrix.to_vec()
+    };
     // Symmetrise exactly so rotations preserve symmetry.
     for i in 0..n {
         for j in i + 1..n {
@@ -3221,7 +3248,10 @@ pub fn jacobi_eigen(matrix: &[f64], n: usize) -> Option<EigenDecomp> {
             .partial_cmp(&a[i * n + i])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let values: Vec<f64> = order.iter().map(|&i| a[i * n + i]).collect();
+    let values: Vec<f64> = order.iter().map(|&i| a[i * n + i] * entry_scale).collect();
+    if values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let vectors: Vec<Vec<f64>> = order
         .iter()
         .map(|&i| (0..n).map(|k| v[k * n + i]).collect())
@@ -3620,7 +3650,9 @@ impl NmfResult {
                     .sum();
             }
         }
-        Some(out)
+        // Forged huge factors overflowed to inf inside
+        // Some (proof16).
+        out.iter().all(|v| v.is_finite()).then_some(out)
     }
 
     /// Final relative Frobenius error `||A - WH|| / ||A||`
@@ -3639,7 +3671,16 @@ impl NmfResult {
             .sum::<f64>()
             .sqrt();
         let den: f64 = original.iter().map(|a| a * a).sum::<f64>().sqrt();
-        Some(if den > 0.0 { num / den } else { num })
+        if !num.is_finite() || !den.is_finite() {
+            return None;
+        }
+        // Zero original: relative error is 0 only when the
+        // reconstruction is also zero (proof16).
+        if den == 0.0 {
+            return (num == 0.0).then_some(0.0);
+        }
+        let rel = num / den;
+        rel.is_finite().then_some(rel)
     }
 }
 

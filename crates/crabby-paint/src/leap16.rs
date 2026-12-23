@@ -153,6 +153,9 @@ fn rgb(px: u32) -> [f32; 3] {
 }
 
 fn argb(alpha: u32, r: f32, g: f32, b: f32) -> u32 {
+    if alpha & 0xff == 0 {
+        return 0;
+    }
     let c = |v: f32| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32

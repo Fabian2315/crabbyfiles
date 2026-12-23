@@ -1637,15 +1637,24 @@ impl HeightField {
         self.dims()?;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        // Incremental mean: summing [1e308, 1e308] overflowed
-        // to inf before the division (proof round 14).
-        let mut mean = 0.0;
-        for (i, &v) in self.heights.iter().enumerate() {
+        for &v in &self.heights {
             lo = lo.min(v);
             hi = hi.max(v);
-            mean += (v - mean) / (i + 1) as f64;
         }
-        Some((lo, hi, mean))
+        // Scale-aware incremental mean (proof16): the
+        // unscaled update overflowed on opposing extremes
+        // [1e308, -1e308] (v - mean = -inf).
+        let scale = lo.abs().max(hi.abs());
+        let mean = if scale == 0.0 {
+            0.0
+        } else {
+            let mut scaled = 0.0;
+            for (i, &v) in self.heights.iter().enumerate() {
+                scaled += (v / scale - scaled) / (i + 1) as f64;
+            }
+            scaled * scale
+        };
+        mean.is_finite().then_some((lo, hi, mean))
     }
 
     /// Bilinear sample at fractional grid coordinates, clamped
@@ -2174,11 +2183,15 @@ pub fn render_terrain(field: &HeightField, sea_level: f64) -> Option<Canvas> {
         (0.88, [0.55, 0.45, 0.38]),
         (1.0, [0.97, 0.97, 0.98]),
     ];
-    let span = (hi - lo).max(1e-12);
+    // Normalise in scaled units: hi - lo overflowed to
+    // inf for opposing extremes, making t_raw NaN and
+    // rendering mid heights as snow (proof16).
+    let scale = lo.abs().max(hi.abs()).max(1e-12);
+    let (lo_s, span_s) = (lo / scale, (hi / scale - lo / scale).max(1e-12));
     let mut pixels = vec![0u32; n];
     for i in 0..n {
         // Remap so sea_level lands on the shore stop (0.5).
-        let t_raw = (field.heights[i] - lo) / span;
+        let t_raw = (field.heights[i] / scale - lo_s) / span_s;
         let t = if t_raw < sea_level {
             if sea_level > 0.0 {
                 t_raw / sea_level * 0.5
@@ -2920,27 +2933,35 @@ impl WeightedGraph {
         // [inf, inf] (proof round 7).
         let mut total = 0.0f64;
         let mut edges = 0usize;
+        // Near-linear validation (proof16): hash-indexed
+        // duplicate/symmetry checks instead of quadratic
+        // scans (a complete graph within the edge cap took
+        // billions of comparisons before any work charge).
+        let mut directed: std::collections::HashMap<(usize, usize), f64> =
+            std::collections::HashMap::new();
         for (i, nbrs) in self.adjacency.iter().enumerate() {
-            let mut seen: Vec<usize> = Vec::with_capacity(nbrs.len());
             let mut deg = 0.0f64;
             for &(j, w) in nbrs {
-                if j >= self.nodes || j == i || !w.is_finite() || w <= 0.0 || seen.contains(&j) {
+                if j >= self.nodes || j == i || !w.is_finite() || w <= 0.0 {
                     return false;
                 }
-                seen.push(j);
+                if directed.insert((i, j), w).is_some() {
+                    return false;
+                }
                 deg += w;
                 edges += 1;
                 if i < j {
                     total += w;
                 }
-                // Symmetry: j must list i with the same weight.
-                match self.adjacency[j].iter().find(|&&(k, _)| k == i) {
-                    Some(&(_, w2)) if (w2 - w).abs() <= 1e-9 * w.max(1.0) => {}
-                    _ => return false,
-                }
             }
             if !deg.is_finite() || (self.degree[i] - deg).abs() > 1e-6 * deg.max(1.0) {
                 return false;
+            }
+        }
+        for (&(i, j), &w) in &directed {
+            match directed.get(&(j, i)) {
+                Some(&w2) if (w2 - w).abs() <= 1e-9 * w.max(1.0) => {}
+                _ => return false,
             }
         }
         edges <= MAX_GRAPH_EDGES * 2 && (self.total_weight - total).abs() <= 1e-6 * total.max(1.0)
@@ -2992,10 +3013,21 @@ pub fn pagerank(graph: &WeightedGraph, damping: f64, tolerance: f64) -> Option<V
         return None;
     }
     let n = graph.nodes;
-    if !work_ok(&[graph.edge_count().max(1), 200]) {
+    // Charge the iterations convergence can actually take
+    // and refuse when tolerance is unreachable within the
+    // iteration cap, instead of returning unconverged
+    // ranks as success (proof16). L1 delta contracts by
+    // ~damping per iteration from at most 2.
+    let needed = if damping == 0.0 {
+        1usize
+    } else {
+        ((tolerance / 2.0).ln() / damping.ln()).ceil().max(1.0) as usize
+    };
+    if needed > 10_000 || !work_ok(&[graph.edge_count().max(1), needed.max(200)]) {
         return None;
     }
     let mut rank = vec![1.0 / n as f64; n];
+    let mut converged = false;
     for _ in 0..10_000 {
         let dangling: f64 = (0..n)
             .filter(|&i| graph.degree[i] == 0.0)
@@ -3019,10 +3051,14 @@ pub fn pagerank(graph: &WeightedGraph, damping: f64, tolerance: f64) -> Option<V
             .sum();
         rank = next;
         if delta < tolerance {
+            converged = true;
             break;
         }
     }
-    if rank.iter().any(|r| !r.is_finite()) || (rank.iter().sum::<f64>() - 1.0).abs() > 1e-6 {
+    if !converged
+        || rank.iter().any(|r| !r.is_finite())
+        || (rank.iter().sum::<f64>() - 1.0).abs() > 1e-6
+    {
         return None;
     }
     Some(rank)
@@ -3035,6 +3071,7 @@ pub fn modularity(graph: &WeightedGraph, labels: &[usize], gamma: f64) -> Option
         || labels.len() != graph.nodes
         || !gamma.is_finite()
         || gamma <= 0.0
+        || gamma > 100.0
         || graph.total_weight <= 0.0
     {
         return None;
@@ -3059,7 +3096,8 @@ pub fn modularity(graph: &WeightedGraph, labels: &[usize], gamma: f64) -> Option
     }
     // `internal` counts each undirected edge twice.
     let expected: f64 = comm_degree.iter().map(|&d| (d / m2) * (d / m2)).sum();
-    Some(internal / m2 - gamma * expected)
+    let q = internal / m2 - gamma * expected;
+    q.is_finite().then_some(q)
 }
 
 /// Louvain community detection result.

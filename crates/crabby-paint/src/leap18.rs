@@ -124,6 +124,9 @@ fn channels(color: u32) -> (u8, u8, u8, u8) {
 }
 
 fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {
+    if a == 0 {
+        return 0;
+    }
     let q = |v: f64| -> u32 {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
@@ -3263,6 +3266,12 @@ pub fn region_area(region: &PolygonRegion) -> Option<f32> {
     if !basic_polygon_ok(&region.outer) || region.holes.len() > MAX_BOOLEAN_POINTS {
         return None;
     }
+    // Self-intersecting loops have no well-defined area:
+    // a bowtie outer reported 0, a bowtie hole subtracted
+    // nothing (proof16).
+    if !work_ok(&[region.outer.len(), region.outer.len()]) || !polygon_is_simple(&region.outer) {
+        return None;
+    }
     let outer_pts = to_pts(&region.outer);
     let outer = signed_area_pts(&outer_pts).abs();
     let mut net = outer;
@@ -3277,7 +3286,7 @@ pub fn region_area(region: &PolygonRegion) -> Option<f32> {
         return None;
     }
     for (i, hole) in region.holes.iter().enumerate() {
-        if !basic_polygon_ok(hole) {
+        if !basic_polygon_ok(hole) || !polygon_is_simple(hole) {
             return None;
         }
         let hole_pts = to_pts(hole);

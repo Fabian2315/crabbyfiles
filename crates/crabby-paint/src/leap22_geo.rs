@@ -614,17 +614,17 @@ pub fn warp_canvas_mls(
 
 /// Convex hull (Andrew monotone chain), counter-clockwise,
 /// no repeated closing point, collinear edge points dropped.
-/// Duplicates and non-finite points are ignored; fewer than
-/// 3 distinct finite points returns what there is (0, 1 or
-/// the 2 endpoints). Capped at [`MAX_SHAPE_POINTS`] inputs
-/// (extra points are ignored, documented).
+/// Fewer than 3 distinct points returns what there is (0, 1
+/// or the 2 endpoints). Over-cap input or non-finite points
+/// refuse (empty vec): the hull of a truncated prefix is
+/// not the hull of the input (proof16).
 pub fn convex_hull22(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    let mut pts: Vec<(f32, f32)> = points
-        .iter()
-        .take(MAX_SHAPE_POINTS)
-        .copied()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .collect();
+    if points.len() > MAX_SHAPE_POINTS
+        || points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite())
+    {
+        return Vec::new();
+    }
+    let mut pts: Vec<(f32, f32)> = points.to_vec();
     pts.sort_unstable_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -713,9 +713,12 @@ pub struct AlphaShape {
 /// the shape tends to the convex hull; as it shrinks it
 /// fragments into clusters and holes appear. `None` for
 /// fewer than 3 usable points, a non-positive/non-finite
-/// radius, or input over [`MAX_SHAPE_POINTS`].
+/// radius, or input over the Delaunay cap
+/// (`triangulate::MAX_TRIANGULATION_POINTS`, 4096): the
+/// Bowyer-Watson work is points x triangles, charged by
+/// that cap, not by [`MAX_SHAPE_POINTS`] (proof16).
 pub fn alpha_shape(points: &[(f32, f32)], max_circumradius: f32) -> Option<AlphaShape> {
-    if points.len() > MAX_SHAPE_POINTS
+    if points.len() > crate::triangulate::MAX_TRIANGULATION_POINTS
         || !max_circumradius.is_finite()
         || max_circumradius <= 0.0
         || !points_ok(points, MAX_SHAPE_POINTS)
@@ -1812,8 +1815,9 @@ mod tests {
             (5.0, 5.0),
             (5.0, 0.0),
             (10.0, 10.0),
-            (f32::NAN, 1.0),
         ];
+        // Non-finite points refuse (proof16), not ignored.
+        assert!(convex_hull22(&[(0.0, 0.0), (f32::NAN, 1.0)]).is_empty());
         let hull = convex_hull22(&pts);
         assert_eq!(hull.len(), 4);
         assert!((polygon_area22(&hull).abs() - 100.0).abs() < 1e-4);

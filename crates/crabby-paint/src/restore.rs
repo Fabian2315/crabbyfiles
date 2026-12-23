@@ -247,7 +247,10 @@ impl Psf {
             return false;
         }
         let mass: f64 = self.kernel.iter().map(|&k| k as f64).sum();
-        mass > 0.0 && mass.is_finite()
+        // Constructors normalise mass to 1: a forged kernel
+        // with mass 100 amplified instead of blurring
+        // (proof16).
+        mass.is_finite() && (mass - 1.0).abs() <= 1e-3
     }
 }
 
@@ -1038,11 +1041,18 @@ mod tests {
             assert!(richardson_lucy(&a, psf, 10).is_none(), "{psf:?}");
             assert!(wiener_deconvolve(&a, psf, 1e-3).is_none(), "{psf:?}");
         }
-        // A hand-built but valid (unnormalised) kernel works.
-        let ok = Psf {
+        // A hand-built normalised kernel works; an
+        // unnormalised one (mass 9) refuses (proof16).
+        let unnormalised = Psf {
             width: 3,
             height: 3,
             kernel: vec![1.0; 9],
+        };
+        assert!(convolve_psf(&a, &unnormalised).is_none());
+        let ok = Psf {
+            width: 3,
+            height: 3,
+            kernel: vec![1.0 / 9.0; 9],
         };
         assert!(convolve_psf(&a, &ok).is_some());
         assert!(wiener_deconvolve(&a, &ok, 1e-3).is_some());
