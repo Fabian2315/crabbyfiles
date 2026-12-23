@@ -1377,6 +1377,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut dlat_ref, mut dlat, mut dlon_ref, mut dlon) = (false, false, false, false);
         let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
         let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
+        let (mut photometric, mut extra_count, mut transfer_count) =
+            (None::<u16>, None::<u64>, None::<u64>);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1555,6 +1557,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0xA401..=0xA40C
                     | 0xA420
                     | 0xA430..=0xA435
+                    | 0xA460..=0xA462
                     | 0xA500
             );
             let placed = match kind {
@@ -1667,7 +1670,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     compression = Some(short1(value));
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 6)
                 }
-                0x0106 => ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6),
+                0x0106 => {
+                    photometric = Some(short1(value));
+                    ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6)
+                }
                 0x010D | 0x010E | 0x010F | 0x0110 | 0x011D | 0x0131 | 0x013B | 0x013C | 0x8298 => {
                     ty == 2
                 }
@@ -1703,7 +1709,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 0x011C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x0128 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
-                0x012D => ty == 3 && matches!(n, 256 | 768),
+                0x012D => {
+                    transfer_count = Some(n);
+                    ty == 3 && matches!(n, 256 | 768)
+                }
                 0x0132 | 0x9003 | 0x9004 => ty == 2 && datetime(value),
                 0x013E | 0x013F => {
                     // WhitePoint / PrimaryChromaticities:
@@ -1736,7 +1745,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                                 < u128::from(pair[1].0) * u128::from(pair[0].1)
                         })
                 }
-                0x0152 => ty == 3 && shorts(value).iter().all(|v| *v <= 2),
+                0x0152 => {
+                    extra_count = Some(n);
+                    ty == 3 && shorts(value).iter().all(|v| *v <= 2)
+                }
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
                     ty == 4 && n == 1
@@ -1821,7 +1833,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     ty == 3 && (2..=4).contains(&n) && v[2..].iter().all(|e| *e > 0)
                 }
-                0x9000 | 0xA000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
+                0x9000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
+                // FlashPixVersion: 0100 is the only
+                // defined version.
+                0xA000 => ty == 7 && n == 4 && value == b"0100",
                 0x9101 => {
                     ty == 7
                         && n == 4
@@ -1959,6 +1974,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     };
                     ty == 5 && n == 4 && ordered(r[0], r[1]) && ordered(r[2], r[3])
                 }
+                // CompositeImage: 1 unknown, 2 not a
+                // composite, 3 composite capture;
+                // SourceImageNumberOfCompositeImage two
+                // SHORTs; SourceExposureTimes UNDEFINED
+                // (its internal layout is not stated
+                // here).
+                0xA460 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                0xA461 => ty == 3 && n == 2,
+                0xA462 => ty == 7,
                 0xA500 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x9C9B..=0x9C9F => {
                     // XP tags: a NUL-terminated UCS-2
@@ -1976,7 +2000,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 }
                 // GPS and Interop tags share low numbers;
                 // placement has already stated the IFD.
-                0x0000 => ty == 1 && n == 4,
+                // GPSVersionID: a defined GPS version,
+                // 2.0..=2.4 with trailing bytes zero.
+                0x0000 => {
+                    ty == 1 && n == 4 && value[0] == 2 && value[1] <= 4 && value[2..] == [0, 0]
+                }
                 0x0001 if kind == Ifd::Gps => {
                     lat_ref = true;
                     ty == 2 && n == 2 && matches!(value[0], b'N' | b'S')
@@ -1986,7 +2014,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     lat = true;
                     ty == 5 && coord(value, 90)
                 }
-                0x0002 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
+                // InteropVersion: 0100 only, as above.
+                0x0002 => ty == 7 && n == 4 && value == b"0100",
                 0x0003 => {
                     lon_ref = true;
                     ty == 2 && n == 2 && matches!(value[0], b'E' | b'W')
@@ -2123,6 +2152,34 @@ fn png_exif_exact(data: &[u8]) -> bool {
             if bps != u64::from(spp) {
                 return false;
             }
+        }
+        // SamplesPerPixel states at least the
+        // photometric colour components (gray/palette
+        // one, RGB/YCbCr three); ExtraSamples counts
+        // exactly the samples past them, and in any
+        // case fewer than every sample. A 768-entry
+        // TransferFunction states three colour tables.
+        let components = photometric.map(|photo| if matches!(photo, 2 | 6) { 3 } else { 1 });
+        if let (Some(components), Some(spp)) = (components, spp_value) {
+            if u64::from(spp) < components {
+                return false;
+            }
+        }
+        if let Some(extra) = extra_count {
+            if spp_value.is_some_and(|spp| extra >= u64::from(spp)) {
+                return false;
+            }
+            if let (Some(components), Some(spp)) = (components, spp_value) {
+                if extra != u64::from(spp) - components {
+                    return false;
+                }
+            }
+        }
+        if transfer_count == Some(768)
+            && (spp_value.is_some_and(|spp| spp < 3)
+                || components.is_some_and(|components| components != 3))
+        {
+            return false;
         }
         match (&strip_offsets, &strip_counts) {
             (None, None) => {}
@@ -3782,6 +3839,40 @@ fn icc_tag_element_exact(
                 .iter()
                 .all(|b| (0x20..=0x7E).contains(b) || matches!(b, b'\r' | b'\n' | b'\t'))
     };
+    // An assigned technology signature, or zero when
+    // unstated (tech tag and pseq entries alike).
+    let technology_exact = |field: &[u8]| {
+        field == [0, 0, 0, 0]
+            || matches!(
+                field,
+                b"fscn"
+                    | b"dcam"
+                    | b"rscn"
+                    | b"ijet"
+                    | b"twax"
+                    | b"epho"
+                    | b"esta"
+                    | b"dsub"
+                    | b"rpho"
+                    | b"fprn"
+                    | b"vidm"
+                    | b"vidc"
+                    | b"pjtv"
+                    | b"CRT "
+                    | b"PMD "
+                    | b"AMD "
+                    | b"KPCD"
+                    | b"imgs"
+                    | b"grav"
+                    | b"offs"
+                    | b"silk"
+                    | b"flex"
+                    | b"mpfs"
+                    | b"mpfr"
+                    | b"dmpc"
+                    | b"dcpj"
+            )
+    };
     match sig {
         b"desc" => match kind {
             b"mluc" => mluc_exact(element),
@@ -3805,6 +3896,22 @@ fn icc_tag_element_exact(
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
                 && (sig != b"wtpt" || u32_at(12) != 0)
                 && (sig != b"lumi" || (u32_at(8) == 0 && u32_at(12) != 0 && u32_at(16) == 0))
+        }
+        b"tech" | b"ciis" => {
+            // signatureType stating an assigned value:
+            // tech an assigned technology signature
+            // (zero = unstated), ciis a colorimetric
+            // intent image state.
+            kind == b"sig "
+                && element.len() == 12
+                && if sig == b"tech" {
+                    technology_exact(&element[8..12])
+                } else {
+                    matches!(
+                        &element[8..12],
+                        b"scoe" | b"sape" | b"fpce" | b"rhoc" | b"rpoc"
+                    )
+                }
         }
         b"targ" => kind == b"text" && text_exact(element),
         b"dmdd" | b"dmnd" => kind == b"mluc" && mluc_exact(element),
@@ -4066,6 +4173,24 @@ fn icc_tag_element_exact(
                         {
                             return false;
                         }
+                        // A gamma form (curv count 1, para
+                        // type 0) states a positive gamma,
+                        // as in a TRC.
+                        let gamma_ok = match &head[..4] {
+                            b"curv" => {
+                                u32::from_be_bytes(head[8..12].try_into().unwrap()) != 1
+                                    || stage[at + 12..at + 14] != [0, 0]
+                            }
+                            _ => {
+                                u16::from_be_bytes(head[8..10].try_into().unwrap()) != 0
+                                    || i32::from_be_bytes(
+                                        stage[at + 12..at + 16].try_into().unwrap(),
+                                    ) > 0
+                            }
+                        };
+                        if !gamma_ok {
+                            return false;
+                        }
                         at += aligned;
                     }
                     stage[at..].iter().all(|b| *b == 0)
@@ -4177,7 +4302,15 @@ fn icc_tag_element_exact(
                 let Some(head) = element.get(at..at + 20) else {
                     return false;
                 };
-                if !sig_ok(&head[..4]) || !sig_ok(&head[4..8]) || !sig_ok(&head[16..20]) {
+                // Attributes state bits 0..=3 only,
+                // reserved bits zero, as in the header;
+                // technology is an assigned signature.
+                if !sig_ok(&head[..4])
+                    || !sig_ok(&head[4..8])
+                    || head[8..15].iter().any(|b| *b != 0)
+                    || head[15] & !0x0F != 0
+                    || !technology_exact(&head[16..20])
+                {
                     return false;
                 }
                 at += 20;
@@ -4335,7 +4468,13 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     {
         return None;
     }
-    if u32_at(64) > 3
+    // Profile flags state bits 0..=1 (embedded, cannot
+    // be used independently) and device attributes
+    // bits 0..=3; every reserved bit is zero.
+    if u32_at(44) & !3 != 0
+        || profile[56..63].iter().any(|b| *b != 0)
+        || profile[63] & !0x0F != 0
+        || u32_at(64) > 3
         || u32_at(68) != 0x0000_F6D6
         || u32_at(72) != 0x0001_0000
         || u32_at(76) != 0x0000_D32D
@@ -23235,5 +23374,590 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ICC fixed-tag cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof244_png_exif_gps_composite_samples() {
+        // GPSVersionID states a defined GPS version
+        // (2.0..=2.4, trailing bytes zero). CompositeImage
+        // (A460) is 1 unknown / 2 not composite / 3
+        // composite, A461 two SHORTs, A462 UNDEFINED, all
+        // in the Exif IFD only. ExtraSamples counts the
+        // samples past the photometric colour components
+        // (and fewer than SamplesPerPixel, which states
+        // at least the colour components); a 768-entry
+        // TransferFunction states three colour tables.
+        // FlashPix/Interop versions state 0100, the only
+        // defined version. MakerNote stays opaque: no
+        // vendor header form is confirmable here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let unit = |ty: u16| match ty {
+            3 => 2,
+            4 => 4,
+            5 | 10 => 8,
+            _ => 1,
+        };
+        let shorts = |values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            d
+        };
+        // IFD0 entries (tag-sorted by the caller), external
+        // values laid out after the IFD.
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let count = value.len() as u32 / unit(*ty);
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(ifd(&built, 0), &extra))
+        };
+        // One sub-IFD (Exif/GPS) with the given entries.
+        let sub_entries = |ptr: u16, entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let count = value.len() as u32 / unit(*ty);
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = ifd(&built, 0);
+            d.extend_from_slice(&extra);
+            rgb(exif(ifd(&[entry(ptr, 4, 1, lg(26))], 0), &d))
+        };
+        let one =
+            |tag: u16, ty: u16, value: &[u8]| sub_entries(0x8769, &[(tag, ty, value.to_vec())]);
+        let main_one = |tag: u16, ty: u16, value: &[u8]| main_entries(&[(tag, ty, value.to_vec())]);
+        // GPSVersionID defined versions only.
+        for (version, want, label) in [
+            ([2u8, 0, 0, 0], true, "pin: GPSVersionID 2.0.0.0"),
+            ([2, 2, 0, 0], true, "pin: GPSVersionID 2.2.0.0"),
+            ([2, 3, 0, 0], true, "pin: GPSVersionID 2.3.0.0"),
+            ([2, 4, 0, 0], true, "pin: GPSVersionID 2.4.0.0"),
+            ([2, 5, 0, 0], false, "GPSVersionID 2.5.0.0 undefined"),
+            ([2, 3, 1, 0], false, "GPSVersionID third byte"),
+            ([2, 3, 0, 1], false, "GPSVersionID fourth byte"),
+            ([3, 0, 0, 0], false, "GPSVersionID major 3"),
+            ([1, 0, 0, 0], false, "GPSVersionID major 1"),
+            ([0, 0, 0, 0], false, "GPSVersionID zero"),
+        ] {
+            add(
+                &sub_entries(0x8825, &[(0x0000, 1, version.to_vec())]),
+                want,
+                label,
+            );
+        }
+        // CompositeImage forms, Exif IFD only.
+        for (value, want, label) in [
+            (1u16, true, "pin: CompositeImage unknown"),
+            (2, true, "pin: CompositeImage not composite"),
+            (3, true, "pin: CompositeImage composite"),
+            (0, false, "CompositeImage zero"),
+            (4, false, "CompositeImage 4"),
+        ] {
+            add(&one(0xA460, 3, &shorts(&[value])), want, label);
+        }
+        add(
+            &sub_entries(0x8769, &[(0xA460, 4, 3u32.to_le_bytes().to_vec())]),
+            false,
+            "CompositeImage LONG",
+        );
+        add(
+            &one(0xA460, 3, &shorts(&[3, 3])),
+            false,
+            "CompositeImage count 2",
+        );
+        add(
+            &one(0xA461, 3, &shorts(&[1, 4])),
+            true,
+            "pin: SourceImageNumber two SHORTs",
+        );
+        add(
+            &one(0xA461, 3, &shorts(&[4])),
+            false,
+            "SourceImageNumber count 1",
+        );
+        add(
+            &one(0xA461, 3, &shorts(&[1, 2, 4])),
+            false,
+            "SourceImageNumber count 3",
+        );
+        add(
+            &one(0xA462, 7, &[0, 0, 0, 1, 0, 0, 0, 2]),
+            true,
+            "pin: SourceExposureTimes UNDEFINED",
+        );
+        add(
+            &one(0xA462, 3, &shorts(&[1, 2, 3, 4])),
+            false,
+            "SourceExposureTimes SHORT",
+        );
+        add(
+            &main_one(0xA460, 3, &shorts(&[3])),
+            false,
+            "CompositeImage in IFD0",
+        );
+        add(
+            &main_one(0xA461, 3, &shorts(&[1, 4])),
+            false,
+            "SourceImageNumber in IFD0",
+        );
+        // ExtraSamples / SamplesPerPixel / Photometric.
+        let samples = |photo: Option<u16>, spp: Option<u16>, extra: Option<&[u16]>| {
+            let mut entries: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            if let Some(photo) = photo {
+                entries.push((0x0106, 3, shorts(&[photo])));
+            }
+            if let Some(spp) = spp {
+                entries.push((0x0115, 3, shorts(&[spp])));
+            }
+            if let Some(extra) = extra {
+                entries.push((0x0152, 3, shorts(extra)));
+            }
+            main_entries(&entries)
+        };
+        add(
+            &samples(Some(2), Some(4), Some(&[1])),
+            true,
+            "pin: RGB SPP4 one extra",
+        );
+        add(
+            &samples(Some(2), Some(5), Some(&[1, 0])),
+            true,
+            "pin: RGB SPP5 two extra",
+        );
+        add(
+            &samples(Some(0), Some(2), Some(&[1])),
+            true,
+            "pin: gray SPP2 one extra",
+        );
+        add(
+            &samples(Some(3), Some(2), Some(&[2])),
+            true,
+            "pin: palette SPP2 one extra",
+        );
+        add(
+            &samples(None, Some(3), Some(&[1])),
+            true,
+            "pin: SPP3 one extra, no photometric",
+        );
+        add(
+            &samples(Some(2), Some(3), Some(&[1])),
+            false,
+            "RGB SPP3 states an extra sample",
+        );
+        add(
+            &samples(Some(2), Some(5), Some(&[1])),
+            false,
+            "RGB SPP5 extra count short",
+        );
+        add(
+            &samples(Some(0), Some(1), Some(&[1])),
+            false,
+            "gray SPP1 states an extra sample",
+        );
+        add(
+            &samples(None, Some(2), Some(&[1, 1])),
+            false,
+            "extra samples are every sample",
+        );
+        add(
+            &samples(None, Some(1), Some(&[1])),
+            false,
+            "SPP1 states an extra sample",
+        );
+        add(
+            &samples(Some(2), Some(2), None),
+            false,
+            "RGB SPP2 below colour components",
+        );
+        add(
+            &samples(Some(6), Some(2), None),
+            false,
+            "YCbCr SPP2 below colour components",
+        );
+        add(
+            &samples(Some(2), Some(3), None),
+            true,
+            "pin: RGB SPP3 no extra stated",
+        );
+        add(&samples(Some(0), Some(1), None), true, "pin: gray SPP1");
+        // TransferFunction table count vs samples.
+        let transfer = |photo: Option<u16>, spp: Option<u16>, count: usize| {
+            let mut entries: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            if let Some(photo) = photo {
+                entries.push((0x0106, 3, shorts(&[photo])));
+            }
+            if let Some(spp) = spp {
+                entries.push((0x0115, 3, shorts(&[spp])));
+            }
+            entries.push((0x012D, 3, vec![0u8; 2 * count]));
+            main_entries(&entries)
+        };
+        add(
+            &transfer(None, None, 256),
+            true,
+            "pin: TransferFunction 256",
+        );
+        add(
+            &transfer(None, None, 768),
+            true,
+            "pin: TransferFunction 768",
+        );
+        add(
+            &transfer(Some(2), Some(3), 768),
+            true,
+            "pin: RGB TransferFunction 768",
+        );
+        add(
+            &transfer(Some(2), Some(4), 256),
+            true,
+            "pin: RGBA TransferFunction 256 shared",
+        );
+        add(
+            &transfer(None, Some(1), 768),
+            false,
+            "SPP1 TransferFunction 768",
+        );
+        add(
+            &transfer(Some(0), Some(2), 768),
+            false,
+            "gray TransferFunction 768",
+        );
+        add(
+            &transfer(Some(3), None, 768),
+            false,
+            "palette TransferFunction 768",
+        );
+        // FlashPix / Interop versions state 0100 only.
+        add(&one(0xA000, 7, b"0100"), true, "pin: FlashPixVersion 0100");
+        add(&one(0xA000, 7, b"0200"), false, "FlashPixVersion 0200");
+        add(&one(0xA000, 7, b"0101"), false, "FlashPixVersion 0101");
+        let interop = |version: &[u8; 4]| {
+            // IFD0 -> Exif (26) -> Interop (44).
+            let mut d = ifd(&[entry(0xA005, 4, 1, lg(44))], 0);
+            d.extend_from_slice(&ifd(&[entry(0x0002, 7, 4, *version)], 0));
+            rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &d))
+        };
+        add(&interop(b"0100"), true, "pin: InteropVersion 0100");
+        add(&interop(b"0200"), false, "InteropVersion 0200");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf GPS/composite cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof244_heif_icc_tech_ciis_header_mab_gamma() {
+        // tech states an assigned technology signature
+        // (zero = unstated), ciis an assigned colorimetric
+        // intent image state (scoe/sape/fpce/rhoc/rpoc),
+        // both as sig elements. Header profile flags state
+        // bits 0..=1 only and device attributes bits
+        // 0..=3 only, reserved bits zero (likewise pseq
+        // entry attributes and technology). An embedded
+        // mAB/mBA gamma curve (curv count 1, para type 0)
+        // is positive, as in a TRC. resp measurement-type
+        // signatures are not confirmable here, so resp
+        // stays unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let sig_elem = |value: &[u8; 4]| {
+            let mut e = b"sig ".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(value);
+            e
+        };
+        for (value, label) in [
+            (b"CRT " as &[u8; 4], "pin: tech CRT"),
+            (b"dcam", "pin: tech digital camera"),
+            (b"ijet", "pin: tech ink jet"),
+            (b"AMD ", "pin: tech active matrix"),
+            (b"KPCD", "pin: tech Photo CD"),
+            (b"dcpj", "pin: tech cinema projector"),
+            (b"\0\0\0\0", "pin: tech unstated zero"),
+        ] {
+            add(&extra(b"tech", sig_elem(value)), true, label);
+        }
+        add(&extra(b"tech", sig_elem(b"xxxx")), false, "tech unassigned");
+        add(
+            &extra(b"tech", sig_elem(b"crt ")),
+            false,
+            "tech lowercase CRT",
+        );
+        let mut tech_text = b"text".to_vec();
+        tech_text.extend_from_slice(&[0; 4]);
+        tech_text.extend_from_slice(b"CRT \0");
+        add(&extra(b"tech", tech_text), false, "tech text element");
+        let mut tech_long = sig_elem(b"CRT ");
+        tech_long.extend_from_slice(&[0; 4]);
+        add(&extra(b"tech", tech_long), false, "tech sig trailing bytes");
+        for (value, label) in [
+            (b"scoe" as &[u8; 4], "pin: ciis scoe"),
+            (b"sape", "pin: ciis sape"),
+            (b"fpce", "pin: ciis fpce"),
+            (b"rhoc", "pin: ciis rhoc"),
+            (b"rpoc", "pin: ciis rpoc"),
+        ] {
+            add(&extra(b"ciis", sig_elem(value)), true, label);
+        }
+        add(&extra(b"ciis", sig_elem(b"xxxx")), false, "ciis unassigned");
+        add(
+            &extra(b"ciis", sig_elem(b"\0\0\0\0")),
+            false,
+            "ciis zero states no state",
+        );
+        // resp stays unpinned (see above).
+        let mut resp = b"rcs2".to_vec();
+        resp.extend_from_slice(&[0; 12]);
+        add(&extra(b"resp", resp), true, "pin: resp unpinned");
+        // Header flags / attributes reserved bits.
+        let mutated = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut p = p233_icc_profile();
+            f(&mut p);
+            p
+        };
+        for (flags, want, label) in [
+            (0u32, true, "pin: header flags zero"),
+            (1, true, "pin: header flags embedded"),
+            (3, true, "pin: header flags both bits"),
+            (4, false, "header flags reserved bit 2"),
+            (0x8000_0000, false, "header flags reserved top bit"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[44..48].copy_from_slice(&flags.to_be_bytes())),
+                want,
+                label,
+            );
+        }
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[63] = 0x0F),
+            true,
+            "pin: header attributes stated bits",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[63] = 0x10),
+            false,
+            "header attributes reserved bit 4",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[56] = 1),
+            false,
+            "header attributes reserved high byte",
+        );
+        // pseq entry attributes / technology.
+        let link = |pseq_element: Vec<u8>| {
+            p236_profile(
+                b"link",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                    (b"pseq", pseq_element),
+                ],
+            )
+        };
+        // pseq entry: attributes at 20..28, technology
+        // at 28..32 of the element.
+        let pseq_mutated = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut e = p236_pseq();
+            f(&mut e);
+            link(e)
+        };
+        add(&link(p236_pseq()), true, "pin: pseq CRT technology");
+        add(
+            &pseq_mutated(&|e: &mut Vec<u8>| e[28..32].copy_from_slice(b"dcam")),
+            true,
+            "pin: pseq dcam technology",
+        );
+        add(
+            &pseq_mutated(&|e: &mut Vec<u8>| e[28..32].copy_from_slice(&[0; 4])),
+            true,
+            "pin: pseq technology unstated",
+        );
+        add(
+            &pseq_mutated(&|e: &mut Vec<u8>| e[28..32].copy_from_slice(b"xxxx")),
+            false,
+            "pseq technology unassigned",
+        );
+        add(
+            &pseq_mutated(&|e: &mut Vec<u8>| e[27] = 0x0F),
+            true,
+            "pin: pseq attributes stated bits",
+        );
+        add(
+            &pseq_mutated(&|e: &mut Vec<u8>| e[27] = 0x10),
+            false,
+            "pseq attributes reserved bit 4",
+        );
+        add(
+            &pseq_mutated(&|e: &mut Vec<u8>| e[20] = 1),
+            false,
+            "pseq attributes reserved high byte",
+        );
+        // Embedded mAB/mBA gamma curves are positive.
+        let curv1 = |gamma: u16| {
+            let mut e = b"curv".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&gamma.to_be_bytes());
+            e.extend_from_slice(&[0; 2]); // alignment padding
+            e
+        };
+        let para0 = |gamma: i32| {
+            let mut e = b"para".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&[0, 0, 0, 0]);
+            e.extend_from_slice(&gamma.to_be_bytes());
+            e
+        };
+        let curves3 = |first: Vec<u8>| {
+            let mut e = first;
+            e.extend_from_slice(&p235_curves(2));
+            e
+        };
+        let mab_b = |curves: Vec<u8>| extra(b"A2B0", p235_lut(b"mAB ", 3, 3, &[(0, curves)]));
+        add(
+            &mab_b(curves3(curv1(0x0233))),
+            true,
+            "pin: mAB curv gamma 2.2",
+        );
+        add(&mab_b(curves3(curv1(0))), false, "mAB curv gamma zero");
+        add(
+            &mab_b(curves3(para0(0x2_3333))),
+            true,
+            "pin: mAB para gamma 2.2",
+        );
+        add(&mab_b(curves3(para0(0))), false, "mAB para gamma zero");
+        add(&mab_b(curves3(para0(-1))), false, "mAB para gamma negative");
+        add(
+            &extra(b"B2A0", p235_lut(b"mBA ", 3, 3, &[(0, curves3(curv1(0)))])),
+            false,
+            "mBA curv gamma zero",
+        );
+        add(
+            &extra(
+                b"A2B0",
+                p235_lut(
+                    b"mAB ",
+                    3,
+                    3,
+                    &[
+                        (0, p235_curves(3)),
+                        (3, p235_clut(&[2, 2, 2], 1, 3)),
+                        (4, curves3(para0(0))),
+                    ],
+                ),
+            ),
+            false,
+            "mAB A-curve para gamma zero",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC tech/ciis/header cases wrong: {bad:?}");
     }
 }
