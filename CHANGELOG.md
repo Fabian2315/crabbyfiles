@@ -352,6 +352,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   embedded URL markers in their surrounding query or phrase, and
   handle malformed authorities, ports, and incomplete schemes
   consistently.
+### Calculator: verify unit conversions (2026-12-23)
+- Added definition and round-trip checks for all 37 conversion categories
+  (#920). Corrected the pressure factors for psi and conventional inHg and
+  rounded four other factors to the nearest binary64 value. Absolute
+  temperature conversions now validate the input scale's absolute zero
+  directly, and small Kelvin and Rankine values retain their precision.
+  Conversions between fuel-economy units now avoid an intermediate
+  reciprocal that could overflow.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
