@@ -1212,20 +1212,48 @@ pub fn tle_parse15(line1: &str, line2: &str) -> Option<Tle15> {
 }
 
 impl Tle15 {
-    /// Orbital period in minutes from the mean motion.
+    /// Parser-range validity (proof 23): the derived-value
+    /// methods below refuse a forged TLE the way
+    /// `satellite_state15` already did, instead of
+    /// returning inf/negative/NaN as fact.
+    fn valid15(&self) -> bool {
+        finite_in15(self.mean_motion_rev_day, 0.1, 30.0)
+            && finite_in15(self.eccentricity, 0.0, 0.95)
+            && self.eccentricity < 0.95
+            && finite_in15(self.inclination_deg, 0.0, 180.0)
+            && finite_in15(self.raan_deg, 0.0, 360.0)
+            && finite_in15(self.arg_perigee_deg, 0.0, 360.0)
+            && finite_in15(self.mean_anomaly_deg, 0.0, 360.0)
+            && self.epoch_unix_secs.is_finite()
+            && self.mean_motion_dot.is_finite()
+            && self.bstar.is_finite()
+    }
+
+    /// Orbital period in minutes from the mean motion;
+    /// 0 for a forged TLE.
     pub fn period_min(&self) -> f64 {
+        if !self.valid15() {
+            return 0.0;
+        }
         1_440.0 / self.mean_motion_rev_day
     }
 
-    /// Semi-major axis, km, from Kepler's third law.
+    /// Semi-major axis, km, from Kepler's third law;
+    /// 0 for a forged TLE.
     pub fn semi_major_axis_km(&self) -> f64 {
+        if !self.valid15() {
+            return 0.0;
+        }
         let n = self.mean_motion_rev_day * 2.0 * std::f64::consts::PI / 86_400.0;
         (EARTH_MU_KM3_S2 / (n * n)).cbrt()
     }
 
     /// (perigee altitude, apogee altitude) in km over the
-    /// spherical Earth radius.
+    /// spherical Earth radius; (0, 0) for a forged TLE.
     pub fn perigee_apogee_km(&self) -> (f64, f64) {
+        if !self.valid15() {
+            return (0.0, 0.0);
+        }
         let a = self.semi_major_axis_km();
         (
             a * (1.0 - self.eccentricity) - EARTH_RADIUS_KM15,
@@ -1236,7 +1264,7 @@ impl Tle15 {
     /// Ground footprint radius (km) visible above
     /// `min_elevation_deg` at the mean altitude.
     pub fn footprint_radius_km(&self, min_elevation_deg: f64) -> Option<f64> {
-        if !finite_in15(min_elevation_deg, 0.0, 89.0) {
+        if !self.valid15() || !finite_in15(min_elevation_deg, 0.0, 89.0) {
             return None;
         }
         let r = self.semi_major_axis_km();
@@ -2044,6 +2072,12 @@ impl OnCalendar15 {
     /// Short human description, e.g.
     /// `Mon..Fri *-*-* 09:00:00 (3 times/day)`.
     pub fn describe(&self) -> String {
+        // A forged expression its own valid15 rejects must
+        // not describe as a plausible schedule (proof 23;
+        // leap16 describe_day_rule16 precedent).
+        if !self.valid15() {
+            return "invalid calendar expression".to_string();
+        }
         let mut parts: Vec<String> = Vec::new();
         if let Some(weekdays) = &self.weekdays {
             let names: Vec<&str> = (0..7)

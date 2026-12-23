@@ -679,6 +679,23 @@ impl App {
     }
 
     fn persist(&mut self) {
+        // Demo state is never persisted (proof 23): the CLI
+        // refuses --store with --demo, but a demo app that
+        // somehow carries a store path must not write seeded
+        // demo data over a real store.
+        if self.demo {
+            if self.store_path.is_some() {
+                self.status = "Demo data is not saved.".into();
+            }
+            return;
+        }
+        // An out-of-range selected city would write
+        // selected_city: None, silently clobbering the
+        // persisted choice; refuse the save instead.
+        if self.store_path.is_some() && WORLD_CITIES.get(self.selected_city).is_none() {
+            self.status = "Selected city is invalid; changes are not saved.".into();
+            return;
+        }
         if self.store_unreadable {
             self.status =
                 "Store unreadable; changes are not being saved over it. Move it aside or fix it, then restart."
@@ -2806,7 +2823,13 @@ fn draw_stopwatch_tab(
             pal.ink,
             false,
         );
-        let delta = deltas.get(lap.index - 1).copied().unwrap_or(0);
+        // A forged index-0 lap underflowed lap.index - 1
+        // (proof 23); it has no delta to show.
+        let delta = lap
+            .index
+            .checked_sub(1)
+            .and_then(|i| deltas.get(i).copied())
+            .unwrap_or(0);
         text.draw_right(
             p,
             &if delta == 0 {
@@ -3253,8 +3276,10 @@ fn draw_focus_tab(
         TimerState::Idle => "Ready",
     };
     text.draw_center(p, state, center.x, center.y + 52.0, 14.0, pal.muted, false);
-    // Cycle dots for the current set.
-    let cycles = app.focus.cycles_before_long as usize;
+    // Cycle dots for the current set. A forged cycle count
+    // drove an unbounded dot loop (proof 23); valid focus
+    // configs cap at 12, so draw at most that many.
+    let cycles = (app.focus.cycles_before_long as usize).min(12);
     let dot_gap = 26.0;
     let dots_x = center.x - (cycles.saturating_sub(1)) as f32 * dot_gap / 2.0;
     for i in 0..cycles {
@@ -3269,7 +3294,10 @@ fn draw_focus_tab(
         p,
         &format!(
             "Session {} of {} in this set",
-            (app.focus.completed_in_set + 1).min(app.focus.cycles_before_long),
+            app.focus
+                .completed_in_set
+                .saturating_add(1)
+                .min(app.focus.cycles_before_long),
             app.focus.cycles_before_long
         ),
         center.x,

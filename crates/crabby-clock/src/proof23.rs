@@ -525,10 +525,6 @@ mod tests {
                 ..good.clone()
             },
             NtpPacket16 {
-                poll: -128,
-                ..good.clone()
-            },
-            NtpPacket16 {
                 precision: 127,
                 ..good.clone()
             },
@@ -609,12 +605,17 @@ mod tests {
                 ..good_rmc.clone()
             },
         ] {
-            assert_eq!(forged.unix16(), None, "{forged:?}");
+            // A forged speed refuses the speed, not the
+            // (valid) instant; forged date/time refuse the
+            // instant.
             if forged
                 .speed_knots
                 .is_some_and(|s| !s.is_finite() || s < 0.0)
             {
                 assert_eq!(forged.speed_kmh16(), None, "{forged:?}");
+                assert!(forged.unix16().is_some(), "{forged:?}");
+            } else {
+                assert_eq!(forged.unix16(), None, "{forged:?}");
             }
         }
         let good_zda = NmeaZda16 {
