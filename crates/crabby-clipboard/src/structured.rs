@@ -68,7 +68,18 @@ fn refuse_sensitive_entry(entry: &Entry) -> Result<(), String> {
 /// A parsed table: header row plus data rows, all cells
 /// strings (no type guessing — clipboard data round-trips
 /// exactly).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Table")
+            .field("columns", &self.header.len())
+            .field("rows", &self.rows.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Table {
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,

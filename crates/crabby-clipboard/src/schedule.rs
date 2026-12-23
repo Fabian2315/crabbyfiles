@@ -501,6 +501,15 @@ pub fn compare_schedules(
     now_unix: i64,
     horizon_days: usize,
 ) -> Result<ScheduleComparison, String> {
+    // No truncation channel in the result: an over-cap
+    // history refuses whole instead of comparing a
+    // silent prefix.
+    if history.entries.len() > MAX_SCHEDULE_ENTRIES {
+        return Err(format!(
+            "history holds {} entries; the limit is {MAX_SCHEDULE_ENTRIES}",
+            history.entries.len()
+        ));
+    }
     let a = a.clone().validated()?;
     let b = b.clone().validated()?;
     let horizon = now_unix.saturating_add(horizon_days.min(MAX_PROJECTION_DAYS) as i64 * DAY_SECS);
@@ -525,6 +534,12 @@ pub fn next_prune_instants(
     now_unix: i64,
     count: usize,
 ) -> Result<Vec<i64>, String> {
+    if history.entries.len() > MAX_SCHEDULE_ENTRIES {
+        return Err(format!(
+            "history holds {} entries; the limit is {MAX_SCHEDULE_ENTRIES}",
+            history.entries.len()
+        ));
+    }
     let policy = policy.clone().validated()?;
     let count = count.clamp(1, 64);
     let mut instants: Vec<i64> = Vec::new();

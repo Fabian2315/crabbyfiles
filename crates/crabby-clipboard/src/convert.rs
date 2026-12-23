@@ -863,7 +863,25 @@ pub fn datetime_report_for_entry(entry: &Entry, now_unix: i64) -> Result<Datetim
 
 /// Dissected URL. Userinfo is reported as present/absent
 /// only; its value is never carried into a report.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for UrlParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlParts")
+            .field("scheme", &self.scheme)
+            .field("host_bytes", &self.host.len())
+            .field("port", &self.port)
+            .field("path_bytes", &self.path.len())
+            .field("query_pairs", &self.query.len())
+            .field("fragment_bytes", &self.fragment.as_ref().map(|f| f.len()))
+            .field("has_userinfo", &self.has_userinfo)
+            .field("is_ip_host", &self.is_ip_host)
+            .field("is_punycode_host", &self.is_punycode_host)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlParts {
     pub scheme: String,
     pub host: String,
@@ -1051,7 +1069,20 @@ impl UrlParts {
 }
 
 /// URL facts and warnings for a detail pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for UrlReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlReport")
+            .field("parts", &self.parts)
+            .field("tracking_params", &self.tracking_params.len())
+            .field("cleaned_url_bytes", &self.cleaned_url.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct UrlReport {
     pub parts: UrlParts,
     pub tracking_params: Vec<String>,

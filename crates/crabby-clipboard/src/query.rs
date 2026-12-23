@@ -547,7 +547,21 @@ pub fn parse_query(input: &str) -> Result<QueryNode, String> {
 /// One hit: the entry id, its score, and which of the
 /// caller's clauses matched (query text only, never entry
 /// text).
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryHit")
+            .field("id", &self.id)
+            .field("score", &self.score)
+            .field("matched_clauses", &self.matched_clauses.len())
+            .field("pinned", &self.pinned)
+            .field("created_unix", &self.created_unix)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct QueryHit {
     pub id: u64,
     pub score: i64,
@@ -559,7 +573,20 @@ pub struct QueryHit {
 /// Search outcome. Sensitive entries are excluded before
 /// evaluation and are not counted anywhere in this struct:
 /// `scanned` counts only entries actually evaluated.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for QueryReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryReport")
+            .field("canonical_query_bytes", &self.canonical_query.len())
+            .field("hits", &self.hits.len())
+            .field("scanned", &self.scanned)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct QueryReport {
     pub canonical_query: String,
     pub hits: Vec<QueryHit>,
@@ -728,7 +755,28 @@ pub fn search_history_parsed(history: &History, node: &QueryNode) -> Result<Quer
     node.validate()?;
     let mut hits = Vec::new();
     let mut scanned = 0usize;
-    for entry in history.entries.iter().take(MAX_QUERY_SCAN_ENTRIES) {
+    // Byte budget charged before the sensitivity scan /
+    // lowercasing: the entry-count cap alone let a
+    // forged history scan megabytes per query.
+    const MAX_QUERY_SCAN_BYTES: usize = 4 << 20;
+    let mut charged = 0usize;
+    let mut budget_truncated = 0usize;
+    for (position, entry) in history
+        .entries
+        .iter()
+        .take(MAX_QUERY_SCAN_ENTRIES)
+        .enumerate()
+    {
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > crate::model::MAX_ENTRY_BYTES
+            || charged.saturating_add(entry.text.len()) > MAX_QUERY_SCAN_BYTES
+        {
+            budget_truncated = MAX_QUERY_SCAN_ENTRIES.min(history.entries.len()) - position;
+            break;
+        }
+        charged = charged.saturating_add(entry.text.len());
         if entry.is_sensitive() {
             continue;
         }
@@ -747,7 +795,7 @@ pub fn search_history_parsed(history: &History, node: &QueryNode) -> Result<Quer
     // entries past the scan cap that were never evaluated,
     // so a partial scan never reads as a complete one.
     let unscanned = history.entries.len().saturating_sub(MAX_QUERY_SCAN_ENTRIES);
-    let truncated = hits.len().saturating_sub(MAX_QUERY_HITS) + unscanned;
+    let truncated = hits.len().saturating_sub(MAX_QUERY_HITS) + unscanned + budget_truncated;
     hits.truncate(MAX_QUERY_HITS);
     Ok(QueryReport {
         canonical_query: node.render(),

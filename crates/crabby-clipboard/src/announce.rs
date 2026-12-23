@@ -83,7 +83,39 @@ impl ShellSurface {
 /// What happened, in surface-neutral terms. Entry-carrying
 /// variants hold the entry so sensitivity is re-detected at
 /// render time, never trusted from a caller-supplied flag.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: caller strings (titles, labels,
+/// error messages) and entry payloads must never ride a
+/// `{:?}` into logs. Variant name and counts only.
+impl std::fmt::Debug for AnnounceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            AnnounceEvent::Copied { .. } => "Copied",
+            AnnounceEvent::Pasted { .. } => "Pasted",
+            AnnounceEvent::Pinned { .. } => "Pinned",
+            AnnounceEvent::Unpinned { .. } => "Unpinned",
+            AnnounceEvent::Deleted { .. } => "Deleted",
+            AnnounceEvent::ClearedUnpinned { .. } => "ClearedUnpinned",
+            AnnounceEvent::ClearedSensitive { .. } => "ClearedSensitive",
+            AnnounceEvent::SearchResults { .. } => "SearchResults",
+            AnnounceEvent::TransformApplied { .. } => "TransformApplied",
+            AnnounceEvent::Exported { .. } => "Exported",
+            AnnounceEvent::Imported { .. } => "Imported",
+            AnnounceEvent::SettingToggled { .. } => "SettingToggled",
+            AnnounceEvent::WidgetUpdated { .. } => "WidgetUpdated",
+            AnnounceEvent::Locked => "Locked",
+            AnnounceEvent::Unlocked => "Unlocked",
+            AnnounceEvent::SignInFailed { .. } => "SignInFailed",
+            AnnounceEvent::WindowFocused { .. } => "WindowFocused",
+            AnnounceEvent::WindowClosed { .. } => "WindowClosed",
+            AnnounceEvent::Error { .. } => "Error",
+        };
+        f.debug_struct("AnnounceEvent")
+            .field("variant", &name)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub enum AnnounceEvent {
     Copied {
         entry: Option<Entry>,
@@ -193,7 +225,10 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(text.len().min(1024));
     let mut cleaned_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for c in text.chars() {
+                               // Bounded scan: a whitespace/control flood must not
+                               // be walked whole to reach spoken text past it.
+    let scan_cap = max_chars.saturating_mul(8).saturating_add(1024);
+    for c in text.chars().take(scan_cap) {
         let spoofing = c.is_control()
             || matches!(
                 c,
@@ -253,10 +288,28 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
 /// aloud or land in a live-region log. Sensitive-looking
 /// strings collapse to a generic label.
 fn spoken_caller_string(text: &str, max_chars: usize, generic: &str) -> String {
-    if looks_sensitive(text) || contains_email_shape(text) {
+    // Check what will actually be spoken (the sanitised
+    // prefix) plus a bounded head of the original: a
+    // secret far past the truncation point is never
+    // spoken and must not collapse a benign label, and
+    // the detector never scans an unbounded caller
+    // string.
+    let spoken = sanitize_spoken(text, max_chars);
+    if spoken.is_empty() {
         return generic.to_string();
     }
-    sanitize_spoken(text, max_chars)
+    let mut head_end = text.len().min(4096);
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    if looks_sensitive(&spoken)
+        || contains_email_shape(&spoken)
+        || looks_sensitive(&text[..head_end])
+        || contains_email_shape(&text[..head_end])
+    {
+        return generic.to_string();
+    }
+    spoken
 }
 
 fn contains_email_shape(text: &str) -> bool {
@@ -418,13 +471,38 @@ pub fn render_event(event: &AnnounceEvent, verbosity: Verbosity, repeat: usize) 
     sanitize_spoken(&text, MAX_ANNOUNCE_CHARS)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for TimedEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimedEvent")
+            .field("at_ms", &self.at_ms)
+            .field("event", &self.event)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct TimedEvent {
     pub at_ms: i64,
     pub event: AnnounceEvent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for PlannedAnnouncement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedAnnouncement")
+            .field("speak_at_ms", &self.speak_at_ms)
+            .field("priority", &self.priority)
+            .field("text_bytes", &self.text.len())
+            .field("covers", &self.covers)
+            .field("involves_sensitive", &self.involves_sensitive)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct PlannedAnnouncement {
     pub speak_at_ms: i64,
     pub priority: Priority,

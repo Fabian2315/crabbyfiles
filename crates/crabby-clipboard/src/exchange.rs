@@ -161,7 +161,15 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
     let mut truncated = 0usize;
     let mut charged = 0usize;
     let mut visible = Vec::new();
+    // Examined cap: flagged-sensitive entries skip the
+    // byte charge, so a forged history of them must
+    // still stop somewhere and report truncation.
+    const MAX_EXPORT_EXAMINED: usize = 10_000;
     for (index, entry) in history.entries.iter().enumerate() {
+        if index >= MAX_EXPORT_EXAMINED {
+            truncated = history.entries.len() - index;
+            break;
+        }
         if entry.sensitive {
             withheld_sensitive += 1;
             continue;

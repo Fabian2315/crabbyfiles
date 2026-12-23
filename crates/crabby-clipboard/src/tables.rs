@@ -47,7 +47,21 @@ pub const MAX_SPAN: usize = 64;
 
 /// One extracted table: a rectangular grid (short rows
 /// padded with empty cells) plus provenance counts.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ExtractedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractedTable")
+            .field("caption_bytes", &self.caption.as_ref().map(|c| c.len()))
+            .field("columns", &self.header.as_ref().map(|h| h.len()))
+            .field("rows", &self.rows.len())
+            .field("truncated_cells", &self.truncated_cells)
+            .field("truncated_rows", &self.truncated_rows)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ExtractedTable {
     pub caption: Option<String>,
     pub header: Option<Vec<String>>,
@@ -776,7 +790,20 @@ fn push_row(
 }
 
 /// One extracted list item.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for ListItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListItem")
+            .field("depth", &self.depth)
+            .field("ordered", &self.ordered)
+            .field("number", &self.number)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ListItem {
     pub depth: usize,
     pub ordered: bool,

@@ -129,7 +129,20 @@ fn is_tracking_param(name: &str) -> bool {
         || TRACKING_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for CleanedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanedUrl")
+            .field("url_bytes", &self.url.len())
+            .field("removed_params", &self.removed_params)
+            .field("stripped_userinfo", &self.stripped_userinfo)
+            .field("unwrapped_redirect", &self.unwrapped_redirect)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct CleanedUrl {
     pub url: String,
     pub removed_params: usize,

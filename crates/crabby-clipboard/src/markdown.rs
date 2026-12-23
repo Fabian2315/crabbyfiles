@@ -254,7 +254,21 @@ pub fn is_safe_destination(dest: &str) -> bool {
 /// One audited link/image destination. Carries the
 /// destination (caller-supplied, non-sensitive by the
 /// input guard) and its safety verdict.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for LinkAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkAudit")
+            .field("label_bytes", &self.label.len())
+            .field("destination_bytes", &self.destination.len())
+            .field("is_image", &self.is_image)
+            .field("safe", &self.safe)
+            .field("line", &self.line)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkAudit {
     pub label: String,
     pub destination: String,
