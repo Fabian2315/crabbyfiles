@@ -441,6 +441,7 @@ pub use extension_notifications::{
     MAX_NOTIFICATION_BUTTONS, MAX_NOTIFICATION_ID_CHARS, MAX_NOTIFICATION_ITEMS,
     MAX_NOTIFICATION_MESSAGE_CHARS, MAX_NOTIFICATION_STATE_BYTES,
     MAX_NOTIFICATION_TITLE_CHARS, MAX_NOTIFICATION_URL_CHARS,
+};
 pub use extension_web_navigation::{
     nav_filters_match, ExtensionWebNavigation, NavEvent, NavFrame, NavUrlFilter, NavigationStart,
     TransitionQualifier, MAX_DOCUMENT_ID_CHARS, MAX_FILTER_CRITERION_CHARS, MAX_FILTER_PORTS,
@@ -452,6 +453,7 @@ pub use extension_history::{
     HistoryRemoved, HistorySearchQuery, RecordOutcome as HistoryRecordOutcome, TransitionType,
     VisitItem, MAX_HISTORY_ITEMS, MAX_HISTORY_SEARCH_CHARS, MAX_HISTORY_SEARCH_RESULTS,
     MAX_HISTORY_STATE_BYTES, MAX_HISTORY_VISITS,
+};
 pub use extension_downloads::{
     iso8601_ms as download_iso8601_ms,
     parse_iso8601_ms as parse_download_iso8601_ms, validate_download_filename,

@@ -69,6 +69,7 @@ pub use imap_rev2::{
     capability_offered, parse_message_limits, parse_replace_result, session_profile,
     uid_after_criterion, uid_before_criterion, validate_replace, ImapSessionProfile, LimitKind,
     MessageLimits, ReplaceResult, REV2_IMPLIED_CAPS,
+};
 pub use imap_urlauth::{
     build_urlauth_rump, parse_imap_url, plan_urlauth, validate_authorized, validate_rump, ImapUrl,
     UrlAuthAccess, UrlAuthPlan, UrlFetchResult, UrlMech,

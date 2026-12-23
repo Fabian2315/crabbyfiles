@@ -182,6 +182,7 @@ use crate::imap_esearch::{
 use crate::imap_gmail::{
     gmail_label_wire, gmail_labels_wire, imap_id_wire, parse_gmail_fetch_line, parse_imap_id_line,
     validate_gmail_raw, within_wire, GmailFetch, WithinAge,
+};
 use crate::imap_multisearch::{
     capabilities_offer_multisearch, collect_multisearch_results, MultiSearchMailboxResult,
     MultiSearchRequest,

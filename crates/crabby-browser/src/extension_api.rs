@@ -44,7 +44,14 @@
 //!   `pageAction.*` (MV2) per-tab badge/title/popup/enable
 //!   state, `contextMenus.create/update/remove/removeAll`
 //!   and `commands.getAll` into
-//!   [`crate::extension_menus`], `notifications.*` into
+//!   [`crate::extension_menus`], `downloads.*` into
+//!   [`crate::extension_downloads`] (download/search/pause/
+//!   resume/cancel/erase/removeFile/open/show/
+//!   showDefaultFolder/acceptDanger/setShelfEnabled/
+//!   getFileIcon, with onCreated/onChanged/
+//!   onDeterminingFilename/onErased deliveries gated per
+//!   listener extension and shell plans for the transfer,
+//!   prompts, file actions and icon), `notifications.*` into
 //!   [`crate::extension_notifications`] (four template
 //!   types, per-extension isolation, permission-level
 //!   suppression, owner-only event planning), `bookmarks.*`
@@ -66,14 +73,6 @@
 //!   incognito inventory is hidden from extensions without
 //!   incognito access, and print/save-as-PDF/reader-mode
 //!   return shell plans), and `i18n` predefined
-//!   [`crate::extension_menus`], `downloads.*` into
-//!   [`crate::extension_downloads`] (download/search/pause/
-//!   resume/cancel/erase/removeFile/open/show/
-//!   showDefaultFolder/acceptDanger/setShelfEnabled/
-//!   getFileIcon, with onCreated/onChanged/
-//!   onDeterminingFilename/onErased deliveries gated per
-//!   listener extension and shell plans for the transfer,
-//!   prompts, file actions and icon), and `i18n` predefined
 //!   messages plus UI language.
 //!   `webNavigation.getFrame` / `getAllFrames` into
 //!   [`crate::extension_web_navigation`] (the frame tree and
@@ -107,6 +106,7 @@ use crate::extension_cookies::{
 };
 use crate::extension_history::{
     ExtensionHistory, HistoryItem, HistoryRemoved, HistorySearchQuery, TransitionType, VisitItem,
+};
 use crate::extension_downloads::{
     iso8601_ms, parse_iso8601_ms, DangerType, DeltaValue, DownloadChange, DownloadDelta,
     DownloadItem, DownloadOptions, DownloadQuery, DownloadState, ExtensionDownloads,
@@ -907,9 +907,6 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         true,
     ),
-    // downloads: full family into extension_downloads.
-    // open/setShelfEnabled carry their own Chrome
-    // permissions (downloads.open / downloads.ui).
     api(
         "history",
         "deleteRange",
@@ -930,10 +927,6 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         "history",
         "onVisited",
         Some("history"),
-    api(
-        "downloads",
-        "pause",
-        Some("downloads"),
         Both,
         CTX_MAIN,
         true,
@@ -942,10 +935,6 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         "history",
         "onVisitRemoved",
         Some("history"),
-    api(
-        "downloads",
-        "resume",
-        Some("downloads"),
         Both,
         CTX_MAIN,
         true,
@@ -957,95 +946,6 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         "bookmarks",
         "getTree",
         Some("bookmarks"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api(
-        "downloads",
-        "erase",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api(
-        "downloads",
-        "removeFile",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api(
-        "downloads",
-        "open",
-        Some("downloads.open"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api("downloads", "show", Some("downloads"), Both, CTX_MAIN, true),
-    api(
-        "downloads",
-        "showDefaultFolder",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api(
-        "downloads",
-        "acceptDanger",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api(
-        "downloads",
-        "setShelfEnabled",
-        Some("downloads.ui"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    api(
-        "downloads",
-        "getFileIcon",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    evt(
-        "downloads",
-        "onCreated",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    evt(
-        "downloads",
-        "onChanged",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    evt(
-        "downloads",
-        "onDeterminingFilename",
-        Some("downloads"),
-        Both,
-        CTX_MAIN,
-        true,
-    ),
-    evt(
-        "downloads",
-        "onErased",
-        Some("downloads"),
         Both,
         CTX_MAIN,
         true,
@@ -1155,13 +1055,16 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         true,
     ),
+    // downloads: full family into extension_downloads.
+    // open/setShelfEnabled carry their own Chrome
+    // permissions (downloads.open / downloads.ui).
     api(
         "downloads",
         "download",
         Some("downloads"),
         Both,
         CTX_MAIN,
-        false,
+        true,
     ),
     api(
         "downloads",
@@ -1169,7 +1072,23 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("downloads"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "downloads",
+        "pause",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "downloads",
+        "resume",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "downloads",
@@ -1403,7 +1322,96 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("management"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "downloads",
+        "erase",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "downloads",
+        "removeFile",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "downloads",
+        "open",
+        Some("downloads.open"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api("downloads", "show", Some("downloads"), Both, CTX_MAIN, true),
+    api(
+        "downloads",
+        "showDefaultFolder",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "downloads",
+        "acceptDanger",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "downloads",
+        "setShelfEnabled",
+        Some("downloads.ui"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "downloads",
+        "getFileIcon",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "downloads",
+        "onCreated",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "downloads",
+        "onChanged",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "downloads",
+        "onDeterminingFilename",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "downloads",
+        "onErased",
+        Some("downloads"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "management",
@@ -1729,14 +1737,6 @@ pub enum ApiPlan {
     },
     /// A port was opened; deliveries ride
     /// [`ExtensionApiHost::post_port_message`].
-    PortOpened { port_id: u64, name: String },
-    /// `tabs.print`: the shell prints this tab.
-    PrintTab { tab_id: i64 },
-    /// `tabs.saveAsPDF`: the shell saves this tab as PDF.
-    SaveTabAsPdf { tab_id: i64 },
-    /// `tabs.toggleReaderMode`: the shell toggles reader
-    /// mode on this tab.
-    ToggleReaderMode { tab_id: i64 },
     PortOpened {
         port_id: u64,
         name: String,
@@ -1810,6 +1810,13 @@ pub enum ApiPlan {
         filename: String,
         size: i64,
     },
+    /// `tabs.print`: the shell prints this tab.
+    PrintTab { tab_id: i64 },
+    /// `tabs.saveAsPDF`: the shell saves this tab as PDF.
+    SaveTabAsPdf { tab_id: i64 },
+    /// `tabs.toggleReaderMode`: the shell toggles reader
+    /// mode on this tab.
+    ToggleReaderMode { tab_id: i64 },
 }
 
 /// The result of one dispatch. Exactly one of `value` /
@@ -2031,10 +2038,10 @@ impl ExtensionApiHost {
         self.action.remove(extension_id);
         self.menus.forget_extension(extension_id);
         self.notifications.forget_extension(extension_id);
+        self.downloads.forget_extension(extension_id);
         // The bookmark tree is profile data, not extension
         // state: uninstalling an extension never deletes the
         // user's bookmarks.
-        self.downloads.forget_extension(extension_id);
         self.last_error.remove(extension_id);
         self.pending_messages
             .retain(|_, m| m.receiver_id != extension_id);
@@ -2521,10 +2528,10 @@ impl ExtensionApiHost {
             self.dispatch_notifications(registry, ext, call, now_ms)
         } else if path.starts_with("webNavigation.") {
             self.dispatch_web_navigation(registry, ext, call)
-        } else if path.starts_with("history.") {
-            self.dispatch_history(registry, call, now_ms)
         } else if path.starts_with("downloads.") {
             self.dispatch_downloads(registry, ext, call, now_ms)
+        } else if path.starts_with("history.") {
+            self.dispatch_history(registry, call, now_ms)
         } else {
             Err(format!("{path} is not implemented in Crabby yet"))
         };
@@ -5823,647 +5830,6 @@ fn opt_bool(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<bo
         None | Some(StorageValue::Null) => Ok(None),
         Some(StorageValue::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(format!("{key} must be a boolean")),
-// ---------------------------------------------------------------- downloads dispatch
-
-fn download_item_value(item: &DownloadItem) -> StorageValue {
-    let mut pairs = vec![
-        ("id", StorageValue::Num(item.id as f64)),
-        ("url", s(&item.url)),
-        ("finalUrl", s(&item.final_url)),
-        ("referrer", s(&item.referrer)),
-        ("filename", s(&item.filename)),
-        ("incognito", StorageValue::Bool(item.incognito)),
-        ("danger", s(item.danger.label())),
-        ("mime", s(&item.mime)),
-        ("startTime", s(&iso8601_ms(item.start_time_ms))),
-        ("state", s(item.state.label())),
-        ("paused", StorageValue::Bool(item.paused)),
-        ("canResume", StorageValue::Bool(item.can_resume)),
-        (
-            "bytesReceived",
-            StorageValue::Num(item.bytes_received as f64),
-        ),
-        ("totalBytes", StorageValue::Num(item.total_bytes as f64)),
-        ("fileSize", StorageValue::Num(item.file_size as f64)),
-        ("exists", StorageValue::Bool(item.exists)),
-    ];
-    if let Some(end) = item.end_time_ms {
-        pairs.push(("endTime", s(&iso8601_ms(end))));
-    }
-    if let Some(estimated) = item.estimated_end_time_ms {
-        pairs.push(("estimatedEndTime", s(&iso8601_ms(estimated))));
-    }
-    if let Some(error) = item.error {
-        pairs.push(("error", s(error.label())));
-    }
-    if let Some(id) = &item.by_extension_id {
-        pairs.push(("byExtensionId", s(id)));
-    }
-    if let Some(name) = &item.by_extension_name {
-        pairs.push(("byExtensionName", s(name)));
-    }
-    obj(pairs)
-}
-
-fn delta_value(value: &DeltaValue) -> StorageValue {
-    match value {
-        DeltaValue::Str(text) => s(text),
-        DeltaValue::Num(number) => StorageValue::Num(*number),
-        DeltaValue::Bool(flag) => StorageValue::Bool(*flag),
-        DeltaValue::Null => StorageValue::Null,
-    }
-}
-
-fn download_delta_value(delta: &DownloadDelta) -> StorageValue {
-    let mut pairs = vec![("id", StorageValue::Num(delta.id as f64))];
-    for (name, previous, current) in &delta.fields {
-        pairs.push((
-            name.as_str(),
-            obj(vec![
-                ("previous", delta_value(previous)),
-                ("current", delta_value(current)),
-            ]),
-        ));
-    }
-    obj(pairs)
-}
-
-fn download_id_arg(args: &[StorageValue], path: &str) -> Result<i64, String> {
-    arg_count(args, 1, 1, path)?;
-    let number = as_num(&args[0], "downloadId")?;
-    if number.fract() != 0.0 || number < 1.0 || number > i64::MAX as f64 {
-        return Err("downloadId must be a positive integer".into());
-    }
-    Ok(number as i64)
-}
-
-fn opt_i64(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64>, String> {
-    match map.get(key) {
-        None | Some(StorageValue::Null) => Ok(None),
-        Some(value) => {
-            let number = as_num(value, key)?;
-            if number.fract() != 0.0 || number.abs() > 9.0e15 {
-                return Err(format!("{key} must be an integer"));
-            }
-            Ok(Some(number as i64))
-        }
-    }
-}
-
-fn opt_time_ms(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64>, String> {
-    match opt_str(map, key)? {
-        None => Ok(None),
-        Some(raw) => Ok(Some(parse_iso8601_ms(raw)?)),
-    }
-}
-
-fn parse_download_query(map: &BTreeMap<String, StorageValue>) -> Result<DownloadQuery, String> {
-    check_keys(
-        map,
-        &[
-            "id",
-            "query",
-            "startedBefore",
-            "startedAfter",
-            "endedBefore",
-            "endedAfter",
-            "totalBytesGreater",
-            "totalBytesLess",
-            "filenameRegex",
-            "urlRegex",
-            "mime",
-            "fileSize",
-            "exists",
-            "danger",
-            "state",
-            "paused",
-            "error",
-            "orderBy",
-            "limit",
-        ],
-        "downloads query",
-    )?;
-    let limit = match opt_i64(map, "limit")? {
-        None => None,
-        Some(value) if value >= 0 => Some(value as usize),
-        Some(_) => return Err("limit must not be negative".into()),
-    };
-    Ok(DownloadQuery {
-        id: opt_i64(map, "id")?,
-        query: match map.get("query") {
-            None | Some(StorageValue::Null) => None,
-            Some(value) => Some(as_str_list(value, "query")?),
-        },
-        started_before_ms: opt_time_ms(map, "startedBefore")?,
-        started_after_ms: opt_time_ms(map, "startedAfter")?,
-        ended_before_ms: opt_time_ms(map, "endedBefore")?,
-        ended_after_ms: opt_time_ms(map, "endedAfter")?,
-        total_bytes_greater: opt_i64(map, "totalBytesGreater")?,
-        total_bytes_less: opt_i64(map, "totalBytesLess")?,
-        filename_regex: opt_str(map, "filenameRegex")?.map(str::to_string),
-        url_regex: opt_str(map, "urlRegex")?.map(str::to_string),
-        mime: opt_str(map, "mime")?.map(|raw| raw.to_ascii_lowercase()),
-        file_size: opt_i64(map, "fileSize")?,
-        exists: opt_bool(map, "exists")?,
-        danger: match opt_str(map, "danger")? {
-            None => None,
-            Some(raw) => Some(DangerType::parse(raw)?),
-        },
-        state: match opt_str(map, "state")? {
-            None => None,
-            Some(raw) => Some(DownloadState::parse(raw)?),
-        },
-        paused: opt_bool(map, "paused")?,
-        error: match opt_str(map, "error")? {
-            None => None,
-            Some(raw) => Some(InterruptReason::parse(raw)?),
-        },
-        order_by: match map.get("orderBy") {
-            None | Some(StorageValue::Null) => Vec::new(),
-            Some(value) => as_str_list(value, "orderBy")?,
-        },
-        limit,
-    })
-}
-
-impl ExtensionApiHost {
-    /// The download-history model dispatch writes into; the
-    /// shell runs transfers and prompts from the plans and
-    /// reports back through the `download_*` hooks below.
-    pub fn downloads(&self) -> &ExtensionDownloads {
-        &self.downloads
-    }
-    pub fn downloads_mut(&mut self) -> &mut ExtensionDownloads {
-        &mut self.downloads
-    }
-
-    /// Plan download event deliveries for change records:
-    /// gated per listener extension on the `downloads`
-    /// permission (incognito items only reach incognito-
-    /// allowed extensions).
-    pub fn download_change_events(
-        &self,
-        registry: &ExtensionRegistry,
-        changes: &[DownloadChange],
-    ) -> Vec<ApiEventDelivery> {
-        let mut events = Vec::new();
-        for change in changes {
-            let (event, payload, incognito) = match change {
-                DownloadChange::Created(item) => (
-                    "downloads.onCreated",
-                    download_item_value(item),
-                    item.incognito,
-                ),
-                DownloadChange::DeterminingFilename(item) => (
-                    "downloads.onDeterminingFilename",
-                    download_item_value(item),
-                    item.incognito,
-                ),
-                DownloadChange::Changed(delta) => (
-                    "downloads.onChanged",
-                    download_delta_value(delta),
-                    self.downloads
-                        .get(delta.id)
-                        .is_some_and(|item| item.incognito),
-                ),
-                DownloadChange::Erased(id) => {
-                    ("downloads.onErased", StorageValue::Num(*id as f64), false)
-                }
-            };
-            for listener in self.listeners.iter().filter(|l| l.event == event) {
-                let Some(ext) = registry.get(&listener.extension_id) else {
-                    continue;
-                };
-                if !ext.enabled || !ext.has_permission("downloads") {
-                    continue;
-                }
-                if incognito && ext.manifest.incognito.as_deref() == Some("not_allowed") {
-                    continue;
-                }
-                events.push(ApiEventDelivery {
-                    extension_id: listener.extension_id.clone(),
-                    context: listener.kind,
-                    tab_id: listener.tab_id,
-                    event: event.to_string(),
-                    payload: payload.clone(),
-                });
-            }
-        }
-        events
-    }
-
-    /// Shell hook: a browser-initiated download (link,
-    /// attachment) enters the same history; returns the
-    /// item and the event deliveries it caused.
-    pub fn download_register_shell(
-        &mut self,
-        registry: &ExtensionRegistry,
-        options: &DownloadOptions,
-        now_ms: u64,
-    ) -> Result<(DownloadItem, Vec<ApiEventDelivery>), String> {
-        self.check_clock(now_ms)?;
-        let (item, changes) = self.downloads.create(options, now_ms as i64)?;
-        let events = self.download_change_events(registry, &changes);
-        Ok((item, events))
-    }
-
-    /// Shell hook: an `onDeterminingFilename` listener
-    /// suggested a name. Gated on the suggesting extension
-    /// holding `downloads`.
-    pub fn download_suggest_filename(
-        &mut self,
-        registry: &ExtensionRegistry,
-        extension_id: &str,
-        download_id: i64,
-        filename: &str,
-        conflict_action: FilenameConflictAction,
-    ) -> Result<(), String> {
-        let ext = registry
-            .get(extension_id)
-            .ok_or_else(|| format!("no installed extension with ID {extension_id}"))?;
-        if !ext.enabled || !ext.has_permission("downloads") {
-            return Err(format!(
-                "extension {extension_id} may not suggest download filenames"
-            ));
-        }
-        self.downloads
-            .suggest_filename(download_id, extension_id, filename, conflict_action)
-    }
-
-    /// Shell hook: close filename arbitration before writing
-    /// bytes; returns the final item and event deliveries.
-    pub fn download_finalize_filename(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        server_suggested: Option<&str>,
-    ) -> Result<(DownloadItem, Vec<ApiEventDelivery>), String> {
-        let (item, changes) = self
-            .downloads
-            .finalize_filename(download_id, server_suggested)?;
-        let events = self.download_change_events(registry, &changes);
-        Ok((item, events))
-    }
-
-    /// Shell hook: resolve a save-as / conflict prompt
-    /// (`None` = user cancelled).
-    pub fn download_resolve_filename_prompt(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        chosen: Option<&str>,
-        now_ms: u64,
-    ) -> Result<(DownloadItem, Vec<ApiEventDelivery>), String> {
-        self.check_clock(now_ms)?;
-        let (item, changes) =
-            self.downloads
-                .resolve_filename_prompt(download_id, chosen, now_ms as i64)?;
-        let events = self.download_change_events(registry, &changes);
-        Ok((item, events))
-    }
-
-    /// Shell hook: resolve an accept-danger prompt.
-    pub fn download_resolve_accept_danger(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        accepted: bool,
-        now_ms: u64,
-    ) -> Result<Vec<ApiEventDelivery>, String> {
-        self.check_clock(now_ms)?;
-        let changes = self
-            .downloads
-            .resolve_accept_danger(download_id, accepted, now_ms as i64)?;
-        Ok(self.download_change_events(registry, &changes))
-    }
-
-    /// Shell hook: transfer progress.
-    pub fn download_progress(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        bytes_received: i64,
-        total_bytes: i64,
-        estimated_end_time_ms: Option<i64>,
-    ) -> Result<Vec<ApiEventDelivery>, String> {
-        let changes = self.downloads.record_progress(
-            download_id,
-            bytes_received,
-            total_bytes,
-            estimated_end_time_ms,
-        )?;
-        Ok(self.download_change_events(registry, &changes))
-    }
-
-    /// Shell hook: redirect / response metadata / danger
-    /// verdict, whichever the shell learned.
-    pub fn download_record_response(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        final_url: Option<&str>,
-        mime: Option<&str>,
-        total_bytes: Option<i64>,
-        danger: Option<DangerType>,
-    ) -> Result<Vec<ApiEventDelivery>, String> {
-        let mut changes = Vec::new();
-        if let Some(url) = final_url {
-            changes.extend(self.downloads.record_redirect(download_id, url)?);
-        }
-        if mime.is_some() || total_bytes.is_some() {
-            let current = self
-                .downloads
-                .get(download_id)
-                .ok_or_else(|| format!("no download with ID {download_id}"))?;
-            let mime = mime.unwrap_or(&current.mime).to_string();
-            let total = total_bytes.unwrap_or(current.total_bytes);
-            changes.extend(self.downloads.record_response(download_id, &mime, total)?);
-        }
-        if let Some(danger) = danger {
-            changes.extend(self.downloads.set_danger(download_id, danger)?);
-        }
-        Ok(self.download_change_events(registry, &changes))
-    }
-
-    /// Shell hook: the transfer completed.
-    pub fn download_complete(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        file_size: Option<i64>,
-        mime: Option<&str>,
-        now_ms: u64,
-    ) -> Result<Vec<ApiEventDelivery>, String> {
-        self.check_clock(now_ms)?;
-        let changes = self
-            .downloads
-            .complete(download_id, file_size, mime, now_ms as i64)?;
-        Ok(self.download_change_events(registry, &changes))
-    }
-
-    /// Shell hook: the transfer interrupted.
-    pub fn download_interrupt(
-        &mut self,
-        registry: &ExtensionRegistry,
-        download_id: i64,
-        reason: InterruptReason,
-        can_resume: bool,
-        now_ms: u64,
-    ) -> Result<Vec<ApiEventDelivery>, String> {
-        self.check_clock(now_ms)?;
-        let changes = self
-            .downloads
-            .interrupt(download_id, reason, can_resume, now_ms as i64)?;
-        Ok(self.download_change_events(registry, &changes))
-    }
-
-    fn dispatch_downloads(
-        &mut self,
-        registry: &mut ExtensionRegistry,
-        ext: &(String, u8, BTreeSet<String>),
-        call: &ApiCall,
-        now_ms: u64,
-    ) -> Result<ApiOutcome, String> {
-        let method = call.path.strip_prefix("downloads.").unwrap_or_default();
-        let now = now_ms as i64;
-        let mut outcome = ApiOutcome::ok(None);
-        match method {
-            "download" => {
-                arg_count(&call.args, 1, 1, &call.path)?;
-                let map = as_obj(&call.args[0], "downloads.download options")?;
-                check_keys(
-                    map,
-                    &[
-                        "url",
-                        "filename",
-                        "conflictAction",
-                        "saveAs",
-                        "method",
-                        "headers",
-                        "body",
-                    ],
-                    "downloads.download options",
-                )?;
-                let headers = match map.get("headers") {
-                    None | Some(StorageValue::Null) => Vec::new(),
-                    Some(value) => {
-                        let StorageValue::Arr(items) = value else {
-                            return Err("headers must be an array".into());
-                        };
-                        let mut headers = Vec::new();
-                        for item in items {
-                            let header = as_obj(item, "download header")?;
-                            check_keys(header, &["name", "value"], "download header")?;
-                            headers.push((
-                                req_str(header, "name")?.to_string(),
-                                req_str(header, "value")?.to_string(),
-                            ));
-                        }
-                        headers
-                    }
-                };
-                let installed = registry
-                    .get(&ext.0)
-                    .ok_or_else(|| format!("no installed extension with ID {}", ext.0))?;
-                let by_name = installed
-                    .resolved_name
-                    .clone()
-                    .unwrap_or_else(|| installed.manifest.name.clone());
-                let options = DownloadOptions {
-                    url: req_str(map, "url")?.to_string(),
-                    filename: opt_str(map, "filename")?.map(str::to_string),
-                    conflict_action: match opt_str(map, "conflictAction")? {
-                        None => None,
-                        Some(raw) => Some(FilenameConflictAction::parse(raw)?),
-                    },
-                    save_as: opt_bool(map, "saveAs")?.unwrap_or(false),
-                    method: opt_str(map, "method")?.map(str::to_string),
-                    headers,
-                    body: opt_str(map, "body")?.map(str::to_string),
-                    incognito: false,
-                    by_extension_id: Some(ext.0.clone()),
-                    by_extension_name: Some(by_name),
-                    referrer: None,
-                };
-                let (item, changes) = self.downloads.create(&options, now)?;
-                outcome.value = Some(StorageValue::Num(item.id as f64));
-                outcome.events = self.download_change_events(registry, &changes);
-                outcome.plan = Some(if item.pending_prompt {
-                    ApiPlan::DownloadFilenamePrompt {
-                        download_id: item.id,
-                        filename: item.filename.clone(),
-                    }
-                } else {
-                    ApiPlan::StartDownload {
-                        download_id: item.id,
-                        url: item.url.clone(),
-                        filename: item.filename.clone(),
-                        method: item.method.clone(),
-                        headers: item.request_headers.clone(),
-                        body: item.request_body.clone(),
-                        save_as: item.save_as,
-                    }
-                });
-            }
-            "search" => {
-                arg_count(&call.args, 0, 1, &call.path)?;
-                let empty = BTreeMap::new();
-                let map = match call.args.first() {
-                    None | Some(StorageValue::Null) => &empty,
-                    Some(value) => as_obj(value, "downloads.search query")?,
-                };
-                let query = parse_download_query(map)?;
-                let found = self.downloads.search(&query)?;
-                outcome.value = Some(arr(found.iter().map(download_item_value).collect()));
-            }
-            "pause" | "resume" | "cancel" => {
-                let id = download_id_arg(&call.args, &call.path)?;
-                let changes = match method {
-                    "pause" => self.downloads.pause(id)?,
-                    "resume" => self.downloads.resume(id)?,
-                    _ => self.downloads.cancel(id, now)?,
-                };
-                outcome.events = self.download_change_events(registry, &changes);
-                outcome.plan = Some(match method {
-                    "pause" => ApiPlan::PauseDownload { download_id: id },
-                    "resume" => ApiPlan::ResumeDownload { download_id: id },
-                    _ => ApiPlan::CancelDownload { download_id: id },
-                });
-            }
-            "erase" => {
-                arg_count(&call.args, 1, 1, &call.path)?;
-                let map = as_obj(&call.args[0], "downloads.erase query")?;
-                let query = parse_download_query(map)?;
-                let (erased, changes) = self.downloads.erase(&query)?;
-                outcome.value = Some(arr(erased
-                    .iter()
-                    .map(|id| StorageValue::Num(*id as f64))
-                    .collect()));
-                outcome.events = self.download_change_events(registry, &changes);
-            }
-            "removeFile" => {
-                let id = download_id_arg(&call.args, &call.path)?;
-                let (item, changes) = self.downloads.remove_file(id)?;
-                outcome.events = self.download_change_events(registry, &changes);
-                outcome.plan = Some(ApiPlan::RemoveDownloadFile {
-                    download_id: id,
-                    filename: item.filename,
-                });
-            }
-            "open" => {
-                let id = download_id_arg(&call.args, &call.path)?;
-                let item = self.downloads.check_open(id)?;
-                outcome.plan = Some(ApiPlan::OpenDownload {
-                    download_id: id,
-                    filename: item.filename,
-                });
-            }
-            "show" => {
-                let id = download_id_arg(&call.args, &call.path)?;
-                let item = self.downloads.check_show(id)?;
-                outcome.plan = Some(ApiPlan::ShowDownload {
-                    download_id: id,
-                    filename: item.filename,
-                });
-            }
-            "showDefaultFolder" => {
-                arg_count(&call.args, 0, 0, &call.path)?;
-                outcome.plan = Some(ApiPlan::ShowDefaultDownloadFolder);
-            }
-            "acceptDanger" => {
-                let id = download_id_arg(&call.args, &call.path)?;
-                let item = self.downloads.check_accept_danger(id)?;
-                outcome.plan = Some(ApiPlan::AcceptDownloadDanger {
-                    download_id: id,
-                    filename: item.filename,
-                    danger: item.danger.label().to_string(),
-                });
-            }
-            "setShelfEnabled" => {
-                arg_count(&call.args, 1, 1, &call.path)?;
-                let StorageValue::Bool(enabled) = call.args[0] else {
-                    return Err("downloads.setShelfEnabled takes a boolean".into());
-                };
-                self.downloads.set_shelf_enabled(&ext.0, enabled);
-                outcome.plan = Some(ApiPlan::SetDownloadShelf {
-                    extension_id: ext.0.clone(),
-                    enabled,
-                });
-            }
-            "getFileIcon" => {
-                arg_count(&call.args, 1, 2, &call.path)?;
-                let id = download_id_arg(&call.args[..1], &call.path)?;
-                let item = self.downloads.check_show(id)?;
-                let mut size = 32i64;
-                if let Some(value) = call.args.get(1) {
-                    let map = as_obj(value, "downloads.getFileIcon options")?;
-                    check_keys(map, &["size"], "downloads.getFileIcon options")?;
-                    if let Some(requested) = opt_i64(map, "size")? {
-                        if requested != 16 && requested != 32 {
-                            return Err("getFileIcon size must be 16 or 32".into());
-                        }
-                        size = requested;
-                    }
-                }
-                outcome.plan = Some(ApiPlan::DownloadFileIcon {
-                    download_id: id,
-                    filename: item.filename,
-                    size,
-                });
-            }
-            _ => return Err(format!("no such API: {}", call.path)),
-        }
-        Ok(outcome)
-    }
-}
-
-// ---------------------------------------------------------------- persistence
-
-impl ExtensionApiHost {
-    /// Serialize alarms, global action state, menus and
-    /// download history. Listeners,
-    /// ports, pending messages/requests, per-tab action
-    /// state, and lastError are session-only by design.
-    /// Length-prefixed fields; [`Self::from_state`]
-    /// re-validates everything, so a tampered file cannot
-    /// smuggle in state dispatch would refuse.
-    pub fn save_state(&self) -> String {
-        let mut out = String::from("CRABBY-EXTENSION-API 3\n");
-        let field = |out: &mut String, value: &str| {
-            out.push_str(&value.len().to_string());
-            out.push('\n');
-            out.push_str(value);
-            out.push('\n');
-        };
-        field(&mut out, &self.ui_locale);
-        field(&mut out, &self.alarms.len().to_string());
-        for ((extension_id, _), alarm) in &self.alarms {
-            field(&mut out, extension_id);
-            field(&mut out, &alarm.name);
-            field(&mut out, &alarm.scheduled_ms.to_string());
-            field(
-                &mut out,
-                &alarm.period_ms.map(|p| p.to_string()).unwrap_or_default(),
-            );
-        }
-        field(&mut out, &self.action.len().to_string());
-        for (extension_id, state) in &self.action {
-            field(&mut out, extension_id);
-            field(&mut out, &state.badge_text);
-            field(
-                &mut out,
-                &state
-                    .badge_color
-                    .map(|c| format!("{},{},{},{}", c[0], c[1], c[2], c[3]))
-                    .unwrap_or_default(),
-            );
-            field(&mut out, state.title.as_deref().unwrap_or_default());
-            field(&mut out, state.popup.as_deref().unwrap_or_default());
-            field(&mut out, if state.enabled { "1" } else { "0" });
-        }
-        field(&mut out, &self.menus.save_state());
-        field(&mut out, &self.downloads.save_state());
-        out
     }
 }
 fn req_str<'a>(map: &'a BTreeMap<String, StorageValue>, key: &str) -> Result<&'a str, String> {
@@ -6484,100 +5850,6 @@ fn parse_partition_filter(map: &BTreeMap<String, StorageValue>) -> Result<Partit
             let ancestor = opt_bool(key, "hasCrossSiteAncestor")?;
             if top.is_none() && ancestor.is_none() {
                 Ok(PartitionFilter::Unpartitioned)
-    pub fn from_state(state: &str) -> Result<ExtensionApiHost, String> {
-        if state.len() > MAX_API_STATE_BYTES {
-            return Err(format!(
-                "extension API state exceeds {MAX_API_STATE_BYTES} bytes"
-            ));
-        }
-        let mut reader = StateReader { rest: state };
-        let header = reader.line()?;
-        if !matches!(
-            header,
-            "CRABBY-EXTENSION-API 1" | "CRABBY-EXTENSION-API 2" | "CRABBY-EXTENSION-API 3"
-        ) {
-            return Err(format!("unknown extension API state header \"{header}\""));
-        }
-        let version2 = header != "CRABBY-EXTENSION-API 1";
-        let version3 = header == "CRABBY-EXTENSION-API 3";
-        let ui_locale = reader.field()?;
-        if ui_locale.is_empty() || ui_locale.len() > 64 {
-            return Err("invalid UI locale in extension API state".into());
-        }
-        let mut host = ExtensionApiHost::new(&ui_locale);
-        let alarm_count: usize = reader
-            .field()?
-            .parse()
-            .map_err(|_| "invalid alarm count in extension API state".to_string())?;
-        if alarm_count > MAX_ALARMS_PER_EXTENSION * 256 {
-            return Err("alarm count past cap in extension API state".into());
-        }
-        for _ in 0..alarm_count {
-            let extension_id = reader.field()?;
-            if !is_valid_extension_id(&extension_id) {
-                return Err(format!(
-                    "invalid extension ID \"{extension_id}\" in extension API state"
-                ));
-            }
-            let name = reader.field()?;
-            if name.len() > 256 {
-                return Err("alarm name past cap in extension API state".into());
-            }
-            let scheduled_ms: u64 = reader
-                .field()?
-                .parse()
-                .map_err(|_| "invalid alarm time in extension API state".to_string())?;
-            let period_raw = reader.field()?;
-            let period_ms = if period_raw.is_empty() {
-                None
-            } else {
-                let period: u64 = period_raw
-                    .parse()
-                    .map_err(|_| "invalid alarm period in extension API state".to_string())?;
-                if period < MIN_ALARM_PERIOD_MS {
-                    return Err("alarm period below floor in extension API state".into());
-                }
-                Some(period)
-            };
-            if host.alarm_count(&extension_id) >= MAX_ALARMS_PER_EXTENSION {
-                return Err("too many alarms for one extension in state".into());
-            }
-            if host
-                .alarms
-                .insert(
-                    (extension_id, name.clone()),
-                    Alarm {
-                        name,
-                        scheduled_ms,
-                        period_ms,
-                    },
-                )
-                .is_some()
-            {
-                return Err("duplicate alarm in extension API state".into());
-            }
-        }
-        let action_count: usize = reader
-            .field()?
-            .parse()
-            .map_err(|_| "invalid action count in extension API state".to_string())?;
-        if action_count > 256 {
-            return Err("action count past cap in extension API state".into());
-        }
-        for _ in 0..action_count {
-            let extension_id = reader.field()?;
-            if !is_valid_extension_id(&extension_id) {
-                return Err(format!(
-                    "invalid extension ID \"{extension_id}\" in extension API state"
-                ));
-            }
-            let badge_text = reader.field()?;
-            if badge_text.chars().count() > MAX_BADGE_TEXT_CHARS {
-                return Err("badge text past cap in extension API state".into());
-            }
-            let color_raw = reader.field()?;
-            let badge_color = if color_raw.is_empty() {
-                None
             } else {
                 Ok(PartitionFilter::Key {
                     top_level_site: top,
@@ -6585,18 +5857,6 @@ fn parse_partition_filter(map: &BTreeMap<String, StorageValue>) -> Result<Partit
                 })
             }
         }
-        if version2 {
-            let menus_state = reader.field()?;
-            host.menus = ExtensionMenus::from_state(&menus_state)?;
-        }
-        if version3 {
-            let downloads_state = reader.field()?;
-            host.downloads = ExtensionDownloads::from_state(&downloads_state)?;
-        }
-        if !reader.rest.is_empty() {
-            return Err("trailing data in extension API state".into());
-        }
-        Ok(host)
     }
 }
 
@@ -7410,6 +6670,601 @@ impl ExtensionApiHost {
     }
 }
 
+// ---------------------------------------------------------------- downloads dispatch
+
+fn download_item_value(item: &DownloadItem) -> StorageValue {
+    let mut pairs = vec![
+        ("id", StorageValue::Num(item.id as f64)),
+        ("url", s(&item.url)),
+        ("finalUrl", s(&item.final_url)),
+        ("referrer", s(&item.referrer)),
+        ("filename", s(&item.filename)),
+        ("incognito", StorageValue::Bool(item.incognito)),
+        ("danger", s(item.danger.label())),
+        ("mime", s(&item.mime)),
+        ("startTime", s(&iso8601_ms(item.start_time_ms))),
+        ("state", s(item.state.label())),
+        ("paused", StorageValue::Bool(item.paused)),
+        ("canResume", StorageValue::Bool(item.can_resume)),
+        (
+            "bytesReceived",
+            StorageValue::Num(item.bytes_received as f64),
+        ),
+        ("totalBytes", StorageValue::Num(item.total_bytes as f64)),
+        ("fileSize", StorageValue::Num(item.file_size as f64)),
+        ("exists", StorageValue::Bool(item.exists)),
+    ];
+    if let Some(end) = item.end_time_ms {
+        pairs.push(("endTime", s(&iso8601_ms(end))));
+    }
+    if let Some(estimated) = item.estimated_end_time_ms {
+        pairs.push(("estimatedEndTime", s(&iso8601_ms(estimated))));
+    }
+    if let Some(error) = item.error {
+        pairs.push(("error", s(error.label())));
+    }
+    if let Some(id) = &item.by_extension_id {
+        pairs.push(("byExtensionId", s(id)));
+    }
+    if let Some(name) = &item.by_extension_name {
+        pairs.push(("byExtensionName", s(name)));
+    }
+    obj(pairs)
+}
+
+fn delta_value(value: &DeltaValue) -> StorageValue {
+    match value {
+        DeltaValue::Str(text) => s(text),
+        DeltaValue::Num(number) => StorageValue::Num(*number),
+        DeltaValue::Bool(flag) => StorageValue::Bool(*flag),
+        DeltaValue::Null => StorageValue::Null,
+    }
+}
+
+fn download_delta_value(delta: &DownloadDelta) -> StorageValue {
+    let mut pairs = vec![("id", StorageValue::Num(delta.id as f64))];
+    for (name, previous, current) in &delta.fields {
+        pairs.push((
+            name.as_str(),
+            obj(vec![
+                ("previous", delta_value(previous)),
+                ("current", delta_value(current)),
+            ]),
+        ));
+    }
+    obj(pairs)
+}
+
+fn download_id_arg(args: &[StorageValue], path: &str) -> Result<i64, String> {
+    arg_count(args, 1, 1, path)?;
+    let number = as_num(&args[0], "downloadId")?;
+    if number.fract() != 0.0 || number < 1.0 || number > i64::MAX as f64 {
+        return Err("downloadId must be a positive integer".into());
+    }
+    Ok(number as i64)
+}
+
+fn opt_i64(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64>, String> {
+    match map.get(key) {
+        None | Some(StorageValue::Null) => Ok(None),
+        Some(value) => {
+            let number = as_num(value, key)?;
+            if number.fract() != 0.0 || number.abs() > 9.0e15 {
+                return Err(format!("{key} must be an integer"));
+            }
+            Ok(Some(number as i64))
+        }
+    }
+}
+
+fn opt_download_time_ms(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64>, String> {
+    match opt_str(map, key)? {
+        None => Ok(None),
+        Some(raw) => Ok(Some(parse_iso8601_ms(raw)?)),
+    }
+}
+
+fn parse_download_query(map: &BTreeMap<String, StorageValue>) -> Result<DownloadQuery, String> {
+    check_keys(
+        map,
+        &[
+            "id",
+            "query",
+            "startedBefore",
+            "startedAfter",
+            "endedBefore",
+            "endedAfter",
+            "totalBytesGreater",
+            "totalBytesLess",
+            "filenameRegex",
+            "urlRegex",
+            "mime",
+            "fileSize",
+            "exists",
+            "danger",
+            "state",
+            "paused",
+            "error",
+            "orderBy",
+            "limit",
+        ],
+        "downloads query",
+    )?;
+    let limit = match opt_i64(map, "limit")? {
+        None => None,
+        Some(value) if value >= 0 => Some(value as usize),
+        Some(_) => return Err("limit must not be negative".into()),
+    };
+    Ok(DownloadQuery {
+        id: opt_i64(map, "id")?,
+        query: match map.get("query") {
+            None | Some(StorageValue::Null) => None,
+            Some(value) => Some(as_str_list(value, "query")?),
+        },
+        started_before_ms: opt_download_time_ms(map, "startedBefore")?,
+        started_after_ms: opt_download_time_ms(map, "startedAfter")?,
+        ended_before_ms: opt_download_time_ms(map, "endedBefore")?,
+        ended_after_ms: opt_download_time_ms(map, "endedAfter")?,
+        total_bytes_greater: opt_i64(map, "totalBytesGreater")?,
+        total_bytes_less: opt_i64(map, "totalBytesLess")?,
+        filename_regex: opt_str(map, "filenameRegex")?.map(str::to_string),
+        url_regex: opt_str(map, "urlRegex")?.map(str::to_string),
+        mime: opt_str(map, "mime")?.map(|raw| raw.to_ascii_lowercase()),
+        file_size: opt_i64(map, "fileSize")?,
+        exists: opt_bool(map, "exists")?,
+        danger: match opt_str(map, "danger")? {
+            None => None,
+            Some(raw) => Some(DangerType::parse(raw)?),
+        },
+        state: match opt_str(map, "state")? {
+            None => None,
+            Some(raw) => Some(DownloadState::parse(raw)?),
+        },
+        paused: opt_bool(map, "paused")?,
+        error: match opt_str(map, "error")? {
+            None => None,
+            Some(raw) => Some(InterruptReason::parse(raw)?),
+        },
+        order_by: match map.get("orderBy") {
+            None | Some(StorageValue::Null) => Vec::new(),
+            Some(value) => as_str_list(value, "orderBy")?,
+        },
+        limit,
+    })
+}
+
+impl ExtensionApiHost {
+    /// The download-history model dispatch writes into; the
+    /// shell runs transfers and prompts from the plans and
+    /// reports back through the `download_*` hooks below.
+    pub fn downloads(&self) -> &ExtensionDownloads {
+        &self.downloads
+    }
+    pub fn downloads_mut(&mut self) -> &mut ExtensionDownloads {
+        &mut self.downloads
+    }
+
+    /// Plan download event deliveries for change records:
+    /// gated per listener extension on the `downloads`
+    /// permission (incognito items only reach incognito-
+    /// allowed extensions).
+    pub fn download_change_events(
+        &self,
+        registry: &ExtensionRegistry,
+        changes: &[DownloadChange],
+    ) -> Vec<ApiEventDelivery> {
+        let mut events = Vec::new();
+        for change in changes {
+            let (event, payload, incognito) = match change {
+                DownloadChange::Created(item) => (
+                    "downloads.onCreated",
+                    download_item_value(item),
+                    item.incognito,
+                ),
+                DownloadChange::DeterminingFilename(item) => (
+                    "downloads.onDeterminingFilename",
+                    download_item_value(item),
+                    item.incognito,
+                ),
+                DownloadChange::Changed(delta) => (
+                    "downloads.onChanged",
+                    download_delta_value(delta),
+                    self.downloads
+                        .get(delta.id)
+                        .is_some_and(|item| item.incognito),
+                ),
+                DownloadChange::Erased(id) => {
+                    ("downloads.onErased", StorageValue::Num(*id as f64), false)
+                }
+            };
+            for listener in self.listeners.iter().filter(|l| l.event == event) {
+                let Some(ext) = registry.get(&listener.extension_id) else {
+                    continue;
+                };
+                if !ext.enabled || !ext.has_permission("downloads") {
+                    continue;
+                }
+                if incognito && ext.manifest.incognito.as_deref() == Some("not_allowed") {
+                    continue;
+                }
+                events.push(ApiEventDelivery {
+                    extension_id: listener.extension_id.clone(),
+                    context: listener.kind,
+                    tab_id: listener.tab_id,
+                    event: event.to_string(),
+                    payload: payload.clone(),
+                });
+            }
+        }
+        events
+    }
+
+    /// Shell hook: a browser-initiated download (link,
+    /// attachment) enters the same history; returns the
+    /// item and the event deliveries it caused.
+    pub fn download_register_shell(
+        &mut self,
+        registry: &ExtensionRegistry,
+        options: &DownloadOptions,
+        now_ms: u64,
+    ) -> Result<(DownloadItem, Vec<ApiEventDelivery>), String> {
+        self.check_clock(now_ms)?;
+        let (item, changes) = self.downloads.create(options, now_ms as i64)?;
+        let events = self.download_change_events(registry, &changes);
+        Ok((item, events))
+    }
+
+    /// Shell hook: an `onDeterminingFilename` listener
+    /// suggested a name. Gated on the suggesting extension
+    /// holding `downloads`.
+    pub fn download_suggest_filename(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+        download_id: i64,
+        filename: &str,
+        conflict_action: FilenameConflictAction,
+    ) -> Result<(), String> {
+        let ext = registry
+            .get(extension_id)
+            .ok_or_else(|| format!("no installed extension with ID {extension_id}"))?;
+        if !ext.enabled || !ext.has_permission("downloads") {
+            return Err(format!(
+                "extension {extension_id} may not suggest download filenames"
+            ));
+        }
+        self.downloads
+            .suggest_filename(download_id, extension_id, filename, conflict_action)
+    }
+
+    /// Shell hook: close filename arbitration before writing
+    /// bytes; returns the final item and event deliveries.
+    pub fn download_finalize_filename(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        server_suggested: Option<&str>,
+    ) -> Result<(DownloadItem, Vec<ApiEventDelivery>), String> {
+        let (item, changes) = self
+            .downloads
+            .finalize_filename(download_id, server_suggested)?;
+        let events = self.download_change_events(registry, &changes);
+        Ok((item, events))
+    }
+
+    /// Shell hook: resolve a save-as / conflict prompt
+    /// (`None` = user cancelled).
+    pub fn download_resolve_filename_prompt(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        chosen: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(DownloadItem, Vec<ApiEventDelivery>), String> {
+        self.check_clock(now_ms)?;
+        let (item, changes) =
+            self.downloads
+                .resolve_filename_prompt(download_id, chosen, now_ms as i64)?;
+        let events = self.download_change_events(registry, &changes);
+        Ok((item, events))
+    }
+
+    /// Shell hook: resolve an accept-danger prompt.
+    pub fn download_resolve_accept_danger(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        accepted: bool,
+        now_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        self.check_clock(now_ms)?;
+        let changes = self
+            .downloads
+            .resolve_accept_danger(download_id, accepted, now_ms as i64)?;
+        Ok(self.download_change_events(registry, &changes))
+    }
+
+    /// Shell hook: transfer progress.
+    pub fn download_progress(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        bytes_received: i64,
+        total_bytes: i64,
+        estimated_end_time_ms: Option<i64>,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let changes = self.downloads.record_progress(
+            download_id,
+            bytes_received,
+            total_bytes,
+            estimated_end_time_ms,
+        )?;
+        Ok(self.download_change_events(registry, &changes))
+    }
+
+    /// Shell hook: redirect / response metadata / danger
+    /// verdict, whichever the shell learned.
+    pub fn download_record_response(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        final_url: Option<&str>,
+        mime: Option<&str>,
+        total_bytes: Option<i64>,
+        danger: Option<DangerType>,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let mut changes = Vec::new();
+        if let Some(url) = final_url {
+            changes.extend(self.downloads.record_redirect(download_id, url)?);
+        }
+        if mime.is_some() || total_bytes.is_some() {
+            let current = self
+                .downloads
+                .get(download_id)
+                .ok_or_else(|| format!("no download with ID {download_id}"))?;
+            let mime = mime.unwrap_or(&current.mime).to_string();
+            let total = total_bytes.unwrap_or(current.total_bytes);
+            changes.extend(self.downloads.record_response(download_id, &mime, total)?);
+        }
+        if let Some(danger) = danger {
+            changes.extend(self.downloads.set_danger(download_id, danger)?);
+        }
+        Ok(self.download_change_events(registry, &changes))
+    }
+
+    /// Shell hook: the transfer completed.
+    pub fn download_complete(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        file_size: Option<i64>,
+        mime: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        self.check_clock(now_ms)?;
+        let changes = self
+            .downloads
+            .complete(download_id, file_size, mime, now_ms as i64)?;
+        Ok(self.download_change_events(registry, &changes))
+    }
+
+    /// Shell hook: the transfer interrupted.
+    pub fn download_interrupt(
+        &mut self,
+        registry: &ExtensionRegistry,
+        download_id: i64,
+        reason: InterruptReason,
+        can_resume: bool,
+        now_ms: u64,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        self.check_clock(now_ms)?;
+        let changes = self
+            .downloads
+            .interrupt(download_id, reason, can_resume, now_ms as i64)?;
+        Ok(self.download_change_events(registry, &changes))
+    }
+
+    fn dispatch_downloads(
+        &mut self,
+        registry: &mut ExtensionRegistry,
+        ext: &(String, u8, BTreeSet<String>),
+        call: &ApiCall,
+        now_ms: u64,
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("downloads.").unwrap_or_default();
+        let now = now_ms as i64;
+        let mut outcome = ApiOutcome::ok(None);
+        match method {
+            "download" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "downloads.download options")?;
+                check_keys(
+                    map,
+                    &[
+                        "url",
+                        "filename",
+                        "conflictAction",
+                        "saveAs",
+                        "method",
+                        "headers",
+                        "body",
+                    ],
+                    "downloads.download options",
+                )?;
+                let headers = match map.get("headers") {
+                    None | Some(StorageValue::Null) => Vec::new(),
+                    Some(value) => {
+                        let StorageValue::Arr(items) = value else {
+                            return Err("headers must be an array".into());
+                        };
+                        let mut headers = Vec::new();
+                        for item in items {
+                            let header = as_obj(item, "download header")?;
+                            check_keys(header, &["name", "value"], "download header")?;
+                            headers.push((
+                                req_str(header, "name")?.to_string(),
+                                req_str(header, "value")?.to_string(),
+                            ));
+                        }
+                        headers
+                    }
+                };
+                let installed = registry
+                    .get(&ext.0)
+                    .ok_or_else(|| format!("no installed extension with ID {}", ext.0))?;
+                let by_name = installed
+                    .resolved_name
+                    .clone()
+                    .unwrap_or_else(|| installed.manifest.name.clone());
+                let options = DownloadOptions {
+                    url: req_str(map, "url")?.to_string(),
+                    filename: opt_str(map, "filename")?.map(str::to_string),
+                    conflict_action: match opt_str(map, "conflictAction")? {
+                        None => None,
+                        Some(raw) => Some(FilenameConflictAction::parse(raw)?),
+                    },
+                    save_as: opt_bool(map, "saveAs")?.unwrap_or(false),
+                    method: opt_str(map, "method")?.map(str::to_string),
+                    headers,
+                    body: opt_str(map, "body")?.map(str::to_string),
+                    incognito: false,
+                    by_extension_id: Some(ext.0.clone()),
+                    by_extension_name: Some(by_name),
+                    referrer: None,
+                };
+                let (item, changes) = self.downloads.create(&options, now)?;
+                outcome.value = Some(StorageValue::Num(item.id as f64));
+                outcome.events = self.download_change_events(registry, &changes);
+                outcome.plan = Some(if item.pending_prompt {
+                    ApiPlan::DownloadFilenamePrompt {
+                        download_id: item.id,
+                        filename: item.filename.clone(),
+                    }
+                } else {
+                    ApiPlan::StartDownload {
+                        download_id: item.id,
+                        url: item.url.clone(),
+                        filename: item.filename.clone(),
+                        method: item.method.clone(),
+                        headers: item.request_headers.clone(),
+                        body: item.request_body.clone(),
+                        save_as: item.save_as,
+                    }
+                });
+            }
+            "search" => {
+                arg_count(&call.args, 0, 1, &call.path)?;
+                let empty = BTreeMap::new();
+                let map = match call.args.first() {
+                    None | Some(StorageValue::Null) => &empty,
+                    Some(value) => as_obj(value, "downloads.search query")?,
+                };
+                let query = parse_download_query(map)?;
+                let found = self.downloads.search(&query)?;
+                outcome.value = Some(arr(found.iter().map(download_item_value).collect()));
+            }
+            "pause" | "resume" | "cancel" => {
+                let id = download_id_arg(&call.args, &call.path)?;
+                let changes = match method {
+                    "pause" => self.downloads.pause(id)?,
+                    "resume" => self.downloads.resume(id)?,
+                    _ => self.downloads.cancel(id, now)?,
+                };
+                outcome.events = self.download_change_events(registry, &changes);
+                outcome.plan = Some(match method {
+                    "pause" => ApiPlan::PauseDownload { download_id: id },
+                    "resume" => ApiPlan::ResumeDownload { download_id: id },
+                    _ => ApiPlan::CancelDownload { download_id: id },
+                });
+            }
+            "erase" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let map = as_obj(&call.args[0], "downloads.erase query")?;
+                let query = parse_download_query(map)?;
+                let (erased, changes) = self.downloads.erase(&query)?;
+                outcome.value = Some(arr(erased
+                    .iter()
+                    .map(|id| StorageValue::Num(*id as f64))
+                    .collect()));
+                outcome.events = self.download_change_events(registry, &changes);
+            }
+            "removeFile" => {
+                let id = download_id_arg(&call.args, &call.path)?;
+                let (item, changes) = self.downloads.remove_file(id)?;
+                outcome.events = self.download_change_events(registry, &changes);
+                outcome.plan = Some(ApiPlan::RemoveDownloadFile {
+                    download_id: id,
+                    filename: item.filename,
+                });
+            }
+            "open" => {
+                let id = download_id_arg(&call.args, &call.path)?;
+                let item = self.downloads.check_open(id)?;
+                outcome.plan = Some(ApiPlan::OpenDownload {
+                    download_id: id,
+                    filename: item.filename,
+                });
+            }
+            "show" => {
+                let id = download_id_arg(&call.args, &call.path)?;
+                let item = self.downloads.check_show(id)?;
+                outcome.plan = Some(ApiPlan::ShowDownload {
+                    download_id: id,
+                    filename: item.filename,
+                });
+            }
+            "showDefaultFolder" => {
+                arg_count(&call.args, 0, 0, &call.path)?;
+                outcome.plan = Some(ApiPlan::ShowDefaultDownloadFolder);
+            }
+            "acceptDanger" => {
+                let id = download_id_arg(&call.args, &call.path)?;
+                let item = self.downloads.check_accept_danger(id)?;
+                outcome.plan = Some(ApiPlan::AcceptDownloadDanger {
+                    download_id: id,
+                    filename: item.filename,
+                    danger: item.danger.label().to_string(),
+                });
+            }
+            "setShelfEnabled" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let StorageValue::Bool(enabled) = call.args[0] else {
+                    return Err("downloads.setShelfEnabled takes a boolean".into());
+                };
+                self.downloads.set_shelf_enabled(&ext.0, enabled);
+                outcome.plan = Some(ApiPlan::SetDownloadShelf {
+                    extension_id: ext.0.clone(),
+                    enabled,
+                });
+            }
+            "getFileIcon" => {
+                arg_count(&call.args, 1, 2, &call.path)?;
+                let id = download_id_arg(&call.args[..1], &call.path)?;
+                let item = self.downloads.check_show(id)?;
+                let mut size = 32i64;
+                if let Some(value) = call.args.get(1) {
+                    let map = as_obj(value, "downloads.getFileIcon options")?;
+                    check_keys(map, &["size"], "downloads.getFileIcon options")?;
+                    if let Some(requested) = opt_i64(map, "size")? {
+                        if requested != 16 && requested != 32 {
+                            return Err("getFileIcon size must be 16 or 32".into());
+                        }
+                        size = requested;
+                    }
+                }
+                outcome.plan = Some(ApiPlan::DownloadFileIcon {
+                    download_id: id,
+                    filename: item.filename,
+                    size,
+                });
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        Ok(outcome)
+    }
+}
+
+
 // ---------------------------------------------------------------- notifications dispatch
 
 fn notification_options(
@@ -7572,6 +7427,28 @@ fn notification_value(n: &ExtNotification) -> StorageValue {
     }
     if let Some(progress) = n.progress {
         pairs.push(("progress", StorageValue::Num(f64::from(progress))));
+    }
+    obj(pairs)
+}
+
+fn notification_event_payload(event: &NotificationEvent) -> StorageValue {
+    match event {
+        NotificationEvent::Closed { id, by_user } => obj(vec![
+            ("notificationId", s(id)),
+            ("byUser", StorageValue::Bool(*by_user)),
+        ]),
+        NotificationEvent::Clicked { id } => obj(vec![("notificationId", s(id))]),
+        NotificationEvent::ButtonClicked { id, button_index } => obj(vec![
+            ("notificationId", s(id)),
+            ("buttonIndex", StorageValue::Num(*button_index as f64)),
+        ]),
+        NotificationEvent::PermissionLevelChanged { level } => {
+            obj(vec![("level", s(level.label()))])
+        }
+        NotificationEvent::ShowSettings => obj(vec![]),
+    }
+}
+
 // ---------------------------------------------------------------- webNavigation dispatch
 
 /// Parse one Chrome `events.UrlFilter` object. Unknown keys,
@@ -7685,21 +7562,6 @@ fn nav_frame_value(frame: &NavFrame) -> StorageValue {
     obj(pairs)
 }
 
-fn notification_event_payload(event: &NotificationEvent) -> StorageValue {
-    match event {
-        NotificationEvent::Closed { id, by_user } => obj(vec![
-            ("notificationId", s(id)),
-            ("byUser", StorageValue::Bool(*by_user)),
-        ]),
-        NotificationEvent::Clicked { id } => obj(vec![("notificationId", s(id))]),
-        NotificationEvent::ButtonClicked { id, button_index } => obj(vec![
-            ("notificationId", s(id)),
-            ("buttonIndex", StorageValue::Num(*button_index as f64)),
-        ]),
-        NotificationEvent::PermissionLevelChanged { level } => {
-            obj(vec![("level", s(level.label()))])
-        }
-        NotificationEvent::ShowSettings => obj(vec![]),
 fn nav_event_payload(event: &NavEvent) -> StorageValue {
     fn base(
         tab_id: i64,
@@ -7947,6 +7809,10 @@ impl ExtensionApiHost {
                 event.event_name(),
                 notification_event_payload(event),
             ));
+        }
+        out
+    }
+
     /// The frame-tree store this host owns; the shell feeds
     /// real navigations through the `web_navigation_*`
     /// methods below. That adoption is not wired yet.
@@ -8065,7 +7931,6 @@ impl ExtensionApiHost {
         self.notification_deliveries(registry, extension_id, &events)
     }
 
-    fn dispatch_notifications(
     /// Shell feed: navigation about to happen in a frame.
     pub fn web_navigation_before_navigate(
         &mut self,
@@ -8226,7 +8091,7 @@ impl ExtensionApiHost {
         self.web_navigation.tab_closed(tab_id)
     }
 
-    fn dispatch_web_navigation(
+    fn dispatch_notifications(
         &mut self,
         registry: &ExtensionRegistry,
         ext: &(String, u8, BTreeSet<String>),
@@ -8289,6 +8154,17 @@ impl ExtensionApiHost {
             "getPermissionLevel" => {
                 arg_count(&call.args, 0, 0, &call.path)?;
                 outcome.value = Some(s(self.notifications.permission_level(&ext.0).label()));
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        Ok(outcome)
+    }
+
+    fn dispatch_web_navigation(
+        &mut self,
+        registry: &ExtensionRegistry,
+        ext: &(String, u8, BTreeSet<String>),
+        call: &ApiCall,
     ) -> Result<ApiOutcome, String> {
         let method = call.path.strip_prefix("webNavigation.").unwrap_or_default();
         let incognito_allowed = registry.get(&ext.0).is_some_and(|installed| {
@@ -8364,7 +8240,7 @@ impl ExtensionApiHost {
     /// re-validates everything, so a tampered file cannot
     /// smuggle in state dispatch would refuse.
     pub fn save_state(&self) -> String {
-        let mut out = String::from("CRABBY-EXTENSION-API 4\n");
+        let mut out = String::from("CRABBY-EXTENSION-API 5\n");
         let field = |out: &mut String, value: &str| {
             out.push_str(&value.len().to_string());
             out.push('\n');
@@ -8400,6 +8276,7 @@ impl ExtensionApiHost {
         field(&mut out, &self.menus.save_state());
         field(&mut out, &self.bookmarks.save_state());
         field(&mut out, &self.notifications.save_state());
+        field(&mut out, &self.downloads.save_state());
         out
     }
 
@@ -8415,17 +8292,20 @@ impl ExtensionApiHost {
             && header != "CRABBY-EXTENSION-API 2"
             && header != "CRABBY-EXTENSION-API 3"
             && header != "CRABBY-EXTENSION-API 4"
+            && header != "CRABBY-EXTENSION-API 5"
         {
             return Err(format!("unknown extension API state header \"{header}\""));
         }
         // v1: alarms + action. v2: + menus/commands.
         // v3: + the profile bookmark tree.
         // v4: + extension notifications.
+        // v5: + download history.
         let version = match header {
             "CRABBY-EXTENSION-API 1" => 1,
             "CRABBY-EXTENSION-API 2" => 2,
             "CRABBY-EXTENSION-API 3" => 3,
-            _ => 4,
+            "CRABBY-EXTENSION-API 4" => 4,
+            _ => 5,
         };
         let ui_locale = reader.field()?;
         if ui_locale.is_empty() || ui_locale.len() > 64 {
@@ -8565,6 +8445,10 @@ impl ExtensionApiHost {
         if version >= 4 {
             let notifications_state = reader.field()?;
             host.notifications = ExtensionNotifications::from_state(&notifications_state)?;
+        }
+        if version >= 5 {
+            let downloads_state = reader.field()?;
+            host.downloads = ExtensionDownloads::from_state(&downloads_state)?;
         }
         if !reader.rest.is_empty() {
             return Err("trailing data in extension API state".into());
@@ -10037,7 +9921,7 @@ mod tests {
         )
         .is_ok());
         let state = host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 4"));
+        assert!(state.starts_with("CRABBY-EXTENSION-API 5"));
         let loaded = ExtensionApiHost::from_state(&state).unwrap();
         assert!(loaded.menus().menus.get(&id, "keep").is_some());
         assert_eq!(
@@ -10212,7 +10096,7 @@ mod tests {
             vec![v(r#"{"title":"Kept","url":"https://kept.example/"}"#)],
         );
         let state = host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 4"));
+        assert!(state.starts_with("CRABBY-EXTENSION-API 5"));
         let loaded = ExtensionApiHost::from_state(&state).unwrap();
         assert_eq!(loaded.bookmarks().len(), host.bookmarks().len());
         assert!(
@@ -10672,6 +10556,9 @@ mod tests {
             .is_ok());
         fx.host.forget_extension(&nid);
         assert_eq!(fx.host.notifications().count_for(&nid), 0);
+    }
+
+    #[test]
     fn web_navigation_dispatch_model_and_hostile_cases() {
         let mut fx = fixture();
         let id = install(
@@ -10763,71 +10650,6 @@ mod tests {
             &bg,
             "webNavigation.getFrame",
             vec![v(r#"{"tabId":7,"frameId":99}"#)],
-        assert!(outcome.is_ok(), "{:?}", outcome.error);
-        assert_eq!(outcome.value, Some(s("root")));
-        // Duplicate, MV3 onclick, unknown key, unknown context.
-        assert!(call(
-            &mut host,
-            "contextMenus.create",
-            vec![v(r#"{"id":"root","title":"Again"}"#)],
-        )
-        .error
-        .unwrap()
-        .contains("already exists"));
-        assert!(call(
-            &mut host,
-            "contextMenus.create",
-            vec![v(r#"{"id":"x","title":"X","onclick":true}"#)],
-        )
-        .error
-        .unwrap()
-        .contains("onClicked"));
-        assert!(call(
-            &mut host,
-            "contextMenus.create",
-            vec![v(r#"{"id":"x","title":"X","bogus":1}"#)],
-        )
-        .error
-        .unwrap()
-        .contains("unknown key"));
-        assert!(call(
-            &mut host,
-            "contextMenus.create",
-            vec![v(r#"{"id":"x","title":"X","contexts":["nope"]}"#)],
-        )
-        .error
-        .unwrap()
-        .contains("unknown menu context"));
-        assert!(call(
-            &mut host,
-            "contextMenus.update",
-            vec![s("root"), v(r#"{"enabled":false}"#)],
-        )
-        .is_ok());
-        assert!(!host.menus().menus.get(&id, "root").unwrap().enabled);
-        // commands.getAll registers manifest definitions.
-        let outcome = call(&mut host, "commands.getAll", vec![]);
-        assert!(outcome.is_ok(), "{:?}", outcome.error);
-        let text = outcome.value.unwrap().to_canonical_json();
-        assert!(text.contains("Ctrl+Shift+K"), "{text}");
-        assert!(text.contains("Toggle thing"), "{text}");
-        assert!(text.contains("_execute_action"), "{text}");
-        // remove / removeAll, then persistence round-trip v2.
-        assert!(call(&mut host, "contextMenus.remove", vec![s("root")]).is_ok());
-        assert!(call(&mut host, "contextMenus.removeAll", vec![]).is_ok());
-        assert!(call(
-            &mut host,
-            "contextMenus.create",
-            vec![v(r#"{"id":"keep","title":"Keep"}"#)],
-        )
-        .is_ok());
-        let state = host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 3"));
-        let loaded = ExtensionApiHost::from_state(&state).unwrap();
-        assert!(loaded.menus().menus.get(&id, "keep").is_some());
-        assert_eq!(
-            loaded.menus().commands.get_all(&id)[0].shortcut.as_deref(),
-            Some("Ctrl+Shift+K")
         );
         assert_eq!(missing.value, Some(StorageValue::Null));
     }
@@ -11049,7 +10871,7 @@ mod tests {
         );
         assert!(out.is_ok());
         let state = fx.host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 3"));
+        assert!(state.starts_with("CRABBY-EXTENSION-API 5"));
         let loaded = ExtensionApiHost::from_state(&state).unwrap();
         assert_eq!(loaded.downloads().len(), 1);
         assert!(!loaded.downloads().shelf_enabled(&id));
