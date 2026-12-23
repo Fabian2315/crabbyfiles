@@ -486,19 +486,21 @@ pub fn category(name: &str) -> Option<&'static Category> {
 
 fn to_celsius(value: f64, symbol: &str) -> f64 {
     match symbol {
-        "°F" => (value - 32.0) * 5.0 / 9.0,
+        // Divide before multiplying: (1e308 - 32) * 5
+        // overflows although the Celsius value is finite.
+        "°F" => (value - 32.0) / 9.0 * 5.0,
         "K" => value - 273.15,
         // Rankine is absolute Fahrenheit-sized degrees.
-        "°R" => value * 5.0 / 9.0 - 273.15,
+        "°R" => value / 9.0 * 5.0 - 273.15,
         _ => value,
     }
 }
 
 fn from_celsius(value: f64, symbol: &str) -> f64 {
     match symbol {
-        "°F" => value * 9.0 / 5.0 + 32.0,
+        "°F" => value / 5.0 * 9.0 + 32.0,
         "K" => value + 273.15,
-        "°R" => (value + 273.15) * 9.0 / 5.0,
+        "°R" => (value + 273.15) / 5.0 * 9.0,
         _ => value,
     }
 }
@@ -527,7 +529,13 @@ pub fn convert_temperature_difference(value: f64, from: &str, to: &str) -> Optio
         "°F" | "°R" => Some(5.0 / 9.0),
         _ => None,
     };
-    let result = value * scale(from)? / scale(to)?;
+    let (from_scale, to_scale) = (scale(from)?, scale(to)?);
+    // Equal scales are the identity, exactly: routing
+    // f64::MAX through *5/9 / (5/9) landed an ulp short.
+    if from_scale == to_scale {
+        return Some(value);
+    }
+    let result = value * from_scale / to_scale;
     result.is_finite().then_some(result)
 }
 
@@ -541,6 +549,43 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     let t = cat.units.get(to)?;
     if !value.is_finite() {
         return None;
+    }
+    // Struct-literal categories bypass the catalogue: a
+    // non-positive/non-finite factor or an unknown temperature
+    // symbol is forged, not a unit. (Fuel symbols are checked
+    // by `fuel_convert` itself.)
+    if cat.name == "Temperature" {
+        if !matches!(f.symbol, "°C" | "°F" | "K" | "°R")
+            || !matches!(t.symbol, "°C" | "°F" | "K" | "°R")
+        {
+            return None;
+        }
+    } else if cat.name == "Fuel economy" {
+        // Identity included: a forged fuel unit must not
+        // convert to itself just because from == to.
+        if !matches!(f.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
+            || !matches!(t.symbol, "l/100km" | "mpg" | "mpg imp" | "km/l")
+        {
+            return None;
+        }
+    } else if !(f.to_base.is_finite()
+        && f.to_base > 0.0
+        && t.to_base.is_finite()
+        && t.to_base > 0.0)
+    {
+        return None;
+    }
+    if from == to {
+        // Identity is exact and must not overflow through
+        // the affine/reciprocal route (f64::MAX °F to °F),
+        // but the domain refusals still apply.
+        if cat.name == "Temperature" && !temperature_ok(to_celsius(value, f.symbol)) {
+            return None;
+        }
+        if cat.name == "Fuel economy" && value <= 0.0 {
+            return None;
+        }
+        return Some(value);
     }
     let result = if cat.name == "Temperature" {
         let celsius = to_celsius(value, f.symbol);
@@ -563,6 +608,18 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
         }
     };
     result.is_finite().then_some(result)
+}
+
+/// Caller text echoed into an error, bounded: a hostile
+/// 100 MB unit/category name must not become a 100 MB error
+/// string. Real names are far shorter than the cap.
+fn echo_bounded(text: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 64;
+    let mut out: String = text.chars().take(MAX_ECHO_CHARS).collect();
+    if text.chars().count() > MAX_ECHO_CHARS {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Normalise a typed unit for matching: case, spacing,
@@ -758,6 +815,12 @@ const UNIT_ALIASES: &[(&str, &str, &str)] = &[
 /// Find a unit inside one category by symbol, name, plural, or
 /// alias, case-insensitively.
 pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
+    // Bound before normalising: normalisation and the
+    // per-unit singular-form copies would otherwise churn
+    // copies of an unbounded caller string for every unit.
+    if want.len() > 256 {
+        return None;
+    }
     // Case-sensitive symbol first: `kN` is kilonewton, `kn`
     // is knot, and only case tells them apart.
     if let Some(idx) = cat.units.iter().position(|u| u.symbol == want.trim()) {
@@ -783,10 +846,11 @@ pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
 /// `convert_named("Length", 1.0, "mi", "km")` or
 /// `convert_named("Length", 5.0, "feet", "meters")`.
 pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> Result<f64, String> {
-    let cat =
-        category(category_name).ok_or_else(|| format!("unknown category {category_name:?}"))?;
+    let cat = category(category_name)
+        .ok_or_else(|| format!("unknown category {:?}", echo_bounded(category_name)))?;
     let find = |want: &str| {
-        find_unit(cat, want).ok_or_else(|| format!("unknown unit {want:?} in {}", cat.name))
+        find_unit(cat, want)
+            .ok_or_else(|| format!("unknown unit {:?} in {}", echo_bounded(want), cat.name))
     };
     let (from_idx, to_idx) = (find(from)?, find(to)?);
     if !value.is_finite() {
@@ -809,6 +873,12 @@ pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> R
 fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     if value <= 0.0 || !value.is_finite() {
         return None;
+    }
+    if from == to {
+        // Identity must not route through the reciprocal
+        // form: 235.21 / 5e-324 = inf, so a valid subnormal
+        // mpg value "overflowed" converting to itself.
+        return Some(value);
     }
     // Exact from 1 mi = 1.609344 km and the gallon definitions:
     // 1 US mpg = 235.21458333… l/100km, imperial = 282.48093633…
@@ -927,26 +997,36 @@ fn split_number(t: &str) -> Result<(f64, &str), String> {
 }
 
 /// Parse a compound feet/inches quantity: `5 ft 10 in`,
-/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres.
-/// The sign applies to the whole quantity.
-fn parse_feet_inches(t: &str) -> Option<f64> {
-    let (feet, rest) = split_number(t).ok()?;
+/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres, or
+/// `Ok(None)` when the text is not this shape (the generic
+/// path then handles it). A matched quantity whose metre
+/// value overflows the finite range is an error, never
+/// infinity handed back as a parsed value. The sign applies
+/// to the whole quantity.
+fn parse_feet_inches(t: &str) -> Result<Option<f64>, String> {
+    let Ok((feet, rest)) = split_number(t) else {
+        return Ok(None);
+    };
     let rest = rest.trim_start();
-    let after_feet = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
+    let Some(after_feet) = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
         let lower = rest.to_lowercase();
         lower.strip_prefix(mark).map(|_| &rest[mark.len()..])
-    })?;
+    }) else {
+        return Ok(None);
+    };
     // The feet marker must not run into another word (`5 ftx`).
     if after_feet.chars().next().is_some_and(|c| c.is_alphabetic()) {
-        return None;
+        return Ok(None);
     }
     let after_feet = after_feet.trim_start();
     if after_feet.is_empty() {
-        return None; // plain feet; the generic path handles it
+        return Ok(None); // plain feet; the generic path handles it
     }
-    let (inches, tail) = split_number(after_feet).ok()?;
+    let Ok((inches, tail)) = split_number(after_feet) else {
+        return Ok(None);
+    };
     if inches < 0.0 {
-        return None;
+        return Ok(None);
     }
     let tail = tail.trim();
     if !(tail.is_empty()
@@ -954,14 +1034,21 @@ fn parse_feet_inches(t: &str) -> Option<f64> {
             .iter()
             .any(|mark| tail.eq_ignore_ascii_case(mark)))
     {
-        return None;
+        return Ok(None);
     }
     // A bare trailing number only means inches after `5'`.
     if tail.is_empty() && !rest.starts_with('\'') {
-        return None;
+        return Ok(None);
     }
-    let sign = if feet < 0.0 { -1.0 } else { 1.0 };
-    Some(sign * feet_inches_to_metres(feet.abs(), inches))
+    // is_sign_negative, not `< 0.0`: `-0 ft 10 in` has
+    // feet = -0.0 and the typed sign must still apply.
+    let sign = if feet.is_sign_negative() { -1.0 } else { 1.0 };
+    let metres = sign * feet_inches_to_metres(feet.abs(), inches);
+    if metres.is_finite() {
+        Ok(Some(metres))
+    } else {
+        Err("feet/inches quantity overflows the finite range".into())
+    }
 }
 
 /// Parse a typed quantity like `1.5 km`, `72°F`, `5ft`,
@@ -973,12 +1060,18 @@ fn parse_feet_inches(t: &str) -> Option<f64> {
 /// (documented, deterministic). Compound feet/inches parse to
 /// metres in Length.
 pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), String> {
+    // Bound the input before scanning/echoing it: a typed
+    // quantity is a number plus a unit name, far shorter
+    // than this; the agent verb caps at the same order.
+    if text.len() > 1024 {
+        return Err("quantity is too long".into());
+    }
     let owned = text.replace('\u{2212}', "-");
     let t = owned.trim();
     if t.is_empty() {
         return Err("enter a quantity like 1.5 km".into());
     }
-    if let Some(metres) = parse_feet_inches(t) {
+    if let Some(metres) = parse_feet_inches(t)? {
         let cat = category("Length").expect("Length category exists");
         let idx = find_unit(cat, "m").expect("metre exists");
         return Ok((metres, cat, idx));
@@ -1024,7 +1117,11 @@ pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), Str
             return Ok((value, cat, idx));
         }
     }
-    Err(format!("unknown unit {want:?}"))
+    // Truncate the echo so a hostile unit string cannot
+    // flood the error message.
+    let shown: String = want.chars().take(32).collect();
+    let suffix = if want.chars().count() > 32 { "..." } else { "" };
+    Err(format!("unknown unit {shown:?}{suffix}"))
 }
 
 /// Exact symbol/name/plural match only (no aliases), so an
@@ -1040,20 +1137,35 @@ fn find_unit_exact(cat: &Category, want: &str) -> Option<usize> {
 
 /// Compound imperial length: `5 ft 10 in` style result for a
 /// metre value, and the inverse parse for feet/inches input.
-/// Returns (feet, inches) with inches in [0, 12).
+/// Returns the magnitude as (feet, inches) with feet >= 0
+/// and inches in [0, 12) — the caller keeps the sign, so
+/// `feet_inches_to_metres(feet, inches)` times the input's
+/// sign round-trips. Both parts are finite for every input:
+/// NaN gives (0, 0.0), and a magnitude past the `i64` feet
+/// range saturates the feet (with 0 inches, which is below
+/// the input's own f64 resolution at that scale) instead of
+/// producing infinite or out-of-range inches.
 pub fn metres_to_feet_inches(metres: f64) -> (i64, f64) {
-    let total_inches = metres / 0.0254;
-    let sign = if total_inches < 0.0 { -1 } else { 1 };
-    let abs = total_inches.abs();
-    let mut feet = (abs / 12.0).floor() as i64;
-    let mut inches = abs - feet as f64 * 12.0;
-    // Floating-point can land a hair under a whole foot as
-    // exactly 12 inches; carry it so inches stays in [0, 12).
-    if inches >= 12.0 {
-        feet += 1;
-        inches -= 12.0;
+    if metres.is_nan() {
+        return (0, 0.0);
     }
-    (sign * feet, inches)
+    // Feet beyond i64 cannot be represented; saturate before
+    // the division by the inch can overflow to infinity.
+    if metres.abs() >= i64::MAX as f64 * 0.3048 {
+        return (i64::MAX, 0.0);
+    }
+    let total_inches = metres.abs() / 0.0254;
+    let feet = (total_inches / 12.0).floor() as i64;
+    // The remainder is in [0, 12) by construction, unlike
+    // `total - feet * 12`, whose cancellation at large
+    // magnitudes lands outside that range.
+    let inches = total_inches % 12.0;
+    if !(0.0..12.0).contains(&inches) {
+        // Defensive: a remainder a hair under a whole foot
+        // must never surface as 12 inches.
+        return (feet.saturating_add(1), 0.0);
+    }
+    (feet, inches)
 }
 
 pub fn feet_inches_to_metres(feet: f64, inches: f64) -> f64 {
@@ -1181,40 +1293,71 @@ fn group_digits(digits: &str, group: usize, negative: bool) -> String {
 /// Parse an integer literal in a base (spaces/underscores ignored,
 /// optional leading `-` for decimal).
 pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> {
+    // Bound before copying into the cleaned string: the
+    // longest legitimate literal is 64 binary digits plus
+    // grouping separators and a sign.
+    if text.len() > 256 {
+        return Err("value is too long".into());
+    }
     // Separators are grouping only: single spaces/underscores
     // between digits (as format_int emits), never leading,
-    // trailing, doubled, or commas (`F,F` is not FF, `1,2,3`
-    // is not 123).
+    // trailing, doubled, after the sign (`- 5` is not -5), or
+    // commas (`F,F` is not FF, `1,2,3` is not 123).
     let trimmed = text.trim();
     let mut cleaned = String::with_capacity(trimmed.len());
-    let mut prev_sep = true; // leading separator is invalid
+    // A separator is invalid at the start, after another
+    // separator, and immediately after a sign.
+    let mut prev_sep = true;
     for c in trimmed.chars() {
         if matches!(c, ' ' | '_') {
             if prev_sep {
-                return Err(format!("invalid {} value {text:?}", base.label()));
+                return Err(format!(
+                    "invalid {} value {:?}",
+                    base.label(),
+                    echo_bounded(text)
+                ));
             }
             prev_sep = true;
         } else {
-            prev_sep = false;
+            prev_sep = matches!(c, '-' | '+');
             cleaned.push(c);
         }
     }
     if prev_sep && !cleaned.is_empty() {
-        return Err(format!("invalid {} value {text:?}", base.label()));
+        return Err(format!(
+            "invalid {} value {:?}",
+            base.label(),
+            echo_bounded(text)
+        ));
     }
     if cleaned.is_empty() {
         return Err("empty value".into());
+    }
+    // `from_str_radix` accepts a leading `+`; the documented
+    // grammar does not (`+5`, `-+5` are not spellings here).
+    if cleaned.starts_with('+') || cleaned.starts_with("-+") {
+        return Err(format!(
+            "invalid {} value {:?}",
+            base.label(),
+            echo_bounded(text)
+        ));
     }
     if let Some(rest) = cleaned.strip_prefix('-') {
         if base != Base::Dec {
             return Err("negative values are entered in DEC".into());
         }
-        let magnitude =
-            u64::from_str_radix(rest, 10).map_err(|_| format!("invalid decimal value {text:?}"))?;
-        return Ok(word.apply((magnitude as i64).wrapping_neg() as u64));
+        let magnitude = u64::from_str_radix(rest, 10)
+            .map_err(|_| format!("invalid decimal value {:?}", echo_bounded(text)))?;
+        // The signed value must fit i64: casting a larger
+        // magnitude through i64 wrapped its sign, so
+        // -18446744073709551615 silently became +1.
+        if magnitude > (1u64 << 63) {
+            return Err(format!("invalid decimal value {:?}", echo_bounded(text)));
+        }
+        return Ok(word.apply(0u64.wrapping_sub(magnitude)));
     }
     let v = u64::from_str_radix(&cleaned, base.radix())
-        .map_err(|_| format!("invalid {} value {text:?}", base.label()))?;
+        .map_err(|_| format!("invalid {} value {:?}", base.label(), echo_bounded(text)))?;
     Ok(word.apply(v))
 }
 
@@ -1469,25 +1612,94 @@ const COMPOUND_ATOMS: &[(&str, f64, [i32; 7])] = &[
 /// (`^2`, `^-2`, `²`, `⁻¹`) are supported; length, term count,
 /// exponent and dimension magnitudes are capped.
 pub fn parse_compound_unit(text: &str) -> Result<(f64, Dimension), String> {
-    let t = text.trim();
-    if t.is_empty() || t.len() > 128 {
+    let (factor, dim) = parse_compound_unit_scaled(text)?;
+    // The public factor is an f64: a factor outside that
+    // range is refused here, never reported as 0 or inf.
+    // (`convert_compound` uses the scaled form directly, so
+    // a conversion whose result is finite still works.)
+    match factor.to_f64() {
+        Some(f) if f != 0.0 => Ok((f, dim)),
+        _ => Err("unit factor out of range".into()),
+    }
+}
+
+fn parse_compound_unit_scaled(
+    text: &str,
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
+    // Cap before trimming: whitespace padding must not
+    // bypass the bound (the padded text was later echoed
+    // whole into dimension-mismatch errors).
+    if text.len() > 128 {
         return Err("unit expression is empty or too long".into());
     }
-    // Normalize middle dots and superscript exponents to ASCII.
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("unit expression is empty or too long".into());
+    }
+    // Normalize glyphs and superscript exponents to ASCII. A
+    // run of superscript characters is a single exponent
+    // (`m⁻²` is `m^-2`, `m²³` is `m^23`), not one exponent per
+    // character. Whitespace between two factors is
+    // multiplication (`m s` is metre-seconds, never
+    // milliseconds; `kg m/s^2` is a newton), while whitespace
+    // around an explicit operator is just spacing.
+    let superscript = |c: char| match c {
+        '⁰' => Some('0'),
+        '¹' => Some('1'),
+        '²' => Some('2'),
+        '³' => Some('3'),
+        '⁴' => Some('4'),
+        '⁵' => Some('5'),
+        '⁶' => Some('6'),
+        '⁷' => Some('7'),
+        '⁸' => Some('8'),
+        '⁹' => Some('9'),
+        '⁻' => Some('-'),
+        '⁺' => Some('+'),
+        _ => None,
+    };
+    let chars: Vec<char> = t.chars().collect();
     let mut normalized = String::new();
-    let mut chars = t.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '·' | '⋅' => normalized.push('*'),
-            '²' => normalized.push_str("^2"),
-            '³' => normalized.push_str("^3"),
-            '⁻' => {
-                normalized.push_str("^-");
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if superscript(c).is_some() {
+            normalized.push('^');
+            while i < chars.len() {
+                match superscript(chars[i]) {
+                    Some(mapped) => {
+                        normalized.push(mapped);
+                        i += 1;
+                    }
+                    None => break,
+                }
             }
-            '¹' => normalized.push_str("^1"),
-            ' ' | '\t' => {}
+            continue;
+        }
+        if c.is_whitespace() {
+            let prev = chars[..i].iter().rev().find(|ch| !ch.is_whitespace());
+            let next = chars[i..].iter().find(|ch| !ch.is_whitespace());
+            // A factor ends with a symbol, `)`, an exponent
+            // digit, or a superscript; it starts with a symbol
+            // or `(`. Only then is the gap a multiplication.
+            let ends_factor = matches!(prev, Some(p)
+                if p.is_alphanumeric() || *p == ')' || superscript(*p).is_some());
+            let starts_factor = matches!(next, Some(n) if n.is_alphabetic() || *n == '(');
+            if ends_factor && starts_factor {
+                normalized.push('*');
+            }
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '·' | '⋅' | '×' => normalized.push('*'),
+            '÷' => normalized.push('/'),
+            '−' => normalized.push('-'),
             _ => normalized.push(c),
         }
+        i += 1;
     }
     let bytes: Vec<char> = normalized.chars().collect();
     let mut pos = 0usize;
@@ -1504,7 +1716,7 @@ fn parse_compound_expr(
     pos: &mut usize,
     terms: &mut usize,
     depth: u32,
-) -> Result<(f64, Dimension), String> {
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     if depth > 8 {
         return Err("unit expression nested too deeply".into());
     }
@@ -1513,18 +1725,21 @@ fn parse_compound_expr(
         let divide = chars[*pos] == '/';
         *pos += 1;
         let (f, d) = parse_compound_factor(chars, pos, terms, depth)?;
+        // Scaled factor: (day^-24)/(GHz^24) is ~10^-335,
+        // outside f64, but conversions through it can land
+        // comfortably inside the range.
         if divide {
-            factor /= f;
+            factor = factor.div(f);
             dim = dim
                 .combine(d, -1)
                 .ok_or_else(|| "dimension exponent out of range".to_string())?;
         } else {
-            factor *= f;
+            factor = factor.mul(f);
             dim = dim
                 .combine(d, 1)
                 .ok_or_else(|| "dimension exponent out of range".to_string())?;
         }
-        if !factor.is_finite() || factor == 0.0 {
+        if factor.is_zero() {
             return Err("unit factor out of range".into());
         }
     }
@@ -1536,7 +1751,7 @@ fn parse_compound_factor(
     pos: &mut usize,
     terms: &mut usize,
     depth: u32,
-) -> Result<(f64, Dimension), String> {
+) -> Result<(crate::numeric::ScaledFloat, Dimension), String> {
     *terms += 1;
     if *terms > 32 {
         return Err("too many unit terms".into());
@@ -1562,7 +1777,7 @@ fn parse_compound_factor(
             .iter()
             .find(|(name, _, _)| *name == symbol)
             .ok_or_else(|| format!("unknown unit symbol {symbol:?}"))?;
-        (*f, Dimension(*d))
+        (crate::numeric::ScaledFloat::from_f64(*f), Dimension(*d))
     };
     if *pos < chars.len() && chars[*pos] == '^' {
         *pos += 1;
@@ -1586,14 +1801,25 @@ fn parse_compound_factor(
             .parse()
             .map_err(|_| "bad unit exponent".to_string())?;
         let exponent = sign * exponent;
-        if exponent.abs() > 12 {
+        // Matches the dimension-magnitude cap in
+        // `Dimension::scaled`/`combine`, so `m²³` is legal
+        // while absurd exponents still refuse.
+        if exponent.abs() > 24 {
             return Err("unit exponent out of range".into());
         }
-        factor = factor.powi(exponent);
+        let base = factor;
+        factor = crate::numeric::ScaledFloat::from_f64(1.0);
+        for _ in 0..exponent.unsigned_abs() {
+            factor = if exponent >= 0 {
+                factor.mul(base)
+            } else {
+                factor.div(base)
+            };
+        }
         dim = dim
             .scaled(exponent)
             .ok_or_else(|| "dimension exponent out of range".to_string())?;
-        if !factor.is_finite() || factor == 0.0 {
+        if factor.is_zero() {
             return Err("unit factor out of range".into());
         }
     }
@@ -1607,22 +1833,27 @@ pub fn convert_compound(value: f64, from: &str, to: &str) -> Result<f64, String>
     if !value.is_finite() {
         return Err("value is not finite".into());
     }
-    let (from_factor, from_dim) = parse_compound_unit(from)?;
-    let (to_factor, to_dim) = parse_compound_unit(to)?;
+    let (from_factor, from_dim) = parse_compound_unit_scaled(from)?;
+    let (to_factor, to_dim) = parse_compound_unit_scaled(to)?;
     if from_dim != to_dim {
         return Err(format!(
             "incompatible dimensions: {} is {}, {} is {}",
-            from,
+            echo_bounded(from.trim()),
             from_dim.label(),
-            to,
+            echo_bounded(to.trim()),
             to_dim.label()
         ));
     }
-    let result = value * (from_factor / to_factor);
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err("conversion overflows the finite range".into())
+    // Scaled arithmetic: the bare factor ratio can underflow
+    // to 0 (day^-24 -> GHz^24, ratio ~10^-334) or overflow
+    // although value * ratio is comfortably finite.
+    let result = crate::numeric::ScaledFloat::from_f64(value)
+        .mul(from_factor)
+        .div(to_factor)
+        .to_f64();
+    match result {
+        Some(result) => Ok(result),
+        None => Err("conversion overflows the finite range".into()),
     }
 }
 
@@ -1635,7 +1866,9 @@ pub fn power_ratio_to_db(ratio: f64) -> Option<f64> {
 
 pub fn db_to_power_ratio(db: f64) -> Option<f64> {
     let v = 10f64.powf(db / 10.0);
-    (db.is_finite() && v.is_finite()).then_some(v)
+    // Underflow to 0 is not a ratio: 10^-1000 is positive
+    // but unrepresentable, like ph_to_hydrogen's guard.
+    (db.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
@@ -1644,17 +1877,23 @@ pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
 
 pub fn db_to_amplitude_ratio(db: f64) -> Option<f64> {
     let v = 10f64.powf(db / 20.0);
-    (db.is_finite() && v.is_finite()).then_some(v)
+    // Underflow to 0 is not a ratio: 10^-1000 is positive
+    // but unrepresentable, like ph_to_hydrogen's guard.
+    (db.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// dBm (decibels relative to 1 mW) <-> watts.
 pub fn dbm_to_watts(dbm: f64) -> Option<f64> {
-    let v = 1e-3 * 10f64.powf(dbm / 10.0);
-    (dbm.is_finite() && v.is_finite()).then_some(v)
+    // Fold the 1e-3 into the exponent: 3100 dBm is 1e307 W,
+    // but forming 10^310 first overflowed to inf.
+    let v = 10f64.powf((dbm - 30.0) / 10.0);
+    (dbm.is_finite() && v.is_finite() && v > 0.0).then_some(v)
 }
 
 pub fn watts_to_dbm(watts: f64) -> Option<f64> {
-    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts / 1e-3).log10())
+    // Log before scaling: watts / 1e-3 overflows for
+    // watts > ~1.8e305, yielding Some(inf) for a finite dBm.
+    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts.log10() + 3.0))
 }
 
 /// pH <-> hydrogen-ion concentration in mol/L. pH outside
@@ -2379,5 +2618,145 @@ mod tests {
         close(hydrogen_to_ph(1e-7).unwrap(), 7.0);
         assert!(power_ratio_to_db(0.0).is_none());
         assert!(hydrogen_to_ph(-1.0).is_none());
+    }
+
+    // ---- #768 numeric correctness corpus for conversions.
+    // References are exact rational arithmetic in Python
+    // `decimal` (prec 50) from the unit definitions (1 rpm =
+    // 1/60 Hz, T_F = T_C*9/5 + 32, 1 mi = 1609.344 m, 1 nmi =
+    // 1852 m, 1 troy oz = 31.1034768 g, 1 oz = 28.349523125 g,
+    // 1 lb = 0.45359237 kg, 1 pc = 648000/pi au, 1 ly =
+    // 9460730472580800 m), rounded to the nearest f64. A
+    // conversion is a couple of f64 operations, so 4e-16
+    // relative (two ulps) is the tolerance, with no absolute
+    // floor (no reference here is 0).
+
+    fn ref_close(case: &str, got: f64, want: f64, source: &str) {
+        let err = (got - want).abs();
+        assert!(
+            got.is_finite() && err <= 4e-16 * want.abs(),
+            "{case}: got {got:e}, reference {want:e} [{source}], error {err:e}"
+        );
+    }
+
+    #[test]
+    fn reference_corpus_linear_and_frequency() {
+        let cases: &[(&str, f64, &str, &str, f64, &str)] = &[
+            (
+                "Frequency",
+                1.0,
+                "rpm",
+                "Hz",
+                0.016666666666666666,
+                "Decimal(1)/60",
+            ),
+            (
+                "Frequency",
+                7200.0,
+                "rpm",
+                "kHz",
+                0.12,
+                "Decimal(7200)/60/1000",
+            ),
+            (
+                "Frequency",
+                2.45,
+                "GHz",
+                "rpm",
+                147000000000.0,
+                "Decimal('2.45')*10**9*60",
+            ),
+            (
+                "Frequency",
+                33.333,
+                "rpm",
+                "Hz",
+                0.55555,
+                "Decimal('33.333')/60",
+            ),
+            ("Frequency", 1.0, "Hz", "rpm", 60.0, "Decimal(60)"),
+            (
+                "Length",
+                1.0,
+                "nmi",
+                "mi",
+                1.1507794480235425,
+                "Decimal(1852)/Decimal('1609.344')",
+            ),
+            (
+                "Length",
+                1.0,
+                "pc",
+                "ly",
+                3.2615637771674337,
+                "648000/pi*Decimal('149597870700')/Decimal('9460730472580800')",
+            ),
+            (
+                "Mass",
+                1.0,
+                "ozt",
+                "oz",
+                1.0971428571428572,
+                "Decimal('31.1034768')/Decimal('28.349523125')",
+            ),
+            (
+                "Mass",
+                1.0,
+                "long ton",
+                "lb",
+                2240.0,
+                "Decimal('1016.0469088')/Decimal('0.45359237')",
+            ),
+        ];
+        for &(cat, value, from, to, want, source) in cases {
+            let got = convert_named(cat, value, from, to).unwrap();
+            ref_close(&format!("{value} {from} -> {to}"), got, want, source);
+        }
+    }
+
+    #[test]
+    fn reference_corpus_temperature_absolute_and_difference() {
+        let absolute: &[(f64, &str, &str, f64, &str)] = &[
+            (98.6, "°F", "°C", 37.0, "(Decimal('98.6')-32)*5/9"),
+            (-40.0, "°C", "°F", -40.0, "Decimal(-40)*9/5+32"),
+            (0.0, "K", "°F", -459.67, "(0-Decimal('273.15'))*9/5+32"),
+            (300.0, "K", "°R", 540.0, "Decimal(300)*9/5"),
+            (
+                451.0,
+                "°F",
+                "K",
+                505.9277777777778,
+                "(Decimal(451)-32)*5/9+Decimal('273.15')",
+            ),
+            (
+                1000.0,
+                "°R",
+                "°C",
+                282.40555555555557,
+                "Decimal(1000)*5/9-Decimal('273.15')",
+            ),
+        ];
+        for &(value, from, to, want, source) in absolute {
+            let got = convert_named("Temperature", value, from, to).unwrap();
+            ref_close(&format!("{value} {from} -> {to}"), got, want, source);
+        }
+        let difference: &[(f64, &str, &str, f64, &str)] = &[
+            (1.0, "°F", "K", 0.5555555555555556, "Decimal(5)/9"),
+            (100.0, "K", "°F", 180.0, "Decimal(100)*9/5"),
+            (-3.6, "°R", "°C", -2.0, "Decimal('-3.6')*5/9"),
+            (37.0, "°C", "°R", 66.6, "Decimal(37)*9/5"),
+        ];
+        for &(value, from, to, want, source) in difference {
+            let got = convert_temperature_difference(value, from, to).unwrap();
+            ref_close(
+                &format!("difference {value} {from} -> {to}"),
+                got,
+                want,
+                source,
+            );
+        }
+        // Below absolute zero is refused, not converted.
+        assert!(convert_named("Temperature", -459.68, "°F", "K").is_err());
+        assert!(convert_named("Temperature", -0.001, "K", "°C").is_err());
     }
 }

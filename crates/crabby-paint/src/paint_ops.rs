@@ -365,6 +365,11 @@ pub fn stroke_dynamic(
             while next <= visible_end {
                 attempts += 1;
                 if attempts > MAX_STROKE_ATTEMPTS {
+                    // Stamps so far exist only in `plan`;
+                    // the canvas is painted after planning,
+                    // so returning here discards the whole
+                    // stroke unmutated, painted prefix
+                    // included.
                     return 0;
                 }
                 let t = (next - arc) / len;

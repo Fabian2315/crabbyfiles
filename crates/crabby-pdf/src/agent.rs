@@ -193,6 +193,15 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Sanitize detail like the media agent: details can
+        // carry host paths and document-controlled error
+        // strings, so control chars must not inject audit
+        // lines and length is capped.
+        let detail: String = detail
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(200)
+            .collect();
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
             self.audit.remove(0);
             self.audit_dropped += 1;
@@ -226,6 +235,17 @@ impl AgentApi {
     /// Search extracted text. Needs `can_read_text`; audited
     /// with hit count and query length, never the query text.
     pub fn search(&mut self, query: &str, now: i64) -> Result<Vec<SearchHit>, String> {
+        Ok(self.search_capped(query, now)?.0)
+    }
+
+    /// [`Self::search`] plus whether hits were truncated
+    /// (by the search cap or the 200-hit return cap), so a
+    /// caller need not present a prefix as every match.
+    pub fn search_capped(
+        &mut self,
+        query: &str,
+        now: i64,
+    ) -> Result<(Vec<SearchHit>, bool), String> {
         if !self.permissions.can_read_text {
             self.log(
                 now,
@@ -249,6 +269,7 @@ impl AgentApi {
         let (mut hits, truncated) =
             find_all_capped(self.document.page_texts(), query, SearchOptions::default());
         let total = hits.len();
+        let truncated = truncated || total > 200;
         hits.truncate(200);
         self.log(
             now,
@@ -262,12 +283,19 @@ impl AgentApi {
             true,
             "document text was disclosed to the agent",
         );
-        Ok(hits)
+        Ok((hits, truncated))
     }
 
     /// One page of extracted text, capped. Needs
     /// `can_read_text`; audited.
     pub fn page_text(&mut self, page: usize, now: i64) -> Result<String, String> {
+        Ok(self.page_text_capped(page, now)?.0)
+    }
+
+    /// [`Self::page_text`] plus whether the 20,000-char cap
+    /// cut the page, so a prefix is not presented as the
+    /// whole page.
+    pub fn page_text_capped(&mut self, page: usize, now: i64) -> Result<(String, bool), String> {
         if !self.permissions.can_read_text {
             self.log(
                 now,
@@ -288,7 +316,9 @@ impl AgentApi {
             );
             return Err(format!("page {page} out of range"));
         }
-        let text: String = self.document.page_text(page).chars().take(20_000).collect();
+        let full = self.document.page_text(page);
+        let truncated = full.chars().count() > 20_000;
+        let text: String = full.chars().take(20_000).collect();
         self.log(
             now,
             "page_text",
@@ -296,7 +326,7 @@ impl AgentApi {
             true,
             "document text was disclosed to the agent",
         );
-        Ok(text)
+        Ok((text, truncated))
     }
 
     /// Validate a split range spec (`"1-3, 5"`) against this
@@ -305,10 +335,28 @@ impl AgentApi {
     /// stays with the host/CLI, like organize output paths.
     pub fn split_plan(&mut self, ranges: &str, now: i64) -> Result<Vec<Vec<usize>>, String> {
         if !self.permissions.can_read {
+            self.log(
+                now,
+                "split_plan",
+                "refused: can_read not granted".into(),
+                false,
+                "read-only plan; nothing written",
+            );
             return Err("permission denied: agent may not read".into());
         }
-        let groups = crate::merge::parse_page_groups(ranges, self.document.page_count())
-            .map_err(|e| e.to_string())?;
+        let groups = match crate::merge::parse_page_groups(ranges, self.document.page_count()) {
+            Ok(groups) => groups,
+            Err(e) => {
+                self.log(
+                    now,
+                    "split_plan",
+                    format!("refused: {e}"),
+                    false,
+                    "read-only plan; nothing written",
+                );
+                return Err(e.to_string());
+            }
+        };
         self.log(
             now,
             "split_plan",
@@ -587,6 +635,18 @@ impl AgentApi {
         let id = self
             .annotations
             .add_note(page, (36.0, 36.0), text.to_string(), now.max(0) as u64);
+        if id == 0 {
+            // Store refused (id space exhausted by a planted
+            // sidecar): id 0 is not an annotation.
+            self.log(
+                now,
+                "add_note",
+                "refused: annotation store full".into(),
+                false,
+                "no state changed",
+            );
+            return Err("annotation store is full".into());
+        }
         self.log(
             now,
             "add_note",
@@ -612,11 +672,21 @@ impl AgentApi {
             );
             return Err(format!("page {page} out of range"));
         }
+        // Positive area and intersecting the page: a
+        // zero-area or wholly off-page highlight is an
+        // annotation nothing can ever show.
+        let intersects_page = match self.document.page_size(page) {
+            Some((pw, ph)) if pw.is_finite() && ph.is_finite() && pw > 0.0 && ph > 0.0 => {
+                rect.x < pw && rect.y < ph && rect.x + rect.w > 0.0 && rect.y + rect.h > 0.0
+            }
+            _ => false,
+        };
         if ![rect.x, rect.y, rect.w, rect.h]
             .iter()
             .all(|v| v.is_finite() && v.abs() <= 100_000.0)
-            || rect.w < 0.0
-            || rect.h < 0.0
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !intersects_page
         {
             self.log(
                 now,
@@ -644,6 +714,16 @@ impl AgentApi {
             None,
             now.max(0) as u64,
         );
+        if id == 0 {
+            self.log(
+                now,
+                "add_highlight",
+                "refused: annotation store full".into(),
+                false,
+                "no state changed",
+            );
+            return Err("annotation store is full".into());
+        }
         self.log(
             now,
             "add_highlight",
@@ -885,7 +965,7 @@ impl AgentApi {
                 page: link.page,
                 page_label: labels.get(link.page).cloned().unwrap_or_default(),
                 label: link.label(&labels),
-                followable: matches!(link.target, LinkTarget::Page(_)),
+                followable: matches!(&link.target, LinkTarget::Page(p) if *p < self.document.page_count()),
                 target: link.target.clone(),
             })
             .collect())
@@ -910,7 +990,31 @@ impl AgentApi {
         match &link.target {
             LinkTarget::Page(page) => {
                 let page = *page;
+                // The target comes from the document: verify
+                // it is in range and that the view actually
+                // landed there (goto clamps), instead of
+                // reporting a navigation that did not happen.
+                if page >= self.document.page_count() {
+                    self.log(
+                        now,
+                        "follow_link",
+                        format!("refused: link {index} target page {page} out of range"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!("link {index} target page {page} out of range"));
+                }
                 self.view.goto(page);
+                if self.view.page != page {
+                    self.log(
+                        now,
+                        "follow_link",
+                        format!("refused: link {index} to page {page} did not land"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!("link {index} to page {page} did not land"));
+                }
                 self.log(
                     now,
                     "follow_link",
@@ -957,6 +1061,16 @@ impl AgentApi {
         match self.document.page_for_label(label) {
             Some(page) => {
                 self.view.goto(page);
+                if self.view.page != page {
+                    self.log(
+                        now,
+                        "goto_label",
+                        format!("refused: page {page} did not land"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!("page {page} did not land"));
+                }
                 self.log(
                     now,
                     "goto_label",
@@ -1572,5 +1686,133 @@ mod tests {
         assert!(api
             .add_highlight(0, PageRect::new(0.0, 0.0, 10.0, 10.0), 0)
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    fn control_api() -> AgentApi {
+        AgentApi::new(
+            Document::open_bytes(&crate::sample::links_sample_pdf()).unwrap(),
+            AnnotationStore::new(),
+            None,
+            AgentPermissions {
+                can_read: true,
+                can_read_text: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    #[test]
+    fn proof19_follow_link_verifies_landing_page() {
+        let mut api = control_api();
+        // Hostile/forged view state: the link target (page 2)
+        // is outside the view's page count, so goto clamps.
+        // Claiming Ok(2) would be a false-ready navigation.
+        api.view.set_page_count(1);
+        assert!(
+            api.follow_link(0, 1).is_err(),
+            "clamped navigation claimed success"
+        );
+        assert!(!api.audit().last().unwrap().ok);
+    }
+
+    #[test]
+    fn proof19_split_plan_failures_are_audited() {
+        let mut api = control_api();
+        assert!(api.split_plan("not-a-range", 1).is_err());
+        assert_eq!(api.audit().len(), 1, "split_plan parse failure not audited");
+        assert!(!api.audit()[0].ok);
+        api.permissions.can_read = false;
+        assert!(api.split_plan("1", 2).is_err());
+        assert_eq!(
+            api.audit().len(),
+            2,
+            "split_plan permission refusal not audited"
+        );
+        assert!(!api.audit()[1].ok);
+    }
+
+    #[test]
+    fn proof19_highlight_zero_and_offpage_rect_refused() {
+        let mut api = control_api();
+        assert!(
+            api.add_highlight(0, PageRect::new(10.0, 10.0, 0.0, 10.0), 1)
+                .is_err(),
+            "zero-width highlight accepted"
+        );
+        assert!(
+            api.add_highlight(0, PageRect::new(100_000.0, 100_000.0, 10.0, 10.0), 2)
+                .is_err(),
+            "off-page highlight accepted"
+        );
+        assert!(api.annotations.items.is_empty());
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn proof19_audit_detail_sanitized_and_capped() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-agent-proof19-{}", std::process::id()));
+        let sub = dir.join("a".repeat(100));
+        let _ = std::fs::create_dir_all(&sub);
+        // A newline in a filename is Unix-only (Windows refuses
+        // the name outright); there the long path alone proves
+        // the cap, and no control char can reach the detail.
+        #[cfg(unix)]
+        let sidecar = sub.join(format!("evil\nname-{}.crabby.json", "x".repeat(100)));
+        #[cfg(not(unix))]
+        let sidecar = sub.join(format!("evil-name-{}.crabby.json", "x".repeat(100)));
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            Some(sidecar),
+            AgentPermissions {
+                can_read: true,
+                can_read_text: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        api.save_annotations(true, 1).unwrap();
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(
+            !detail.contains('\n'),
+            "audit detail carries control chars: {detail:?}"
+        );
+        assert!(
+            detail.chars().count() <= 200,
+            "audit detail uncapped: {}",
+            detail.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof19_capped_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_capped_reads_report_truncation_flag() {
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            None,
+            AgentPermissions {
+                can_read: true,
+                can_read_text: true,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        let (hits, truncated) = api.search_capped("crabby", 1).unwrap();
+        assert!(!hits.is_empty() && !truncated);
+        let (text, truncated) = api.page_text_capped(0, 2).unwrap();
+        assert!(!text.is_empty() && !truncated);
     }
 }

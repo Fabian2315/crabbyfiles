@@ -242,16 +242,28 @@ pub fn search_symbols(query: &str, limit: usize) -> Vec<(char, &'static str)> {
 /// the range are included (the UI shows them honestly as
 /// empty cells, like the classic applet).
 pub fn block_page(block: &UnicodeBlock, page: usize) -> Vec<char> {
+    // Checked: a huge page is empty, never an overflow panic
+    // or a wrapped first page. A forged end=u32::MAX must
+    // not overflow the codepoint walk either.
+    let Some(skip) = page.checked_mul(PAGE_SIZE) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut cp = block.start;
     let mut skipped = 0usize;
-    while cp <= block.end && out.len() < PAGE_SIZE {
+    loop {
+        if cp > block.end || out.len() >= PAGE_SIZE {
+            break;
+        }
         if let Some(c) = char::from_u32(cp) {
-            if skipped >= page * PAGE_SIZE {
+            if skipped >= skip {
                 out.push(c);
             } else {
                 skipped += 1;
             }
+        }
+        if cp == block.end {
+            break;
         }
         cp += 1;
     }
@@ -597,5 +609,16 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = CharmapSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "charmap.block"));
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_block_page_huge_page_no_overflow() {
+        assert!(block_page(&BLOCKS[0], usize::MAX / PAGE_SIZE + 1).is_empty());
+        assert!(block_page(&BLOCKS[0], usize::MAX).is_empty());
+        assert!(!block_page(&BLOCKS[0], 0).is_empty());
     }
 }

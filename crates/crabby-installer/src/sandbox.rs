@@ -174,18 +174,83 @@ fn mounted_paths(mounts_text: &str) -> Vec<PathBuf> {
 /// /proc/mounts record (six fields, numeric dump/pass).
 /// Silently skipping a malformed line could skip exactly the
 /// mount the refusal depends on.
-fn mounts_well_formed(mounts_text: &str) -> bool {
-    mounts_text.lines().all(|line| {
-        if line.trim().is_empty() {
-            return true;
+fn canonical_decimal(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 10
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s.len() == 1 || !s.starts_with('0'))
+}
+
+/// Kernel mount-field escapes are exactly \\040/\\011/\\012/
+/// \\134. Any other backslash sequence (\\057 for '/', \\000)
+/// is not kernel output: decoding it would invent a path the
+/// kernel never reported, and not decoding it would miss the
+/// mounted path it spells — either way the table is malformed.
+fn canonical_mount_field(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 3 >= bytes.len()
+                || !matches!(&field[i + 1..i + 4], "040" | "011" | "012" | "134")
+            {
+                return false;
+            }
+            i += 4;
+        } else {
+            i += 1;
         }
+    }
+    !field.is_empty()
+        && !field
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
+fn mounts_well_formed(mounts_text: &str) -> bool {
+    // No blank/whitespace-only lines, no CR: /proc/mounts has
+    // neither, and split_whitespace laundering hid both.
+    if mounts_text.contains('\r') {
+        return false;
+    }
+    mounts_text.lines().all(|line| {
         let f: Vec<&str> = line.split_ascii_whitespace().collect();
         f.len() == 6
-            && f[4].bytes().all(|b| b.is_ascii_digit())
-            && f[5].bytes().all(|b| b.is_ascii_digit())
-            && !f[4].is_empty()
-            && !f[5].is_empty()
+            && line == f.join(" ")
+            && canonical_mount_field(f[0])
+            && canonical_mount_field(f[1])
+            && f[1].starts_with('/')
+            && canonical_mount_field(f[2])
+            && canonical_mount_field(f[3])
+            && canonical_decimal(f[4])
+            && canonical_decimal(f[5])
     })
+}
+
+/// Header/report fields are single lines: a control/format
+/// character in a plan field would forge extra header lines
+/// or spoof the terminal report.
+fn clean_field(s: &str) -> bool {
+    !s.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    })
+}
+
+fn display_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .flat_map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                format!("\\u{{{:x}}}", c as u32).chars().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
 }
 
 /// First existing parent component of `path` that is a symlink,
@@ -303,30 +368,64 @@ pub fn execute_sandbox_with_mounts(
                 "plan has no partitions; nothing to lay out".into(),
             ));
         }
-        let mut starts: Vec<u64> = Vec::new();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
         for p in &bundle.partitions {
             if p.size_mib == 0 {
                 refusals.push(refusal(
                     "layout-unmodelled",
-                    format!("partition {} has zero size", p.device_node),
+                    format!(
+                        "partition {} has zero size",
+                        display_path(Path::new(&p.device_node))
+                    ),
                 ));
             }
-            if let Some(start) = p.start_mib {
-                if starts.contains(&start) {
-                    refusals.push(refusal(
-                        "layout-unmodelled",
-                        format!("duplicate partition start offset {start} MiB"),
-                    ));
-                }
-                starts.push(start);
+            if ![
+                p.device_node.as_str(),
+                p.mount.as_str(),
+                p.role,
+                p.fs.as_str(),
+                p.uuid_placeholder.as_str(),
+            ]
+            .iter()
+            .all(|f| clean_field(f))
+            {
+                refusals.push(refusal(
+                    "layout-unmodelled",
+                    "partition field contains control/format characters".into(),
+                ));
             }
-            match p.end_mib() {
-                Some(end) => required_bytes = required_bytes.max(end.saturating_mul(MIB)),
-                None => refusals.push(refusal(
+            match (p.start_mib, p.end_mib()) {
+                (Some(start), Some(end)) => {
+                    // Offset 0 is the layout head block: a
+                    // partition header there overwrites it and
+                    // the block count lies. Overlapping ranges
+                    // likewise overwrite each other's headers.
+                    if start == 0 {
+                        refusals.push(refusal(
+                            "layout-unmodelled",
+                            "partition starts at offset 0 (layout head block)".into(),
+                        ));
+                    }
+                    if end <= start || ranges.iter().any(|&(s, e)| start < e && s < end) {
+                        refusals.push(refusal(
+                            "layout-unmodelled",
+                            format!("overlapping partition range {start}..{end} MiB"),
+                        ));
+                    }
+                    ranges.push((start, end));
+                    match end.checked_mul(MIB) {
+                        Some(bytes) => required_bytes = required_bytes.max(bytes),
+                        None => refusals.push(refusal(
+                            "layout-unmodelled",
+                            "partition end overflows byte offset".into(),
+                        )),
+                    }
+                }
+                _ => refusals.push(refusal(
                     "layout-unmodelled",
                     format!(
                         "partition {} reuses an existing partition with no probed offset",
-                        p.device_node
+                        display_path(Path::new(&p.device_node))
                     ),
                 )),
             }
@@ -343,6 +442,12 @@ pub fn execute_sandbox_with_mounts(
             refusals.push(refusal(
                 "digest-mismatch",
                 "approved digest does not match the plan digest; review the Summary again".into(),
+            ));
+        }
+        if !clean_field(&m.disk_device) || m.partitions.iter().any(|line| !clean_field(line)) {
+            refusals.push(refusal(
+                "layout-unmodelled",
+                "manifest field contains control/format characters".into(),
             ));
         }
         if m.disk_is_boot_medium {
@@ -372,8 +477,8 @@ pub fn execute_sandbox_with_mounts(
             format!(
                 "image path {} passes through symlinked directory {}; \
                  symlinked parents are refused so the checked path is the written path",
-                image.display(),
-                link.display()
+                display_path(image),
+                display_path(&link)
             ),
         ));
     }
@@ -383,7 +488,7 @@ pub fn execute_sandbox_with_mounts(
                 "virtual-filesystem-path",
                 format!(
                     "image path {} is under {dir}; devices and kernel filesystems are refused",
-                    image.display()
+                    display_path(image)
                 ),
             ));
         }
@@ -401,7 +506,7 @@ pub fn execute_sandbox_with_mounts(
                 "system-directory",
                 format!(
                     "image path {} is in system directory {dir}; use a home or temp directory",
-                    image.display()
+                    display_path(image)
                 ),
             ));
         }
@@ -417,7 +522,7 @@ pub fn execute_sandbox_with_mounts(
             format!(
                 "image {} does not exist; pre-size a regular file first \
                  (e.g. truncate -s 512G crabby-sandbox.img) — the sandbox never creates it",
-                image.display()
+                display_path(image)
             ),
         )),
         Ok(link_meta) => {
@@ -432,8 +537,8 @@ pub fn execute_sandbox_with_mounts(
                     format!(
                         "image {} is a symlink (to {}); symlinks are refused so the \
                          checked path is the written path",
-                        image.display(),
-                        canonical.display()
+                        display_path(image),
+                        display_path(&canonical)
                     ),
                 ));
             }
@@ -448,7 +553,7 @@ pub fn execute_sandbox_with_mounts(
                                 "device-target",
                                 format!(
                                     "image {} is a {} device; the sandbox writes regular files only",
-                                    image.display(),
+                                    display_path(image),
                                     if ft.is_block_device() { "block" } else { "character" }
                                 ),
                             ));
@@ -465,7 +570,7 @@ pub fn execute_sandbox_with_mounts(
                                 "hardlink-target",
                                 format!(
                                     "image {} has {} hard links; multiply-linked images are refused",
-                                    image.display(),
+                                    display_path(image),
                                     meta.nlink()
                                 ),
                             ));
@@ -476,7 +581,7 @@ pub fn execute_sandbox_with_mounts(
                             "not-regular-file",
                             format!(
                                 "image {} is not a regular file; the sandbox writes regular files only",
-                                image.display()
+                                display_path(image)
                             ),
                         ));
                     } else if required_bytes > 0 && meta.len() < required_bytes {
@@ -492,7 +597,7 @@ pub fn execute_sandbox_with_mounts(
                 }
                 Err(e) => refusals.push(refusal(
                     "image-unreadable",
-                    format!("cannot stat image {}: {e}", image.display()),
+                    format!("cannot stat image {}: {e}", display_path(image)),
                 )),
             }
         }
@@ -505,7 +610,7 @@ pub fn execute_sandbox_with_mounts(
             "mounted-path",
             format!(
                 "image {} is a mountpoint or mounted source; unmount before sandboxing",
-                image.display()
+                display_path(image)
             ),
         ));
     }
@@ -605,7 +710,7 @@ pub fn execute_sandbox_with_mounts(
         format!("verified manifest digest sha256:{}", manifest.digest_hex),
         format!(
             "validated image {} ({} bytes, regular file, not mounted, not a device)",
-            image.display(),
+            display_path(image),
             meta.len()
         ),
     ];
@@ -715,6 +820,7 @@ mod tests {
 
     const GIB: u64 = 1024 * MIB;
 
+    #[cfg(unix)]
     #[test]
     fn image_only_success_is_deterministic() {
         let state = ready();
@@ -743,6 +849,7 @@ mod tests {
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn digest_mismatch_refuses_and_writes_nothing() {
         let state = ready();
@@ -758,6 +865,7 @@ mod tests {
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn device_and_virtual_paths_refuse() {
         let state = ready();
@@ -801,6 +909,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn system_directory_and_non_regular_and_missing_refuse() {
         let state = ready();
@@ -819,6 +928,7 @@ mod tests {
         assert!(!missing.exists(), "sandbox must never create the image");
     }
 
+    #[cfg(unix)]
     #[test]
     fn mounted_path_and_too_small_image_refuse() {
         let state = ready();
@@ -834,6 +944,7 @@ mod tests {
         std::fs::remove_dir_all(small.parent().unwrap()).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn mounted_space_containing_path_matches_after_octal_decode() {
         // /proc/mounts escapes the space as \040; the raw field
@@ -890,6 +1001,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_erase_mode_and_boot_medium_refuse() {
         let mut state = ready();
@@ -923,6 +1035,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn malformed_or_oversized_mount_table_refuses_and_writes_nothing() {
         let state = ready();
@@ -973,5 +1086,47 @@ mod tests {
             .unwrap();
         assert_eq!(buf, [0u8; 16]);
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof50_noncanonical_mount_table_refuses() {
+        let state = ready();
+        let img = temp_image("proof50mounts", 512 * GIB);
+        for mounts in [
+            "/dev/sda1 /mnt ext4 rw 00 0\n",
+            "/dev/sda1 /mnt ext4 rw +0 0\n",
+            "/dev/sda1 /mnt ext4 rw 0 0\r\n",
+            "/dev/sda1  /mnt ext4 rw 0 0\n",
+            "\n/dev/sda1 /mnt ext4 rw 0 0\n",
+            "/dev/sda1 relative ext4 rw 0 0\n",
+            // Non-kernel escapes invent/miss paths.
+            "/dev/sda1 /mnt\\057evil ext4 rw 0 0\n",
+            "/dev/sda1 /mnt\\000 ext4 rw 0 0\n",
+            "/dev/sda1 /mnt\\777 ext4 rw 0 0\n",
+            "/dev/sda1 /mnt ext4 rw\\u{202e} 0 0\n",
+        ] {
+            let err =
+                execute_sandbox_with_mounts(&state, &digest(&state), &img, mounts).unwrap_err();
+            assert!(
+                codes(&err).contains(&"mount-table-malformed"),
+                "{mounts:?}: {err:?}"
+            );
+        }
+        assert!(mounts_well_formed(
+            "proc /proc proc rw,nosuid 0 0\n/dev/sda1 /mnt/My\\040USB ext4 rw 0 1\n"
+        ));
+        std::fs::remove_dir_all(img.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn proof50_clean_field_and_display_path() {
+        assert!(clean_field("/dev/sda1"));
+        assert!(!clean_field("/dev/sda1\nforged=1"));
+        assert!(!clean_field("a\u{202e}b"));
+        assert_eq!(
+            display_path(Path::new("/tmp/a\u{202e}b")),
+            "/tmp/a\\u{202e}b"
+        );
     }
 }

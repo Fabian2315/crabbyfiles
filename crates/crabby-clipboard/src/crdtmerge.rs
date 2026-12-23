@@ -27,7 +27,7 @@
 //! tombstones — they never sync, and their absence is
 //! not counted in the report. Reports are counts only.
 
-use crate::model::{classify, Entry, History, Source};
+use crate::model::{classify, looks_sensitive, Entry, History, Source, MAX_ENTRY_BYTES};
 use crate::syncproto::{ClockOrder, VectorClock};
 use std::collections::HashMap;
 
@@ -58,12 +58,30 @@ pub struct Tombstone {
 }
 
 impl Tombstone {
+    /// A tombstone for sensitive-looking text is inert
+    /// (empty key): sensitive entries never sync, so no
+    /// deletion marker is needed, and the content key
+    /// (unsalted hash + exact length) would be a guessing
+    /// oracle for the deleted secret once it leaves the
+    /// history. Inert tombstones are dropped by
+    /// `from_history` and `merge_replicas`, never
+    /// exported. This is the only point where the
+    /// plaintext is known, so it is where the refusal
+    /// belongs.
     pub fn new(text: &str, deleted_unix: i64, clock: VectorClock) -> Tombstone {
         Tombstone {
-            key: content_key(text),
+            key: if looks_sensitive(text) {
+                String::new()
+            } else {
+                content_key(text)
+            },
             deleted_unix,
             clock,
         }
+    }
+
+    fn is_inert(&self) -> bool {
+        self.key.is_empty()
     }
 }
 
@@ -95,7 +113,22 @@ impl ReplicaState {
                 .filter(|e| !e.is_sensitive())
                 .cloned()
                 .collect(),
-            tombstones: tombstones.into_iter().take(MAX_TOMBSTONES).collect(),
+            // A tombstone for a sensitive entry exports its
+            // exact length plus an unsalted hash — a
+            // guessing oracle for the deleted secret.
+            tombstones: {
+                let sensitive_keys: std::collections::HashSet<String> = history
+                    .entries
+                    .iter()
+                    .filter(|e| e.is_sensitive())
+                    .map(|e| content_key(&e.text))
+                    .collect();
+                tombstones
+                    .into_iter()
+                    .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
+                    .take(MAX_TOMBSTONES)
+                    .collect()
+            },
         }
     }
 }
@@ -112,6 +145,9 @@ pub struct MergeReport {
     /// Tombstones dropped by the cap (deterministic,
     /// order-independent selection; never silent).
     pub tombstones_truncated: usize,
+    /// Entries dropped by the merge cap (deterministic
+    /// newest-first selection; never silent).
+    pub entries_truncated: usize,
 }
 
 impl MergeReport {
@@ -206,10 +242,34 @@ fn tombstone_kills(tomb: &Tombstone, entry_clock: &VectorClock) -> bool {
 /// Clock-merge failure is an error, not a silent
 /// one-sided fallback.
 pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<MergeOutcome, String> {
+    // Forged replica entries past the model cap refuse
+    // the merge whole, from lengths alone, instead of
+    // being sensitivity-scanned, hashed and cloned
+    // unbounded. Only the entries the merge would
+    // consider (per-side cap) are checked.
+    for state in [left, right] {
+        for entry in state.entries.iter().take(MAX_MERGE_ENTRIES) {
+            if entry.text.len() > MAX_ENTRY_BYTES {
+                return Err(format!(
+                    "replica entry {} is {} bytes, over the {MAX_ENTRY_BYTES}-byte model cap; refusing the merge whole",
+                    entry.id,
+                    entry.text.len()
+                ));
+            }
+        }
+    }
     // Index entries by content key, remembering each
     // side's clock as the copy's causal stamp.
     let mut by_key: HashMap<String, (Entry, bool, bool)> = HashMap::new();
     let mut stamps: HashMap<String, Vec<VectorClock>> = HashMap::new();
+    // Keys of sensitive entries on either side: their
+    // tombstones are dropped below, never exported.
+    let sensitive_keys: std::collections::HashSet<String> = [left, right]
+        .iter()
+        .flat_map(|state| state.entries.iter())
+        .filter(|e| e.is_sensitive())
+        .map(|e| content_key(&e.text))
+        .collect();
     for (state, is_left) in [(left, true), (right, false)] {
         for entry in state.entries.iter().take(MAX_MERGE_ENTRIES) {
             if entry.is_sensitive() {
@@ -251,6 +311,7 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
         .iter()
         .take(MAX_TOMBSTONES)
         .chain(right.tombstones.iter().take(MAX_TOMBSTONES))
+        .filter(|t| !t.is_inert() && !sensitive_keys.contains(&t.key))
     {
         match tombs.get_mut(&tomb.key) {
             Some(existing) => *existing = join_tombstone(existing, tomb)?,
@@ -269,6 +330,7 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
         tombstoned: 0,
         tombstones_out: 0,
         tombstones_truncated: 0,
+        entries_truncated: 0,
     };
     let mut entries: Vec<Entry> = Vec::new();
     let mut keys: Vec<String> = by_key.keys().cloned().collect();
@@ -325,12 +387,14 @@ pub fn merge_replicas(left: &ReplicaState, right: &ReplicaState) -> Result<Merge
     tombstones.truncate(MAX_TOMBSTONES);
     tombstones.sort_by(|a, b| a.key.cmp(&b.key));
 
-    // Newest first, deterministic tie-break by content key.
-    entries.sort_by(|a, b| {
-        b.created_unix
-            .cmp(&a.created_unix)
-            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
-    });
+    // Newest first, deterministic tie-break by content
+    // key (cached: re-hashing full text per comparison
+    // made same-timestamp merges quadratic in text size).
+    entries.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
+    // Cap the outcome itself so re-merging it is
+    // idempotent; drops are counted, never silent.
+    report.entries_truncated = entries.len().saturating_sub(MAX_MERGE_ENTRIES);
+    entries.truncate(MAX_MERGE_ENTRIES);
     report.entries_out = entries.len();
     report.tombstones_out = tombstones.len();
 
@@ -362,11 +426,7 @@ pub fn apply_merge(history: &mut History, outcome: MergeOutcome) -> MergeReport 
         .filter(|e| e.is_sensitive())
         .cloned()
         .collect();
-    sensitive.sort_by(|a, b| {
-        b.created_unix
-            .cmp(&a.created_unix)
-            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
-    });
+    sensitive.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
     sensitive.truncate(cap);
     let slots = cap - sensitive.len();
     // Re-filter the outcome: `MergeOutcome` fields are
@@ -374,28 +434,34 @@ pub fn apply_merge(history: &mut History, outcome: MergeOutcome) -> MergeReport 
     // entries merge_replicas would never emit. They are
     // dropped and uncounted, like everywhere else.
     // Duplicates by content key keep the newest copy.
+    // Bound a forged outcome before sorting/hashing:
+    // merge_replicas never emits more than
+    // MAX_MERGE_ENTRIES, so anything past that is
+    // dropped and counted, not processed.
+    let outcome_entries = outcome.entries.len();
     let mut incoming: Vec<Entry> = outcome
         .entries
         .into_iter()
+        .take(MAX_MERGE_ENTRIES)
         .filter(|e| !e.is_sensitive())
         .collect();
-    incoming.sort_by(|a, b| {
-        b.created_unix
-            .cmp(&a.created_unix)
-            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
-    });
+    let over_cap = outcome_entries.saturating_sub(MAX_MERGE_ENTRIES);
+    incoming.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
     let mut seen = std::collections::HashSet::new();
     incoming.retain(|e| seen.insert(content_key(&e.text)));
+    let before_slots = incoming.len();
     incoming.truncate(slots);
     let mut report = outcome.report;
+    // Apply-time drops (over-cap outcome, local cap
+    // slots) are truncation too: never silent.
+    report.entries_truncated = report
+        .entries_truncated
+        .saturating_add(over_cap)
+        .saturating_add(before_slots - incoming.len());
     report.entries_out = incoming.len();
     let mut merged = incoming;
     merged.extend(sensitive);
-    merged.sort_by(|a, b| {
-        b.created_unix
-            .cmp(&a.created_unix)
-            .then_with(|| content_key(&a.text).cmp(&content_key(&b.text)))
-    });
+    merged.sort_by_cached_key(|e| (std::cmp::Reverse(e.created_unix), content_key(&e.text)));
     for (i, entry) in merged.iter_mut().enumerate() {
         entry.id = (i + 1) as u64;
     }
@@ -691,6 +757,7 @@ mod tests {
                 tombstoned: 0,
                 tombstones_out: 0,
                 tombstones_truncated: 0,
+                entries_truncated: 0,
             },
         };
         let report = apply_merge(&mut history, outcome);
