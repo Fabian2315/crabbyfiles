@@ -584,6 +584,10 @@ struct Header {
     /// zero/short count is corrupt; an absent tag is the
     /// tolerant-writer case).
     byte_counts_present: bool,
+    /// IFD + external tag-value ranges segment data must
+    /// not overlap, checked again with the actual read
+    /// length (an under-reported byte count expands).
+    protected: Vec<(usize, usize)>,
     /// JPEGTables (347): abbreviated JPEG tables to splice
     /// into compression-7 segments that omit them.
     jpeg_tables: Vec<u8>,
@@ -798,7 +802,7 @@ fn header(t: &Tiff, entries: &[Entry], ifd_at: usize) -> Result<Header, String> 
     // pixel (parser-confusion geometry, cf. ICO entries
     // overlapping their directory). Shared/repeated
     // segment offsets remain allowed.
-    {
+    let protected = {
         let (entry_size, ifd_header, inline_cap, next_size) = if t.big {
             (20usize, 8usize, 8u64, 8usize)
         } else {
@@ -825,7 +829,8 @@ fn header(t: &Tiff, entries: &[Entry], ifd_at: usize) -> Result<Header, String> 
                 return Err("TIFF segment data overlaps the image directory or tag values".into());
             }
         }
-    }
+        protected
+    };
     // RowsPerStrip present-but-unreadable/zero/negative is
     // corrupt geometry, not "one strip for the whole image"
     // (2^32-1, the spec's own default, stays valid).
@@ -892,6 +897,7 @@ fn header(t: &Tiff, entries: &[Entry], ifd_at: usize) -> Result<Header, String> 
         offsets,
         byte_counts,
         byte_counts_present,
+        protected,
         jpeg_tables: t.raw_bytes_checked(entries, 347, 1024 * 1024)?,
         ycbcr_subsampling: if subsampling.is_empty() {
             (1, 1)
@@ -1618,6 +1624,16 @@ fn lab_to_rgb_icc(h: &Header, px: &[u16], icc: bool) -> (u16, u16, u16) {
 /// segment with a nonzero count. (An absent tag is the
 /// tolerant case: segments are bounded by expected size
 /// and EOF instead.)
+/// Does the actual segment read `offset..offset+take`
+/// overlap the IFD or tag value arrays? The header check
+/// used the declared byte count, but an under-reported
+/// uncompressed count expands to the expected size, so
+/// the read could still run into the directory.
+fn segment_overlaps_protected(h: &Header, offset: usize, take: usize) -> bool {
+    let end = offset.saturating_add(take);
+    h.protected.iter().any(|&(ps, pe)| offset < pe && ps < end)
+}
+
 fn check_byte_counts(h: &Header, total_segments: usize) -> Result<(), String> {
     if h.offsets.len() > total_segments {
         return Err(format!(
@@ -1744,6 +1760,9 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
                 return Err(
                     "TIFF aggregate declared segment bytes exceed the decode budget".into(),
                 );
+            }
+            if segment_overlaps_protected(h, offset, declared.min(available)) {
+                return Err("TIFF segment data overlaps the image directory or tag values".into());
             }
         }
     }
@@ -2337,6 +2356,19 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                         "TIFF aggregate declared segment bytes exceed the decode budget".into(),
                     );
                 }
+            }
+            // Actual read length: absent counts read the
+            // expected size, an under-reported uncompressed
+            // count expands to it.
+            let take = if declared == 0 {
+                (expected as usize).min(available)
+            } else if h.compression == 1 && (declared as u64) < expected {
+                (expected as usize).min(available)
+            } else {
+                declared.min(available)
+            };
+            if segment_overlaps_protected(&h, offset, take) {
+                return Err("TIFF segment data overlaps the image directory or tag values".into());
             }
         }
     }

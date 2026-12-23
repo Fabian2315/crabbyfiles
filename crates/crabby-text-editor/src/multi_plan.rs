@@ -667,6 +667,23 @@ fn increment_one(
         return Err("selection contains no number".to_string());
     }
     e = j;
+    // Refuse when the digit run is only part of a larger
+    // numeric literal: incrementing 1.5 / 1e3 / 1_000 by
+    // editing its first run silently changes the value by
+    // orders of magnitude (1e3 -> 2e3).
+    let after = bytes.get(e).copied();
+    let before = if s > 0 { Some(bytes[s - 1]) } else { None };
+    let part_of_literal = matches!(after, Some(b'_'))
+        || (after == Some(b'.') && bytes.get(e + 1).is_some_and(|b| b.is_ascii_digit()))
+        || (matches!(after, Some(b'e' | b'E'))
+            && bytes
+                .get(e + 1)
+                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')))
+        || matches!(before, Some(b'_' | b'.'))
+        || (matches!(before, Some(b'e' | b'E')) && s >= 2 && bytes[s - 2].is_ascii_digit());
+    if part_of_literal {
+        return Err("selection is part of a non-integer number".to_string());
+    }
     let body = &text[body_start..e];
     let width = body.len();
     // Parse the magnitude as u64 so i64::MIN
@@ -824,8 +841,13 @@ pub fn plan_align_carets(text: &str, selections: &[(usize, usize)]) -> EditPlan 
             if c == '\n' {
                 line_start = scan + at + 1;
                 column = 0;
+            } else if c == '\t' {
+                // Visual column: a tab advances to the next
+                // 4-stop (wrap.rs convention), so padding
+                // spaces actually align the carets.
+                column += 4 - (column % 4);
             } else {
-                column += 1;
+                column += crate::column::char_width(c);
             }
         }
         scan = start;
@@ -1281,5 +1303,20 @@ mod tests {
             errors: Vec::new(),
         };
         assert!(!validate_plan("", &many).is_empty());
+    }
+    #[test]
+    fn proof12_increment_refuses_float_exponent_underscore() {
+        assert!(!plan_increment("1.5", &[(0, 3)], 1).is_valid());
+        assert!(!plan_increment("1e3", &[(0, 3)], 1).is_valid());
+        assert!(!plan_increment("1_000", &[(0, 5)], 1).is_valid());
+        assert!(!plan_increment("x = 1.5", &[(4, 4)], 1).is_valid());
+        assert!(!plan_increment("x = 0.5", &[(6, 6)], 1).is_valid());
+    }
+    #[test]
+    fn proof12_align_carets_counts_tab_visual_columns() {
+        let text = "\t\nab";
+        let plan = plan_align_carets(text, &[(1, 1), (4, 4)]);
+        assert!(plan.is_valid(), "{:?}", plan.errors);
+        assert_eq!(apply_plan(text, &plan).unwrap(), "\t\nab  ");
     }
 }

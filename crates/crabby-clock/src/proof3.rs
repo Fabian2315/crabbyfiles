@@ -392,19 +392,19 @@ mod tests {
         // backup, destroying the store. Same for focus.
         let now_ms = 1_768_478_400_000;
         let text = format!(
-            "crabby-clock-store 5\nseen {}\ntimer 1 60000 running 60000 {MAX_UNIX_MS} 1 0 Tea\n",
+            "crabby-clock-store 5\nseen {}\nprefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\ntimer 1 60000 running 60000 {MAX_UNIX_MS} 1 0 Tea\n",
             now_ms / 1000
         );
         assert!(deserialize_store(&text, now_ms).is_err());
         let text = format!(
-            "crabby-clock-store 5\nseen {}\nfocus 25 5 15 4 focus 0 0 0 running 1500000 {MAX_UNIX_MS} 0 0 20454\n",
+            "crabby-clock-store 5\nseen {}\nprefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\nfocus 25 5 15 4 focus 0 0 0 running 1500000 {MAX_UNIX_MS} 0 0 20454\n",
             now_ms / 1000
         );
         assert!(deserialize_store(&text, now_ms).is_err());
         // An honest running timer (end within its duration,
         // plus clock-skew slack) still loads.
         let text = format!(
-            "crabby-clock-store 5\nseen {}\ntimer 1 60000 running 60000 {} 1 0 Tea\n",
+            "crabby-clock-store 5\nseen {}\nprefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\ntimer 1 60000 running 60000 {} 1 0 Tea\n",
             now_ms / 1000,
             now_ms + 60_000
         );

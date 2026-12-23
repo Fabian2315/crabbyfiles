@@ -103,6 +103,8 @@ mod tests {
         // offset; a forged offset poisoned today_stamp into
         // a state the next save refuses.
         let text = "crabby-clock-store 5\n\
+                    seen 2000\n\
+                    prefs hour12=0 sort=0 custom=5 locale=- seconds=0 selected=\n\
                     focus 25 5 15 4 focus 0 0 0 running 1500000 1000 0 0 20000\n";
         assert!(deserialize_store_at(text, 2_000_000, i32::MAX).is_err());
         assert!(deserialize_store_at(text, 2_000_000, 841).is_err());

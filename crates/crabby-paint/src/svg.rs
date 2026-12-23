@@ -935,8 +935,41 @@ const NON_RENDERED: &[&str] = &[
 ];
 
 /// Does this element carry presentation that makes drawing
-/// its subtree as-is wrong (transform, hidden)?
+/// its subtree as-is wrong (transform, hidden, or a
+/// rendering attribute this subset does not implement:
+/// clip-path/mask/filter, an explicit fill-rule other
+/// than the rasteriser's even-odd, or a
+/// dash pattern — drawing those shapes unclipped/
+/// unmasked/undashed is wrong art, proof round 12)?
 fn presentation_suppresses(attrs: &[(String, String)]) -> bool {
+    let active = |name: &str, noop: &str| {
+        attr(attrs, name).is_some_and(|v| !v.trim().eq_ignore_ascii_case(noop))
+    };
+    if active("clip-path", "none")
+        || active("mask", "none")
+        || active("filter", "none")
+        || active("fill-rule", "evenodd")
+        || active("stroke-dasharray", "none")
+    {
+        return true;
+    }
+    if let Some(style) = attr(attrs, "style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                let v = v.trim();
+                let suppresses = match k.trim().to_ascii_lowercase().as_str() {
+                    "clip-path" | "mask" | "filter" | "stroke-dasharray" => {
+                        !v.eq_ignore_ascii_case("none")
+                    }
+                    "fill-rule" => !v.eq_ignore_ascii_case("evenodd"),
+                    _ => false,
+                };
+                if suppresses {
+                    return true;
+                }
+            }
+        }
+    }
     attr(attrs, "transform").is_some()
         || attr(attrs, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
         || attr(attrs, "visibility").is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"))

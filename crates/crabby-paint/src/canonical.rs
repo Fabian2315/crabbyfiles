@@ -151,10 +151,16 @@ pub fn parse_canonical_i64(s: &str) -> Option<i64> {
     }
 }
 
-/// Parse a canonically-spelled finite `f32`.
+/// Parse a canonically-spelled finite `f32`: the spelling
+/// must be exactly what `Display` emits for the value
+/// (proof round 12). Shape alone accepted `16777217`
+/// (value 16777216) and a tiny negative that underflows
+/// to the `-0` this module refuses.
 pub fn parse_canonical_f32(s: &str) -> Option<f32> {
     if is_canonical_float(s) {
-        s.parse::<f32>().ok().filter(|v| v.is_finite())
+        s.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && v.to_string() == s)
     } else {
         None
     }

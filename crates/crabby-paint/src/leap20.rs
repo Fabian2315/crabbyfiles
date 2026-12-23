@@ -3198,6 +3198,30 @@ impl PcaModel {
                 let sum: f64 = self.explained_variance_ratio.iter().sum();
                 sum <= 1.0e-9 || (sum - 1.0).abs() <= 1.0e-6
             }
+            // Components are unit, pairwise-orthogonal
+            // axes and each ratio is its eigenvalue's
+            // share (proof round 12): zero components and
+            // inverted ratios validated, so project()
+            // returned zeros and components_for_variance
+            // lied about the split.
+            && self.components.iter().all(|c| {
+                (c.iter().map(|x| x * x).sum::<f64>().sqrt() - 1.0).abs() <= 1.0e-6
+            })
+            && self.components.iter().enumerate().all(|(i, a)| {
+                self.components[i + 1..].iter().all(|b| {
+                    a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>().abs() <= 1.0e-6
+                })
+            })
+            && {
+                let total: f64 = self.eigenvalues.iter().sum();
+                self.eigenvalues
+                    .iter()
+                    .zip(&self.explained_variance_ratio)
+                    .all(|(value, ratio)| {
+                        let want = if total > 0.0 { value / total } else { 0.0 };
+                        (ratio - want).abs() <= 1.0e-6
+                    })
+            }
     }
 
     /// Project a sample onto the first `k` components.

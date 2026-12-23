@@ -316,6 +316,10 @@ claim is made for current main.
   **Code-only / untested:** real IM servers (ibus/fcitx), real
   Wayland compositor, Windows IMM/DPI runtime, macOS marked text
   and Retina; Wayland surrounding text sent empty.
+- **German catalog review (#856, part of #5).** Reviewed 1,725 German
+  strings and plural forms and revised 677 entries for idiomatic wording,
+  consistent terminology, and clearer messages. A native German speaker
+  spot-checked randomly selected entries.
 - 2026-12-13: **Slice 5 — deeper i18n dialogs.** New catalog module
   `crates/app/src/i18n_dialogs.rs` (829 keys, all 7 languages
   en/es/fr/de/ru/ja/ar; total catalog 965 keys with the existing

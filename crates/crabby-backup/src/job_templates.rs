@@ -8,9 +8,9 @@
 //! pattern, schedule label, retention label and exclusion
 //! count. Cloning records a template from stated job facts;
 //! instantiating produces an approver plan naming the exact
-//! new job — it does not create a job, write a jobs file or
-//! run a backup (job creation stays in the editor / jobs
-//! file). Secret-like labels (password/token/key material)
+//! new job — the plan itself creates nothing; real
+//! materialization into a disabled jobs-file job lives in
+//! [`crate::job_materialize`] (`--template-instantiate-apply`). Secret-like labels (password/token/key material)
 //! are refused so credentials are never stored. Persistence
 //! is strict atomic owner-only (0600); symlink / corrupt /
 //! oversized files are refused and bounds refuse rather
@@ -223,7 +223,7 @@ impl JobTemplates {
                 "Schedule: {}; retention: {}; exclusions: {}",
                 template.schedule, template.retention, template.exclusions
             ),
-            "Plan only: no job is created, no jobs file is written and no backup runs; create the job in the editor with these exact values.".into(),
+            "Plan only: no job is created by this plan; materialize it disabled into the jobs file with --template-instantiate-apply <template>=<job> --jobs <path>, or create the job in the editor with these exact values. No backup runs either way.".into(),
         ])
     }
 
@@ -240,7 +240,7 @@ impl JobTemplates {
             lines.push(template.line());
         }
         lines.push(
-            "Templates only: instantiating is a plan; no job is created and no backup runs from a template."
+            "Templates: --template-instantiate prints a plan; --template-instantiate-apply materializes a disabled job into the jobs file. No backup runs from a template."
                 .into(),
         );
         lines
@@ -253,7 +253,7 @@ impl JobTemplates {
             sources: vec!["~/Documents".into(), "~/Desktop".into()],
             destination: "/media/backup/crabby".into(),
             schedule: "daily 02:00".into(),
-            retention: "gfs 7d/4w/6m".into(),
+            retention: "keep 7/30".into(),
             exclusions: 12,
         });
         let _ = book.record(JobTemplate {
@@ -261,7 +261,7 @@ impl JobTemplates {
             sources: vec!["~/Pictures".into()],
             destination: "/media/backup/photos".into(),
             schedule: "weekly 0 03:00".into(),
-            retention: "gfs 4w/12m".into(),
+            retention: "keep 4/365".into(),
             exclusions: 3,
         });
         book
@@ -446,7 +446,7 @@ mod tests {
         let book = JobTemplates::demo();
         let text = book.lines(10).join("\n");
         assert!(text.contains("Documents nightly"), "{text}");
-        assert!(text.contains("no job is created"), "{text}");
+        assert!(text.contains("--template-instantiate-apply"), "{text}");
         let plan = book
             .instantiate_plan("Documents nightly", "Documents copy")
             .unwrap()

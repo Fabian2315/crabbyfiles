@@ -544,9 +544,14 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let Some((name, value)) = line.split_once(':') else {
             return invalid("malformed HTTP header line");
         };
-        // No whitespace before the colon (`Name : value` is a
-        // smuggling shape, not a header this client sent for).
-        if name != name.trim() {
+        // No trimming: `Location : /x` (space before colon)
+        // is malformed, and trimming minted a second
+        // Location other parsers would not see.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
             return invalid("malformed HTTP header name");
         }
         if !is_http_token(name) {
@@ -568,6 +573,18 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
             return invalid("duplicate Location header");
         }
         headers.push((name.to_string(), value.to_string()));
+    }
+    // Singleton headers: duplicates are ambiguous evidence
+    // (two Locations, first same-host, second evil).
+    for singleton in ["location", "content-type", "transfer-encoding", "host"] {
+        if headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(singleton))
+            .count()
+            > 1
+        {
+            return invalid("duplicate singleton HTTP header");
+        }
     }
     let get_all = |name: &str| -> Vec<&str> {
         headers
@@ -827,6 +844,26 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
                 if pos > MAX_HEADER_BYTES + MAX_BODY_BYTES {
                     return Err("chunked trailers exceed size cap".into());
                 }
+                // Trailers get header grammar, and framing
+                // fields are forbidden there (a trailer
+                // Content-Length is a smuggling second opinion).
+                let trailer = std::str::from_utf8(trailer)
+                    .map_err(|_| "chunked trailer is not UTF-8".to_string())?
+                    .trim_end_matches('\r');
+                let (name, value) = trailer
+                    .split_once(':')
+                    .ok_or_else(|| "malformed chunked trailer".to_string())?;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                    || value.chars().any(|c| c.is_control())
+                    || ["content-length", "transfer-encoding", "trailer", "host"]
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f))
+                {
+                    return Err("malformed or framing chunked trailer".into());
+                }
             }
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
@@ -995,6 +1032,9 @@ impl<'a> JsonParser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| self.err("short unicode escape"))?;
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.err("bad unicode escape"));
+        }
         let text = std::str::from_utf8(slice).map_err(|_| self.err("bad unicode escape"))?;
         let value = u32::from_str_radix(text, 16).map_err(|_| self.err("bad unicode escape"))?;
         self.pos += 4;
@@ -2445,5 +2485,22 @@ mod proof10_tests {
             parse_http_response(ctrl).is_err(),
             "control in reason phrase"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_http_duplicate_location_space_colon_status_trailer_refused() {
+        for raw in [
+            &b"HTTP/1.1 302 Found\r\nLocation : /v1/search\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n"[..],
+            b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 099 Weird\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 999\r\n\r\n",
+        ] {
+            assert!(parse_http_response(raw).is_err(), "accepted: {:?}", String::from_utf8_lossy(raw));
+        }
     }
 }

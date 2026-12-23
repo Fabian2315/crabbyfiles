@@ -46,6 +46,10 @@ pub const MAX_CONTENT_SCRIPTS: usize = 256;
 pub const MAX_MATCH_PATTERNS: usize = 2_048;
 /// Diagnostics kept before truncation is itself reported.
 pub const MAX_DIAGNOSTICS: usize = 256;
+/// Cap on manifest `commands` entries (labeled subset cap;
+/// Chrome allows many commands but only a few suggested keys,
+/// which the menus/commands model enforces separately).
+pub const MAX_COMMANDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -881,6 +885,39 @@ pub struct WebAccessibleResource {
     pub matches: Vec<MatchPattern>,
 }
 
+/// One manifest `commands` entry, retained in full: the
+/// description shown on the shortcuts page, the per-platform
+/// suggested keys (raw text; shortcut grammar is validated
+/// by `crate::extension_menus`, which also decides conflicts),
+/// and the `global` flag (fires while the browser is
+/// unfocused, where the platform supports it).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManifestCommand {
+    pub name: String,
+    pub description: Option<String>,
+    /// `suggested_key.default`.
+    pub suggested_default: Option<String>,
+    pub suggested_mac: Option<String>,
+    pub suggested_windows: Option<String>,
+    pub suggested_linux: Option<String>,
+    pub suggested_chromeos: Option<String>,
+    pub global: bool,
+}
+
+impl ManifestCommand {
+    /// Chrome's reserved command names that trigger a built-in
+    /// action instead of `commands.onCommand`.
+    pub fn is_reserved_action(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "_execute_action"
+                | "_execute_browser_action"
+                | "_execute_page_action"
+                | "_execute_side_panel"
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ExtensionManifest {
     pub manifest_version: u8,
@@ -905,7 +942,12 @@ pub struct ExtensionManifest {
     pub minimum_chrome_version: Option<Vec<u16>>,
     pub incognito: Option<String>,
     pub omnibox_keyword: Option<String>,
+    /// Command names, sorted (kept for existing callers).
     pub commands: Vec<String>,
+    /// Full command definitions in manifest order, retained
+    /// for the context-menu / keyboard-command model
+    /// (`crate::extension_menus`).
+    pub command_definitions: Vec<ManifestCommand>,
     pub devtools_page: Option<String>,
     pub options_page: Option<String>,
     /// `options_ui.open_in_tab`; a legacy `options_page`-only
@@ -2046,8 +2088,93 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
         }
     }
     if let Some(Json::Obj(pairs)) = root.get("commands") {
-        for (name, _) in pairs {
+        if pairs.len() > MAX_COMMANDS {
+            v.error(
+                "$.commands",
+                format!(
+                    "\"commands\" has {} entries, past the cap of {MAX_COMMANDS}",
+                    pairs.len()
+                ),
+            );
+        }
+        for (name, spec) in pairs.iter().take(MAX_COMMANDS) {
+            let path = format!("$.commands.{name}");
+            if name.is_empty()
+                || name.chars().count() > 128
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                v.error(&path, "command name must be one word of at most 128 chars");
+                continue;
+            }
+            if m.commands.contains(name) {
+                v.warn(&path, format!("duplicate command \"{name}\""));
+                continue;
+            }
+            let Some(spec_pairs) = spec.as_obj() else {
+                v.error(&path, "command definition must be an object");
+                continue;
+            };
+            let mut def = ManifestCommand {
+                name: name.clone(),
+                ..Default::default()
+            };
+            for (key, _) in spec_pairs {
+                if !matches!(key.as_str(), "description" | "suggested_key" | "global") {
+                    v.warn(
+                        &format!("{path}.{key}"),
+                        format!("unknown command key \"{key}\"; ignored"),
+                    );
+                }
+            }
+            def.description = v.string_field(spec, "description", &path, false);
+            if let Some(desc) = &def.description {
+                if desc.chars().count() > 512 || desc.chars().any(char::is_control) {
+                    v.error(
+                        &format!("{path}.description"),
+                        "command description past the length cap or carries controls",
+                    );
+                    def.description = None;
+                }
+            }
+            if def.description.is_none() && !def.is_reserved_action() {
+                v.warn(
+                    &path,
+                    "command has no description; Chrome requires one outside the \
+                     reserved _execute_* commands",
+                );
+            }
+            if let Some(keys) = spec.get("suggested_key") {
+                match keys.as_obj() {
+                    Some(key_pairs) => {
+                        for (platform, _) in key_pairs {
+                            if !matches!(
+                                platform.as_str(),
+                                "default" | "mac" | "windows" | "linux" | "chromeos"
+                            ) {
+                                v.warn(
+                                    &format!("{path}.suggested_key.{platform}"),
+                                    format!(
+                                        "unknown suggested_key platform \"{platform}\"; ignored"
+                                    ),
+                                );
+                            }
+                        }
+                        let key_path = format!("{path}.suggested_key");
+                        def.suggested_default = v.string_field(keys, "default", &key_path, false);
+                        def.suggested_mac = v.string_field(keys, "mac", &key_path, false);
+                        def.suggested_windows = v.string_field(keys, "windows", &key_path, false);
+                        def.suggested_linux = v.string_field(keys, "linux", &key_path, false);
+                        def.suggested_chromeos = v.string_field(keys, "chromeos", &key_path, false);
+                    }
+                    None => v.error(
+                        &format!("{path}.suggested_key"),
+                        "\"suggested_key\" must be an object",
+                    ),
+                }
+            }
+            def.global = v.bool_field(spec, "global", &path).unwrap_or(false);
             m.commands.push(name.clone());
+            m.command_definitions.push(def);
         }
         m.commands.sort();
     } else if root.get("commands").is_some() {

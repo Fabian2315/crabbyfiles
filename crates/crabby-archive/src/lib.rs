@@ -137,6 +137,8 @@ mod proof10;
 #[cfg(test)]
 mod proof11;
 #[cfg(test)]
+mod proof12;
+#[cfg(test)]
 mod proof2;
 #[cfg(test)]
 mod proof3;
@@ -1076,6 +1078,18 @@ impl LinkEscape {
 /// separators (a Windows-created target must not smuggle
 /// traversal past a Unix check, or vice versa).
 pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &str) -> LinkEscape {
+    // A link that itself sits outside the root (absolute,
+    // drive, or UNC entry name) is not internal however
+    // shallow its target climbs.
+    {
+        let name = entry_name.replace('\\', "/");
+        let bytes = name.as_bytes();
+        if name.starts_with('/')
+            || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+        {
+            return LinkEscape::Absolute;
+        }
+    }
     let target = target.trim();
     if target.is_empty() {
         return LinkEscape::Unknown;
@@ -1102,12 +1116,20 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
     // Kind spelling is listing-controlled: "Hardlink" /
     // "hard link" must not demote a root-relative
     // hardlink target to symlink-relative judging.
-    let is_hardlink = link_kind.is_some_and(|kind| {
-        kind.chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .eq_ignore_ascii_case("hardlink")
-    });
+    let kind_norm: String = link_kind
+        .map(|kind| {
+            kind.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    // Unknown/generic kind may be a hardlink (RAR
+    // redirection kind is not retained): judge
+    // root-relative, the conservative depth, instead of
+    // assuming symlink-relative and calling an escaping
+    // hardlink target internal.
+    let is_hardlink = kind_norm != "symlink";
     let mut depth: i64 = if is_hardlink {
         0
     } else {
@@ -1860,6 +1882,10 @@ pub(crate) struct PreparedQuery {
 }
 
 enum QueryToken {
+    /// Over-cap query: matches nothing, by construction
+    /// (a sentinel substring was matchable by a forged
+    /// entry name carrying the sentinel text).
+    Never,
     Substring(String),
     Glob(Vec<char>),
     Ext(String),
@@ -1875,7 +1901,7 @@ impl PreparedQuery {
         // (the agent facade already caps at 4096 bytes).
         if query.len() > 4096 {
             return Self {
-                tokens: vec![QueryToken::Substring("\u{0}query-too-long".into())],
+                tokens: vec![QueryToken::Never],
             };
         }
         let tokens = query
@@ -1925,6 +1951,7 @@ impl PreparedQuery {
         }
         let name = entry.name.to_lowercase();
         self.tokens.iter().all(|token| match token {
+            QueryToken::Never => false,
             QueryToken::Substring(text) => name.contains(text.as_str()),
             QueryToken::Glob(pattern) => {
                 glob_match(pattern, &name) || glob_match(pattern, &entry.file_name().to_lowercase())
@@ -2451,7 +2478,11 @@ impl ArchiveDoc {
         // count in a map, not a linear scan per entry.
         let mut method_counts: std::collections::BTreeMap<&str, usize> =
             std::collections::BTreeMap::new();
-        for e in self.entries.iter().filter(|e| !e.is_dir) {
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
+        {
             *method_counts.entry(e.method.as_str()).or_default() += 1;
         }
         let mut methods: Vec<(String, usize)> = method_counts
@@ -2482,12 +2513,37 @@ impl ArchiveDoc {
         if methods.len() > shown {
             method_text.push_str(&format!(", +{} more methods", methods.len() - shown));
         }
+        let files = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_link && e.special.is_none())
+            .count();
         let mut out = format!(
             "{}: {} files, {} unpacked",
             self.format.label(),
-            self.file_count(),
+            files,
             format_size(self.total_unpacked())
         );
+        let links = self.entries.iter().filter(|e| e.is_link).count();
+        if links > 0 {
+            out.push_str(&format!(", {links} link(s)"));
+        }
+        let specials = self
+            .entries
+            .iter()
+            .filter(|e| e.special.is_some() && !e.is_link)
+            .count();
+        if specials > 0 {
+            out.push_str(&format!(", {specials} special"));
+        }
+        let payload_dirs = self
+            .entries
+            .iter()
+            .filter(|e| e.is_dir && e.dir_carries_payload())
+            .count();
+        if payload_dirs > 0 {
+            out.push_str(&format!(", {payload_dirs} folder(s) carrying data"));
+        }
         if !method_text.is_empty() {
             out.push_str(&format!(", methods {method_text}"));
         }
@@ -3147,10 +3203,14 @@ impl ArchiveDoc {
             .entries
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
-        if entry.is_refused_kind() {
-            // Link/special directory-shaped entries preview
-            // as refusals, like read, not plain Directory.
+        if entry.is_link {
             return Err(link_refusal(entry));
+        }
+        if let Some(kind) = entry.special {
+            return Err(ArchiveError::UnsafePath(format!(
+                "{} ({kind} entry; special files list only)",
+                entry.name
+            )));
         }
         if entry.is_dir {
             if entry.dir_carries_payload() {
@@ -3184,11 +3244,14 @@ impl ArchiveDoc {
             }
             Err(_) => None,
         };
-        let is_text = text_head.is_some_and(|t| {
-            !t.chars().any(|c| {
-                (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_invisible_format(c)
-            })
-        });
+        // An empty head (max_bytes 0) classifies nothing:
+        // binary bytes must not preview as empty text.
+        let is_text = (!head.is_empty() || bytes.is_empty())
+            && text_head.is_some_and(|t| {
+                !t.chars().any(|c| {
+                    (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_invisible_format(c)
+                })
+            });
         if is_text {
             Ok(EntryPreview::Text {
                 text: text_head.unwrap_or_default().to_string(),
@@ -3473,7 +3536,7 @@ impl ArchiveDoc {
             // dest is created; safe_join alone only judged
             // traversal, so extraction wrote what every other
             // surface refused. Root directory entries exempt.
-            let root_dir = entry.is_dir && crate::analysis::destination_key(&entry.name).is_empty();
+            let root_dir = entry.is_dir && crate::analysis::is_payload_root(&entry.name);
             if !root_dir && unsafe_entry_name(&entry.name) {
                 return Err(ArchiveError::UnsafePath(format!(
                     "{} (unsafe entry name; refusing to extract)",
@@ -5006,13 +5069,24 @@ pub struct ConvertReport {
 
 impl ConvertReport {
     pub fn summary(&self, format: CreateFormat) -> String {
+        let expected = self.files.checked_add(self.directories);
+        let verified =
+            if expected == Some(self.verified_entries) && self.encrypted_decrypted <= self.files {
+                "verified by reopening".to_string()
+            } else {
+                format!(
+                    "{} entries claimed verified (inconsistent with entry counts; not verified)",
+                    self.verified_entries
+                )
+            };
         format!(
-            "Converted {} file(s) and {} folder(s) ({}) to {} ({}, verified by reopening){}",
+            "Converted {} file(s) and {} folder(s) ({}) to {} ({}, {}){}",
             self.files,
             self.directories,
             format_size(self.bytes_in),
             format.label(),
             format_size(self.bytes_out),
+            verified,
             if self.encrypted_decrypted > 0 {
                 format!(
                     " — {} entr{} decrypted; the new archive is NOT password-protected",
@@ -5026,7 +5100,17 @@ impl ConvertReport {
             } else {
                 String::new()
             }
-        )
+        ) + &warnings_suffix(&self.warnings)
+    }
+}
+
+/// Bounded warning suffix for report summaries: warnings
+/// that reach no surface are warnings not given.
+pub(crate) fn warnings_suffix(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!("; warning(s): {}", bounded_problem_summary(warnings))
     }
 }
 
@@ -5251,6 +5335,34 @@ impl ArchiveDoc {
 
     /// Listing-only convert preflight for `indices` (`None` =
     /// every entry). Never decodes, never writes.
+    /// Whether this entry's stored method can actually be
+    /// decoded here, for convert/edit plan honesty: the
+    /// ZIP-only gate let RAR unknown-method and 7z BCJ
+    /// entries plan Ready and fail mid-convert.
+    pub(crate) fn entry_method_readable(&self, entry: &EntryView) -> bool {
+        if entry.is_dir {
+            return true;
+        }
+        if entry.detail.contains("lists only") {
+            return false;
+        }
+        match self.format {
+            ArchiveKind::Core(ArchiveFormat::Zip) => {
+                matches!(entry.method.as_str(), "Stored" | "Deflate" | "AES")
+            }
+            ArchiveKind::Core(ArchiveFormat::SevenZip) => entry.method.split('+').all(|coder| {
+                matches!(
+                    coder,
+                    "Copy" | "LZMA" | "LZMA2" | "Deflate" | "bzip2" | "Delta" | "AES-256"
+                )
+            }),
+            ArchiveKind::Core(ArchiveFormat::Rar) => {
+                !entry.method.starts_with("RAR method") && !entry.method.contains("(unknown)")
+            }
+            _ => true,
+        }
+    }
+
     pub fn convert_plan(&self, indices: Option<&[usize]>) -> ConvertPlan {
         let mut plan = ConvertPlan::default();
         if self.probe.needs_other_volumes() {
@@ -5339,10 +5451,7 @@ impl ArchiveDoc {
                     entry.name
                 ));
             }
-            if self.format == ArchiveKind::Core(ArchiveFormat::Zip)
-                && !entry.is_dir
-                && !matches!(entry.method.as_str(), "Stored" | "Deflate" | "AES")
-            {
+            if !self.entry_method_readable(entry) {
                 plan.problems.push(format!(
                     "{} uses compression method {} which cannot be read here",
                     entry.name, entry.method
@@ -5603,9 +5712,18 @@ pub const MAX_PRESERVED_PREF_LINES: usize = 64;
 /// recent (`/tmp/./a.zip` is `/tmp/a.zip`).
 fn normalized_path_key(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    // Lexical identity: `a/../a` names the same recent
+    // as `a` (recents are absolute, so folding parent
+    // components cannot escape the root).
     for component in path.components() {
-        if component != std::path::Component::CurDir {
-            out.push(component.as_os_str());
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if out.file_name().is_some() {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
     out
@@ -5758,6 +5876,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
             }
             ("recent", path) => {
                 if path.is_empty()
+                    || path.len() > 4096
                     || !Path::new(path).is_absolute()
                     || prefs.recent.len() >= MAX_RECENT_ARCHIVES
                     || prefs
@@ -5827,7 +5946,12 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         if written_recents.len() >= MAX_RECENT_ARCHIVES {
             break;
         }
-        let text = path.to_string_lossy();
+        // Non-UTF-8 paths are skipped, never lossy-mangled
+        // into a different recent on reload.
+        let Some(text) = path.to_str() else {
+            continue;
+        };
+        let text = std::borrow::Cow::Borrowed(text);
         // A path the strict parser would reject, trim, or
         // call a duplicate must not be written: it would
         // poison the next load (fields are public, so the

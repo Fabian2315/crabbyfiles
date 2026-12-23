@@ -7,6 +7,97 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: IMAP NOTIFY push notifications (2026-12-22)
+- **RFC 5465 NOTIFY protocol surface** (AI-assisted,
+  Roshan-directed; chief lane 3), previously zero code —
+  push was IDLE on the selected folder plus polling
+  every other folder. New `crates/crabby-mail/src/
+  imap_notify.rs`: event-group subscription model
+  (selected/selected-delayed/personal/subscribed/
+  subtree/mailboxes; all eight RFC events plus vendor
+  events preserved by name; validated MessageNew/
+  FlagChange fetch attributes with UID required;
+  STATUS initial-status request; duplicate/conflict
+  refusals by name, explicit `normalized()` dedupe),
+  `notify_set`/`notify_none` capability-gated on
+  `NOTIFY` (unadvertised refused locally, nothing
+  sent), and bounded typed parsing of the untagged
+  notifications (NOTIFICATIONOVERFLOW, EXISTS/EXPUNGE,
+  VANISHED, FETCH UID/FLAGS/MODSEQ, LIST, STATUS,
+  METADATA; unknown lines preserved verbatim, hostile
+  lines refused by name). Honest limits: protocol
+  layer only — sync/GUI still IDLE+poll, no
+  NOTIFY-driven resync or GUI surface yet, no
+  real-server proof; mock-stream tests only.
+### Notifications: per-app sound settings + recorded sound decision (2026-12-22)
+- **Apps can be silenced individually, and every post records
+  whether it was allowed to make sound** (AI-assisted,
+  Roshan-directed; chief lane 5), closing the documented
+  "no per-app sound settings" gap. `AppPermission::sound`
+  (default on; Apps-tab Sound toggle with localized chrome,
+  `--sound-off`/`--sound-on <app-id>`, agent
+  `set_app_permission` field `sound`) gates a pure
+  `SoundDecision` at post time: only banners may sound,
+  sound-off beats critical urgency, focus/quiet/banners-off
+  silencing stays silent, and freedesktop `suppress-sound` /
+  `sound-name` hints are consumed (wrong-typed/duplicated
+  refused, name bounded/sanitised). The decision is stored
+  on the item, shown in the details dialog, and persists as
+  `soundoff`/`itemsound` store lines older binaries skip
+  (pre-sound stores load as "no sound decision recorded");
+  merge conflicts resolve to sound off. Honest limit: there
+  is still no sound engine, nothing is played, and the D-Bus
+  `sound` capability is not advertised.
+### Browser: extension context-menu + command model (2026-12-22)
+- **`chrome.contextMenus` / `chrome.commands` now have a
+  backing model** (AI-assisted, Roshan-directed; chief
+  lane 2), closing the documented context-menu/command
+  surface gap in `crates/crabby-browser`
+  (`src/extension_menus.rs`, dispatch wiring in
+  `src/extension_api.rs`, manifest command definitions
+  retained in full in `src/extensions.rs`). Per-extension
+  menu registry (create/update/remove/removeAll,
+  normal/checkbox/radio/separator, parent trees with
+  cycle/depth refusal, contexts incl.
+  action/page_action/browser_action/tab, document/target
+  URL match patterns, visible/enabled/checked, `%s`
+  selection substitution, radio-group exclusivity and
+  checkbox toggling, MV2 `onclick` vs MV3 `onClicked`),
+  deterministic render plan with Chrome's
+  extension-submenu grouping and separator collapsing,
+  click dispatch with full `OnClickData`, shortcut
+  parsing/normalization/validation (per-platform modifier
+  rules, reserved browser shortcuts, media keys, reserved
+  `_execute_*` names), Chrome's four-suggested-shortcuts
+  cap, cross-extension conflict detection, user remap
+  assignment, `commands.getAll` shaping, onCommand
+  dispatch planning (global vs focused), and bounded
+  persistence re-validated whole on load. Honest limits:
+  model only -- no native menu drawn, no key listener
+  installed, no extension code executes; real-Windows
+  Browser/TLS proof remains owed.
+### Search: Settings catalog parity — all 59 core pages (2026-12-22)
+- **Crabby Search now finds every Shell Settings page**
+  (AI-assisted, Roshan-directed; chief lane 5). The settings
+  provider listed only 21 legacy category slugs while Shell
+  Settings has 59 core pages, so pages like Group Policy,
+  Storage Spaces, Task Scheduler, Family Safety, Character
+  Map and Recovery were unfindable from Search even though
+  the shell deep-link resolver already accepted their ids.
+  New `settings_catalog` mirrors all 59 pages (id, title,
+  bundle, honest backend-status label, Shell keywords, legacy
+  alias keywords merged so `appearance`/`wallpaper`/`about
+  this device` still land); Enter opens the exact page via
+  `crabby-settings://<core-id>`, the host-plan allowlist
+  covers core ids plus the legacy slugs, and unknown/hostile
+  page ids are refused. Shell's keyword string stays one
+  keyword field so an exact keyword hit cannot outrank the
+  app whose title was typed. Honest limits: the catalog is a
+  hand mirror of `settings_core::CORE_PAGES` until a shared
+  crate owns it (count/bundle/backend census test-pinned);
+  stored/sibling/locked pages are labelled as such, never
+  upgraded.
+
 ### Files: per-volume routing for app delete paths (2026-12-22)
 - **Deletes now land in the file's own volume trash**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
@@ -162,6 +253,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   through the existing LIST path, SETMETADATA values must
   be quoted-string-safe text, and real Cyrus/Dovecot proof
   is owed (see `docs/TESTING_BACKLOG.md`).
+### Office: Sheets odd-coupon bonds + AMORDEGRC (2026-12-22)
+- **ODDFPRICE/ODDFYIELD/ODDLPRICE/ODDLYIELD and AMORDEGRC
+  are real evaluated functions** (AI-assisted,
+  Roshan-directed; chief lane 4), closing the documented
+  remainder of the securities family (previously absent,
+  so odd-coupon bond and French degressive-depreciation
+  workbooks imported them as dead names). One
+  quasi-coupon cashflow model in
+  `crates/crabby-office/src/bond_funcs.rs` covers odd
+  short and long first coupons (quasi periods anchored
+  on the first coupon date) and odd last coupons
+  (anchored on last interest, Excel simple-interest
+  final-period discount), yields by bisection/algebraic
+  inversion, all five day-count bases, elementwise
+  broadcast, bare .xlsx/.ods spelling. AMORDEGRC applies
+  the life-band coefficient to a declining book with
+  whole-unit rounding and 50%/100% final-period rates;
+  basis 2 and short-life inputs refuse `#NUM!`. Honest
+  limits: Excel/LibreOffice recalculation of quasi-period
+  month-end corners and AMORDEGRC salvage interaction in
+  the final periods unverified (testing backlog); no GUI
+  function-picker entry.
 ### Office: Sheets securities/bond financial family (2026-12-22)
 - **DAYS360/YEARFRAC, COUP*, ACCRINT, PRICE/YIELD/DURATION,
   DISC/TBILL* and AMORLINC are real evaluated functions**
@@ -221,6 +334,218 @@ version (currently 0.2.0, pre-release; packaging prep on
   Honest limits: nothing installs/supervises the daemon,
   delivery is into the Crabby store not an OS toast, no
   real-session proof yet.
+### Files: folder compare/sync non-UTF-8 names (2026-12-22)
+- **Compare/sync now handles non-UTF-8 names byte-exactly**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented "skipped as partial scans, not compared" gap:
+  one legacy-encoded name no longer makes the whole scan
+  partial and refuses mirror deletes. Relative paths
+  percent-escape each invalid byte as `%NN` (a literal `%`
+  becomes `%25`, so distinct byte names and escape-lookalike
+  names never merge); scanning, hashing, collision/rename
+  detection, and sync copy/delete decode back to the exact
+  OS name, with crafted escapes decoding to a separator,
+  NUL, or `..` refused. The report and agent
+  `files.compare_folders` count `non_utf8_entries` (no
+  catalog change). Honest limits: VM tests only; non-Unix
+  unpaired-surrogate names keep the partial-scan treatment;
+  the Explorer dialog shows the escaped spelling without a
+  dedicated badge yet.
+
+### Browser: extension install/consent/management flow (2026-12-22)
+- **Extension installs now have a consent flow model driving
+  the registry** (AI-assisted, Roshan-directed; chief lane 2),
+  closing the documented "install/consent UI driving the
+  registry" gap at the model layer in `crates/crabby-browser`
+  (new `src/extension_install.rs`). Proposals over an
+  inspected package carry identity, source/vetting, a
+  risk-ordered consent inventory, required vs optional
+  permissions/host patterns, a capability inventory, package
+  diagnostics, and named policy/channel blockers; unsigned/
+  unpacked source, version/vetting downgrade, permission/
+  host escalation on update (escalation diff against the
+  installed copy), all-urls access, unknown/critical
+  permissions, chrome URL overrides, devtools page, and
+  externally-connectable exposure each require a separate
+  named acknowledgement, firing on update only when newly
+  gained so quiet updates stay silent-eligible. Consent is
+  bound to a fingerprint of the exact package, single-use,
+  and expiring; undeclared optional grants and unoffered
+  acknowledgements refuse whole. Enterprise policy
+  (blocklist/allowlist/force-installed/developer mode/
+  unsigned-sideload switch, must-disable listing), gated
+  enable/disable/uninstall plans with data-cleanup steps,
+  and a bounded audit log with re-validated persistence
+  (pending consent never persists) complete the surface.
+  Honest limits: flow/decision model only -- no GUI prompt
+  or management page is drawn, cleanup steps are named for
+  the shell to execute, and no extension code runs.
+### Mail: IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
+- **Server-side search aggregates, sorting, threading, and
+  saved results** (AI-assisted, Roshan-directed; chief lane 3):
+  new `crates/crabby-mail/src/imap_esearch.rs` plus
+  `ImapClient` methods beside `search()` — ESEARCH
+  `RETURN (MIN MAX ALL COUNT)` (RFC 4731, ALL kept in wire
+  order as ranges with capped expansion, cross-field
+  inconsistencies reported as warnings), ESORT (RFC 5267)
+  and plain SORT (RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957,
+  REVERSE per key), THREAD REFERENCES/ORDEREDSUBJECT
+  (RFC 5256, bounded nested-tree parsing with dummy roots),
+  and SEARCHRES (RFC 5182) `SAVE` plus `UID FETCH/STORE/
+  COPY/MOVE $`. Every command is capability-gated by name;
+  unadvertised extensions are refused locally and nothing
+  is sent. Honest limits: protocol layer only — sync/GUI
+  still use plain `UID SEARCH` and local sort/thread, no
+  PARTIAL (RFC 9394) / FUZZY (RFC 6203), no real-server
+  proof yet.
+### Backup: recovery-kit split shares (2026-12-22)
+- **Threshold split-share generation is real** (AI-assisted,
+  Roshan-directed; chief lane 4), closing the Leap-34
+  "split-share generation is not implemented" gap: own
+  pure-Rust Shamir sharing over GF(256) in
+  `crates/crabby-backup/src/shamir.rs` (no new deps),
+  printable `CRABSHARE1-<t>of<n>-<index>-...` shares with
+  random split-id binding and checksum, combine from any
+  threshold subset with duplicate/mixed/insufficient/typo
+  refusals and extra-share polynomial verification, CLI
+  `--recovery-shares-split/combine` and
+  `--recovery-share-inspect` with the key only from
+  `--recovery-key-env`/`--recovery-key-file` (never argv,
+  never logged; shares/recovered key print exactly once).
+  Recovery-kit escrow label updated. Honest limits: no GUI
+  ceremony, no agent share verb by design, offline tests
+  only, no real-holder proof.
+
+### Backup: template instantiate + set apply materialization (2026-12-22)
+- **Recorded templates/sets now create real jobs**
+  (AI-assisted, Roshan-directed; chief lane 4), closing the
+  Leap-37/38 plan-only gaps: `--template-instantiate-apply
+  <template>=<job> --jobs <path>` and `--set-apply <name>
+  --jobs <path> [--set-strategy refuse|skip|rename]`
+  materialize disabled jobs into the jobs file
+  (`crates/crabby-backup/src/job_materialize.rs`). Strict
+  label parsing (jobs-file schedule grammar,
+  `keep <keep-last>[/<keep-days>]` retention, absolute or
+  `~/...` paths) refuses by name instead of guessing;
+  duplicate name/id, malformed existing jobs files and
+  unmaterializable labels write nothing; set apply is
+  all-or-nothing with deterministic renames; the recorded
+  exclusion count is reported as not carried. No backup
+  runs and nothing is silently scheduled. Honest limits:
+  GUI/agent-bus surfaces remain open, offline VM tests
+  only, no real Windows/macOS proof.
+### Notes: graphical reminder date picker (2026-12-22)
+- **The Remind panel now has a calendar** (AI-assisted,
+  Roshan-directed; chief lane 5), closing the documented
+  "No graphical date picker" gap: Monday-first month grid
+  with adjacent-month spill, today ring, selected day,
+  prev/next month and year (clamped to the store's
+  Jan 1970 ..= Jan 2100 reminder range, out-of-range days
+  unselectable), Today jump, and hour/minute steppers.
+  Picking writes the same `YYYY-MM-DD HH:MM` UTC value the
+  typed custom-time field and Set button already consume
+  (one source of truth; typed entry unchanged), opening the
+  panel seeds the picker from the note's existing reminder
+  or tomorrow 09:00 UTC, and every control carries an
+  accessible label. Pure model in
+  `crates/crabby-notes/src/date_picker.rs`. Honest limits:
+  UTC only (no timezone database, like all reminders),
+  English month/weekday chrome like the existing custom-time
+  row, no daemon claim (reminders still do not fire while
+  Notes is closed), VM/headless proof only.
+### Browser: Reporting API client model (2026-12-22)
+- **CSP/COOP/COEP/NEL reporting now has a client core**
+  (AI-assisted, Roshan-directed; chief lane 2), closing the
+  documented "no reporting client" gap at the model layer
+  in `crates/crabby-browser` (new `src/reporting.rs`).
+  Endpoint groups parse from `Reporting-Endpoints` and
+  legacy `Report-To` (https-only endpoints with a loopback
+  exception, credentials/fragments refused, `max_age`
+  expiry, `include_subdomains` scoping, priority/weighted
+  choice); NEL policies carry deterministic
+  success/failure sampling; typed report bodies
+  (csp-violation, coop, coep, deprecation, intervention,
+  crash, network-error) are redacted at construction
+  (cross-origin blocked URIs reduce to their origin,
+  credentials/fragments never enter a report); a bounded
+  per-origin queue coalesces duplicates, delivery planning
+  batches `application/reports+json` (plus the legacy
+  `application/csp-report` shape for `report-uri`), and
+  outcomes handle 410 endpoint removal and backoff retry.
+  Bounded persistence re-validates whole on load. Honest
+  limits: the model decides and plans -- nothing is
+  transmitted yet, and enqueueing at engine violation
+  sites plus fetch-layer delivery remain owed.
+### Mail: IMAP BINARY/CATENATE/MULTIAPPEND/APPENDLIMIT/UNSELECT/SAVEDATE/PREVIEW/OBJECTID/STATUS=SIZE (2026-12-22)
+- **The IMAP message-access/append extension family landed**
+  (AI-assisted, Roshan-directed; chief lane 3) as
+  `crates/crabby-mail/src/imap_access.rs` plus `ImapClient`
+  methods in `src/protocol.rs`: BINARY (RFC 3516) decoded
+  part fetch with BINARY.SIZE verification and `BINARY`
+  literal8 APPEND, CATENATE (RFC 4469) server-side assembly
+  from TEXT literals + validated `imap://` URL parts,
+  MULTIAPPEND (RFC 3502) several messages per APPEND with
+  APPENDUID-set parsing, APPENDLIMIT (RFC 7889) capability
+  parsing with local pre-flight refusal, UNSELECT (RFC 3691),
+  SAVEDATE (RFC 8514) / PREVIEW (RFC 8970, incl. FUZZY) /
+  OBJECTID (RFC 8474 EMAILID/THREADID) FETCH metadata, and
+  STATUS SIZE (RFC 8438) + MAILBOXID. Every command is
+  capability-gated by name: unadvertised extensions are
+  refused locally, nothing sent. Honest limits: protocol
+  layer only (sync/GUI still use `BODY.PEEK` re-fetch and
+  single APPEND), no URLAUTH minting, no real-server proof
+  yet.
+### Backup: retention pinning enforced (2026-12-22)
+- **Pinned snapshots are never pruned** (AI-assisted,
+  Roshan-directed; chief lane 4 NEXT-2), closing the
+  Leap-42 backend-pinning gap: restore-point pins were a
+  recorded book only and `apply_retention` never consulted
+  it, so a pinned snapshot could still be pruned. Now a
+  pinned point naming a real snapshot id wins over every
+  retention candidate rule (kept candidates named in
+  history), an unreadable/malformed/symlinked
+  restore-tags book refuses retention fail-closed instead
+  of pruning blind, and `--restore-tags <job-dir>
+  --tags-pin <snapshot-id>` / `--tags-unpin <snapshot-id>`
+  (plus agent `restore_tags_record` `pin:`/`unpin:`)
+  pin/unpin a real catalog snapshot with day/size derived
+  from its manifest; typo/non-snapshot ids refuse.
+  Honest limits: expiry of unpinned points stays with the
+  retention policy (no new deletion path), recorded
+  points naming no real snapshot pin nothing, no GUI
+  pin/unpin surface, offline VM tests only.
+### Task Manager: macOS LaunchDaemons in Startup tab (2026-12-22)
+- **LaunchDaemons are now listed beside LaunchAgents**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  documented "LaunchDaemons not shown" gap in
+  `crates/crabby-task-manager`: `/Library/LaunchDaemons` and
+  `/System/Library/LaunchDaemons` scan with the same bounded
+  XML/binary plist parsing (malformed/oversized counted as
+  skipped), kind labelled per row and in agent
+  `list_startup_apps`, boot-time trigger wording with run-as
+  identity (`UserName`, or root when absent), duplicate
+  agent/daemon labels both listed, toggle always refused
+  with the administrator/boot-time reason (files never
+  edited). Login Items still honestly not shown; real-Mac
+  proof owed in `docs/TESTING_BACKLOG.md`.
+### Files: German translation review
+- Improve German wording, grammar, and terminology across the file manager
+  and its dialogs (#856).
+### Files: PDF XMP metadata sync (2026-12-22)
+- **PDF Properties now reads and syncs the XMP packet**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented "XMP packet contents not edited" gap: XMP-only
+  Title/Author/Subject/Keywords/CreateDate are visible in
+  Properties and agent `files.properties` (info dictionary wins
+  where both exist), edits rewrite the managed XMP properties in
+  the same incremental update so XMP-preferring readers stop
+  showing pre-edit values (unknown RDF properties preserved,
+  packet created when absent, stale packet repaired, unreadable
+  metadata stream refuses the edit), and comments-only strip
+  removes `dc:description` so the subject cannot resurrect.
+  Honest limits: VM tests only; encrypted/signed PDFs still
+  refused; earlier revisions retain stripped values.
+
 ### Files: folder compare/sync normalization collisions (2026-12-22)
 - **Compare/sync now flags NFC-vs-NFD name collisions**
   (AI-assisted, Roshan-directed; chief lane 1), closing the

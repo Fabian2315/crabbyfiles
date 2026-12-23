@@ -265,10 +265,20 @@ pub fn pulsar_age_for_braking21(
         if birth_period_secs <= 0.0 {
             return None;
         }
-        period_secs / pdot * (period_secs / birth_period_secs).ln()
+        // ln1p((P - P0)/P0): the formed ratio rounds
+        // before the log when P0 is close to P.
+        period_secs / pdot * ((period_secs - birth_period_secs) / birth_period_secs).ln_1p()
     } else if braking_index > 1.0 {
+        // -expm1((n-1) ln(P0/P)) with the log in ln1p
+        // form, instead of 1 - (P0/P)^(n-1) cancelling
+        // when P0 is close to P.
+        let log_ratio = if birth_period_secs > 0.0 {
+            -((period_secs - birth_period_secs) / birth_period_secs).ln_1p()
+        } else {
+            f64::NEG_INFINITY
+        };
         period_secs / ((braking_index - 1.0) * pdot)
-            * (1.0 - (birth_period_secs / period_secs).powf(braking_index - 1.0))
+            * (-((braking_index - 1.0) * log_ratio).exp_m1())
     } else {
         return None;
     };
@@ -810,7 +820,8 @@ pub fn redshift_of_scale_factor21(scale_factor: f64) -> Option<f64> {
     if !positive21(scale_factor, 1.0e6) {
         return None;
     }
-    let z = 1.0 / scale_factor - 1.0;
+    // (1 - a)/a, not 1/a - 1 (cancels near a = 1).
+    let z = (1.0 - scale_factor) / scale_factor;
     finite_in21(z, -0.999_999, MAX_REDSHIFT21).then_some(z)
 }
 
@@ -1222,7 +1233,16 @@ pub fn acceleration_transition_redshift21(cosmo: Cosmology21) -> Option<f64> {
     if cosmo.omega_m <= 0.0 || cosmo.omega_lambda <= 0.0 {
         return None;
     }
-    Some((2.0 * cosmo.omega_lambda / cosmo.omega_m).powf(1.0 / 3.0) - 1.0)
+    // expm1(ln1p((2L - m)/m)/3): powf(..) - 1 cancels
+    // when the transition redshift is near 0.
+    let ratio_minus_one = (2.0 * cosmo.omega_lambda - cosmo.omega_m) / cosmo.omega_m;
+    let log_ratio = if ratio_minus_one.is_finite() {
+        ratio_minus_one.ln_1p()
+    } else {
+        (2.0 * cosmo.omega_lambda).ln() - cosmo.omega_m.ln()
+    };
+    let z = (log_ratio / 3.0).exp_m1();
+    z.is_finite().then_some(z)
 }
 
 /// Matter-radiation equality redshift, `Omega_m/Omega_r - 1`
@@ -1232,7 +1252,8 @@ pub fn matter_radiation_equality_redshift21(cosmo: Cosmology21) -> Option<f64> {
     if cosmo.omega_r <= 0.0 {
         return None;
     }
-    Some(cosmo.omega_m / cosmo.omega_r - 1.0)
+    let z = (cosmo.omega_m - cosmo.omega_r) / cosmo.omega_r;
+    z.is_finite().then_some(z)
 }
 
 /// CMB temperature at redshift `z`, `T0 (1+z)` kelvin.
@@ -1250,7 +1271,8 @@ pub fn redshift_of_cmb_temperature21(temp_k: f64, t0_k: f64) -> Option<f64> {
     if !positive21(temp_k, 1.0e12) || !positive21(t0_k, 100.0) || temp_k < t0_k {
         return None;
     }
-    Some(temp_k / t0_k - 1.0)
+    let z = (temp_k - t0_k) / t0_k;
+    z.is_finite().then_some(z)
 }
 
 /// Spectroscopic redshift drift in cm/s per decade:
@@ -3436,7 +3458,9 @@ pub fn gap_acceptance_capacity_veh_h21(
     }
     let q = conflicting_veh_h;
     let numerator = q * (-q * critical_gap_secs / 3_600.0).exp();
-    let denominator = 1.0 - (-q * follow_up_secs / 3_600.0).exp();
+    // -expm1(-x), not 1 - exp(-x): the latter cancels
+    // at tiny conflicting flow (proof round 12).
+    let denominator = -(-q * follow_up_secs / 3_600.0).exp_m1();
     if denominator <= 0.0 {
         return None;
     }

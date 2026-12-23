@@ -23,8 +23,13 @@
 //! key is rewritten in place, atomically); system agents are
 //! read-only here because editing them needs administrator
 //! rights and copying one into the user folder would duplicate
-//! its label. LaunchDaemons (boot-time, root) and Login Items
-//! (managed by macOS, no plist) are not shown. Malformed
+//! its label. LaunchDaemons (`/Library/LaunchDaemons`,
+//! `/System/Library/LaunchDaemons` — boot-time, root unless
+//! the plist names a `UserName`) are listed beside the agents
+//! with their kind labelled, read-only: changing one needs
+//! administrator rights and a launchd reload, neither of
+//! which this tab claims. Login Items (managed by macOS, no
+//! plist) are not shown. Malformed
 //! plists (either format) are counted as skipped in the scan
 //! note, never guessed at; toggling a binary plist rewrites
 //! it in binary form, preserving every modelled value.
@@ -139,6 +144,9 @@ pub enum StartupKind {
     XdgDesktop,
     /// macOS launchd LaunchAgent `.plist`.
     LaunchAgent,
+    /// macOS launchd LaunchDaemon `.plist` (boot-time, root
+    /// unless `UserName` says otherwise; always read-only).
+    LaunchDaemon,
     /// Windows Startup-folder file (shortcut, executable, …).
     WindowsStartupFolder,
 }
@@ -148,6 +156,7 @@ impl StartupKind {
         match self {
             Self::XdgDesktop => "XDG autostart",
             Self::LaunchAgent => "LaunchAgent",
+            Self::LaunchDaemon => "LaunchDaemon",
             Self::WindowsStartupFolder => "Windows Startup folder",
         }
     }
@@ -184,13 +193,15 @@ impl StartupEntry {
     /// (or never to) named desktops.
     /// Whether Enable/Disable can act on this entry: XDG entries
     /// always (via the user override); LaunchAgents and Windows
-    /// Startup files only when they are the user's own.
+    /// Startup files only when they are the user's own;
+    /// LaunchDaemons never (boot-time, administrator-owned).
     pub fn can_toggle(&self) -> bool {
         match self.kind {
             StartupKind::XdgDesktop => true,
             StartupKind::LaunchAgent | StartupKind::WindowsStartupFolder => {
                 self.source == StartupSource::User
             }
+            StartupKind::LaunchDaemon => false,
         }
     }
 
@@ -213,6 +224,9 @@ pub struct StartupScan {
     /// Directory enable/disable writes overrides into.
     pub user_dir: PathBuf,
     pub system_dirs: Vec<PathBuf>,
+    /// macOS LaunchDaemon directories included in this scan
+    /// (empty on other platforms / agent-only scans).
+    pub daemon_dirs: Vec<PathBuf>,
     /// False when the platform has no backend (or its folders
     /// cannot be located): entries empty, `note` says why.
     /// When supported, `note`
@@ -259,8 +273,23 @@ impl StartupScan {
                 "No autostart entries found in {}. Apps that start at login put a .desktop file there.",
                 dirs.join(" or ")
             ),
-            StartupKind::LaunchAgent => format!(
-                "No LaunchAgents found in {}. Apps that start at login put a .plist there.                  LaunchDaemons and Login Items are not shown.",
+            StartupKind::LaunchAgent => {
+                if self.daemon_dirs.is_empty() {
+                    format!(
+                        "No LaunchAgents found in {}. Apps that start at login put a .plist there. Login Items are not shown.",
+                        dirs.join(" or ")
+                    )
+                } else {
+                    let mut all = dirs;
+                    all.extend(self.daemon_dirs.iter().map(|d| d.display().to_string()));
+                    format!(
+                        "No LaunchAgents or LaunchDaemons found in {}. Apps that start at login or boot put a .plist there. Login Items are not shown.",
+                        all.join(" or ")
+                    )
+                }
+            }
+            StartupKind::LaunchDaemon => format!(
+                "No LaunchDaemons found in {}. Services that start at boot put a .plist there. Login Items are not shown.",
                 dirs.join(" or ")
             ),
             StartupKind::WindowsStartupFolder => format!(
@@ -1368,6 +1397,7 @@ pub fn scan_startup_in(user_dir: &Path, system_dirs: &[PathBuf]) -> StartupScan 
         kind: StartupKind::XdgDesktop,
         user_dir: user_dir.to_path_buf(),
         system_dirs: system_dirs.to_vec(),
+        daemon_dirs: Vec::new(),
         supported: true,
         note: truncated.then(|| {
             format!(
@@ -1427,16 +1457,27 @@ pub fn scan_startup() -> StartupScan {
     }
     #[cfg(target_os = "macos")]
     {
+        // Daemon folders are absolute, so they scan even when
+        // HOME (and therefore the user LaunchAgents folder)
+        // cannot be located; the note says what is missing.
         match launch_agent_dirs_from_env(std::env::var("HOME").ok().as_deref()) {
-            Some((user_dir, system_dirs)) => scan_launch_agents_in(&user_dir, &system_dirs),
-            None => StartupScan {
-                kind: StartupKind::LaunchAgent,
-                supported: false,
-                note: Some(
-                    "HOME is not set, so the LaunchAgents folders cannot be located.".into(),
-                ),
-                ..Default::default()
-            },
+            Some((user_dir, system_dirs)) => {
+                scan_macos_launchd_in(&user_dir, &system_dirs, &launch_daemon_dirs())
+            }
+            None => {
+                let mut scan = scan_launch_daemons_in(&launch_daemon_dirs());
+                scan.kind = StartupKind::LaunchAgent;
+                scan.note = Some(match scan.note {
+                    Some(note) => format!(
+                        "HOME is not set, so LaunchAgents cannot be located; LaunchDaemons only. {note}"
+                    ),
+                    None => {
+                        "HOME is not set, so LaunchAgents cannot be located; LaunchDaemons only."
+                            .into()
+                    }
+                });
+                scan
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -1463,7 +1504,7 @@ pub fn scan_startup() -> StartupScan {
             supported: false,
             note: Some(
                 "Startup apps are not available on this platform yet \
-                 (Linux XDG autostart, macOS LaunchAgents and the \
+                 (Linux XDG autostart, macOS LaunchAgents/LaunchDaemons and the \
                  Windows Startup folders are supported)."
                     .into(),
             ),
@@ -1799,6 +1840,9 @@ pub struct ParsedLaunchAgent {
     pub exec: String,
     pub disabled: bool,
     pub run_at_load: bool,
+    /// `UserName` as written (LaunchDaemons only; launchd
+    /// ignores it for agents, so it is `None` there).
+    pub user_name: Option<String>,
     /// Human trigger summary, e.g. "runs at login · kept alive";
     /// "on demand — does not run at login" when nothing starts
     /// the job by itself.
@@ -1828,21 +1872,43 @@ fn quote_arg(arg: &str) -> String {
 /// requires one; without it there is nothing identifiable
 /// to show).
 pub fn parse_launch_agent(text: &str) -> Option<ParsedLaunchAgent> {
-    parse_launch_agent_dict(&parse_plist_dict(text)?)
+    parse_launchd_dict(&parse_plist_dict(text)?, false)
+}
+
+/// Parse one LaunchDaemon plist (XML text). Same shape as a
+/// LaunchAgent; trigger wording is boot-time and `UserName`
+/// is reported (absent means launchd runs it as root).
+pub fn parse_launch_daemon(text: &str) -> Option<ParsedLaunchAgent> {
+    parse_launchd_dict(&parse_plist_dict(text)?, true)
 }
 
 /// Parse one LaunchAgent plist from raw bytes: binary
 /// (`bplist00`) or XML, by content. Same `None` policy as
 /// [`parse_launch_agent`].
 pub fn parse_launch_agent_bytes(bytes: &[u8]) -> Option<ParsedLaunchAgent> {
+    parse_launchd_bytes(bytes, false)
+}
+
+/// Parse one LaunchDaemon plist from raw bytes: binary
+/// (`bplist00`) or XML, by content.
+pub fn parse_launch_daemon_bytes(bytes: &[u8]) -> Option<ParsedLaunchAgent> {
+    parse_launchd_bytes(bytes, true)
+}
+
+fn parse_launchd_bytes(bytes: &[u8], daemon: bool) -> Option<ParsedLaunchAgent> {
     if bytes.starts_with(b"bplist00") {
-        parse_launch_agent_dict(&crate::startup_binary::parse_binary_plist_dict(bytes)?)
+        parse_launchd_dict(
+            &crate::startup_binary::parse_binary_plist_dict(bytes)?,
+            daemon,
+        )
+    } else if daemon {
+        parse_launch_daemon(std::str::from_utf8(bytes).ok()?)
     } else {
         parse_launch_agent(std::str::from_utf8(bytes).ok()?)
     }
 }
 
-fn parse_launch_agent_dict(dict: &[(String, PlistValue)]) -> Option<ParsedLaunchAgent> {
+fn parse_launchd_dict(dict: &[(String, PlistValue)], daemon: bool) -> Option<ParsedLaunchAgent> {
     let get = |k: &str| plist_get(dict, k);
     let label = get("Label")?.as_str()?.trim().to_string();
     if label.is_empty() {
@@ -1869,7 +1935,31 @@ fn parse_launch_agent_dict(dict: &[(String, PlistValue)]) -> Option<ParsedLaunch
     let run_at_load = get("RunAtLoad").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut triggers: Vec<String> = Vec::new();
     if run_at_load {
-        triggers.push("runs at login".into());
+        triggers.push(if daemon {
+            "runs at boot".into()
+        } else {
+            "runs at login".into()
+        });
+    }
+    // Daemons run as root unless the plist names a user;
+    // agents run as the logged-in user and launchd ignores
+    // UserName for them, so it is only reported for daemons.
+    let user_name = if daemon {
+        match get("UserName").and_then(|v| v.as_str()) {
+            Some(name) if !name.trim().is_empty() => Some(crate::bounded::truncate_chars(
+                &sanitize_single_line(name.trim()),
+                crate::bounded::MAX_NAME_CHARS,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if daemon {
+        triggers.push(match &user_name {
+            Some(name) => format!("as user {name}"),
+            None => "as root".into(),
+        });
     }
     match get("KeepAlive") {
         Some(PlistValue::Bool(true)) => triggers.push("kept alive".into()),
@@ -1911,6 +2001,9 @@ fn parse_launch_agent_dict(dict: &[(String, PlistValue)]) -> Option<ParsedLaunch
     }
     let comment = if triggers.is_empty() {
         "on demand — does not run at login".to_string()
+    } else if daemon && !run_at_load && triggers.len() == 1 {
+        // Only the run-as identity: nothing starts it at boot.
+        format!("on demand — does not run at boot · {}", triggers[0])
     } else {
         triggers.join(" · ")
     };
@@ -1930,6 +2023,7 @@ fn parse_launch_agent_dict(dict: &[(String, PlistValue)]) -> Option<ParsedLaunch
         ),
         disabled: get("Disabled").and_then(|v| v.as_bool()).unwrap_or(false),
         run_at_load,
+        user_name,
         comment: crate::bounded::truncate_chars(
             &sanitize_display(&comment),
             crate::bounded::MAX_NAME_CHARS,
@@ -1950,6 +2044,96 @@ pub fn launch_agent_dirs_from_env(home: Option<&str>) -> Option<(PathBuf, Vec<Pa
     ))
 }
 
+/// Read one launchd directory (agents or daemons) into
+/// `entries`, counting malformed/oversized/unreadable plists
+/// in `skipped` and cap hits in `truncated`. Bounded exactly
+/// like every other startup scan.
+fn read_launchd_dir(
+    dir: &Path,
+    source: StartupSource,
+    kind: StartupKind,
+    entries: &mut Vec<StartupEntry>,
+    skipped: &mut usize,
+    truncated: &mut bool,
+) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut in_dir = 0usize;
+    for (examined, item) in read.flatten().enumerate() {
+        if examined >= MAX_STARTUP_DIR_ITEMS || in_dir >= MAX_STARTUP_ENTRIES_PER_DIR {
+            *truncated = true;
+            break;
+        }
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("plist") {
+            continue;
+        }
+        // Bounded read: a launchd plist is small; a huge
+        // (or non-regular) file is not one, whatever its name
+        // says, and is never materialised whole.
+        let Ok(bytes) = read_bounded_bytes(&path, MAX_PLIST_BYTES) else {
+            *skipped += 1;
+            continue;
+        };
+        in_dir += 1;
+        let parsed = if kind == StartupKind::LaunchDaemon {
+            parse_launch_daemon_bytes(&bytes)
+        } else {
+            parse_launch_agent_bytes(&bytes)
+        };
+        let Some(parsed) = parsed else {
+            *skipped += 1;
+            continue;
+        };
+        entries.push(StartupEntry {
+            // Path is the unique key: labels can repeat across
+            // directories and both copies stay listed.
+            id: path.display().to_string(),
+            name: parsed.label,
+            comment: parsed.comment,
+            exec: parsed.exec,
+            icon: String::new(),
+            path,
+            source,
+            kind,
+            status: if parsed.disabled {
+                StartupStatus::Disabled
+            } else {
+                StartupStatus::Enabled
+            },
+            overrides_system: false,
+            only_show_in: Vec::new(),
+            not_show_in: Vec::new(),
+        });
+    }
+}
+
+fn launchd_scan_note(skipped: usize, truncated: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if skipped > 0 {
+        parts.push(format!(
+            "{skipped} plist{} skipped (malformed, oversized or unreadable)",
+            if skipped == 1 { "" } else { "s" }
+        ));
+    }
+    if truncated {
+        parts.push(format!(
+            "scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn sort_startup_entries(entries: &mut [StartupEntry]) {
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
 /// Scan explicit LaunchAgents directories (the testable core).
 /// Unlike XDG there is no shadowing rule to apply: a user agent
 /// and a system agent with the same label are both listed (the
@@ -1961,91 +2145,111 @@ pub fn scan_launch_agents_in(user_dir: &Path, system_dirs: &[PathBuf]) -> Startu
     let mut entries: Vec<StartupEntry> = Vec::new();
     let mut skipped = 0usize;
     let mut truncated = false;
-    let mut read_dir = |dir: &Path, source: StartupSource, entries: &mut Vec<StartupEntry>| {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut in_dir = 0usize;
-        for (examined, item) in read.flatten().enumerate() {
-            if examined >= MAX_STARTUP_DIR_ITEMS || in_dir >= MAX_STARTUP_ENTRIES_PER_DIR {
-                truncated = true;
-                break;
-            }
-            let path = item.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("plist") {
-                continue;
-            }
-            // Bounded read: a LaunchAgent plist is small; a huge
-            // (or non-regular) file is not one, whatever its name
-            // says, and is never materialised whole.
-            let Ok(bytes) = read_bounded_bytes(&path, MAX_PLIST_BYTES) else {
-                skipped += 1;
-                continue;
-            };
-            in_dir += 1;
-            let Some(parsed) = parse_launch_agent_bytes(&bytes) else {
-                skipped += 1;
-                continue;
-            };
-            entries.push(StartupEntry {
-                // Path is the unique key: labels can repeat across
-                // directories and both copies stay listed.
-                id: path.display().to_string(),
-                name: parsed.label,
-                comment: parsed.comment,
-                exec: parsed.exec,
-                icon: String::new(),
-                path,
-                source,
-                kind: StartupKind::LaunchAgent,
-                status: if parsed.disabled {
-                    StartupStatus::Disabled
-                } else {
-                    StartupStatus::Enabled
-                },
-                overrides_system: false,
-                only_show_in: Vec::new(),
-                not_show_in: Vec::new(),
-            });
-        }
-    };
     for dir in system_dirs {
-        read_dir(dir, StartupSource::System, &mut entries);
+        read_launchd_dir(
+            dir,
+            StartupSource::System,
+            StartupKind::LaunchAgent,
+            &mut entries,
+            &mut skipped,
+            &mut truncated,
+        );
     }
     let system_labels: std::collections::HashSet<String> =
         entries.iter().map(|e| e.name.clone()).collect();
     let before = entries.len();
-    read_dir(user_dir, StartupSource::User, &mut entries);
+    read_launchd_dir(
+        user_dir,
+        StartupSource::User,
+        StartupKind::LaunchAgent,
+        &mut entries,
+        &mut skipped,
+        &mut truncated,
+    );
     for entry in &mut entries[before..] {
         entry.overrides_system = system_labels.contains(&entry.name);
     }
-    entries.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    sort_startup_entries(&mut entries);
     StartupScan {
         entries,
         kind: StartupKind::LaunchAgent,
         user_dir: user_dir.to_path_buf(),
         system_dirs: system_dirs.to_vec(),
+        daemon_dirs: Vec::new(),
         supported: true,
-        note: {
-            let mut parts: Vec<String> = Vec::new();
-            if skipped > 0 {
-                parts.push(format!(
-                    "{skipped} plist{} skipped (malformed, oversized or unreadable)",
-                    if skipped == 1 { "" } else { "s" }
-                ));
-            }
-            if truncated {
-                parts.push(format!(
-                    "scan truncated at {MAX_STARTUP_ENTRIES_PER_DIR} entries per folder"
-                ));
-            }
-            (!parts.is_empty()).then(|| parts.join("; "))
-        },
+        note: launchd_scan_note(skipped, truncated),
+    }
+}
+
+/// The macOS LaunchDaemon directories (boot-time services).
+pub fn launch_daemon_dirs() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/Library/LaunchDaemons"),
+        PathBuf::from("/System/Library/LaunchDaemons"),
+    ]
+}
+
+/// Scan explicit LaunchDaemon directories (the testable
+/// core). Daemons are administrator-owned and run at boot
+/// (as root unless `UserName` says otherwise), so every
+/// entry is read-only here; duplicate labels across the two
+/// folders both stay listed, as with agents.
+pub fn scan_launch_daemons_in(daemon_dirs: &[PathBuf]) -> StartupScan {
+    let mut entries: Vec<StartupEntry> = Vec::new();
+    let mut skipped = 0usize;
+    let mut truncated = false;
+    for dir in daemon_dirs {
+        read_launchd_dir(
+            dir,
+            StartupSource::System,
+            StartupKind::LaunchDaemon,
+            &mut entries,
+            &mut skipped,
+            &mut truncated,
+        );
+    }
+    sort_startup_entries(&mut entries);
+    StartupScan {
+        entries,
+        kind: StartupKind::LaunchDaemon,
+        user_dir: PathBuf::new(),
+        system_dirs: daemon_dirs.to_vec(),
+        daemon_dirs: daemon_dirs.to_vec(),
+        supported: true,
+        note: launchd_scan_note(skipped, truncated),
+    }
+}
+
+/// The full macOS launchd scan: LaunchAgents plus
+/// LaunchDaemons in one list, kind labelled per entry.
+/// A label that exists as both an agent and a daemon stays
+/// listed twice (they are different launchd domains); the
+/// user-agent same-label flag still only compares against
+/// system agents, exactly as the agent-only scan did.
+pub fn scan_macos_launchd_in(
+    user_dir: &Path,
+    system_dirs: &[PathBuf],
+    daemon_dirs: &[PathBuf],
+) -> StartupScan {
+    let agents = scan_launch_agents_in(user_dir, system_dirs);
+    let daemons = scan_launch_daemons_in(daemon_dirs);
+    let mut entries = agents.entries;
+    entries.extend(daemons.entries);
+    sort_startup_entries(&mut entries);
+    let note = match (agents.note, daemons.note) {
+        (Some(a), Some(d)) => Some(format!("{a}; daemons: {d}")),
+        (Some(a), None) => Some(a),
+        (None, Some(d)) => Some(format!("daemons: {d}")),
+        (None, None) => None,
+    };
+    StartupScan {
+        entries,
+        kind: StartupKind::LaunchAgent,
+        user_dir: user_dir.to_path_buf(),
+        system_dirs: system_dirs.to_vec(),
+        daemon_dirs: daemon_dirs.to_vec(),
+        supported: true,
+        note,
     }
 }
 
@@ -2280,6 +2484,7 @@ pub fn scan_windows_startup_dirs(user_dir: &Path, common_dir: &Path) -> StartupS
         } else {
             vec![common_dir.to_path_buf()]
         },
+        daemon_dirs: Vec::new(),
         supported: true,
         note: Some(if truncated {
             format!(
@@ -2596,6 +2801,7 @@ pub fn filter_startup<'a>(entries: &'a [StartupEntry], query: &str) -> Vec<&'a S
                 || e.comment.to_ascii_lowercase().contains(&q)
                 || e.exec.to_ascii_lowercase().contains(&q)
                 || e.id.to_ascii_lowercase().contains(&q)
+                || e.kind.label().to_ascii_lowercase().contains(&q)
         })
         .collect()
 }
@@ -2773,7 +2979,7 @@ fn set_launch_agent_enabled(
 /// and any vendor keys survive) with `Hidden` (and the GNOME
 /// key, when present in the file) flipped. LaunchAgents flip
 /// the `Disabled` key in the user's own plist; system agents
-/// refuse honestly. Windows Startup files move into or out of
+/// and LaunchDaemons refuse honestly. Windows Startup files move into or out of
 /// the user folder's `Disabled` subfolder, never overwriting;
 /// common-folder entries refuse honestly. Returns a human
 /// summary of exactly what was written or moved where.
@@ -2782,6 +2988,15 @@ pub fn set_startup_enabled(
     enabled: bool,
     user_dir: &Path,
 ) -> Result<String, String> {
+    if entry.kind == StartupKind::LaunchDaemon {
+        return Err(format!(
+            "{} is a LaunchDaemon ({}); it runs at boot under administrator \
+             ownership, and changing it needs administrator rights and a \
+             launchd reload, so it stays read-only here.",
+            entry.name,
+            entry.path.display()
+        ));
+    }
     if entry.status.is_enabled() == enabled {
         return Ok(format!(
             "{} is already {}.",
@@ -3234,10 +3449,175 @@ mod tests {
         assert!(note.contains("2 plists skipped"), "{note}");
         assert!(scan.summary_label().contains("2 plists skipped"));
         assert_eq!(filter_startup(&scan.entries, "cloudsync").len(), 2);
-        // Empty scan explains itself, LaunchDaemons included.
+        // Empty scan explains itself; Login Items stay unshown.
         let empty = scan_launch_agents_in(&base.join("none"), &[]);
         assert!(empty.empty_message().contains("No LaunchAgents"));
-        assert!(empty.empty_message().contains("LaunchDaemons"));
+        assert!(empty.empty_message().contains("Login Items are not shown"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_launch_daemon_reports_boot_and_run_as() {
+        let root = parse_launch_daemon(
+            "<plist><dict><key>Label</key><string>com.example.helper</string>\
+             <key>Program</key><string>/Library/PrivilegedHelperTools/helper</string>\
+             <key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(root.user_name, None);
+        assert!(root.comment.contains("runs at boot"), "{}", root.comment);
+        assert!(root.comment.contains("as root"), "{}", root.comment);
+        assert!(!root.comment.contains("login"), "{}", root.comment);
+        let named = parse_launch_daemon(
+            "<plist><dict><key>Label</key><string>com.example.backup</string>\
+             <key>Program</key><string>/usr/local/libexec/backup</string>\
+             <key>UserName</key><string>_backup</string>\
+             <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer></dict>\
+             </dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(named.user_name.as_deref(), Some("_backup"));
+        assert!(
+            named.comment.contains("as user _backup"),
+            "{}",
+            named.comment
+        );
+        // No trigger at all: on demand at boot, identity still named.
+        let idle = parse_launch_daemon(
+            "<plist><dict><key>Label</key><string>com.example.idle</string>\
+             <key>Program</key><string>/usr/local/libexec/idle</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(idle.comment, "on demand — does not run at boot · as root");
+        // Agents keep login wording and ignore UserName.
+        let agent = parse_launch_agent(
+            "<plist><dict><key>Label</key><string>com.example.agent</string>\
+             <key>Program</key><string>/bin/agent</string>\
+             <key>UserName</key><string>someone</string>\
+             <key>RunAtLoad</key><true/></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(agent.user_name, None);
+        assert_eq!(agent.comment, "runs at login");
+        // Hostile UserName is sanitised like every display field.
+        let hostile = parse_launch_daemon(
+            "<plist><dict><key>Label</key><string>com.example.x</string>\
+             <key>Program</key><string>/bin/x</string>\
+             <key>UserName</key><string>root\u{202e}evil</string></dict></plist>",
+        )
+        .unwrap();
+        assert!(!hostile.comment.contains('\u{202e}'), "{}", hostile.comment);
+    }
+
+    #[test]
+    fn scan_launch_daemons_and_merged_macos_scan() {
+        let base = temp_dir("daemons");
+        let (user, sys, daemons, sys_daemons) = (
+            base.join("user"),
+            base.join("sys"),
+            base.join("daemons"),
+            base.join("sys-daemons"),
+        );
+        write(&user, "com.example.CloudSync.plist", AGENT);
+        write(
+            &daemons,
+            "com.example.CloudSync.plist",
+            "<plist><dict><key>Label</key><string>com.example.CloudSync</string>\
+             <key>Program</key><string>/Library/PrivilegedHelperTools/sync</string>\
+             <key>RunAtLoad</key><true/></dict></plist>",
+        );
+        write(
+            &daemons,
+            "com.example.vpn.plist",
+            "<plist><dict><key>Label</key><string>com.example.vpn</string>\
+             <key>Program</key><string>/usr/local/libexec/vpn</string>\
+             <key>Disabled</key><true/></dict></plist>",
+        );
+        write(&sys_daemons, "broken.plist", "<plist><dict>");
+        write(&daemons, "notes.txt", "not a plist");
+
+        let scan = scan_launch_daemons_in(&[daemons.clone(), sys_daemons.clone()]);
+        assert_eq!(scan.kind, StartupKind::LaunchDaemon);
+        assert_eq!(scan.entries.len(), 2);
+        assert_eq!(scan.enabled_count(), 1);
+        assert!(scan.entries.iter().all(|e| !e.can_toggle()));
+        assert!(scan
+            .entries
+            .iter()
+            .all(|e| e.kind == StartupKind::LaunchDaemon));
+        let note = scan.note.clone().unwrap();
+        assert!(note.contains("1 plist skipped"), "{note}");
+        assert_eq!(filter_startup(&scan.entries, "launchdaemon").len(), 2);
+        let empty = scan_launch_daemons_in(&[base.join("none")]);
+        assert!(empty.empty_message().contains("No LaunchDaemons"));
+        assert!(empty.empty_message().contains("Login Items are not shown"));
+
+        // Merged: same label as agent and daemon both listed,
+        // kinds distinct, daemon never flagged as an override.
+        let merged = scan_macos_launchd_in(
+            &user,
+            std::slice::from_ref(&sys),
+            &[daemons.clone(), sys_daemons.clone()],
+        );
+        assert_eq!(merged.entries.len(), 3);
+        assert_eq!(merged.daemon_dirs.len(), 2);
+        let sync: Vec<_> = merged
+            .entries
+            .iter()
+            .filter(|e| e.name == "com.example.CloudSync")
+            .collect();
+        assert_eq!(sync.len(), 2);
+        assert!(sync.iter().any(|e| e.kind == StartupKind::LaunchAgent));
+        let daemon = sync
+            .iter()
+            .find(|e| e.kind == StartupKind::LaunchDaemon)
+            .unwrap();
+        assert!(!daemon.overrides_system);
+        assert!(
+            daemon.comment.contains("runs at boot"),
+            "{}",
+            daemon.comment
+        );
+        let note = merged.note.clone().unwrap();
+        assert!(note.contains("daemons: 1 plist skipped"), "{note}");
+        // Empty merged scan names every folder it looked in.
+        let empty = scan_macos_launchd_in(&base.join("u2"), &[], &[base.join("d2")]);
+        let msg = empty.empty_message();
+        assert!(msg.contains("No LaunchAgents or LaunchDaemons"), "{msg}");
+        assert!(msg.contains("Login Items are not shown"), "{msg}");
+        assert_eq!(
+            launch_daemon_dirs(),
+            vec![
+                PathBuf::from("/Library/LaunchDaemons"),
+                PathBuf::from("/System/Library/LaunchDaemons")
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn toggle_launch_daemon_refuses_and_file_untouched() {
+        let base = temp_dir("daemon-toggle");
+        let daemons = base.join("daemons");
+        write(
+            &daemons,
+            "com.example.helper.plist",
+            "<plist><dict><key>Label</key><string>com.example.helper</string>\
+             <key>Program</key><string>/Library/PrivilegedHelperTools/helper</string>\
+             <key>RunAtLoad</key><true/></dict></plist>",
+        );
+        let scan = scan_launch_daemons_in(std::slice::from_ref(&daemons));
+        let entry = scan.entries[0].clone();
+        let before = std::fs::read_to_string(daemons.join("com.example.helper.plist")).unwrap();
+        for enabled in [false, true] {
+            let err = set_startup_enabled(&entry, enabled, &base).unwrap_err();
+            assert!(err.contains("LaunchDaemon"), "{err}");
+            assert!(err.contains("read-only"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(daemons.join("com.example.helper.plist")).unwrap(),
+            before
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

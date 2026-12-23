@@ -69,7 +69,14 @@ impl Filter {
         }
     }
     pub fn is_none(&self) -> bool {
-        matches!(self, Filter::None)
+        // Semantic, like the edit identity checks: a
+        // Sharpen whose amount clamps to 0 renders the
+        // identity, so it is not an applied step.
+        match self {
+            Filter::None => true,
+            Filter::Sharpen { amount, .. } => amount.is_nan() || *amount <= 0.0,
+            _ => false,
+        }
     }
 }
 
@@ -119,8 +126,12 @@ fn consistent(img: &Image) -> bool {
 pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) -> Image {
     // A non-finite kernel/bias produced a black image
     // reported as a successful filter.
+    // Bias is in channel units (emboss uses 128): a
+    // finite-but-absurd bias packed as a solid colour
+    // reported as a successful filter.
     if !consistent(img)
         || !bias.is_finite()
+        || bias.abs() > 1024.0
         || (divisor != 0.0 && !divisor.is_finite())
         || kernel.iter().flatten().any(|v| !v.is_finite())
     {

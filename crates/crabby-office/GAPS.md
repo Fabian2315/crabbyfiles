@@ -1208,3 +1208,36 @@ edge semantics (basis-1 denominators, TBILLEQ beyond 182
 days, February 30/360 corners, ACCRINT calc-method
 corners, YEARFRAC reversed dates) unverified (testing
 backlog); no GUI function-picker entry.
+
+Odd-coupon + AMORDEGRC family closed (chief lane 4,
+2026-12-22 16:41 EST): `ODDFPRICE`/`ODDFYIELD`/
+`ODDLPRICE`/`ODDLYIELD` and `AMORDEGRC` as real
+evaluated functions (previously absent, the documented
+remainder of the securities family). One quasi-coupon
+cashflow model in `src/bond_funcs.rs`: quasi periods
+anchored on the first-coupon (ODDF) or last-interest
+(ODDL) date, each overlapped quasi period contributing
+overlap days over its normal length, which reduces to
+Excel's DFC/E + A/E + DSC/E short-first form and the
+Nq + DSC/E long-first form; first/final coupons scaled
+by the issue-to-first / last-to-maturity fraction,
+accrued subtracted, regular coupons to maturity,
+ODDFYIELD by bisection inversion, ODDL with Excel's
+simple-interest final-period discount and algebraic
+ODDLYIELD inverse. Date order
+(maturity > first_coupon > settlement > issue;
+maturity > settlement > last_interest), negative
+rate/yield and non-positive price/redemption refuse
+`#NUM!`. `AMORDEGRC`: French degressive depreciation,
+coefficient by rounded-up life (1.5 for 3-4 years, 2
+for 5-6, 2.5 beyond), prorated rounded period 0,
+declining book with whole-unit rounding, 50% of book
+in the preceding-last period and 100% in the last
+(total can exceed cost minus salvage), zero past the
+last period, basis 2 and life rounding under 3 years
+refuse `#NUM!`. Elementwise broadcast; pre-2007
+built-ins, bare .xlsx/.ods spelling. Still open:
+Excel/LibreOffice recalculation of quasi-period
+month-end corners and AMORDEGRC salvage interaction in
+the final periods unverified (testing backlog); no GUI
+function-picker entry; no real Windows/macOS proof.

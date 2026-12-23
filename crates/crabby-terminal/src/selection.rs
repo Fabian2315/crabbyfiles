@@ -389,7 +389,17 @@ impl Selection {
 /// capped at [`MAX_WORD_CHARS`]. Returns `None` on whitespace
 /// or past the line's end. `col` is a char/cell column.
 pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
-    let chars: Vec<char> = line.chars().collect();
+    // Collect only the window expansion can reach: the whole
+    // line was allocated before the cap applied, so a click
+    // at column 0 of a 64 MiB line cost ~256 MiB (proof 12).
+    let half = MAX_WORD_CHARS / 2;
+    let win_start = col.saturating_sub(half);
+    let chars: Vec<char> = line
+        .chars()
+        .skip(win_start)
+        .take(half.saturating_mul(2).saturating_add(1))
+        .collect();
+    let col = col - win_start;
     let ch = *chars.get(col)?;
     if !is_word_char(ch) {
         return None;
@@ -407,7 +417,7 @@ pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
     }
     // Clicking the trimmed punctuation itself still selects
     // the token before it.
-    Some((start, end))
+    Some((start + win_start, end + win_start))
 }
 
 fn is_word_char(c: char) -> bool {

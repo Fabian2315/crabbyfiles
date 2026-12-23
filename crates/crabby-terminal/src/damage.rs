@@ -226,6 +226,12 @@ impl DamageTracker {
         }
     }
 
+    /// Total recorded damage spans awaiting the next frame
+    /// (host memory gauge; bounded per row by the tracker).
+    pub fn pending_spans(&self) -> usize {
+        self.spans.iter().map(Vec::len).sum()
+    }
+
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -268,8 +274,11 @@ impl DamageTracker {
                     // covered needs no more spans.
                     if spans.len() < 256 {
                         spans.push((rect.x, rect.right()));
-                    } else if let Some(first) = spans.first_mut() {
-                        *first = (0, self.cols);
+                    } else {
+                        // Collapse, don't keep 256 spans plus a
+                        // full-row span for scrolls to split.
+                        spans.clear();
+                        spans.push((0, self.cols));
                     }
                 }
             }
@@ -404,6 +413,15 @@ impl DamageTracker {
         for (row, x0, x1) in moved {
             if let Some(spans) = self.spans.get_mut(row) {
                 spans.push((x0, x1));
+            }
+        }
+        // Scroll-splitting must obey the same per-row cap as
+        // mark_rect: alternating mark/scroll otherwise grew
+        // spans without bound within one frame (proof 12).
+        for spans in &mut self.spans {
+            if spans.len() > 256 {
+                spans.clear();
+                spans.push((0, self.cols));
             }
         }
     }

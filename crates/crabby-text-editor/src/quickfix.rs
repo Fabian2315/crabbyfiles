@@ -277,16 +277,27 @@ impl QuickfixList {
                 item.message.as_str(),
             )));
         }
+        // Current follows its item: clamping the index after
+        // removals before it pointed at a different problem.
+        let old_current = self.current.and_then(|cur| self.items.get(cur).cloned());
+        let mut mapping: Vec<Option<usize>> = Vec::with_capacity(self.items.len());
+        let mut new_index = 0usize;
+        for &k in &keep {
+            if k {
+                mapping.push(Some(new_index));
+                new_index += 1;
+            } else {
+                mapping.push(None);
+            }
+        }
         let mut keep = keep.into_iter();
         self.items.retain(|_| keep.next().unwrap_or(false));
         if let Some(cur) = self.current {
-            if cur >= self.items.len() {
-                self.current = if self.items.is_empty() {
-                    None
-                } else {
-                    Some(self.items.len() - 1)
-                };
-            }
+            self.current = mapping.get(cur).copied().flatten().or_else(|| {
+                old_current
+                    .as_ref()
+                    .and_then(|item| self.items.iter().position(|i| i == item))
+            });
         }
         before - self.items.len()
     }
@@ -427,27 +438,42 @@ impl QuickfixList {
             }
         };
         let before = self.items.len();
-        self.items.retain_mut(|item| {
-            if item.path != path {
-                return true;
-            }
-            if removed > 0 && item.line >= start_line && item.line < end {
-                return false;
-            }
-            if item.line >= end {
-                item.line = shift(item.line);
-                if let Some(end_line) = item.end_line {
-                    if end_line >= end {
-                        item.end_line = Some(shift(end_line));
+        let old_current = self.current;
+        let mut new_current = None;
+        let mut kept: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
+        for (idx, mut item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            if item.path == path {
+                if removed > 0 && item.line >= start_line && item.line < end {
+                    continue;
+                }
+                if item.line >= end {
+                    item.line = shift(item.line);
+                    if let Some(end_line) = item.end_line {
+                        if end_line >= end {
+                            item.end_line = Some(shift(end_line));
+                        }
+                    }
+                } else if let Some(end_line) = item.end_line {
+                    // Span end inside the removed lines: clamp
+                    // to the last replacement line instead of
+                    // pointing into shifted text.
+                    if removed > 0 && end_line >= start_line && end_line < end {
+                        item.end_line = Some(if inserted > 0 {
+                            start_line + inserted - 1
+                        } else {
+                            start_line.saturating_sub(1)
+                        });
                     }
                 }
             }
-            true
-        });
-        if let Some(cur) = self.current {
-            if cur >= self.items.len() {
-                self.current = self.items.len().checked_sub(1);
+            if old_current == Some(idx) {
+                new_current = Some(kept.len());
             }
+            kept.push(item);
+        }
+        self.items = kept;
+        if old_current.is_some() {
+            self.current = new_current.or_else(|| self.items.len().checked_sub(1));
         }
         before - self.items.len()
     }
@@ -455,11 +481,21 @@ impl QuickfixList {
     /// Drop every item for `path` (file closed/deleted).
     pub fn remove_path(&mut self, path: &str) -> usize {
         let before = self.items.len();
-        self.items.retain(|i| i.path != path);
-        if let Some(cur) = self.current {
-            if cur >= self.items.len() {
-                self.current = self.items.len().checked_sub(1);
+        let old_current = self.current;
+        let mut new_current = None;
+        let mut kept: Vec<QuickfixItem> = Vec::with_capacity(self.items.len());
+        for (idx, item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            if item.path == path {
+                continue;
             }
+            if old_current == Some(idx) {
+                new_current = Some(kept.len());
+            }
+            kept.push(item);
+        }
+        self.items = kept;
+        if old_current.is_some() {
+            self.current = new_current.or_else(|| self.items.len().checked_sub(1));
         }
         before - self.items.len()
     }
@@ -510,6 +546,9 @@ pub fn parse_output(text: &str) -> ParseReport {
     for raw in lines.iter().take(MAX_PARSE_LINES) {
         let line = raw.trim_end();
         if line.trim().is_empty() {
+            // An ESLint block ends at the blank line; rows
+            // after it must not attach to the stale header.
+            eslint_path = None;
             continue;
         }
         let trimmed = line.trim_start();
@@ -530,6 +569,10 @@ pub fn parse_output(text: &str) -> ParseReport {
         }
         // rustc header: `error[E0308]: msg`, `warning: msg`.
         if let Some((severity, code, message)) = parse_rustc_header(trimmed) {
+            if pending.is_some() {
+                // Previous header never got its location.
+                report.unparsed_lines += 1;
+            }
             pending = Some((severity, code, message));
             continue;
         }
@@ -607,12 +650,37 @@ pub fn parse_output(text: &str) -> ParseReport {
             eslint_path = Some(truncate_chars(trimmed, MAX_PATH_CHARS));
             continue;
         }
+        // Any other content ends an ESLint block / Python
+        // traceback: later rows/exceptions are not theirs.
+        eslint_path = None;
+        if !line.starts_with([' ', '\t']) {
+            // Indented source lines belong to the traceback;
+            // a column-0 line that is not its exception ends it.
+            py_frames.clear();
+        }
+        report.unparsed_lines += 1;
+    }
+    if pending.is_some() {
         report.unparsed_lines += 1;
     }
     report
 }
 
 /// `path:line:col` or `path:line` (1-based in, 0-based out).
+/// Canonical 1-based position: digits only, no sign, no
+/// leading zeros, at least 1. (`a.rs:1:0`, `+1`, `01` were
+/// silently repaired to a neighbouring location.)
+fn parse_pos(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    let v: usize = s.parse().ok()?;
+    (v >= 1).then_some(v)
+}
+
 fn parse_location(s: &str) -> Option<(String, usize, usize)> {
     let (path, line, col) = split_path_line_col(s)?;
     Some((path, line, col.unwrap_or(0)))
@@ -625,21 +693,33 @@ fn split_path_line_col(s: &str) -> Option<(String, usize, Option<usize>)> {
     let mut parts: Vec<&str> = s.rsplitn(3, ':').collect();
     parts.reverse();
     if parts.len() == 3 {
-        if let (Ok(line), Ok(col)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
-            if line >= 1 && !parts[0].is_empty() {
+        if let (Some(line), Some(col)) = (parse_pos(parts[1]), parse_pos(parts[2])) {
+            if !parts[0].is_empty() {
                 return Some((
                     truncate_chars(parts[0], MAX_PATH_CHARS),
                     line - 1,
-                    Some(col.saturating_sub(1)),
+                    Some(col - 1),
                 ));
             }
         }
     }
+    // A position-shaped but non-canonical middle segment
+    // ("a.rs:+1:1", "a.rs:01:1") must not fall back to
+    // path="a.rs:+1", line=1.
+    if parts.len() == 3
+        && parse_pos(parts[2]).is_some()
+        && !parts[1].is_empty()
+        && parts[1]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+    {
+        return None;
+    }
     let mut parts: Vec<&str> = s.rsplitn(2, ':').collect();
     parts.reverse();
     if parts.len() == 2 {
-        if let Ok(line) = parts[1].parse::<usize>() {
-            if line >= 1 && !parts[0].is_empty() {
+        if let Some(line) = parse_pos(parts[1]) {
+            if !parts[0].is_empty() {
                 return Some((truncate_chars(parts[0], MAX_PATH_CHARS), line - 1, None));
             }
         }
@@ -683,10 +763,7 @@ fn parse_python_frame(line: &str) -> Option<QuickfixItem> {
         Some((n, r)) => (n, Some(r.trim())),
         None => (rest, None),
     };
-    let line_no: usize = num.trim().parse().ok()?;
-    if line_no == 0 {
-        return None;
-    }
+    let line_no: usize = parse_pos(num.trim())?;
     let func = rest.and_then(|r| r.strip_prefix("in "));
     let message = match func {
         Some(f) => format!("in {}", f.trim()),
@@ -728,8 +805,8 @@ fn parse_eslint_row(path: &str, line: &str) -> Option<QuickfixItem> {
         .filter(|f| !f.is_empty());
     let loc = fields.next()?;
     let (l, c) = loc.split_once(':')?;
-    let line_no: usize = l.parse().ok()?;
-    let col_no: usize = c.parse().ok()?;
+    let line_no: usize = parse_pos(l)?;
+    let col_no: usize = parse_pos(c)?;
     let rest = line[loc.len()..].trim_start();
     let (sev_word, rest) = rest.split_once(char::is_whitespace)?;
     let severity = Severity::from_name(sev_word)?;
@@ -747,13 +824,7 @@ fn parse_eslint_row(path: &str, line: &str) -> Option<QuickfixItem> {
         }
         _ => (rest.to_string(), None),
     };
-    let mut item = QuickfixItem::new(
-        path,
-        line_no.saturating_sub(1),
-        col_no.saturating_sub(1),
-        severity,
-        message,
-    );
+    let mut item = QuickfixItem::new(path, line_no - 1, col_no - 1, severity, message);
     item.code = code;
     item.source = Some("eslint".into());
     Some(item)
@@ -773,21 +844,12 @@ fn parse_msvc(line: &str) -> Option<QuickfixItem> {
     }
     let inside = &line[open + 1..close];
     let (l, c) = match inside.split_once(',') {
-        Some((l, c)) => (
-            l.trim().parse::<usize>().ok()?,
-            c.trim().parse::<usize>().ok()?,
-        ),
-        None => (inside.trim().parse::<usize>().ok()?, 1),
+        Some((l, c)) => (parse_pos(l.trim())?, parse_pos(c.trim())?),
+        None => (parse_pos(inside.trim())?, 1),
     };
     let rest = line[close + 1..].strip_prefix(':')?.trim_start();
     let (severity, code, message) = parse_severity_prefix(rest)?;
-    let mut item = QuickfixItem::new(
-        path,
-        l.saturating_sub(1),
-        c.saturating_sub(1),
-        severity,
-        message,
-    );
+    let mut item = QuickfixItem::new(path, l - 1, c - 1, severity, message);
     item.code = code;
     Some(item)
 }
@@ -1138,5 +1200,61 @@ ValueError: bad
         let report = parse_output(&s);
         assert!(!report.items.is_empty());
         assert!(report.items[0].message.chars().count() <= MAX_MESSAGE_CHARS);
+    }
+    #[test]
+    fn proof12_parse_rejects_zero_and_noncanonical_positions() {
+        let report = parse_output(
+            "a.rs:1:0: error: x\na.rs:+1:1: error: y\na.rs:01:1: error: z\nb.rs(0,0): error C1: w\n",
+        );
+        assert!(report.items.is_empty(), "{:?}", report.items);
+        let report = parse_output("/x/app.js\n  0:0  error  msg  rule\n");
+        assert!(report.items.is_empty(), "{:?}", report.items);
+    }
+    #[test]
+    fn proof12_current_follows_item_through_removals() {
+        let mut list = QuickfixList::from_items(
+            "t",
+            vec![
+                item("a.rs", 0, Severity::Error, "a"),
+                item("b.rs", 0, Severity::Error, "b"),
+                item("c.rs", 0, Severity::Error, "c"),
+                item("d.rs", 0, Severity::Error, "d"),
+            ],
+        );
+        list.goto(2);
+        list.remove_path("a.rs");
+        assert_eq!(list.current().unwrap().message, "c");
+        let mut list = QuickfixList::from_items(
+            "t",
+            vec![
+                item("a.rs", 0, Severity::Error, "x"),
+                item("a.rs", 0, Severity::Error, "x"),
+                item("a.rs", 1, Severity::Error, "y"),
+                item("a.rs", 2, Severity::Error, "z"),
+            ],
+        );
+        list.goto(2);
+        list.dedupe();
+        assert_eq!(list.current().unwrap().message, "y");
+    }
+    #[test]
+    fn proof12_apply_edit_clamps_span_end_inside_removed() {
+        let mut it = item("a.rs", 2, Severity::Error, "span");
+        it.end_line = Some(5);
+        let mut list = QuickfixList::from_items("t", vec![it]);
+        list.apply_edit("a.rs", 4, 3, 1);
+        assert_eq!(list.items()[0].line, 2);
+        assert_eq!(list.items()[0].end_line, Some(4));
+    }
+    #[test]
+    fn proof12_stale_eslint_header_and_dropped_rustc_header() {
+        let report = parse_output("/x/app.js\nprose line here\n  1:1  error  msg  rule\n");
+        assert!(report.items.is_empty(), "{:?}", report.items);
+        let report = parse_output("error: boom\nwarning: hi\n --> a.rs:1:1\n");
+        assert_eq!(report.items.len(), 1);
+        assert!(
+            report.unparsed_lines >= 1,
+            "dropped header counted: {report:?}"
+        );
     }
 }

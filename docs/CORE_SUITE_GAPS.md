@@ -19,9 +19,16 @@ nothing here claims real-Windows/Mac proof.
   coupon schedules, accrued interest, price/yield/duration,
   discount and T-bill formulas, elementwise broadcast, bare
   .xlsx/.ods spellings. VM tests only.
-- Still open: odd-coupon `ODDF*`/`ODDL*` and `AMORDEGRC`
-  absent, Excel/LibreOffice recalculation of edge semantics
-  unverified, no GUI function-picker entry, no
+- Odd-coupon `ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/
+  `ODDLYIELD` and `AMORDEGRC` closed 2026-12-22 16:41
+  EST (chief lane 4): quasi-coupon cashflow model,
+  bisection/algebraic yield inverses, French degressive
+  depreciation with life-band coefficient and 50%/100%
+  final periods.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry, no
+  real Windows/macOS proof.
+
 ## Notes reminders fire while closed (2026-12-22, chief lane 5)
 
 - Closed: reminders were in-app only; nothing fired while
@@ -181,10 +188,24 @@ nothing here claims real-Windows/Mac proof.
   `files.properties` gain it with no catalog change. VM tests
   only.
 - Still open: encrypted/signed PDFs refused; Album/Track/
-  Composer have no info equivalent; XMP packet contents not
-  edited and earlier revisions retain stripped values until a
-  rewrite; one Ghostscript-produced PDF verified via poppler
-  `pdfinfo`, broader producer corpus still owed.
+  Composer have no info equivalent; earlier revisions retain
+  stripped values until a rewrite; one Ghostscript-produced PDF
+  verified via poppler `pdfinfo`, broader producer corpus still
+  owed.
+- Closed (2026-12-22, chief lane 1, same day): XMP packet
+  contents. Core `properties` now reads the catalog `/Metadata`
+  stream (plain or FlateDecode, capped; `dc:title`/`dc:creator`/
+  `dc:description` Alt/Seq and plain forms, `pdf:Keywords`,
+  `xmp:CreateDate`, element and attribute forms, prefix-to-URI
+  checked) filling fields the info dictionary lacks, and edits
+  rewrite the managed properties to match the revised info
+  dictionary in the same incremental update (unknown RDF
+  properties preserved verbatim, packet created when absent and
+  the info actually changes, stale packet repaired on an info
+  no-op, non-RDF packet replaced, `xmp:ModifyDate`/
+  `xmp:MetadataDate` stamped, unreadable metadata stream refuses
+  the edit rather than going stale). Comments-only strip also
+  removes `dc:description`. No catalog change. VM tests only.
 
 ## Files/Checksum manifests (2026-12-22, chief lane 1)
 
@@ -320,8 +341,25 @@ nothing here claims real-Windows/Mac proof.
 - Still open: neither key is the real NTFS upcase / APFS fold
   table; identical-spelling pairs already on both sides are
   reported but not blocked (nothing to copy or delete);
-  non-UTF-8 names are skipped as partial scans, not compared;
   no real APFS/NTFS/Windows proof yet.
+- Closed (2026-12-22, chief lane 1, same day): non-UTF-8
+  names are compared byte-exactly instead of skipped as
+  partial scans. Relative paths percent-escape each invalid
+  byte as `%NN` (literal `%` as `%25`, so the encoding is
+  injective and escape-lookalike names stay distinct);
+  scanning (including non-UTF-8 directories), hashing,
+  collision/rename detection, and sync planning/apply all
+  work over the encoded paths, apply decodes back to the
+  exact OS name and refuses crafted escapes decoding to a
+  separator/NUL/`..`, the report counts `non_utf8_entries`
+  (agent `files.compare_folders` surfaces it, no catalog
+  change; sensitive-name exclusion judged on decoded
+  names), and a mirror sync no longer refuses deletes for a
+  whole tree because of one legacy-encoded name. Still open:
+  non-Unix unpaired-surrogate names keep the partial-scan
+  treatment (no byte form to escape); Explorer dialog shows
+  the escaped spelling without a dedicated badge yet; no
+  real legacy-encoded volume or Windows/macOS proof.
 
 ## Files/Archive browsing (2026-12-22, chief lane 1)
 

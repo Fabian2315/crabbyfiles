@@ -1352,6 +1352,32 @@ pub fn expand_rrule(
     offset_min: i32,
     exdates: &[i64],
 ) -> Option<Vec<i64>> {
+    expand_rrule_window(
+        rule,
+        dtstart_unix,
+        offset_min,
+        exdates,
+        i64::MIN,
+        i64::MAX,
+        MAX_RRULE_OCCURRENCES,
+    )
+}
+
+/// Windowed expansion: occurrences before `from_unix` still
+/// count toward COUNT/UNTIL but are not retained, so a
+/// window far past DTSTART is not starved by the retained
+/// cap (proof round 12: a daily COUNT=10000 event queried
+/// 600 days out returned nothing). At most `max` in-window
+/// occurrences are retained.
+pub(crate) fn expand_rrule_window(
+    rule: &Rrule,
+    dtstart_unix: i64,
+    offset_min: i32,
+    exdates: &[i64],
+    from_unix: i64,
+    to_unix_window: i64,
+    max: usize,
+) -> Option<Vec<i64>> {
     if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) || !rrule_is_valid(rule) {
         return None;
     }
@@ -1364,12 +1390,12 @@ pub fn expand_rrule(
             .checked_add(secs_of_day)?
             .checked_sub(offset_min as i64 * 60)
     };
-    let limit = rule
-        .count
-        .map(|c| (c as usize).min(MAX_RRULE_OCCURRENCES))
-        .unwrap_or(MAX_RRULE_OCCURRENCES);
+    let count_limit = rule.count.map(|c| c as usize).unwrap_or(usize::MAX);
+    let retain_limit = max.min(MAX_RRULE_OCCURRENCES);
     let mut raw: Vec<i64> = Vec::new();
-    let push = |date: CivilDate, raw: &mut Vec<i64>| -> bool {
+    let mut seen_count = 0usize;
+    let mut last_seen: Option<i64> = None;
+    let mut push = |date: CivilDate, raw: &mut Vec<i64>| -> bool {
         // Returns false when expansion should stop entirely.
         if date < start_date {
             return true;
@@ -1382,13 +1408,24 @@ pub fn expand_rrule(
                 return false;
             }
         }
-        if raw.last() != Some(&unix) {
+        if unix >= to_unix_window {
+            return false;
+        }
+        if last_seen == Some(unix) {
+            return true;
+        }
+        last_seen = Some(unix);
+        seen_count += 1;
+        if unix >= from_unix
+            && !exdates.iter().take(MAX_RRULE_EXDATES).any(|e| *e == unix)
+            && raw.last() != Some(&unix)
+        {
             raw.push(unix);
         }
-        raw.len() < limit
+        seen_count < count_limit && raw.len() < retain_limit
     };
     // DTSTART first (see doc comment).
-    if !push(start_date, &mut raw) && raw.len() >= limit {
+    if !push(start_date, &mut raw) && raw.len() >= retain_limit {
         // fall through to filtering
     } else {
         let interval = rule.interval.max(1) as i64;
@@ -1403,7 +1440,7 @@ pub fn expand_rrule(
                     if matches && day != start_date && !push(day, &mut raw) {
                         break;
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                     match day.add_days(interval) {
@@ -1444,7 +1481,7 @@ pub fn expand_rrule(
                             break 'weeks;
                         }
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                     match week.add_days(7 * interval) {
@@ -1466,7 +1503,7 @@ pub fn expand_rrule(
                             }
                         }
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                     anchor = first.add_months(interval, MonthEndPolicy::Clamp);
@@ -1498,7 +1535,7 @@ pub fn expand_rrule(
                             break 'years;
                         }
                     }
-                    if raw.len() >= limit {
+                    if raw.len() >= retain_limit {
                         break;
                     }
                 }
@@ -3524,7 +3561,14 @@ mod proof_tests {
             if let Some(first) = occ.first() {
                 let filtered = expand_rrule(&rule, start, -300, &[*first]).unwrap();
                 assert!(!filtered.contains(first), "{text}");
-                assert_eq!(filtered.len() + 1, occ.len(), "{text}");
+                // Excluded occurrences do not eat the
+                // retained cap (proof round 12), so a capped
+                // expansion refills from later occurrences.
+                assert!(
+                    filtered.len() + 1 == occ.len()
+                        || (occ.len() == MAX_RRULE_OCCURRENCES && filtered.len() == occ.len()),
+                    "{text}"
+                );
             }
             // Round-trip through text is identity for parsed rules.
             assert_eq!(parse_rrule(&format_rrule(&rule)).unwrap(), rule, "{text}");

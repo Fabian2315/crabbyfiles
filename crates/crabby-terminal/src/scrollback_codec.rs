@@ -132,6 +132,9 @@ impl<'a> Reader<'a> {
             }
             value |= ((byte & 0x7F) as u64) << (7 * i.min(9));
             if byte & 0x80 == 0 {
+                if i > 0 && byte == 0 {
+                    return Err(CodecError::BadVarint);
+                }
                 return Ok(value);
             }
         }
@@ -389,13 +392,23 @@ fn escape_line(line: &str) -> (String, bool) {
     let mut out = String::with_capacity(line.len().min(MAX_LINE_BYTES));
     let mut truncated = false;
     for ch in line.chars() {
-        let esc: &str = match ch {
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            _ => "",
+        // Controls (except tab, stored raw) are escaped so
+        // the stored form is canonical and a crafted archive
+        // carrying raw ESC/C1 can be refused (proof 12).
+        let esc: String = match ch {
+            '\\' => "\\\\".to_string(),
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            c if (c as u32) < 0x20 && c != '\t' || (0x7F..=0x9F).contains(&(c as u32)) => {
+                format!("\\u{{{:x}}}", c as u32)
+            }
+            _ => String::new(),
         };
-        let piece_len = if esc.is_empty() { ch.len_utf8() } else { 2 };
+        let piece_len = if esc.is_empty() {
+            ch.len_utf8()
+        } else {
+            esc.len()
+        };
         if out.len() + piece_len > MAX_LINE_BYTES {
             truncated = true;
             break;
@@ -403,20 +416,68 @@ fn escape_line(line: &str) -> (String, bool) {
         if esc.is_empty() {
             out.push(ch);
         } else {
-            out.push_str(esc);
+            out.push_str(&esc);
         }
     }
     (out, truncated)
 }
 
-/// Inverse of [`escape_line`]. Unknown escapes (crafted
-/// archive) are kept literal rather than invented.
+/// Is `stored` exactly a form [`escape_line`] emits?
+fn stored_line_is_canonical(stored: &str) -> bool {
+    let mut chars = stored.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('n' | 'r' | '\\') => {}
+                Some('u') => {
+                    if chars.next() != Some('{') {
+                        return false;
+                    }
+                    let mut hex = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('}') => break,
+                            Some(c) if c.is_ascii_hexdigit() && !c.is_ascii_uppercase() => {
+                                hex.push(c);
+                                if hex.len() > 6 {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    if hex.is_empty() || (hex.len() > 1 && hex.starts_with('0')) {
+                        return false;
+                    }
+                    let Ok(cp) = u32::from_str_radix(&hex, 16) else {
+                        return false;
+                    };
+                    // Only controls without a short form.
+                    if !((cp < 0x20 && cp != 0x09 && cp != 0x0A && cp != 0x0D)
+                        || (0x7F..=0x9F).contains(&cp))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+            c if (c as u32) < 0x20 && c != '\t' => return false,
+            c if (0x7F..=0x9F).contains(&(c as u32)) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Inverse of [`escape_line`]. Unknown escapes are kept
+/// literal here; [`Archive::from_bytes`] refuses them, so
+/// this only ever sees canonical stored forms in practice.
 fn unescape_line(stored: &str) -> String {
     if !stored.contains('\\') {
         return stored.to_string();
     }
     let mut out = String::with_capacity(stored.len());
-    let mut chars = stored.chars();
+    let mut chars = stored.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
             out.push(ch);
@@ -426,6 +487,24 @@ fn unescape_line(stored: &str) -> String {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('\\') => out.push('\\'),
+            Some('u') if chars.peek() == Some(&'{') => {
+                chars.next();
+                let mut hex = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    hex.push(c);
+                }
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(c) => out.push(c),
+                    None => {
+                        out.push_str("\\u{");
+                        out.push_str(&hex);
+                        out.push('}');
+                    }
+                }
+            }
             Some(other) => {
                 out.push('\\');
                 out.push(other);
@@ -572,7 +651,7 @@ impl Archive {
         // Ingest was &str, so valid UTF-8; a crafted archive may
         // not be — lossy conversion keeps this total. Stored
         // lines are unescaped; each keeps its trailing '\n'.
-        let stored = String::from_utf8_lossy(&raw);
+        let stored = std::str::from_utf8(&raw).map_err(|_| CodecError::BadToken)?;
         let count = self.blocks.get(block).map(|b| b.line_count).unwrap_or(0);
         let mut out = String::with_capacity(stored.len());
         for stored_line in stored.split('\n').take(count) {
@@ -610,7 +689,7 @@ impl Archive {
             return Err(CodecError::LineOutOfRange);
         }
         let raw = decompress_block(self.block_bytes(block)?)?;
-        let stored = String::from_utf8_lossy(&raw);
+        let stored = std::str::from_utf8(&raw).map_err(|_| CodecError::BadToken)?;
         // Split on '\n' only: str::lines() also eats a
         // trailing '\r', silently altering the line.
         stored
@@ -659,7 +738,7 @@ impl Archive {
                 continue;
             }
             let raw = decompress_block(self.block_bytes(block)?)?;
-            let stored = String::from_utf8_lossy(&raw);
+            let stored = std::str::from_utf8(&raw).map_err(|_| CodecError::BadToken)?;
             // Cap per block at the claimed line_count: extra
             // newlines in a crafted payload are not lines.
             for (k, text_line) in stored.split('\n').take(info.line_count).enumerate() {
@@ -839,6 +918,16 @@ impl Archive {
             }
             if lines_seen != info.line_count || line_start != raw.len() {
                 return Err(CodecError::LengthMismatch);
+            }
+            // Stored form must be canonical UTF-8 with only
+            // the escapes ingest emits: raw ESC/C1, invalid
+            // UTF-8 and unknown escapes are refused, not
+            // lossy-repaired on read (proof 12).
+            let text = std::str::from_utf8(&raw).map_err(|_| CodecError::BadToken)?;
+            for stored_line in text.split('\n').take(info.line_count) {
+                if !stored_line_is_canonical(stored_line) {
+                    return Err(CodecError::BadToken);
+                }
             }
         }
         Ok(Archive {

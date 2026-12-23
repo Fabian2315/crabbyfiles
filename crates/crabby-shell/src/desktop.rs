@@ -332,6 +332,17 @@ pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
 /// Freedesktop trash target for `path` inside `trash_files_dir`,
 /// de-duplicated (`name`, `name.2`, …) like gio/Nautilus.
 pub fn trash_target(trash_files_dir: &Path, file_name: &str) -> PathBuf {
+    // A single plain component only: a traversal or absolute
+    // name must never resolve outside the trash directory.
+    let file_name = if file_name.is_empty()
+        || matches!(file_name, "." | "..")
+        || file_name.contains(['/', '\\'])
+        || file_name.chars().any(|c| c.is_control())
+    {
+        "unnamed"
+    } else {
+        file_name
+    };
     let first = trash_files_dir.join(file_name);
     if !first.exists() {
         return first;
@@ -983,5 +994,25 @@ mod proof10_tests {
             parse_user_dirs_desktop("XDG_DESKTOP_DIR=\"Desktop\"\n", home),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_trash_target_cannot_escape() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof12-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["../../etc/passwd", "/etc/passwd", "..", "a/b"] {
+            let target = trash_target(&dir, name);
+            assert_eq!(
+                target.parent(),
+                Some(dir.as_path()),
+                "{name:?} escaped to {target:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

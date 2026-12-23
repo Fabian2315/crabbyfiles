@@ -1056,6 +1056,9 @@ pub enum AgentResponse {
         truncated: bool,
         case_collisions: usize,
         normalization_collisions: usize,
+        /// Entries with percent-escaped non-UTF-8 names,
+        /// compared byte-exactly (chief1511).
+        non_utf8_entries: usize,
     },
     /// Outcome of `SyncPlan` (read-only dry run).
     SyncPlan {
@@ -3242,8 +3245,17 @@ impl Agent {
     /// credential-named: such entries are excluded from agent
     /// compare/sync/name-audit results and only counted.
     fn rel_is_sensitive(rel: &str) -> bool {
-        rel.split('/')
-            .any(|part| crabby_agent_types::is_sensitive_file_name(part))
+        // Judge the decoded name (chief1511): a credential file
+        // with a non-UTF-8 suffix must not slip the exclusion
+        // behind its percent-escaped spelling.
+        match crate::folder_compare::decode_compare_rel(rel) {
+            Some(decoded) => decoded.components().any(|part| {
+                crabby_agent_types::is_sensitive_file_name(&part.as_os_str().to_string_lossy())
+            }),
+            None => rel
+                .split('/')
+                .any(|part| crabby_agent_types::is_sensitive_file_name(part)),
+        }
     }
 
     fn compare_report(
@@ -3311,6 +3323,7 @@ impl Agent {
             truncated: report.truncated || report.cancelled,
             case_collisions: report.case_collisions.len(),
             normalization_collisions: report.normalization_collisions.len(),
+            non_utf8_entries: report.non_utf8_entries,
         })
     }
 

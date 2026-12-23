@@ -65,7 +65,7 @@ impl ColorInfo {
                     !c.is_control()
                         && !matches!(
                             c,
-                            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                            '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
                         )
                 })
                 .take(512)
@@ -891,7 +891,14 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         _ => None,
     };
     let pcs_lab = &pcs == b"Lab ";
-    let has_a2b0 = tag(b"A2B0").is_some();
+    // Presence is the tag-table entry, not a readable
+    // tag: a malformed A2B0 entry (forged offset/size)
+    // is still an authoritative LUT claim, and name-only
+    // sRGB passthrough must not fire over it.
+    let has_a2b0 = (0..count).any(|i| {
+        p.get(132 + i * 12..136 + i * 12)
+            .is_some_and(|sig| sig == b"A2B0")
+    });
     let lut = tag(b"A2B0").and_then(|t| {
         parse_lut(t, pcs_lab)
             .map(LutKind::Mft)
@@ -925,7 +932,7 @@ fn sanitize_profile_name(raw: &str) -> String {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(512)
         .collect()
@@ -1171,6 +1178,19 @@ pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
         let w = u32::from_be_bytes(data[4..8].try_into().ok()?);
         let h = u32::from_be_bytes(data[8..12].try_into().ok()?);
         if w == 0 || h == 0 || !matches!(data[12], 3 | 4) {
+            return None;
+        }
+        // The claim needs a stream the decoder could
+        // accept: end marker present and a pixel count
+        // the op stream can produce (RUN yields at most
+        // 62 pixels per body byte). A header stub claiming
+        // gigapixels is not a converted image.
+        if data[data.len() - 8..] != [0, 0, 0, 0, 0, 0, 0, 1] {
+            return None;
+        }
+        let pixels = w as u64 * h as u64;
+        let body = (data.len() - 14 - 8) as u64;
+        if pixels > 100_000_000 || pixels > body.saturating_mul(62) {
             return None;
         }
         return match data.get(13) {

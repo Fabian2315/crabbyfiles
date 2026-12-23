@@ -1360,13 +1360,22 @@ pub fn autocorrelation(values: &[f64], lag: usize) -> Option<f64> {
     if lag == 0 || lag >= values.len() {
         return None;
     }
-    let mean = mean_of(values);
-    let denom: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
+    // Scale first: autocorrelation is scale-invariant,
+    // but squared deviations overflowed at 1e200 and
+    // underflowed at 1e-200 (as Durbin-Watson already
+    // handles).
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
+    let mean = mean_of(&scaled);
+    let denom: f64 = scaled.iter().map(|v| (v - mean).powi(2)).sum();
     if denom == 0.0 || !denom.is_finite() {
         return None;
     }
-    let numer: f64 = (lag..values.len())
-        .map(|i| (values[i] - mean) * (values[i - lag] - mean))
+    let numer: f64 = (lag..scaled.len())
+        .map(|i| (scaled[i] - mean) * (scaled[i - lag] - mean))
         .sum();
     fin(numer / denom)
 }

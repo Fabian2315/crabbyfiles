@@ -6915,7 +6915,10 @@ pub(crate) mod test_fixtures {
         items.extend(text_item(b"\xA9too", "Crabby test muxer"));
         items.extend(bx(
             b"covr",
-            &data_atom(13, b"\xFF\xD8\xFF\xE0fake-jpeg-cover"),
+            &data_atom(
+                13,
+                b"\xFF\xD8\xFF\xE0\0\x04JF\xFF\xC0\0\x0B\x08\0\x08\0\x08\x01\x01\x11\0",
+            ),
         ));
         // ---- freeform atom.
         let mean = full_bx(b"mean", 0, 0, b"com.apple.iTunes");

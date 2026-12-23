@@ -847,9 +847,15 @@ impl SearchHistory {
         // and stop at MAX_HISTORY valid distinct entries;
         // scanning is capped so a planted file with millions
         // of corrupt/duplicate lines is not folded whole.
+        // The v1 header is mandatory: foreign text is not
+        // search history and must not become searchable rows.
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby search history v1") {
+            return SearchHistory::new();
+        }
         let mut history = SearchHistory::new();
         let mut scanned = 0usize;
-        for line in text.lines() {
+        for line in lines {
             if history.entries.len() >= MAX_HISTORY {
                 break;
             }
@@ -1142,7 +1148,7 @@ impl SearchOverlay {
             return None;
         }
         let cur = self.selected.min(count - 1) as isize;
-        self.selected = (cur + delta).rem_euclid(count as isize) as usize;
+        self.selected = (cur as i128 + delta as i128).rem_euclid(count as i128) as usize;
         Some(self.selected)
     }
 
@@ -1693,6 +1699,32 @@ mod proof11_tests {
         assert_eq!(highlight_ranges("Stra\u{df}e", "strasse"), vec![(0, 6)]);
         assert_eq!(highlight_ranges("Stra\u{df}e", "ss"), vec![(4, 5)]);
         assert_eq!(highlight_ranges("Hello", "ell"), vec![(1, 4)]);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_history_header_and_selection_extreme_delta() {
+        assert!(
+            SearchHistory::parse("password hunter2\n")
+                .entries()
+                .is_empty(),
+            "headerless history accepted"
+        );
+        let c = SearchCorpus::builtin();
+        let mut overlay = SearchOverlay::new(SearchHistory::new());
+        overlay.open();
+        overlay.set_query("workspace");
+        let count: usize = overlay.groups(&c, 0).iter().map(|g| g.results.len()).sum();
+        assert!(count > 1);
+        assert!(
+            overlay.move_selection(&c, 0, isize::MIN).is_some(),
+            "extreme delta panicked/wrapped"
+        );
+        assert!(overlay.move_selection(&c, 0, isize::MAX).is_some());
     }
 }
 

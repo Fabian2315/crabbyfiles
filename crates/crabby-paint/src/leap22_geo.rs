@@ -562,10 +562,14 @@ pub fn mls_deform_point(
             [local[0] + q_star[0], local[1] + q_star[1]]
         }
     };
-    if result.iter().any(|v| !v.is_finite()) {
+    // Finiteness is checked after the f32 cast too
+    // (proof round 12): a finite f64 result past f32::MAX
+    // saturated to inf inside a Some.
+    let out = (result[0] as f32, result[1] as f32);
+    if !out.0.is_finite() || !out.1.is_finite() {
         return None;
     }
-    Some((result[0] as f32, result[1] as f32))
+    Some(out)
 }
 
 /// Warp a canvas by MLS control points (inverse mapping:

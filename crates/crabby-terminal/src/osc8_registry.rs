@@ -430,7 +430,16 @@ impl Osc8Registry {
             span.row -= first_kept_row;
         }
         if let Some(a) = &mut self.active {
-            a.start_row = a.start_row.saturating_sub(first_kept_row);
+            if a.start_row < first_kept_row {
+                // Start row evicted: the link continues from
+                // the top of the kept window. Keeping the
+                // stale column fabricated a span over cells
+                // that were never link text (proof 12).
+                a.start_row = 0;
+                a.start_col = 0;
+            } else {
+                a.start_row -= first_kept_row;
+            }
         }
         let live_groups: std::collections::HashSet<u64> =
             self.spans.iter().map(|s| s.group).collect();

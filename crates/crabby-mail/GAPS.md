@@ -231,3 +231,39 @@ proof (advertisement variants, server refusal codes for
 over-limit holds/deadlines, REQUIRETLS behaviour across a
 real relay chain), and the MT-PRIORITY message header is not
 added for the caller (envelope parameter only).
+
+IMAP search-extension notes (2026-12-22): ESEARCH (RFC 4731),
+ESORT (RFC 5267), SEARCHRES (RFC 5182), SORT/THREAD
+(RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957) are implemented at
+the protocol layer in `src/imap_esearch.rs` + `ImapClient`
+methods (capability-gated by name, bounded parsers,
+mock-server tests). Still owed/honest: sync/GUI wiring (plain
+`UID SEARCH` + local sort/thread remain the live path),
+PARTIAL (RFC 9394) and FUZZY (RFC 6203), and real-server
+(Cyrus/Dovecot/Gmail) proof of advertisement spellings,
+ESORT ALL ordering, and saved-result lifetime across
+SELECT/EXPUNGE.
+IMAP access-extension notes (2026-12-22): BINARY (RFC 3516),
+CATENATE (RFC 4469), MULTIAPPEND (RFC 3502), APPENDLIMIT
+(RFC 7889), UNSELECT (RFC 3691), SAVEDATE (RFC 8514),
+PREVIEW (RFC 8970), OBJECTID (RFC 8474) and STATUS=SIZE
+(RFC 8438) are implemented at the protocol layer in
+`src/imap_access.rs` + `src/protocol.rs` (capability-gated,
+bounded parsers, mock-server tests). Still owed/honest:
+sync/GUI wiring (attachment re-fetch still transfer-encoded
+`BODY.PEEK`, filing still single APPEND, no preview/save-date
+in the reading pane), URLAUTH (RFC 4467) authorized-URL
+minting for CATENATE, and real-server proof (Cyrus/Dovecot/
+Gmail advertisement and refusal variants).
+IMAP NOTIFY notes (2026-12-22): RFC 5465 protocol support
+in `src/imap_notify.rs` (event-group subscription model
+with validation/normalisation, `NOTIFY SET [STATUS]` /
+`NOTIFY NONE`, typed bounded parsing of the untagged
+notifications incl. `NOTIFICATIONOVERFLOW`;
+capability-gated, mock-stream tests). Still owed/honest:
+sync/GUI still IDLE on the selected folder and poll the
+rest (no NOTIFY-driven resync wiring, no GUI surface),
+notifications arriving during other commands are not
+routed out of the command loop, and real
+Cyrus/Dovecot/Gmail proof (incl. overflow behaviour and
+`selected-delayed` timing) is still owed.

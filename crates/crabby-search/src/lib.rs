@@ -44,6 +44,7 @@ pub mod overlay_chips;
 pub use crabby_suite_ui::png;
 pub mod providers;
 pub mod query_recovery;
+pub mod settings_catalog;
 pub mod smart_folder;
 pub mod unit_convert;
 
@@ -100,6 +101,10 @@ pub use query_recovery::{
     diagnose_query, plan_relaxations, recovery_report, DiagnosticKind, QueryDiagnostic,
     RecoveryReport, Relaxation, RelaxationKind, Severity, KNOWN_OPERATORS,
 };
+pub use settings_catalog::{
+    is_openable_settings_page, settings_page, SettingsBackend, SettingsPage, LEGACY_SETTINGS_SLUGS,
+    SETTINGS_PAGES,
+};
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,
     validate_smart_folder, Criterion, FileEntry, FileKind, MatchMode, SmartFolder,
@@ -122,7 +127,7 @@ pub fn demo_history(now: i64) -> History {
         ("apps:terminal", 14, 1_800),
         ("apps:files", 22, 7_200),
         ("files:~/Documents/Quarterly report.pdf", 6, 86_400),
-        ("settings:appearance", 4, 2 * 86_400),
+        ("settings:personalization.theme", 4, 2 * 86_400),
         ("apps:calculator", 9, 3 * 86_400),
         ("actions:theme-glass", 3, 4 * 86_400),
     ] {

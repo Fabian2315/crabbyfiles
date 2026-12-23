@@ -353,6 +353,21 @@ pub fn set_digest_policy_in_store(
 /// Set one app's digest opt-in/opt-out in a store (CLI
 /// `--digest-opt-out` / `--digest-opt-in`). Returns how
 /// many queued entries the opt-out dropped.
+/// Set one app's sound on/off in the shared store (the
+/// `--sound-off`/`--sound-on` CLI path). Future posts only;
+/// live items keep their recorded decision.
+pub fn set_app_sound_in_store(
+    store: &Path,
+    app_id: &str,
+    enabled: bool,
+    now_unix: i64,
+    clock: &crate::tz::LocalClock,
+) -> Result<(), String> {
+    with_store(store, now_unix, clock, true, |center| {
+        center.set_app_sound(app_id, app_id, enabled)
+    })
+}
+
 pub fn set_app_digest_in_store(
     store: &Path,
     app_id: &str,

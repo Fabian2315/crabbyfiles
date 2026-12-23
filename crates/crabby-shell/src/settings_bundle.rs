@@ -649,8 +649,11 @@ pub fn is_sensitive_key(key: &str) -> bool {
         spaced.push(c);
     }
     let k = spaced.to_ascii_lowercase();
+    // Every non-alphanumeric is a separator: a slash, space
+    // or colon spelling (`ext.account/password`) is the same
+    // sensitive key, not a different one.
     let segments: Vec<&str> = k
-        .split(['.', '_', '-'])
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|seg| !seg.is_empty())
         .collect();
     // Phrases match whole segment sequences, never raw
@@ -686,7 +689,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
     {
         return true;
     }
-    if k.starts_with("ext.family.") {
+    if k.starts_with("ext.family.") || segments.windows(2).any(|w| w == ["ext", "family"]) {
         return true;
     }
     // Proxy credentials by key shape (`proxy_user`,
@@ -719,6 +722,16 @@ pub fn value_has_url_credentials(value: &str) -> bool {
         // authority; a bare host never contains one.
         authority.contains('@')
     };
+    // URL parsers strip tabs/newlines and treat backslashes
+    // as slashes in special schemes; normalize the same way
+    // before looking for userinfo, or `user:pass<TAB>@host`
+    // and `https:\\user:pass@host` launder credentials.
+    let normalized: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    let value = normalized.as_str();
     let mut rest = value;
     while let Some(pos) = rest.find("//") {
         let after = &rest[pos + 2..];
@@ -2575,5 +2588,27 @@ mod tests {
         let planted = "43\tnetwork.proxy\thttp://user:pass@host/x\n";
         let entries = parse_history(planted);
         assert_eq!(entries[0].value, REDACTED);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_sensitive_key_and_url_separator_variants() {
+        assert!(
+            is_sensitive_key("ext.account/password"),
+            "slash-separated password missed"
+        );
+        assert!(is_sensitive_key("ext account password"));
+        assert!(
+            value_has_url_credentials("https://user:pass\t@host.example/"),
+            "tab in authority laundered credentials"
+        );
+        assert!(
+            value_has_url_credentials("https:\\\\user:pass@host.example/"),
+            "backslash authority missed"
+        );
     }
 }

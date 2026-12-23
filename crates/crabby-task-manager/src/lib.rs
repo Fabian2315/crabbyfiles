@@ -114,13 +114,14 @@ pub use report::{
 
 pub use startup::{
     autostart_dirs_from_env, dedupe_windows_run_records, filter_startup,
-    launch_agent_dirs_from_env, parse_desktop_entry, parse_launch_agent, parse_launch_agent_bytes,
-    parse_plist_dict, parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command,
-    plist_get, scan_launch_agents_in, scan_startup, scan_startup_in, scan_windows_startup_dirs,
-    set_desktop_key, set_plist_disabled, set_startup_enabled, windows_startup_dirs_from_env,
-    ParsedDesktop, ParsedLaunchAgent, ParsedStartupCommand, PlistValue, StartupCommandIssue,
-    StartupEntry, StartupKind, StartupScan, StartupSource, StartupStatus, WindowsRunRecord,
-    WindowsRunScope, MAX_LNK_BYTES,
+    launch_agent_dirs_from_env, launch_daemon_dirs, parse_desktop_entry, parse_launch_agent,
+    parse_launch_agent_bytes, parse_launch_daemon, parse_launch_daemon_bytes, parse_plist_dict,
+    parse_windows_run_command, parse_windows_run_record, parse_xdg_exec_command, plist_get,
+    scan_launch_agents_in, scan_launch_daemons_in, scan_macos_launchd_in, scan_startup,
+    scan_startup_in, scan_windows_startup_dirs, set_desktop_key, set_plist_disabled,
+    set_startup_enabled, windows_startup_dirs_from_env, ParsedDesktop, ParsedLaunchAgent,
+    ParsedStartupCommand, PlistValue, StartupCommandIssue, StartupEntry, StartupKind, StartupScan,
+    StartupSource, StartupStatus, WindowsRunRecord, WindowsRunScope, MAX_LNK_BYTES,
 };
 
 pub use startup_binary::{

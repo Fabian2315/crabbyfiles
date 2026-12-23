@@ -11824,6 +11824,37 @@ fn main() {
                 }
             }
         }
+        if let Some(spec) = &args.template_instantiate_apply {
+            // Leap-37 execution: materialize into a real
+            // (disabled) job in --jobs; refusals write
+            // nothing.
+            let (template, new_job) = spec.split_once('=').unwrap_or((spec, ""));
+            let Some(jobs) = &args.jobs else {
+                eprintln!("crabby-backup: --template-instantiate-apply needs --jobs <path>");
+                std::process::exit(2);
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match instantiate_template_to_jobs_file(
+                &book,
+                template,
+                new_job,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
         for line in book.lines(50) {
             println!("{line}");
         }
@@ -12125,8 +12156,28 @@ fn main() {
 
     if let Some(dir) = &args.restore_tags {
         // Leap-42: recorded restore points list / add /
-        // as-of findings + retention plan (records only).
+        // as-of findings + retention plan; --tags-pin /
+        // --tags-unpin pin/unpin a real snapshot of the
+        // job in <dir> against retention pruning.
         let dir = std::path::Path::new(dir);
+        if let Some(id) = &args.tags_pin {
+            match pin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention will never prune snapshot {id:?})"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if let Some(id) = &args.tags_unpin {
+            match unpin_snapshot_in_job_dir(dir, id) {
+                Ok(line) => println!("{line} (retention may prune snapshot {id:?} again)"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         let mut book = match load_restore_tags(dir) {
             Ok(book) => book.unwrap_or_default(),
             Err(e) => {
@@ -12438,6 +12489,37 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        if let Some(name) = &args.set_apply {
+            // Leap-38 execution: materialize a recorded set
+            // into real (disabled) jobs in --jobs,
+            // all-or-nothing under --set-strategy.
+            let Some(set) = book.get(name).cloned() else {
+                fail(format!("no backup set {name:?} recorded"));
+            };
+            let strategy =
+                ConflictStrategy::parse(args.set_strategy.as_deref().unwrap_or("refuse"))
+                    .unwrap_or_else(|e| fail(e));
+            let Some(jobs) = &args.jobs else {
+                fail("--set-apply needs --jobs <path>".to_string());
+            };
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from);
+            match apply_set_to_jobs_file(
+                &set,
+                strategy,
+                std::path::Path::new(jobs),
+                home.as_deref(),
+            ) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
         }
         if let Some(name) = &args.set_export {
             let Some(set) = book.get(name) else {

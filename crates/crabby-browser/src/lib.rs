@@ -111,6 +111,29 @@
 //! periodic/manual check scheduling with backoff and
 //! declined-version suppression); neither fetches, downloads,
 //! or executes extension code.
+//! [`extension_install`] adds the install/consent/management
+//! flow model driving the registry: proposal construction
+//! (consent inventory, per-item acknowledgements, update
+//! escalation diff, capability inventory), fingerprint-bound
+//! single-use expiring consent, enterprise policy
+//! (blocklist/allowlist/force-installed/developer mode),
+//! gated enable/disable/uninstall plans with cleanup steps,
+//! and a bounded audit log with re-validated persistence. It
+//! decides what the shell shows and whether consent is valid;
+//! no GUI prompt is drawn and no extension code executes.
+//! [`reporting`] adds the Reporting API client model: endpoint
+//! groups from `Reporting-Endpoints` / legacy `Report-To`,
+//! NEL policies with deterministic sampling, typed report
+//! bodies (CSP violation, COOP, COEP, deprecation,
+//! intervention, crash, network-error) redacted at
+//! construction, a bounded dedupe-coalescing queue, delivery
+//! planning (`application/reports+json` batches plus the
+//! legacy `application/csp-report` shape) with
+//! priority/weighted endpoint choice, outcome handling
+//! (410 endpoint removal, backoff retry), and bounded
+//! persistence re-validated on load. It decides and plans;
+//! the engine/fetch wiring that enqueues at violation sites
+//! and transmits plans is still owed (see GAPS.md).
 //! [`content_script_injection`] adds the content-script
 //! injection planner above the registry query: frame-tree /
 //! `run_at`-phase / world ordering, `all_frames` and
@@ -127,6 +150,17 @@
 //! order, popup session bounds, options focus-existing,
 //! side-panel options/behavior, toolbar pinning with bounded
 //! persistence); it renders and executes nothing.
+//! [`extension_menus`] is the
+//! context-menu + keyboard-command backing model
+//! (`chrome.contextMenus` / `chrome.commands`): per-extension
+//! menu registry with parent trees, context/URL-pattern
+//! filtering, render-plan grouping and `%s` substitution,
+//! click dispatch with full `OnClickData`, shortcut
+//! parsing/validation, suggested-key assignment with
+//! cross-extension conflict detection and user remaps,
+//! `commands.getAll` shaping, and bounded persistence; it
+//! draws no native menu, installs no key listener, and
+//! executes no extension code.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -173,8 +207,10 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_background;
+pub mod extension_menus;
 pub mod extension_api;
 pub mod extension_action;
+pub mod extension_install;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
@@ -200,6 +236,7 @@ pub mod profile;
 pub mod public_suffix;
 pub mod reading_list;
 pub mod regex;
+pub mod reporting;
 pub mod restore;
 pub use crabby_suite_ui::png;
 pub mod service_worker;
@@ -315,6 +352,21 @@ pub use extension_action::{
     MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
     MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
     POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
+};
+pub use extension_install::{
+    AckKind, AuditEntry, AuditEvent, CapabilityInventory, CleanupStep, ConsentItem,
+    DecisionOutcome, EscalationDiff, ExtensionInstallFlow, ExtensionPolicy, InstallChannel,
+    InstallDecision, InstallProposal, ManagementAction, ManagementPlan, OptionalChoice,
+    MAX_INSTALL_AUDIT_ENTRIES, MAX_INSTALL_STATE_BYTES, MAX_INSTALL_TEXT_CHARS,
+    MAX_PENDING_PROPOSALS, MAX_POLICY_IDS, PROPOSAL_TTL_MS,
+};
+pub use extension_menus::{
+    parse_shortcut, substitute_title, CommandDispatch, CommandInfo, CommandRegistry,
+    CommandRoute, ExtensionMenus, MenuClickDispatch, MenuClickRoute, MenuContext, MenuCreate,
+    MenuItem, MenuItemType, MenuRegistry, MenuRenderEntry, MenuUpdate, OnClickData, RightClick,
+    Shortcut, ShortcutDiagnostic, ShortcutPlatform, MAX_MENU_DEPTH, MAX_MENU_EXTENSIONS,
+    MAX_MENU_ID_CHARS, MAX_MENU_ITEMS_PER_EXTENSION, MAX_MENU_STATE_BYTES, MAX_MENU_TITLE_CHARS,
+    MAX_MENU_URL_PATTERNS, MAX_SELECTION_TEXT_CHARS, MAX_SUGGESTED_SHORTCUTS,
 };
 pub use extension_package::{
     extension_id_from_crx_id, extension_id_from_public_key, inspect_package,
@@ -446,6 +498,22 @@ pub use reading_list::{
     derive_save_metadata, snapshot_export_filename, thumbnail_for, ReadingItem, ReadingList,
     ReadingSnapshot, ReadingSort, SaveMetadata, Thumbnail, MAX_SNAPSHOT_CHARS,
     MAX_SNAPSHOT_PARAGRAPHS,
+};
+pub use reporting::{
+    extract_csp_reporting, legacy_csp_report_json, normalize_origin, parse_nel,
+    parse_report_to, parse_reporting_endpoints, redact_report_url, resolve_report_uri,
+    should_sample, validate_endpoint_url, CrashReason, CspReporting, DeliveryOutcome,
+    DeliveryPlan, Disposition as ReportDisposition, DropReason as ReportDropReason,
+    EndpointGroup, EnqueueOutcome, IngestReport, NelPhase, NelPolicy, OutcomeReport,
+    QueuedReport, ReportBody, ReportInput, ReportType, ReportingClient, ReportingDiagnostic,
+    ReportingEndpoint, ReportingStats, DEFAULT_GROUP_MAX_AGE_SECS, DELIVERY_BACKOFF_BASE_MS,
+    DELIVERY_BACKOFF_MAX_MS, MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_BATCH_BYTES,
+    MAX_DELIVERY_BATCH_REPORTS, MAX_ENDPOINTS_PER_GROUP, MAX_ENDPOINT_GROUPS_PER_ORIGIN,
+    MAX_ENDPOINT_URL_BYTES, MAX_GROUP_MAX_AGE_SECS,
+    MAX_GROUP_NAME_CHARS as MAX_REPORTING_GROUP_NAME_CHARS, MAX_POLICY_CHARS,
+    MAX_QUEUED_REPORTS_PER_ORIGIN, MAX_QUEUED_REPORTS_TOTAL, MAX_REPORTING_HEADER_BYTES,
+    MAX_REPORTING_STATE_BYTES, MAX_REPORT_FIELD_CHARS, MAX_REPORT_SAMPLE_CHARS,
+    REPORT_DEDUPE_WINDOW_MS, REPORT_MAX_AGE_MS,
 };
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,

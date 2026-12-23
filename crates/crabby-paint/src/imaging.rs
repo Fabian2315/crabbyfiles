@@ -894,7 +894,12 @@ fn entropy_bits(bins: &[u32; 256], counted: u64) -> f32 {
 
 /// Smallest bin whose cumulative count reaches `q`
 /// (0..=1) of `counted`. `q` sanitises into range.
-pub fn histogram_percentile(bins: &[u32; 256], counted: u64, q: f32) -> u8 {
+pub fn histogram_percentile(bins: &[u32; 256], _counted: u64, q: f32) -> u8 {
+    // The bins are the data (proof round 12): a `counted`
+    // that disagrees with their sum fabricated a
+    // percentile no bin reached (255) or cut the
+    // distribution short, so the sum wins.
+    let counted = bins.iter().map(|&c| c as u64).sum::<u64>();
     if counted == 0 {
         return 0;
     }
@@ -1196,6 +1201,11 @@ pub fn analyze_palette(colors: &[u32]) -> Option<PaletteReport> {
     if colors.len() < 2 || colors.len() > MAX_PALETTE_ANALYSIS {
         return None;
     }
+    // Alpha-0 stored RGB is not a colour (proof round
+    // 12): canonicalise to black, as access/palette do,
+    // instead of analysing hidden RGB as a real entry.
+    let colors: Vec<u32> = colors.iter().map(|&c| canonical(c) | 0xff00_0000).collect();
+    let colors = &colors[..];
     let labs: Vec<Lab> = colors.iter().map(|&c| argb_to_lab(c)).collect();
     let (mut min_de, mut max_de, mut sum_de, mut pairs, mut near_dup) =
         (f32::INFINITY, 0f32, 0f64, 0u64, 0usize);
@@ -1258,10 +1268,13 @@ pub fn nearest_palette_color(color: u32, palette: &[u32]) -> Option<(u32, f32)> 
     if palette.is_empty() || palette.len() > MAX_PALETTE_ANALYSIS {
         return None;
     }
-    let target = argb_to_lab(color);
+    let target = argb_to_lab(canonical(color));
     palette
         .iter()
-        .map(|&c| (c, delta_e_2000(target, argb_to_lab(c))))
+        .map(|&c| {
+            let c = canonical(c) | 0xff00_0000;
+            (c, delta_e_2000(target, argb_to_lab(c)))
+        })
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
 }
 

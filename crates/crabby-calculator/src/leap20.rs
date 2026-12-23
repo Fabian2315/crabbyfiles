@@ -93,7 +93,14 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
 }
 
 fn norm(x: &[f64]) -> f64 {
-    dot(x, x).sqrt()
+    // Max-scaled: dot(x, x) underflowed to 0 at 1e-310
+    // (GMRES reported x = 0 converged) and overflowed at
+    // 1e200.
+    let m = x.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    m * x.iter().map(|v| (v / m) * (v / m)).sum::<f64>().sqrt()
 }
 
 /// Lanczos log-gamma for positive arguments (reflection below
@@ -977,7 +984,10 @@ pub fn gmres(
         // is invariant and the residual cannot be reduced here.
         let mut y = vec![0.0; steps];
         for j in (0..steps).rev() {
-            if h[j][j].abs() <= 1e-300 {
+            // Exact zero pivot only: an absolute 1e-300
+            // threshold refused tiny-scale systems whose
+            // pivot is legitimately 1e-310.
+            if h[j][j] == 0.0 {
                 return Some(GmresResult {
                     x,
                     residual_norm: rn,
@@ -3620,7 +3630,10 @@ pub fn circular_velocity(mu: f64, r: f64) -> Option<f64> {
 
 /// Escape speed `sqrt(2 mu/r)`.
 pub fn escape_velocity(mu: f64, r: f64) -> Option<f64> {
-    circular_velocity(mu, r).map(|v| v * std::f64::consts::SQRT_2)
+    // The sqrt(2) factor can overflow a finite circular
+    // velocity: Some(inf) is not a speed.
+    let v = circular_velocity(mu, r)? * std::f64::consts::SQRT_2;
+    fin(v).then_some(v)
 }
 
 /// Classical orbital elements. Angles in radians:

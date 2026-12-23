@@ -836,6 +836,33 @@ pub fn parse_calendar_ics(
             logical.push(raw.trim_end_matches('\r').to_string());
         }
     }
+    // Strict structure: BEGIN:VCALENDAR first, END:VCALENDAR
+    // last, exactly once each. Events outside that envelope
+    // are not a calendar (proof12).
+    let meaningful: Vec<&str> = logical
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if meaningful
+        .first()
+        .is_none_or(|l| !l.eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+        || meaningful
+            .last()
+            .is_none_or(|l| !l.eq_ignore_ascii_case("END:VCALENDAR"))
+        || meaningful
+            .iter()
+            .filter(|l| l.eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+            .count()
+            != 1
+        || meaningful
+            .iter()
+            .filter(|l| l.eq_ignore_ascii_case("END:VCALENDAR"))
+            .count()
+            != 1
+    {
+        return Err("not an ICS calendar file (bad VCALENDAR envelope)".into());
+    }
     // The calendar envelope must wrap the events: a VEVENT
     // outside BEGIN/END:VCALENDAR (or a missing END) is not a
     // calendar other readers would agree on.
@@ -875,6 +902,8 @@ pub fn parse_calendar_ics(
     let mut recurring = false;
     let mut cancelled = false;
     let mut summary_seen = false;
+    let mut status_seen = false;
+    let mut rrule_seen = false;
     let mut ambiguous = false;
     for line in &logical {
         let line = line.trim();
@@ -889,13 +918,18 @@ pub fn parse_calendar_ics(
             recurring = false;
             cancelled = false;
             summary_seen = false;
+            status_seen = false;
+            rrule_seen = false;
             ambiguous = false;
             continue;
+        }
+        if line.eq_ignore_ascii_case("END:VCALENDAR") && in_event {
+            return Err("ics: VEVENT not closed before END:VCALENDAR".into());
         }
         if line.eq_ignore_ascii_case("END:VEVENT") {
             if in_event && !cancelled {
                 total_events += 1;
-                if recurring {
+                if recurring && !ambiguous {
                     recurring_series += 1;
                 } else if let Some((start_unix, all_day)) = start.filter(|_| !ambiguous) {
                     // All-day events start at local midnight and
@@ -962,8 +996,21 @@ pub fn parse_calendar_ics(
                 }
                 start_seen = true;
             }
-            "RRULE" => recurring = true,
-            "STATUS" if value.trim().eq_ignore_ascii_case("CANCELLED") => cancelled = true,
+            "RRULE" => {
+                if rrule_seen {
+                    ambiguous = true;
+                } else {
+                    recurring = !value.trim().is_empty();
+                }
+                rrule_seen = true;
+            }
+            "STATUS" if !status_seen => {
+                // First status wins (both sides): a forged
+                // STATUS:CONFIRMED cannot un-cancel, nor a
+                // forged CANCELLED hide a confirmed event.
+                status_seen = true;
+                cancelled = value.trim().eq_ignore_ascii_case("CANCELLED");
+            }
             _ => {}
         }
     }
@@ -1435,5 +1482,32 @@ mod proof7b_tests {
         let s = parse_calendar_ics(text, noon, 0).unwrap();
         assert_eq!(s.upcoming.len(), 1, "all-day event vanished at noon");
         assert!(s.upcoming[0].all_day);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_ics_duplicate_fields_and_structure_refused() {
+        // Duplicate SUMMARY/DTSTART: appended forged fields must
+        // not hide/move the event. Union chief-call: main's
+        // ambiguous-excluded (counted unresolved) is stricter
+        // than proof12 first-wins, so neither title is shown.
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Real\nDTSTART:20261220T120000Z\nSUMMARY:Forged\nDTSTART:20200101T120000Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let out = parse_calendar_ics(ics, 1_797_372_330, -300).unwrap();
+        assert!(
+            out.upcoming.is_empty(),
+            "duplicate fields shown as an event: {out:?}"
+        );
+        assert_eq!(out.tz_unresolved, 1, "ambiguous event vanished: {out:?}");
+        // Missing END:VCALENDAR / event outside calendar is not a calendar.
+        assert!(parse_calendar_ics(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:X\nDTSTART:20261220T120000Z\nEND:VEVENT\n",
+            1_797_372_330,
+            -300
+        )
+        .is_err());
     }
 }

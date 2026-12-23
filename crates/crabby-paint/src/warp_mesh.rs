@@ -626,8 +626,13 @@ pub fn displacement_map(
         let mx = (x / cw * mw).clamp(0.0, mw - 1.0) as usize;
         let my = (y / ch * mh).clamp(0.0, mh - 1.0) as usize;
         let px = map.pixels[my * map.width as usize + mx];
-        let dx = (((px >> 16) & 0xff) as f32 - 128.0) / 128.0 * scale_x;
-        let dy = (((px >> 8) & 0xff) as f32 - 128.0) / 128.0 * scale_y;
+        // Blend toward neutral 128 by alpha (proof round
+        // 12): a transparent map pixel is neutral, and
+        // alpha-0 stored RGB must not drive geometry.
+        let a = (px >> 24) as f32 / 255.0;
+        let chan = |shift: u32| 128.0 + (((px >> shift) & 0xff) as f32 - 128.0) * a;
+        let dx = (chan(16) - 128.0) / 128.0 * scale_x;
+        let dy = (chan(8) - 128.0) / 128.0 * scale_y;
         (x + dx, y + dy)
     })
 }

@@ -737,7 +737,9 @@ pub fn weibull_quantile(shape: f64, scale: f64, q: f64) -> Option<f64> {
     if positive(shape).is_none() || positive(scale).is_none() || prob(q).is_none() || q >= 1.0 {
         return None;
     }
-    fin(scale * (-(1.0 - q).ln()).powf(1.0 / shape))
+    // ln_1p: 1 - q rounded to 1 for subnormal q, giving
+    // quantile 0 instead of ~scale.
+    fin(scale * (-(-q).ln_1p()).powf(1.0 / shape))
 }
 
 /// Series-system reliability: all components must work.
@@ -894,11 +896,15 @@ pub fn best_responses_row(pay: &[Vec<f64>], col_mix: &[f64]) -> Option<Vec<usize
         .map(|i| dot(&pay[i], col_mix))
         .collect::<Option<_>>()?;
     let best = values.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+    // Tie tolerance relative to the payoff scale: an
+    // absolute 1e-12 floor declared every response a best
+    // response at 1e-300 payoff scale.
+    let scale = values.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
     Some(
         values
             .iter()
             .enumerate()
-            .filter(|(_, v)| (*v - best).abs() <= 1e-12 * (1.0 + best.abs()))
+            .filter(|(_, v)| (*v - best).abs() <= 1e-12 * scale)
             .map(|(i, _)| i)
             .collect(),
     )
@@ -919,11 +925,15 @@ pub fn best_responses_col(
         values.push(dot(row_mix, &column)?);
     }
     let best = values.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+    // Tie tolerance relative to the payoff scale: an
+    // absolute 1e-12 floor declared every response a best
+    // response at 1e-300 payoff scale.
+    let scale = values.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
     Some(
         values
             .iter()
             .enumerate()
-            .filter(|(_, v)| (*v - best).abs() <= 1e-12 * (1.0 + best.abs()))
+            .filter(|(_, v)| (*v - best).abs() <= 1e-12 * scale)
             .map(|(j, _)| j)
             .collect(),
     )
@@ -2114,27 +2124,30 @@ pub fn csr_conjugate_gradient(
     let mut x = vec![0.0; n];
     let mut r: Vec<f64> = b.to_vec();
     let mut p: Vec<f64> = b.to_vec();
-    let mut rs = dot(&r, &r)?;
-    if rs.sqrt() <= tol {
+    // Scaled dots/norm like conjugate_gradient_solve:
+    // dot(r, r) underflowed to 0 for ||b|| = 1e-200,
+    // reporting x = 0 converged with residual 0.
+    let mut rs = scaled_dot(&r, &r)?;
+    if norm2(&r)? <= tol {
         return Some(IterSolution {
             x,
             iterations: 0,
-            residual: rs.sqrt(),
+            residual: norm2(&r)?,
         });
     }
     for iter in 1..=max_iter {
         let ap = a.matvec(&p)?;
-        let pap = dot(&p, &ap)?;
-        if pap <= 0.0 {
+        let pap = scaled_dot(&p, &ap)?;
+        if pap.0 <= 0.0 {
             return None;
         }
-        let alpha = fin(rs / pap)?;
+        let alpha = scaled_ratio(rs, pap)?;
         for i in 0..n {
             x[i] = fin(x[i] + alpha * p[i])?;
             r[i] = fin(r[i] - alpha * ap[i])?;
         }
-        let rs_new = dot(&r, &r)?;
-        if rs_new.sqrt() <= tol {
+        let rs_new = scaled_dot(&r, &r)?;
+        if norm2(&r)? <= tol {
             let ax = a.matvec(&x)?;
             let res: Vec<f64> = b.iter().zip(&ax).map(|(bi, axi)| bi - axi).collect();
             return Some(IterSolution {
@@ -2143,7 +2156,7 @@ pub fn csr_conjugate_gradient(
                 residual: norm2(&res)?,
             });
         }
-        let beta = fin(rs_new / rs)?;
+        let beta = scaled_ratio(rs_new, rs)?;
         for i in 0..n {
             p[i] = fin(r[i] + beta * p[i])?;
         }
@@ -2725,11 +2738,20 @@ pub fn second_order_step(t: f64, omega_n: f64, zeta: f64) -> Option<f64> {
         // y = 1 - env * sin(wd t + acos ζ)
         return fin(1.0 - env * (wd * t + zeta.acos()).sin());
     }
-    let sq = (zeta * zeta - 1.0).sqrt();
-    let s1 = -wn * (zeta - sq);
-    let s2 = -wn * (zeta + sq);
-    // y = 1 + (s2 e^{s1 t} - s1 e^{s2 t})/(s1 - s2)
-    fin(1.0 + (s2 * (s1 * t).exp() - s1 * (s2 * t).exp()) / (s1 - s2))
+    // q = zeta - sqrt(zeta^2 - 1) = 1/(zeta + sqrt(...)),
+    // formed without zeta^2 (which overflowed at huge
+    // zeta, refusing a representable response). With
+    // s1 = -wn q and s2 = -wn/q, s1/s2 = q^2 and
+    // y = 1 + (e^{s1 t} - q^2 e^{s2 t})/(q^2 - 1).
+    let sq = if zeta > 1e150 {
+        zeta * (1.0 - 0.5 / (zeta * zeta))
+    } else {
+        (zeta * zeta - 1.0).sqrt()
+    };
+    let q = 1.0 / (zeta + sq);
+    let e1 = (-wn * q * t).exp();
+    let e2 = (-(wn * t) / q).exp();
+    fin(1.0 + (e1 - q * q * e2) / (q * q - 1.0))
 }
 
 /// Damping ratio and natural frequency from a pole pair
@@ -3152,9 +3174,15 @@ pub fn linear_code_min_distance(generator: &[u64]) -> Option<u32> {
     let mut best = u32::MAX;
     for message in 1..(1u64 << k) {
         let cw = linear_code_encode(generator, message)?;
-        best = best.min(cw.count_ones());
+        // Dependent rows map nonzero messages to the zero
+        // codeword; that is not a distance-0 code.
+        if cw != 0 {
+            best = best.min(cw.count_ones());
+        }
     }
-    Some(best)
+    // All-zero generator: the code is {0} alone, minimum
+    // distance undefined — refuse rather than report 0.
+    (best != u32::MAX).then_some(best)
 }
 
 /// Nearest-codeword decode of a binary linear code by

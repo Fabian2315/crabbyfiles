@@ -169,6 +169,31 @@ pub fn raggedness(lines: &[String], width: usize) -> u64 {
 /// fenced code pass through; final-newline presence is
 /// preserved. Balanced mode uses [`wrap_balanced`] per
 /// paragraph.
+/// Fence char if the line opens/closes a fenced code block
+/// (backtick or tilde fences; only the same char closes).
+fn fence_char(line: &str) -> Option<char> {
+    let t = line.trim_start();
+    if t.starts_with("```") {
+        Some('`')
+    } else if t.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return false;
+    }
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && t.as_bytes()
+            .get(hashes)
+            .is_none_or(|b| matches!(b, b' ' | b'\t'))
+}
+
 pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
     let width = clamp_width(width);
     if text.is_empty() {
@@ -179,16 +204,22 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
     let src: Vec<&str> = body.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
-    let mut in_fence = false;
+    let mut in_fence: Option<char> = None;
     while i < src.len() {
         let line = src[i];
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        if let Some(fc) = fence_char(line) {
+            if in_fence.is_none() {
+                in_fence = Some(fc);
+            } else if in_fence == Some(fc) {
+                in_fence = None;
+            }
             out.push(line.to_string());
             i += 1;
             continue;
         }
-        if in_fence || line.trim().is_empty() {
+        // A heading is its own block: gathering it into the
+        // following paragraph merged title and body text.
+        if in_fence.is_some() || line.trim().is_empty() || is_atx_heading(line) {
             out.push(line.to_string());
             i += 1;
             continue;
@@ -197,7 +228,8 @@ pub fn reflow_text(text: &str, width: usize, mode: WrapMode) -> String {
         while j < src.len() {
             let next = src[j];
             if next.trim().is_empty()
-                || next.trim_start().starts_with("```")
+                || fence_char(next).is_some()
+                || is_atx_heading(next)
                 || list_prefix(next).is_some()
             {
                 break;
@@ -557,7 +589,7 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         });
     };
 
-    let mut in_fence = false;
+    let mut in_fence: Option<char> = None;
     let mut blank_run = 0usize;
     let mut line_offset = 0usize;
     let lines: Vec<&str> = text.split('\n').collect();
@@ -574,12 +606,16 @@ pub fn lint_style(text: &str, options: &StyleOptions) -> StyleReport {
         report.lines_checked += 1;
         let this_offset = line_offset;
         line_offset += line.len() + 1;
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        if let Some(fc) = fence_char(line) {
+            if in_fence.is_none() {
+                in_fence = Some(fc);
+            } else if in_fence == Some(fc) {
+                in_fence = None;
+            }
             blank_run = 0;
             continue;
         }
-        if in_fence {
+        if in_fence.is_some() {
             continue;
         }
         if line.trim().is_empty() {
@@ -777,17 +813,21 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
         return (text.to_string(), 0);
     }
     let mut fixes = 0usize;
-    let mut in_fence = false;
+    let mut in_fence: Option<char> = None;
     let final_newline = text.ends_with('\n');
     let body = text.strip_suffix('\n').unwrap_or(text);
     let mut out_lines: Vec<String> = Vec::new();
     for line in body.split('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        if let Some(fc) = fence_char(line) {
+            if in_fence.is_none() {
+                in_fence = Some(fc);
+            } else if in_fence == Some(fc) {
+                in_fence = None;
+            }
             out_lines.push(line.to_string());
             continue;
         }
-        if in_fence {
+        if in_fence.is_some() {
             out_lines.push(line.to_string());
             continue;
         }
@@ -810,7 +850,7 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
                 if c == ' '
                     && matches!(chars.get(i + 1), Some(',' | '.' | ';' | ':' | '!' | '?'))
                     && i > 0
-                    && !(i < 64 && prefix_all_spaces)
+                    && !prefix_all_spaces
                 {
                     fixes += 1;
                     continue;
@@ -833,7 +873,7 @@ pub fn apply_style_fixes(text: &str, options: &StyleOptions) -> (String, usize) 
             let mut prev_non_space: Option<char> = None;
             for (i, &c) in chars.iter().enumerate() {
                 if c == ' ' && chars.get(i + 1) == Some(&' ') {
-                    let in_indent = prefix_all_spaces && i < 64;
+                    let in_indent = prefix_all_spaces;
                     let sentence_gap = matches!(prev_non_space, Some('.' | '!' | '?'));
                     if !in_indent && !(sentence_gap && options.allow_sentence_double_space) {
                         fixes += 1;
@@ -1061,5 +1101,29 @@ mod tests {
             "reflow prefix amplification: {} bytes",
             out.len()
         );
+    }
+    #[test]
+    fn proof12_reflow_keeps_heading_separate() {
+        let text = "# Title\nbody text that is long enough to wrap around here\n";
+        let out = reflow_text(text, 20, WrapMode::Greedy);
+        assert!(out.starts_with("# Title\n"), "{out:?}");
+        assert!(!out.contains("Title body"), "{out:?}");
+    }
+    #[test]
+    fn proof12_style_fix_preserves_deep_indent() {
+        let text = format!("{}x  y\n", " ".repeat(100));
+        assert_eq!(
+            lint_style(&text, &StyleOptions::default()).count(StyleRule::DoubleSpace),
+            1
+        );
+        let (fixed, _) = apply_style_fixes(&text, &StyleOptions::default());
+        assert_eq!(fixed, format!("{}x y\n", " ".repeat(100)));
+    }
+    #[test]
+    fn proof12_tilde_fence_is_code() {
+        let text = "~~~\nkeep  this , code\n~~~\n";
+        assert!(lint_style(text, &StyleOptions::default()).is_clean());
+        assert_eq!(apply_style_fixes(text, &StyleOptions::default()).0, text);
+        assert_eq!(reflow_text(text, 20, WrapMode::Greedy), text);
     }
 }

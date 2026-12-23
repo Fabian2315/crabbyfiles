@@ -6831,6 +6831,17 @@ fn decode_settings_full(text: &str) -> Settings {
     // into a different history (proof round 11).
     let mut recent_colors: Vec<u32> = Vec::new();
     let mut recent_files: Vec<String> = Vec::new();
+    // An invalid recent entry, or a case/space variant of
+    // a recent key, poisons the whole list (proof round
+    // 12): dropping just the bad entry let 9 entries with
+    // one invalid load as a clean 8, and the next persist
+    // rewrote that different history as truth.
+    let mut recent_colors_poisoned = records
+        .iter()
+        .any(|(k, _)| *k != "recent-color" && k.trim().eq_ignore_ascii_case("recent-color"));
+    let mut recent_files_poisoned = records
+        .iter()
+        .any(|(k, _)| *k != "recent-file" && k.trim().eq_ignore_ascii_case("recent-file"));
     for (key, value) in &records {
         if duplicated(key) {
             continue;
@@ -6873,11 +6884,10 @@ fn decode_settings_full(text: &str) -> Settings {
             "gradient-angle" => st.gradient_angle = f32_in(&value, -360.0, 360.0),
             "text-size" => st.text_size = f32_in(&value, 12.0, 96.0),
             "text-bold" => st.text_bold = parse_canonical_bool(&value),
-            "recent-color" => {
-                if let Some(c) = parse_canonical_hex_color(&value) {
-                    recent_colors.push(c);
-                }
-            }
+            "recent-color" => match parse_canonical_hex_color(&value) {
+                Some(c) => recent_colors.push(c),
+                None => recent_colors_poisoned = true,
+            },
             "recent-file" => {
                 // Exact path: leading/trailing spaces are
                 // part of the path, never trimmed into a
@@ -6888,6 +6898,8 @@ fn decode_settings_full(text: &str) -> Settings {
                     && !path.chars().any(|c| c.is_control() || is_format_control(c))
                 {
                     recent_files.push(path);
+                } else {
+                    recent_files_poisoned = true;
                 }
             }
             _ => {}
@@ -6899,7 +6911,8 @@ fn decode_settings_full(text: &str) -> Settings {
             .enumerate()
             .all(|(i, x)| !items[..i].contains(x))
     };
-    if recent_colors.len() <= 8
+    if !recent_colors_poisoned
+        && recent_colors.len() <= 8
         && recent_colors
             .iter()
             .enumerate()
@@ -6907,7 +6920,7 @@ fn decode_settings_full(text: &str) -> Settings {
     {
         st.recent_colors = recent_colors;
     }
-    if recent_files.len() <= 8 && distinct(&recent_files) {
+    if !recent_files_poisoned && recent_files.len() <= 8 && distinct(&recent_files) {
         st.recent_files = recent_files;
     }
     st
@@ -7215,6 +7228,15 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
         if matches!(key.as_str(), "--help" | "-h" | "--demo") && inline.is_some() {
             return Err(format!("{key} takes no value (try --help)"));
         }
+        // Boolean flags do not repeat either (proof round
+        // 12), matching the scalar rule below: a repeated
+        // flag is a scripting error, not emphasis.
+        if matches!(key.as_str(), "--help" | "-h") && a.help {
+            return Err(format!("{key} given more than once (try --help)"));
+        }
+        if key == "--demo" && a.demo {
+            return Err("--demo given more than once (try --help)".into());
+        }
         // Scalar flags do not repeat: last-wins silently
         // discarded the first value, unlike duplicate
         // --open which already refuses.
@@ -7253,7 +7275,42 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
             }
             "--view" => {
                 seen_view = true;
-                a.view = value(&mut it, "--view")?;
+                let v = value(&mut it, "--view")?;
+                // An explicit --view is strict like
+                // --theme/--locale (proof round 12): a typo
+                // silently rendered the default view and
+                // reported success. The env-supplied view
+                // stays lenient. The list is every view
+                // apply_screenshot_view / main implements.
+                const VIEWS: [&str; 23] = [
+                    "dynamics",
+                    "text",
+                    "text-edit",
+                    "text-selected",
+                    "text-ime",
+                    "font",
+                    "font-no-match",
+                    "gradient",
+                    "shapes",
+                    "selection",
+                    "rotate",
+                    "a11y-focus",
+                    "zoom",
+                    "pan",
+                    "i18n-es",
+                    "locale-fr",
+                    "skew",
+                    "image",
+                    "adjustment",
+                    "layers",
+                    "picker",
+                    "blank",
+                    "rotate-doc",
+                ];
+                if !VIEWS.contains(&v.as_str()) {
+                    return Err(format!("unknown view {v:?} (try --help)"));
+                }
+                a.view = v;
             }
             "--locale" => {
                 // Strict: missing value (value() errors) or
@@ -7364,6 +7421,57 @@ mod parse_args_tests {
         assert_eq!(a.open.as_deref(), Some("-odd.png"));
         assert!(parse(&["--"]).is_err(), "bare -- accepted");
         assert!(parse(&["--", "a.png", "b.png"]).is_err());
+    }
+
+    #[test]
+    fn proof12_unknown_view_and_duplicate_bools_refuse() {
+        // An explicit --view typo silently rendered the
+        // default view and reported success (unlike
+        // --theme/--locale, which refuse unknown values);
+        // duplicate boolean flags were accepted while
+        // duplicate scalars refuse.
+        for args in [
+            vec!["--view", "dynmaics"],
+            vec!["--view=banana"],
+            vec!["--view", "Dynamics"],
+            vec!["--demo", "--demo"],
+            vec!["--help", "--help"],
+            vec!["-h", "--help"],
+        ] {
+            assert!(parse(&args).is_err(), "args accepted: {args:?}");
+        }
+        // Every documented/implemented view still parses,
+        // and an env-supplied view stays lenient (only an
+        // explicit --view is strict, like --locale).
+        for view in [
+            "dynamics",
+            "text",
+            "text-edit",
+            "text-selected",
+            "text-ime",
+            "font",
+            "font-no-match",
+            "gradient",
+            "shapes",
+            "selection",
+            "rotate",
+            "a11y-focus",
+            "zoom",
+            "pan",
+            "i18n-es",
+            "locale-fr",
+            "skew",
+            "image",
+            "adjustment",
+            "layers",
+            "picker",
+            "blank",
+            "rotate-doc",
+        ] {
+            assert!(parse(&["--view", view]).is_ok(), "view {view} refused");
+        }
+        let a = parse_args_from(Vec::<String>::new(), "banana".to_string()).unwrap();
+        assert_eq!(a.view, "banana");
     }
 
     #[test]
@@ -8830,6 +8938,52 @@ mod gui_wiring_tests {
             text.push_str(&format!("recent-file\t/tmp/f{i}.png\n"));
         }
         assert_eq!(decode_settings_full(&text).recent_files.len(), 8);
+    }
+
+    #[test]
+    fn proof12_settings_recents_invalid_entry_refuses_whole_list() {
+        // Round 11 refused recents whole past the cap or
+        // on duplicates, but an invalid entry was silently
+        // dropped first: 9 entries with one invalid loaded
+        // as a clean 8, and a case-variant recent key was
+        // ignored beside the canonical list. Either way
+        // the next persist rewrites a different history
+        // as truth.
+        let mut text = String::from("crabby-paint settings v2\ntool\t1\n");
+        for i in 0..8 {
+            text.push_str(&format!("recent-file\t/tmp/f{i}.png\n"));
+        }
+        text.push_str("recent-file\t/tmp/bad\u{7}.png\n");
+        let st = decode_settings_full(&text);
+        assert!(
+            st.recent_files.is_empty(),
+            "invalid recent dropped, list kept"
+        );
+        assert_eq!(st.tool, Some(1), "unrelated settings must survive");
+        let st = decode_settings_full(
+            "crabby-paint settings v2\nrecent-color\tff000000\nrecent-color\tjunk\n",
+        );
+        assert!(st.recent_colors.is_empty(), "invalid recent colour dropped");
+        let st = decode_settings_full(
+            "crabby-paint settings v2\nrecent-file\t/tmp/a.png\nRecent-File\t/tmp/b.png\n",
+        );
+        assert!(
+            st.recent_files.is_empty(),
+            "case-variant recent key ignored"
+        );
+        let st = decode_settings_full(
+            "crabby-paint settings v2\nrecent-color\tff000000\nRECENT-COLOR\tffffffff\n",
+        );
+        assert!(
+            st.recent_colors.is_empty(),
+            "case-variant recent key ignored"
+        );
+        // A clean list still loads whole.
+        let st = decode_settings_full(
+            "crabby-paint settings v2\nrecent-file\t/tmp/a.png\nrecent-color\tff000000\n",
+        );
+        assert_eq!(st.recent_files.len(), 1);
+        assert_eq!(st.recent_colors.len(), 1);
     }
 
     #[test]

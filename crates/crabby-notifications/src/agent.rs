@@ -563,9 +563,10 @@ impl AgentApi {
     }
 
     /// Change one per-app permission field: `allowed`,
-    /// `banners`, `allow_in_focus`, `keep_history`, `digest`
-    /// (turning `digest` off also drops the app's queued
-    /// digest entries).
+    /// `banners`, `allow_in_focus`, `keep_history`, `digest`,
+    /// `sound` (turning `digest` off also drops the app's
+    /// queued digest entries; `sound` gates future posts'
+    /// recorded sound decision, nothing is played yet).
     pub fn set_app_permission(
         &mut self,
         app_id: &str,
@@ -588,7 +589,7 @@ impl AgentApi {
         // the audit claimed "no state changed".
         if !matches!(
             field,
-            "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest"
+            "allowed" | "banners" | "allow_in_focus" | "keep_history" | "digest" | "sound"
         ) {
             let e = format!(
                 "unknown permission field {:?}",
@@ -642,6 +643,7 @@ impl AgentApi {
                 "allowed" => perm.allowed = value,
                 "banners" => perm.banners = value,
                 "allow_in_focus" => perm.allow_in_focus = value,
+                "sound" => perm.sound = value,
                 _ => perm.keep_history = value,
             }
         }
@@ -889,7 +891,7 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "set_app_permission",
-                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history/digest",
+                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history/digest/sound",
                 allowed: p.can_manage_permissions,
                 requires_confirmation: p.require_confirmation,
                 reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
@@ -1007,6 +1009,27 @@ mod tests {
         assert_eq!(api.invoke_action(id, "open", true, NOW).unwrap(), "Open");
         assert!(api.center.items().is_empty());
         assert!(api.audit().iter().any(|a| a.ok));
+    }
+
+    #[test]
+    fn sound_permission_field_gated_and_audited() {
+        let mut api = AgentApi::new(Center::default(), AgentPermissions::default());
+        // Deny-by-default: no grant, no change.
+        assert!(api
+            .set_app_permission("mail", "Mail", "sound", false, true, NOW)
+            .is_err());
+        api.permissions.can_manage_permissions = true;
+        // Confirmation still required.
+        assert!(api
+            .set_app_permission("mail", "Mail", "sound", false, false, NOW)
+            .is_err());
+        api.set_app_permission("mail", "Mail", "sound", false, true, NOW)
+            .unwrap();
+        assert!(!api.center.permission("mail").unwrap().sound);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "set_app_permission" && e.detail.contains("sound")));
     }
 
     #[test]

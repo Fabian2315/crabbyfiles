@@ -352,7 +352,9 @@ pub fn serialize_full(
             continue;
         }
         let expr = crate::calc::sanitize(&entry.expression);
-        if expr.is_empty() || expr.len() > MAX_HISTORY_EXPRESSION {
+        // '#' is sanitize's refusal marker for an unknown
+        // glyph: not an expression the loader accepts.
+        if expr.is_empty() || expr.len() > MAX_HISTORY_EXPRESSION || expr.contains('#') {
             continue;
         }
         entries.push((entry.result, expr));
@@ -376,7 +378,7 @@ pub fn serialize_full(
                     return None;
                 }
                 let expr = crate::calc::sanitize(&f.expr);
-                (expr.len() <= MAX_GRAPH_EXPRESSION).then_some((i, f, expr))
+                (expr.len() <= MAX_GRAPH_EXPRESSION && !expr.contains('#')).then_some((i, f, expr))
             })
             .take(MAX_GRAPH_FUNCTIONS)
             .collect();
@@ -596,6 +598,7 @@ pub fn deserialize_full_into(
                 if expression.is_empty()
                     || expression.len() > MAX_HISTORY_EXPRESSION
                     || expanded_len > MAX_HISTORY_EXPRESSION
+                    || expression.contains('#')
                 {
                     // Nothing the engine understands survived
                     // sanitizing, or sanitize expansion
@@ -632,7 +635,7 @@ pub fn deserialize_full_into(
                 // re-serializing would silently truncate the
                 // function, so refuse instead.
                 let expression = crate::calc::sanitize(expression);
-                if expression.len() > MAX_GRAPH_EXPRESSION {
+                if expression.len() > MAX_GRAPH_EXPRESSION || expression.contains('#') {
                     return Err(bad("graph function"));
                 }
                 functions.push(GraphFunction {

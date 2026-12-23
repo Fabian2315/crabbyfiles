@@ -2266,11 +2266,25 @@ pub fn chain_means(samples: &[Vec<f64>]) -> Option<Vec<f64>> {
         return None;
     }
     let n = samples.len() as f64;
+    // Neumaier-compensated accumulation: plain in-order
+    // summation lost the 1.0 entirely in [1, 1e308, -1e308]
+    // (mean read 0 instead of 1/3).
     let mut means = vec![0.0; dim];
+    let mut comp = vec![0.0; dim];
     for s in samples {
         for i in 0..dim {
-            means[i] += s[i] / n;
+            let term = s[i] / n;
+            let sum = means[i] + term;
+            if means[i].abs() >= term.abs() {
+                comp[i] += (means[i] - sum) + term;
+            } else {
+                comp[i] += (term - sum) + means[i];
+            }
+            means[i] = sum;
         }
+    }
+    for i in 0..dim {
+        means[i] += comp[i];
     }
     all_finite(&means).then_some(means)
 }

@@ -1450,7 +1450,15 @@ pub fn mean_motion20(mu: f64, semi_major_m: f64) -> Option<f64> {
     if !positive20(mu, 1e30) || !positive20(semi_major_m, 1e18) {
         return None;
     }
-    let motion = mu.sqrt() / (semi_major_m * semi_major_m.sqrt());
+    // sqrt(mu/a)/a: a*sqrt(a) underflowed to 0 at tiny a
+    // (proof round 12); the ratio form also avoids mu/a^3
+    // overflow at the caps.
+    let motion = (mu / semi_major_m).sqrt() / semi_major_m;
+    if motion.is_finite() && motion > 0.0 {
+        return Some(motion);
+    }
+    // mu/a itself overflowed/underflowed: log domain.
+    let motion = (0.5 * (mu.ln() - 3.0 * semi_major_m.ln())).exp();
     motion.is_finite().then_some(motion)
 }
 

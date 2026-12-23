@@ -1085,7 +1085,7 @@ impl Layer {
                     // keeps text aligned with the rotated
                     // fragment when its bounding box parity
                     // shifts the centre by half a pixel.
-                    let rad = degrees.to_radians();
+                    let rad = degrees.rem_euclid(360.0).to_radians();
                     let (sin, cos) = rad.sin_cos();
                     let sc = (
                         clipped.x as f32 + (sw - 1.0) / 2.0,

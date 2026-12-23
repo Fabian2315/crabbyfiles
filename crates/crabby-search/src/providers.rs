@@ -220,135 +220,6 @@ impl Provider for AppsProvider {
 
 pub struct SettingsProvider;
 
-const SETTINGS: &[(&str, &str, &str, &[&str])] = &[
-    (
-        "appearance",
-        "Appearance",
-        "Theme: Light, Dark or Glass",
-        &["theme", "dark mode", "glass", "colour", "color"],
-    ),
-    (
-        "wallpaper",
-        "Wallpaper",
-        "Desktop background",
-        &["background", "desktop picture"],
-    ),
-    (
-        "display",
-        "Display",
-        "Resolution, scaling, night light",
-        &["monitor", "screen", "brightness"],
-    ),
-    (
-        "network",
-        "Network and Wi-Fi",
-        "Connections and VPN",
-        &["wifi", "internet", "ethernet", "vpn"],
-    ),
-    (
-        "bluetooth",
-        "Bluetooth and Devices",
-        "Paired devices",
-        &["pair", "headphones", "keyboard", "mouse"],
-    ),
-    (
-        "sound",
-        "Sound",
-        "Output, input and volume",
-        &["audio", "speakers", "microphone", "volume"],
-    ),
-    (
-        "notifications",
-        "Notifications",
-        "Alerts and do not disturb",
-        &["alerts", "dnd", "focus"],
-    ),
-    (
-        "privacy",
-        "Privacy and Security",
-        "Permissions, camera, microphone",
-        &["permissions", "camera", "location"],
-    ),
-    (
-        "accounts",
-        "Accounts",
-        "Users and sign-in",
-        &["user", "login", "password"],
-    ),
-    (
-        "accessibility",
-        "Accessibility",
-        "Text size, contrast, keyboard",
-        &["a11y", "magnifier", "contrast"],
-    ),
-    (
-        "keyboard",
-        "Keyboard and Shortcuts",
-        "Layouts and hotkeys",
-        &["hotkey", "shortcut", "layout"],
-    ),
-    (
-        "search",
-        "Search Indexing",
-        "What Crabby Search indexes",
-        &["index", "spotlight", "overlay"],
-    ),
-    (
-        "about",
-        "About This Device",
-        "Version and hardware",
-        &["version", "system info"],
-    ),
-    (
-        "power",
-        "Power and Battery",
-        "Sleep, battery saver, power plans",
-        &["battery", "sleep", "energy", "power plan"],
-    ),
-    (
-        "storage",
-        "Storage",
-        "Disks, cleanup, storage spaces",
-        &["disk", "space", "cleanup", "drive"],
-    ),
-    (
-        "printers",
-        "Printers and Scanners",
-        "Print queues and scanners",
-        &["print", "scanner"],
-    ),
-    (
-        "default-apps",
-        "Default Apps",
-        "Browser, mail and file-type defaults",
-        &["default browser", "file association", "open with"],
-    ),
-    (
-        "startup",
-        "Startup Apps",
-        "Apps that launch at sign-in",
-        &["autostart", "login items", "boot"],
-    ),
-    (
-        "gaming",
-        "Gaming",
-        "Game mode, captures, controller",
-        &["game mode", "controller", "xbox"],
-    ),
-    (
-        "time-language",
-        "Time and Language",
-        "Clock, region, keyboard language",
-        &["timezone", "clock", "region", "locale", "date"],
-    ),
-    (
-        "update",
-        "System Update",
-        "Updates and restart scheduling",
-        &["upgrade", "patch", "restart"],
-    ),
-];
-
 impl Provider for SettingsProvider {
     fn id(&self) -> &'static str {
         "settings"
@@ -363,24 +234,51 @@ impl Provider for SettingsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Settings catalog with crabby-settings:// deep links; Enter spawns crabby-shell on that page".into()
+        "All 59 Shell Settings core pages; Enter opens the exact page".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
-        SETTINGS.iter()
-            .map(|(id, name, desc, kw)| {
+        crate::settings_catalog::SETTINGS_PAGES
+            .iter()
+            .map(|page| {
+                // Shell's keyword string stays ONE keyword field:
+                // split into single words, an exact keyword hit
+                // ("terminal" on Default apps) would outrank the
+                // app whose title the user typed. As one field
+                // every word still matches (word-prefix), at
+                // keyword weight below a title match.
+                let mut keywords: Vec<&str> = vec![page.keywords];
+                keywords.extend(page.alias_keywords.iter().copied());
+                let mut meta = vec![
+                    ("Category", "Setting".into()),
+                    ("Source", "Catalog only".into()),
+                    ("Bundle", page.bundle.into()),
+                    ("Backend", page.backend.short().into()),
+                    ("Deep link", format!("crabby-settings://{}", page.id)),
+                ];
+                if let Some(sibling) = page.sibling {
+                    meta.push(("Sibling program", sibling.into()));
+                }
                 item(
-                    format!("settings:{id}"),
-                    name,
-                    format!("Settings · {desc}"),
+                    format!("settings:{}", page.id),
+                    page.title,
+                    format!(
+                        "Settings \u{b7} {} \u{b7} {}",
+                        page.bundle,
+                        page.backend.short()
+                    ),
                     Category::Setting,
-                    kw,
+                    &keywords,
                     "Settings",
                     SourceStatus::Catalog,
-                    ItemAction::OpenSetting(id.to_string()),
+                    ItemAction::OpenSetting(page.id.to_string()),
                     preview(
-                        name,
-                        &[desc, "Deep link: crabby-settings://PAGE (the shell resolves it to this settings page; see crabby-shell settings_deeplink). Enter spawns crabby-shell --open-settings=crabby-settings://PAGE."],
-                        &[("Category", "Setting".into()), ("Source", "Catalog only".into()), ("Deep link", format!("crabby-settings://{id}"))],
+                        page.title,
+                        &[&format!(
+                            "{} page. Backend: {}. Enter opens it in Crabby Shell Settings.",
+                            page.bundle,
+                            page.backend.label()
+                        )],
+                        &meta,
                     ),
                 )
             })
@@ -1709,11 +1607,69 @@ mod tests {
         assert!(results.iter().all(|r| r.item.category == Category::Action));
         // Keyword match: "wifi" finds the network setting.
         let results = engine.search("wifi", None, 10, NOW);
-        assert_eq!(results[0].item.id, "settings:network");
+        assert_eq!(results[0].item.id, "settings:network.wifi-ethernet");
         // Multi-token AND.
         let results = engine.search("crabby terminal", None, 10, NOW);
         assert_eq!(results[0].item.id, "apps:terminal");
         assert!(engine.search("zzzzqq", None, 10, NOW).is_empty());
+    }
+
+    #[test]
+    fn settings_catalog_parity_queries_land() {
+        let engine = Engine::new(demo_providers(NOW));
+        // Pages the old 21-slug catalog could not find at all.
+        for (query, want) in [
+            ("group policy", "settings:system.group-policy"),
+            ("storage spaces", "settings:system.storage-spaces"),
+            ("task scheduler", "settings:apps.scheduler"),
+            ("family safety", "settings:accounts.family-safety"),
+            ("character map", "settings:accessibility.character-map"),
+            (
+                "speech recognition",
+                "settings:accessibility.speech-recognition",
+            ),
+            ("device manager", "settings:devices.device-manager"),
+            ("recovery", "settings:update.recovery"),
+        ] {
+            let results = engine.search(query, None, 10, NOW);
+            assert_eq!(results[0].item.id, want, "query {query:?}");
+        }
+        // Legacy alias queries still land on their core page.
+        for (query, want) in [
+            ("appearance", "settings:personalization.theme"),
+            ("wallpaper", "settings:personalization.theme"),
+            ("about this device", "settings:system.about"),
+            ("default browser", "settings:apps.defaults"),
+        ] {
+            let results = engine.search(query, None, 10, NOW);
+            assert!(
+                results.iter().take(5).any(|r| r.item.id == want),
+                "query {query:?} -> {:?}",
+                results.iter().map(|r| &r.item.id).collect::<Vec<_>>()
+            );
+        }
+        // Honest backend wording rides the preview, never upgraded.
+        let vpn = SettingsProvider
+            .items("")
+            .into_iter()
+            .find(|i| i.id == "settings:network.vpn-proxy")
+            .unwrap();
+        assert!(vpn.subtitle.contains("stored only"), "{}", vpn.subtitle);
+        assert!(vpn
+            .preview
+            .body
+            .iter()
+            .any(|b| b.contains("stored preferences; no system backend yet")));
+        let recovery = SettingsProvider
+            .items("")
+            .into_iter()
+            .find(|i| i.id == "settings:update.recovery")
+            .unwrap();
+        assert!(recovery
+            .preview
+            .meta
+            .iter()
+            .any(|(k, v)| k == "Sibling program" && v == "crabby-recovery"));
     }
 
     #[test]
@@ -1727,10 +1683,10 @@ mod tests {
         // Frecency reorders a near-tie query.
         let mut engine = Engine::new(demo_providers(NOW));
         for _ in 0..8 {
-            engine.history.record("settings:search", NOW - 60);
+            engine.history.record("settings:privacy.search", NOW - 60);
         }
         let results = engine.search("search", None, 10, NOW);
-        assert_eq!(results[0].item.id, "settings:search");
+        assert_eq!(results[0].item.id, "settings:privacy.search");
     }
 
     #[test]
@@ -2406,10 +2362,13 @@ mod tests {
         // Agent execute rebuild path.
         let rebuilt = conversion_item_from_id("convert:100 f to c").unwrap();
         assert!(rebuilt.title.contains("37.777"));
-        // Settings catalog covers the shell categories with links.
+        // Settings catalog mirrors all 59 Shell core pages.
         let settings = SettingsProvider.items("");
-        assert!(settings.len() >= 21);
-        assert!(settings.iter().any(|i| i.id == "settings:power"));
+        assert_eq!(settings.len(), 59);
+        assert!(settings.iter().any(|i| i.id == "settings:system.power"));
+        assert!(settings
+            .iter()
+            .any(|i| i.id == "settings:system.group-policy"));
         assert!(settings.iter().all(|i| i
             .preview
             .meta

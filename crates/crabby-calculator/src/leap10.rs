@@ -2206,17 +2206,21 @@ pub fn sqrt_best_approximation(d: u64, max_denominator: u64) -> Option<(i128, i1
         return None;
     }
     let (a0, period) = sqrt_continued_fraction(d)?;
-    let target = (d as f64).sqrt();
-    let mut best: Option<(i128, i128, f64)> = None;
-    let consider = |p: i128, q: i128, best: &mut Option<(i128, i128, f64)>| {
+    let mut best: Option<(i128, i128)> = None;
+    let consider = |p: i128, q: i128, best: &mut Option<(i128, i128)>| {
         if q >= 1 && q <= max_denominator as i128 {
-            let err = (p as f64 / q as f64 - target).abs();
+            // Exact error comparison: once p/q rounds to
+            // sqrt(d) in f64, every better candidate ties at
+            // err 0 and the smaller denominator wrongly won.
             let better = match best {
                 None => true,
-                Some((_, bq, be)) => err < *be - 1e-18 || ((err - *be).abs() <= 1e-18 && q < *bq),
+                Some((bp, bq)) => {
+                    sqrt_approx_error_cmp(d, p, q, *bp, *bq) == std::cmp::Ordering::Less
+                        || (p == *bp && q < *bq)
+                }
             };
             if better {
-                *best = Some((p, q, err));
+                *best = Some((p, q));
             }
         }
     };
@@ -2250,7 +2254,81 @@ pub fn sqrt_best_approximation(d: u64, max_denominator: u64) -> Option<(i128, i1
             break;
         }
     }
-    best.map(|(p, q, _)| (p, q))
+    best
+}
+
+/// Compare `|p1/q1 - sqrt(d)|` with `|p2/q2 - sqrt(d)|`
+/// exactly. With `A = |p^2 - d q^2|` the error is
+/// `A / (q (p + q sqrt(d)))`; cross-multiplying gives a
+/// comparison of `X1 + Y1 sqrt(d)` against `X2 + Y2 sqrt(d)`
+/// in integers, decided with [`crate::leap12::BigInt`]
+/// (the products overflow i128 at the denominator cap).
+fn sqrt_approx_error_cmp(d: u64, p1: i128, q1: i128, p2: i128, q2: i128) -> std::cmp::Ordering {
+    use crate::leap12::BigInt;
+    use std::cmp::Ordering;
+    let a = |p: i128, q: i128| -> BigInt {
+        let v = p.checked_mul(p).and_then(|pp| {
+            (d as i128)
+                .checked_mul(q)
+                .and_then(|dq| dq.checked_mul(q))
+                .map(|dqq| pp - dqq)
+        });
+        match v {
+            Some(v) => BigInt::from_i128(v).abs(),
+            None => BigInt::from_i128(p)
+                .mul(&BigInt::from_i128(p))
+                .and_then(|pp| {
+                    BigInt::from_u64(d)
+                        .mul(&BigInt::from_i128(q))
+                        .and_then(|dq| dq.mul(&BigInt::from_i128(q)))
+                        .and_then(|dqq| pp.sub(&dqq))
+                })
+                .map(|v| v.abs())
+                .unwrap_or_else(BigInt::zero),
+        }
+    };
+    let (a1, a2) = (a(p1, q1), a(p2, q2));
+    // X_i = A_i * q_j * p_j, Y_i = A_i * q_j^2 (j = other).
+    let xy = |a: &BigInt, q: i128, p: i128| -> (BigInt, BigInt) {
+        let aq = a.mul(&BigInt::from_i128(q)).unwrap_or_else(BigInt::zero);
+        (
+            aq.mul(&BigInt::from_i128(p)).unwrap_or_else(BigInt::zero),
+            aq.mul(&BigInt::from_i128(q)).unwrap_or_else(BigInt::zero),
+        )
+    };
+    let (x1, y1) = xy(&a1, q2, p2);
+    let (x2, y2) = xy(&a2, q1, p1);
+    let u = x1.sub(&x2).unwrap_or_else(BigInt::zero);
+    let v = y1.sub(&y2).unwrap_or_else(BigInt::zero);
+    // Sign of u + v*sqrt(d).
+    let (su, sv) = (u.signum(), v.signum());
+    if su == 0 {
+        return sv.cmp(&0);
+    }
+    if sv == 0 || su == sv {
+        return su.cmp(&0);
+    }
+    // Opposite signs: compare u^2 with d*v^2.
+    let lhs = u.mul(&u).unwrap_or_else(BigInt::zero);
+    let rhs = v
+        .mul(&v)
+        .and_then(|vv| vv.mul(&BigInt::from_u64(d)))
+        .unwrap_or_else(BigInt::zero);
+    let ord = lhs.sub(&rhs).map(|diff| diff.signum()).unwrap_or(0);
+    if ord == 0 {
+        Ordering::Equal
+    } else if su > 0 {
+        // u > 0 > v: positive iff u^2 > d v^2.
+        if ord > 0 {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    } else if ord > 0 {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
 }
 
 /// All solutions of `x² − d·y² = n` with `0 ≤ y ≤ y_max` by
@@ -2471,8 +2549,12 @@ pub fn balance_after_payments(
     if r == 0.0 {
         return some_fin(principal - payment * paid_months as f64);
     }
-    let growth = (1.0 + r).powi(paid_months as i32);
-    let balance = principal * growth - payment * (growth - 1.0) / r;
+    // Discounted form: payment * (1 - (1+r)^-remaining)/r.
+    // The growth form rounded (1+r)^paid to exactly 1 for
+    // tiny r (balance read as the full principal halfway
+    // through) and overflowed for large exponents.
+    let remaining = (months - paid_months) as f64;
+    let balance = payment * (-(-remaining * r.ln_1p()).exp_m1()) / r;
     if fin(balance) {
         Some(balance.max(0.0))
     } else {

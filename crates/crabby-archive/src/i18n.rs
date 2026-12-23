@@ -35,9 +35,27 @@ impl Locale {
         }) {
             return None;
         }
-        let mut parts = main.split(['_', '-', '.']);
+        // Segment grammar, not just non-emptiness:
+        // lang[-/_territory][.codeset], each segment
+        // alphanumeric (codeset may carry '-'), at most
+        // one codeset dot. `fr_!!!` and
+        // `fr_FR.UTF-8.extra` are not French.
+        let (lang_terr, codeset) = match main.split_once('.') {
+            Some((lt, cs)) => (lt, Some(cs)),
+            None => (main, None),
+        };
+        if codeset.is_some_and(|cs| {
+            cs.is_empty() || !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }) {
+            return None;
+        }
+        let mut parts = lang_terr.split(['_', '-']);
         let head = parts.next().unwrap_or("").to_ascii_lowercase();
-        if parts.any(|part| part.is_empty()) {
+        let territory = parts.next();
+        if parts.next().is_some()
+            || territory
+                .is_some_and(|t| t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
             return None;
         }
         match head.as_str() {
@@ -60,7 +78,11 @@ impl Locale {
     /// Otherwise `LC_ALL`, then `LANG`.
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
         if let Some(v) = get("CRABBY_ARCHIVE_LOCALE") {
-            return Self::parse(&v).unwrap_or(Self::En);
+            // Empty is unset, like LC_ALL below: it must
+            // not block the LANG fallback.
+            if !v.is_empty() {
+                return Self::parse(&v).unwrap_or(Self::En);
+            }
         }
         // POSIX precedence: LC_ALL, then LC_MESSAGES, then
         // LANG. A set-but-unknown LC_ALL (including `C`)
