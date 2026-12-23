@@ -518,7 +518,7 @@ fn derived_output_dimensions(
     bytes: &[u8],
     item_type: &[u8; 4],
     ranges: &[(usize, u64)],
-) -> Option<(u32, u32, u64, u64, u64, u64)> {
+) -> Option<(u32, u32, u64, u64, u64, u64, (u64, u64))> {
     if ranges.is_empty() {
         return None; // no payload
     }
@@ -571,11 +571,12 @@ fn derived_output_dimensions(
     }
     // Grid tile count from rows/columns-minus-one; an
     // overlay states no tile grid (0).
-    let tiles = if item_type == b"grid" {
-        (*header.get(2)? as u64 + 1) * (*header.get(3)? as u64 + 1)
+    let grid_rows_cols = if item_type == b"grid" {
+        (*header.get(2)? as u64 + 1, *header.get(3)? as u64 + 1)
     } else {
-        0
+        (0, 0)
     };
+    let tiles = grid_rows_cols.0 * grid_rows_cols.1;
     // Payload exactness is judged by the caller once the
     // iref walk has counted the dimg inputs: a grid
     // payload is exactly its header, an iovl payload its
@@ -589,7 +590,7 @@ fn derived_output_dimensions(
     } else {
         4
     };
-    Some((w, h, tiles, total, needed as u64, stride))
+    Some((w, h, tiles, total, needed as u64, stride, grid_rows_cols))
 }
 
 /// Resolve one item's `iloc` extents to file byte ranges
@@ -721,9 +722,12 @@ enum IpcoProp {
     /// and vertical centre-offset fractions.
     Clap(u32, u32, u32, u32, i32, u32, i32, u32),
     /// Colour type, normalised: `nclx` or `icc ` (the
-    /// `prof`/`rICC` ICC forms share one slot per item).
-    Colr([u8; 4]),
-    Pixi,
+    /// `prof`/`rICC` ICC forms share one slot per item),
+    /// with the colour-component channel count an
+    /// associated `pixi` must agree with (plus alpha).
+    Colr([u8; 4], u8),
+    /// Pixel info channel count.
+    Pixi(u8),
     Other,
 }
 
@@ -1247,17 +1251,60 @@ fn ilst_data_exact(body: &[u8]) -> bool {
         v.chunks_exact(4)
             .all(|c| f32::from_be_bytes(c.try_into().unwrap()).is_finite())
     };
+    // The enumeration is exactly the defined codes
+    // below; text carries no NUL terminator or embedded
+    // NUL, image values are whole files of the claimed
+    // kind (JPEG SOI..EOI, PNG IHDR..IEND chunks, BMP
+    // size/DIB-header/pixel-offset fields agreeing with
+    // the value length), and dimensions/rect sizes are
+    // positive. CRCs and pixel data are not decoded.
     match type_code {
         0 => true, // reserved: no type needed
-        1 | 4 => !value.is_empty() && std::str::from_utf8(value).is_ok(),
-        2 | 5 => utf16_ok(value),
-        3 => !value.is_empty(),                        // S/JIS
-        13 => value.starts_with(&[0xFF, 0xD8, 0xFF]),  // JPEG
-        14 => value.starts_with(b"\x89PNG\r\n\x1a\n"), // PNG
+        1 | 4 => !value.is_empty() && !value.contains(&0) && std::str::from_utf8(value).is_ok(),
+        2 | 5 => utf16_ok(value) && !value.chunks_exact(2).any(|c| c == [0, 0]),
+        3 => !value.is_empty() && !value.contains(&0), // S/JIS
+        13 => {
+            value.len() >= 6
+                && value.starts_with(&[0xFF, 0xD8, 0xFF])
+                && value.ends_with(&[0xFF, 0xD9])
+        } // JPEG
+        14 => {
+            // Signature, then whole chunks: IHDR (13
+            // bytes) first, IEND (empty) last, exactly.
+            let mut at = 8usize;
+            let mut first = true;
+            let mut last = false;
+            while value.len() >= 8 && at + 12 <= value.len() && !last {
+                let len = u32::from_be_bytes(value[at..at + 4].try_into().unwrap()) as usize;
+                let kind = &value[at + 4..at + 8];
+                if at + 12 + len > value.len()
+                    || (first && (kind != b"IHDR" || len != 13))
+                    || (kind == b"IEND" && len != 0)
+                {
+                    return false;
+                }
+                last = kind == b"IEND";
+                first = false;
+                at += 12 + len;
+            }
+            value.starts_with(b"\x89PNG\r\n\x1a\n") && last && at == value.len()
+        } // PNG
         21 | 22 => (1..=4).contains(&value.len()),
         23 => value.len() == 4 && f32s_finite(value),
         24 => value.len() == 8 && f64::from_be_bytes(value.try_into().unwrap()).is_finite(),
-        27 => value.len() >= 14 && value.starts_with(b"BM"), // BMP
+        27 => {
+            // BMP: file-size field is the value length,
+            // pixel offset and DIB header size lie inside.
+            let le32 =
+                |at: usize| u32::from_le_bytes(value[at..at + 4].try_into().unwrap()) as usize;
+            value.len() >= 26
+                && value.starts_with(b"BM")
+                && le32(2) == value.len()
+                && le32(10) >= 14
+                && le32(10) <= value.len()
+                && le32(14) >= 12
+                && 14 + le32(14) <= value.len()
+        }
         28 => {
             // A QuickTime metadata atom block: whole boxes.
             let mut at = 0usize;
@@ -1272,8 +1319,20 @@ fn ilst_data_exact(body: &[u8]) -> bool {
         65 | 75 => value.len() == 1,
         66 | 76 => value.len() == 2,
         67 | 77 => value.len() == 4,
-        70 | 71 => value.len() == 8 && f32s_finite(value),
-        72 => value.len() == 16 && f32s_finite(value),
+        70 => value.len() == 8 && f32s_finite(value), // point
+        71 => {
+            value.len() == 8
+                && value
+                    .chunks_exact(4)
+                    .all(|c| f32::from_be_bytes(c.try_into().unwrap()) > 0.0)
+        } // dimensions
+        72 => {
+            value.len() == 16
+                && f32s_finite(value)
+                && value[8..]
+                    .chunks_exact(4)
+                    .all(|c| f32::from_be_bytes(c.try_into().unwrap()) > 0.0)
+        } // rect: origin finite, size positive
         74 | 78 => value.len() == 8,
         79 => {
             value.len() == 72
@@ -1283,6 +1342,141 @@ fn ilst_data_exact(body: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an ICC profile (the `prof`/`rICC` `colr`
+/// forms) is structurally exact, returning its data
+/// colour-space channel count. The 128-byte header
+/// states a size equal to the profile length (a
+/// multiple of four), a defined profile class and
+/// colour space, an XYZ/Lab PCS, a known major version
+/// with reserved bytes zero, a plausible creation date
+/// (or none), the `acsp` signature, a rendering intent
+/// in 0..=3, the D50 PCS illuminant, and zero reserved
+/// bytes. A tag table follows: a bounded count of
+/// distinct tag signatures naming the required `desc`
+/// (and `wtpt`, except device-link) tags, each element
+/// lying whole after the table at a four-byte offset,
+/// its type signature matching the tag where the type
+/// is fixed, reserved element bytes zero, elements
+/// overlapping only as exact aliases, and no non-zero
+/// bytes outside the elements. A zeroed header with
+/// only size and `acsp` is not a profile a decoder can
+/// agree on. Which transforms a class must carry
+/// beyond `desc`/`wtpt` (matrix vs LUT tags) is not
+/// judged here.
+fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
+    if profile.len() < 132 || profile.len() % 4 != 0 {
+        return None;
+    }
+    let u32_at = |at: usize| u32::from_be_bytes(profile[at..at + 4].try_into().unwrap());
+    if u32_at(0) as usize != profile.len() || &profile[36..40] != b"acsp" {
+        return None;
+    }
+    if !matches!(profile[8], 2 | 4 | 5) || profile[10..12] != [0, 0] {
+        return None;
+    }
+    let class = &profile[12..16];
+    if !matches!(
+        class,
+        b"mntr" | b"prtr" | b"scnr" | b"link" | b"spac" | b"abst" | b"nmcl"
+    ) {
+        return None;
+    }
+    let channels: u8 = match &profile[16..20] {
+        b"GRAY" => 1,
+        b"RGB " | b"XYZ " | b"Lab " | b"Luv " | b"YCbr" | b"Yxy " | b"HSV " | b"HLS " | b"CMY " => {
+            3
+        }
+        b"CMYK" => 4,
+        [digit, b'C', b'L', b'R'] if (b'2'..=b'9').contains(digit) => digit - b'0',
+        _ => return None,
+    };
+    if !matches!(&profile[20..24], b"XYZ " | b"Lab ") {
+        return None;
+    }
+    let date: Vec<u16> = (0..6)
+        .map(|i| u16::from_be_bytes(profile[24 + 2 * i..26 + 2 * i].try_into().unwrap()))
+        .collect();
+    if date.iter().any(|v| *v != 0)
+        && !(date[0] >= 1900
+            && (1..=12).contains(&date[1])
+            && (1..=31).contains(&date[2])
+            && date[3] < 24
+            && date[4] < 60
+            && date[5] < 60)
+    {
+        return None;
+    }
+    if u32_at(64) > 3
+        || u32_at(68) != 0x0000_F6D6
+        || u32_at(72) != 0x0001_0000
+        || u32_at(76) != 0x0000_D32D
+        || profile[100..128].iter().any(|b| *b != 0)
+    {
+        return None;
+    }
+    let count = u32_at(128) as usize;
+    if count == 0 || count > 256 {
+        return None;
+    }
+    let data_start = 132usize.checked_add(12 * count)?;
+    if data_start > profile.len() {
+        return None;
+    }
+    let mut tags: Vec<([u8; 4], usize, usize)> = Vec::new();
+    for i in 0..count {
+        let at = 132 + 12 * i;
+        let sig: [u8; 4] = profile[at..at + 4].try_into().ok()?;
+        let offset = u32_at(at + 4) as usize;
+        let size = u32_at(at + 8) as usize;
+        if sig.iter().any(|b| !(0x20..=0x7E).contains(b))
+            || tags.iter().any(|(s, ..)| *s == sig)
+            || offset < data_start
+            || offset % 4 != 0
+            || size < 8
+            || offset
+                .checked_add(size)
+                .is_none_or(|end| end > profile.len())
+            || profile[offset + 4..offset + 8] != [0, 0, 0, 0]
+        {
+            return None;
+        }
+        let element_type = &profile[offset..offset + 4];
+        let type_ok = match &sig {
+            b"desc" => matches!(element_type, b"desc" | b"mluc"),
+            b"wtpt" => element_type == b"XYZ " && size >= 20,
+            _ => element_type.iter().all(|b| (0x20..=0x7E).contains(b)),
+        };
+        if !type_ok {
+            return None;
+        }
+        tags.push((sig, offset, size));
+    }
+    if !tags.iter().any(|(s, ..)| s == b"desc")
+        || (class != b"link" && !tags.iter().any(|(s, ..)| s == b"wtpt"))
+    {
+        return None;
+    }
+    // Elements overlap only as exact aliases, and every
+    // non-zero byte after the table is inside an element.
+    let mut ranges: Vec<(usize, usize)> = tags.iter().map(|(_, o, s)| (*o, *o + *s)).collect();
+    ranges.sort_unstable();
+    ranges.dedup();
+    if ranges.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+        return None;
+    }
+    let mut at = data_start;
+    for (start, end) in ranges {
+        if profile[at..start].iter().any(|b| *b != 0) {
+            return None;
+        }
+        at = at.max(end);
+    }
+    if profile[at..].iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some(channels)
 }
 
 /// Parse a `ctry`/`lang` locale-list box exactly: a
@@ -1500,9 +1694,12 @@ fn sato_body_exact(body: &[u8], inputs: usize) -> bool {
 /// data values exact by well-known type and locale,
 /// locale indices naming `ctry`/`lang` lists),
 /// malformed or duplicate-per-item `colr`/`pixi`
-/// (assigned H.273 code points, real ICC profiles), a
+/// (assigned H.273 code points, structurally exact ICC
+/// profiles, capped pixi channels/bits agreeing with
+/// the item's colr), a
 /// `pymd` whose flag-gated layer fields (binning,
-/// tile rows/columns) do not match its flags exactly,
+/// tile rows/columns) do not match its flags exactly
+/// or disagree with a layer's grid/canvas,
 /// extension bytes on other defined groups, `brst`/`eqiv`/
 /// `stem` groups contradicting their semantics, an
 /// `altr` group holding a `tmap` without its base (or
@@ -1747,56 +1944,63 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                         // transfer, or matrix values name
                                         // no colour a decoder can agree
                                         // on (2 = unspecified in each).
-                                        // An ICC profile carries its
-                                        // 128-byte header, a size field
-                                        // equal to its length, and the
-                                        // 'acsp' signature.
+                                        // An ICC profile is exact as a
+                                        // profile (header class/space/
+                                        // intent/illuminant, tag table),
+                                        // not just size + 'acsp'.
                                         b"colr" => {
                                             let u16_at = |at: usize| {
                                                 u16::from_be_bytes(
                                                     prop_bytes[at..at + 2].try_into().unwrap(),
                                                 )
                                             };
-                                            let colour_type: [u8; 4] = match prop_bytes.get(..4) {
-                                                Some(b"nclx")
-                                                    if prop_bytes.len() == 11
-                                                        && prop_bytes[10] & 0x7F == 0
-                                                        && matches!(
-                                                            u16_at(4),
-                                                            1 | 2 | 4..=12 | 22
-                                                        )
-                                                        && matches!(u16_at(6), 1 | 2 | 4..=18)
-                                                        && matches!(u16_at(8), 0..=2 | 4..=14) =>
-                                                {
-                                                    *b"nclx"
-                                                }
-                                                Some(b"prof" | b"rICC")
-                                                    if prop_bytes.len() >= 4 + 128
-                                                        && u32::from_be_bytes(
-                                                            prop_bytes[4..8].try_into().unwrap(),
-                                                        )
-                                                            as usize
-                                                            == prop_bytes.len() - 4
-                                                        && &prop_bytes[40..44] == b"acsp" =>
-                                                {
-                                                    *b"icc "
-                                                }
-                                                _ => return None,
-                                            };
-                                            props.push((*b"colr", IpcoProp::Colr(colour_type)));
+                                            let (colour_type, channels): ([u8; 4], u8) =
+                                                match prop_bytes.get(..4) {
+                                                    Some(b"nclx")
+                                                        if prop_bytes.len() == 11
+                                                            && prop_bytes[10] & 0x7F == 0
+                                                            && matches!(
+                                                                u16_at(4),
+                                                                1 | 2 | 4..=12 | 22
+                                                            )
+                                                            && matches!(
+                                                                u16_at(6),
+                                                                1 | 2 | 4..=18
+                                                            )
+                                                            && matches!(u16_at(8), 0..=2 | 4..=14) =>
+                                                    {
+                                                        (*b"nclx", 3)
+                                                    }
+                                                    Some(b"prof" | b"rICC") => (
+                                                        *b"icc ",
+                                                        icc_profile_exact(&prop_bytes[4..])?,
+                                                    ),
+                                                    _ => return None,
+                                                };
+                                            props.push((
+                                                *b"colr",
+                                                IpcoProp::Colr(colour_type, channels),
+                                            ));
                                         }
                                         // Pixel info: v0, channel count, one
-                                        // nonzero bits byte per channel, whole.
+                                        // bits byte per channel, whole.
+                                        // Channels and bits are capped
+                                        // (16 / 32): beyond that no
+                                        // coded image this walk accepts
+                                        // carries the stated pixels.
                                         b"pixi" => {
                                             if prop_bytes.len() < 6
                                                 || prop_bytes[..4] != [0, 0, 0, 0]
                                                 || prop_bytes[4] == 0
+                                                || prop_bytes[4] > 16
                                                 || prop_bytes.len() != 5 + prop_bytes[4] as usize
-                                                || prop_bytes[5..].contains(&0)
+                                                || prop_bytes[5..]
+                                                    .iter()
+                                                    .any(|bits| *bits == 0 || *bits > 32)
                                             {
                                                 return None;
                                             }
-                                            props.push((*b"pixi", IpcoProp::Pixi));
+                                            props.push((*b"pixi", IpcoProp::Pixi(prop_bytes[4])));
                                         }
                                         _ => props.push((kind.try_into().ok()?, IpcoProp::Other)),
                                     }
@@ -2194,11 +2398,13 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // Every derived item's output canvas is bounded, and
     // counts toward the reported geometry.
     // (item, type, canvas, grid tiles, payload total,
-    // header length, iovl offset-pair stride)
-    let mut derived_dims: Vec<(u32, [u8; 4], (u32, u32), u64, u64, u64, u64)> = Vec::new();
+    // header length, iovl offset-pair stride, grid
+    // rows/columns)
+    let mut derived_dims: Vec<(u32, [u8; 4], (u32, u32), u64, u64, u64, u64, (u64, u64))> =
+        Vec::new();
     for (item_id, item_type) in &derived {
         let ranges = resolved_of(*item_id)?;
-        let (w, h, tiles, total, header_len, stride) =
+        let (w, h, tiles, total, header_len, stride, grid_rows_cols) =
             derived_output_dimensions(bytes, item_type, ranges)?;
         if w as u64 * h as u64 > largest.0 as u64 * largest.1 as u64 {
             largest = (w, h);
@@ -2211,6 +2417,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             total,
             header_len,
             stride,
+            grid_rows_cols,
         ));
     }
     // Item lookup by ID (sorted positions; IDs are unique
@@ -2255,6 +2462,11 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut eqiv_entities: Vec<u32> = Vec::new();
     let mut stem_entities: Vec<u32> = Vec::new();
     let mut pymd_entities: Vec<u32> = Vec::new();
+    // Per pymd group, its layers in entity order:
+    // (entity, tile rows/columns when the tile flag
+    // states them). Canvas/grid agreement is judged
+    // after ipma associations are gathered.
+    let mut pymd_layers: Vec<Vec<(u32, Option<(u32, u32)>)>> = Vec::new();
     let mut brst_entities: Vec<u32> = Vec::new();
     for (kind, version_flags, group_id, entities, tail) in &groups {
         let mut sorted = entities.clone();
@@ -2305,7 +2517,11 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             // without its fields, fail closed. Entities
             // are ordered lowest to highest resolution,
             // so binning strictly falls to the base
-            // layer's 1.
+            // layer's 1. (Which flag bit gates which
+            // field is taken from proof232's assignment;
+            // no source in this tree confirms it, so the
+            // gating is exact under that assignment and
+            // the assignment itself remains owed.)
             let binning = version_flags & 1 != 0;
             let tiles = version_flags & 2 != 0;
             let stride = usize::from(binning) * 2 + usize::from(tiles) * 8;
@@ -2313,26 +2529,45 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 return None;
             }
             let mut previous = u16::MAX;
+            let mut layers: Vec<(u32, Option<(u32, u32)>)> = Vec::new();
             for i in 0..entities.len() {
                 let record = &tail[i * stride..(i + 1) * stride];
                 let mut at = 0usize;
                 if binning {
                     let factor = u16::from_be_bytes(record[..2].try_into().ok()?);
-                    if factor == 0 || factor >= previous || (i + 1 == entities.len() && factor != 1)
+                    if factor == 0
+                        || factor as u32 > MAX_COVER_DIMENSION
+                        || factor >= previous
+                        || (i + 1 == entities.len() && factor != 1)
                     {
+                        // Binning past the cover dimension
+                        // cap bins even the largest accepted
+                        // canvas below one pixel.
                         return None;
                     }
                     previous = factor;
                     at += 2;
                 }
-                if tiles {
+                let tile_rows_cols = if tiles {
                     let rows = u32::from_be_bytes(record[at..at + 4].try_into().ok()?);
                     let cols = u32::from_be_bytes(record[at + 4..at + 8].try_into().ok()?);
-                    if rows == 0 || cols == 0 {
+                    if rows == 0
+                        || cols == 0
+                        || rows > MAX_COVER_DIMENSION
+                        || cols > MAX_COVER_DIMENSION
+                        || rows as u64 * cols as u64 > MAX_COVER_PIXELS
+                    {
+                        // A tile is at least one pixel of a
+                        // canvas inside the cover caps.
                         return None;
                     }
-                }
+                    Some((rows, cols))
+                } else {
+                    None
+                };
+                layers.push((entities[i], tile_rows_cols));
             }
+            pymd_layers.push(layers);
         }
         if kind == b"altr" {
             // An altr group containing a tmap contains its
@@ -2460,6 +2695,8 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         item_canvas[item_at(*item_id)?] = Some(*dims);
     }
     let mut clap_items: Vec<Vec<usize>> = vec![Vec::new(); props.len()];
+    let mut item_pixi: Vec<Option<u8>> = vec![None; items.len()];
+    let mut item_colr_channels: Vec<Vec<u8>> = vec![Vec::new(); items.len()];
     let mut item_rotated: Vec<bool> = vec![false; items.len()];
     let mut auxc_items: Vec<u32> = Vec::new();
     for (item_id, index, _) in &associations {
@@ -2471,8 +2708,12 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         ) {
             singletons.push((*item_id, *kind));
         }
-        if let IpcoProp::Colr(colour_type) = prop {
+        if let IpcoProp::Colr(colour_type, channels) = prop {
             singletons.push((*item_id, *colour_type));
+            item_colr_channels[at].push(*channels);
+        }
+        if let IpcoProp::Pixi(channels) = prop {
+            item_pixi[at] = Some(*channels);
         }
         if kind == b"irot" {
             item_rotated[at] = true;
@@ -2495,7 +2736,58 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 item_canvas[at] = Some((*w, *h));
             }
             IpcoProp::Clap(..) => clap_items[index - 1].push(at),
-            IpcoProp::Colr(_) | IpcoProp::Pixi | IpcoProp::Other => {}
+            IpcoProp::Colr(..) | IpcoProp::Pixi(_) | IpcoProp::Other => {}
+        }
+    }
+    // An item's pixi channel count is its colr colour
+    // components, plus at most one alpha channel; a
+    // pixi naming fewer or more channels than the
+    // colour description states is a pixel layout no
+    // decoder can agree on.
+    for (pixi, colrs) in item_pixi.iter().zip(&item_colr_channels) {
+        if let Some(channels) = pixi {
+            if colrs
+                .iter()
+                .any(|base| *channels != *base && *channels != base + 1)
+            {
+                return None;
+            }
+        }
+    }
+    // pymd layers agree with the items they name, where
+    // this walk knows the item: tile rows/columns are a
+    // grid layer's own grid, and fit a coded layer's
+    // canvas (one tile row/column per pixel row/column
+    // at most); known layer canvases grow (never shrink
+    // on either axis) with the entity order, lowest to
+    // highest resolution. A layer naming no declared
+    // item, or one with no known canvas, is judged only
+    // by the caps above.
+    for layers in &pymd_layers {
+        let mut previous_canvas: Option<(u32, u32)> = None;
+        for (entity, tile_rows_cols) in layers {
+            let canvas = item_at(*entity).and_then(|at| item_canvas[at]);
+            if let (Some((rows, cols)), Some((w, h))) = (tile_rows_cols, canvas) {
+                if *rows > h || *cols > w {
+                    return None;
+                }
+            }
+            if let Some((rows, cols)) = tile_rows_cols {
+                if let Some((.., (grid_rows, grid_cols))) =
+                    derived_dims.iter().find(|(id, ..)| id == entity)
+                {
+                    if *grid_rows != 0 && (*rows as u64 != *grid_rows || *cols as u64 != *grid_cols)
+                    {
+                        return None;
+                    }
+                }
+            }
+            if let Some(canvas) = canvas {
+                if previous_canvas.is_some_and(|(pw, ph)| canvas.0 < pw || canvas.1 < ph) {
+                    return None;
+                }
+                previous_canvas = Some(canvas);
+            }
         }
     }
     singletons.sort_unstable();
@@ -2657,7 +2949,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // per input. Trailing grid bytes, or an overlay
     // missing/extra layer offsets, state a composition
     // no decoder reads that way.
-    for (item_id, item_type, _, _, total, header_len, stride) in &derived_dims {
+    for (item_id, item_type, _, _, total, header_len, stride, _) in &derived_dims {
         let inputs = references
             .iter()
             .find(|(kind, from, _)| kind == b"dimg" && from == item_id)
@@ -10939,14 +11231,7 @@ mod proof223b_tests {
             (3, b"Exif", 1),
         ];
         let nclx = bx(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80");
-        let icc = |kind: &[u8; 4]| {
-            let mut profile = vec![0u8; 128];
-            profile[..4].copy_from_slice(&128u32.to_be_bytes());
-            profile[36..40].copy_from_slice(b"acsp");
-            let mut b = kind.to_vec();
-            b.extend_from_slice(&profile);
-            bx(b"colr", &b)
-        };
+        let icc = |kind: &[u8; 4]| p233_colr(kind, &p233_icc_profile());
         let prof = icc(b"prof");
         let pixi = bx(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]);
         let build = |props: &[u8], ipma: &[u8]| {
@@ -11474,7 +11759,7 @@ mod proof223b_tests {
             ),
             (
                 &[][..],
-                p232_data(13, 0, 0, &[0xFF, 0xD8, 0xFF, 0xE0]),
+                p232_data(13, 0, 0, &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]),
                 "jpeg",
             ),
             (&ctry_lang[..], p232_data(1, 1, 1, b"hi"), "locale indices"),
@@ -11623,14 +11908,7 @@ mod proof223b_tests {
             b.push(0x80);
             bx(b"colr", &b)
         };
-        let icc = |kind: &[u8; 4]| {
-            let mut profile = vec![0u8; 128];
-            profile[..4].copy_from_slice(&128u32.to_be_bytes());
-            profile[36..40].copy_from_slice(b"acsp");
-            let mut b = kind.to_vec();
-            b.extend_from_slice(&profile);
-            bx(b"colr", &b)
-        };
+        let icc = |kind: &[u8; 4]| p233_colr(kind, &p233_icc_profile());
         let build = |prop: &[u8]| {
             let mut props = ispe(640, 480);
             props.extend_from_slice(prop);
@@ -11681,5 +11959,473 @@ mod proof223b_tests {
         ] {
             assert!(cover_from("image/heic", &build(&prop)).is_none(), "{label}");
         }
+    }
+
+    // ---- proof233 seeded helpers ----
+    /// A structurally exact ICC profile: 128-byte header
+    /// (v4.3, `mntr`, RGB, XYZ PCS, D50 illuminant,
+    /// intent 1), a two-entry tag table (`desc`, `wtpt`),
+    /// and the tag elements after it, 192 bytes whole.
+    fn p233_icc_profile() -> Vec<u8> {
+        let mut p = vec![0u8; 192];
+        p[..4].copy_from_slice(&192u32.to_be_bytes());
+        p[8..12].copy_from_slice(&[4, 0x30, 0, 0]);
+        p[12..16].copy_from_slice(b"mntr");
+        p[16..20].copy_from_slice(b"RGB ");
+        p[20..24].copy_from_slice(b"XYZ ");
+        for (i, v) in [2024u16, 1, 1, 0, 0, 0].iter().enumerate() {
+            p[24 + 2 * i..26 + 2 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        p[36..40].copy_from_slice(b"acsp");
+        p[64..68].copy_from_slice(&1u32.to_be_bytes());
+        p[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+        p[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        p[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+        p[128..132].copy_from_slice(&2u32.to_be_bytes());
+        p[132..136].copy_from_slice(b"desc");
+        p[136..140].copy_from_slice(&156u32.to_be_bytes());
+        p[140..144].copy_from_slice(&16u32.to_be_bytes());
+        p[144..148].copy_from_slice(b"wtpt");
+        p[148..152].copy_from_slice(&172u32.to_be_bytes());
+        p[152..156].copy_from_slice(&20u32.to_be_bytes());
+        p[156..160].copy_from_slice(b"mluc");
+        p[172..176].copy_from_slice(b"XYZ ");
+        p[180..184].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+        p[184..188].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        p[188..192].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+        p
+    }
+    fn p233_colr(kind: &[u8; 4], profile: &[u8]) -> Vec<u8> {
+        let mut b = kind.to_vec();
+        b.extend_from_slice(profile);
+        bx(b"colr", &b)
+    }
+
+    #[test]
+    fn proof233_heif_icc_profile_exact() {
+        // An ICC profile is more than size + 'acsp': the
+        // header states a defined class, colour space,
+        // PCS, version, rendering intent 0..=3 and the
+        // D50 PCS illuminant, reserved bytes are zero,
+        // and a tag table names required tags whose
+        // elements lie whole after the table.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |prop: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(prop);
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let good = p233_icc_profile();
+        let mutated = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut p = good.clone();
+            f(&mut p);
+            p233_colr(b"prof", &p)
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new(); // (is_some, want_some, label)
+        let mut add = |prop: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(prop)).is_some(),
+                want,
+                label,
+            ));
+        };
+        add(&p233_colr(b"prof", &good), true, "prof exact ICC");
+        add(&p233_colr(b"rICC", &good), true, "rICC exact ICC");
+        for (at, sig, label) in [
+            (12usize, b"spac" as &[u8; 4], "class spac"),
+            (12, b"prtr", "class prtr"),
+            (12, b"scnr", "class scnr"),
+            (16, b"GRAY", "space GRAY"),
+            (16, b"CMYK", "space CMYK"),
+            (20, b"Lab ", "PCS Lab"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
+                true,
+                label,
+            );
+        }
+        for intent in [0u32, 2, 3] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[64..68].copy_from_slice(&intent.to_be_bytes())),
+                true,
+                "intent in 0..=3",
+            );
+        }
+        // The old proof231/232 fixture: a zeroed header
+        // with only size + 'acsp' is not a profile.
+        let mut zero = vec![0u8; 128];
+        zero[..4].copy_from_slice(&128u32.to_be_bytes());
+        zero[36..40].copy_from_slice(b"acsp");
+        add(&p233_colr(b"prof", &zero), false, "zeroed ICC header");
+        for (at, sig, label) in [
+            (12usize, b"xxxx" as &[u8; 4], "class undefined"),
+            (12, b"\0\0\0\0", "class zero"),
+            (16, b"xxxx", "colour space undefined"),
+            (20, b"RGB ", "PCS not XYZ/Lab"),
+            (144, b"cprt", "wtpt tag missing"),
+            (132, b"cprt", "desc tag missing"),
+            (144, b"desc", "duplicate tag signature"),
+            (156, b"text", "desc element type text"),
+            (172, b"mluc", "wtpt element type not XYZ"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
+                false,
+                label,
+            );
+        }
+        for (at, v, label) in [
+            (64usize, 4u32, "intent 4"),
+            (64, u32::MAX, "intent max"),
+            (128, 0, "tag count zero"),
+            (128, 1000, "tag count past profile"),
+            (136, 128, "desc offset into tag table"),
+            (136, 157, "desc offset unaligned"),
+            (140, 4, "desc size under element header"),
+            (140, 1000, "desc size past profile"),
+            (148, 156, "wtpt overlaps desc element"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(&v.to_be_bytes())),
+                false,
+                label,
+            );
+        }
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[8] = 3),
+            false,
+            "version major 3",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[10] = 1),
+            false,
+            "version reserved byte",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[100] = 1),
+            false,
+            "header reserved byte",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[68..72].copy_from_slice(&[0; 4])),
+            false,
+            "illuminant not D50",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[26..28].copy_from_slice(&13u16.to_be_bytes())),
+            false,
+            "date month 13",
+        );
+        add(
+            &mutated(&|p: &mut Vec<u8>| p[160] = 1),
+            false,
+            "tag element reserved byte",
+        );
+        // Header alone, no tag table; trailing junk after
+        // the last element; size not a multiple of four.
+        let mut header_only = good[..128].to_vec();
+        header_only[..4].copy_from_slice(&128u32.to_be_bytes());
+        add(&p233_colr(b"prof", &header_only), false, "no tag table");
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(&[1, 2, 3, 4]);
+        trailing[..4].copy_from_slice(&196u32.to_be_bytes());
+        add(&p233_colr(b"prof", &trailing), false, "trailing junk");
+        let mut odd = good.clone();
+        odd.push(0);
+        odd[..4].copy_from_slice(&193u32.to_be_bytes());
+        add(&p233_colr(b"prof", &odd), false, "size not multiple of 4");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof233_heif_pixi_cap_and_colr_channels() {
+        // pixi channels/bits are bounded (no coded image
+        // here carries 255 channels of 255 bits), and an
+        // item's pixi channel count agrees with its colr:
+        // the colour components, plus at most one alpha.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let pixi = |channels: u8, bits: u8| {
+            let mut b = vec![0u8, 0, 0, 0, channels];
+            b.extend(std::iter::repeat_n(bits, channels as usize));
+            bx(b"pixi", &b)
+        };
+        let nclx = bx(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80");
+        let build = |props: &[u8], ipma: &[u8]| {
+            p_heic(&items, None, None, &[], props, ipma, Some(ok), b"hevc-data")
+        };
+        let with = |colr: &[u8], channels: u8, bits: u8| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(colr);
+            props.extend_from_slice(&pixi(channels, bits));
+            build(
+                &props,
+                &e_ipma(0, 0, &[(1, &[(true, 1), (false, 2), (false, 3)])]),
+            )
+        };
+        let mut gray = p233_icc_profile();
+        gray[16..20].copy_from_slice(b"GRAY");
+        let rgb_icc = p233_colr(b"prof", &p233_icc_profile());
+        let gray_icc = p233_colr(b"prof", &gray);
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |file: &[u8], want: bool, label: &'static str| {
+            cases.push((cover_from("image/heic", file).is_some(), want, label));
+        };
+        add(&with(&nclx, 3, 8), true, "nclx pixi 3ch");
+        add(&with(&nclx, 4, 10), true, "nclx pixi 3+alpha");
+        add(&with(&rgb_icc, 4, 8), true, "ICC RGB pixi 3+alpha");
+        add(&with(&gray_icc, 1, 8), true, "ICC GRAY pixi 1ch");
+        add(&with(&gray_icc, 2, 8), true, "ICC GRAY pixi 1+alpha");
+        add(&with(&nclx, 1, 8), false, "nclx pixi 1ch");
+        add(&with(&nclx, 2, 8), false, "nclx pixi 2ch");
+        add(&with(&nclx, 5, 8), false, "nclx pixi 5ch");
+        add(&with(&rgb_icc, 2, 8), false, "ICC RGB pixi 2ch");
+        add(&with(&gray_icc, 3, 8), false, "ICC GRAY pixi 3ch");
+        // Caps hold even unassociated.
+        for (channels, bits, want, label) in [
+            (16u8, 32u8, true, "pixi at cap 16ch 32bit"),
+            (17, 8, false, "pixi 17 channels"),
+            (255, 8, false, "pixi 255 channels"),
+            (3, 33, false, "pixi 33 bits"),
+            (3, 255, false, "pixi 255 bits"),
+        ] {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&pixi(channels, bits));
+            add(&build(&props, &[]), want, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "pixi cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof233_heif_pymd_tile_ispe_grid_consistency() {
+        // pymd tile rows/columns describe the layer item:
+        // a grid layer's tiles are its grid, a coded
+        // layer has at most one tile row/column per pixel
+        // row/column of its ispe, layers grow with the
+        // entity order, and binning/tile counts stay
+        // inside the cover caps even unassociated.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |file: &[u8], want: bool, label: &'static str| {
+            cases.push((cover_from("image/heic", file).is_some(), want, label));
+        };
+        // Coded layers with associated ispes.
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let coded = |layers: &[(u16, u32, u32)], swap_ispe: bool| {
+            let mut props = ispe(320, 240);
+            props.extend_from_slice(&ispe(640, 480));
+            let ipma = if swap_ispe {
+                e_ipma(0, 0, &[(1, &[(true, 2)]), (2, &[(true, 1)])])
+            } else {
+                e_ipma(0, 0, &[(1, &[(true, 1)]), (2, &[(true, 2)])])
+            };
+            let mut tail = Vec::new();
+            for (binning, rows, cols) in layers {
+                tail.extend_from_slice(&p231_layer(*binning, *rows, *cols));
+            }
+            p_heic(
+                &items,
+                None,
+                None,
+                &p232_group(b"pymd", 3, 100, &[1, 2], &tail),
+                &props,
+                &ipma,
+                Some(ok),
+                b"hevc-data",
+            )
+        };
+        add(
+            &coded(&[(2, 1, 1), (1, 2, 2)], false),
+            true,
+            "pymd tiles fit ispe",
+        );
+        add(
+            &coded(&[(2, 240, 320), (1, 480, 640)], false),
+            true,
+            "pymd tile per pixel",
+        );
+        add(
+            &coded(&[(2, 241, 1), (1, 2, 2)], false),
+            false,
+            "pymd rows past ispe height",
+        );
+        add(
+            &coded(&[(2, 1, 321), (1, 2, 2)], false),
+            false,
+            "pymd cols past ispe width",
+        );
+        add(
+            &coded(&[(2, 1, 1), (1, 481, 1)], false),
+            false,
+            "pymd base rows past ispe",
+        );
+        add(
+            &coded(&[(2, 1, 1), (1, 2, 2)], true),
+            false,
+            "pymd layers shrink in order",
+        );
+        // Unassociated caps (p226 items carry no ipma).
+        let mut huge_tiles = p231_layer(2, 8193, 1);
+        huge_tiles.extend_from_slice(&p231_layer(1, 1, 1));
+        add(
+            &p226_heic(&p232_group(b"pymd", 3, 100, &[1, 2], &huge_tiles), ok),
+            false,
+            "pymd tile rows past cover cap",
+        );
+        let mut huge_binning = p231_layer(8193, 1, 1);
+        huge_binning.extend_from_slice(&p231_layer(1, 1, 1));
+        add(
+            &p226_heic(&p232_group(b"pymd", 3, 100, &[1, 2], &huge_binning), ok),
+            false,
+            "pymd binning past cover cap",
+        );
+        // Grid base layer: tiles are the grid's rows/cols.
+        let grid_items = [
+            (1u16, b"grid" as &[u8; 4], 0u8),
+            (2, b"hvc1", 1),
+            (3, b"hvc1", 1),
+            (4, b"hvc1", 0),
+        ];
+        let grid_payload = grid_payload(0, 1, 2, 1024, 512);
+        let grid_iref = e_iref(0, &[(b"dimg", 1, &[2, 3])]);
+        let grid_iloc: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(1, 0, 0, &[(u32::MAX, grid_payload.len() as u32)])];
+        let gridded = |base_tiles: (u32, u32)| {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&1u32.to_be_bytes());
+            tail.extend_from_slice(&1u32.to_be_bytes());
+            tail.extend_from_slice(&base_tiles.0.to_be_bytes());
+            tail.extend_from_slice(&base_tiles.1.to_be_bytes());
+            p_heic(
+                &grid_items,
+                None,
+                Some(&grid_iref),
+                &p232_group(b"pymd", 2, 100, &[4, 1], &tail),
+                &ispe(512, 512),
+                &[],
+                Some(grid_iloc),
+                &grid_payload,
+            )
+        };
+        add(&gridded((1, 2)), true, "pymd tiles equal grid");
+        add(&gridded((2, 2)), false, "pymd rows not grid rows");
+        add(&gridded((1, 1)), false, "pymd cols not grid cols");
+        add(&gridded((1, 3)), false, "pymd cols past grid cols");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "pymd cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof233_heif_ilst_type_enumeration_and_value_forms() {
+        // The well-known type enumeration is exactly
+        // 0-5, 13, 14, 21-24, 27, 28, 65-67, 70-72,
+        // 74-79; every other code is undefined. Text
+        // carries no NUL, dimensions/rect sizes are
+        // positive, and JPEG/PNG/BMP values are whole
+        // files of the claimed kind, not just magic.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0u8; 13]);
+        png.extend_from_slice(&[0u8; 4]); // CRC (unchecked)
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0u8; 4]);
+        let mut bmp = vec![0u8; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&54u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        let f32s = |vals: &[f32]| {
+            let mut v = Vec::new();
+            for f in vals {
+                v.extend_from_slice(&f.to_be_bytes());
+            }
+            v
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |children: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &p226_heic(&p232_keys_ilst(&[], children), ok)).is_some(),
+                want,
+                label,
+            ));
+        };
+        for (code, value, label) in [
+            (4u32, b"sort".to_vec(), "utf8 sort"),
+            (5, vec![0, b's'], "utf16 sort"),
+            (13, vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9], "jpeg whole"),
+            (14, png.clone(), "png whole"),
+            (27, bmp.clone(), "bmp whole"),
+            (71, f32s(&[640.0, 480.0]), "dimensions positive"),
+            (72, f32s(&[0.0, 0.0, 640.0, 480.0]), "rect positive size"),
+        ] {
+            add(&p232_data(code, 0, 0, &value), true, label);
+        }
+        for code in [
+            6u32, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 25, 26, 29, 64, 68, 69, 73, 80,
+        ] {
+            add(&p232_data(code, 0, 0, b"v"), false, "undefined type code");
+        }
+        for (code, value, label) in [
+            (1u32, b"a\0b".to_vec(), "utf8 embedded NUL"),
+            (4, b"a\0".to_vec(), "utf8 sort NUL"),
+            (2, vec![0, b'a', 0, 0], "utf16 NUL unit"),
+            (13, vec![0xFF, 0xD8, 0xFF], "jpeg magic only"),
+            (13, vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2], "jpeg no EOI"),
+            (14, b"\x89PNG\r\n\x1a\n".to_vec(), "png magic only"),
+            (27, b"BM".to_vec(), "bmp magic only"),
+            (71, f32s(&[-640.0, 480.0]), "dimensions negative"),
+            (71, f32s(&[0.0, 480.0]), "dimensions zero"),
+            (72, f32s(&[0.0, 0.0, -1.0, 480.0]), "rect negative width"),
+        ] {
+            add(&p232_data(code, 0, 0, &value), false, label);
+        }
+        let mut bad_bmp = bmp.clone();
+        bad_bmp[2..6].copy_from_slice(&999u32.to_le_bytes());
+        add(
+            &p232_data(27, 0, 0, &bad_bmp),
+            false,
+            "bmp size field mismatch",
+        );
+        let mut bad_png = png.clone();
+        let n = bad_png.len();
+        bad_png[n - 8..n - 4].copy_from_slice(b"XXXX");
+        add(&p232_data(14, 0, 0, &bad_png), false, "png no IEND");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ilst cases wrong: {bad:?}");
     }
 }
