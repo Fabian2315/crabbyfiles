@@ -16669,13 +16669,6 @@ mod tests {
         let caps = "IMAP4rev1 ESEARCH ESORT SORT PARTIAL SEARCH=FUZZY";
         let (port, transcript, server) = mock_server(move |r, w, t| {
             send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
-    fn imap4rev2_enable_replace_and_limits_mock() {
-        // Rev2 server that omits folded-in tokens by name:
-        // implied caps must still gate open, ENABLE IMAP4rev2
-        // runs post-login, STATUS asks DELETED not RECENT, and
-        // UID REPLACE captures the untagged APPENDUID form.
-        let (port, transcript, server) = mock_server(|r, w, t| {
-            send(w, "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2] ready\r\n");
             loop {
                 let line = recv(r, t);
                 if line.is_empty() {
@@ -16711,38 +16704,6 @@ mod tests {
                 } else if upper.contains(" LOGOUT") {
                     send(w, "* BYE bye\r\n");
                     send(w, &format!("{tag} OK done\r\n"));
-                if upper.contains(" LOGIN") {
-                    send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" CAPABILITY") {
-                    send(w, "* CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2\r\n");
-                    send(w, &format!("{tag} OK capability done\r\n"));
-                } else if upper.contains(" ENABLE") {
-                    send(w, "* ENABLED IMAP4rev2\r\n");
-                    send(w, &format!("{tag} OK enabled\r\n"));
-                } else if upper.contains(" SELECT") {
-                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
-                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
-                } else if upper.contains(" STATUS") {
-                    send(w, "* STATUS \"Drafts\" (MESSAGES 1 UNSEEN 0 DELETED 0 UIDNEXT 43 UIDVALIDITY 55)\r\n");
-                    send(w, &format!("{tag} OK status done\r\n"));
-                } else if upper.contains("UID REPLACE") {
-                    // LITERAL- is rev2-implied: small literal is
-                    // non-synchronizing ({n+}), body follows at once.
-                    let n: usize = line
-                        .rsplit('{')
-                        .next()
-                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
-                        .unwrap_or(0);
-                    let mut buf = vec![0u8; n + 2];
-                    use std::io::Read as _;
-                    let _ = r.read_exact(&mut buf);
-                    assert!(String::from_utf8_lossy(&buf).contains("Edited draft"));
-                    send(w, "* OK [APPENDUID 55 42] Replacement Message ready\r\n");
-                    send(w, "* 2 EXISTS\r\n* 1 EXPUNGE\r\n");
-                    send(w, &format!("{tag} OK Replace completed\r\n"));
-                } else if upper.contains(" LOGOUT") {
-                    send(w, "* BYE closing\r\n");
-                    send(w, &format!("{tag} OK logout done\r\n"));
                     return;
                 } else {
                     send(w, &format!("{tag} BAD unknown\r\n"));
@@ -16866,6 +16827,107 @@ mod tests {
         let caps = "IMAP4rev1 ESEARCH SORT";
         let (port, transcript, server) = mock_server(move |r, w, t| {
             send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_partial() && !client.supports_fuzzy());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let before = transcript.lock().unwrap().len();
+        assert!(client.search(&fuzzy).is_err());
+        assert!(client
+            .esearch(
+                &plain,
+                EsearchReturn::partial_only(PartialRange::first_page(10).unwrap())
+            )
+            .is_err());
+        assert!(client
+            .fetch_headers_partial("1:*", PartialRange::first_page(10).unwrap(), None)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn imap4rev2_enable_replace_and_limits_mock() {
+        // Rev2 server that omits folded-in tokens by name:
+        // implied caps must still gate open, ENABLE IMAP4rev2
+        // runs post-login, STATUS asks DELETED not RECENT, and
+        // UID REPLACE captures the untagged APPENDUID form.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2] ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IMAP4rev2 REPLACE MULTIAPPEND MESSAGELIMIT=1000 SAVELIMIT=2\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" ENABLE") {
+                    send(w, "* ENABLED IMAP4rev2\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" STATUS") {
+                    send(w, "* STATUS \"Drafts\" (MESSAGES 1 UNSEEN 0 DELETED 0 UIDNEXT 43 UIDVALIDITY 55)\r\n");
+                    send(w, &format!("{tag} OK status done\r\n"));
+                } else if upper.contains("UID REPLACE") {
+                    // LITERAL- is rev2-implied: small literal is
+                    // non-synchronizing ({n+}), body follows at once.
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
+                        .unwrap_or(0);
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    assert!(String::from_utf8_lossy(&buf).contains("Edited draft"));
+                    send(w, "* OK [APPENDUID 55 42] Replacement Message ready\r\n");
+                    send(w, "* 2 EXISTS\r\n* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK Replace completed\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
         // Folded-in extensions count before ENABLE too.
         assert!(client.supports_uidplus());
         assert!(client.supports_move());
@@ -16933,17 +16995,6 @@ mod tests {
                 }
                 let tag = tag_of(&line).to_string();
                 let upper = line.to_ascii_uppercase();
-                if upper.contains(" CAPABILITY") {
-                    send(w, &format!("* CAPABILITY {caps}\r\n"));
-                    send(w, &format!("{tag} OK done\r\n"));
-                } else if upper.contains(" LOGIN") {
-                    send(w, &format!("{tag} OK logged in\r\n"));
-                } else if upper.contains(" SELECT") {
-                    send(w, "* 1 EXISTS\r\n");
-                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
-                } else if upper.contains(" LOGOUT") {
-                    send(w, "* BYE bye\r\n");
-                    send(w, &format!("{tag} OK done\r\n"));
                 if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
                 } else if upper.contains(" CAPABILITY") {
@@ -16962,26 +17013,6 @@ mod tests {
             }
         });
         let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
-        client.capability().unwrap();
-        assert!(!client.supports_partial() && !client.supports_fuzzy());
-        client
-            .login("alice@example.com", &Secret::new("fake-password"))
-            .unwrap();
-        client.select("INBOX").unwrap();
-        let before = transcript.lock().unwrap().len();
-        assert!(client.search(&fuzzy).is_err());
-        assert!(client
-            .esearch(
-                &plain,
-                EsearchReturn::partial_only(PartialRange::first_page(10).unwrap())
-            )
-            .is_err());
-        assert!(client
-            .fetch_headers_partial("1:*", PartialRange::first_page(10).unwrap(), None)
-            .is_err());
-        assert_eq!(transcript.lock().unwrap().len(), before);
-        let _ = client.logout();
-        server.join().unwrap();
         client
             .login("demo@example.com", &Secret::new("fake-password-123"))
             .unwrap();
@@ -17014,6 +17045,7 @@ mod tests {
         let sent = transcript.lock().unwrap().join("\n");
         assert!(!sent.contains("REPLACE"), "{sent}");
     }
+
 }
 
 #[cfg(test)]

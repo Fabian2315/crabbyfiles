@@ -5461,6 +5461,11 @@ fn cookie_value(cookie: &ExtCookie) -> StorageValue {
                     StorageValue::Bool(key.has_cross_site_ancestor),
                 ),
             ]),
+        ));
+    }
+    obj(pairs)
+}
+
 // ---------------------------------------------------------------- bookmarks dispatch
 
 /// Chrome's `BookmarkTreeNode` shape: `parentId`/`index`
@@ -5755,6 +5760,10 @@ impl ExtensionApiHost {
             }
             _ => return Err(format!("no such API: {}", call.path)),
         }
+        Ok(outcome)
+    }
+}
+
 fn bookmark_event_payload(event: &BookmarkEvent) -> StorageValue {
     match event {
         BookmarkEvent::Created { node } => obj(vec![
@@ -8102,6 +8111,9 @@ mod tests {
         let mut host = host;
         host.forget_extension(&id);
         assert_eq!(host.bookmarks().len(), loaded.bookmarks().len());
+    }
+
+    #[test]
     fn tabs_windows_dispatch_with_redaction_and_incognito_hiding() {
         let mut fx = fixture();
         let bg = fx.bg();
@@ -8260,4 +8272,5 @@ mod tests {
             .unwrap()
             .contains("No tab with id"));
     }
+
 }
