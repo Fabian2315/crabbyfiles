@@ -4517,6 +4517,38 @@ fn is_spoofing_format(c: char) -> bool {
         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
+/// No control or bidi/format character (proof223 perf:
+/// a hostile CMapName tens of megabytes long was
+/// rescanned character by character through the
+/// Unicode tables outside the name check itself; an
+/// ASCII name spells no format character and its
+/// control characters are exactly the bytes below
+/// space and DEL, settled eight bytes at a time).
+fn name_text_clean(text: &str) -> bool {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            // High bit per byte below 0x20, or equal
+            // to 0x7f.
+            let below_space =
+                word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080;
+            let del = word ^ 0x7f7f_7f7f_7f7f_7f7f;
+            let is_del = del.wrapping_sub(0x0101_0101_0101_0101) & !del & 0x8080_8080_8080_8080;
+            if below_space | is_del != 0 {
+                return false;
+            }
+        }
+        return chunks
+            .remainder()
+            .iter()
+            .all(|byte| *byte >= 0x20 && *byte != 0x7f);
+    }
+    text.chars()
+        .all(|c| !c.is_control() && !is_spoofing_format(c))
+}
+
 /// A PDF text string: UTF-16BE with a FE FF byte-order
 /// mark, or plain bytes read as UTF-8 (the established
 /// reading for the ASCII registry/ordering names).
@@ -5215,9 +5247,7 @@ impl<'a> Interp<'a> {
         // characters mints no identity.
         let clean_name = |o: Option<Obj>| -> String {
             o.and_then(|o| o.as_name().map(|s| s.to_string()))
-                .filter(|s| {
-                    !s.is_empty() && s.chars().all(|c| !c.is_control() && !is_spoofing_format(c))
-                })
+                .filter(|s| !s.is_empty() && name_text_clean(s))
                 .unwrap_or_default()
         };
         // Widths are finite (checked after the f32 cast,
@@ -5595,10 +5625,10 @@ impl<'a> Interp<'a> {
                             // content cannot be verified
                             // as; a -H/-V suffix agrees
                             // with the writing mode.
-                            let name = match (&dict_name, &cmap.name) {
+                            let name = match (dict_name, cmap.name) {
                                 (Some(a), Some(b)) if a != b => None,
-                                (Some(a), _) => Some(Some(a.clone())),
-                                (_, Some(b)) => Some(Some(b.clone())),
+                                (Some(a), _) => Some(Some(a)),
+                                (_, Some(b)) => Some(Some(b)),
                                 (None, None) => Some(None),
                             };
                             let identity_ok = match (&wmode, &name) {
@@ -5619,10 +5649,21 @@ impl<'a> Interp<'a> {
                                         // identities and their
                                         // separator/suffix
                                         // variants.
-                                        let canonical = canonical_cmap_name(name);
+                                        // Only the canonical
+                                        // suffix is read here,
+                                        // settled from the
+                                        // tail (proof223 perf:
+                                        // canonicalising a
+                                        // hostile many-megabyte
+                                        // name whole, only to
+                                        // read its last two
+                                        // characters, cost as
+                                        // much as checking it).
                                         !predefined_cmap_name(name)
-                                            && !(canonical.ends_with("-h") && *w != 0)
-                                            && !(canonical.ends_with("-v") && *w != 1)
+                                            && !(canonical_ends_with_dash_letter(name, b'h')
+                                                && *w != 0)
+                                            && !(canonical_ends_with_dash_letter(name, b'v')
+                                                && *w != 1)
                                     }
                                 },
                                 _ => false,
@@ -6675,6 +6716,128 @@ fn homoglyph_fold(c: char) -> Option<char> {
 /// Cyrillic-e `Idеntity-H`) evokes the same table as
 /// the canonical spelling, so identity is compared
 /// in this form, never raw.
+/// One character as canonicalisation folds it:
+/// ligatures spell their letters, homoglyph and
+/// fullwidth letterforms fold to the ASCII they
+/// spell. Shared by the whole-name canonical form
+/// and its tail reading below, so the two cannot
+/// drift (proof223 perf).
+fn folded_cmap_chars(c: char) -> ([char; 3], usize) {
+    match c {
+        '\u{00c6}' | '\u{00e6}' => (['a', 'e', '\0'], 2),
+        '\u{0152}' | '\u{0153}' => (['o', 'e', '\0'], 2),
+        '\u{0132}' | '\u{0133}' => (['i', 'j', '\0'], 2),
+        '\u{00df}' => (['s', 's', '\0'], 2),
+        '\u{fb00}' => (['f', 'f', '\0'], 2),
+        '\u{fb01}' => (['f', 'i', '\0'], 2),
+        '\u{fb02}' => (['f', 'l', '\0'], 2),
+        '\u{fb03}' => (['f', 'f', 'i'], 3),
+        '\u{fb04}' => (['f', 'f', 'l'], 3),
+        '\u{fb05}' | '\u{fb06}' => (['s', 't', '\0'], 2),
+        _ => {
+            let c = homoglyph_fold(c).unwrap_or(c);
+            // Fullwidth ASCII (U+FF01..=U+FF5E) is
+            // the same letter/digit/punctuation in
+            // another width.
+            let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
+            } else {
+                c
+            };
+            ([c, '\0', '\0'], 1)
+        }
+    }
+}
+
+/// Whether the canonical form ends `-<letter>`,
+/// settled from the tail alone (proof223 perf, see
+/// the writing-mode check): the last folded
+/// alphanumeric is that letter, alone in its run
+/// behind a separator, with an earlier alphanumeric
+/// before the separator. The folded stream is read
+/// backwards only as far as that settles.
+fn canonical_ends_with_dash_letter(name: &str, letter: u8) -> bool {
+    // Folded characters from the end, each as its
+    // lowercase ASCII alphanumeric, or `None` for a
+    // separator; `prefix` is the part of the name
+    // before the tail read, for a separator run too
+    // long to read whole.
+    let mut tail: Vec<Option<u8>> = Vec::new();
+    if name.is_ascii() {
+        let mut read = 0usize;
+        for byte in name.bytes().rev() {
+            read += 1;
+            tail.push(
+                byte.is_ascii_alphanumeric()
+                    .then(|| byte.to_ascii_lowercase()),
+            );
+            if (tail.len() > 2 && tail[tail.len() - 1].is_some()) || tail.len() > 4096 {
+                break;
+            }
+        }
+        let prefix = &name[..name.len() - read];
+        return dash_letter_tail(&tail, letter, || {
+            prefix.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        });
+    }
+    let mut prefix_end = name.len();
+    for (index, c) in name.char_indices().rev() {
+        prefix_end = index;
+        let (folded, len) = folded_cmap_chars(c);
+        for folded in folded[..len].iter().rev() {
+            tail.push(
+                folded
+                    .is_ascii_alphanumeric()
+                    .then(|| folded.to_ascii_lowercase() as u8),
+            );
+        }
+        if (tail.len() > 2 && tail[tail.len() - 1].is_some()) || tail.len() > 4096 {
+            break;
+        }
+        if index == 0 {
+            prefix_end = 0;
+        }
+    }
+    let prefix = &name[..prefix_end];
+    dash_letter_tail(&tail, letter, || {
+        prefix.chars().any(|c| {
+            let (folded, len) = folded_cmap_chars(c);
+            folded[..len]
+                .iter()
+                .any(|folded| folded.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// The tail phases of `canonical_ends_with_dash_letter`
+/// over folded characters read from the end. When
+/// the tail was cut short inside a separator run
+/// and holds no earlier alphanumeric,
+/// `prefix_alphanumeric` settles whether one exists
+/// before the run.
+fn dash_letter_tail(
+    tail: &[Option<u8>],
+    letter: u8,
+    prefix_alphanumeric: impl FnOnce() -> bool,
+) -> bool {
+    let mut index = 0;
+    while index < tail.len() && tail[index].is_none() {
+        index += 1;
+    }
+    if index == tail.len() || tail[index] != Some(letter) {
+        return false;
+    }
+    // Alone in its run: the folded character before
+    // it is a separator, not another alphanumeric
+    // (and not the start, which spells no dash).
+    if index + 1 == tail.len() || tail[index + 1].is_some() {
+        return false;
+    }
+    // An earlier alphanumeric before the separator
+    // run makes the collapsed dash real.
+    tail[index + 1..].iter().any(Option::is_some) || prefix_alphanumeric()
+}
+
 fn canonical_cmap_name(name: &str) -> String {
     // ASCII names fold bytewise (proof219 perf: a
     // hostile many-segment name was folded through
@@ -6697,33 +6860,12 @@ fn canonical_cmap_name(name: &str) -> String {
         }
         return out;
     }
-    let mut folded: Vec<char> = Vec::with_capacity(name.len());
-    for c in name.chars() {
-        match c {
-            // Ligatures spell their letters.
-            '\u{00c6}' | '\u{00e6}' => folded.extend(['a', 'e']),
-            '\u{0152}' | '\u{0153}' => folded.extend(['o', 'e']),
-            '\u{0132}' | '\u{0133}' => folded.extend(['i', 'j']),
-            '\u{00df}' => folded.extend(['s', 's']),
-            '\u{fb00}' => folded.extend(['f', 'f']),
-            '\u{fb01}' => folded.extend(['f', 'i']),
-            '\u{fb02}' => folded.extend(['f', 'l']),
-            '\u{fb03}' => folded.extend(['f', 'f', 'i']),
-            '\u{fb04}' => folded.extend(['f', 'f', 'l']),
-            '\u{fb05}' | '\u{fb06}' => folded.extend(['s', 't']),
-            _ => folded.push(homoglyph_fold(c).unwrap_or(c)),
-        }
-    }
     let mut out = String::with_capacity(name.len());
     let mut separator = false;
-    for c in folded {
-        // Fullwidth ASCII (U+FF01..=U+FF5E) is the same
-        // letter/digit/punctuation in another width.
-        let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
-            char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
-        } else {
-            c
-        };
+    for c in name.chars().flat_map(|c| {
+        let (folded, len) = folded_cmap_chars(c);
+        folded.into_iter().take(len)
+    }) {
         if c.is_ascii_alphanumeric() {
             if separator && !out.is_empty() {
                 out.push('-');
@@ -7644,8 +7786,18 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // already in the distinct list, settled by
     // exact comparison against the few recent
     // texts rather than the whole list at every
-    // occurrence (proof222 perf).
+    // occurrence (proof222 perf). Past the recent
+    // texts a hash set settles it, so the distinct
+    // list can run to thousands (proof223 perf: a
+    // many-distinct-segment name past the old cap
+    // built and compared every flag combination's
+    // whole variant, most of them coinciding,
+    // instead of deduplicating by signature).
     let mut recent_segments: Vec<&str> = Vec::new();
+    let mut distinct_seen: std::collections::HashSet<
+        &str,
+        std::hash::BuildHasherDefault<FastHasher>,
+    > = std::collections::HashSet::default();
     for segment in &segments {
         if let Some(position) = recent_segments.iter().position(|known| known == segment) {
             if position > 0 {
@@ -7655,8 +7807,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         recent_segments.insert(0, segment);
         recent_segments.truncate(8);
-        if !distinct_segments.contains(segment) {
-            if distinct_segments.len() >= 128 {
+        if distinct_seen.insert(segment) {
+            if distinct_segments.len() >= 8192 {
                 few_distinct = false;
                 break;
             }
@@ -7706,6 +7858,17 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // (proof222 perf, as in the choices
                 // below).
                 let mut recent_readings: Vec<(&str, std::rc::Rc<str>)> = Vec::new();
+                // Readings by segment text past the
+                // recent few (proof223 perf: a
+                // many-distinct-segment variant
+                // re-derived and re-allocated every
+                // segment's reading at every
+                // occurrence).
+                let mut reading_cache: std::collections::HashMap<
+                    &str,
+                    std::rc::Rc<str>,
+                    std::hash::BuildHasherDefault<FastHasher>,
+                > = std::collections::HashMap::default();
                 let mut run: Option<(usize, usize)> = None;
                 let mut offset = 0usize;
                 for (index, segment) in segments.iter().enumerate() {
@@ -7722,15 +7885,22 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                             entry.1
                         }
                         None => {
-                            let mut reading = String::new();
-                            push_confusable_segment_reading(
-                                &mut reading,
-                                segment,
-                                digits,
-                                ell,
-                                pairs,
-                            );
-                            let reading: std::rc::Rc<str> = reading.into();
+                            let reading = match reading_cache.get(segment) {
+                                Some(reading) => reading.clone(),
+                                None => {
+                                    let mut reading = String::new();
+                                    push_confusable_segment_reading(
+                                        &mut reading,
+                                        segment,
+                                        digits,
+                                        ell,
+                                        pairs,
+                                    );
+                                    let reading: std::rc::Rc<str> = reading.into();
+                                    reading_cache.insert(segment, reading.clone());
+                                    reading
+                                }
+                            };
                             recent_readings.insert(0, (segment, reading.clone()));
                             recent_readings.truncate(8);
                             reading
@@ -8325,12 +8495,17 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // (piece text, changed reading, source
                 // pieces it spells, edited spelling)
                 type SubPiece = (String, bool, Vec<String>, bool);
+                // Pieces shared by reference (proof223
+                // perf: a repeating segment's chosen
+                // piece was cloned whole, strings and
+                // target list, at every occurrence of
+                // every candidate source scan).
                 let mut choice_cache: std::collections::HashMap<
                     &str,
-                    Option<SubPiece>,
+                    Option<std::rc::Rc<SubPiece>>,
                     std::hash::BuildHasherDefault<FastHasher>,
                 > = std::collections::HashMap::default();
-                let mut subsequence: Vec<SubPiece> = Vec::new();
+                let mut subsequence: Vec<std::rc::Rc<SubPiece>> = Vec::new();
                 // Piece-text counts by linear search
                 // over the few distinct texts, and the
                 // chosen piece of recent segments in a
@@ -8343,7 +8518,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // chosen piece are settled by segment
                 // and piece text exactly as before).
                 let mut text_counts: Vec<(String, usize)> = Vec::new();
-                let mut recent_chosen: [Option<(&str, Option<SubPiece>)>; 16] =
+                let mut recent_chosen: [Option<(&str, Option<std::rc::Rc<SubPiece>>)>; 16] =
                     std::array::from_fn(|_| None);
                 let mut recent_chosen_next = 0usize;
                 for (segment, choices) in segments.iter().zip(&strong_choices) {
@@ -8356,100 +8531,106 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                             let chosen = choice_cache
                                 .entry(segment)
                                 .or_insert_with(|| {
-                                    let exact_changed = choices
-                                        .iter()
-                                        .find(|reading| {
-                                            reading.as_str() != *segment
-                                                && source.contains(reading.as_str())
-                                        })
-                                        .cloned();
-                                    let exact_literal = if source.contains(segment) {
-                                        Some(segment.to_string())
-                                    } else {
-                                        None
-                                    };
-                                    let edited_changed = choices.iter().find_map(|reading| {
-                                        if reading.as_str() == *segment {
-                                            return None;
+                                    let chosen: Option<SubPiece> = {
+                                        let exact_changed = choices
+                                            .iter()
+                                            .find(|reading| {
+                                                reading.as_str() != *segment
+                                                    && source.contains(reading.as_str())
+                                            })
+                                            .cloned();
+                                        let exact_literal = if source.contains(segment) {
+                                            Some(segment.to_string())
+                                        } else {
+                                            None
+                                        };
+                                        let edited_changed = choices.iter().find_map(|reading| {
+                                            if reading.as_str() == *segment {
+                                                return None;
+                                            }
+                                            let targets = edited_targets(reading);
+                                            (!targets.is_empty())
+                                                .then(|| (reading.clone(), targets))
+                                        });
+                                        let edited_literal = {
+                                            let targets = edited_targets(segment);
+                                            (!targets.is_empty())
+                                                .then(|| (segment.to_string(), targets))
+                                        };
+                                        // A piece buried in a long
+                                        // segment, exactly as spelled
+                                        // there or under a changed
+                                        // reading (proof214).
+                                        let buried_piece = |text: &str| {
+                                            (3..=source.len()).rev().find_map(|len| {
+                                                (0..=source.len() - len)
+                                                    .map(|start| &source[start..start + len])
+                                                    .find(|piece| text.contains(piece))
+                                                    .map(str::to_string)
+                                            })
+                                        };
+                                        let buried_changed = (segment.len() <= 48)
+                                            .then(|| {
+                                                choices
+                                                    .iter()
+                                                    .filter(|reading| reading.as_str() != *segment)
+                                                    .find_map(|reading| buried_piece(reading))
+                                            })
+                                            .flatten();
+                                        let buried_literal = (segment.len() <= 48)
+                                            .then(|| buried_piece(segment))
+                                            .flatten();
+                                        let exact = |text: String, changed: bool| {
+                                            let targets = vec![text.clone()];
+                                            (text, changed, targets, false)
+                                        };
+                                        if prefer_changed {
+                                            exact_changed
+                                                .map(|text| exact(text, true))
+                                                .or_else(|| {
+                                                    exact_literal.map(|text| exact(text, false))
+                                                })
+                                                .or_else(|| {
+                                                    edited_changed.map(|(text, targets)| {
+                                                        (text, true, targets, true)
+                                                    })
+                                                })
+                                                .or_else(|| {
+                                                    edited_literal.map(|(text, targets)| {
+                                                        (text, false, targets, true)
+                                                    })
+                                                })
+                                                .or_else(|| {
+                                                    buried_changed.map(|text| exact(text, true))
+                                                })
+                                                .or_else(|| {
+                                                    buried_literal.map(|text| exact(text, false))
+                                                })
+                                        } else {
+                                            exact_literal
+                                                .map(|text| exact(text, false))
+                                                .or_else(|| {
+                                                    exact_changed.map(|text| exact(text, true))
+                                                })
+                                                .or_else(|| {
+                                                    edited_literal.map(|(text, targets)| {
+                                                        (text, false, targets, true)
+                                                    })
+                                                })
+                                                .or_else(|| {
+                                                    edited_changed.map(|(text, targets)| {
+                                                        (text, true, targets, true)
+                                                    })
+                                                })
+                                                .or_else(|| {
+                                                    buried_literal.map(|text| exact(text, false))
+                                                })
+                                                .or_else(|| {
+                                                    buried_changed.map(|text| exact(text, true))
+                                                })
                                         }
-                                        let targets = edited_targets(reading);
-                                        (!targets.is_empty()).then(|| (reading.clone(), targets))
-                                    });
-                                    let edited_literal = {
-                                        let targets = edited_targets(segment);
-                                        (!targets.is_empty())
-                                            .then(|| (segment.to_string(), targets))
                                     };
-                                    // A piece buried in a long
-                                    // segment, exactly as spelled
-                                    // there or under a changed
-                                    // reading (proof214).
-                                    let buried_piece = |text: &str| {
-                                        (3..=source.len()).rev().find_map(|len| {
-                                            (0..=source.len() - len)
-                                                .map(|start| &source[start..start + len])
-                                                .find(|piece| text.contains(piece))
-                                                .map(str::to_string)
-                                        })
-                                    };
-                                    let buried_changed = (segment.len() <= 48)
-                                        .then(|| {
-                                            choices
-                                                .iter()
-                                                .filter(|reading| reading.as_str() != *segment)
-                                                .find_map(|reading| buried_piece(reading))
-                                        })
-                                        .flatten();
-                                    let buried_literal = (segment.len() <= 48)
-                                        .then(|| buried_piece(segment))
-                                        .flatten();
-                                    let exact = |text: String, changed: bool| {
-                                        let targets = vec![text.clone()];
-                                        (text, changed, targets, false)
-                                    };
-                                    if prefer_changed {
-                                        exact_changed
-                                            .map(|text| exact(text, true))
-                                            .or_else(|| {
-                                                exact_literal.map(|text| exact(text, false))
-                                            })
-                                            .or_else(|| {
-                                                edited_changed.map(|(text, targets)| {
-                                                    (text, true, targets, true)
-                                                })
-                                            })
-                                            .or_else(|| {
-                                                edited_literal.map(|(text, targets)| {
-                                                    (text, false, targets, true)
-                                                })
-                                            })
-                                            .or_else(|| {
-                                                buried_changed.map(|text| exact(text, true))
-                                            })
-                                            .or_else(|| {
-                                                buried_literal.map(|text| exact(text, false))
-                                            })
-                                    } else {
-                                        exact_literal
-                                            .map(|text| exact(text, false))
-                                            .or_else(|| exact_changed.map(|text| exact(text, true)))
-                                            .or_else(|| {
-                                                edited_literal.map(|(text, targets)| {
-                                                    (text, false, targets, true)
-                                                })
-                                            })
-                                            .or_else(|| {
-                                                edited_changed.map(|(text, targets)| {
-                                                    (text, true, targets, true)
-                                                })
-                                            })
-                                            .or_else(|| {
-                                                buried_literal.map(|text| exact(text, false))
-                                            })
-                                            .or_else(|| {
-                                                buried_changed.map(|text| exact(text, true))
-                                            })
-                                    }
+                                    chosen.map(std::rc::Rc::new)
                                 })
                                 .clone();
                             recent_chosen[recent_chosen_next] = Some((segment, chosen.clone()));
@@ -8474,27 +8655,20 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                     subsequence.push(chosen);
                 }
                 if subsequence.len() > 352 {
-                    let tail: Vec<SubPiece> = subsequence.split_off(subsequence.len() - 160);
+                    let tail: Vec<std::rc::Rc<SubPiece>> =
+                        subsequence.split_off(subsequence.len() - 160);
                     subsequence.truncate(160);
                     subsequence.extend(tail);
                 }
-                if subsequence.len() < 3
-                    || !subsequence
-                        .iter()
-                        .any(|(_, changed, _, edited)| *changed || *edited)
-                {
+                if subsequence.len() < 3 || !subsequence.iter().any(|piece| piece.1 || piece.3) {
                     continue;
                 }
-                let distinct_pieces: std::collections::HashSet<&str> = subsequence
-                    .iter()
-                    .map(|(text, _, _, _)| text.as_str())
-                    .collect();
-                if distinct_pieces.len() >= 3
-                    && subsequence.iter().any(|(_, changed, _, _)| *changed)
-                {
+                let distinct_pieces: std::collections::HashSet<&str> =
+                    subsequence.iter().map(|piece| piece.0.as_str()).collect();
+                if distinct_pieces.len() >= 3 && subsequence.iter().any(|piece| piece.1) {
                     let variant = subsequence
                         .iter()
-                        .map(|(text, _, _, _)| text.as_str())
+                        .map(|piece| piece.0.as_str())
                         .collect::<Vec<_>>()
                         .join("-");
                     if seen.insert(variant.clone()) && claimed(&variant) {
@@ -8513,7 +8687,8 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 let mut states: std::collections::HashSet<([u8; 36], bool, u8)> =
                     std::collections::HashSet::new();
                 states.insert(([0u8; 36], false, 0));
-                for (_, changed, targets, edited) in &subsequence {
+                for piece in &subsequence {
+                    let (_, changed, targets, edited) = &**piece;
                     let mut next = states.clone();
                     for (counts, state_changed, pieces) in &states {
                         for target in targets {
@@ -11849,10 +12024,25 @@ fn permuted_segment_predefined_name(
         // more than the dead verdict it found; the
         // packing is exact, so equal keys still
         // spell the same window).
-        let mut dead_windows: std::collections::HashSet<
-            Box<[u64]>,
+        // Dead windows by a multiset hash of the
+        // window body, trailing digit run and edges,
+        // maintained as segments enter (proof223
+        // perf: building, hashing and allocating the
+        // exact multiset key at over a million
+        // windows cost more than the enumeration it
+        // skipped). A hash hit still compares the
+        // exact sorted body and trailing segment ids
+        // and the edges against the dead window that
+        // hashed there, so no dead verdict is carried
+        // to a different window; the stored window is
+        // its segment-id range and edges.
+        let mut dead_windows: std::collections::HashMap<
+            u64,
+            Vec<(u32, u32, u32, [u32; 6])>,
             std::hash::BuildHasherDefault<FastHasher>,
-        > = std::collections::HashSet::default();
+        > = std::collections::HashMap::default();
+        let mut dead_compare_a: Vec<u32> = Vec::new();
+        let mut dead_compare_b: Vec<u32> = Vec::new();
         // Dead windows by exact segment-id sequence
         // in a direct-mapped cache (proof219 perf:
         // the doubled decoy keeps spell the same
@@ -11934,7 +12124,6 @@ fn permuted_segment_predefined_name(
                 .wrapping_add(u64::from(id) + 1);
             profile_prefix.push(next);
         }
-        let mut window_key_scratch: Vec<u64> = Vec::new();
         // Each distinct segment's character counts
         // as index/count pairs (proof218 perf: a
         // window absorbing a repeated segment
@@ -11965,6 +12154,21 @@ fn permuted_segment_predefined_name(
             );
         }
         body_counts.resize(segment_id_map.len(), 0);
+        // Per segment id, its multiset-hash terms for
+        // the window body and the trailing digit run
+        // (encoded apart, as the exact key was).
+        let splitmix = |mut value: u64| {
+            value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^ (value >> 31)
+        };
+        let segment_body_hash: Vec<u64> = (0..segment_id_map.len() as u64)
+            .map(|id| splitmix(id))
+            .collect();
+        let segment_trailing_hash: Vec<u64> = (0..segment_id_map.len() as u64)
+            .map(|id| splitmix(id ^ 0x8000_0000))
+            .collect();
         // Possible remaining letter counts by window
         // mask (proof214 perf: a hostile name
         // repeating the same segments spells the same
@@ -12029,6 +12233,18 @@ fn permuted_segment_predefined_name(
             .max(1)
             .next_power_of_two()
             .clamp(1024, 1 << 16);
+        // Branch-and-bound scratch, reused at every
+        // window (proof223 perf: a hostile name sets
+        // the search up at a million windows, and
+        // allocating its order, pairs, prefix and
+        // stack each time cost more than the search).
+        let mut bb_order: Vec<usize> = Vec::new();
+        let mut bb_ordered_pairs: Vec<&[(usize, u32)]> = Vec::new();
+        let mut bb_ordered_letters: Vec<u32> = Vec::new();
+        let mut bb_ordered_digits: Vec<u32> = Vec::new();
+        let mut bb_letter_prefix: Vec<u32> = Vec::new();
+        let mut bb_skipped: Vec<usize> = Vec::new();
+        let mut bb_stack: Vec<(usize, u8, usize, usize, u32, u32, bool)> = Vec::new();
         for li in 0..letter_positions.len() {
             // The window absorbs the digit-only run
             // before its first letter segment.
@@ -12128,6 +12344,7 @@ fn permuted_segment_predefined_name(
             for id in body_distinct.drain(..) {
                 body_counts[id as usize] = 0;
             }
+            let mut body_multiset_hash = 0u64;
             for index in start_seg..=letter_positions[li] {
                 body_hash = (body_hash ^ u64::from(segment_ids[index] + 1))
                     .wrapping_mul(0x0000_0100_0000_01b3);
@@ -12160,11 +12377,11 @@ fn permuted_segment_predefined_name(
                         run_digits += segment_facts[index].digits;
                         if counts_built {
                             if body_counts[segment_ids[index] as usize] == 0 {
-                                let id = segment_ids[index];
-                                let at = body_distinct.binary_search(&id).unwrap_err();
-                                body_distinct.insert(at, id);
+                                body_distinct.push(segment_ids[index]);
                             }
                             body_counts[segment_ids[index] as usize] += 1;
+                            body_multiset_hash = body_multiset_hash
+                                .wrapping_add(segment_body_hash[segment_ids[index] as usize]);
                             for (count_index, count) in
                                 &distinct_count_pairs[segment_ids[index] as usize]
                             {
@@ -12331,11 +12548,11 @@ fn permuted_segment_predefined_name(
                         counts_built = true;
                         for index in start_seg..=letter_positions[lj] {
                             if body_counts[segment_ids[index] as usize] == 0 {
-                                let id = segment_ids[index];
-                                let at = body_distinct.binary_search(&id).unwrap_err();
-                                body_distinct.insert(at, id);
+                                body_distinct.push(segment_ids[index]);
                             }
                             body_counts[segment_ids[index] as usize] += 1;
+                            body_multiset_hash = body_multiset_hash
+                                .wrapping_add(segment_body_hash[segment_ids[index] as usize]);
                             for (count_index, count) in
                                 &distinct_count_pairs[segment_ids[index] as usize]
                             {
@@ -12538,35 +12755,70 @@ fn permuted_segment_predefined_name(
                 // order the nested per-count enumerations
                 // generated them, so the budget charges
                 // the same evaluations in the same order.
+                let window_edges = [
+                    segment_ids[start_seg],
+                    segment_ids[end_seg],
+                    segment_ids[letter_positions[li]],
+                    segment_ids[letter_positions[lj]],
+                    (skip_start - li) as u32,
+                    (lj + 1 - skip_end) as u32,
+                ];
+                let window_dead_hash = if window_key_possible {
+                    let mut hash = body_multiset_hash;
+                    for index in letter_positions[lj] + 1..=end_seg {
+                        hash =
+                            hash.wrapping_add(segment_trailing_hash[segment_ids[index] as usize]);
+                    }
+                    hash ^ splitmix(
+                        (u64::from(window_edges[0]) << 32 | u64::from(window_edges[1]))
+                            ^ (u64::from(window_edges[2]) << 32 | u64::from(window_edges[3]))
+                                .rotate_left(21)
+                            ^ (u64::from(window_edges[4]) << 32 | u64::from(window_edges[5]))
+                                .rotate_left(42),
+                    )
+                } else {
+                    0
+                };
                 let already_dead = if window_key_possible {
-                    window_key_scratch.clear();
-                    for id in &body_distinct {
-                        window_key_scratch
-                            .push((u64::from(*id) << 32) | u64::from(body_counts[*id as usize]));
-                    }
-                    // Trailing digit-run counts, encoded
-                    // apart from the body (see above).
-                    if end_seg > letter_positions[lj] {
-                        let mut trailing: Vec<(u32, u32)> = Vec::new();
-                        for index in letter_positions[lj] + 1..=end_seg {
-                            add_segment_count(&mut trailing, segment_ids[index]);
-                        }
-                        for (id, count) in &trailing {
-                            window_key_scratch
-                                .push((u64::from(id | 0x8000_0000) << 32) | u64::from(*count));
-                        }
-                    }
-                    for (id, count) in [
-                        (u32::MAX - 5, segment_ids[start_seg]),
-                        (u32::MAX - 4, segment_ids[end_seg]),
-                        (u32::MAX - 3, segment_ids[letter_positions[li]]),
-                        (u32::MAX - 2, segment_ids[letter_positions[lj]]),
-                        (u32::MAX - 1, (skip_start - li) as u32),
-                        (u32::MAX, (lj + 1 - skip_end) as u32),
-                    ] {
-                        window_key_scratch.push((u64::from(id) << 32) | u64::from(count));
-                    }
-                    let dead = dead_windows.contains(&window_key_scratch[..]);
+                    let dead = dead_windows.get(&window_dead_hash).is_some_and(|windows| {
+                        windows.iter().any(
+                            |&(known_start, known_end, known_letter_end, known_edges)| {
+                                if known_edges != window_edges
+                                    || known_letter_end as usize - known_start as usize
+                                        != letter_positions[lj] - start_seg
+                                    || known_end as usize - known_letter_end as usize
+                                        != end_seg - letter_positions[lj]
+                                {
+                                    return false;
+                                }
+                                dead_compare_a.clear();
+                                dead_compare_a.extend_from_slice(
+                                    &segment_ids[known_start as usize..=known_letter_end as usize],
+                                );
+                                dead_compare_a.sort_unstable();
+                                dead_compare_b.clear();
+                                dead_compare_b.extend_from_slice(
+                                    &segment_ids[start_seg..=letter_positions[lj]],
+                                );
+                                dead_compare_b.sort_unstable();
+                                if dead_compare_a != dead_compare_b {
+                                    return false;
+                                }
+                                dead_compare_a.clear();
+                                dead_compare_a.extend_from_slice(
+                                    &segment_ids
+                                        [known_letter_end as usize + 1..=known_end as usize],
+                                );
+                                dead_compare_a.sort_unstable();
+                                dead_compare_b.clear();
+                                dead_compare_b.extend_from_slice(
+                                    &segment_ids[letter_positions[lj] + 1..=end_seg],
+                                );
+                                dead_compare_b.sort_unstable();
+                                dead_compare_a == dead_compare_b
+                            },
+                        )
+                    });
                     if dead {
                         if dead_sequences.is_empty() {
                             dead_sequences.resize_with(sequence_slots, || None);
@@ -12675,42 +12927,41 @@ fn permuted_segment_predefined_name(
                     if (1..=28usize).any(|skips| {
                         skip_gates[skips] && window_segments >= skips + 2 && span >= skips
                     }) {
-                        let mut order: Vec<usize> = (0..span).collect();
-                        order.sort_by_key(|&offset| {
+                        bb_order.clear();
+                        bb_order.extend(0..span);
+                        bb_order.sort_by_key(|&offset| {
                             std::cmp::Reverse(
                                 segment_facts[letter_positions[skip_start + offset]].letters,
                             )
                         });
-                        let ordered_pairs: Vec<&[(usize, u32)]> =
-                            order
-                                .iter()
-                                .map(|&offset| {
-                                    &distinct_count_pairs[segment_ids
-                                        [letter_positions[skip_start + offset]]
-                                        as usize][..]
-                                })
-                                .collect();
-                        let ordered_letters: Vec<u32> = order
-                            .iter()
-                            .map(|&offset| {
-                                segment_facts[letter_positions[skip_start + offset]].letters
-                            })
-                            .collect();
-                        let ordered_digits: Vec<u32> = order
-                            .iter()
-                            .map(|&offset| {
-                                segment_facts[letter_positions[skip_start + offset]].digits
-                            })
-                            .collect();
-                        let mut letter_prefix = vec![0u32; span + 1];
+                        bb_ordered_pairs.clear();
+                        bb_ordered_pairs.extend(bb_order.iter().map(|&offset| {
+                            &distinct_count_pairs
+                                [segment_ids[letter_positions[skip_start + offset]] as usize][..]
+                        }));
+                        bb_ordered_letters.clear();
+                        bb_ordered_letters.extend(bb_order.iter().map(|&offset| {
+                            segment_facts[letter_positions[skip_start + offset]].letters
+                        }));
+                        bb_ordered_digits.clear();
+                        bb_ordered_digits.extend(bb_order.iter().map(|&offset| {
+                            segment_facts[letter_positions[skip_start + offset]].digits
+                        }));
+                        bb_letter_prefix.clear();
+                        bb_letter_prefix.resize(span + 1, 0);
                         for index in 0..span {
-                            letter_prefix[index + 1] =
-                                letter_prefix[index] + ordered_letters[index];
+                            bb_letter_prefix[index + 1] =
+                                bb_letter_prefix[index] + bb_ordered_letters[index];
                         }
+                        let order = &bb_order;
+                        let ordered_pairs = &bb_ordered_pairs;
+                        let ordered_letters = &bb_ordered_letters;
+                        let ordered_digits = &bb_ordered_digits;
+                        let letter_prefix = &bb_letter_prefix;
                         let base_letters = run_letters - letter_prefix[span];
                         let base_digits = eval_digits - ordered_digits.iter().sum::<u32>();
                         let mut base_counts = *eval_counts;
-                        for pairs in &ordered_pairs {
+                        for pairs in ordered_pairs {
                             for (count_index, count) in *pairs {
                                 base_counts[*count_index] -= *count;
                             }
@@ -12747,6 +12998,33 @@ fn permuted_segment_predefined_name(
                         } else {
                             window_mask & !0x3ff
                         };
+                        // Each letter's spelling segments
+                        // by their count of it, in one pass
+                        // over the pairs (proof223 perf:
+                        // rescanning every segment's pairs
+                        // for every present letter, and
+                        // sorting the counts found, at a
+                        // million window setups cost more
+                        // than the search it bounded; a
+                        // count past the letter's allowance
+                        // is never among the smallest taken,
+                        // and an allowance past the
+                        // histogram falls back to the sorted
+                        // counts for that letter).
+                        let mut spelling = [0u32; 36];
+                        let mut count_hist = [[0u32; 16]; 36];
+                        if present != 0 {
+                            for pairs in ordered_pairs {
+                                for (count_index, count) in *pairs {
+                                    if *count_index >= 10 {
+                                        spelling[*count_index] += 1;
+                                        if *count < 16 {
+                                            count_hist[*count_index][*count as usize] += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         while present != 0 {
                             let index = present.trailing_zeros() as usize;
                             present &= present - 1;
@@ -12755,26 +13033,37 @@ fn permuted_segment_predefined_name(
                                 break;
                             }
                             let allowance = bound_max[index] - base_counts[index];
-                            let mut counts: Vec<u32> = ordered_pairs
-                                .iter()
-                                .filter_map(|pairs| {
-                                    pairs
-                                        .iter()
-                                        .find(|(count_index, _)| *count_index == index)
-                                        .map(|(_, count)| *count)
-                                })
-                                .collect();
-                            let spelling = counts.len();
-                            counts.sort_unstable();
-                            let (mut sum, mut take) = (0u32, 0usize);
-                            for count in counts {
-                                sum += count;
-                                if sum > allowance {
-                                    break;
+                            let take = if allowance < 16 {
+                                let (mut remaining, mut take) = (allowance, 0usize);
+                                for value in 1..=allowance {
+                                    let taken =
+                                        count_hist[index][value as usize].min(remaining / value);
+                                    take += taken as usize;
+                                    remaining -= taken * value;
                                 }
-                                take += 1;
-                            }
-                            max_keep = max_keep.min(span - spelling + take);
+                                take
+                            } else {
+                                let mut counts: Vec<u32> = ordered_pairs
+                                    .iter()
+                                    .filter_map(|pairs| {
+                                        pairs
+                                            .iter()
+                                            .find(|(count_index, _)| *count_index == index)
+                                            .map(|(_, count)| *count)
+                                    })
+                                    .collect();
+                                counts.sort_unstable();
+                                let (mut sum, mut take) = (0u32, 0usize);
+                                for count in counts {
+                                    sum += count;
+                                    if sum > allowance {
+                                        break;
+                                    }
+                                    take += 1;
+                                }
+                                take
+                            };
+                            max_keep = max_keep.min(span - spelling[index] as usize + take);
                             if max_keep + 28 < span {
                                 break;
                             }
@@ -12796,12 +13085,14 @@ fn permuted_segment_predefined_name(
                                     possible_mask |= 1u64 << index;
                                 }
                             }
-                            let mut skipped_offsets: Vec<usize> = Vec::with_capacity(skips);
+                            bb_skipped.clear();
+                            let skipped_offsets = &mut bb_skipped;
                             // (position, stage, kept, skipped,
                             // kept letters, kept digits, the
                             // possible mask lost a character)
-                            type Frame = (usize, u8, usize, usize, u32, u32, bool);
-                            let mut stack: Vec<Frame> = vec![(0, 0, 0, 0, 0, 0, false)];
+                            bb_stack.clear();
+                            bb_stack.push((0, 0, 0, 0, 0, 0, false));
+                            let stack = &mut bb_stack;
                             while let Some(frame) = stack.pop() {
                                 let (index, stage, kept, skipped, kept_letters, kept_digits, lost) =
                                     frame;
@@ -12988,7 +13279,12 @@ fn permuted_segment_predefined_name(
                         }
                     }
                     if window_key_possible {
-                        dead_windows.insert(window_key_scratch.clone().into_boxed_slice());
+                        dead_windows.entry(window_dead_hash).or_default().push((
+                            start_seg as u32,
+                            end_seg as u32,
+                            letter_positions[lj] as u32,
+                            window_edges,
+                        ));
                         if dead_sequences.is_empty() {
                             dead_sequences.resize_with(sequence_slots, || None);
                         }
@@ -13241,19 +13537,6 @@ fn family_base_masks() -> &'static [u64; 10] {
         }
         masks
     })
-}
-
-/// A run's segment multiset as a sorted key, for
-/// memoising dead split-permutation searches.
-/// Add one occurrence of a segment id to a
-/// sorted distinct-count list (proof217 perf:
-/// the exact dead-window key, maintained
-/// incrementally as a window grows).
-fn add_segment_count(counts: &mut Vec<(u32, u32)>, id: u32) {
-    match counts.binary_search_by_key(&id, |(known, _)| *known) {
-        Ok(position) => counts[position].1 += 1,
-        Err(position) => counts.insert(position, (id, 1)),
-    }
 }
 
 fn sorted_run_key(run: &[&str]) -> String {
@@ -16238,7 +16521,46 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                 if data[i] == b'/' {
                     i += 1;
                 }
-                while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) {
+                // A word of alphanumeric and `-` bytes
+                // (a hostile CMapName is tens of
+                // megabytes of them) is skipped eight
+                // bytes at a time (proof223 perf: the
+                // byte loop rescanned the whole name
+                // outside the name check itself); any
+                // other byte is settled one at a time
+                // by the same whitespace/delimiter
+                // rule, so the token is unchanged.
+                while i < data.len() {
+                    if i + 8 <= data.len() {
+                        let word = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+                        // High bit per byte in a range,
+                        // or equal to `-`.
+                        let in_range = |lo: u64, hi: u64| {
+                            let below_lo = word.wrapping_sub(0x0101_0101_0101_0101 * lo)
+                                & !word
+                                & 0x8080_8080_8080_8080;
+                            let below_hi = word.wrapping_sub(0x0101_0101_0101_0101 * (hi + 1))
+                                & !word
+                                & 0x8080_8080_8080_8080;
+                            !below_lo & below_hi & 0x8080_8080_8080_8080
+                        };
+                        let dash = word ^ 0x2d2d_2d2d_2d2d_2d2d;
+                        let is_dash = dash.wrapping_sub(0x0101_0101_0101_0101)
+                            & !dash
+                            & 0x8080_8080_8080_8080;
+                        if in_range(0x30, 0x39)
+                            | in_range(0x41, 0x5a)
+                            | in_range(0x61, 0x7a)
+                            | is_dash
+                            == 0x8080_8080_8080_8080
+                        {
+                            i += 8;
+                            continue;
+                        }
+                    }
+                    if is_ws(data[i]) || is_delim(data[i]) {
+                        break;
+                    }
                     i += 1;
                 }
                 if start == i {
@@ -16258,6 +16580,15 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                     // malformed escape is an unreadable
                     // name claim, never a different
                     // custom name.
+                    // No escape to resolve: the name
+                    // whole, copied once (proof223
+                    // perf: it was pushed byte by byte).
+                    if !data[start..i].contains(&b'#') {
+                        toks.push(Tok::Word(
+                            String::from_utf8_lossy(&data[start..i]).into_owned(),
+                        ));
+                        continue;
+                    }
                     let mut name = vec![b'/'];
                     let mut j = start + 1;
                     while j < i {
@@ -16379,14 +16710,17 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
 
     let mut i = 0;
     while i < toks.len() {
+        // Borrowed, not cloned (proof223 perf: a
+        // hostile CMapName word was copied whole
+        // only to match its spelling).
         let word = match &toks[i] {
-            Tok::Word(w) => w.clone(),
+            Tok::Word(w) => w.as_str(),
             _ => {
                 i += 1;
                 continue;
             }
         };
-        match word.as_str() {
+        match word {
             "begincmap" => {
                 if seen_begin || seen_end {
                     return None;
@@ -16443,11 +16777,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                 }
                 let claim = match toks.get(i + 1) {
                     Some(Tok::Word(w))
-                        if w.len() > 1
-                            && w.starts_with('/')
-                            && w[1..]
-                                .chars()
-                                .all(|c| !c.is_control() && !is_spoofing_format(c)) =>
+                        if w.len() > 1 && w.starts_with('/') && name_text_clean(&w[1..]) =>
                     {
                         w[1..].to_string()
                     }
@@ -16538,7 +16868,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                 if !seen_begin || seen_end {
                     return None;
                 }
-                let end_word = match word.as_str() {
+                let end_word = match word {
                     "begincodespacerange" => "endcodespacerange",
                     "begincidchar" => "endcidchar",
                     "begincidrange" => "endcidrange",
@@ -16546,7 +16876,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                     _ => "endnotdefrange",
                 };
                 let is_range = matches!(
-                    word.as_str(),
+                    word,
                     "begincodespacerange" | "begincidrange" | "beginnotdefrange"
                 );
                 let is_codespace = word == "begincodespacerange";
