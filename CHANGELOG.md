@@ -360,6 +360,11 @@ version (currently 0.2.0, pre-release; packaging prep on
   directly, and small Kelvin and Rankine values retain their precision.
   Conversions between fuel-economy units now avoid an intermediate
   reciprocal that could overflow.
+### Docs: offline Markdown link and anchor checker (2026-12-23)
+- Add a standard-library Python checker for broken local documentation links
+  and heading anchors (including duplicate slugs), plus deterministic
+  regression tests. No network calls or new dependencies. LLM-only
+  contribution via @mitaliudani; ChatGPT/Codex (AI:R/W/X).
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
