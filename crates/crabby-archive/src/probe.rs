@@ -26,11 +26,12 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 42] = [
+const ARCHIVE_EXTS: [&str; 61] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "zstd", "tgz", "cbz", "cbr", "iso", "deb",
     "cpio", "cab", "rpm", "lz4", "ar", "jar", "war", "ear", "apk", "epub", "txz", "tbz2", "tbz",
     "tlz", "dmg", "img", "whl", "nupkg", "crate", "gem", "msi", "xar", "wim", "ova", "br", "docx",
-    "zipx", "ipa",
+    "zipx", "ipa", "tzst", "tlz4", "zpaq", "ace", "arj", "lzh", "vhdx", "vmdk", "snupkg", "appx",
+    "msix", "xapk", "egg", "conda", "snap", "pkg", "esd", "squashfs", "box",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -100,6 +101,51 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
                     index,
                     is_first: index == Some(1),
                     base_name: name[..pos].to_string(),
+                });
+            }
+        }
+    }
+    // name.partN.<archive-ext> (split ZIP/7z sets use the
+    // RAR part spelling too; only .rar was recognized).
+    if let Some((stem, ext)) = lower.rsplit_once('.') {
+        if ext != "rar" && has_archive_ext(&lower) {
+            if let Some(pos) = stem.rfind(".part") {
+                if pos > 0 {
+                    if let Some(index) = volume_index(&stem[pos + 5..]) {
+                        return Some(SplitVolume {
+                            scheme: "part (.partN.<archive>)",
+                            index,
+                            is_first: index == Some(1),
+                            base_name: name[..pos].to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // name.rNNN / name.zNNN (three-digit legacy/spanned
+    // spellings some splitters emit).
+    if lower.len() > 5 && lower.is_char_boundary(lower.len() - 5) {
+        let (stem, ext) = lower.split_at(lower.len() - 5);
+        if (ext.starts_with(".r") || ext.starts_with(".z"))
+            && ext[2..].bytes().all(|b| b.is_ascii_digit())
+            && !stem.is_empty()
+        {
+            if let Some(index) = volume_index(&ext[2..]) {
+                let index = if ext.starts_with(".r") {
+                    index.map(|n| n + 1)
+                } else {
+                    index
+                };
+                return Some(SplitVolume {
+                    scheme: if ext.starts_with(".r") {
+                        "legacy RAR (.rNNN)"
+                    } else {
+                        "spanned ZIP (.zNNN)"
+                    },
+                    index,
+                    is_first: index == Some(1),
+                    base_name: name[..name.len() - 5].to_string(),
                 });
             }
         }
@@ -961,7 +1007,7 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
                 format!("{prefix}/{raw_name}")
             };
             let mut hostile = false;
-            if matches!(typeflag, b'3' | b'4' | b'6' | b'M') {
+            if matches!(typeflag, b'3' | b'4' | b'6' | b'M' | b'7') {
                 hostile = true;
             }
             if !matches!(
@@ -2038,7 +2084,7 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                                 .push(format!("cabinet entry {:?} has an unsafe name", e.name));
                             break;
                         }
-                        if !seen.insert(e.name.trim_end_matches('/')) {
+                        if !seen.insert(crate::analysis::destination_fold(&e.name)) {
                             probe.warnings.push(format!(
                                 "cabinet entry {:?} duplicates an earlier entry",
                                 e.name
@@ -2439,6 +2485,16 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 .push(format!("cpio structure: {}", finding.message));
         }
     }
+    // An ar whose members claim to be a DEB but whose
+    // layout is not (debian-binary not first) never
+    // reaches the DEB container label; judge the layout.
+    if probe.container == Some("ar") {
+        for warning in crate::deb_shape_warnings(data) {
+            if !probe.warnings.contains(&warning) {
+                probe.warnings.push(warning);
+            }
+        }
+    }
     // Bare/truncated magics for the remaining formats are
     // named, as strict audit names truncated signatures.
     for (magic, label, min_len) in [
@@ -2477,6 +2533,78 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             probe.warnings.push(format!(
                 "unreferenced local ZIP entry {name:?} at offset {at} (smuggled entry no directory record names)"
             ));
+        }
+    }
+    // Name/content mismatch is a probe fact too: a tar
+    // wearing a .zip name must not probe as plain tar.
+    {
+        let lower = file_name
+            .rsplit(['/', '\\', '\u{ff0f}', '\u{ff3c}'])
+            .next()
+            .unwrap_or(file_name)
+            .replace('\u{ff0e}', ".")
+            .trim_end_matches(['.', ' '])
+            .to_ascii_lowercase();
+        let expected = [
+            (".tar.gz", "gzip"),
+            (".tgz", "gzip"),
+            (".tar.xz", "xz"),
+            (".txz", "xz"),
+            (".tar.bz2", "bzip2"),
+            (".tbz2", "bzip2"),
+            (".tar.zst", "zstd"),
+            (".tar.zstd", "zstd"),
+            (".tzst", "zstd"),
+            (".tar.lz4", "LZ4"),
+            (".tlz4", "LZ4"),
+            (".zip", "ZIP"),
+            (".jar", "ZIP"),
+            (".docx", "ZIP"),
+            (".tar", "TAR"),
+            (".gz", "gzip"),
+            (".xz", "xz"),
+            (".bz2", "bzip2"),
+            (".zst", "zstd"),
+            (".7z", "7z"),
+            (".rar", "RAR"),
+            (".deb", "DEB"),
+            (".rpm", "RPM"),
+            (".cab", "CAB"),
+            (".iso", "ISO"),
+            (".cpio", "cpio"),
+            (".lz4", "LZ4"),
+        ]
+        .iter()
+        .find(|(ext, _)| lower.ends_with(ext))
+        .map(|(_, kind)| *kind);
+        let actual = if probe.zip.is_some() {
+            Some("ZIP")
+        } else if probe.tar.is_some() {
+            Some("TAR")
+        } else if probe.gzip.is_some() {
+            Some("gzip")
+        } else {
+            match probe.container {
+                Some("DEB package") => Some("DEB"),
+                Some("RPM package") => Some("RPM"),
+                Some("Microsoft Cabinet") => Some("CAB"),
+                Some("LZ4 stream") => Some("LZ4"),
+                Some("ar") | Some("thin ar (external members)") => Some("ar"),
+                Some("cpio (newc)") | Some("cpio (odc)") => Some("cpio"),
+                Some("ISO 9660") => Some("ISO"),
+                _ => crate::ArchiveKind::detect(data).map(|k| k.label()),
+            }
+        };
+        if let (Some(expected), Some(actual)) = (expected, actual) {
+            // Wrapper labels: a .tar.gz is gzip content,
+            // a .gz of tar is still gzip; only a plain
+            // kind disagreement is a mismatch.
+            let agrees = expected == actual;
+            if !agrees {
+                probe.warnings.push(format!(
+                    "file name {file_name:?} claims {expected} but the content is {actual}; readers judging by name and by content split"
+                ));
+            }
         }
     }
     // Warnings embed archive-controlled names (maintainer
