@@ -175,24 +175,37 @@ fn peek_header_refusal(path: &Path, allow_store: bool, allow_alarms: bool) -> Op
         options.custom_flags(0x0004); // O_NONBLOCK (macOS/BSD)
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
         return None;
     }
+    // Scan past blank/BOM padding for the header line:
+    // 600 leading newlines pushed a future header past
+    // the old 512-byte peek and a direct save overwrote
+    // it; a BOM-only line hid it behind backup recovery
+    // (proof 19). The window is bounded; padding beyond
+    // it refuses rather than guessing.
+    const PEEK_BYTES: u64 = 1024 * 1024;
     let mut bytes = Vec::new();
-    file.take(512).read_to_end(&mut bytes).ok()?;
+    file.take(PEEK_BYTES).read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    // Leading blank lines must not hide a family header
-    // from the refusal peek (proof 18).
-    let header = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let is_padding = |l: &str| l.trim().trim_start_matches('\u{feff}').trim().is_empty();
+    let header = text.lines().find(|l| !is_padding(l)).unwrap_or("");
+    if header.is_empty() && metadata.len() > bytes.len() as u64 {
+        return Some(format!(
+            "{UNKNOWN_HEADER_PREFIX} store header (padding beyond peek window); \
+             refusing to load or overwrite it with this build"
+        ));
+    }
     if let Some(refusal) = header_refusal(header, allow_store, allow_alarms) {
         return Some(refusal);
     }
     // A family header whose line runs past the peek window
-    // (600 spaces before the version) names our format
-    // with a version this peek cannot see: refuse rather
-    // than recover over / save over a possible newer
-    // store (proof 17).
-    if bytes.len() == 512 && !bytes.contains(&b'\n') {
+    // (spaces before the version) names our format with a
+    // version this peek cannot see: refuse rather than
+    // recover over / save over a possible newer store
+    // (proof 17).
+    if bytes.len() as u64 == PEEK_BYTES && metadata.len() > PEEK_BYTES {
         let first = header
             .trim()
             .trim_start_matches('\u{feff}')
@@ -222,6 +235,34 @@ fn is_future_error(err: &str) -> bool {
 /// `u64::MAX` (no successor) are never valid stored ids.
 fn valid_id(id: u64) -> bool {
     id != 0 && id != u64::MAX
+}
+
+/// Canonical decimal as the writer emits it: no `+`, no
+/// leading zeros, no `-0`. Headers already refuse
+/// non-canonical spellings; records accepted aliases of
+/// the same state (proof 19).
+fn canonical_digits(s: &str, signed: bool) -> bool {
+    let digits = if signed {
+        s.strip_prefix('-').unwrap_or(s)
+    } else {
+        s
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+        && s != "-0"
+}
+
+fn canonical_i64(s: &str) -> Option<i64> {
+    canonical_digits(s, true).then(|| s.parse().ok()).flatten()
+}
+
+fn canonical_u64(s: &str) -> Option<u64> {
+    canonical_digits(s, false).then(|| s.parse().ok()).flatten()
+}
+
+fn canonical_u32(s: &str) -> Option<u32> {
+    canonical_digits(s, false).then(|| s.parse().ok()).flatten()
 }
 
 pub fn serialize_alarms(alarms: &[Alarm]) -> String {
@@ -276,11 +317,11 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
             sp.next();
             let id: u64 = sp
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_u64)
                 .ok_or_else(|| parse("snooze id"))?;
             let until: i64 = sp
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_i64)
                 .filter(|v| (1..=MAX_UNIX_SECS).contains(v))
                 .ok_or_else(|| parse("snooze time"))?;
             if sp.next().is_some() {
@@ -302,14 +343,17 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
         }
         let id: u64 = parts
             .next()
-            .and_then(|v| v.parse().ok())
+            .and_then(canonical_u64)
             .filter(|id| valid_id(*id))
             .ok_or_else(|| parse("id"))?;
         if alarms.iter().any(|a| a.id == id) {
             return Err(parse("duplicate alarm id"));
         }
+        // Writer form is exactly HH:MM; `7:30` is a
+        // non-canonical alias (proof 19).
         let (hour, minute) = parts
             .next()
+            .filter(|t| t.len() == 5)
             .and_then(parse_hhmm)
             .ok_or_else(|| parse("time"))?;
         let days_str = parts.next().ok_or_else(|| parse("days"))?;
@@ -325,15 +369,17 @@ pub fn deserialize_alarms(text: &str) -> Result<Vec<Alarm>, String> {
             Some("0") => false,
             _ => return Err(parse("enabled flag")),
         };
-        let label = clean_label(parts.next().unwrap_or(""));
-        if label.chars().count() > MAX_LABEL_CHARS {
+        // A missing or format-only label loaded as an
+        // invented "Alarm", and the cap never saw the raw
+        // length (proof 19).
+        let raw_label = parts.next().ok_or_else(|| parse("label"))?;
+        if raw_label.chars().count() > MAX_LABEL_CHARS {
             return Err(parse("label over cap"));
         }
-        let label = if label.is_empty() {
-            "Alarm".to_string()
-        } else {
-            label
-        };
+        let label = clean_label(raw_label);
+        if label.is_empty() {
+            return Err(parse("label"));
+        }
         alarms.push(Alarm {
             id,
             label,
@@ -580,19 +626,26 @@ fn clean_label(label: &str) -> String {
             '\n' | '\r' | '\t' => Some(' '),
             c if c.is_control() => None,
             '\u{00ad}'
+            | '\u{034f}'
             | '\u{0600}'..='\u{0605}'
             | '\u{061c}'
             | '\u{06dd}'
             | '\u{070f}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08e2}'
-            | '\u{180e}'
+            | '\u{115f}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180e}'
             | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
+            | '\u{2060}'..='\u{2065}'
             | '\u{2066}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
             | '\u{110bd}'
             | '\u{110cd}'
             | '\u{13430}'..='\u{1343f}'
@@ -659,7 +712,11 @@ fn state_from_key(s: &str) -> Option<TimerState> {
 pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
     let mut out = String::from(STORE_HEADER_V5);
     out.push('\n');
-    out.push_str(&format!("seen {}\n", now_ms / 1000));
+    // Preserve the missed-alarm watermark: writing only
+    // `now` let a clock-rollback save move it backwards
+    // and silently dropped last_seen_unix (proof 19).
+    let seen = (now_ms.div_euclid(1000)).max(store.last_seen_unix.clamp(0, MAX_UNIX_SECS));
+    out.push_str(&format!("seen {seen}\n"));
     let prefs = &store.prefs;
     out.push_str(&format!(
         "prefs hour12={} sort={} custom={} locale={} seconds={} selected={}\n",
@@ -708,7 +765,9 @@ pub fn serialize_store_full(store: &Store, now_ms: i64) -> String {
             t.remaining_ms(now_ms),
             t.ends_at_ms().unwrap_or(-1),
             t.cycles_total.clamp(1, 999),
-            t.cycles_done,
+            // Clamp done with total: 1000/1000 emitted
+            // `999 1000`, which the loader refuses (proof 19).
+            t.cycles_done.min(t.cycles_total.clamp(1, 999)),
             clean_label(&t.label)
         ));
     }
@@ -893,7 +952,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             // before the label; earlier lines go straight to it.
             let mut parts = rest.splitn(if version >= 5 { 8 } else { 6 }, ' ');
             let mut next = |what: &str| parts.next().ok_or_else(|| parse(what));
-            let id: u64 = next("timer id")?.parse().map_err(|_| parse("timer id"))?;
+            let id: u64 = canonical_u64(next("timer id")?).ok_or_else(|| parse("timer id"))?;
             // One id space across alarms and timers.
             if !valid_id(id)
                 || store.alarms.iter().any(|a| a.id == id)
@@ -901,14 +960,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             {
                 return Err(parse("timer id"));
             }
-            let duration: i64 = next("timer duration")?
-                .parse()
-                .map_err(|_| parse("timer duration"))?;
+            let duration: i64 =
+                canonical_i64(next("timer duration")?).ok_or_else(|| parse("timer duration"))?;
             let state = state_from_key(next("timer state")?).ok_or_else(|| parse("timer state"))?;
-            let remaining: i64 = next("timer remaining")?
-                .parse()
-                .map_err(|_| parse("timer remaining"))?;
-            let ends: i64 = next("timer end")?.parse().map_err(|_| parse("timer end"))?;
+            let remaining: i64 =
+                canonical_i64(next("timer remaining")?).ok_or_else(|| parse("timer remaining"))?;
+            let ends: i64 = canonical_i64(next("timer end")?).ok_or_else(|| parse("timer end"))?;
             if !(1..=MAX_TIMER_DURATION_MS).contains(&duration)
                 || !(0..=duration).contains(&remaining)
                 || !(-1..=MAX_UNIX_MS).contains(&ends)
@@ -936,14 +993,10 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             }
             // v5: cycles_total/cycles_done precede the label.
             let (cycles_total, cycles_done) = if version >= 5 {
-                let total: u32 = next("timer cycles")?
-                    .parse()
-                    .ok()
+                let total: u32 = canonical_u32(next("timer cycles")?)
                     .filter(|v| (1..=999).contains(v))
                     .ok_or_else(|| parse("timer cycles"))?;
-                let done: u32 = next("timer cycles done")?
-                    .parse()
-                    .ok()
+                let done: u32 = canonical_u32(next("timer cycles done")?)
                     .filter(|v| *v <= total)
                     .ok_or_else(|| parse("timer cycles done"))?;
                 // A live timer has cycles left; a finished one
@@ -965,15 +1018,16 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             } else {
                 (1, 0)
             };
-            let label = clean_label(parts.next().unwrap_or(""));
-            if label.chars().count() > MAX_LABEL_CHARS {
+            // Missing/format-only labels are refused, not
+            // fabricated as "Timer" (proof 19).
+            let raw_label = parts.next().ok_or_else(|| parse("timer label"))?;
+            if raw_label.chars().count() > MAX_LABEL_CHARS {
                 return Err(parse("timer label over cap"));
             }
-            let label = if label.is_empty() {
-                "Timer".to_string()
-            } else {
-                label
-            };
+            let label = clean_label(raw_label);
+            if label.is_empty() {
+                return Err(parse("timer label"));
+            }
             // Clamp the clock-skew allowance on load: a
             // running end beyond now+duration (accepted above
             // within a day) would restore remaining > duration,
@@ -1002,10 +1056,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 return Err(parse("duplicate seen record"));
             }
             seen_seen = true;
-            store.last_seen_unix = rest
-                .trim()
-                .parse()
-                .ok()
+            store.last_seen_unix = canonical_i64(rest.trim())
                 // A seen stamp in year 9999 silently
                 // suppresses missed-alarm detection and the
                 // next save erases the evidence; one day of
@@ -1047,11 +1098,11 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             let mut parts = rest.split_whitespace();
             let id: u64 = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_u64)
                 .ok_or_else(|| parse("snooze id"))?;
             let until: i64 = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_i64)
                 .filter(|v| {
                     // Model snooze caps at 7 days (+1 day
                     // clock skew, as elsewhere): a snooze to
@@ -1079,12 +1130,12 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             let mut parts = rest.split_whitespace();
             let accumulated: i64 = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_i64)
                 .filter(|v| (0..=MAX_STOPWATCH_MS).contains(v))
                 .ok_or_else(|| parse("stopwatch accumulated"))?;
             let started: i64 = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_i64)
                 .filter(|v| {
                     (-1..=MAX_UNIX_MS).contains(v) && *v <= now_ms.saturating_add(86_400_000)
                 })
@@ -1101,11 +1152,11 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
             let mut parts = rest.split_whitespace();
             let lap_ms: i64 = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_i64)
                 .ok_or_else(|| parse("lap time"))?;
             let total_ms: i64 = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(canonical_i64)
                 .ok_or_else(|| parse("lap total"))?;
             if parts.next().is_some() {
                 return Err(parse("lap record"));
@@ -1157,7 +1208,7 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                 return Err(parse("focus record"));
             }
             let num = |i: usize, what: &str| -> Result<i64, String> {
-                parts[i].parse().map_err(|_| parse(what))
+                canonical_i64(parts[i]).ok_or_else(|| parse(what))
             };
             let cycles = num(3, "cycles")?;
             let completed_in_set = num(5, "completed in set")?;
@@ -1209,7 +1260,6 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
                     // session completed today.
                     || focused_ms_today as i128 > completed_today as i128 * 240 * 60_000
                     || !(-100_000..=3_000_000).contains(&today_stamp)
-                    || (today_stamp == 0 && (completed_today != 0 || focused_ms_today != 0))
                 {
                     return Err(parse("focus daily totals"));
                 }
@@ -1343,7 +1393,14 @@ fn parse_prefs(rest: &str, version: u8) -> Option<ClockPrefs> {
     // anything else (missing/duplicate/unknown field, v5
     // fields in an older store, custom outside the writer's
     // 1..=1440 clamp, unknown locale code) is refused.
-    let (fields, selected) = rest.split_once("selected=")?;
+    // `selected=` must sit at a field boundary, exactly
+    // once: `seconds=1selected=Tokyo` glued the field to
+    // the previous value, and a second `selected=` was
+    // absorbed into the city name (proof 19).
+    let (fields, selected) = rest.split_once(" selected=")?;
+    if selected.contains(" selected=") || fields.contains("selected=") {
+        return None;
+    }
     let mut hour12 = None;
     let mut sort = None;
     let mut custom = None;
@@ -1355,12 +1412,7 @@ fn parse_prefs(rest: &str, version: u8) -> Option<ClockPrefs> {
             "hour12" if hour12.is_none() => hour12 = Some(parse_flag(value)?),
             "sort" if sort.is_none() => sort = Some(parse_flag(value)?),
             "custom" if custom.is_none() => {
-                custom = Some(
-                    value
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|v| (1..=24 * 60).contains(v))?,
-                )
+                custom = Some(canonical_i64(value).filter(|v| (1..=24 * 60).contains(v))?)
             }
             "locale" if version >= 5 && locale.is_none() => {
                 locale = Some(match value {
@@ -1406,15 +1458,28 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
     if !(0..=MAX_UNIX_SECS).contains(&(now_ms / 1000)) || now_ms < 0 {
         return Err("save instant out of range; refusing to save".into());
     }
+    // last_seen_unix is written (as a watermark), not
+    // dropped: an absurd value must refuse here instead
+    // of serialising a seen stamp the loader rejects or
+    // that suppresses missed alarms (proof 19).
+    if !(0..=MAX_UNIX_SECS).contains(&store.last_seen_unix)
+        || store.last_seen_unix > now_ms / 1000 + 86_400
+    {
+        return Err("last-seen stamp out of range; refusing to save".into());
+    }
     if !(1..=24 * 60).contains(&store.prefs.custom_minutes) {
         return Err("custom minutes out of range; refusing to save".into());
     }
     validate_alarms(&store.alarms)?;
     if store.alarms.iter().any(|a| {
         a.snooze_until_unix
-            .is_some_and(|u| u > now_ms / 1000 + 8 * 86_400)
+            .is_some_and(|u| u > now_ms / 1000 + 8 * 86_400 || !a.enabled)
     }) {
-        return Err("alarm snooze beyond the 7-day cap; refusing to save".into());
+        // Disabled+snoozed saved to primary+backup and
+        // the loader then refused both (proof 19).
+        return Err(
+            "alarm snooze beyond the 7-day cap or on a disabled alarm; refusing to save".into(),
+        );
     }
     if store.timers.len() > MAX_TIMERS {
         return Err(format!("too many timers to save (cap {MAX_TIMERS})"));
@@ -1475,11 +1540,10 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             || !(-100_000..=3_000_000).contains(&f.today_stamp)
             // Mirror the loader's lifetime/daily invariants:
             // focused time cannot exceed 240 min per
-            // completed session, and daily totals need a
-            // real day stamp.
+            // completed session. (Day stamp 0 is the real
+            // epoch day, not a sentinel: proof 19.)
             || f.focused_ms_total as i128 > f.completed_total as i128 * 240 * 60_000
             || f.focused_ms_today as i128 > f.completed_today as i128 * 240 * 60_000
-            || (f.today_stamp == 0 && (f.completed_today != 0 || f.focused_ms_today != 0))
         {
             return Err("focus session out of range; refusing to save".into());
         }
@@ -1493,6 +1557,13 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
         // the loader refuses (over the phase-type cap, or
         // below the phase length) must refuse here, before
         // primary and backup are both poisoned (proof 18).
+        // Idle credit must equal the phase length: the
+        // serialiser emits the 15th field whenever they
+        // differ, and the loader refuses it for Idle
+        // (proof 19).
+        if f.state == TimerState::Idle && f.phase_credit_ms() != f.phase_duration_ms() {
+            return Err("focus phase credit out of range; refusing to save".into());
+        }
         if matches!(f.state, TimerState::Running | TimerState::Paused)
             && f.phase_credit_ms() != f.phase_duration_ms()
         {
@@ -1557,6 +1628,9 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             return Err(format!(
                 "selected city over {MAX_CITY_CHARS} chars; refusing to save"
             ));
+        }
+        if city.contains(" selected=") {
+            return Err("selected city would not round-trip; refusing to save".into());
         }
     }
     if let Some(sw) = &store.stopwatch {

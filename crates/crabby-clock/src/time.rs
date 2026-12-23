@@ -392,6 +392,11 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
         return None;
     }
     let total = sign * (hh.parse::<i32>().ok()? * 60 + mm.parse::<i32>().ok()?);
+    // RFC 3339 `-00:00` means "offset unknown", not UTC
+    // (the leap parser already refuses it; proof 19).
+    if sign < 0 && total == 0 {
+        return None;
+    }
     if mm.parse::<i32>().ok()? > 59 || !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&total) {
         return None;
     }

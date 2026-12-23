@@ -82,20 +82,22 @@ mod tests {
     fn proof19_pause_focus_refuses_forged_config_and_counters() {
         // start_focus refuses this config; pause_focus
         // banked ~7 days (the phase_duration clamp) as fact.
+        // Forge after start (model start now refuses
+        // forged config itself, proof19 focus test).
         let mut api = control_api();
-        api.focus.focus_minutes = 10_000;
         api.focus.start(NOW * 1000);
+        api.focus.focus_minutes = 10_000;
         assert!(api.pause_focus(true, NOW + 60).is_err());
         assert_eq!(api.focus.state, TimerState::Running);
 
         let mut api = control_api();
-        api.focus.completed_in_set = 99;
         api.focus.start(NOW * 1000);
+        api.focus.completed_in_set = 99;
         assert!(api.pause_focus(true, NOW + 60).is_err());
 
         let mut api = control_api();
-        api.focus.focused_ms_total = -1;
         api.focus.start(NOW * 1000);
+        api.focus.focused_ms_total = -1;
         assert!(api.pause_focus(true, NOW + 60).is_err());
     }
 
@@ -607,7 +609,9 @@ mod tests {
         // Strict suffix components have shapes (region /
         // script / variant / charset / modifier), not any
         // alphanumeric run.
-        assert_eq!(crate::strings::Locale::parse_strict("fr-12345678"), None);
+        // 5-8 alnum is a real BCP47 variant shape, so
+        // fr-12345678 is well-formed; 9 digits is not.
+        assert_eq!(crate::strings::Locale::parse_strict("fr-123456789"), None);
         assert_eq!(crate::strings::Locale::parse_strict("en-XXXX-1"), None);
         assert!(crate::strings::Locale::parse_strict("fr-FR").is_some());
         assert!(crate::strings::Locale::parse_strict("es-419").is_some());

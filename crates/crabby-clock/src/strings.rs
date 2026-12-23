@@ -36,29 +36,61 @@ pub enum Locale {
     Pt,
 }
 
-/// Locale suffix grammar after the primary subtag: a
-/// sequence of separator + non-empty alphanumeric component
-/// (`-FR`, `_FR.UTF-8`, `@euro`). Empty components and
+/// Locale suffix grammar after the primary subtag:
+/// region (`-FR`, `-419`), script (`-Hans`), variant
+/// (`-valencia`, `-1901`), charset (`.UTF-8`) and
+/// modifier (`@euro`) components with their real shapes,
+/// not any alphanumeric run (`fr-12345678`, `en-XXXX-1`
+/// are malformed, proof 19). Empty components and
 /// trailing separators are malformed.
 fn valid_locale_suffix(rest: &str) -> bool {
-    if rest.is_empty() {
-        return true;
-    }
-    let mut chars = rest.chars().peekable();
-    while let Some(sep) = chars.next() {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = bytes[i] as char;
         if !matches!(sep, '-' | '_' | '.' | '@') {
             return false;
         }
-        let mut component_len = 0usize;
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_alphanumeric() {
-                chars.next();
-                component_len += 1;
-            } else {
-                break;
-            }
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
         }
-        if component_len == 0 {
+        let component = &rest[start..i];
+        if component.is_empty() {
+            return false;
+        }
+        let alpha = component.bytes().all(|b| b.is_ascii_alphabetic());
+        let digit = component.bytes().all(|b| b.is_ascii_digit());
+        let ok = match sep {
+            // Charset: UTF-8 / UTF8 / ISO8859-1 style; a
+            // trailing -<digits> belongs to the charset.
+            '.' => {
+                if i < bytes.len() && bytes[i] == b'-' {
+                    let tail_start = i + 1;
+                    let mut j = tail_start;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j == tail_start {
+                        return false;
+                    }
+                    i = j;
+                }
+                component.len() >= 2 && component.as_bytes()[0].is_ascii_alphabetic()
+            }
+            // Modifier: @euro and friends.
+            '@' => (2..=8).contains(&component.len()) && alpha,
+            // Region/script/variant.
+            _ => {
+                (component.len() == 2 && alpha)
+                    || (component.len() == 3 && digit)
+                    || (component.len() == 4 && alpha)
+                    || (component.len() == 4 && component.as_bytes()[0].is_ascii_digit())
+                    || (5..=8).contains(&component.len())
+            }
+        };
+        if !ok {
             return false;
         }
     }
@@ -227,10 +259,24 @@ impl Locale {
         // else LANG; LANGUAGE is ignored only when that
         // category is C/POSIX (an LC_MESSAGES=it_IT with
         // LANG=C still honours LANGUAGE).
+        // A malformed category value (e.g. LC_MESSAGES=C-)
+        // is no choice, not a shield that lets LANGUAGE
+        // win over LANG=C (proof 19). A well-formed but
+        // unsupported value (it_IT) still counts as the
+        // category, so LANGUAGE is honoured over LANG=C.
+        let well_formed = |v: &str| {
+            let v = v.trim();
+            let primary = v.split(['-', '_', '.', '@']).next().unwrap_or("");
+            (primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix"))
+                && valid_locale_suffix(&v[primary.len()..])
+                || (primary.len() == 2
+                    && primary.bytes().all(|b| b.is_ascii_alphabetic())
+                    && valid_locale_suffix(&v[primary.len()..]))
+        };
         let category = [lc_messages, lang]
             .into_iter()
             .flatten()
-            .find(|v| !v.trim().is_empty());
+            .find(|v| !v.trim().is_empty() && well_formed(v));
         let category_c = category.is_some_and(|v| {
             let primary = v.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
             (primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix"))
@@ -238,7 +284,9 @@ impl Locale {
         });
         if !category_c {
             if let Some(list) = language {
-                for entry in list.split(':') {
+                // Bounded: a hostile megabyte list is not
+                // walked entry by entry (proof 19).
+                for entry in list.split(':').take(64) {
                     // English is a supported entry and wins
                     // in order (en_US:fr_FR is English).
                     if let Some(locale) = Locale::env_locale(entry) {

@@ -71,7 +71,10 @@ impl Stopwatch {
             return None;
         }
         let total = self.elapsed_ms(now_ms);
-        if total == 0 {
+        if total <= 0 || total > crate::persist::MAX_STOPWATCH_MS {
+            // A lap past the persistable stopwatch cap
+            // would mint state every reader/store refuses
+            // (proof 19).
             return None;
         }
         let prev_total = self.laps.last().map(|l| l.total_ms).unwrap_or(0);
@@ -262,8 +265,14 @@ impl CountdownTimer {
     pub fn pause(&mut self, now_ms: i64) {
         // Running with no end is forged state: pausing it
         // banked remaining=0 and start+poll then fabricated
-        // a finished cycle (proof 18).
-        if self.state == TimerState::Running && self.ends_at_ms.is_some() {
+        // a finished cycle (proof 18). A backwards `now`
+        // (or a duration shrunk after start) banked
+        // remaining beyond the duration (proof 19).
+        if self.state == TimerState::Running
+            && self.ends_at_ms.is_some()
+            && self.duration_ms > 0
+            && self.remaining_ms(now_ms) <= self.duration_ms
+        {
             self.remaining_when_paused_ms = self.remaining_ms(now_ms);
             self.ends_at_ms = None;
             self.state = TimerState::Paused;
@@ -277,8 +286,9 @@ impl CountdownTimer {
     }
 
     /// Set total cycles (clamped 1..=999). Lowering it to or
-    /// below the cycles already done finishes the timer on
-    /// the next poll rather than rewinding history.
+    /// below the cycles already done leaves a live timer
+    /// with no cycles left, which `poll` refuses rather
+    /// than crediting a further cycle (proof 19).
     pub fn set_cycles_total(&mut self, cycles: u32) {
         self.cycles_total = cycles.clamp(1, 999);
     }
@@ -338,15 +348,24 @@ impl CountdownTimer {
     pub fn poll(&mut self, now_ms: i64) -> bool {
         // Running with no end instant is forged state (pub
         // state field), not a finished cycle (proof 16).
+        // Forging duration/cycles after start must not
+        // fabricate a finished cycle: a non-positive
+        // duration, zero total, or no cycles left is
+        // refused with no state change (proof 19). A
+        // merely huge cycles_total still burns through
+        // arithmetically below.
         if self.state != TimerState::Running
             || self.ends_at_ms.is_none()
+            || self.duration_ms <= 0
+            || self.cycles_total == 0
+            || self.cycles_done >= self.cycles_total
             || self.remaining_ms(now_ms) > 0
         {
             return false;
         }
         let end = self.ends_at_ms.unwrap_or(now_ms);
         let total = self.cycles_total.max(1);
-        if self.duration_ms <= 0 || self.cycles_done.saturating_add(1) >= total {
+        if self.cycles_done.saturating_add(1) >= total {
             self.cycles_done = self
                 .cycles_done
                 .saturating_add(1)
@@ -426,6 +445,17 @@ impl Alarm {
             snooze_until_unix: None,
         }
     }
+    /// A pending snooze beyond the creation cap (7 days
+    /// + 1 day skew, persistable instant) is forged
+    /// state: readers refuse it instead of suppressing
+    /// the schedule effectively forever (proof 19).
+    pub(crate) fn snooze_refused_at(&self, now_unix: i64) -> bool {
+        self.snooze_until_unix.is_some_and(|u| {
+            u > now_unix
+                && (u > crate::persist::MAX_UNIX_SECS || u > now_unix.saturating_add(8 * 86_400))
+        })
+    }
+
     pub fn repeats(&self) -> bool {
         self.days.iter().any(|d| *d)
     }
@@ -456,6 +486,7 @@ impl Alarm {
     pub fn next_trigger(&self, now_unix: i64, offset_min: i32) -> Option<i64> {
         if !self.enabled
             || !self.is_valid_time()
+            || self.snooze_refused_at(now_unix)
             || !(crate::time::MIN_OFFSET_MIN..=crate::time::MAX_OFFSET_MIN).contains(&offset_min)
         {
             return None;
@@ -493,6 +524,7 @@ impl Alarm {
     pub fn triggered_between(&self, from_unix: i64, to_unix: i64, offset_min: i32) -> bool {
         if !self.enabled
             || !self.is_valid_time()
+            || self.snooze_refused_at(from_unix)
             || to_unix <= from_unix
             || !(crate::time::MIN_OFFSET_MIN..=crate::time::MAX_OFFSET_MIN).contains(&offset_min)
         {
@@ -1402,10 +1434,18 @@ impl Stopwatch {
     /// progression must not project from invented time
     /// (the pace plan already requires this).
     pub(crate) fn laps_consistent(&self) -> bool {
+        // Cap first, O(1): over-cap forged laps read as
+        // fact through every reader, and scanning/sorting/
+        // materialising them was unbounded work before any
+        // refusal (proof 19).
+        if self.laps.len() > crate::persist::MAX_LAPS {
+            return false;
+        }
         let mut prev_total = 0i64;
         for (i, lap) in self.laps.iter().enumerate() {
             if lap.index != i + 1
                 || lap.lap_ms <= 0
+                || lap.total_ms > crate::persist::MAX_STOPWATCH_MS
                 || prev_total.checked_add(lap.lap_ms) != Some(lap.total_ms)
             {
                 return false;
@@ -1436,6 +1476,14 @@ impl CountdownTimer {
     /// Idle timers grow their duration; finished timers are
     /// left alone. Returns the new remaining ms.
     pub fn extend(&mut self, now_ms: i64, extra_ms: i64) -> i64 {
+        // Forged state stays unchanged: extending a
+        // running-with-no-end timer grew a duration poll
+        // could never fire, and extending a negative
+        // duration resurrected an invalid timer (proof 19).
+        if self.duration_ms <= 0 || (self.state == TimerState::Running && self.ends_at_ms.is_none())
+        {
+            return self.remaining_ms(now_ms);
+        }
         let extra = extra_ms.max(0);
         // An extend past the persistable duration cap would
         // report success while making the timer unsavable;
@@ -1595,7 +1643,7 @@ impl Alarm {
     /// first valid instant after it; an ambiguous fall-back
     /// time fires at its first occurrence.
     pub fn next_trigger_in_city(&self, now_unix: i64, city: &WorldCity) -> Option<i64> {
-        if !self.enabled || !self.is_valid_time() {
+        if !self.enabled || !self.is_valid_time() || self.snooze_refused_at(now_unix) {
             return None;
         }
         if let Some(snooze) = self.snooze_until_unix {
@@ -1834,6 +1882,25 @@ impl FocusSession {
         s
     }
 
+    /// Whether the public config/counter fields are inside
+    /// the ranges the constructor, `configure` and the
+    /// store all enforce. Forged fields are refused by
+    /// start/pause/poll/skip instead of clamp-crediting
+    /// invented time (proof 19).
+    pub(crate) fn config_and_counters_valid(&self) -> bool {
+        (1..=240).contains(&self.focus_minutes)
+            && (1..=120).contains(&self.short_break_minutes)
+            && (1..=180).contains(&self.long_break_minutes)
+            && (1..=12).contains(&self.cycles_before_long)
+            && self.completed_in_set < self.cycles_before_long
+            && self.completed_today <= self.completed_total
+            && (0..=crate::persist::MAX_FOCUSED_MS).contains(&self.focused_ms_total)
+            && (0..=self.focused_ms_total).contains(&self.focused_ms_today)
+            && self.focused_ms_total as i128 <= self.completed_total as i128 * 240 * 60_000
+            && self.focused_ms_today as i128 <= self.completed_today as i128 * 240 * 60_000
+            && (-100_000..=3_000_000).contains(&self.today_stamp)
+    }
+
     pub fn phase_duration_ms(&self) -> i64 {
         let mins = match self.phase {
             FocusPhase::Focus => self.focus_minutes,
@@ -1867,8 +1934,15 @@ impl FocusSession {
 
     pub fn start(&mut self, now_ms: i64) {
         // Starting a running phase is a no-op, not a silent
-        // restart of the phase.
-        if self.state == TimerState::Running {
+        // restart of the phase. Forged config/counters
+        // refuse instead of clamp-crediting 7 days on
+        // completion (proof 19); a Paused remaining beyond
+        // the phase is likewise impossible state.
+        if self.state == TimerState::Running
+            || !self.config_and_counters_valid()
+            || (self.state == TimerState::Paused
+                && !(0..=self.phase_duration_ms()).contains(&self.remaining_when_paused_ms))
+        {
             return;
         }
         let remaining = match self.state {
@@ -1885,8 +1959,13 @@ impl FocusSession {
     pub fn pause(&mut self, now_ms: i64) {
         // Running with no end is forged: pausing banked
         // remaining=0 and completion then credited the
-        // full phase (proof 18).
-        if self.state == TimerState::Running && self.ends_at_ms.is_some() {
+        // full phase (proof 18). A backwards `now` banked
+        // remaining beyond the phase (proof 19).
+        if self.state == TimerState::Running
+            && self.ends_at_ms.is_some()
+            && self.config_and_counters_valid()
+            && self.remaining_ms(now_ms) <= self.phase_duration_ms()
+        {
             self.remaining_when_paused_ms = self.remaining_ms(now_ms);
             self.ends_at_ms = None;
             self.state = TimerState::Paused;
@@ -1905,6 +1984,7 @@ impl FocusSession {
     pub fn poll_on_day(&mut self, now_ms: i64, local_day: i64) -> Option<FocusPhase> {
         if self.state == TimerState::Running
             && self.ends_at_ms.is_some()
+            && self.config_and_counters_valid()
             && self.remaining_ms(now_ms) <= 0
         {
             let finished = self.phase;
@@ -1929,12 +2009,18 @@ impl FocusSession {
     /// Skip the current phase without counting it as focused time
     /// (a skipped focus still advances the set, like most timers).
     pub fn skip(&mut self) {
+        if !self.config_and_counters_valid() {
+            return;
+        }
         let current = self.phase;
         let day = self.today_stamp;
         self.advance(current, false, day);
     }
 
     pub fn skip_on_day(&mut self, local_day: i64) {
+        if !self.config_and_counters_valid() {
+            return;
+        }
         let current = self.phase;
         self.advance(current, false, local_day);
     }
@@ -2359,6 +2445,8 @@ impl CountdownTimer {
     pub fn total_remaining_ms(&self, now_ms: i64) -> i64 {
         if self.state == TimerState::Finished
             || self.duration_ms <= 0
+            || self.cycles_total == 0
+            || self.cycles_done >= self.cycles_total
             || (self.state == TimerState::Running && self.ends_at_ms.is_none())
         {
             // Forged running-with-no-end never finishes;
@@ -2368,10 +2456,19 @@ impl CountdownTimer {
         }
         let cycles_after = self
             .cycles_total
-            .max(1)
             .saturating_sub(self.cycles_done.saturating_add(1));
+        if self.state == TimerState::Running {
+            // Anchor at the cycle end, not `now`: an
+            // overdue unpolled repeating timer projected
+            // its finish from now, inventing time poll
+            // would never run (proof 19).
+            let finish = self.ends_at_ms.unwrap_or(now_ms) as i128
+                + self.duration_ms as i128 * cycles_after as i128;
+            return (finish - now_ms as i128).clamp(0, i64::MAX as i128) as i64;
+        }
         self.remaining_ms(now_ms)
-            .saturating_add(self.duration_ms.max(0).saturating_mul(cycles_after as i64))
+            .max(0)
+            .saturating_add(self.duration_ms.saturating_mul(cycles_after as i64))
     }
 
     /// When the final cycle finishes (Unix ms), assuming the
@@ -2382,9 +2479,22 @@ impl CountdownTimer {
     pub fn projected_finish_ms(&self, now_ms: i64) -> Option<i64> {
         if self.state == TimerState::Finished
             || self.duration_ms <= 0
+            || self.cycles_total == 0
+            || self.cycles_done >= self.cycles_total
             || (self.state == TimerState::Running && self.ends_at_ms.is_none())
         {
             return None;
+        }
+        if self.state == TimerState::Running {
+            // Exact even when overdue: the final cycle
+            // ends at end + duration * cycles-after, in
+            // the past if poll is late (proof 19).
+            let cycles_after = self
+                .cycles_total
+                .saturating_sub(self.cycles_done.saturating_add(1));
+            let finish = self.ends_at_ms.unwrap_or(now_ms) as i128
+                + self.duration_ms as i128 * cycles_after as i128;
+            return Some(finish.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
         }
         Some(now_ms.saturating_add(self.total_remaining_ms(now_ms)))
     }
@@ -3393,21 +3503,23 @@ impl SnoozePolicy {
     /// granted, or `None` (alarm untouched) when exhausted.
     pub fn apply(&self, alarm: &mut Alarm, now_unix: i64, snoozes_so_far: u32) -> Option<i64> {
         let minutes = self.next_minutes(snoozes_so_far)?;
+        // A grant landing exactly on the existing snooze
+        // is still a grant: refusal is decided by the
+        // resulting instant, not by inequality with the
+        // previous value (proof 19).
+        let expected = now_unix
+            .checked_add(minutes * 60)
+            .filter(|until| (1..=crate::persist::MAX_UNIX_SECS).contains(until))?;
+        if !alarm.enabled || !alarm.is_valid_time() {
+            return None;
+        }
         let before = alarm.snooze_until_unix;
         alarm.snooze(now_unix, minutes);
-        // Refused (disabled/invalid) or unpersistable
-        // snooze instant: report no grant, untouched.
-        match alarm.snooze_until_unix {
-            Some(until)
-                if Some(until) != before
-                    && (1..=crate::persist::MAX_UNIX_SECS).contains(&until) =>
-            {
-                Some(minutes)
-            }
-            _ => {
-                alarm.snooze_until_unix = before;
-                None
-            }
+        if alarm.snooze_until_unix == Some(expected) {
+            Some(minutes)
+        } else {
+            alarm.snooze_until_unix = before;
+            None
         }
     }
 }
