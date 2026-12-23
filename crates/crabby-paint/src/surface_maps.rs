@@ -54,14 +54,6 @@ pub enum HeightSource {
     Value,
 }
 
-fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 fn canvas_ok(canvas: &Canvas) -> bool {
     is_consistent_canvas(canvas) && canvas.width as u64 * canvas.height as u64 <= MAX_SURFACE_PIXELS
 }
@@ -96,9 +88,12 @@ pub fn height_field(
             .iter()
             .map(|&px| {
                 let mut h = height_of(px, source).clamp(0.0, 1.0);
-                if invert {
+                if invert && px >> 24 != 0 {
                     h = 1.0 - h;
                 }
+                // Transparent pixels stay height 0 even
+                // inverted: invisible pixels are not the
+                // tallest surface (proof19).
                 h.powf(gamma)
             })
             .collect(),
@@ -319,7 +314,9 @@ impl Default for LightSpec {
 
 impl LightSpec {
     fn valid(&self) -> bool {
-        (-12.57..=12.57).contains(&self.azimuth)
+        // Azimuth is periodic: any finite value is the
+        // same light as its wrapped equivalent.
+        self.azimuth.is_finite()
             && (0.0..=std::f32::consts::FRAC_PI_2).contains(&self.elevation)
             && (0.0..=4.0).contains(&self.intensity)
             && (0.0..=1.0).contains(&self.ambient)
@@ -328,13 +325,25 @@ impl LightSpec {
     }
 
     /// Unit vector toward the light (x right, y up-screen,
-    /// z out of the surface).
+    /// z out of the surface). Azimuth wraps modulo a turn
+    /// (computed in f64 so large finite azimuths keep
+    /// their direction); a non-finite azimuth or an
+    /// elevation outside `0..=pi/2` is the zero vector,
+    /// never a default light.
     pub fn direction(&self) -> (f32, f32, f32) {
-        let azimuth = sane(self.azimuth, -12.57, 12.57, 0.0);
-        let elevation = sane(self.elevation, 0.0, std::f32::consts::FRAC_PI_2, 0.78);
+        if !self.azimuth.is_finite()
+            || !(0.0..=std::f32::consts::FRAC_PI_2).contains(&self.elevation)
+        {
+            return (0.0, 0.0, 0.0);
+        }
+        let azimuth = (self.azimuth as f64).rem_euclid(std::f64::consts::TAU);
         let (sin_a, cos_a) = azimuth.sin_cos();
-        let (sin_e, cos_e) = elevation.sin_cos();
-        (cos_e * cos_a, cos_e * sin_a, sin_e)
+        let (sin_e, cos_e) = self.elevation.sin_cos();
+        (
+            (cos_e as f64 * cos_a) as f32,
+            (cos_e as f64 * sin_a) as f32,
+            sin_e,
+        )
     }
 }
 
@@ -645,7 +654,8 @@ mod tests {
         let alpha = height_field(&canvas, HeightSource::Alpha, false, 1.0).unwrap();
         assert_eq!(alpha, vec![1.0, 0.0]);
         let inverted = height_field(&canvas, HeightSource::Alpha, true, 1.0).unwrap();
-        assert_eq!(inverted, vec![0.0, 1.0]);
+        // Transparent stays 0 even inverted (proof19).
+        assert_eq!(inverted, vec![0.0, 0.0]);
         let gamma = height_field(&canvas, HeightSource::Luma, false, 2.0).unwrap();
         assert!(gamma[0] < luma[0]);
     }
@@ -729,7 +739,7 @@ mod tests {
 
     #[test]
     fn light_direction_is_unit() {
-        for azimuth in [0.0, 1.0, -2.0, f32::NAN] {
+        for azimuth in [0.0, 1.0, -2.0, 100.0] {
             let light = LightSpec {
                 azimuth,
                 elevation: 0.9,
@@ -740,5 +750,12 @@ mod tests {
             assert!((len - 1.0).abs() < 1e-5);
             assert!(d.2 > 0.0);
         }
+        // Non-finite azimuth is the zero vector (proof19).
+        let light = LightSpec {
+            azimuth: f32::NAN,
+            elevation: 0.9,
+            ..LightSpec::default()
+        };
+        assert_eq!(light.direction(), (0.0, 0.0, 0.0));
     }
 }

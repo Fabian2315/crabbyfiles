@@ -355,7 +355,8 @@ pub enum BandKind {
 }
 
 /// Butterworth band-filter parameters. Cutoffs are in units
-/// of Nyquist (0.5 cycles/pixel = 1.0), sanitised.
+/// of Nyquist (0.5 cycles/pixel = 1.0). Out-of-range specs
+/// refuse (never sanitised into a different filter).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BandSpec {
     pub kind: BandKind,
@@ -390,23 +391,30 @@ impl BandSpec {
         }
     }
 
-    fn sanitised(&self) -> Self {
-        let low = sane(self.low_cutoff, 0.001, 2.0, 0.1);
-        let high = sane(self.high_cutoff, 0.001, 2.0, 0.5).max(low);
-        Self {
-            kind: self.kind,
-            low_cutoff: low,
-            high_cutoff: high,
-            order: self.order.clamp(1, 8),
-            keep_dc: self.keep_dc,
+    fn valid(&self) -> bool {
+        if !(1..=8).contains(&self.order)
+            || !(0.0..=2.0).contains(&self.low_cutoff)
+            || !(0.0..=2.0).contains(&self.high_cutoff)
+        {
+            return false;
+        }
+        match self.kind {
+            BandKind::LowPass => self.high_cutoff >= 0.001,
+            BandKind::HighPass => self.low_cutoff >= 0.001,
+            BandKind::BandPass | BandKind::BandStop => {
+                self.low_cutoff >= 0.001 && self.low_cutoff < self.high_cutoff
+            }
         }
     }
 
     /// Transfer value `0..1` at normalised radius `r`
-    /// (1.0 = Nyquist along an axis).
+    /// (1.0 = Nyquist along an axis). An invalid spec or
+    /// radius transfers nothing (0), never the DC value.
     pub fn transfer(&self, r: f32) -> f32 {
-        let spec = self.sanitised();
-        let r = sane(r, 0.0, 4.0, 0.0);
+        if !self.valid() || !r.is_finite() || r < 0.0 {
+            return 0.0;
+        }
+        let spec = self;
         let butter_low = |cutoff: f32| -> f32 {
             if r <= 1e-9 {
                 return 1.0;
@@ -429,8 +437,10 @@ impl BandSpec {
 }
 
 fn filter_field(field: &[f32], width: u32, height: u32, spec: &BandSpec) -> Option<Vec<f32>> {
+    if !spec.valid() {
+        return None;
+    }
     let mut spectrum = spectrum_of_field(field, width, height)?;
-    let spec = spec.sanitised();
     for y in 0..spectrum.height {
         let fy = Spectrum::bin_frequency(y, spectrum.height);
         for x in 0..spectrum.width {
@@ -453,7 +463,7 @@ fn filter_field(field: &[f32], width: u32, height: u32, spec: &BandSpec) -> Opti
 /// centres on black, so detail extraction usually sets
 /// `keep_dc` or adds the result over a mid-grey.
 pub fn frequency_filter(canvas: &Canvas, spec: &BandSpec) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
     let mut channels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];

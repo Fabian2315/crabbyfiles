@@ -147,16 +147,6 @@ fn finite(v: f32) -> bool {
     v.is_finite()
 }
 
-/// Sanitise a parameter: non-finite becomes `fallback`, then
-/// clamp into `lo..=hi` (assumes `lo <= hi`, both finite).
-fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 fn rgb(px: u32) -> [f32; 3] {
     // Fully transparent pixels are canonical transparent
     // black: stored RGB is invisible and must not drive
@@ -768,7 +758,10 @@ pub fn wavelet_denoise(
     threshold_scale: f32,
 ) -> Option<Canvas> {
     let (_, _, n) = checked(canvas, MAX_LEAP14_PIXELS)?;
-    let scale = sane(threshold_scale, 0.0, 16.0, 1.0) as f64;
+    if !(0.0..=16.0).contains(&threshold_scale) {
+        return None;
+    }
+    let scale = threshold_scale as f64;
     let mut channels: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for ch in 0..3 {
         let field: Vec<f64> = canvas.pixels.iter().map(|&p| rgb(p)[ch] as f64).collect();
@@ -828,11 +821,21 @@ pub fn wavelet_compress_plan(
     keep_fraction: f32,
 ) -> Option<WaveletCompressPlan> {
     checked(canvas, MAX_LEAP14_PIXELS)?;
-    let keep_fraction = sane(keep_fraction, 0.0, 1.0, 0.1) as f64;
+    if !(keep_fraction > 0.0 && keep_fraction <= 1.0) {
+        return None;
+    }
+    let keep_fraction = keep_fraction as f64;
     let field: Vec<f64> = canvas.pixels.iter().map(|&p| luma(p) as f64).collect();
     let mut decomp = dwt_2d(&field, canvas.width, canvas.height, kind, levels)?;
     let total = decomp.coeffs.len();
-    let keep = ((total as f64 * keep_fraction).ceil() as usize).clamp(1, total);
+    // Approximation coefficients are always kept, so the
+    // kept set is at least the approx block even when the
+    // fraction asks for fewer (the plan reports the true
+    // kept count).
+    let (aw0, ah0) = decomp.approx_size();
+    let keep = ((total as f64 * keep_fraction).ceil() as usize)
+        .max(aw0 * ah0)
+        .min(total);
     // Rank by magnitude; approximation coefficients are forced
     // into the kept set by ranking them first.
     let (aw, ah) = decomp.approx_size();
@@ -1119,7 +1122,9 @@ pub struct DctReport {
 /// Returns the reconstructed canvas and the report.
 pub fn dct_round_trip(canvas: &Canvas, quality: u32) -> Option<(Canvas, DctReport)> {
     let (w, h, n) = checked(canvas, MAX_LEAP14_PIXELS)?;
-    let quality = quality.clamp(1, 100);
+    if !(1..=100).contains(&quality) {
+        return None;
+    }
     let luma_table = scaled_quant_table(&JPEG_LUMA_QUANT, quality);
     let chroma_table = scaled_quant_table(&JPEG_CHROMA_QUANT, quality);
     // Split into Y, Cb, Cr in 0..=255 units.
@@ -2112,13 +2117,13 @@ fn neighbours4(x: usize, y: usize, w: usize, h: usize) -> Vec<(usize, usize)> {
 /// returned untouched; alpha of hole pixels is preserved.
 pub fn telea_inpaint(canvas: &Canvas, hole: &[bool], radius: u32) -> Option<Canvas> {
     let (w, h, n) = checked(canvas, MAX_LEAP14_PIXELS)?;
-    if hole.len() != n {
+    if hole.len() != n || !(1..=MAX_TELEA_RADIUS).contains(&radius) {
         return None;
     }
     if hole.iter().all(|&v| !v) {
         return Some(canvas.clone());
     }
-    let radius = radius.clamp(1, MAX_TELEA_RADIUS) as i32;
+    let radius = radius as i32;
     // Charge hole pixels x window area (proof round 8):
     // only the canvas pixel cap applied, so a 2048x2048
     // all-hole canvas at radius 32 scanned ~1.8e10
@@ -2280,16 +2285,18 @@ fn image_gradient(
 /// `iterations` is capped; work is also capped by pixels.
 pub fn navier_stokes_inpaint(canvas: &Canvas, hole: &[bool], iterations: u32) -> Option<Canvas> {
     let (w, h, n) = checked(canvas, MAX_LEAP14_PIXELS)?;
-    if hole.len() != n {
+    if hole.len() != n || iterations == 0 || iterations > MAX_NS_ITERATIONS {
         return None;
     }
     if hole.iter().all(|&v| !v) {
         return Some(canvas.clone());
     }
-    let iterations = iterations.min(MAX_NS_ITERATIONS);
-    // Work cap: iterations * hole pixels bounded.
+    // Work cap: iterations * hole pixels bounded; refuse
+    // rather than silently running fewer iterations.
     let hole_count = hole.iter().filter(|&&v| v).count().max(1);
-    let iterations = iterations.min((268_435_456usize / hole_count).max(1) as u32);
+    if (iterations as u64).saturating_mul(hole_count as u64) > 268_435_456 {
+        return None;
+    }
     let seed = telea_inpaint(canvas, hole, 3)?;
     let mut img: Vec<[f64; 3]> = seed
         .pixels
@@ -2830,9 +2837,9 @@ pub struct RansacHomography {
 /// Seeded RANSAC homography: sample minimal 4-point sets,
 /// score by inlier count at `threshold_px`, refit on the
 /// best inlier set. Deterministic for a given seed.
-/// `iterations` is clamped to [`MAX_RANSAC_ITERATIONS`] and
-/// further clamped so `iterations * pairs.len()` stays
-/// within [`MAX_RANSAC_WORK`] pair evaluations.
+/// `iterations` must be at most [`MAX_RANSAC_ITERATIONS`]
+/// with `iterations * pairs.len()` within
+/// [`MAX_RANSAC_WORK`] pair evaluations, else refused.
 pub fn ransac_homography(
     pairs: &[((f64, f64), (f64, f64))],
     threshold_px: f64,
@@ -2857,10 +2864,13 @@ pub fn ransac_homography(
     // Combined work cap: every hypothesis is scored over
     // all pairs, so bound the product, not just each factor
     // (100k iterations x 65,536 pairs would otherwise be
-    // ~6.5B evaluations). Clamp iterations down to fit, as
-    // Navier–Stokes inpainting does.
-    let work_budget = (MAX_RANSAC_WORK / pairs.len() as u64).clamp(1, MAX_RANSAC_ITERATIONS as u64);
-    let iterations = (iterations as u64).clamp(1, work_budget) as u32;
+    // ~6.5B evaluations). Refuse rather than silently
+    // evaluating fewer hypotheses than requested.
+    if iterations > MAX_RANSAC_ITERATIONS
+        || (iterations as u64).saturating_mul(pairs.len() as u64) > MAX_RANSAC_WORK
+    {
+        return None;
+    }
     let mut rng = Rng::new(seed);
     let mut best: Option<(HomographyMatrix, Vec<usize>)> = None;
     let mut evaluated = 0u32;
@@ -4320,14 +4330,13 @@ mod tests {
     }
 
     #[test]
-    fn ransac_work_cap_clamps_iterations() {
+    fn ransac_work_cap_refuses_iterations() {
         // Combined cap: iterations * pairs must stay within
         // MAX_RANSAC_WORK even when both factors are asked
         // for at their individual maxima. 4096 pairs at
         // MAX_RANSAC_ITERATIONS would be ~410M evaluations;
-        // the budget clamps it to MAX_RANSAC_WORK / 4096
-        // hypotheses. Outliers keep it from breaking early
-        // on an all-inlier hypothesis.
+        // the request refuses instead of silently evaluating
+        // fewer hypotheses (proof19).
         let h = HomographyMatrix::translation(5.0, 3.0);
         let mut pairs = Vec::new();
         for i in 0..3072 {
@@ -4339,8 +4348,9 @@ mod tests {
             pairs.push(((x, y), (x + 500.0, y - 500.0)));
         }
         assert_eq!(pairs.len(), 4096);
-        let result = ransac_homography(&pairs, 1.5, MAX_RANSAC_ITERATIONS, 9).unwrap();
+        assert!(ransac_homography(&pairs, 1.5, MAX_RANSAC_ITERATIONS, 9).is_none());
         let budget = (MAX_RANSAC_WORK / pairs.len() as u64) as u32;
+        let result = ransac_homography(&pairs, 1.5, budget, 9).unwrap();
         assert!(
             result.iterations <= budget,
             "evaluated {} > budget {budget}",

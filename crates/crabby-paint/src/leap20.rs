@@ -1539,9 +1539,23 @@ impl SdfShape {
             SdfShape::Capsule { a, b, radius } => {
                 let pa = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
                 let ba = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-                let denom = ba[0] * ba[0] + ba[1] * ba[1] + ba[2] * ba[2];
-                let t = if denom > 0.0 {
-                    ((pa[0] * ba[0] + pa[1] * ba[1] + pa[2] * ba[2]) / denom).clamp(0.0, 1.0)
+                // Project via the unit segment direction with
+                // pa pre-scaled by its largest component: the
+                // raw pa.ba overflowed to inf - inf = NaN for
+                // mixed-sign huge queries, refusing a
+                // representable distance (proof19).
+                let seg_len = ba[0].hypot(ba[1]).hypot(ba[2]);
+                let t = if seg_len > 0.0 {
+                    let scale = pa[0].abs().max(pa[1].abs()).max(pa[2].abs());
+                    if scale == 0.0 {
+                        0.0
+                    } else {
+                        let proj = (pa[0] / scale * (ba[0] / seg_len)
+                            + pa[1] / scale * (ba[1] / seg_len)
+                            + pa[2] / scale * (ba[2] / seg_len))
+                            * scale;
+                        (proj / seg_len).clamp(0.0, 1.0)
+                    }
                 } else {
                     0.0
                 };

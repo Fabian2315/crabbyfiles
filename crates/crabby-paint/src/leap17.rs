@@ -378,15 +378,13 @@ impl Default for KeypointSpec {
 }
 
 impl KeypointSpec {
-    fn sanitised(self) -> Self {
-        Self {
-            octaves: self.octaves.clamp(1, MAX_KEYPOINT_OCTAVES),
-            scales_per_octave: self.scales_per_octave.clamp(1, MAX_SCALES_PER_OCTAVE),
-            base_sigma: sane(self.base_sigma, 0.8, 4.0, 1.6),
-            contrast_threshold: sane(self.contrast_threshold, 0.0, 0.5, 0.03),
-            edge_ratio: sane(self.edge_ratio, 1.0, 50.0, 10.0),
-            max_keypoints: self.max_keypoints.clamp(1, MAX_KEYPOINTS),
-        }
+    fn valid(self) -> bool {
+        (1..=MAX_KEYPOINT_OCTAVES).contains(&self.octaves)
+            && (1..=MAX_SCALES_PER_OCTAVE).contains(&self.scales_per_octave)
+            && (0.8..=4.0).contains(&self.base_sigma)
+            && (0.0..=0.5).contains(&self.contrast_threshold)
+            && (1.0..=50.0).contains(&self.edge_ratio)
+            && (1..=MAX_KEYPOINTS).contains(&self.max_keypoints)
     }
 }
 
@@ -502,10 +500,9 @@ fn dominant_orientations(
 /// orientation assignment. Strongest (largest |response|)
 /// first, deterministic tie-breaking.
 pub fn detect_keypoints(canvas: &Canvas, spec: KeypointSpec) -> Option<Vec<Keypoint>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     if width < 8 || height < 8 {
         return Some(Vec::new());
@@ -897,7 +894,9 @@ pub fn match_descriptors(
     if !query.iter().all(descriptor_ok) || !train.iter().all(descriptor_ok) {
         return None;
     }
-    let ratio = sane(ratio, 0.5, 0.99, 0.75);
+    if !(0.5..=0.99).contains(&ratio) {
+        return None;
+    }
     if query.is_empty() || train.len() < 2 {
         return Some(Vec::new());
     }
@@ -1124,7 +1123,9 @@ pub fn ransac_affine(
     if pairs.len() < 3 || pairs.len() > MAX_AFFINE_POINTS {
         return None;
     }
-    let iterations = iterations.clamp(1, MAX_RANSAC_ITERATIONS_17);
+    if iterations == 0 || iterations > MAX_RANSAC_ITERATIONS_17 {
+        return None;
+    }
     if !work_ok(&[iterations as usize, pairs.len()]) {
         return None;
     }
@@ -1134,7 +1135,10 @@ pub fn ransac_affine(
     {
         return None;
     }
-    let threshold = sane(threshold, 0.01, 1.0e4, 3.0) as f64;
+    if !(0.01..=1.0e4).contains(&threshold) {
+        return None;
+    }
+    let threshold = threshold as f64;
     let error = |m: &AffineModel, pair: &((f32, f32), (f32, f32))| -> f64 {
         let (x, y) = pair.0;
         let (u, v) = pair.1;
@@ -1299,13 +1303,10 @@ impl Default for HogSpec {
 }
 
 impl HogSpec {
-    fn sanitised(self) -> Self {
-        Self {
-            cell_size: self.cell_size.clamp(2, MAX_HOG_CELL),
-            block_cells: self.block_cells.clamp(1, 4),
-            bins: self.bins.clamp(4, 18),
-            signed: self.signed,
-        }
+    fn valid(self) -> bool {
+        (2..=MAX_HOG_CELL).contains(&self.cell_size)
+            && (1..=4).contains(&self.block_cells)
+            && (4..=18).contains(&self.bins)
     }
     /// Descriptor length for a canvas, checked; `None` when the
     /// canvas holds no whole block or the product caps trip.
@@ -1394,10 +1395,9 @@ fn hog_ok(h: &HogDescriptor) -> bool {
 /// magnitude-weighted with linear interpolation between the
 /// two nearest orientation bins.
 pub fn hog_cell_histograms(canvas: &Canvas, spec: HogSpec) -> Option<Vec<f32>> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     spec.descriptor_dim(width, height)?;
     let cells_x = width / spec.cell_size;
@@ -1444,10 +1444,9 @@ pub fn hog_cell_histograms(canvas: &Canvas, spec: HogSpec) -> Option<Vec<f32>> {
 /// Full HOG descriptor: overlapping blocks of cells, each
 /// block L2-Hys normalised (normalise, clip 0.2, renormalise).
 pub fn hog_descriptor(canvas: &Canvas, spec: HogSpec) -> Option<HogDescriptor> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     let dim = spec.descriptor_dim(width, height)?;
     let cells = hog_cell_histograms(canvas, spec)?;
@@ -1540,10 +1539,9 @@ pub fn hog_distance(a: &HogDescriptor, b: &HogDescriptor) -> Option<f64> {
 /// its strongest orientation bin, length scaled by relative
 /// strength, white on black at canvas size.
 pub fn render_hog(canvas: &Canvas, spec: HogSpec) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || !spec.valid() {
         return None;
     }
-    let spec = spec.sanitised();
     let (width, height) = dims(canvas);
     spec.descriptor_dim(width, height)?;
     let cells = hog_cell_histograms(canvas, spec)?;
@@ -1846,10 +1844,10 @@ pub fn rect_std(ii: &IntegralImage, x: usize, y: usize, w: usize, h: usize) -> O
 /// blurred independently through three integral tables
 /// (product-capped: pixels x channels).
 pub fn box_blur_integral(canvas: &Canvas, radius: u32) -> Option<Canvas> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || radius > MAX_LOCAL_RADIUS {
         return None;
     }
-    let radius = radius.min(MAX_LOCAL_RADIUS) as usize;
+    let radius = radius as usize;
     let (width, height) = dims(canvas);
     if !work_ok(&[width * height, 3]) {
         return None;
@@ -1913,10 +1911,10 @@ fn local_stats_ok(stats: &LocalStats) -> bool {
 
 /// Local mean/std fields for a canvas at the given radius.
 pub fn local_stats(canvas: &Canvas, radius: u32) -> Option<LocalStats> {
-    if !canvas_ok(canvas) {
+    if !canvas_ok(canvas) || radius > MAX_LOCAL_RADIUS {
         return None;
     }
-    let radius = radius.min(MAX_LOCAL_RADIUS) as usize;
+    let radius = radius as usize;
     let (width, height) = dims(canvas);
     let ii = integral_image(canvas)?;
     let mut mean = vec![0.0f32; width * height];
@@ -1961,7 +1959,9 @@ pub fn local_contrast_normalize(canvas: &Canvas, radius: u32, eps: f32) -> Optio
     if !canvas_ok(canvas) {
         return None;
     }
-    let eps = sane(eps, 1.0e-4, 1.0, 0.05);
+    if !(1.0e-4..=1.0).contains(&eps) {
+        return None;
+    }
     let (width, height) = dims(canvas);
     let stats = local_stats(canvas, radius)?;
     let pixels: Vec<u32> = canvas
@@ -2494,7 +2494,9 @@ pub fn canvas_moments(canvas: &Canvas, level: f32) -> Option<Moments> {
     if !canvas_ok(canvas) {
         return None;
     }
-    let level = sane(level, 0.0, 1.0, 0.5);
+    if !(0.0..=1.0).contains(&level) {
+        return None;
+    }
     let (width, height) = dims(canvas);
     let field: Vec<f32> = canvas
         .pixels
@@ -2948,9 +2950,13 @@ pub fn saliency_peaks(
     if !field_ok(field, width, height, 0.0, 1.0) {
         return None;
     }
-    let max_peaks = max_peaks.clamp(1, MAX_SALIENCY_PEAKS);
-    let min_distance = sane(min_distance, 0.0, 4096.0, 8.0);
-    let threshold = sane(threshold, 0.0, 1.0, 0.5);
+    if max_peaks == 0
+        || max_peaks > MAX_SALIENCY_PEAKS
+        || !(0.0..=4096.0).contains(&min_distance)
+        || !(0.0..=1.0).contains(&threshold)
+    {
+        return None;
+    }
     // Product cap: candidates x accepted peaks in suppression.
     if !work_ok(&[field.len(), max_peaks]) {
         return None;
@@ -3029,7 +3035,10 @@ pub fn saliency_crop(
     if !field_ok(field, width, height, 0.0, 1.0) {
         return None;
     }
-    let fraction = sane(area_fraction, 0.01, 1.0, 0.5);
+    if !(0.01..=1.0).contains(&area_fraction) {
+        return None;
+    }
+    let fraction = area_fraction;
     let scale = fraction.sqrt();
     let window_width = ((width as f32 * scale).round() as usize).clamp(1, width);
     let window_height = ((height as f32 * scale).round() as usize).clamp(1, height);
@@ -3213,7 +3222,7 @@ mod tests {
     }
 
     #[test]
-    fn keypoint_spec_hostile_values_are_sanitised() {
+    fn keypoint_spec_hostile_values_are_refused() {
         let canvas = disc(64, 32.0, 32.0, 10.0, 0xffff_ffff, 0xff00_0000);
         let spec = KeypointSpec {
             octaves: usize::MAX,
@@ -3223,8 +3232,7 @@ mod tests {
             edge_ratio: -5.0,
             max_keypoints: usize::MAX,
         };
-        let keypoints = detect_keypoints(&canvas, spec).unwrap();
-        assert!(keypoints.len() <= MAX_KEYPOINTS);
+        assert!(detect_keypoints(&canvas, spec).is_none());
     }
 
     #[test]
@@ -3626,7 +3634,8 @@ mod tests {
                 gradient.pixels[y * 64 + x] = 0xff00_0000 | (v << 16) | (v << 8) | v;
             }
         }
-        let normalised = local_contrast_normalize(&gradient, 8, f32::NAN).unwrap();
+        let normalised = local_contrast_normalize(&gradient, 8, 0.05).unwrap();
+        assert!(local_contrast_normalize(&gradient, 8, f32::NAN).is_none());
         assert_eq!(normalised.pixels.len(), 64 * 16);
     }
 
@@ -3904,7 +3913,7 @@ mod tests {
         assert_eq!(peaks.len(), 2);
         assert_eq!((peaks[0].x, peaks[0].y), (5, 5));
         assert_eq!((peaks[1].x, peaks[1].y), (25, 25));
-        assert!(saliency_peaks(&field, w, h, usize::MAX, f32::NAN, f32::NAN).is_some());
+        assert!(saliency_peaks(&field, w, h, usize::MAX, f32::NAN, f32::NAN).is_none());
         let window = saliency_best_window(&field, w, h, 8, 8).unwrap();
         assert!(window.0 <= 5 && 5 < window.0 + 8);
         assert!(saliency_best_window(&field, w, h, 64, 8).is_none());
