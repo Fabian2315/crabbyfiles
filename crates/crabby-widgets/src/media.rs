@@ -672,7 +672,7 @@ pub fn session_from_properties(
                 cleaned
             }
         });
-    let can_control = can_control_prop(player_props);
+    let can_control = can_control_prop(&props);
     let session = MediaSession {
         title,
         artist: metadata_artist(&metadata),
@@ -694,11 +694,11 @@ pub fn session_from_properties(
         },
         bus_name: bus_name.to_string(),
         track_id,
-        can_play: can_control && prop_bool(player_props, "CanPlay"),
-        can_pause: can_control && prop_bool(player_props, "CanPause"),
-        can_go_next: can_control && prop_bool(player_props, "CanGoNext"),
-        can_go_previous: can_control && prop_bool(player_props, "CanGoPrevious"),
-        can_seek: can_control && prop_bool(player_props, "CanSeek"),
+        can_play: can_control && prop_bool(&props, "CanPlay"),
+        can_pause: can_control && prop_bool(&props, "CanPause"),
+        can_go_next: can_control && prop_bool(&props, "CanGoNext"),
+        can_go_previous: can_control && prop_bool(&props, "CanGoPrevious"),
+        can_seek: can_control && prop_bool(&props, "CanSeek"),
         can_control,
     };
     session.validate().ok()?;
