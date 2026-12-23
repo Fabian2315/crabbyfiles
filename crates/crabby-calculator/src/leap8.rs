@@ -1156,8 +1156,10 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
         .iter()
         .fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
     if scale == 0.0 {
-        return None;
+        // All four points are the origin: they meet there.
+        return Some(a);
     }
+    let orig = [a, b, c, d];
     let scaled = |p: Point| Point {
         x: p.x / scale,
         y: p.y / scale,
@@ -1167,7 +1169,32 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     let s = d.sub(c);
     let denom = r.cross(s);
     if denom == 0.0 {
-        return None;
+        // Parallel. A degenerate segment is a point: it
+        // meets the other segment iff it lies on it.
+        let on_segment = |p: Point, u: Point, v: Point| {
+            v.sub(u).cross(p.sub(u)) == 0.0
+                && (p.x - u.x) * (p.x - v.x) + (p.y - u.y) * (p.y - v.y) <= 0.0
+        };
+        if r.x == 0.0 && r.y == 0.0 {
+            return on_segment(a, c, d).then_some(orig[0]);
+        }
+        if s.x == 0.0 && s.y == 0.0 {
+            return on_segment(c, a, b).then_some(orig[2]);
+        }
+        if c.sub(a).cross(r) != 0.0 {
+            return None; // parallel, distinct lines
+        }
+        // Collinear: overlap of the projections on the
+        // dominant axis. A single shared endpoint is an
+        // intersection; a shared stretch is not.
+        let axis = |p: Point| if r.x.abs() >= r.y.abs() { p.x } else { p.y };
+        let lo = axis(a).min(axis(b)).max(axis(c).min(axis(d)));
+        let hi = axis(a).max(axis(b)).min(axis(c).max(axis(d)));
+        if lo != hi {
+            return None;
+        }
+        let pts = [a, b, c, d];
+        return pts.iter().position(|&p| axis(p) == lo).map(|i| orig[i]);
     }
     let qp = c.sub(a);
     let t = qp.cross(s) / denom;

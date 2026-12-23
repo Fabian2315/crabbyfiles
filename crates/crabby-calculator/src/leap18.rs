@@ -1308,8 +1308,12 @@ pub fn powell_minimize<F: Fn(&[f64]) -> Option<f64>>(
                 }
                 let fc = phi(c, &mut evals)?;
                 if fc >= fb {
-                    a = if b > a { a } else { c };
-                    // Bracket is (min(a,c), max(a,c)) with b inside.
+                    // Bracket is (min(a,c), max(a,c)) with b
+                    // inside. (Overwriting a with c in the
+                    // negative direction collapsed the bracket
+                    // to a point, the line search returned a
+                    // worse point, and zero displacement was
+                    // reported as convergence.)
                     let (lo, hi) = if a < c { (a, c) } else { (c, a) };
                     return golden(f, x, dir, lo, hi, evals);
                 }
@@ -1738,6 +1742,119 @@ pub fn delaunay_is_valid(points: &[Point], tris: &[[usize; 3]]) -> Option<bool> 
             }
         }
     }
+    // Coverage: the empty-circle check alone vacuously
+    // accepts an empty or partial triangle set. A real
+    // triangulation uses every point, is edge-manifold
+    // (each undirected edge in one or two triangles, the
+    // single ones on the convex hull), and its triangle
+    // areas sum to the hull area.
+    {
+        let mut sorted: Vec<(u64, u64)> = points
+            .iter()
+            .map(|p| ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()))
+            .collect();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Some(false);
+        }
+    }
+    // Convex hull (monotone chain, extreme points only).
+    let hull: Vec<Point> = {
+        let mut idx: Vec<usize> = (0..points.len()).collect();
+        idx.sort_by(|&a, &b| {
+            points[a]
+                .x
+                .total_cmp(&points[b].x)
+                .then(points[a].y.total_cmp(&points[b].y))
+        });
+        let mut lower: Vec<usize> = Vec::new();
+        for &i in &idx {
+            while lower.len() >= 2
+                && cross2(
+                    points[lower[lower.len() - 2]],
+                    points[lower[lower.len() - 1]],
+                    points[i],
+                ) <= 0.0
+            {
+                lower.pop();
+            }
+            lower.push(i);
+        }
+        let mut upper: Vec<usize> = Vec::new();
+        for &i in idx.iter().rev() {
+            while upper.len() >= 2
+                && cross2(
+                    points[upper[upper.len() - 2]],
+                    points[upper[upper.len() - 1]],
+                    points[i],
+                ) <= 0.0
+            {
+                upper.pop();
+            }
+            upper.push(i);
+        }
+        lower.pop();
+        upper.pop();
+        lower.into_iter().chain(upper).map(|i| points[i]).collect()
+    };
+    let hull_area = if hull.len() < 3 {
+        0.0
+    } else {
+        signed_area2(&hull).abs() / 2.0
+    };
+    if hull_area == 0.0 {
+        // All collinear (or fewer than 3 points): the empty
+        // triangulation is the honest one.
+        return Some(tris.is_empty());
+    }
+    if tris.is_empty() {
+        return Some(false);
+    }
+    let mut used = vec![false; points.len()];
+    let mut edge_counts: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+    let mut area_sum = 0.0f64;
+    for t in tris {
+        for &i in t {
+            used[i] = true;
+        }
+        area_sum += cross2(points[t[0]], points[t[1]], points[t[2]]).abs() / 2.0;
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *edge_counts.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    if used.iter().any(|&u| !u) {
+        return Some(false);
+    }
+    if (area_sum - hull_area).abs() > 1e-9 * hull_area + 1e-12 {
+        return Some(false);
+    }
+    for (&(a, b), &count) in &edge_counts {
+        if count > 2 {
+            return Some(false);
+        }
+        if count == 1 {
+            // Boundary edge: its midpoint must lie on a
+            // hull segment.
+            let mid = Point {
+                x: 0.5 * (points[a].x + points[b].x),
+                y: 0.5 * (points[a].y + points[b].y),
+            };
+            let on_hull = (0..hull.len()).any(|i| {
+                let h0 = hull[i];
+                let h1 = hull[(i + 1) % hull.len()];
+                let seg_len = h0.distance(h1);
+                cross2(h0, h1, mid).abs() <= 1e-9 * seg_len.max(1e-300)
+                    && mid.x >= h0.x.min(h1.x) - 1e-9
+                    && mid.x <= h0.x.max(h1.x) + 1e-9
+                    && mid.y >= h0.y.min(h1.y) - 1e-9
+                    && mid.y <= h0.y.max(h1.y) + 1e-9
+            });
+            if !on_hull {
+                return Some(false);
+            }
+        }
+    }
     Some(true)
 }
 
@@ -2004,8 +2121,14 @@ pub fn clip_polygon_convex(subject: &[Point], clip: &[Point]) -> Option<Vec<Poin
     if clip_area2 == 0.0 || !clip_area2.is_finite() {
         return None;
     }
-    // Convexity: all turns the same sign (collinear allowed).
+    // Convexity: all turns the same sign (collinear
+    // allowed) AND total turning +-2pi. Same-sign turns
+    // alone accept a pentagram (turning number 2, total
+    // turning 4pi), whose Sutherland-Hodgman result is
+    // not clipping against the star region.
     let orient_sign = if clip_area2 > 0.0 { 1.0 } else { -1.0 };
+    let mut turning = 0.0f64;
+    let mut prev_edge: Option<(f64, f64)> = None;
     for i in 0..clip.len() {
         let a = clip[i];
         let b = clip[(i + 1) % clip.len()];
@@ -2013,6 +2136,34 @@ pub fn clip_polygon_convex(subject: &[Point], clip: &[Point]) -> Option<Vec<Poin
         if cross2(a, b, c) * orient_sign < 0.0 {
             return None;
         }
+        let edge = (b.x - a.x, b.y - a.y);
+        if edge.0 == 0.0 && edge.1 == 0.0 {
+            continue;
+        }
+        if let Some(prev) = prev_edge {
+            let cross = prev.0 * edge.1 - prev.1 * edge.0;
+            let dot = prev.0 * edge.0 + prev.1 * edge.1;
+            turning += cross.atan2(dot);
+        }
+        prev_edge = Some(edge);
+    }
+    // Close the loop back to the first edge.
+    if let Some(prev) = prev_edge {
+        for i in 0..clip.len() {
+            let a = clip[i];
+            let b = clip[(i + 1) % clip.len()];
+            let edge = (b.x - a.x, b.y - a.y);
+            if edge.0 == 0.0 && edge.1 == 0.0 {
+                continue;
+            }
+            let cross = prev.0 * edge.1 - prev.1 * edge.0;
+            let dot = prev.0 * edge.0 + prev.1 * edge.1;
+            turning += cross.atan2(dot);
+            break;
+        }
+    }
+    if (turning.abs() - std::f64::consts::TAU).abs() > 1e-6 {
+        return None;
     }
     let mut output: Vec<Point> = subject.to_vec();
     for i in 0..clip.len() {
@@ -2101,6 +2252,22 @@ fn check_unit(u: f64, v: f64, open: bool) -> Option<()> {
             }
     };
     (ok(u) && ok(v)).then_some(())
+}
+
+/// `ln(u^-theta + v^-theta - 1)` without forming the
+/// powers: with `a = -theta ln u`, `b = -theta ln v`, the
+/// sum is `e^a + e^b - 1`, evaluated by log-sum-exp for
+/// large `a, b` and by `ln1p(expm1 a + expm1 b)` for small
+/// ones (tiny-theta accuracy).
+fn clayton_ln_s(theta: f64, u: f64, v: f64) -> f64 {
+    let a = -theta * u.ln();
+    let b = -theta * v.ln();
+    let m = a.max(b);
+    if m > 40.0 {
+        m + ((a - m).exp() + (b - m).exp() - (-m).exp()).ln()
+    } else {
+        (a.exp_m1() + b.exp_m1()).ln_1p()
+    }
 }
 
 impl Copula {
@@ -2208,8 +2375,15 @@ impl Copula {
                 exponent.exp() / (1.0 - r2).sqrt()
             }
             Copula::Clayton { theta } => {
-                let s = u.powf(-theta) + v.powf(-theta) - 1.0;
-                (1.0 + theta) * (u * v).powf(-1.0 - theta) * s.powf(-2.0 - 1.0 / theta)
+                // Log-space like cdf: raw powers overflowed
+                // to inf*0 = NaN at large theta although
+                // the density is ordinary (theta = 10000,
+                // u = v = 1/2 gives pdf ~ 5000).
+                let ln_s = clayton_ln_s(theta, u, v);
+                ((1.0 + theta).ln()
+                    + (-1.0 - theta) * (u.ln() + v.ln())
+                    + (-2.0 - 1.0 / theta) * ln_s)
+                    .exp()
             }
             Copula::Gumbel { theta } => {
                 let x = -u.ln();
@@ -2266,8 +2440,8 @@ impl Copula {
                 normal_cdf_approx((y - rho * x) / (1.0 - rho * rho).sqrt())?
             }
             Copula::Clayton { theta } => {
-                let s = u.powf(-theta) + v.powf(-theta) - 1.0;
-                u.powf(-theta - 1.0) * s.powf(-1.0 / theta - 1.0)
+                let ln_s = clayton_ln_s(theta, u, v);
+                ((-theta - 1.0) * u.ln() + (-1.0 / theta - 1.0) * ln_s).exp()
             }
             Copula::Gumbel { theta } => {
                 let x = -u.ln();

@@ -472,24 +472,56 @@ impl BigFloat {
         if other.is_zero() {
             return self.round_to_at(prec, mode);
         }
-        // Order by exponent; a much smaller addend can only
-        // set the sticky flag (with sign), never a kept bit.
-        let (big, small) = if self.exp >= other.exp {
+        // Order by magnitude: the top-bit exponent is
+        // exp + prec (mantissas are normalised to prec
+        // bits), not exp alone. Comparing raw exponents
+        // treated a mixed-precision addend as a sticky bit
+        // even when it was many result ulps (128 at 8 bits
+        // plus 2^-8 at 2048 bits lost the 2^-8 entirely).
+        let top = |f: &BigFloat| f.exp as i64 + f.prec as i64;
+        let (big, small) = if top(self) >= top(other) {
             (self, other)
         } else {
             (other, self)
         };
-        let diff = (big.exp - small.exp) as usize;
-        if diff > prec + 2 {
+        if top(big) - top(small) > prec as i64 + 2 {
+            // A much smaller addend can only set the sticky
+            // flag (with sign), never a kept bit. Pad big to
+            // prec + 2 bits so normalise sees the guard bits
+            // (and the sticky) at the result precision.
             let sticky = if big.signum() == small.signum() {
                 1
             } else {
                 -1
             };
-            return normalise(big.mant.clone().shl(2)?, big.exp - 2, prec, mode, sticky);
+            let shift = prec + 2 - big.prec;
+            return normalise(
+                big.mant.clone().shl(shift)?,
+                big.exp.checked_sub(i32::try_from(shift).ok()?)?,
+                prec,
+                mode,
+                sticky,
+            );
         }
-        let mant = big.mant.clone().shl(diff)?.add(&small.mant)?;
-        normalise(mant, small.exp, prec, mode, 0)
+        // Align on the smaller exponent; the shift is
+        // bounded by the top-gap check above.
+        let (mant, exp) = if big.exp >= small.exp {
+            (
+                big.mant
+                    .clone()
+                    .shl((big.exp - small.exp) as usize)?
+                    .add(&small.mant)?,
+                small.exp,
+            )
+        } else {
+            (
+                big.mant
+                    .clone()
+                    .add(&small.mant.clone().shl((small.exp - big.exp) as usize)?)?,
+                big.exp,
+            )
+        };
+        normalise(mant, exp, prec, mode, 0)
     }
 
     /// Correctly rounded difference under `mode`.
@@ -2019,7 +2051,9 @@ impl PrattCertificate {
         *budget -= 1;
         let p = self.prime;
         if p == 2 {
-            return self.factors.is_empty();
+            // The only primitive root mod 2 is 1; this used
+            // to accept any forged root.
+            return self.primitive_root == 1 && self.factors.is_empty();
         }
         if p < 3 || p % 2 == 0 || self.primitive_root < 2 || self.primitive_root >= p {
             return false;

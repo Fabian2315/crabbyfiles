@@ -43,10 +43,24 @@ fn dataset(values: &[f64], min: usize) -> Option<()> {
 }
 
 fn mean_of(values: &[f64]) -> f64 {
-    // Divide first: the mean of huge same-sign values must not
-    // overflow through the sum.
+    // Divide first: the mean of huge same-sign values must
+    // not overflow through the sum. Neumaier compensation:
+    // [1, 1e308, -1e308] divided by 3 summed in order
+    // absorbed the 1/3 into 1e308/3 before the -1e308/3
+    // cancelled it, reporting mean 0 instead of 1/3.
     let n = values.len() as f64;
-    values.iter().map(|v| v / n).sum()
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for v in values {
+        let term = v / n;
+        let next = sum + term;
+        if sum.abs() >= term.abs() {
+            compensation += (sum - next) + term;
+        } else {
+            compensation += (term - next) + sum;
+        }
+        sum = next;
+    }
+    sum + compensation
 }
 
 // ---------- special functions ----------
@@ -901,7 +915,17 @@ pub fn cauchy_quantile(p: f64, x0: f64, gamma: f64) -> Option<f64> {
     if !(positive(gamma) && x0.is_finite() && p > 0.0 && p < 1.0) {
         return None;
     }
-    fin(x0 + gamma * (std::f64::consts::PI * (p - 0.5)).tan())
+    // Reciprocal-tan form near the poles: tan(pi*(p-1/2))
+    // rounds the argument near pi/2, losing the distance
+    // 1-p (relative error ~1e-4 at p = 1 - 1e-12).
+    let t = if p > 0.5 {
+        1.0 / (std::f64::consts::PI * (1.0 - p)).tan()
+    } else if p < 0.5 {
+        -1.0 / (std::f64::consts::PI * p).tan()
+    } else {
+        0.0
+    };
+    fin(x0 + gamma * t)
 }
 
 /// Laplace (double-exponential) pdf/cdf/quantile.
@@ -975,7 +999,10 @@ pub fn pareto_pdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
     if x < xm {
         return Some(0.0);
     }
-    fin(alpha * xm.powf(alpha) / x.powf(alpha + 1.0))
+    // alpha/x * (xm/x)^alpha: xm^alpha and x^(alpha+1)
+    // both overflowed at large xm although the density
+    // alpha/x at x = xm is modest.
+    fin(alpha / x * (xm / x).powf(alpha))
 }
 
 pub fn pareto_cdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
@@ -985,7 +1012,9 @@ pub fn pareto_cdf(x: f64, xm: f64, alpha: f64) -> Option<f64> {
     if x < xm {
         return Some(0.0);
     }
-    fin(1.0 - (xm / x).powf(alpha))
+    // -expm1(alpha * ln(xm/x)) with ln1p: the direct form
+    // cancelled near x = xm.
+    fin(-(alpha * ((xm - x) / x).ln_1p()).exp_m1())
 }
 
 pub fn pareto_quantile(p: f64, xm: f64, alpha: f64) -> Option<f64> {
@@ -1020,14 +1049,16 @@ pub fn rayleigh_cdf(x: f64, sigma: f64) -> Option<f64> {
         return Some(0.0);
     }
     let r = x / sigma;
-    fin(1.0 - (-r * r / 2.0).exp())
+    // -expm1: 1 - exp(-tiny) cancelled to 0.
+    fin(-(-r * r / 2.0).exp_m1())
 }
 
 pub fn rayleigh_quantile(p: f64, sigma: f64) -> Option<f64> {
     if !(positive(sigma) && (0.0..1.0).contains(&p)) {
         return None;
     }
-    fin(sigma * (-2.0 * (1.0 - p).ln()).sqrt())
+    // ln1p: (1-p).ln() = 0 for tiny p zeroed the quantile.
+    fin(sigma * (-2.0 * (-p).ln_1p()).sqrt())
 }
 
 /// Triangular distribution on [a, b] with mode c. All
@@ -1533,6 +1564,15 @@ pub fn deming_regression(xs: &[f64], ys: &[f64], lambda: f64) -> Option<(f64, f6
 /// Lilliefors setting; the statistic itself is exact).
 pub fn ks_statistic_normal(values: &[f64]) -> Option<f64> {
     dataset(values, 2)?;
+    // Scale first: the statistic is scale-invariant, but
+    // the variance overflowed/underflowed at extreme
+    // scales, refusing ordinary data.
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
+    let values = &scaled[..];
     let mean = mean_of(values);
     let var: f64 =
         values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (values.len() - 1) as f64;

@@ -511,11 +511,17 @@ impl Dual {
             return None;
         }
         let v = self.v.powi(n);
-        // v^(n-1) as v^n / v: n - 1 overflows for n = i32::MIN.
+        // Direct v^(n-1): the v^n / v form was 0/0 at v = 0
+        // (refusing even x^1 there) and lost the derivative
+        // when v^n underflowed but v^(n-1) did not. Only
+        // n = i32::MIN needs the quotient form, since n - 1
+        // would overflow.
         let d = if n == 0 {
             0.0
-        } else {
+        } else if n == i32::MIN {
             n as f64 * (v / self.v) * self.d
+        } else {
+            n as f64 * self.v.powi(n - 1) * self.d
         };
         Self { v, d }.ok()
     }

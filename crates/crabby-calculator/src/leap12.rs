@@ -2346,7 +2346,22 @@ fn mean(values: &[f64]) -> f64 {
         return 0.0;
     }
     let n = values.len() as f64;
-    values.iter().map(|v| (v / scale) / n).sum::<f64>() * scale
+    // Neumaier compensation: in input order the scaled
+    // terms of [1, 1e308, -1e308] are [3e-309, 1/3, -1/3]
+    // and the tiny term was absorbed by the 1/3 before
+    // the -1/3 cancelled it, reporting mean 0 not 1/3.
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for v in values {
+        let term = (v / scale) / n;
+        let next = sum + term;
+        if sum.abs() >= term.abs() {
+            compensation += (sum - next) + term;
+        } else {
+            compensation += (term - next) + sum;
+        }
+        sum = next;
+    }
+    (sum + compensation) * scale
 }
 
 /// Centred series in units of its largest deviation, or
