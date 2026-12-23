@@ -3642,11 +3642,17 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// descriptions) and `ncl2` named colours (vendor
 /// flag, prefix/suffix, 32-byte names, PCS and device
 /// coordinates for the profile's `channels`) are
-/// exact and consumed whole. Tags without a fixed
-/// form here (private tags, and `resp`/`rcs2`, whose
-/// measurement signatures are not confirmable here)
-/// are opaque and need only a printable element
-/// type signature; no form is claimed for them.
+/// exact and consumed whole. `rig0` is a `sig`
+/// element stating `prmg`, `vued`/`scrd` are `mluc`/
+/// `desc` descriptions, and `resp`/`devs`/`scrn`/
+/// `bfd ` state their own element types (`resp` an
+/// `rcs2` set with its channel/measurement-count
+/// header; the internals of those four, including
+/// `resp` measurement signatures, are not
+/// confirmable here and stay unpinned). Tags without
+/// a fixed form here (private tags) are opaque and
+/// need only a printable element type signature; no
+/// form is claimed for them.
 fn icc_tag_element_exact(
     sig: &[u8; 4],
     element: &[u8],
@@ -4436,11 +4442,37 @@ fn icc_tag_element_exact(
                 _ => false,
             }
         }
-        // Any other tag (private tags included, and
-        // resp, whose rcs2 measurement signatures are
-        // not confirmable here) is opaque beyond a
-        // printable element type signature; no fixed
-        // form is claimed for it.
+        b"rig0" => {
+            // perceptualRenderingIntentGamutTag: a sig
+            // element stating prmg, the perceptual
+            // reference medium gamut.
+            kind == b"sig " && element.len() == 12 && &element[8..12] == b"prmg"
+        }
+        b"vued" | b"scrd" => match kind {
+            // Viewing-conditions / screening
+            // descriptions, in the description forms.
+            b"mluc" => mluc_exact(element),
+            b"desc" => desc_exact(element),
+            _ => false,
+        },
+        b"resp" => {
+            // Output response: an rcs2 response-curve
+            // set carrying at least its channel and
+            // measurement-count header. Its measurement
+            // signatures and curve layout are not
+            // confirmable here and stay unpinned.
+            kind == b"rcs2" && element.len() >= 12
+        }
+        b"devs" | b"scrn" | b"bfd " => {
+            // Device settings, screening, and UCR/BG
+            // tags state their own element types; their
+            // internals are not confirmable here and
+            // stay unpinned.
+            kind == sig
+        }
+        // Any other tag (private tags included) is
+        // opaque beyond a printable element type
+        // signature; no fixed form is claimed for it.
         _ => kind.iter().all(|b| (0x20..=0x7E).contains(b)),
     }
 }
@@ -4464,8 +4496,10 @@ fn icc_tag_element_exact(
 /// is fixed (transform tags carry their exact LUT/
 /// curve/matrix forms), reserved element bytes zero,
 /// elements overlapping only as exact aliases, and no
-/// non-zero bytes outside the elements. Header
-/// signature fields are printable or zero, the
+/// non-zero bytes outside the elements. The header
+/// primary platform is an assigned signature or
+/// zero, the other header signature fields are
+/// trailing-space-padded signatures or zero, the
 /// version minor/bugfix byte is BCD, the creation
 /// date is a real calendar date, and a non-zero
 /// profile ID is the MD5 of the profile with flags,
@@ -4502,11 +4536,24 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     {
         return None; // version minor/bugfix are BCD
     }
-    // CMM, platform, manufacturer, model, and creator
-    // signatures: printable, or zero when unstated.
-    for at in [4usize, 40, 48, 52, 80] {
+    // The primary platform signature states an
+    // assigned platform, or zero when unstated. The
+    // CMM, manufacturer, model, and creator fields
+    // are signatures: zero when unstated, else text
+    // padded with trailing spaces only (their
+    // registry membership is not confirmable here).
+    let platform = &profile[40..44];
+    if platform != [0, 0, 0, 0]
+        && !matches!(platform, b"APPL" | b"MSFT" | b"SGI " | b"SUNW" | b"TGNT")
+    {
+        return None;
+    }
+    for at in [4usize, 48, 52, 80] {
         let field = &profile[at..at + 4];
-        if field != [0, 0, 0, 0] && !field.iter().all(|b| (0x20..=0x7E).contains(b)) {
+        let signature = field[0] != b' '
+            && field.iter().all(|b| (0x20..=0x7E).contains(b))
+            && !field.iter().skip_while(|b| **b != b' ').any(|b| *b != b' ');
+        if field != [0, 0, 0, 0] && !signature {
             return None;
         }
     }
@@ -24511,5 +24558,258 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ICC para/vcgt cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof246_heif_icc_header_platform_signatures() {
+        // The header primary-platform signature states
+        // an assigned platform (APPL/MSFT/SGI /SUNW/TGNT)
+        // or zero when unstated, not any printable
+        // signature. The other header signature fields
+        // (CMM, manufacturer, model, creator) are
+        // signatures: zero when unstated, else text
+        // padded with trailing spaces only -- a leading
+        // or internal space, or four spaces, states no
+        // signature. Manufacturer/model/creator/CMM
+        // registry membership itself is not confirmable
+        // here and stays unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let mutated = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut p = p233_icc_profile();
+            f(&mut p);
+            p
+        };
+        for (sig, label) in [
+            (b"APPL" as &[u8; 4], "pin: platform APPL"),
+            (b"MSFT", "pin: platform MSFT"),
+            (b"SGI ", "pin: platform SGI"),
+            (b"SUNW", "pin: platform SUNW"),
+            (b"TGNT", "pin: platform TGNT"),
+            (b"\0\0\0\0", "pin: platform unstated zero"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[40..44].copy_from_slice(sig)),
+                true,
+                label,
+            );
+        }
+        for (sig, label) in [
+            (b"xxxx" as &[u8; 4], "platform unassigned"),
+            (b"appl", "platform lowercase APPL"),
+            (b"LNX ", "platform LNX unassigned"),
+            (b"MSF ", "platform truncated MSFT"),
+            (b"    ", "platform four spaces"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[40..44].copy_from_slice(sig)),
+                false,
+                label,
+            );
+        }
+        for (at, sig, label) in [
+            (
+                4usize,
+                b"WCS " as &[u8; 4],
+                "pin: CMM trailing-space signature",
+            ),
+            (48, b"HP  ", "pin: manufacturer padded signature"),
+            (52, b"P1  ", "pin: model padded signature"),
+            (80, b"lcms", "pin: creator signature"),
+            (48, b"\0\0\0\0", "pin: manufacturer unstated zero"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
+                true,
+                label,
+            );
+        }
+        for (at, sig, label) in [
+            (4usize, b"    " as &[u8; 4], "CMM four spaces"),
+            (4, b" WCS", "CMM leading space"),
+            (4, b"W S ", "CMM internal space"),
+            (48, b"    ", "manufacturer four spaces"),
+            (48, b" HP ", "manufacturer leading space"),
+            (48, b"H P ", "manufacturer internal space"),
+            (52, b"    ", "model four spaces"),
+            (52, b" P1 ", "model leading space"),
+            (52, b"P 1 ", "model internal space"),
+            (80, b"    ", "creator four spaces"),
+            (80, b" lcm", "creator leading space"),
+            (80, b"l ms", "creator internal space"),
+        ] {
+            add(
+                &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
+                false,
+                label,
+            );
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC header platform/signature cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof246_heif_icc_resp_rig0_known_tag_forms() {
+        // Known tags state their element type even
+        // where the element internals stay unpinned:
+        // resp is an rcs2 response-curve set (its
+        // measurement signatures and curve layout are
+        // not confirmable here), devs/scrn/bfd state
+        // their own element types, rig0 is a sig
+        // element stating the perceptual reference
+        // medium gamut (prmg, the only defined value),
+        // and vued/scrd are description tags in mluc
+        // or desc form, like desc itself.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], payload: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(payload);
+            e
+        };
+        // resp: rcs2 element with at least its
+        // channel/measurement-count header.
+        add(
+            &extra(b"resp", elem(b"rcs2", &[0; 8])),
+            true,
+            "pin: resp rcs2 element",
+        );
+        add(
+            &extra(b"resp", elem(b"rcs2", &[0; 4])),
+            true,
+            "pin: resp rcs2 header only",
+        );
+        for (element, label) in [
+            (elem(b"text", b"resp"), "resp text element"),
+            (elem(b"zzzz", &[0; 4]), "resp unknown element type"),
+            (elem(b"rcs2", &[]), "resp rcs2 no header"),
+            (elem(b"rcs2", &[0; 3]), "resp rcs2 truncated header"),
+        ] {
+            add(&extra(b"resp", element), false, label);
+        }
+        // rig0: sig element stating prmg only.
+        add(
+            &extra(b"rig0", elem(b"sig ", b"prmg")),
+            true,
+            "pin: rig0 prmg",
+        );
+        for (element, label) in [
+            (elem(b"sig ", b"xxxx"), "rig0 unassigned gamut"),
+            (elem(b"sig ", b"PRMG"), "rig0 uppercase PRMG"),
+            (elem(b"sig ", &[0; 4]), "rig0 zero gamut"),
+            (elem(b"text", b"prmg"), "rig0 text element"),
+            (elem(b"sig ", b"prmg\0\0\0\0"), "rig0 sig trailing bytes"),
+            (elem(b"sig ", &[]), "rig0 sig no value"),
+        ] {
+            add(&extra(b"rig0", element), false, label);
+        }
+        // vued/scrd: mluc or desc descriptions.
+        let desc = elem(b"desc", &[0, 0, 0, 5, b'v', b'i', b'e', b'w', 0]);
+        for (sig, label) in [
+            (b"vued" as &'static [u8; 4], "pin: vued mluc"),
+            (b"scrd", "pin: scrd mluc"),
+        ] {
+            add(&extra(sig, p234_mluc()), true, label);
+        }
+        for (sig, label) in [
+            (b"vued" as &'static [u8; 4], "pin: vued desc"),
+            (b"scrd", "pin: scrd desc"),
+        ] {
+            add(&extra(sig, desc.clone()), true, label);
+        }
+        for (sig, element, label) in [
+            (
+                b"vued" as &'static [u8; 4],
+                elem(b"text", b"view"),
+                "vued text element",
+            ),
+            (b"vued", elem(b"sig ", b"view"), "vued sig element"),
+            (b"vued", elem(b"zzzz", &[0; 4]), "vued unknown element type"),
+            (b"scrd", elem(b"text", b"scrn"), "scrd text element"),
+            (b"scrd", elem(b"sig ", b"scrn"), "scrd sig element"),
+            (b"scrd", elem(b"zzzz", &[0; 4]), "scrd unknown element type"),
+        ] {
+            add(&extra(sig, element), false, label);
+        }
+        // devs/scrn/bfd: their own element types,
+        // internals unpinned.
+        for (sig, label) in [
+            (b"devs" as &'static [u8; 4], "pin: devs element"),
+            (b"scrn", "pin: scrn element"),
+            (b"bfd ", "pin: bfd element"),
+        ] {
+            add(&extra(sig, elem(sig, &[0; 4])), true, label);
+        }
+        for (sig, element, label) in [
+            (
+                b"devs" as &'static [u8; 4],
+                elem(b"text", b"devs"),
+                "devs text element",
+            ),
+            (b"devs", elem(b"scrn", &[0; 4]), "devs scrn element"),
+            (b"scrn", elem(b"text", b"scrn"), "scrn text element"),
+            (b"scrn", elem(b"devs", &[0; 4]), "scrn devs element"),
+            (b"bfd ", elem(b"text", b"bfd "), "bfd text element"),
+            (b"bfd ", elem(b"bfdX", &[0; 4]), "bfd unknown element type"),
+        ] {
+            add(&extra(sig, element), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC resp/rig0/known-tag cases wrong: {bad:?}"
+        );
     }
 }
