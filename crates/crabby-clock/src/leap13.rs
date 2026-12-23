@@ -624,22 +624,26 @@ pub enum ClockNoise {
 }
 
 pub fn classify_allan_slope(points: &[AllanPoint]) -> ClockNoise {
-    if points.len() < 2 {
+    if points.len() < 2 || points.len() > 1024 {
         return ClockNoise::Indeterminate;
+    }
+    // Every point must be a real curve point, not just
+    // the endpoints: a forged middle (NaN, non-monotonic
+    // tau, non-positive deviation) classified from the
+    // endpoints alone (proof 22).
+    let mut prev_tau = 0.0f64;
+    for point in points {
+        if !finite(point.tau_secs)
+            || !finite(point.deviation)
+            || point.tau_secs <= prev_tau
+            || point.deviation <= 0.0
+        {
+            return ClockNoise::Indeterminate;
+        }
+        prev_tau = point.tau_secs;
     }
     let first = points[0];
     let last = points[points.len() - 1];
-    if !(finite(first.tau_secs)
-        && finite(last.tau_secs)
-        && finite(first.deviation)
-        && finite(last.deviation)
-        && first.tau_secs > 0.0
-        && last.tau_secs > first.tau_secs
-        && first.deviation > 0.0
-        && last.deviation > 0.0)
-    {
-        return ClockNoise::Indeterminate;
-    }
     // ln(a) - ln(b) cancels catastrophically when a and b
     // are near-equal but huge/tiny: ln(1e308) and
     // ln(1.0000000000000002e308) round to the same f64, so
@@ -2434,15 +2438,38 @@ pub struct FrenchRepublicanDate {
 }
 
 impl FrenchRepublicanDate {
+    /// Whether the fields form a date the calendar has
+    /// (same bounds as the Gregorian conversion).
+    fn is_valid(self) -> bool {
+        if !(1..=10_000).contains(&self.year) {
+            return false;
+        }
+        match self.month {
+            1..=12 => (1..=30).contains(&self.day),
+            13 => {
+                let max = if french_republican_leap(self.year) {
+                    6
+                } else {
+                    5
+                };
+                (1..=max).contains(&self.day)
+            }
+            _ => false,
+        }
+    }
+
     pub fn month_name(self) -> Option<&'static str> {
+        if !self.is_valid() {
+            return None;
+        }
         FRENCH_REPUBLICAN_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
     }
     /// Day within its décade, 1..=10 (complementary days
-    /// return their own day number).
+    /// return their own day number). 0 for a forged date.
     pub fn decade_day(self) -> u32 {
-        if self.day == 0 {
+        if !self.is_valid() || self.day == 0 {
             // Forged through the public fields; 0 is
             // outside the 1..=10 range, so it reads as
             // invalid instead of underflowing.
@@ -2565,8 +2592,16 @@ pub struct DiscordianDate {
 
 impl DiscordianDate {
     pub fn season_name(self) -> Option<&'static str> {
+        // Contradictory forged fields (St. Tib's flag with
+        // a season/day, or an impossible day) refuse
+        // instead of naming a season (proof 22).
         if self.is_st_tibs_day {
+            if self.season != 0 || self.day != 0 {
+                return None;
+            }
             Some("St. Tib's Day")
+        } else if !(1..=73).contains(&self.day) {
+            None
         } else {
             DISCORDIAN_SEASONS
                 .get(self.season.checked_sub(1)? as usize)
@@ -2667,6 +2702,21 @@ pub struct SakaDate {
 
 impl SakaDate {
     pub fn month_name(self) -> Option<&'static str> {
+        // A forged day/year must not name a month as if
+        // the date existed (proof 22); same bounds as
+        // the Gregorian conversion.
+        if !(1..=12).contains(&self.month) || self.day == 0 {
+            return None;
+        }
+        let gy = self.year.checked_add(78)?;
+        if !(-9999..=9999).contains(&gy) {
+            return None;
+        }
+        let len = SAKA_LENGTHS[(self.month - 1) as usize]
+            + u32::from(self.month == 1 && is_leap_year(gy));
+        if self.day > len {
+            return None;
+        }
         SAKA_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()
@@ -2764,6 +2814,17 @@ pub struct BengaliDate {
 
 impl BengaliDate {
     pub fn month_name(self) -> Option<&'static str> {
+        if !(1..=12).contains(&self.month) || self.day == 0 {
+            return None;
+        }
+        let gy = self.year.checked_add(594)?;
+        if !(-9999..=9999).contains(&gy) {
+            return None;
+        }
+        let lengths = bengali_lengths(is_leap_year(gy));
+        if self.day > lengths[(self.month - 1) as usize] {
+            return None;
+        }
         BENGALI_MONTHS
             .get(self.month.checked_sub(1)? as usize)
             .copied()

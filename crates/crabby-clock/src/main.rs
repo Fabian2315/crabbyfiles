@@ -654,10 +654,20 @@ impl App {
             match self.alarms.iter_mut().find(|a| a.id == rid) {
                 Some(a) => {
                     a.snooze(now_unix, minutes);
-                    self.status = format!(
-                        "Snoozed {} for {minutes} minutes.",
-                        sanitize_display(&a.label, "Alarm")
-                    );
+                    // The model refuses a disabled/invalid
+                    // alarm; claiming the snooze anyway was
+                    // a false-ready status (proof 22).
+                    self.status = if a.snooze_until_unix.is_some() {
+                        format!(
+                            "Snoozed {} for {minutes} minutes.",
+                            sanitize_display(&a.label, "Alarm")
+                        )
+                    } else {
+                        format!(
+                            "{} could not be snoozed (disabled or invalid).",
+                            sanitize_display(&a.label, "Alarm")
+                        )
+                    };
                 }
                 None => self.status = "That alarm no longer exists.".into(),
             }
@@ -1123,6 +1133,13 @@ impl App {
                         format_duration_ms(lap.lap_ms, true)
                     );
                     self.persist();
+                } else {
+                    // The model refused (inconsistent laps,
+                    // elapsed past the cap, or no time since
+                    // the last lap): say so instead of
+                    // silently doing nothing (proof 22).
+                    self.status =
+                        "Lap not recorded: stopwatch state is inconsistent; reset it first.".into();
                 }
             }
             "sw-reset" => {
@@ -1160,10 +1177,20 @@ impl App {
                                 t.cycles_total
                             );
                         }
-                        Some(t) => {
+                        Some(t) if t.state == TimerState::Finished => {
                             t.reset();
                             self.status = format!(
                                 "Dismissed finished timer {}.",
+                                sanitize_display(&t.label, "Timer")
+                            );
+                        }
+                        Some(t) => {
+                            // A stale banner over a timer that
+                            // is not finished must not reset
+                            // it or claim a finished dismissal
+                            // (proof 22).
+                            self.status = format!(
+                                "{} is not finished; banner cleared.",
                                 sanitize_display(&t.label, "Timer")
                             );
                         }
@@ -1181,7 +1208,14 @@ impl App {
                 } else {
                     self.focus_finished = None;
                     self.focus.start(now_ms);
-                    self.status = format!("{} started.", self.focus.phase.label());
+                    // start() no-ops over a forged config;
+                    // only claim a start that happened
+                    // (proof 22).
+                    self.status = if self.focus.state == TimerState::Running {
+                        format!("{} started.", self.focus.phase.label())
+                    } else {
+                        "Focus could not start: session state is invalid.".into()
+                    };
                 }
                 self.persist();
             }
@@ -1392,19 +1426,35 @@ impl App {
         };
         match action {
             "toggle" => {
+                let was = t.state;
                 match t.state {
                     TimerState::Running => t.pause(now_ms),
                     _ => t.start(now_ms),
                 }
-                self.status = format!(
-                    "{} {}.",
-                    sanitize_display(&t.label, "Timer"),
-                    match t.state {
-                        TimerState::Running => "running",
-                        TimerState::Paused => "paused",
-                        _ => "started",
-                    }
-                );
+                let now_state = t.state;
+                // Restarting/pausing clears a stale finished
+                // banner for this timer (proof 22).
+                if self.finished_timer == Some(tid) && now_state != TimerState::Finished {
+                    self.finished_timer = None;
+                }
+                self.status = if now_state == was && was != TimerState::Running {
+                    // start() no-oped over a forged duration:
+                    // do not claim it started (proof 22).
+                    format!(
+                        "{} could not start: timer state is invalid.",
+                        sanitize_display(&t.label, "Timer")
+                    )
+                } else {
+                    format!(
+                        "{} {}.",
+                        sanitize_display(&t.label, "Timer"),
+                        match now_state {
+                            TimerState::Running => "running",
+                            TimerState::Paused => "paused",
+                            _ => "started",
+                        }
+                    )
+                };
             }
             "extend" => {
                 if t.state == TimerState::Finished {
@@ -1474,6 +1524,16 @@ impl App {
                             sanitize_display(&a.label, "Alarm"),
                             if a.enabled { "enabled" } else { "disabled" }
                         );
+                        // Disabling the ringing alarm strands
+                        // the queue unless the next queued
+                        // alarm is promoted, as delete,
+                        // snooze and dismiss already do
+                        // (proof 22).
+                        if self.ringing.is_none() {
+                            if let Some(next) = self.promote_ringing() {
+                                self.status = format!("{} Next ringing: {next}.", self.status);
+                            }
+                        }
                     }
                     None => {
                         self.status = "That alarm no longer exists.".into();

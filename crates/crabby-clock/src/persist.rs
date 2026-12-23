@@ -1343,6 +1343,16 @@ pub fn deserialize_store_at(text: &str, now_ms: i64, offset_min: i32) -> Result<
         _ => return Err("not a crabby-clock store file (bad header)".into()),
     };
     validate_canonical_form(text, Some(version))?;
+    // A header-only store is a truncated write in every
+    // version: no writer emits it (seen/prefs or at least
+    // one record always follows), and loading it as an
+    // empty ready store suppresses the last-good backup
+    // fallback (proof 22, completing the v5 seen/prefs
+    // absence check below). Legacy stores carrying
+    // records without seen/prefs keep their leniency.
+    if text.lines().count() < 2 {
+        return Err("truncated store: header with no records".into());
+    }
     let mut store = Store::default();
     // Reuse the strict v1 alarm parser over alarm lines only.
     let alarm_lines: Vec<&str> = text

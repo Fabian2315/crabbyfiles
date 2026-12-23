@@ -402,6 +402,9 @@ mod tests {
 
     #[test]
     fn proof22_focus_protocol_forged_name_refused() {
+        // Seeded expectation corrected: an empty note is
+        // legitimate (proof12 fixture); a padded or
+        // format-carrying note is not.
         let base = FocusProtocol {
             name: "classic-pomodoro",
             focus_min: 25,
@@ -421,7 +424,10 @@ mod tests {
                 name: "clas\u{7}sic",
                 ..base
             },
-            FocusProtocol { note: "", ..base },
+            FocusProtocol {
+                note: " padded",
+                ..base
+            },
             FocusProtocol {
                 note: "note\u{200b}",
                 ..base
