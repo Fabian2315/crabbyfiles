@@ -391,16 +391,31 @@ impl FontsSettings {
         let mut s = FontsSettings::default();
         let mut skipped = 0usize;
         let mut rest = Vec::new();
+        // Duplicate singletons: first valid wins, later
+        // copies counted (proof20), like sibling parsers.
+        let mut seen_preview = false;
+        let mut seen_show_hidden = false;
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("fonts.preview", v)) => {
-                    if s.set_preview(&unesc(v)).is_err() {
+                    if seen_preview {
                         skipped += 1;
+                    } else if s.set_preview(&unesc(v)).is_err() {
+                        skipped += 1;
+                    } else {
+                        seen_preview = true;
                     }
                 }
                 Some(("fonts.show_hidden", v)) => match v.trim() {
-                    "true" => s.show_hidden = true,
-                    "false" => s.show_hidden = false,
+                    "true" | "false" if seen_show_hidden => skipped += 1,
+                    "true" => {
+                        s.show_hidden = true;
+                        seen_show_hidden = true;
+                    }
+                    "false" => {
+                        s.show_hidden = false;
+                        seen_show_hidden = true;
+                    }
                     _ => skipped += 1,
                 },
                 _ => rest.push(line),

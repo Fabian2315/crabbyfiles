@@ -185,9 +185,11 @@ impl RemoteDesktopSettings {
         // Removing the last user while enabled would break
         // validate()'s invariant and leave a false-ready
         // exposure (proof18): refuse, state unchanged.
+        // Forged duplicates too (proof20): refuse whenever
+        // removal would leave an enabled desktop userless.
         if self.enabled
-            && self.allowed_users.len() == 1
             && self.allowed_users.iter().any(|u| u == user)
+            && self.allowed_users.iter().all(|u| u == user)
         {
             return Err(RemoteError::DesktopWithoutUsers);
         }

@@ -69,7 +69,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
                     | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
-                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
+                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}' | '\u{2800}'
                     | '\u{3164}' | '\u{FFA0}'
             );
         if c.is_whitespace() {
@@ -350,7 +350,14 @@ pub fn accessibility_tree(
             true,
         ));
     }
-    match power.phase {
+    // An expired confirmation is not a live modal (proof20):
+    // confirm_at would refuse it, so the tree shows the idle
+    // power buttons, matching snapshot/diagnostics (proof17).
+    let phase = match power.phase {
+        PowerPhase::Confirming(_) if power.confirmation_expired(now_unix) => PowerPhase::Idle,
+        other => other,
+    };
+    match phase {
         PowerPhase::Confirming(action) => {
             // Modal confirmation replaces the power buttons.
             nodes.push(node(

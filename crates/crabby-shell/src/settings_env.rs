@@ -656,6 +656,25 @@ pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettin
         "BASH_ENV",
         "ENV",
         "ZDOTDIR",
+        // Interpreter/tool code-loading variables (proof20):
+        // same session-wide injection class as LD_PRELOAD.
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "PAGER",
+        "LESSOPEN",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
     ];
     let mut applied_names = std::collections::HashSet::new();
     for var in s.set.user.iter().take(MAX_VARS_PER_SCOPE) {

@@ -40,7 +40,7 @@
 //! own saves (which change the file but not the values)
 //! reload silently. No telemetry; the file is only read.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use foundation::Config;
@@ -79,9 +79,12 @@ enum Fingerprint {
         hash: u64,
     },
     /// Present but over the size bound; fingerprinted by
-    /// length only (never read into memory whole).
+    /// length plus a head/tail hash (never read whole), so
+    /// a same-length replacement is distinct content and
+    /// re-reports Corrupt (proof20).
     Oversized {
         len: u64,
+        hash: u64,
     },
     /// Present but unreadable (directory, FIFO/device,
     /// permission, transient I/O). Distinct from `Missing`:
@@ -139,8 +142,33 @@ fn snapshot(path: &Path) -> Snapshot {
     match file.metadata() {
         Ok(meta) if meta.is_file() => {
             if meta.len() > MAX_CONFIG_BYTES {
+                let len = meta.len();
+                let mut head = vec![0u8; 8192];
+                let head_len = match file.read(&mut head) {
+                    Ok(n) => n,
+                    Err(_) => return unreadable,
+                };
+                head.truncate(head_len);
+                let mut tail = vec![0u8; 8192];
+                let tail_len = if file
+                    .seek(SeekFrom::Start(len.saturating_sub(8192)))
+                    .is_err()
+                {
+                    return unreadable;
+                } else {
+                    match file.read(&mut tail) {
+                        Ok(n) => n,
+                        Err(_) => return unreadable,
+                    }
+                };
+                tail.truncate(tail_len);
+                let mut hash = fnv1a(&len.to_le_bytes());
+                for b in head.iter().chain(tail.iter()) {
+                    hash ^= u64::from(*b);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
                 return Snapshot {
-                    fingerprint: Fingerprint::Oversized { len: meta.len() },
+                    fingerprint: Fingerprint::Oversized { len, hash },
                     bytes: None,
                 };
             }
@@ -157,10 +185,16 @@ fn snapshot(path: &Path) -> Snapshot {
         return unreadable;
     }
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        let len = bytes.len() as u64;
+        let head = &bytes[..bytes.len().min(8192)];
+        let tail = &bytes[bytes.len().saturating_sub(8192)..];
+        let mut hash = fnv1a(&len.to_le_bytes());
+        for b in head.iter().chain(tail.iter()) {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
         return Snapshot {
-            fingerprint: Fingerprint::Oversized {
-                len: bytes.len() as u64,
-            },
+            fingerprint: Fingerprint::Oversized { len, hash },
             bytes: None,
         };
     }
@@ -244,7 +278,7 @@ impl ConfigWatcher {
                     self.path.display()
                 ),
             },
-            Fingerprint::Oversized { len } => ConfigReload::Corrupt {
+            Fingerprint::Oversized { len, .. } => ConfigReload::Corrupt {
                 detail: format!(
                     "{} exceeds {MAX_CONFIG_BYTES} bytes ({len}); keeping current settings",
                     self.path.display()

@@ -247,9 +247,26 @@ impl PinStore {
 fn read_bounded_text(path: &Path) -> String {
     use std::io::Read;
     const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
-    let Ok(mut f) = std::fs::File::open(path) else {
+    // O_NONBLOCK + regular-file check (proof20): a FIFO
+    // planted at the store path must refuse promptly, never
+    // hang shell startup on open (mirrors config_watch).
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004;
+        options.custom_flags(flags);
+    }
+    let Ok(mut f) = options.open(path) else {
         return String::new();
     };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
     let mut buf = Vec::new();
     if f.by_ref()
         .take(MAX_PERSISTED_BYTES + 1)

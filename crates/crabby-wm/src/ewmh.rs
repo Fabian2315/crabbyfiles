@@ -316,6 +316,20 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             _ => current,
         };
         let ws_id = wm.workspaces[ws_index].id;
+        // A record upsert would refuse whole must not retain
+        // the stale existing window as synced/focused
+        // (proof20): quarantine it like an absent window.
+        let state_flags = [win.minimized, win.maximized, win.fullscreen]
+            .iter()
+            .filter(|f| **f)
+            .count();
+        if state_flags > 1
+            || wm.workspaces.iter().any(|w| w.id == win.id)
+            || wm.monitors.iter().any(|m| m.id == win.id)
+        {
+            let _ = wm.close_window(win.id);
+            continue;
+        }
         wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
             title: if win.title.is_empty() {

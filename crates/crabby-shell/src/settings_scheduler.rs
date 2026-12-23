@@ -552,6 +552,14 @@ impl Scheduler {
         when: DateTime,
         result: i32,
     ) -> Result<(), SchedulerError> {
+        // An impossible time is not a run (proof20): it
+        // suppressed due slots lexicographically and
+        // round-tripped as a different real time.
+        if !when.is_valid() {
+            return Err(SchedulerError::InvalidTrigger(format!(
+                "invalid run time {when:?}"
+            )));
+        }
         match self.tasks.iter_mut().find(|t| t.id == id) {
             Some(t) => {
                 t.last_run = Some(when);
@@ -589,7 +597,7 @@ impl Scheduler {
                 // run: it must not suppress due slots forever.
                 let already_ran = t
                     .last_run
-                    .map(|lr| lr >= slot && lr <= now)
+                    .map(|lr| lr.is_valid() && lr >= slot && lr <= now)
                     .unwrap_or(false);
                 if already_ran {
                     None

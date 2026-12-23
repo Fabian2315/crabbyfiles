@@ -402,7 +402,18 @@ impl DigestPolicy {
         if lines.next() != Some("crabby-notification-digest\t1") {
             return DigestPolicy::surface_default();
         }
-        for line in lines.take(MAX_SCHEDULES + MAX_APP_RULES + 16) {
+        // Cap relevant lines, not total lines (proof20): a
+        // junk prefix must not crowd out the real policy.
+        // Total scan stays bounded.
+        let mut relevant = 0usize;
+        for line in lines.take(100_000) {
+            let head = line.split('\t').next().unwrap_or("");
+            if matches!(head, "policy" | "schedule" | "rule" | "schedules") {
+                relevant += 1;
+                if relevant > MAX_SCHEDULES + MAX_APP_RULES + 16 {
+                    break;
+                }
+            }
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
                 ["schedules", "0"] => {

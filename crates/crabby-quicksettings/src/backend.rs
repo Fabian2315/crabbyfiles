@@ -516,6 +516,10 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                     (Some(index), Some(name), Some(ty))
                         if !index.is_empty()
                             && index.bytes().all(|b| b.is_ascii_digit())
+                            // Canonical index only (proof20):
+                            // `00` aliasing `0` is not a typed
+                            // enumeration that can verify.
+                            && !(index.len() > 1 && index.starts_with('0'))
                             && !name.is_empty()
                             && !name.chars().any(char::is_whitespace)
                             && !ty.trim().is_empty() =>
@@ -697,7 +701,21 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             // dB structure, or a second Volume line refuse.
             let mut lines = text.lines().filter(|l| !l.trim().is_empty());
             let line = lines.next()?.trim();
-            if lines.any(|l| !l.trim_start().starts_with("balance")) {
+            if lines.any(|l| {
+                // Exact `balance <float>` shape only: a
+                // `balancejunk` line is not a balance readout.
+                let l = l.trim();
+                match l.strip_prefix("balance ") {
+                    Some(rest) => {
+                        rest.trim().parse::<f64>().is_err()
+                            || !rest
+                                .trim()
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+                    }
+                    None => true,
+                }
+            }) {
                 return None;
             }
             let body = line.strip_prefix("Volume:")?.trim();
@@ -743,6 +761,26 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                     || frac.len() > 2
                     || !frac.bytes().all(|b| b.is_ascii_digit())
                 {
+                    return None;
+                }
+                // Coherence (proof20): raw, percent and dB
+                // must describe the same volume. Raw is
+                // pct/100 * 65536 (within 1% rounding); dB
+                // sign follows pct vs 100.
+                let raw: i64 = fields[0].parse().ok()?;
+                let want_raw = pct * 65_536 / 100;
+                if raw.abs_diff(want_raw) > 656 {
+                    return None;
+                }
+                let db_val: f64 = db.parse().ok()?;
+                let sign_ok = if pct < 100 {
+                    db_val < 0.0
+                } else if pct == 100 {
+                    db_val.abs() <= 0.01
+                } else {
+                    db_val > 0.0
+                };
+                if !sign_ok {
                     return None;
                 }
                 pcts.push(pct);
@@ -884,8 +922,14 @@ pub fn write_brightness(device: &Path, percent: u8) -> Result<u32, String> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("brightness is not a regular file; refusing to write through it".into());
     }
-    // The panel floor: never write a black panel via this API.
-    let percent = percent.clamp(5, 100);
+    // Refuse, don't clamp (proof20): a forged percent
+    // outside the panel floor..=100 is not a request this
+    // API honours, and must never verify against its clamp.
+    if !(5..=100).contains(&percent) {
+        return Err(format!(
+            "brightness percent {percent} outside 5..=100; refusing"
+        ));
+    }
     let value = brightness_value(percent, max);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).truncate(true);
@@ -921,6 +965,17 @@ pub fn execute_plan(
 ) -> BackendOutcome {
     let mut prior_attempts: Vec<Vec<String>> = Vec::new();
     let mut prior_reasons: Vec<String> = Vec::new();
+    // A directly-forged plan must not clamp-apply and verify
+    // (proof20): brightness outside 5..=100 refuses whole,
+    // before sysfs or brightnessctl.
+    if let Change::Slider(Slider::Brightness, v) = plan.change {
+        if !(5..=100).contains(&v) {
+            return BackendOutcome::Unavailable {
+                argv: Vec::new(),
+                reason: format!("brightness percent {v} outside 5..=100; refusing"),
+            };
+        }
+    }
     if let Change::Slider(Slider::Brightness, v) = plan.change {
         if let Some(device) = find_backlight(sysfs_root) {
             if dry_run {
@@ -945,7 +1000,7 @@ pub fn execute_plan(
                     // value or rounds back to the same percent;
                     // anything further off still disagrees.
                     let max = read_sysfs_u32(&device.join("max_brightness")).unwrap_or(0);
-                    let want_percent = v.clamp(5, 100) as u64;
+                    let want_percent = v as u64;
                     // No actual_brightness = unverified
                     // (proof14): falling back to the requested
                     // `brightness` file verified itself.

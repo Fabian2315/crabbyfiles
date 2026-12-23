@@ -259,6 +259,19 @@ impl IdleWatcher {
     /// timeout is "never", or everything already fired), so the
     /// loop need not wake for the watcher at all.
     pub fn next_deadline_secs(&self, now_secs: i64) -> Option<i64> {
+        // Poison stamps must agree with tick (proof20): a
+        // far-future activity/retry stamp is due now, not a
+        // sleep of centuries that never reaches tick.
+        if self
+            .last_activity_secs
+            .is_some_and(|last| last > now_secs.saturating_add(Self::MAX_FUTURE_SKEW_SECS))
+        {
+            return ACTIONS
+                .iter()
+                .enumerate()
+                .any(|(i, action)| !self.fired[i] && self.timeout_secs(*action).is_some())
+                .then_some(0);
+        }
         let idle = self.idle_secs(now_secs)?;
         ACTIONS
             .iter()
@@ -266,10 +279,16 @@ impl IdleWatcher {
             .filter(|(i, _)| !self.fired[*i])
             .filter_map(|(i, action)| {
                 self.timeout_secs(*action).map(|timeout| {
-                    timeout
-                        .saturating_sub(idle)
-                        .max(self.retry_not_before[i].saturating_sub(now_secs))
-                        .max(0)
+                    let retry = self.retry_not_before[i];
+                    let retry_wait = if retry
+                        > now_secs
+                            .saturating_add(Self::MAX_FUTURE_SKEW_SECS + IDLE_RETRY_BACKOFF_SECS)
+                    {
+                        0
+                    } else {
+                        retry.saturating_sub(now_secs)
+                    };
+                    timeout.saturating_sub(idle).max(retry_wait).max(0)
                 })
             })
             .min()

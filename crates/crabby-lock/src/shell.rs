@@ -63,7 +63,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{FE00}'..='\u{FE0F}'
                     | '\u{E0100}'..='\u{E01EF}'
                     | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
-                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
+                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}' | '\u{2800}'
                     | '\u{3164}' | '\u{FFA0}'
             );
         if c.is_whitespace() {
@@ -181,6 +181,7 @@ fn network_kind_label(kind: NetworkKind) -> &'static str {
     match kind {
         NetworkKind::Wifi => "Wi-Fi",
         NetworkKind::Ethernet => "Ethernet",
+        NetworkKind::Tunnel => "Tunnel",
         NetworkKind::Offline => "Offline",
         NetworkKind::AirplaneMode => "Airplane mode",
     }
@@ -339,7 +340,9 @@ pub fn accessibility_tree(
         if network.vpn_active
             && matches!(
                 network.kind,
-                crate::model::NetworkKind::Wifi | crate::model::NetworkKind::Ethernet
+                crate::model::NetworkKind::Wifi
+                    | crate::model::NetworkKind::Ethernet
+                    | crate::model::NetworkKind::Tunnel
             )
         {
             "VPN on".into()

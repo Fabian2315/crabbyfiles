@@ -320,6 +320,12 @@ fn tryexec_present(value: &str) -> bool {
     {
         return false;
     }
+    // Same trust discipline as the Exec program (proof20):
+    // a wrapper name (env/loader/...) or a world-writable
+    // file does not prove the session startable.
+    if crate::live::is_wrapper_program(value) {
+        return false;
+    }
     let executable = |path: &Path| {
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
@@ -327,10 +333,21 @@ fn tryexec_present(value: &str) -> bool {
         if !meta.is_file() {
             return false;
         }
+        // A symlink to a wrapper is still a wrapper.
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::live::is_wrapper_program)
+            {
+                return false;
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
+            let mode = meta.permissions().mode();
+            mode & 0o111 != 0 && mode & 0o002 == 0
         }
         #[cfg(not(unix))]
         {

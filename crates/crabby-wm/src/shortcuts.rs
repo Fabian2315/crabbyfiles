@@ -140,7 +140,27 @@ impl Chord {
         }
     }
     fn is_valid(&self) -> bool {
-        !self.key.trim().is_empty() && !is_modifier_name(&self.key)
+        // Same key grammar as parse (proof20): registering a
+        // forged Chord must not install un-fireable keys
+        // (F99, spaces, controls, non-ASCII) parse refuses.
+        let key = &self.key;
+        if key.is_empty() || key.len() > 16 || is_modifier_name(key) {
+            return false;
+        }
+        if !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+        let f_key_bad = key.len() > 1
+            && key.as_bytes()[0].eq_ignore_ascii_case(&b'f')
+            && key[1..].bytes().all(|b| b.is_ascii_digit())
+            && (key[1..].starts_with('0')
+                || key[1..]
+                    .parse::<u32>()
+                    .map_or(true, |n| !(1..=35).contains(&n)));
+        !f_key_bad
     }
 }
 

@@ -300,7 +300,14 @@ pub(crate) fn sanitised_todo_text(text: &str) -> String {
 }
 
 fn cap(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+    // Trim trailing whitespace the cut may expose, so
+    // sanitising is idempotent: a capped title ending in a
+    // space failed validate() as "not sanitised" (proof20).
+    s.chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// Field caps, shared by persistence and the agent API.

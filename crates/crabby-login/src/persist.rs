@@ -270,6 +270,14 @@ fn clean_value(raw: &str) -> Option<String> {
                     | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
                     | '\u{00AD}'
                     | '\u{FEFF}'
+                    // Supplementary variation selectors, braille
+                    // blank, Hangul fillers, musical format
+                    // controls, object replacement (proof20).
+                    | '\u{E0100}'..='\u{E01EF}'
+                    | '\u{2800}' | '\u{115F}' | '\u{1160}'
+                    | '\u{3164}' | '\u{FFA0}' | '\u{FFFC}'
+                    | '\u{1D173}'..='\u{1D182}'
+                    | '\u{13430}'..='\u{1343F}'
             )
     };
     // Identifiers are exact: padded or path-shaped values

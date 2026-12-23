@@ -860,25 +860,31 @@ fn esc_field(s: &str) -> String {
         .replace('\r', "%0D")
 }
 
-fn unesc_field(s: &str) -> String {
+/// Only the escapes `esc_field` emits are canonical
+/// (proof20): `%65ditor` must not manufacture the app
+/// identity `editor` the file never literally named.
+fn unesc_field(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                if n < 0x80 {
-                    out.push(n as char);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%' {
+            let decoded = match s.get(i + 1..i + 3) {
+                Some("25") => '%',
+                Some("09") => '\t',
+                Some("0A") => '\n',
+                Some("0D") => '\r',
+                _ => return None,
+            };
+            out.push(decoded);
+            i += 3;
+            continue;
         }
         let len = s[i..].chars().next().map_or(1, char::len_utf8);
         out.push_str(&s[i..i + len]);
         i += len;
     }
-    out
+    Some(out)
 }
 
 /// Strip control characters and cap length: a crafted window
@@ -989,14 +995,17 @@ impl SavedSession {
                     }
                 }
                 "mru" if f.len() == 2 => match &mut session {
-                    Some(s) if s.mru_apps.len() < MAX_SAVED_WINDOWS => {
-                        let app = sanitize_snapshot_text(&unesc_field(f[1]), MAX_APP_ID_CHARS);
-                        if app.is_empty() {
-                            errors.push(format!("line {n}: empty mru app id"));
-                        } else {
-                            s.mru_apps.push(app);
+                    Some(s) if s.mru_apps.len() < MAX_SAVED_WINDOWS => match unesc_field(f[1]) {
+                        Some(raw) => {
+                            let app = sanitize_snapshot_text(&raw, MAX_APP_ID_CHARS);
+                            if app.is_empty() {
+                                errors.push(format!("line {n}: empty mru app id"));
+                            } else {
+                                s.mru_apps.push(app);
+                            }
                         }
-                    }
+                        None => errors.push(format!("line {n}: noncanonical escape in mru app id")),
+                    },
                     Some(_) => errors.push(format!("line {n}: too many mru rows")),
                     None => errors.push(format!("line {n}: mru before session row")),
                 },
@@ -1029,8 +1038,13 @@ impl SavedSession {
                         (Some(s), 4, (Ok(ws), Ok(scale), Some(state), Ok(rank), Ok(crashes)))
                             if ws < MAX_WORKSPACES && s.windows.len() < MAX_SAVED_WINDOWS =>
                         {
-                            let app_id =
-                                sanitize_snapshot_text(&unesc_field(f[1]), MAX_APP_ID_CHARS);
+                            let (Some(app_raw), Some(title_raw), Some(monitor_raw)) =
+                                (unesc_field(f[1]), unesc_field(f[2]), unesc_field(f[4]))
+                            else {
+                                errors.push(format!("line {n}: noncanonical escape in window row"));
+                                continue;
+                            };
+                            let app_id = sanitize_snapshot_text(&app_raw, MAX_APP_ID_CHARS);
                             if app_id.is_empty() {
                                 errors.push(format!("line {n}: empty app id"));
                                 continue;
@@ -1041,8 +1055,8 @@ impl SavedSession {
                                 continue;
                             }
                             let mut w = SavedWindow::new(&app_id, ws, geometry);
-                            w.title = sanitize_snapshot_text(&unesc_field(f[2]), MAX_TITLE_CHARS);
-                            w.monitor_name = sanitize_snapshot_text(&unesc_field(f[4]), 64);
+                            w.title = sanitize_snapshot_text(&title_raw, MAX_TITLE_CHARS);
+                            w.monitor_name = sanitize_snapshot_text(&monitor_raw, 64);
                             w.scale_milli = scale.clamp(500, 4000);
                             w.state = state;
                             w.sticky = match f[8] {
@@ -1078,9 +1092,17 @@ impl SavedSession {
                                 errors.push(format!("line {n}: bad depends-on list"));
                                 continue;
                             }
-                            w.depends_on = deps
+                            let Some(dep_raw): Option<Vec<String>> =
+                                deps.iter().map(|d| unesc_field(d)).collect()
+                            else {
+                                errors.push(format!(
+                                    "line {n}: noncanonical escape in depends-on list"
+                                ));
+                                continue;
+                            };
+                            w.depends_on = dep_raw
                                 .iter()
-                                .map(|d| sanitize_snapshot_text(&unesc_field(d), MAX_APP_ID_CHARS))
+                                .map(|d| sanitize_snapshot_text(d, MAX_APP_ID_CHARS))
                                 .collect();
                             if w.depends_on.iter().any(|d| d.is_empty()) {
                                 errors.push(format!("line {n}: bad depends-on list"));

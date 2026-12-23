@@ -290,6 +290,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     let mut seen_notebooks: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut seen_next_id = false;
     let mut next_id: Option<u64> = None;
+    // Cross-references validated after the loop (record
+    // order is free): note -> notebook, body/attachment ->
+    // note, one body per note (proof20).
+    let mut note_notebooks: Vec<u64> = Vec::new();
+    let mut aux_note_refs: Vec<u64> = Vec::new();
+    let mut seen_bodies: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for (n, line) in lines.enumerate() {
         let mut fields = line.split('\t');
         match fields.next() {
@@ -316,8 +322,11 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 if !seen_ids.insert(id) {
                     return Err(bad("duplicate id"));
                 }
-                if f[1] != "-" && canonical(f[1]).filter(|id| *id > 0).is_none() {
-                    return Err(bad("notebook"));
+                if f[1] != "-" {
+                    match canonical(f[1]).filter(|id| *id > 0) {
+                        Some(nb) => note_notebooks.push(nb),
+                        None => return Err(bad("notebook")),
+                    }
                 }
                 let pinned = flag(f[2])?;
                 let archived = flag(f[3])?;
@@ -381,6 +390,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 if kind == "notebook" && !seen_notebooks.insert(id.unwrap()) {
                     return Err(format!("notes store line {}: duplicate notebook id", n + 2));
                 }
+                if kind == "body" && !seen_bodies.insert(id.unwrap()) {
+                    return Err(format!("notes store line {}: duplicate body", n + 2));
+                }
+                if kind == "body" || kind == "attachment" {
+                    aux_note_refs.push(id.unwrap());
+                }
                 for field in &f[1..] {
                     unescape_notes_field(field)?;
                 }
@@ -393,6 +408,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
             }
             None => {}
         }
+    }
+    if note_notebooks.iter().any(|nb| !seen_notebooks.contains(nb)) {
+        return Err("notes store: note references a missing notebook".into());
+    }
+    if aux_note_refs.iter().any(|id| !seen_ids.contains(id)) {
+        return Err("notes store: body/attachment references a missing note".into());
     }
     // next-id must not reissue a live note id (proof16).
     if let Some(next) = next_id {
@@ -979,6 +1000,12 @@ pub fn parse_calendar_ics(
             "RRULE" if !rrule_seen => {
                 rrule_seen = true;
                 recurring = !value.trim().is_empty();
+            }
+            // Duplicate RRULE is conflicting evidence
+            // (proof20): an empty first RRULE must not hide
+            // a recurring series behind a one-off listing.
+            "RRULE" => {
+                cancelled = true;
             }
             "STATUS" if !status_seen => {
                 status_seen = true;

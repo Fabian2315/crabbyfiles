@@ -288,6 +288,11 @@ impl DesktopLayout {
             m.name = new.to_string();
             self.meta.insert(new.to_string(), m);
         }
+        // Auto-arrange owns placement (proof20): a rename
+        // changes sort order, so repack like add/remove.
+        if self.mode == ArrangeMode::AutoArrange {
+            self.repack();
+        }
         Ok(())
     }
 
