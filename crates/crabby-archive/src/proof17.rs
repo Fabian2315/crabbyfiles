@@ -444,6 +444,7 @@ fn proof17_probe_forged_polyglot_unknown_container_scheme() {
         strong_encryption_unknown: false,
         directory_disagreement: false,
         security_extras: false,
+        local_disagreement: false,
     };
     let tar = TarProbe {
         variant: TarVariant::Ustar,
@@ -460,6 +461,7 @@ fn proof17_probe_forged_polyglot_unknown_container_scheme() {
         short_end_marker: false,
         dangling_overrides: 0,
         bad_magic_headers: 0,
+        hostile_entries: 0,
     };
     let gzip = GzipProbe {
         mtime_unix: 0,
@@ -531,6 +533,7 @@ fn proof17_probe_forged_tar_variant_pax_counts() {
         short_end_marker: false,
         dangling_overrides: 0,
         bad_magic_headers: 0,
+        hostile_entries: 0,
     };
     for tar in [
         base.clone(),

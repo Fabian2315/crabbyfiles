@@ -837,6 +837,17 @@ impl ArchiveDoc {
             });
         }
         for item in additions {
+            // Duplicate payload-free directory additions
+            // dedupe like kept duplicate dirs and create
+            // preflight, instead of planning not-ready
+            // with no problem named.
+            if item.is_dir
+                && item.data.is_empty()
+                && !seen_dirs.insert(destination_key(&item.archive_name))
+            {
+                plan.added = plan.added.saturating_sub(1);
+                continue;
+            }
             if item.is_dir && !item.data.is_empty() {
                 // The writer refuses this; the plan must not
                 // call it ready and count bytes that would drop.
