@@ -2952,10 +2952,20 @@ pub(crate) fn profile_exact(profile: &[u8]) -> bool {
             _ => return false,
         }
     }
-    profile
-        .iter()
-        .enumerate()
-        .all(|(i, &b)| b == 0 || ranges.iter().any(|&(start, end)| i >= start && i < end))
+    // Sort and merge the ranges (shared/overlapping tag
+    // bodies, e.g. one TRC shared by r/g/b, merge into
+    // one span), then sweep the gaps once: work is
+    // O(profile + count log count), not profile x count
+    // on a crafted many-tag profile.
+    ranges.sort_unstable();
+    let mut covered_to = 0usize;
+    for (start, end) in ranges {
+        if start > covered_to && profile[covered_to..start].iter().any(|&b| b != 0) {
+            return false;
+        }
+        covered_to = covered_to.max(end);
+    }
+    profile[covered_to..].iter().all(|&b| b == 0)
 }
 
 fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
