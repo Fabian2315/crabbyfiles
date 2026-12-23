@@ -1958,7 +1958,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // cm, mm, or um.
                     ty == 3 && n == 1 && (1..=5).contains(&short1(value))
                 }
-                0xA217 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
+                // SensingMethod: 6 is unassigned (1 not
+                // defined, 2/3/4 chip counts, 5/8 colour-
+                // sequential, 7 trilinear).
+                0xA217 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 3 | 4 | 5 | 7 | 8),
                 0xA300 => ty == 7 && n == 1 && value[0] == 3,
                 0xA301 => ty == 7 && n == 1 && value[0] == 1,
                 0xA302 => {
@@ -3656,8 +3659,12 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// tags whose tables fit the element exactly and
 /// whose channel counts agree with the profile
 /// where the tag states them (`expected`: A2B data
-/// channels in and 3 out, B2A the reverse, gamt to
-/// one channel). mAB/mBA stage contents are exact:
+/// channels in and PCS channels out, B2A and the
+/// preview tags the reverse, gamt to one channel;
+/// A2B/gamt carry an mAB element, B2A/preview an
+/// mBA element, lut8/lut16 either). The clot output
+/// colorant table is a clrt element, as clrt is.
+/// mAB/mBA stage contents are exact:
 /// B curves always, A curves iff CLUT, M curves iff
 /// matrix, curve arrays of their stage's channel
 /// count, a 48-byte matrix, and a CLUT whose grid,
@@ -4083,8 +4090,10 @@ fn icc_tag_element_exact(
                     .enumerate()
                     .all(|(i, c)| !element[12 + i + 1..].contains(c))
         }
-        b"clrt" => {
-            // colorantTableType: a count, then entries
+        b"clrt" | b"clot" => {
+            // colorantTableType (the clrt input table
+            // and the clot output table alike): a count,
+            // then entries
             // of a distinct non-empty 32-byte name and
             // three PCS values.
             if kind != b"clrt" || element.len() < 12 {
@@ -4139,6 +4148,19 @@ fn icc_tag_element_exact(
         }
         b"A2B0" | b"A2B1" | b"A2B2" | b"B2A0" | b"B2A1" | b"B2A2" | b"gamt" | b"pre0" | b"pre1"
         | b"pre2" => match kind {
+            // The element type states the direction:
+            // AToB/gamut carry lutAtoB (mAB), BToA/
+            // preview carry lutBtoA (mBA); lut8/lut16
+            // state either by channel counts alone.
+            b"mAB "
+                if matches!(
+                    sig,
+                    b"B2A0" | b"B2A1" | b"B2A2" | b"pre0" | b"pre1" | b"pre2"
+                ) =>
+            {
+                false
+            }
+            b"mBA " if matches!(sig, b"A2B0" | b"A2B1" | b"A2B2" | b"gamt") => false,
             b"mft1" | b"mft2" => {
                 // lut8/lut16: channel counts, grid
                 // points, a 3x3 matrix, then input
@@ -4739,6 +4761,8 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             b"A2B0" | b"A2B1" | b"A2B2" => Some((channels, pcs_channels)),
             b"B2A0" | b"B2A1" | b"B2A2" => Some((pcs_channels, channels)),
             b"gamt" => Some((channels, 1)),
+            // A preview transform runs PCS to device.
+            b"pre0" | b"pre1" | b"pre2" => Some((pcs_channels, channels)),
             _ => None,
         };
         if !icc_tag_element_exact(&sig, &profile[offset..offset + size], expected, channels) {
@@ -25547,6 +25571,260 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "PNG eXIf sensitivity/latitude cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof249_heif_icc_transform_direction_clot() {
+        // A transform tag states its direction in its
+        // element type: AToB and gamut tags carry a
+        // lutAtoB (mAB) element, BToA and preview tags
+        // a lutBtoA (mBA) element; lut8/lut16 (mft1/
+        // mft2) state either direction by their channel
+        // counts alone. A preview transform runs from
+        // the PCS to the device space, so its channel
+        // counts are PCS channels in, device channels
+        // out (the reverse of AToB), as a gamut tag is
+        // device channels in, one out. The output
+        // colorant table (clot) is a colorantTableType
+        // (clrt) element, as the input table (clrt) is.
+        // Whether preview/gamut tags are restricted to
+        // output profiles, and whether an abstract
+        // profile's data space must equal its PCS
+        // (proof248), stay unpinned here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let base: Vec<(&[u8; 4], Vec<u8>)> = p236_joined(&[p236_base(), p236_matrix()]);
+        let with = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = base.clone();
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p234_icc(&tags)
+        };
+        // An mAB/mBA element with only its B curves:
+        // outputs many for mAB, inputs many for mBA.
+        let lut = |kind: &'static [u8; 4], inputs: u8, outputs: u8| {
+            let curves = if kind == b"mAB " { outputs } else { inputs };
+            p235_lut(kind, inputs, outputs, &[(0, p235_curves(curves as usize))])
+        };
+        for (sig, element, label) in [
+            (
+                b"A2B0" as &'static [u8; 4],
+                lut(b"mAB ", 3, 3),
+                "pin: A2B0 mAB",
+            ),
+            (b"A2B1", lut(b"mAB ", 3, 3), "pin: A2B1 mAB"),
+            (b"B2A0", lut(b"mBA ", 3, 3), "pin: B2A0 mBA"),
+            (b"B2A2", lut(b"mBA ", 3, 3), "pin: B2A2 mBA"),
+            (b"A2B0", p236_mft2(3, 3), "pin: A2B0 mft2"),
+            (b"B2A0", p236_mft2(3, 3), "pin: B2A0 mft2"),
+            (b"gamt", lut(b"mAB ", 3, 1), "pin: gamt mAB"),
+            (b"gamt", p236_mft2(3, 1), "pin: gamt mft2"),
+            (b"pre0", lut(b"mBA ", 3, 3), "pin: pre0 mBA"),
+            (b"pre0", p236_mft2(3, 3), "pin: pre0 mft2"),
+        ] {
+            add(&with(sig, element), true, label);
+        }
+        for (sig, element, label) in [
+            (b"A2B0" as &'static [u8; 4], lut(b"mBA ", 3, 3), "A2B0 mBA"),
+            (b"A2B1", lut(b"mBA ", 3, 3), "A2B1 mBA"),
+            (b"A2B2", lut(b"mBA ", 3, 3), "A2B2 mBA"),
+            (b"B2A0", lut(b"mAB ", 3, 3), "B2A0 mAB"),
+            (b"B2A1", lut(b"mAB ", 3, 3), "B2A1 mAB"),
+            (b"B2A2", lut(b"mAB ", 3, 3), "B2A2 mAB"),
+            (b"gamt", lut(b"mBA ", 3, 1), "gamt mBA"),
+            (b"pre0", lut(b"mAB ", 3, 3), "pre0 mAB"),
+            (b"pre1", lut(b"mAB ", 3, 3), "pre1 mAB"),
+            (b"pre2", lut(b"mAB ", 3, 3), "pre2 mAB"),
+        ] {
+            add(&with(sig, element), false, label);
+        }
+        // Preview/gamut channel counts on a CMYK output
+        // profile, where the directions differ.
+        let prtr = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[
+                p236_base(),
+                vec![
+                    (b"A2B0" as &'static [u8; 4], p236_mft2(4, 3)),
+                    (b"B2A0", p236_mft2(3, 4)),
+                    (b"gamt", p236_mft2(4, 1)),
+                ],
+            ]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"prtr", b"CMYK", &tags)
+        };
+        for (sig, element, label) in [
+            (
+                b"pre0" as &'static [u8; 4],
+                p236_mft2(3, 4),
+                "pin: CMYK pre0 PCS to device mft2",
+            ),
+            (b"pre0", lut(b"mBA ", 3, 4), "pin: CMYK pre0 mBA"),
+            (b"gamt", lut(b"mAB ", 4, 1), "pin: CMYK gamt mAB"),
+        ] {
+            add(&prtr(sig, element), true, label);
+        }
+        for (sig, element, label) in [
+            (
+                b"pre0" as &'static [u8; 4],
+                p236_mft2(4, 3),
+                "CMYK pre0 device to PCS channels",
+            ),
+            (b"pre0", p236_mft2(3, 3), "CMYK pre0 three outputs"),
+            (
+                b"pre0",
+                lut(b"mBA ", 4, 3),
+                "CMYK pre0 mBA reversed channels",
+            ),
+            (b"gamt", lut(b"mBA ", 4, 1), "CMYK gamt mBA"),
+        ] {
+            add(&prtr(sig, element), false, label);
+        }
+        // clot: a clrt element, distinct non-empty
+        // 32-byte names with PCS values, as clrt.
+        let clrt = |kind: &[u8; 4], names: &[&[u8]]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            for name in names {
+                let mut field = [0u8; 32];
+                field[..name.len()].copy_from_slice(name);
+                e.extend_from_slice(&field);
+                e.extend_from_slice(&[0; 6]);
+            }
+            e
+        };
+        add(
+            &with(b"clot", clrt(b"clrt", &[b"cyan", b"magenta"])),
+            true,
+            "pin: clot clrt element",
+        );
+        add(
+            &with(b"clot", clrt(b"clot", &[b"cyan"])),
+            false,
+            "clot element kind clot",
+        );
+        add(
+            &with(b"clot", clrt(b"clrt", &[b"cyan", b"cyan"])),
+            false,
+            "clot duplicate name",
+        );
+        add(
+            &with(b"clot", clrt(b"clrt", &[b""])),
+            false,
+            "clot empty name",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC transform-direction/clot cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof249_png_exif_sensing_method() {
+        // SensingMethod states only its assigned
+        // values: 1 not defined, 2 one-chip, 3 two-chip,
+        // 4 three-chip, 5 colour-sequential area,
+        // 7 trilinear, 8 colour-sequential linear.
+        // Value 6 is unassigned, as the gaps already
+        // pinned in LightSource. The ordering of
+        // ISOSpeedLatitudeyyy/zzz and any required
+        // pairing of SensitivityType with the parameter
+        // tags it names stay unpinned: a stated type
+        // alone is already pinned valid (proof241/248).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>]| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d
+        };
+        let one = |tag: u16, value: u16| {
+            let mut field = [0u8; 4];
+            field[..2].copy_from_slice(&value.to_le_bytes());
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd(&[entry(0x8769, 4, 1, 26u32.to_le_bytes())]));
+            d.extend_from_slice(&ifd(&[entry(tag, 3, 1, field)]));
+            rgb(d)
+        };
+        for (value, label) in [
+            (1u16, "pin: SensingMethod 1 not defined"),
+            (2, "pin: SensingMethod 2 one-chip"),
+            (5, "pin: SensingMethod 5 colour-sequential area"),
+            (7, "pin: SensingMethod 7 trilinear"),
+            (8, "pin: SensingMethod 8 colour-sequential linear"),
+        ] {
+            add(&one(0xA217, value), true, label);
+        }
+        for (value, label) in [
+            (0u16, "SensingMethod 0"),
+            (6, "SensingMethod 6 unassigned"),
+            (9, "SensingMethod 9"),
+        ] {
+            add(&one(0xA217, value), false, label);
+        }
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf SensingMethod cases wrong: {bad:?}"
         );
     }
 }
