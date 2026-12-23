@@ -460,6 +460,39 @@ impl Lut3d {
     }
 }
 
+/// A `.cube` number in the grammar writers emit: optional
+/// `-`, digits, optional fraction with digits on both
+/// sides, optional exponent. `+0.5`, `.5`, `5.` and `-0`
+/// are silently-repaired variants (proof round 14), as
+/// are values that underflow to a signed zero.
+fn parse_cube_number(token: &str) -> Option<f32> {
+    let body = token.strip_prefix('-').unwrap_or(token);
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || (int_part.len() > 1 && int_part.starts_with('0'))
+        || frac_part.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+        || exponent.is_some_and(|e| {
+            let e = e.strip_prefix(['-', '+']).unwrap_or(e);
+            e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let v: f32 = token.parse().ok()?;
+    if v == 0.0 && token.starts_with('-') {
+        return None;
+    }
+    Some(v)
+}
+
 /// Parse `.cube` text. Accepts comments (`#`), blank lines,
 /// `TITLE`, `LUT_3D_SIZE`, `DOMAIN_MIN`/`DOMAIN_MAX`, and
 /// ignores unknown keywords before the data block (the spec
@@ -497,9 +530,8 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 if count >= 3 {
                     return Err(format!("line {}: too many values", lineno + 1));
                 }
-                let v: f32 = token
-                    .parse()
-                    .map_err(|_| format!("line {}: bad number {token:?}", lineno + 1))?;
+                let v: f32 = parse_cube_number(token)
+                    .ok_or_else(|| format!("line {}: bad number {token:?}", lineno + 1))?;
                 if !v.is_finite() || v.abs() > 1.0e6 {
                     return Err(format!("line {}: value out of range", lineno + 1));
                 }
@@ -552,6 +584,7 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 }
                 let n: usize = parts
                     .next()
+                    .filter(|t| crate::canonical::is_canonical_unsigned(t))
                     .and_then(|t| t.parse().ok())
                     .ok_or("bad LUT_3D_SIZE")?;
                 if parts.next().is_some() {
@@ -576,7 +609,7 @@ pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
                 for slot in target.iter_mut() {
                     let v: f32 = parts
                         .next()
-                        .and_then(|t| t.parse().ok())
+                        .and_then(parse_cube_number)
                         .ok_or("bad domain value")?;
                     if !v.is_finite() || v.abs() > 1.0e6 {
                         return Err("domain value not finite/bounded".into());

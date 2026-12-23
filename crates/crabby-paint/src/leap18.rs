@@ -1982,7 +1982,10 @@ pub fn dirty_rect(a: &Canvas, b: &Canvas, threshold: u8) -> Option<DirtyRect> {
     let (mut x0, mut y0, mut x1, mut y1, mut changed) = (w, h, 0usize, 0usize, 0usize);
     for y in 0..h {
         for x in 0..w {
-            let (pa, pb) = (a.pixels[y * w + x], b.pixels[y * w + x]);
+            // Alpha-0 stored RGB is invisible: canonicalise
+            // before comparing (proof round 14).
+            let canon = |p: u32| if p >> 24 == 0 { 0 } else { p };
+            let (pa, pb) = (canon(a.pixels[y * w + x]), canon(b.pixels[y * w + x]));
             if pa == pb {
                 continue;
             }
@@ -2029,7 +2032,10 @@ pub fn dirty_tiles(a: &Canvas, b: &Canvas, tile: u32, threshold: u8) -> Option<V
     let mut dirty = vec![false; cols * rows];
     for y in 0..h {
         for x in 0..w {
-            let (pa, pb) = (a.pixels[y * w + x], b.pixels[y * w + x]);
+            // Alpha-0 stored RGB is invisible: canonicalise
+            // before comparing (proof round 14).
+            let canon = |p: u32| if p >> 24 == 0 { 0 } else { p };
+            let (pa, pb) = (canon(a.pixels[y * w + x]), canon(b.pixels[y * w + x]));
             if pa == pb {
                 continue;
             }
@@ -2196,6 +2202,14 @@ impl Camera {
             && self.up.is_sane()
             && self.eye.sub(self.target).length() > 1.0e-6
             && self.up.length() > 1.0e-6
+            // Up parallel to the view direction can never
+            // form a basis: looking_at returned a camera
+            // whose project/render always refused (proof 14).
+            && self
+                .target
+                .sub(self.eye)
+                .normalized()
+                .is_some_and(|f| f.cross(self.up).length() > 1.0e-6)
             && self.fov_degrees.is_finite()
             && (1.0..=179.0).contains(&self.fov_degrees)
             && self.near.is_finite()
@@ -3242,13 +3256,47 @@ pub fn region_area(region: &PolygonRegion) -> Option<f32> {
     if !basic_polygon_ok(&region.outer) || region.holes.len() > MAX_BOOLEAN_POINTS {
         return None;
     }
-    let outer = signed_area_pts(&to_pts(&region.outer)).abs();
+    let outer_pts = to_pts(&region.outer);
+    let outer = signed_area_pts(&outer_pts).abs();
     let mut net = outer;
-    for hole in &region.holes {
+    // Holes must lie inside the outer loop and not overlap
+    // each other: a disjoint hole subtracted area it never
+    // removed, overlapping holes double-subtracted
+    // (proof round 14).
+    let total_hole_points: usize = region.holes.iter().map(Vec::len).sum();
+    if !work_ok(&[region.outer.len(), total_hole_points.max(1)])
+        || !work_ok(&[total_hole_points.max(1), total_hole_points.max(1)])
+    {
+        return None;
+    }
+    for (i, hole) in region.holes.iter().enumerate() {
         if !basic_polygon_ok(hole) {
             return None;
         }
-        net -= signed_area_pts(&to_pts(hole)).abs();
+        let hole_pts = to_pts(hole);
+        if hole_pts.iter().any(|&p| !point_in_pts(&outer_pts, p)) {
+            return None;
+        }
+        for a in 0..hole_pts.len() {
+            for b in 0..outer_pts.len() {
+                if segment_intersection(
+                    hole_pts[a],
+                    hole_pts[(a + 1) % hole_pts.len()],
+                    outer_pts[b],
+                    outer_pts[(b + 1) % outer_pts.len()],
+                )
+                .is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        for other in &region.holes[i + 1..] {
+            if polygons_intersect(hole, other) {
+                return None;
+            }
+        }
+        net -= signed_area_pts(&hole_pts).abs();
     }
     if net < -1.0e-6 {
         return None;

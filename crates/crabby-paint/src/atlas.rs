@@ -70,10 +70,19 @@ impl AtlasPlan {
         // Saturating: forged placements (pub fields) of
         // u32::MAX x u32::MAX overflowed the u64 sum, and
         // overlapping placements reported utilization > 1.
+        // Clip each placement to the sheet: a forged
+        // placement wholly outside covers none of it
+        // (proof round 14).
         let used: u64 = self
             .placements
             .iter()
-            .map(|p| p.width as u64 * p.height as u64)
+            .map(|p| {
+                let x0 = p.x.min(self.width) as u64;
+                let y0 = p.y.min(self.height) as u64;
+                let x1 = p.x.saturating_add(p.width).min(self.width) as u64;
+                let y1 = p.y.saturating_add(p.height).min(self.height) as u64;
+                x1.saturating_sub(x0) * y1.saturating_sub(y0)
+            })
             .fold(0u64, u64::saturating_add);
         (used as f64 / sheet as f64).min(1.0) as f32
     }
@@ -267,6 +276,7 @@ pub fn render_atlas(
         || plan.width > MAX_ATLAS_DIM
         || plan.height > MAX_ATLAS_DIM
         || plan.width as u64 * plan.height as u64 > MAX_ATLAS_PIXELS
+        || plan.placements.is_empty()
         || plan.placements.len() > MAX_SPRITES
         // The source list is capped too (proof round 12):
         // the duplicate scan is quadratic in it.
@@ -422,10 +432,21 @@ pub fn parse_manifest(text: &str) -> Result<AtlasPlan, String> {
             parse_u32(fields[3])?,
             parse_u32(fields[4])?,
         );
+        // Padding is a claim about the packing: placements
+        // honour it on every side, as pack_sprites emits
+        // (proof round 14).
         if pw == 0
             || ph == 0
-            || x.checked_add(pw).map(|e| e > width).unwrap_or(true)
-            || y.checked_add(ph).map(|e| e > height).unwrap_or(true)
+            || x < padding
+            || y < padding
+            || x.checked_add(pw)
+                .and_then(|e| e.checked_add(padding))
+                .map(|e| e > width)
+                .unwrap_or(true)
+            || y.checked_add(ph)
+                .and_then(|e| e.checked_add(padding))
+                .map(|e| e > height)
+                .unwrap_or(true)
         {
             return Err(format!("manifest line {}: placement out of sheet", i + 2));
         }
@@ -488,12 +509,20 @@ pub fn plan_batch_exports(
         return Vec::new();
     }
     let base = sanitize_sprite_name(base_name);
-    let ext = extension
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    // Only an optional single dot plus the bare extension:
+    // "..png", " png", "png." are not spellings to repair
+    // into a plan (proof round 14).
+    let bare = extension.strip_prefix('.').unwrap_or(extension);
+    if !bare.is_empty() && !bare.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let ext = bare.to_ascii_lowercase();
     let ext = if ext.is_empty() {
-        "png".to_string()
+        if extension.is_empty() {
+            "png".to_string()
+        } else {
+            return Vec::new();
+        }
     } else if matches!(
         ext.as_str(),
         "png"

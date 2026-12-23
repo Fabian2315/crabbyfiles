@@ -441,10 +441,14 @@ mod tests {
         assert!(decode_netpbm(b"P3\n1 1\n255\n1 2 3 4\n").is_err());
         assert!(decode_netpbm(b"P61 1\n255\n\x01\x02\x03").is_err());
         assert!(decode_netpbm(b"P3\n1 1\n255\n1 2 3 # ok\n").is_ok());
-        // QOI 3-channel stream with an RGBA op refused;
-        // lossless round-trip still preserves alpha-0 RGB.
+        // QOI 3-channel stream with an RGBA op refused.
+        // Alpha-0 RGB canonicalises on encode/decode
+        // (proof round 14, superseding lossless alpha-0 RGB).
         let c = canvas(1, 1, vec![CLEAR_RED]);
-        assert_eq!(decode_qoi(&encode_qoi(&c).unwrap()).unwrap(), c);
+        assert_eq!(
+            decode_qoi(&encode_qoi(&c).unwrap()).unwrap().pixels,
+            vec![0]
+        );
         let mut qoi = b"qoif".to_vec();
         qoi.extend_from_slice(&1u32.to_be_bytes());
         qoi.extend_from_slice(&1u32.to_be_bytes());

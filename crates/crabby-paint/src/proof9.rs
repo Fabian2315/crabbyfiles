@@ -256,7 +256,8 @@ mod tests {
 
     #[test]
     fn atlas_manifest_numbers_are_canonical() {
-        let good = "# crabby-atlas 1 64x64 padding=2\nhero 0 0 16 16\n";
+        // Placement honours the declared padding (proof 14).
+        let good = "# crabby-atlas 1 64x64 padding=2\nhero 2 2 16 16\n";
         assert!(parse_manifest(good).is_ok());
         for bad in [
             "# crabby-atlas 1 +64x64 padding=2\nhero 0 0 16 16\n",
