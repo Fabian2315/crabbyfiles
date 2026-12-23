@@ -401,8 +401,16 @@ impl TzifZone {
         if !self.is_valid() {
             return None;
         }
-        if let Some(last) = self.transitions.last() {
-            if unix > last.unix {
+        // The footer governs after the last transition --
+        // and at every instant when there are no recorded
+        // transitions at all (proof round 13: a footer-only
+        // zone read as standard time all July).
+        let after_last = self
+            .transitions
+            .last()
+            .map_or(true, |last| unix > last.unix);
+        if after_last {
+            {
                 if let Some(footer) = &self.footer {
                     if let Ok(tz) = parse_posix_tz(footer) {
                         if let Some((offset_secs, is_dst, abbrev)) = posix_offset_at(&tz, unix) {
@@ -464,11 +472,21 @@ impl TzifZone {
     }
 
     /// Distinct UTC offsets this zone ever uses, sorted.
+    /// Footer offsets count: a footer-only zone's DST
+    /// offset is a real offset of the zone (proof 13).
     pub fn distinct_offsets(&self) -> Vec<i32> {
         if !self.is_valid() {
             return Vec::new();
         }
         let mut offsets: Vec<i32> = self.types.iter().map(|t| t.offset_secs).collect();
+        if let Some(footer) = &self.footer {
+            if let Ok(tz) = parse_posix_tz(footer) {
+                offsets.push(tz.std_offset_secs);
+                if let Some(dst) = &tz.dst {
+                    offsets.push(dst.offset_secs);
+                }
+            }
+        }
         offsets.sort_unstable();
         offsets.dedup();
         offsets
@@ -1323,13 +1341,15 @@ fn parse_ics_datetime(
     let td = digits(time_part)?;
     let (y, m, day) = (num(&dd[0..4]), num(&dd[4..6]) as u32, num(&dd[6..8]) as u32);
     let (hh, mm, ss) = (num(&td[0..2]), num(&td[2..4]), num(&td[4..6]));
-    // Second 60 is a leap second: only 23:59:60 can be one.
-    // `12:00:60` used to clamp silently to 12:00:59.
+    // Second 60 is a leap second: only 23:59:60 can be
+    // one, and only on Jun 30 / Dec 31, the month ends
+    // that can carry one. `12:00:60` (or Jun 15 23:59:60)
+    // used to clamp silently to :59 and keep the event.
     if !is_valid_date(y, m, day)
         || hh > 23
         || mm > 59
         || ss > 60
-        || (ss == 60 && !(hh == 23 && mm == 59))
+        || (ss == 60 && !(hh == 23 && mm == 59 && matches!((m, day), (6, 30) | (12, 31))))
     {
         return None;
     }
@@ -1653,19 +1673,22 @@ pub fn ics_event_occurrences(
 
 /// Merged busy intervals of a whole calendar inside
 /// `[from_unix, to_unix)` (occurrences clipped to the
-/// window, overlaps coalesced). Every event (up to
-/// [`MAX_ICS_EVENTS`]) contributes up to 512 occurrences, so
-/// the raw set is bounded by construction; it is merged
-/// here rather than through `leap6::merge_intervals`, whose
-/// 4096-input cap silently dropped later events' busy time
-/// (proof round 8).
+/// window, overlaps coalesced). The window is expanded in
+/// 256-day chunks so a daily event's occurrences are not
+/// truncated at the 512-occurrence expansion cap, which
+/// invented free time past ~17 months (proof round 13);
+/// a window over ten years is refused (empty, like an
+/// invalid offset in [`ics_free_slots`]) rather than
+/// partially expanded. Merged here rather than through
+/// `leap6::merge_intervals`, whose 4096-input cap silently
+/// dropped later events' busy time (proof round 8).
 pub fn ics_busy_intervals(
     cal: &IcsCalendar,
     from_unix: i64,
     to_unix: i64,
     offset_min: i32,
 ) -> Vec<TimeInterval> {
-    if from_unix >= to_unix {
+    if from_unix >= to_unix || to_unix as i128 - from_unix as i128 > 10 * 366 * 86_400 {
         return Vec::new();
     }
     let mut raw = Vec::new();
@@ -1674,15 +1697,30 @@ pub fn ics_busy_intervals(
         if len <= 0 {
             continue;
         }
-        // Look back one occurrence length so an event that
-        // started before the window still blocks its tail.
-        let look_from = from_unix.saturating_sub(len);
-        for start in ics_event_occurrences(event, look_from, to_unix, 512, offset_min) {
-            let s = start.max(from_unix);
-            let e = start.saturating_add(len).min(to_unix);
-            if let Some(iv) = TimeInterval::new(s, e) {
-                raw.push(iv);
+        // Chunk by occurrence-start window; the first chunk
+        // looks back one occurrence length so an event that
+        // started before the window still blocks its tail,
+        // and later chunks inherit long occurrences through
+        // the merge (their ends clip to `to_unix`, not to
+        // the chunk end).
+        let mut chunk_from = from_unix;
+        let mut first = true;
+        while chunk_from < to_unix {
+            let chunk_to = chunk_from.saturating_add(256 * 86_400).min(to_unix);
+            let look_from = if first {
+                chunk_from.saturating_sub(len)
+            } else {
+                chunk_from
+            };
+            for start in ics_event_occurrences(event, look_from, chunk_to, 512, offset_min) {
+                let s = start.max(from_unix);
+                let e = start.saturating_add(len).min(to_unix);
+                if let Some(iv) = TimeInterval::new(s, e) {
+                    raw.push(iv);
+                }
             }
+            first = false;
+            chunk_from = chunk_to;
         }
     }
     raw.sort_unstable();

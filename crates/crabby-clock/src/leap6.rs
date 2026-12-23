@@ -179,6 +179,9 @@ pub fn movable_feasts(year: i64) -> Option<Vec<(MovableFeast, CivilDate)>> {
 /// Next Western Easter strictly after `date` (searches at
 /// most two years forward, which always suffices).
 pub fn next_western_easter(date: CivilDate) -> Option<CivilDate> {
+    if !date.is_valid() {
+        return None;
+    }
     for year in date.year..=date.year.saturating_add(1) {
         if let Some(easter) = western_easter(year) {
             if easter > date {
@@ -373,8 +376,14 @@ impl FiscalCalendar {
         let result = CivilDate::new(month_anchor.year, month_anchor.month, day)?;
         // The named day must lie inside this fiscal year; a
         // mid-month start makes early period-1 days belong
-        // to the previous year.
-        (result >= start && result <= end).then_some(result)
+        // to the previous year. It must also sit in the
+        // named period: with an Oct 15 start, "period 2,
+        // day 1" (Nov 1) is period 1 by `position`, so
+        // returning it made this a false inverse (proof 13).
+        (result >= start
+            && result <= end
+            && self.position(result).map(|p| p.period) == Some(period))
+        .then_some(result)
     }
 }
 
@@ -441,6 +450,9 @@ pub struct Retail445Position {
 
 /// 4-4-5 position of `date`.
 pub fn retail_445_position(date: CivilDate) -> Option<Retail445Position> {
+    if !date.is_valid() {
+        return None;
+    }
     // The fiscal year containing `date` is labelled by the
     // Jan-31 year at its end; try the two candidates.
     for fiscal_year in [date.year, date.year.checked_add(1)?] {
@@ -1267,10 +1279,11 @@ fn month_day_matches(date: CivilDate, by_month_day: &[i8]) -> bool {
     })
 }
 
-/// Candidate dates of one month under BYDAY/BYMONTHDAY
-/// (union when both present, per RFC expansion within a
-/// month for MONTHLY/YEARLY; all days when neither present
-/// only if `all_days`).
+/// Candidate dates of one month under BYDAY/BYMONTHDAY.
+/// When both are present BYDAY limits BYMONTHDAY (RFC 5545
+/// "Friday the 13th": FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13),
+/// it does not union every Friday with every 13th
+/// (proof round 13).
 fn month_candidates(
     year: i64,
     month: u32,
@@ -1304,7 +1317,9 @@ fn month_candidates(
                 Some(o) => (last - day) / 7 + 1 == (-(o as i32)) as u32,
             }
         });
-        if by_md || by_wd {
+        let md_ok = rule.by_month_day.is_empty() || by_md;
+        let wd_ok = rule.by_day.is_empty() || by_wd;
+        if md_ok && wd_ok {
             out.push(date);
         }
     }
@@ -1424,10 +1439,11 @@ pub(crate) fn expand_rrule_window(
         }
         seen_count < count_limit && raw.len() < retain_limit
     };
-    // DTSTART first (see doc comment).
-    if !push(start_date, &mut raw) && raw.len() >= retain_limit {
-        // fall through to filtering
-    } else {
+    // DTSTART first (see doc comment). When that push
+    // already exhausts COUNT (COUNT=1) or the retain cap,
+    // expansion is done: continuing minted a second
+    // occurrence for COUNT=1 (proof round 13).
+    if push(start_date, &mut raw) {
         let interval = rule.interval.max(1) as i64;
         match rule.freq {
             RruleFreq::Daily => {
@@ -1824,6 +1840,7 @@ fn valid_solar_inputs(lat_deg: f64, lon_deg: f64, date: CivilDate, offset_min: i
         && lat_deg.abs() <= 90.0
         && lon_deg.abs() <= 180.0
         && (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+        && date.is_valid()
         && (0..=9999).contains(&date.year)
 }
 
@@ -2378,6 +2395,9 @@ pub fn next_anniversary(
     after: CivilDate,
     policy: MonthEndPolicy,
 ) -> Option<(CivilDate, u32)> {
+    if !date.is_valid() || !after.is_valid() {
+        return None;
+    }
     for years in 1..=200i64 {
         if let Some(candidate) = date.add_years(years, policy) {
             if candidate > after {
@@ -2469,6 +2489,9 @@ pub fn countdown_progress(
 /// Whether `date` is a leap day, and the next leap day
 /// strictly after it.
 pub fn next_leap_day(after: CivilDate) -> Option<CivilDate> {
+    if !after.is_valid() {
+        return None;
+    }
     for year in after.year..=after.year.saturating_add(8) {
         if is_leap_year(year) {
             if let Some(feb29) = CivilDate::new(year, 2, 29) {
@@ -2490,6 +2513,9 @@ pub fn days_until_month_day(
     day: u32,
     policy: MonthEndPolicy,
 ) -> Option<(CivilDate, i64)> {
+    if !after.is_valid() {
+        return None;
+    }
     // Anchor via a leap year so Feb 29 is representable.
     let anchor = CivilDate::new(2024, month, day)?;
     for years in 0..=2i64 {

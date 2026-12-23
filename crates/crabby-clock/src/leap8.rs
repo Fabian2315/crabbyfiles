@@ -946,7 +946,9 @@ pub fn unix_to_cocoa(unix_secs: i64) -> f64 {
 /// Lotus 1-2-3 compatibility bug) is refused rather than
 /// mapped onto a real day, as are serials below 1.
 pub fn excel_1900_serial_to_unix(serial: f64) -> Option<i64> {
-    if !serial.is_finite() || !(1.0..=2_958_466.0).contains(&serial) {
+    // Exclusive cap: 2958466 is 10000-01-01, a day past
+    // Excel's maximum (proof round 13).
+    if !serial.is_finite() || !(1.0..2_958_466.0).contains(&serial) {
         return None;
     }
     if (60.0..61.0).contains(&serial) {
@@ -971,14 +973,15 @@ pub fn unix_to_excel_1900_serial(unix_secs: i64) -> Option<f64> {
     // 1900-03-01 is 59 real days after 1900-01-01.
     let bug = if since >= 59 * 86_400 { 1.0 } else { 0.0 };
     let serial = since as f64 / 86_400.0 + 1.0 + bug;
-    // Never mint a serial the inverse refuses (proof 12).
-    (serial <= 2_958_466.0).then_some(serial)
+    // Never mint a serial the inverse refuses (proof 12),
+    // including the year-10000 serial (proof 13).
+    (serial < 2_958_466.0).then_some(serial)
 }
 
 /// Excel 1904-system serial to Unix seconds (serial 0 is
 /// 1904-01-01; no fictitious leap day in this system).
 pub fn excel_1904_serial_to_unix(serial: f64) -> Option<i64> {
-    if !serial.is_finite() || !(0.0..=2_957_004.0).contains(&serial) {
+    if !serial.is_finite() || !(0.0..2_957_004.0).contains(&serial) {
         return None;
     }
     Some(MAC_EPOCH_UNIX + (serial * 86_400.0).round() as i64)
@@ -991,7 +994,7 @@ pub fn unix_to_excel_1904_serial(unix_secs: i64) -> Option<f64> {
         return None;
     }
     let serial = since as f64 / 86_400.0;
-    (serial <= 2_957_004.0).then_some(serial)
+    (serial < 2_957_004.0).then_some(serial)
 }
 
 /// OLE Automation date (days since 1899-12-30) to Unix
@@ -999,7 +1002,7 @@ pub fn unix_to_excel_1904_serial(unix_secs: i64) -> Option<f64> {
 /// part has sign quirks in the original definition that
 /// are not modelled here.
 pub fn ole_date_to_unix(ole: f64) -> Option<i64> {
-    if !ole.is_finite() || !(0.0..=2_958_466.0).contains(&ole) {
+    if !ole.is_finite() || !(0.0..2_958_466.0).contains(&ole) {
         return None;
     }
     Some(OLE_EPOCH_UNIX + (ole * 86_400.0).round() as i64)
@@ -1012,7 +1015,7 @@ pub fn unix_to_ole_date(unix_secs: i64) -> Option<f64> {
         return None;
     }
     let ole = since as f64 / 86_400.0;
-    (ole <= 2_958_466.0).then_some(ole)
+    (ole < 2_958_466.0).then_some(ole)
 }
 
 /// Classic Mac OS seconds (unsigned 32-bit count since
