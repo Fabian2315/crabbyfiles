@@ -476,8 +476,16 @@ fn parse_iloc(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<IlocItem>>
         }
         let mut extents = Vec::new();
         for _ in 0..extent_count {
-            if index_size > 0 {
-                read(bytes, &mut at, index_size)?; // extent_index
+            if index_size > 0 && read(bytes, &mut at, index_size)? == 0 {
+                // extent_index is only used by item-offset
+                // construction (1-based into the item's
+                // 'iloc' references, itself refused below
+                // as unverifiable) and the value 0 is
+                // reserved: a present index field carrying
+                // it is a form no reader agrees on. A
+                // nonzero index on a file/idat item is
+                // unused and not acted on.
+                return None;
             }
             let offset = base_offset.checked_add(read(bytes, &mut at, offset_size)?)?;
             let length = read(bytes, &mut at, length_size)?;
@@ -502,7 +510,7 @@ fn derived_output_dimensions(
     item_type: &[u8; 4],
     item: &IlocItem,
     idat: Option<(usize, usize)>,
-) -> Option<(u32, u32, u64)> {
+) -> Option<(u32, u32, u64, u64, u64, u64)> {
     let (_, construction, data_reference, extents) = item;
     if *data_reference != 0 || extents.is_empty() {
         return None; // external file / no payload
@@ -582,7 +590,20 @@ fn derived_output_dimensions(
     } else {
         0
     };
-    Some((w, h, tiles))
+    // Payload exactness is judged by the caller once the
+    // iref walk has counted the dimg inputs: a grid
+    // payload is exactly its header, an iovl payload its
+    // header plus one signed offset pair (stride bytes)
+    // per input, in reference order. Return the total
+    // located length, the header length, and the stride.
+    let stride = if item_type == b"grid" {
+        0
+    } else if wide {
+        8
+    } else {
+        4
+    };
+    Some((w, h, tiles, total, needed as u64, stride))
 }
 
 /// One `ipco` property, in box order (its 1-based position
@@ -741,6 +762,122 @@ fn clap_fits_canvas(
         || (rotated && axis(wn, wd, hon, hod, canvas.1) && axis(hn, hd, von, vod, canvas.0))
 }
 
+/// Parse a `meta` > `dinf` box exactly: it contains one
+/// `dref` and nothing else; the `dref` is a version-0
+/// full box whose entry_count matches its `url `/`urn `
+/// children, each exactly formed (only flag bit 0,
+/// self-contained, is defined; a self-contained entry
+/// carries no location, any other location/name is a
+/// non-empty NUL-terminated string consumed whole).
+/// Whether an entry is ever named by an `iloc`
+/// data_reference_index is the caller's check (nonzero
+/// references are refused there as unverifiable); an
+/// unused entry is inert, a malformed table is not.
+fn parse_dinf(bytes: &[u8], payload: usize, end: usize) -> Option<()> {
+    let string = |body: &[u8]| -> Option<usize> {
+        let nul = body.iter().position(|b| *b == 0)?;
+        (nul > 0).then_some(nul + 1)
+    };
+    let mut at = payload;
+    let mut saw_dref = false;
+    while at < end {
+        let (kind, child_payload, child_end) = isobmff_box(bytes, at, end)?;
+        if kind != b"dref" || saw_dref {
+            return None; // one dref, and only a dref, in dinf
+        }
+        saw_dref = true;
+        let body = &bytes[child_payload..child_end];
+        if body.len() < 8 || body[..4] != [0, 0, 0, 0] {
+            return None;
+        }
+        let entry_count = u32::from_be_bytes(body[4..8].try_into().ok()?);
+        if entry_count > 4096 {
+            return None;
+        }
+        let mut entry = child_payload + 8;
+        let mut entries = 0u32;
+        while entry < child_end {
+            let (kind, entry_payload, entry_end) = isobmff_box(bytes, entry, child_end)?;
+            let body = &bytes[entry_payload..entry_end];
+            if body.len() < 4 || body[..3] != [0, 0, 0] || body[3] & !1 != 0 {
+                return None; // version 0, only self-contained flag
+            }
+            let self_contained = body[3] & 1 != 0;
+            let rest = &body[4..];
+            match kind {
+                b"url " => {
+                    if self_contained {
+                        if !rest.is_empty() {
+                            return None;
+                        }
+                    } else if string(rest)? != rest.len() {
+                        return None;
+                    }
+                }
+                b"urn " => {
+                    let name_len = string(rest)?;
+                    let location = &rest[name_len..];
+                    if self_contained {
+                        if !location.is_empty() {
+                            return None;
+                        }
+                    } else if string(location)? != location.len() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            entries += 1;
+            entry = entry_end;
+        }
+        if entries != entry_count {
+            return None;
+        }
+        at = child_end;
+    }
+    saw_dref.then_some(())
+}
+
+/// Parse a `meta` > `grpl` box: each child is an
+/// EntityToGroupBox — version/flags (grouping-type
+/// specific, not pinned), group_id, entity count, that
+/// many entity_ids, then optional grouping-type
+/// extension bytes. Returns (grouping type, group_id,
+/// entity_ids). An empty or truncated group fails
+/// closed; group_id/entity collisions are the caller's
+/// check, which owns the item set. An entity_id naming
+/// no declared item is not refused: at file level it
+/// may resolve to a track or another group, which this
+/// still-image walk does not model.
+fn parse_grpl(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<([u8; 4], u32, Vec<u32>)>> {
+    let mut groups = Vec::new();
+    let mut at = payload;
+    while at < end {
+        let (kind, child_payload, child_end) = isobmff_box(bytes, at, end)?;
+        let body = &bytes[child_payload..child_end];
+        if body.len() < 12 {
+            return None;
+        }
+        let group_id = u32::from_be_bytes(body[4..8].try_into().ok()?);
+        let count = u32::from_be_bytes(body[8..12].try_into().ok()?);
+        if count == 0 || count > 4096 || body.len() < 12 + 4 * count as usize {
+            return None;
+        }
+        let mut entities = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            entities.push(u32::from_be_bytes(
+                body[12 + 4 * i..16 + 4 * i].try_into().ok()?,
+            ));
+        }
+        groups.push((kind.try_into().ok()?, group_id, entities));
+        if groups.len() > 4096 {
+            return None;
+        }
+        at = child_end;
+    }
+    Some(groups)
+}
+
 /// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
 /// `meta` > `iprp` > `ipco` > `ispe` property path (the
 /// only place the format puts them; an `ispe` planted in
@@ -784,7 +921,16 @@ fn clap_fits_canvas(
 /// formed) describe the image; duplicates, a `meta`
 /// nested in `meta`, and reserved full-box flags in
 /// `meta`/`iinf`/`iloc` fail closed rather than merge
-/// partial descriptions. Extents have no zero-length or
+/// partial descriptions. Item_ID 0 and a nonzero infe
+/// protection index name no readable item; a present
+/// `extent_index` carrying the reserved value 0, a
+/// duplicate or malformed `dinf`/`dref` table, and a
+/// duplicate `grpl` or a group whose ID collides with
+/// an item/another group (an entity in two `altr`
+/// groups, a `ster` group that is not a pair) likewise
+/// fail closed. A grid payload is exactly its header
+/// and an overlay payload its header plus one offset
+/// pair per `dimg` input. Extents have no zero-length or
 /// within-item overlapping forms: external data references and
 /// item-offset construction are unverifiable here, and
 /// only a payload-less derivation (`iden`/`tmap`/`sato`)
@@ -815,6 +961,9 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut iloc_items: Vec<IlocItem> = Vec::new();
     let mut saw_iloc = false;
     let mut saw_meta = false;
+    let mut saw_dinf = false;
+    let mut saw_grpl = false;
+    let mut groups: Vec<([u8; 4], u32, Vec<u32>)> = Vec::new();
     let mut saw_iinf = false;
     let mut saw_hdlr = false;
     let mut idat: Option<(usize, usize)> = None;
@@ -1049,21 +1198,36 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                                 // no derived item can hide in
                                 // one, yet ipma/iref can still
                                 // name the item.
-                                let (item_id, item_type) = match body.first() {
+                                let (item_id, item_type, protection) = match body.first() {
                                     Some(2) if body.len() >= 12 => (
                                         u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
                                         &body[8..12],
+                                        u16::from_be_bytes(body[6..8].try_into().ok()?),
                                     ),
                                     Some(3) if body.len() >= 14 => (
                                         u32::from_be_bytes(body[4..8].try_into().ok()?),
                                         &body[10..14],
+                                        u16::from_be_bytes(body[8..10].try_into().ok()?),
                                     ),
-                                    Some(0..=1) if body.len() >= 6 => (
+                                    Some(0..=1) if body.len() >= 8 => (
                                         u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
                                         &[][..],
+                                        u16::from_be_bytes(body[6..8].try_into().ok()?),
                                     ),
                                     _ => return None,
                                 };
+                                if item_id == 0 || protection != 0 {
+                                    // Item_ID 0 is the no-item
+                                    // sentinel, not a displayable
+                                    // item however consistently
+                                    // pitm/ipma/iloc name it; a
+                                    // nonzero protection index
+                                    // names an encrypted item
+                                    // whose located bytes are not
+                                    // the coded data a decoder
+                                    // would read.
+                                    return None;
+                                }
                                 if items.iter().any(|(id, ..)| *id == item_id)
                                     || items.len() >= 4096
                                 {
@@ -1139,6 +1303,20 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                             return None;
                         }
                     }
+                    b"dinf" => {
+                        if saw_dinf {
+                            return None; // one data-information table
+                        }
+                        saw_dinf = true;
+                        parse_dinf(bytes, payload, child_end)?;
+                    }
+                    b"grpl" => {
+                        if saw_grpl {
+                            return None; // one groups list
+                        }
+                        saw_grpl = true;
+                        groups = parse_grpl(bytes, payload, child_end)?;
+                    }
                     b"meta" => {
                         return None; // meta does not nest in meta
                     }
@@ -1165,14 +1343,25 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     // Every derived item's output canvas is bounded, and
     // counts toward the reported geometry.
-    let mut derived_dims: Vec<(u32, [u8; 4], (u32, u32), u64)> = Vec::new();
+    // (item, type, canvas, grid tiles, payload total,
+    // header length, iovl offset-pair stride)
+    let mut derived_dims: Vec<(u32, [u8; 4], (u32, u32), u64, u64, u64, u64)> = Vec::new();
     for (item_id, item_type) in &derived {
         let item = iloc_items.iter().find(|(id, ..)| id == item_id)?;
-        let (w, h, tiles) = derived_output_dimensions(bytes, item_type, item, idat)?;
+        let (w, h, tiles, total, header_len, stride) =
+            derived_output_dimensions(bytes, item_type, item, idat)?;
         if w as u64 * h as u64 > largest.0 as u64 * largest.1 as u64 {
             largest = (w, h);
         }
-        derived_dims.push((*item_id, *item_type, (w, h), tiles));
+        derived_dims.push((
+            *item_id,
+            *item_type,
+            (w, h),
+            tiles,
+            total,
+            header_len,
+            stride,
+        ));
     }
     // Item lookup by ID (sorted positions; IDs are unique
     // by the iinf walk above).
@@ -1188,6 +1377,35 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             .ok()
             .map(|at| item_positions[at].1)
     };
+    // Entity groups are exact: a group_id collides with
+    // no other group and no item_ID, no entity repeats
+    // within a group, an entity is mapped to only one
+    // 'altr' group, and a 'ster' group is a pair.
+    let mut group_ids: Vec<u32> = groups.iter().map(|(_, id, _)| *id).collect();
+    group_ids.sort_unstable();
+    if group_ids.windows(2).any(|pair| pair[0] == pair[1])
+        || group_ids.iter().any(|id| item_at(*id).is_some())
+    {
+        return None;
+    }
+    let mut altr_entities: Vec<u32> = Vec::new();
+    for (kind, _, entities) in &groups {
+        let mut sorted = entities.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        if kind == b"altr" {
+            altr_entities.extend_from_slice(entities);
+        }
+        if kind == b"ster" && entities.len() != 2 {
+            return None;
+        }
+    }
+    altr_entities.sort_unstable();
+    if altr_entities.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
     // ipma associations are exact: the item is declared,
     // the index names a real ipco property, no association
     // repeats (across ipma boxes either), and an item
@@ -1208,7 +1426,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let mut singletons: Vec<(u32, [u8; 4])> = Vec::new();
     let mut item_canvas: Vec<Option<(u32, u32)>> = vec![None; items.len()];
-    for (item_id, _, dims, _) in &derived_dims {
+    for (item_id, _, dims, ..) in &derived_dims {
         item_canvas[item_at(*item_id)?] = Some(*dims);
     }
     let mut clap_items: Vec<Vec<usize>> = vec![Vec::new(); props.len()];
@@ -1232,7 +1450,7 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 // states that item's own geometry, so it
                 // must equal the grid/overlay output
                 // canvas, not a tile size.
-                if let Some((_, _, canvas, _)) = derived_dims.iter().find(|(id, ..)| id == item_id)
+                if let Some((_, _, canvas, ..)) = derived_dims.iter().find(|(id, ..)| id == item_id)
                 {
                     if canvas != &(*w, *h) {
                         return None;
@@ -1353,9 +1571,9 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 if from_type == b"iden" && to_items.len() != 1 {
                     return None;
                 }
-                if let Some((_, _, _, tiles)) = derived_dims
+                if let Some((_, _, _, tiles, ..)) = derived_dims
                     .iter()
-                    .find(|(id, ty, _, _)| id == from_item && ty == b"grid")
+                    .find(|(id, ty, ..)| id == from_item && ty == b"grid")
                 {
                     if to_items.len() as u64 != *tiles {
                         return None;
@@ -1387,6 +1605,27 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 .iter()
                 .any(|(kind, from, _)| kind == b"dimg" && from == item_id)
         {
+            return None;
+        }
+    }
+    // Derived payloads are exact once the dimg inputs are
+    // counted (the derived read itself runs before the
+    // iref walk): a grid payload is exactly its header,
+    // an iovl payload its header plus one offset pair
+    // per input. Trailing grid bytes, or an overlay
+    // missing/extra layer offsets, state a composition
+    // no decoder reads that way.
+    for (item_id, item_type, _, _, total, header_len, stride) in &derived_dims {
+        let inputs = references
+            .iter()
+            .find(|(kind, from, _)| kind == b"dimg" && from == item_id)
+            .map_or(0, |(_, _, to)| to.len()) as u64;
+        let expected = if item_type == b"grid" {
+            *header_len
+        } else {
+            header_len + inputs * stride
+        };
+        if *total != expected {
             return None;
         }
     }
@@ -5886,6 +6125,7 @@ mod proof223b_tests {
         iovl_ok.extend_from_slice(&[0; 8]);
         iovl_ok.extend_from_slice(&800u32.to_be_bytes());
         iovl_ok.extend_from_slice(&600u32.to_be_bytes());
+        iovl_ok.extend_from_slice(&[0; 8]); // one input's offset pair (proof228)
         assert!(cover_from("image/heic", &heic_derived(b"iovl", &iovl_ok, 0)).is_some());
     }
 
@@ -6628,6 +6868,7 @@ mod proof223b_tests {
         iovl.extend_from_slice(&[0; 8]);
         iovl.extend_from_slice(&800u32.to_be_bytes());
         iovl.extend_from_slice(&600u32.to_be_bytes());
+        iovl.extend_from_slice(&[0; 16]); // two inputs' offset pairs (proof228)
         let overlay = |iref: Option<&[u8]>| g_heic(&iovl_items, &iovl, iref, &ispe(800, 600), &[]);
         let ok = e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 3, &[4])]);
         assert!(
@@ -7874,6 +8115,459 @@ mod proof223b_tests {
         assert!(
             cover_from("image/heic", &p226_heic(&idat, bad_ref)).is_none(),
             "idat construction, external data reference"
+        );
+    }
+    // ---- proof228 seeded helpers ----
+    /// Raw iloc v1, offset/length/index sizes 4, one entry
+    /// for item 1: given construction and (extent_index,
+    /// offset, length) extents.
+    fn p228_iloc_indexed(construction: u16, extents: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut body = vec![1u8, 0, 0, 0];
+        body.push(0x44); // offset_size=4, length_size=4
+        body.push(0x04); // base_offset_size=0, index_size=4
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&construction.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes()); // data_reference
+        body.extend_from_slice(&(extents.len() as u16).to_be_bytes());
+        for (index, offset, length) in extents {
+            body.extend_from_slice(&index.to_be_bytes());
+            body.extend_from_slice(&offset.to_be_bytes());
+            body.extend_from_slice(&length.to_be_bytes());
+        }
+        bx(b"iloc", &body)
+    }
+    fn p228_dinf(entries: &[Vec<u8>], dref_version: u8, count: u32) -> Vec<u8> {
+        let mut dref_body = vec![dref_version, 0, 0, 0];
+        dref_body.extend_from_slice(&count.to_be_bytes());
+        for entry in entries {
+            dref_body.extend_from_slice(entry);
+        }
+        bx(b"dinf", &bx(b"dref", &dref_body))
+    }
+    fn p228_url(flags: u8, location: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, flags];
+        body.extend_from_slice(location);
+        bx(b"url ", &body)
+    }
+    fn p228_group(kind: &[u8; 4], group_id: u32, entities: &[u32], tail: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, 0]; // version/flags
+        body.extend_from_slice(&group_id.to_be_bytes());
+        body.extend_from_slice(&(entities.len() as u32).to_be_bytes());
+        for entity in entities {
+            body.extend_from_slice(&entity.to_be_bytes());
+        }
+        body.extend_from_slice(tail);
+        bx(kind, &body)
+    }
+
+    #[test]
+    fn proof228_heif_item_id_zero_and_protection_refused() {
+        // Item_ID 0 is the no-item sentinel (pitm naming it
+        // was already refused as undeclared); declaring it
+        // in infe and aligning pitm/ipma/iloc on it must
+        // not resurrect it as a displayable item. Likewise
+        // a nonzero infe protection index names an
+        // encrypted item whose payload this walk cannot
+        // read as coded data, however well located.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        assert!(
+            cover_from("image/heic", &p226_heic(&[], ok)).is_some(),
+            "valid"
+        );
+        let zero_items = [(0u16, b"hvc1" as &[u8; 4], 0u8), (2, b"hvc1", 0)];
+        let pitm0 = p_pitm(0, 0, 0);
+        let ipma0 = e_ipma(0, 0, &[(0, &[(true, 1)])]);
+        let iloc0: &[(u16, u16, u16, &[(u32, u32)])] = &[(0, 0, 0, &[(u32::MAX, 9)])];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &zero_items,
+                    Some(&pitm0),
+                    None,
+                    &[],
+                    &ispe(640, 480),
+                    &ipma0,
+                    Some(iloc0),
+                    b"hevc-data",
+                )
+            )
+            .is_none(),
+            "item_ID 0 declared and primary"
+        );
+        // A non-primary item 0 beside a valid primary.
+        let zero_extra = [(1u16, b"hvc1" as &[u8; 4], 0u8), (0, b"Exif", 1)];
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &zero_extra,
+                    None,
+                    None,
+                    &[],
+                    &ispe(640, 480),
+                    &[],
+                    Some(ok),
+                    b"hevc-data",
+                )
+            )
+            .is_none(),
+            "item_ID 0 declared, non-primary"
+        );
+        // Protection index on the primary (mutate the infe
+        // protection field of a valid file: infe v2 body is
+        // version/flags, item_ID, protection, type).
+        let valid = p226_heic(&[], ok);
+        let infe_at = p226_find(&valid, b"infe") as usize;
+        let mut protected = valid.clone();
+        protected[infe_at + 4 + 4 + 2 + 1] = 1; // protection low byte
+        assert!(
+            cover_from("image/heic", &protected).is_none(),
+            "primary item protection index 1"
+        );
+        // Protection on a non-primary item too.
+        let second_infe = valid[infe_at + 4..]
+            .windows(4)
+            .position(|w| w == b"infe")
+            .expect("second infe")
+            + infe_at
+            + 4;
+        let mut protected2 = valid.clone();
+        protected2[second_infe + 4 + 4 + 2 + 1] = 1;
+        assert!(
+            cover_from("image/heic", &protected2).is_none(),
+            "non-primary item protection index 1"
+        );
+    }
+
+    #[test]
+    fn proof228_heif_extent_index_reserved_zero() {
+        // extent_index is only used by item-offset
+        // construction (where it 1-based-indexes the
+        // item's 'iloc' references) and the value 0 is
+        // reserved. A present index field carrying the
+        // reserved value is a form no reader agrees on,
+        // whatever the construction; a nonzero index on a
+        // file/idat item is unused and stays accepted, and
+        // item-offset construction stays refused outright
+        // (already pinned, restated with an index field).
+        let probe = p227_heic_raw_iloc(&p228_iloc_indexed(0, &[(1, 0, 9)]));
+        let mdat_at = p226_find(&probe, b"mdat") + 4;
+        for (index, label, accepted) in [
+            (1u32, "extent_index 1, file offset", true),
+            (7, "extent_index 7 unused, file offset", true),
+            (0, "extent_index 0 reserved, file offset", false),
+        ] {
+            let file = p227_heic_raw_iloc(&p228_iloc_indexed(0, &[(index, mdat_at, 9)]));
+            assert_eq!(
+                cover_from("image/heic", &file).is_some(),
+                accepted,
+                "{label}"
+            );
+        }
+        // Idat construction with an index field: same rule.
+        let idat = bx(b"idat", b"exif-data");
+        let build_idat = |index: u32| -> Vec<u8> {
+            let items = [
+                (1u16, b"hvc1" as &[u8; 4], 0u8),
+                (2, b"hvc1", 0),
+                (3, b"Exif", 1),
+            ];
+            let mut extra = idat.clone();
+            extra.extend_from_slice(&p228_iloc_indexed(1, &[(index, 0, 9)]));
+            p_heic(
+                &items,
+                None,
+                None,
+                &extra,
+                &ispe(640, 480),
+                &[],
+                None,
+                b"hevc-data",
+            )
+        };
+        assert!(
+            cover_from("image/heic", &build_idat(1)).is_some(),
+            "extent_index 1, idat offset"
+        );
+        assert!(
+            cover_from("image/heic", &build_idat(0)).is_none(),
+            "extent_index 0 reserved, idat offset"
+        );
+        // Item-offset construction with a well-formed
+        // index and an 'iloc' reference naming item 2:
+        // still unverifiable here, still refused.
+        let items = [(1u16, b"hvc1" as &[u8; 4], 0u8), (2, b"hvc1", 0)];
+        let iref = e_iref(0, &[(b"iloc", 1, &[2])]);
+        let mut extra = iref.clone();
+        extra.extend_from_slice(&p228_iloc_indexed(2, &[(1, 0, 9)]));
+        assert!(
+            cover_from(
+                "image/heic",
+                &p_heic(
+                    &items,
+                    None,
+                    None,
+                    &extra,
+                    &ispe(640, 480),
+                    &[],
+                    None,
+                    b"hevc-data",
+                )
+            )
+            .is_none(),
+            "item-offset construction with extent_index 1"
+        );
+    }
+
+    #[test]
+    fn proof228_heif_dinf_dref_exact() {
+        // dinf/dref is how a data_reference_index resolves;
+        // it was ignored entirely, so a duplicate dinf, a
+        // dref whose entry_count disagrees with its
+        // children, or a malformed url entry rode along
+        // beside an otherwise valid cover. A single exact
+        // dinf (self-contained url entry, the form real
+        // HEIC files carry) stays accepted.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let self_contained = p228_dinf(&[p228_url(1, &[])], 0, 1);
+        assert!(
+            cover_from("image/heic", &p226_heic(&self_contained, ok)).is_some(),
+            "single dinf, self-contained url"
+        );
+        let external = p228_dinf(&[p228_url(0, b"file:///elsewhere.heic\0")], 0, 1);
+        assert!(
+            cover_from("image/heic", &p226_heic(&external, ok)).is_some(),
+            "unused external url entry, data_reference 0"
+        );
+        let mut dup_dinf = self_contained.clone();
+        dup_dinf.extend_from_slice(&self_contained);
+        let dup_dref = bx(b"dinf", &{
+            let mut inner = bx(b"dref", &[0, 0, 0, 0, 0, 0, 0, 0]);
+            inner.extend_from_slice(&bx(b"dref", &[0, 0, 0, 0, 0, 0, 0, 0]));
+            inner
+        });
+        for (extra, label) in [
+            (dup_dinf, "duplicate dinf"),
+            (dup_dref, "duplicate dref inside dinf"),
+            (bx(b"dinf", &[]), "dinf with no dref"),
+            (
+                bx(b"dinf", &bx(b"free", b"planted!")),
+                "dinf child is not dref",
+            ),
+            (
+                p228_dinf(&[p228_url(1, &[])], 0, 2),
+                "dref entry_count past children",
+            ),
+            (
+                p228_dinf(&[p228_url(1, &[]), p228_url(1, &[])], 0, 1),
+                "dref entry_count short of children",
+            ),
+            (p228_dinf(&[p228_url(1, &[])], 1, 1), "dref version 1"),
+            (
+                p228_dinf(&[p228_url(3, &[])], 0, 1),
+                "url reserved flag bits",
+            ),
+            (
+                p228_dinf(&[p228_url(1, b"file:///x\0")], 0, 1),
+                "self-contained url with a location",
+            ),
+            (
+                p228_dinf(&[p228_url(0, b"file:///x")], 0, 1),
+                "url location not NUL-terminated",
+            ),
+            (p228_dinf(&[p228_url(0, b"\0")], 0, 1), "empty url location"),
+            (
+                p228_dinf(&[bx(b"free", b"planted!")], 0, 1),
+                "dref entry is not url/urn",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof228_heif_grpl_groups_exact() {
+        // grpl entity groups were ignored entirely: a
+        // duplicate grpl, a group_id colliding with an
+        // item_ID or another group, an entity in two
+        // 'altr' groups, a 'ster' group that is not a
+        // pair, or a truncated entity list all rode along.
+        // A well-formed altr group over declared items
+        // stays accepted; grouping-type extension bytes
+        // after the entity list are allowed.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let altr = bx(b"grpl", &p228_group(b"altr", 100, &[1, 2], &[]));
+        assert!(
+            cover_from("image/heic", &p226_heic(&altr, ok)).is_some(),
+            "single altr group"
+        );
+        let altr_ext = bx(b"grpl", &p228_group(b"altr", 100, &[1, 2], &[0, 0, 0, 1]));
+        assert!(
+            cover_from("image/heic", &p226_heic(&altr_ext, ok)).is_some(),
+            "altr group with extension tail"
+        );
+        let ster = bx(b"grpl", &p228_group(b"ster", 100, &[1, 2], &[]));
+        assert!(
+            cover_from("image/heic", &p226_heic(&ster, ok)).is_some(),
+            "ster pair"
+        );
+        let mut dup_grpl = altr.clone();
+        dup_grpl.extend_from_slice(&altr);
+        let mut two_altr_same_entity = p228_group(b"altr", 100, &[1, 2], &[]);
+        two_altr_same_entity.extend_from_slice(&p228_group(b"altr", 101, &[2, 3], &[]));
+        let mut dup_group_id = p228_group(b"altr", 100, &[1], &[]);
+        dup_group_id.extend_from_slice(&p228_group(b"ster", 100, &[2, 3], &[]));
+        // Truncated entity list: count says 2, one present.
+        let mut truncated = vec![0u8, 0, 0, 0];
+        truncated.extend_from_slice(&100u32.to_be_bytes());
+        truncated.extend_from_slice(&2u32.to_be_bytes());
+        truncated.extend_from_slice(&1u32.to_be_bytes());
+        for (extra, label) in [
+            (dup_grpl, "duplicate grpl"),
+            (
+                bx(b"grpl", &two_altr_same_entity),
+                "entity in two altr groups",
+            ),
+            (bx(b"grpl", &dup_group_id), "duplicate group_id"),
+            (
+                bx(b"grpl", &p228_group(b"altr", 1, &[2], &[])),
+                "group_id collides with item_ID",
+            ),
+            (
+                bx(b"grpl", &p228_group(b"altr", 100, &[1, 1], &[])),
+                "duplicate entity in one group",
+            ),
+            (
+                bx(b"grpl", &p228_group(b"altr", 100, &[], &[])),
+                "empty entity group",
+            ),
+            (
+                bx(b"grpl", &p228_group(b"ster", 100, &[1], &[])),
+                "ster group of one",
+            ),
+            (
+                bx(b"grpl", &p228_group(b"ster", 100, &[1, 2, 3], &[])),
+                "ster group of three",
+            ),
+            (
+                bx(b"grpl", &bx(b"altr", &truncated)),
+                "truncated entity list",
+            ),
+            (
+                bx(b"grpl", &bx(b"altr", &[0, 0, 0])),
+                "truncated group header",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&extra, ok)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof228_heif_derived_payload_exact_length() {
+        // A grid payload is exactly its header; an iovl
+        // payload is its header plus one signed offset
+        // pair per dimg input, in reference order. The
+        // derived read ran before the iref walk and only
+        // required the header, so trailing grid bytes and
+        // an overlay missing its layer offsets (or
+        // carrying extra ones) were accepted as bounded
+        // canvases no decoder composes that way.
+        let grid_items = [
+            (1u16, b"grid" as &[u8; 4], 0u8),
+            (2, b"hvc1", 1),
+            (3, b"hvc1", 1),
+        ];
+        let grid_iref = e_iref(0, &[(b"dimg", 1, &[2, 3])]);
+        let build_grid = |payload: &[u8]| -> Vec<u8> {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] =
+                &[(1, 0, 0, &[(u32::MAX, payload.len() as u32)])];
+            p_heic(
+                &grid_items,
+                None,
+                Some(&grid_iref),
+                &[],
+                &ispe(512, 512),
+                &[],
+                Some(iloc),
+                payload,
+            )
+        };
+        let grid = grid_payload(1, 1, 2, 1024, 512);
+        assert!(
+            cover_from("image/heic", &build_grid(&grid)).is_some(),
+            "exact grid payload"
+        );
+        let mut grid_trailing = grid.clone();
+        grid_trailing.extend_from_slice(b"trailing");
+        assert!(
+            cover_from("image/heic", &build_grid(&grid_trailing)).is_none(),
+            "grid payload with trailing bytes"
+        );
+        // Overlay over two inputs, 32-bit fields: header
+        // 18 bytes + two offset pairs of 8 bytes.
+        let iovl_items = [
+            (1u16, b"iovl" as &[u8; 4], 0u8),
+            (2, b"hvc1", 1),
+            (3, b"hvc1", 1),
+        ];
+        let iovl_iref = e_iref(0, &[(b"dimg", 1, &[2, 3])]);
+        let mut iovl = vec![0u8, 1];
+        iovl.extend_from_slice(&[0; 8]);
+        iovl.extend_from_slice(&800u32.to_be_bytes());
+        iovl.extend_from_slice(&600u32.to_be_bytes());
+        let build_iovl = |payload: &[u8]| -> Vec<u8> {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] =
+                &[(1, 0, 0, &[(u32::MAX, payload.len() as u32)])];
+            p_heic(
+                &iovl_items,
+                None,
+                Some(&iovl_iref),
+                &[],
+                &ispe(800, 600),
+                &[],
+                Some(iloc),
+                payload,
+            )
+        };
+        let mut iovl_exact = iovl.clone();
+        iovl_exact.extend_from_slice(&[0; 16]); // two offset pairs
+        assert!(
+            cover_from("image/heic", &build_iovl(&iovl_exact)).is_some(),
+            "exact iovl payload"
+        );
+        assert!(
+            cover_from("image/heic", &build_iovl(&iovl)).is_none(),
+            "iovl payload missing layer offsets"
+        );
+        let mut iovl_one_pair = iovl.clone();
+        iovl_one_pair.extend_from_slice(&[0; 8]);
+        assert!(
+            cover_from("image/heic", &build_iovl(&iovl_one_pair)).is_none(),
+            "iovl payload with one of two offset pairs"
+        );
+        let mut iovl_extra = iovl_exact.clone();
+        iovl_extra.extend_from_slice(&[0; 8]);
+        assert!(
+            cover_from("image/heic", &build_iovl(&iovl_extra)).is_none(),
+            "iovl payload with an extra offset pair"
+        );
+        // 16-bit fields: header 14 + two pairs of 4.
+        let mut iovl16 = vec![0u8, 0];
+        iovl16.extend_from_slice(&[0; 8]);
+        iovl16.extend_from_slice(&800u16.to_be_bytes());
+        iovl16.extend_from_slice(&600u16.to_be_bytes());
+        iovl16.extend_from_slice(&[0; 8]);
+        assert!(
+            cover_from("image/heic", &build_iovl(&iovl16)).is_some(),
+            "exact 16-bit iovl payload"
         );
     }
 }
