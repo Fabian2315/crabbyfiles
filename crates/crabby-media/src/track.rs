@@ -1233,7 +1233,12 @@ fn png_crc32(data: &[u8]) -> u32 {
 /// scanlines the IHDR states (a filter byte 0..=4
 /// per row, Adam7 pass geometry when interlaced),
 /// Adler-32 matching, inflated size bounded at
-/// 64 MiB; palette indices are not unfiltered.
+/// 64 MiB. Palette images are unfiltered (every
+/// filter type, Adam7 passes when interlaced) and
+/// every reconstructed index names a PLTE entry;
+/// tRNS is exact for its colour type (after PLTE,
+/// before IDAT, no longer than the palette; sample
+/// values in range for gray/RGB; never with alpha).
 fn png_value_exact(value: &[u8]) -> bool {
     if !value.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
@@ -1242,6 +1247,8 @@ fn png_value_exact(value: &[u8]) -> bool {
     // (width, height, depth, colour, interlace)
     let mut ihdr: Option<(u32, u32, u8, u8, u8)> = None;
     let mut saw_plte = false;
+    let mut plte_entries = 0u32;
+    let mut saw_trns = false;
     let mut saw_idat = false;
     let mut idat_done = false;
     let mut idat: Vec<u8> = Vec::new();
@@ -1304,6 +1311,30 @@ fn png_value_exact(value: &[u8]) -> bool {
                     return false;
                 }
                 saw_plte = true;
+                plte_entries = len / 3;
+            }
+            b"tRNS" => {
+                let Some((_, _, depth, colour, _)) = ihdr else {
+                    return false;
+                };
+                if saw_trns || saw_idat {
+                    return false;
+                }
+                let sample_ok = |at: usize| {
+                    depth == 16
+                        || u32::from(u16::from_be_bytes(data[at..at + 2].try_into().unwrap()))
+                            < 1u32 << depth
+                };
+                let ok = match colour {
+                    3 => saw_plte && len >= 1 && len <= plte_entries,
+                    0 => len == 2 && sample_ok(0),
+                    2 => len == 6 && sample_ok(0) && sample_ok(2) && sample_ok(4),
+                    _ => false, // alpha colour types carry no tRNS
+                };
+                if !ok {
+                    return false;
+                }
+                saw_trns = true;
             }
             b"IDAT" => {
                 let Some((_, _, _, colour, _)) = ihdr else {
@@ -1322,7 +1353,7 @@ fn png_value_exact(value: &[u8]) -> bool {
                 return len == 0
                     && saw_idat
                     && end == value.len()
-                    && png_idat_exact(&idat, w, h, depth, colour, interlace);
+                    && png_idat_exact(&idat, w, h, depth, colour, interlace, plte_entries);
             }
             _ => {}
         }
@@ -1340,8 +1371,19 @@ fn png_value_exact(value: &[u8]) -> bool {
 /// the capped pure-Rust inflate ending exactly at a
 /// matching Adler-32, inflated length equal to the
 /// row geometry (Adam7 passes when interlaced), and
-/// every row's filter byte in 0..=4.
-fn png_idat_exact(idat: &[u8], w: u32, h: u32, depth: u8, colour: u8, interlace: u8) -> bool {
+/// every row's filter byte in 0..=4. Palette rows are
+/// unfiltered and every reconstructed index (packed
+/// below depth 8, padding bits ignored) is below the
+/// PLTE entry count.
+fn png_idat_exact(
+    idat: &[u8],
+    w: u32,
+    h: u32,
+    depth: u8,
+    colour: u8,
+    interlace: u8,
+    plte_entries: u32,
+) -> bool {
     let channels: u64 = match colour {
         0 | 3 => 1,
         2 => 3,
@@ -1350,10 +1392,11 @@ fn png_idat_exact(idat: &[u8], w: u32, h: u32, depth: u8, colour: u8, interlace:
         _ => return false,
     };
     let bits = channels * depth as u64;
-    // (rows, row bytes) per pass, filter byte included.
-    let mut rows: Vec<(u64, u64)> = Vec::new();
+    // (rows, pass width, row bytes) per pass, filter
+    // byte included in the row bytes.
+    let mut rows: Vec<(u64, u64, u64)> = Vec::new();
     if interlace == 0 {
-        rows.push((h as u64, 1 + (w as u64 * bits).div_ceil(8)));
+        rows.push((h as u64, w as u64, 1 + (w as u64 * bits).div_ceil(8)));
     } else {
         for (x0, y0, dx, dy) in [
             (0u64, 0u64, 8u64, 8u64),
@@ -1367,14 +1410,13 @@ fn png_idat_exact(idat: &[u8], w: u32, h: u32, depth: u8, colour: u8, interlace:
             let pass_w = (w as u64).saturating_sub(x0).div_ceil(dx);
             let pass_h = (h as u64).saturating_sub(y0).div_ceil(dy);
             if pass_w > 0 && pass_h > 0 {
-                rows.push((pass_h, 1 + (pass_w * bits).div_ceil(8)));
+                rows.push((pass_h, pass_w, 1 + (pass_w * bits).div_ceil(8)));
             }
         }
     }
-    let Some(expected) = rows
-        .iter()
-        .try_fold(0u64, |sum, (n, len)| sum.checked_add(n.checked_mul(*len)?))
-    else {
+    let Some(expected) = rows.iter().try_fold(0u64, |sum, (n, _, len)| {
+        sum.checked_add(n.checked_mul(*len)?)
+    }) else {
         return false;
     };
     if expected == 0 || expected > 64 * 1024 * 1024 || idat.len() < 7 {
@@ -1400,10 +1442,56 @@ fn png_idat_exact(idat: &[u8], w: u32, h: u32, depth: u8, colour: u8, interlace:
         return false;
     }
     let mut at = 0usize;
-    for (n, len) in rows {
+    for (n, pass_w, len) in rows {
+        // Palette reconstruction: bytes-per-pixel is
+        // one at every palette depth, the prior row is
+        // the previous row of the same pass.
+        let mut prior = vec![0u8; len as usize - 1];
         for _ in 0..n {
-            if plain[at] > 4 {
+            let filter = plain[at];
+            if filter > 4 {
                 return false;
+            }
+            if colour == 3 {
+                let filtered = &plain[at + 1..at + len as usize];
+                let mut recon = vec![0u8; filtered.len()];
+                for i in 0..filtered.len() {
+                    let left = if i == 0 { 0 } else { recon[i - 1] } as u32;
+                    let up = prior[i] as u32;
+                    let up_left = if i == 0 { 0 } else { prior[i - 1] } as u32;
+                    let predictor = match filter {
+                        0 => 0,
+                        1 => left,
+                        2 => up,
+                        3 => (left + up) / 2,
+                        _ => {
+                            let p = left as i32 + up as i32 - up_left as i32;
+                            let (pa, pb, pc) = (
+                                (p - left as i32).abs(),
+                                (p - up as i32).abs(),
+                                (p - up_left as i32).abs(),
+                            );
+                            if pa <= pb && pa <= pc {
+                                left
+                            } else if pb <= pc {
+                                up
+                            } else {
+                                up_left
+                            }
+                        }
+                    };
+                    recon[i] = filtered[i].wrapping_add(predictor as u8);
+                }
+                for x in 0..pass_w {
+                    let bit = x * depth as u64;
+                    let byte = recon[(bit / 8) as usize];
+                    let shift = 8 - depth as u64 - bit % 8;
+                    let index = (byte >> shift) & ((1u16 << depth) - 1) as u8;
+                    if u32::from(index) >= plte_entries {
+                        return false;
+                    }
+                }
+                prior = recon;
             }
             at += len as usize;
         }
@@ -1957,12 +2045,20 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// B curves always, A curves iff CLUT, M curves iff
 /// matrix, curve arrays of their stage's channel
 /// count, a 48-byte matrix, and a CLUT whose grid,
-/// precision, and data fit its extent. Tags without
-/// a fixed form here need only a printable element
-/// type signature; which transforms the mntr/scnr/
-/// prtr/spac classes must carry (matrix vs LUT) is
-/// not judged.
-fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8], expected: Option<(u8, u8)>) -> bool {
+/// precision, and data fit its extent. `pseq` entries
+/// (signatures, attributes, technology, two mluc
+/// descriptions) and `ncl2` named colours (vendor
+/// flag, prefix/suffix, 32-byte names, PCS and device
+/// coordinates for the profile's `channels`) are
+/// exact and consumed whole. Tags without a fixed
+/// form here need only a printable element type
+/// signature.
+fn icc_tag_element_exact(
+    sig: &[u8; 4],
+    element: &[u8],
+    expected: Option<(u8, u8)>,
+    channels: u8,
+) -> bool {
     let kind = &element[..4];
     let u32_at = |at: usize| u32::from_be_bytes(element[at..at + 4].try_into().unwrap());
     let mluc_exact = |e: &[u8]| {
@@ -2251,6 +2347,94 @@ fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8], expected: Option<(u8, u8
             }
             _ => false,
         },
+        b"pseq" => {
+            if kind != b"pseq" || element.len() < 12 {
+                return false;
+            }
+            let sig_ok = |field: &[u8]| {
+                field == [0, 0, 0, 0] || field.iter().all(|b| (0x20..=0x7E).contains(b))
+            };
+            // An embedded mluc description: its records
+            // state where its strings end, which is where
+            // the next field starts.
+            let mluc_len = |at: usize| -> Option<usize> {
+                let e = element.get(at..)?;
+                if e.len() < 16 || &e[..4] != b"mluc" || e[4..8] != [0, 0, 0, 0] {
+                    return None;
+                }
+                let count = u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize;
+                if count == 0 || count > (e.len() - 16) / 12 {
+                    return None;
+                }
+                let mut end = 16 + 12 * count;
+                for i in 0..count {
+                    let rec = 16 + 12 * i;
+                    let len = u32::from_be_bytes(e[rec + 4..rec + 8].try_into().unwrap()) as usize;
+                    let offset =
+                        u32::from_be_bytes(e[rec + 8..rec + 12].try_into().unwrap()) as usize;
+                    end = end.max(offset.checked_add(len)?);
+                }
+                (end <= e.len() && mluc_exact(&e[..end])).then_some(end)
+            };
+            let count = u32_at(8) as usize;
+            if count == 0 {
+                return false;
+            }
+            let mut at = 12usize;
+            for _ in 0..count {
+                // Manufacturer, model, attributes (8),
+                // technology, then two descriptions.
+                let Some(head) = element.get(at..at + 20) else {
+                    return false;
+                };
+                if !sig_ok(&head[..4]) || !sig_ok(&head[4..8]) || !sig_ok(&head[16..20]) {
+                    return false;
+                }
+                at += 20;
+                for _ in 0..2 {
+                    let Some(len) = mluc_len(at) else {
+                        return false;
+                    };
+                    at += len;
+                }
+            }
+            at == element.len()
+        }
+        b"ncl2" => {
+            if kind != b"ncl2" || element.len() < 80 || u32_at(8) > 1 {
+                return false; // vendor-specific flag is 0 or 1
+            }
+            // A 32-byte field: printable text, then NUL
+            // padding only.
+            let field32 = |field: &[u8]| -> Option<usize> {
+                let text_len = field.iter().position(|b| *b == 0).unwrap_or(32);
+                (field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
+                    && field[text_len..].iter().all(|b| *b == 0))
+                .then_some(text_len)
+            };
+            let count = u32_at(12) as usize;
+            let entry = 32 + 6 + 2 * channels as usize;
+            if count == 0
+                || element.len() != 80 + count * entry
+                || field32(&element[16..48]).is_none()
+                || field32(&element[48..80]).is_none()
+            {
+                return false;
+            }
+            let mut names: Vec<&[u8]> = Vec::new();
+            for i in 0..count {
+                let at = 80 + i * entry;
+                let Some(name_len) = field32(&element[at..at + 32]) else {
+                    return false;
+                };
+                let name = &element[at..at + name_len];
+                if name.is_empty() || names.contains(&name) {
+                    return false;
+                }
+                names.push(name);
+            }
+            true
+        }
         _ => kind.iter().all(|b| (0x20..=0x7E).contains(b)),
     }
 }
@@ -2281,10 +2465,20 @@ fn icc_tag_element_exact(sig: &[u8; 4], element: &[u8], expected: Option<(u8, u8
 /// link/abst/nmcl profiles carry their required
 /// transform/sequence/colour-list and copyright
 /// tags. A zeroed header with only size and `acsp`
-/// is not a profile a decoder can agree on. Which
-/// transforms the mntr/scnr/prtr/spac classes must
-/// carry beyond `desc`/`wtpt` (matrix vs LUT tags)
-/// is not judged here.
+/// is not a profile a decoder can agree on. The
+/// mntr/scnr/prtr/spac classes state a transform a
+/// decoder can apply: RGB input/display profiles the
+/// whole matrix model (r/g/b XYZ and TRC tags) or a
+/// LUT model, gray profiles a `kTRC` or LUT, other
+/// spaces a LUT; output profiles also carry `gamt`,
+/// and only input profiles may omit the B2A
+/// direction. A partial matrix, matrix tags in a
+/// non-RGB space, or a `kTRC` in a non-gray space is
+/// inconsistent. No size cap applies beyond the tag
+/// count: a legitimate large LUT element (a grid-17
+/// mft1 A2B0 is 6497 bytes) is exact, and an element
+/// sized as if its CLUT omitted the output channels
+/// is truncated, not capped.
 fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     if profile.len() < 132 || profile.len() % 4 != 0 {
         return None;
@@ -2401,7 +2595,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
             b"gamt" => Some((channels, 1)),
             _ => None,
         };
-        if !icc_tag_element_exact(&sig, &profile[offset..offset + size], expected) {
+        if !icc_tag_element_exact(&sig, &profile[offset..offset + size], expected, channels) {
             return None;
         }
         tags.push((sig, offset, size));
@@ -2410,17 +2604,31 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
     if !has(b"desc") || (class != b"link" && !has(b"wtpt")) {
         return None;
     }
-    // Required tags where the class table is
-    // unambiguous: a device link states its transform
-    // and profile sequence, an abstract profile its
-    // transform, a named-colour profile its colour
-    // list, each with copyright. The mntr/scnr/prtr/
-    // spac matrix-vs-LUT alternatives are not judged.
+    // Required tags per class: a device link states
+    // its transform and profile sequence, an abstract
+    // profile its transform, a named-colour profile
+    // its colour list, each with copyright; the
+    // device/space classes state a matrix, gray, or
+    // LUT transform as documented above.
+    let space = &profile[16..20];
+    let matrix_tags: [&[u8; 4]; 6] = [b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC"];
+    let matrix_present = matrix_tags.iter().filter(|sig| has(sig)).count();
+    let matrix_complete = matrix_present == matrix_tags.len();
+    let lut_complete = match class {
+        b"scnr" => has(b"A2B0"),
+        b"prtr" => has(b"A2B0") && has(b"B2A0") && has(b"gamt"),
+        _ => has(b"A2B0") && has(b"B2A0"),
+    };
+    let model_ok = (matrix_present == 0 || (space == b"RGB " && matrix_complete))
+        && (!has(b"kTRC") || space == b"GRAY")
+        && (lut_complete
+            || (space == b"RGB " && matrix_complete && matches!(class, b"mntr" | b"scnr"))
+            || (space == b"GRAY" && has(b"kTRC") && class != b"spac"));
     let class_ok = match class {
         b"link" => has(b"cprt") && has(b"A2B0") && has(b"pseq"),
         b"abst" => has(b"cprt") && has(b"A2B0"),
         b"nmcl" => has(b"cprt") && has(b"ncl2"),
-        _ => true,
+        _ => model_ok,
     };
     if !class_ok {
         return None;
@@ -12939,43 +13147,25 @@ mod proof223b_tests {
     // ---- proof233 seeded helpers ----
     /// A structurally exact ICC profile: 128-byte header
     /// (v4.3, `mntr`, RGB, XYZ PCS, D50 illuminant,
-    /// intent 1), a two-entry tag table (`desc`, `wtpt`),
-    /// and the tag elements after it, 208 bytes whole.
+    /// intent 1), an eight-entry tag table (`desc`,
+    /// `wtpt`, and the whole matrix model), and the tag
+    /// elements after it, 376 bytes whole.
     fn p233_icc_profile() -> Vec<u8> {
-        let mut p = vec![0u8; 208];
-        p[..4].copy_from_slice(&208u32.to_be_bytes());
-        p[8..12].copy_from_slice(&[4, 0x30, 0, 0]);
-        p[12..16].copy_from_slice(b"mntr");
-        p[16..20].copy_from_slice(b"RGB ");
-        p[20..24].copy_from_slice(b"XYZ ");
-        for (i, v) in [2024u16, 1, 1, 0, 0, 0].iter().enumerate() {
-            p[24 + 2 * i..26 + 2 * i].copy_from_slice(&v.to_be_bytes());
-        }
-        p[36..40].copy_from_slice(b"acsp");
-        p[64..68].copy_from_slice(&1u32.to_be_bytes());
-        p[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
-        p[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-        p[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
-        p[128..132].copy_from_slice(&2u32.to_be_bytes());
-        p[132..136].copy_from_slice(b"desc");
-        p[136..140].copy_from_slice(&156u32.to_be_bytes());
-        p[140..144].copy_from_slice(&32u32.to_be_bytes());
-        p[144..148].copy_from_slice(b"wtpt");
-        p[148..152].copy_from_slice(&188u32.to_be_bytes());
-        p[152..156].copy_from_slice(&20u32.to_be_bytes());
-        // desc: one en-US mluc record, "en" in UTF-16BE.
-        p[156..160].copy_from_slice(b"mluc");
-        p[164..168].copy_from_slice(&1u32.to_be_bytes());
-        p[168..172].copy_from_slice(&12u32.to_be_bytes());
-        p[172..176].copy_from_slice(b"enUS");
-        p[176..180].copy_from_slice(&4u32.to_be_bytes());
-        p[180..184].copy_from_slice(&28u32.to_be_bytes());
-        p[184..188].copy_from_slice(&[0, b'e', 0, b'n']);
-        p[188..192].copy_from_slice(b"XYZ ");
-        p[196..200].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
-        p[200..204].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-        p[204..208].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
-        p
+        let curv0 = {
+            let mut e = b"curv".to_vec();
+            e.extend_from_slice(&[0; 8]);
+            e
+        };
+        p234_icc(&[
+            (b"desc", p234_mluc()),
+            (b"wtpt", p234_d50()),
+            (b"rXYZ", p234_xyz(0x6FA2, 0x38F5, 0x0390)),
+            (b"gXYZ", p234_xyz(0x6299, 0xB785, 0x18DA)),
+            (b"bXYZ", p234_xyz(0x24A0, 0x0F84, 0xB6CF)),
+            (b"rTRC", curv0.clone()),
+            (b"gTRC", curv0.clone()),
+            (b"bTRC", curv0),
+        ])
     }
     fn p233_colr(kind: &[u8; 4], profile: &[u8]) -> Vec<u8> {
         let mut b = kind.to_vec();
@@ -13019,11 +13209,7 @@ mod proof223b_tests {
         add(&p233_colr(b"prof", &good), true, "prof exact ICC");
         add(&p233_colr(b"rICC", &good), true, "rICC exact ICC");
         for (at, sig, label) in [
-            (12usize, b"spac" as &[u8; 4], "class spac"),
-            (12, b"prtr", "class prtr"),
-            (12, b"scnr", "class scnr"),
-            (16, b"GRAY", "space GRAY"),
-            (16, b"CMYK", "space CMYK"),
+            (12usize, b"scnr" as &[u8; 4], "class scnr matrix"),
             (20, b"Lab ", "PCS Lab"),
         ] {
             add(
@@ -13032,6 +13218,76 @@ mod proof223b_tests {
                 label,
             );
         }
+        // Classes/spaces whose transform model differs
+        // from the fixture's matrix model carry theirs.
+        add(
+            &p233_colr(
+                b"prof",
+                &p236_profile(
+                    b"spac",
+                    b"RGB ",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                        (b"B2A0", p236_mft2(3, 3)),
+                    ],
+                ),
+            ),
+            true,
+            "class spac LUT",
+        );
+        add(
+            &p233_colr(
+                b"prof",
+                &p236_profile(
+                    b"prtr",
+                    b"RGB ",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"A2B0", p236_mft2(3, 3)),
+                        (b"B2A0", p236_mft2(3, 3)),
+                        (b"gamt", p236_mft2(3, 1)),
+                    ],
+                ),
+            ),
+            true,
+            "class prtr LUT",
+        );
+        add(
+            &p233_colr(
+                b"prof",
+                &p236_profile(
+                    b"mntr",
+                    b"GRAY",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"kTRC", p236_curv0()),
+                    ],
+                ),
+            ),
+            true,
+            "space GRAY kTRC",
+        );
+        add(
+            &p233_colr(
+                b"prof",
+                &p236_profile(
+                    b"mntr",
+                    b"CMYK",
+                    &[
+                        (b"desc", p234_mluc()),
+                        (b"wtpt", p234_d50()),
+                        (b"A2B0", p236_mft2(4, 3)),
+                        (b"B2A0", p236_mft2(3, 4)),
+                    ],
+                ),
+            ),
+            true,
+            "space CMYK LUT",
+        );
         for intent in [0u32, 2, 3] {
             add(
                 &mutated(&move |p: &mut Vec<u8>| p[64..68].copy_from_slice(&intent.to_be_bytes())),
@@ -13053,8 +13309,8 @@ mod proof223b_tests {
             (144, b"cprt", "wtpt tag missing"),
             (132, b"cprt", "desc tag missing"),
             (144, b"desc", "duplicate tag signature"),
-            (156, b"text", "desc element type text"),
-            (188, b"mluc", "wtpt element type not XYZ"),
+            (228, b"text", "desc element type text"),
+            (260, b"mluc", "wtpt element type not XYZ"),
         ] {
             add(
                 &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(sig)),
@@ -13071,7 +13327,7 @@ mod proof223b_tests {
             (136, 157, "desc offset unaligned"),
             (140, 4, "desc size under element header"),
             (140, 1000, "desc size past profile"),
-            (148, 156, "wtpt overlaps desc element"),
+            (148, 228, "wtpt overlaps desc element"),
         ] {
             add(
                 &mutated(&move |p: &mut Vec<u8>| p[at..at + 4].copy_from_slice(&v.to_be_bytes())),
@@ -13105,7 +13361,7 @@ mod proof223b_tests {
             "date month 13",
         );
         add(
-            &mutated(&|p: &mut Vec<u8>| p[160] = 1),
+            &mutated(&|p: &mut Vec<u8>| p[232] = 1),
             false,
             "tag element reserved byte",
         );
@@ -13116,11 +13372,13 @@ mod proof223b_tests {
         add(&p233_colr(b"prof", &header_only), false, "no tag table");
         let mut trailing = good.clone();
         trailing.extend_from_slice(&[1, 2, 3, 4]);
-        trailing[..4].copy_from_slice(&212u32.to_be_bytes());
+        let trailing_len = trailing.len() as u32;
+        trailing[..4].copy_from_slice(&trailing_len.to_be_bytes());
         add(&p233_colr(b"prof", &trailing), false, "trailing junk");
         let mut odd = good.clone();
         odd.push(0);
-        odd[..4].copy_from_slice(&209u32.to_be_bytes());
+        let odd_len = odd.len() as u32;
+        odd[..4].copy_from_slice(&odd_len.to_be_bytes());
         add(&p233_colr(b"prof", &odd), false, "size not multiple of 4");
         let bad: Vec<&str> = cases
             .iter()
@@ -13160,8 +13418,15 @@ mod proof223b_tests {
                 &e_ipma(0, 0, &[(1, &[(true, 1), (false, 2), (false, 3)])]),
             )
         };
-        let mut gray = p233_icc_profile();
-        gray[16..20].copy_from_slice(b"GRAY");
+        let gray = p236_profile(
+            b"mntr",
+            b"GRAY",
+            &[
+                (b"desc", p234_mluc()),
+                (b"wtpt", p234_d50()),
+                (b"kTRC", p236_curv0()),
+            ],
+        );
         let rgb_icc = p233_colr(b"prof", &p233_icc_profile());
         let gray_icc = p233_colr(b"prof", &gray);
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
@@ -13538,8 +13803,8 @@ mod proof223b_tests {
         // MD5 of the p233 fixture under the zeroing rule,
         // computed independently of this crate.
         let id: [u8; 16] = [
-            0xB8, 0xC2, 0x30, 0xA1, 0x7A, 0x81, 0x22, 0x12, 0x6F, 0x29, 0x14, 0xF5, 0xEA, 0xC1,
-            0xD5, 0x2F,
+            0x78, 0xFB, 0x62, 0x76, 0x2D, 0x75, 0x5E, 0x0F, 0x37, 0x5D, 0x37, 0x54, 0x07, 0x94,
+            0x65, 0xEC,
         ];
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
         let mut add = |profile: &[u8], want: bool, label: &'static str| {
@@ -13649,8 +13914,7 @@ mod proof223b_tests {
         // chad is a 3x3 sf32 matrix, A2B/B2A/gamt are
         // LUT forms whose tables fit exactly, cprt is
         // text-like, and desc's mluc records lie inside
-        // the element. Which transforms a class must
-        // carry is still not judged (matrix vs LUT).
+        // the element.
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let items = [
             (1u16, b"hvc1" as &[u8; 4], 0u8),
@@ -13701,10 +13965,13 @@ mod proof223b_tests {
             }
             e
         };
-        let base: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"desc", p234_mluc()), (b"wtpt", p234_d50())];
+        let base: Vec<(&[u8; 4], Vec<u8>)> = p236_joined(&[p236_base(), p236_matrix()]);
         let with = |extra: &[(&[u8; 4], Vec<u8>)]| {
             let mut tags = base.clone();
-            tags.extend_from_slice(extra);
+            for (sig, element) in extra {
+                tags.retain(|(s, _)| s != sig);
+                tags.push((sig, element.clone()));
+            }
             p234_icc(&tags)
         };
         let mut cases: Vec<(bool, bool, &str)> = Vec::new();
@@ -13717,14 +13984,10 @@ mod proof223b_tests {
         };
         add(
             &with(&[
-                (b"rXYZ", p234_xyz(0x6FA2, 0x38F5, 0x0390)),
-                (b"gXYZ", p234_xyz(0x6299, 0xB785, 0x18DA)),
-                (b"bXYZ", p234_xyz(0x24A0, 0x0F84, 0xB6CF)),
                 (b"bkpt", p234_xyz(0, 0, 0)),
                 (b"lumi", p234_xyz(0, 0x50_0000, 0)),
                 (b"rTRC", para(0, &[0x2_3333])),
                 (b"gTRC", curv(1, &[0x0200])),
-                (b"bTRC", curv(0, &[])),
                 (b"chad", sf32(9)),
                 (b"A2B0", mft1(124, 3)),
                 (b"cprt", p234_mluc()),
@@ -13772,10 +14035,7 @@ mod proof223b_tests {
         // White point Y zero, and desc mluc records that
         // do not lie inside the element.
         add(
-            &p234_icc(&[
-                (b"desc", p234_mluc()),
-                (b"wtpt", p234_xyz(0xF6D6, 0, 0xD32D)),
-            ]),
+            &with(&[(b"wtpt", p234_xyz(0xF6D6, 0, 0xD32D))]),
             false,
             "wtpt Y zero",
         );
@@ -13793,11 +14053,7 @@ mod proof223b_tests {
             (mluc_offset, "desc mluc string past element"),
             (mluc_odd, "desc mluc string odd length"),
         ] {
-            add(
-                &p234_icc(&[(b"desc", desc), (b"wtpt", p234_d50())]),
-                false,
-                label,
-            );
+            add(&with(&[(b"desc", desc)]), false, label);
         }
         let bad: Vec<&str> = cases
             .iter()
@@ -14045,8 +14301,7 @@ mod proof223b_tests {
         // data channels in, 3 out; B2A the reverse).
         // Classes whose required tags are unambiguous
         // carry them: link A2B0+pseq, abst A2B0, nmcl
-        // ncl2 (each with cprt); the mntr/scnr/prtr/
-        // spac matrix-vs-LUT table is not judged here.
+        // ncl2 (each with cprt).
         let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
         let items = [
             (1u16, b"hvc1" as &[u8; 4], 0u8),
@@ -14058,10 +14313,13 @@ mod proof223b_tests {
             props.extend_from_slice(&p233_colr(b"prof", profile));
             p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
         };
-        let base: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"desc", p234_mluc()), (b"wtpt", p234_d50())];
+        let base: Vec<(&[u8; 4], Vec<u8>)> = p236_joined(&[p236_base(), p236_matrix()]);
         let with = |extra: &[(&[u8; 4], Vec<u8>)]| {
             let mut tags = base.clone();
-            tags.extend_from_slice(extra);
+            for (sig, element) in extra {
+                tags.retain(|(s, _)| s != sig);
+                tags.push((sig, element.clone()));
+            }
             p234_icc(&tags)
         };
         let classed = |class: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]| {
@@ -14128,11 +14386,7 @@ mod proof223b_tests {
             true,
             "pin: mAB M+matrix+B",
         );
-        let generic = |sig: &[u8; 4]| {
-            let mut e = sig.to_vec();
-            e.extend_from_slice(&[0; 12]);
-            e
-        };
+
         // Class-required tags.
         add(
             &classed(
@@ -14141,7 +14395,7 @@ mod proof223b_tests {
                     (b"desc", p234_mluc()),
                     (b"cprt", p234_mluc()),
                     (b"A2B0", b_only.clone()),
-                    (b"pseq", generic(b"pseq")),
+                    (b"pseq", p236_pseq()),
                 ],
             ),
             true,
@@ -14185,7 +14439,7 @@ mod proof223b_tests {
                     (b"desc", p234_mluc()),
                     (b"wtpt", p234_d50()),
                     (b"cprt", p234_mluc()),
-                    (b"ncl2", generic(b"ncl2")),
+                    (b"ncl2", p236_ncl2()),
                 ],
             ),
             true,
@@ -14712,5 +14966,799 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ilst png/bmp/jpeg cases wrong: {bad:?}");
+    }
+
+    // ---- proof236 seeded helpers ----
+    fn p236_curv0() -> Vec<u8> {
+        let mut e = b"curv".to_vec();
+        e.extend_from_slice(&[0; 8]);
+        e
+    }
+    fn p236_mft2(inputs: u8, outputs: u8) -> Vec<u8> {
+        // lut16, grid 2, 2-entry in/out tables.
+        let size = 52
+            + 4 * inputs as usize
+            + 2 * (2usize.pow(inputs as u32)) * outputs as usize
+            + 4 * outputs as usize;
+        let mut e = vec![0u8; size];
+        e[..4].copy_from_slice(b"mft2");
+        e[8] = inputs;
+        e[9] = outputs;
+        e[10] = 2;
+        e[48..50].copy_from_slice(&2u16.to_be_bytes());
+        e[50..52].copy_from_slice(&2u16.to_be_bytes());
+        e
+    }
+    fn p236_mft1(inputs: u8, outputs: u8, grid: u8) -> Vec<u8> {
+        // lut8: 48 + 256*in + grid^in*out + 256*out.
+        let size = 48
+            + 256 * inputs as usize
+            + (grid as usize).pow(inputs as u32) * outputs as usize
+            + 256 * outputs as usize;
+        let mut e = vec![0u8; size];
+        e[..4].copy_from_slice(b"mft1");
+        e[8] = inputs;
+        e[9] = outputs;
+        e[10] = grid;
+        e
+    }
+    fn p236_matrix() -> Vec<(&'static [u8; 4], Vec<u8>)> {
+        vec![
+            (b"rXYZ", p234_xyz(0x6FA2, 0x38F5, 0x0390)),
+            (b"gXYZ", p234_xyz(0x6299, 0xB785, 0x18DA)),
+            (b"bXYZ", p234_xyz(0x24A0, 0x0F84, 0xB6CF)),
+            (b"rTRC", p236_curv0()),
+            (b"gTRC", p236_curv0()),
+            (b"bTRC", p236_curv0()),
+        ]
+    }
+    fn p236_base() -> Vec<(&'static [u8; 4], Vec<u8>)> {
+        vec![(b"desc", p234_mluc()), (b"wtpt", p234_d50())]
+    }
+    fn p236_profile(class: &[u8; 4], space: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut p = p234_icc(tags);
+        p[12..16].copy_from_slice(class);
+        p[16..20].copy_from_slice(space);
+        p
+    }
+    fn p236_joined(parts: &[Vec<(&'static [u8; 4], Vec<u8>)>]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
+        parts.concat()
+    }
+
+    /// One exact pseq element: one profile entry.
+    fn p236_pseq() -> Vec<u8> {
+        let mut e = b"pseq".to_vec();
+        e.extend_from_slice(&[0; 4]);
+        e.extend_from_slice(&1u32.to_be_bytes());
+        e.extend_from_slice(b"mnfr");
+        e.extend_from_slice(b"modl");
+        e.extend_from_slice(&[0; 8]);
+        e.extend_from_slice(b"CRT ");
+        e.extend_from_slice(&p234_mluc());
+        e.extend_from_slice(&p234_mluc());
+        e
+    }
+    /// One exact ncl2 element: one named colour, three
+    /// device coordinates.
+    fn p236_ncl2() -> Vec<u8> {
+        let mut e = b"ncl2".to_vec();
+        e.extend_from_slice(&[0; 4]);
+        e.extend_from_slice(&0u32.to_be_bytes());
+        e.extend_from_slice(&1u32.to_be_bytes());
+        e.resize(80, 0);
+        e.extend_from_slice(b"red");
+        e.resize(80 + 32 + 6 + 6, 0);
+        e
+    }
+
+    #[test]
+    fn proof236_heif_icc_matrix_lut_class_tags() {
+        // mntr/scnr/prtr/spac profiles state a transform
+        // a decoder can apply: RGB input/display profiles
+        // carry the whole matrix model (r/g/b XYZ + TRC)
+        // or a LUT model, gray profiles a kTRC or LUT,
+        // other spaces a LUT; output profiles also carry
+        // the gamut tag, and only input profiles may omit
+        // the B2A direction. A partial matrix, matrix
+        // tags in a non-RGB space, or a kTRC in a non-gray
+        // space is inconsistent, not an alternative model.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let lut33 = || {
+            vec![
+                (b"A2B0" as &[u8; 4], p236_mft2(3, 3)),
+                (b"B2A0", p236_mft2(3, 3)),
+            ]
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let base = p236_base();
+        let matrix = p236_matrix();
+        for (class, tags, label) in [
+            (
+                b"mntr" as &[u8; 4],
+                p236_joined(&[base.clone(), matrix.clone()]),
+                "pin: mntr matrix model",
+            ),
+            (
+                b"scnr",
+                p236_joined(&[base.clone(), matrix.clone()]),
+                "pin: scnr matrix model",
+            ),
+            (
+                b"mntr",
+                p236_joined(&[base.clone(), lut33()]),
+                "pin: mntr LUT model",
+            ),
+            (
+                b"scnr",
+                p236_joined(&[base.clone(), vec![(b"A2B0", p236_mft2(3, 3))]]),
+                "pin: scnr LUT A2B only",
+            ),
+            (
+                b"spac",
+                p236_joined(&[base.clone(), lut33()]),
+                "pin: spac LUT model",
+            ),
+            (
+                b"prtr",
+                p236_joined(&[base.clone(), lut33(), vec![(b"gamt", p236_mft2(3, 1))]]),
+                "pin: prtr LUT plus gamut",
+            ),
+            (
+                b"mntr",
+                p236_joined(&[base.clone(), matrix.clone(), lut33()]),
+                "pin: mntr matrix and LUT",
+            ),
+        ] {
+            add(&p236_profile(class, b"RGB ", &tags), true, label);
+        }
+        add(
+            &p236_profile(
+                b"mntr",
+                b"GRAY",
+                &p236_joined(&[base.clone(), vec![(b"kTRC", p236_curv0())]]),
+            ),
+            true,
+            "pin: gray mntr kTRC",
+        );
+        add(
+            &p236_profile(
+                b"scnr",
+                b"GRAY",
+                &p236_joined(&[base.clone(), vec![(b"A2B0", p236_mft2(1, 3))]]),
+            ),
+            true,
+            "pin: gray scnr LUT",
+        );
+        add(
+            &p236_profile(
+                b"prtr",
+                b"CMYK",
+                &p236_joined(&[
+                    base.clone(),
+                    vec![
+                        (b"A2B0", p236_mft2(4, 3)),
+                        (b"B2A0", p236_mft2(3, 4)),
+                        (b"gamt", p236_mft2(4, 1)),
+                    ],
+                ]),
+            ),
+            true,
+            "pin: cmyk prtr LUT plus gamut",
+        );
+        // No transform at all, per class.
+        for class in [b"mntr" as &[u8; 4], b"scnr", b"prtr", b"spac"] {
+            add(
+                &p236_profile(class, b"RGB ", &base),
+                false,
+                "class profile desc+wtpt only",
+            );
+        }
+        // Partial matrix: one tag, and five of six.
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[base.clone(), matrix[..1].to_vec()]),
+            ),
+            false,
+            "mntr rXYZ only",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[base.clone(), matrix[..5].to_vec()]),
+            ),
+            false,
+            "mntr matrix missing bTRC",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[base.clone(), matrix[..1].to_vec(), lut33()]),
+            ),
+            false,
+            "mntr partial matrix plus LUT",
+        );
+        // LUT direction/gamut completeness per class.
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[base.clone(), vec![(b"A2B0", p236_mft2(3, 3))]]),
+            ),
+            false,
+            "mntr LUT without B2A0",
+        );
+        add(
+            &p236_profile(
+                b"spac",
+                b"RGB ",
+                &p236_joined(&[base.clone(), vec![(b"A2B0", p236_mft2(3, 3))]]),
+            ),
+            false,
+            "spac LUT without B2A0",
+        );
+        add(
+            &p236_profile(b"prtr", b"RGB ", &p236_joined(&[base.clone(), lut33()])),
+            false,
+            "prtr LUT without gamut",
+        );
+        add(
+            &p236_profile(
+                b"prtr",
+                b"RGB ",
+                &p236_joined(&[base.clone(), matrix.clone()]),
+            ),
+            false,
+            "prtr matrix model only",
+        );
+        add(
+            &p236_profile(
+                b"spac",
+                b"RGB ",
+                &p236_joined(&[base.clone(), matrix.clone()]),
+            ),
+            false,
+            "spac matrix model only",
+        );
+        // Space/model consistency.
+        add(
+            &p236_profile(b"mntr", b"GRAY", &base),
+            false,
+            "gray mntr no kTRC or LUT",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"GRAY",
+                &p236_joined(&[base.clone(), matrix.clone()]),
+            ),
+            false,
+            "gray mntr matrix tags",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[base.clone(), vec![(b"kTRC", p236_curv0())]]),
+            ),
+            false,
+            "rgb mntr kTRC only",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"CMYK",
+                &p236_joined(&[base.clone(), vec![(b"A2B0", p236_mft2(4, 3))]]),
+            ),
+            false,
+            "cmyk mntr LUT without B2A0",
+        );
+        add(
+            &p236_profile(
+                b"mntr",
+                b"CMYK",
+                &p236_joined(&[base.clone(), matrix.clone()]),
+            ),
+            false,
+            "cmyk mntr matrix tags",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC matrix/LUT cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof236_heif_icc_pseq_ncl2_internals_and_colr_size() {
+        // pseq/ncl2 elements are structured, not opaque:
+        // pseq states a count of profile entries (signa-
+        // tures, attributes, technology, two mluc descrip-
+        // tions) consumed exactly; ncl2 states a vendor
+        // flag, a count, prefix/suffix, and that many
+        // named colours (32-byte name, PCS and device
+        // coordinates for the profile's channels) con-
+        // sumed exactly. No colr size cap rejects a
+        // legitimate large LUT profile: a 1611-byte mft1
+        // A2B0 (grid 3, 3->3) and larger grids are exact.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let pseq_entry = |manuf: &[u8; 4]| {
+            let mut e = manuf.to_vec();
+            e.extend_from_slice(b"modl");
+            e.extend_from_slice(&[0; 8]); // attributes
+            e.extend_from_slice(b"CRT "); // technology
+            e.extend_from_slice(&p234_mluc());
+            e.extend_from_slice(&p234_mluc());
+            e
+        };
+        let pseq = |entries: &[Vec<u8>]| {
+            let mut e = b"pseq".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for entry in entries {
+                e.extend_from_slice(entry);
+            }
+            e
+        };
+        let field32 = |text: &[u8]| {
+            let mut f = vec![0u8; 32];
+            f[..text.len()].copy_from_slice(text);
+            f
+        };
+        let ncl2 = |channels: usize, names: &[&[u8]]| {
+            let mut e = b"ncl2".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&0u32.to_be_bytes()); // vendor flag
+            e.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            e.extend_from_slice(&field32(b"pre"));
+            e.extend_from_slice(&field32(b"suf"));
+            for name in names {
+                e.extend_from_slice(&field32(name));
+                e.extend_from_slice(&[0; 6]); // PCS coordinates
+                e.resize(e.len() + 2 * channels, 0);
+            }
+            e
+        };
+        let link = |pseq_element: Vec<u8>| {
+            p236_profile(
+                b"link",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"cprt", p234_mluc()),
+                    (b"A2B0", p236_mft2(3, 3)),
+                    (b"pseq", pseq_element),
+                ],
+            )
+        };
+        let nmcl = |ncl2_element: Vec<u8>| {
+            p236_profile(
+                b"nmcl",
+                b"RGB ",
+                &[
+                    (b"desc", p234_mluc()),
+                    (b"wtpt", p234_d50()),
+                    (b"cprt", p234_mluc()),
+                    (b"ncl2", ncl2_element),
+                ],
+            )
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        add(
+            &link(pseq(&[pseq_entry(b"mnfr"), pseq_entry(b"othr")])),
+            true,
+            "pin: link pseq two entries",
+        );
+        add(
+            &nmcl(ncl2(3, &[b"red", b"green"])),
+            true,
+            "pin: nmcl ncl2 two colours",
+        );
+        let opaque = |sig: &[u8; 4]| {
+            let mut e = sig.to_vec();
+            e.extend_from_slice(&[0; 12]);
+            e
+        };
+        add(&link(opaque(b"pseq")), false, "pseq opaque blob");
+        add(&nmcl(opaque(b"ncl2")), false, "ncl2 opaque blob");
+        add(&link(pseq(&[])), false, "pseq count zero");
+        add(&nmcl(ncl2(3, &[])), false, "ncl2 count zero");
+        let mut pseq_count2 = pseq(&[pseq_entry(b"mnfr")]);
+        pseq_count2[8..12].copy_from_slice(&2u32.to_be_bytes());
+        add(&link(pseq_count2), false, "pseq count past entries");
+        let mut pseq_trailing = pseq(&[pseq_entry(b"mnfr")]);
+        pseq_trailing.extend_from_slice(&[0; 4]);
+        add(&link(pseq_trailing), false, "pseq trailing bytes");
+        let mut pseq_truncated = pseq(&[pseq_entry(b"mnfr")]);
+        pseq_truncated.truncate(pseq_truncated.len() - 4);
+        add(&link(pseq_truncated), false, "pseq entry truncated");
+        add(
+            &link(pseq(&[pseq_entry(b"\x01nfr")])),
+            false,
+            "pseq manufacturer control byte",
+        );
+        let mut bad_mluc = pseq_entry(b"mnfr");
+        bad_mluc[20..24].copy_from_slice(b"text"); // first description type
+        add(&link(pseq(&[bad_mluc])), false, "pseq description not mluc");
+        let mut mluc_count0 = pseq_entry(b"mnfr");
+        mluc_count0[28..32].copy_from_slice(&0u32.to_be_bytes());
+        add(&link(pseq(&[mluc_count0])), false, "pseq mluc count zero");
+        let mut ncl2_count3 = ncl2(3, &[b"red"]);
+        ncl2_count3[12..16].copy_from_slice(&3u32.to_be_bytes());
+        add(&nmcl(ncl2_count3), false, "ncl2 count past colours");
+        let mut ncl2_trailing = ncl2(3, &[b"red"]);
+        ncl2_trailing.extend_from_slice(&[0; 4]);
+        add(&nmcl(ncl2_trailing), false, "ncl2 trailing bytes");
+        add(
+            &nmcl(ncl2(2, &[b"red"])),
+            false,
+            "ncl2 device coords under channels",
+        );
+        add(
+            &nmcl(ncl2(4, &[b"red"])),
+            false,
+            "ncl2 device coords past channels",
+        );
+        add(
+            &nmcl(ncl2(3, &[b"red", b"red"])),
+            false,
+            "ncl2 duplicate colour name",
+        );
+        add(&nmcl(ncl2(3, &[b""])), false, "ncl2 empty colour name");
+        let mut ncl2_vendor = ncl2(3, &[b"red"]);
+        ncl2_vendor[8..12].copy_from_slice(&2u32.to_be_bytes());
+        add(&nmcl(ncl2_vendor), false, "ncl2 vendor flag 2");
+        let mut ncl2_prefix = ncl2(3, &[b"red"]);
+        ncl2_prefix[16] = b'a';
+        ncl2_prefix[17] = 0;
+        ncl2_prefix[18] = b'b'; // text after the NUL padding starts
+        add(&nmcl(ncl2_prefix), false, "ncl2 prefix text after NUL");
+        let mut ncl2_name = ncl2(3, &[b"red"]);
+        ncl2_name[80] = 1; // first colour name byte
+        add(&nmcl(ncl2_name), false, "ncl2 colour name control byte");
+        // Bad internals are rejected wherever the tag sits.
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[p236_base(), p236_matrix(), vec![(b"pseq", opaque(b"pseq"))]]),
+            ),
+            false,
+            "mntr opaque pseq",
+        );
+        // colr size: legitimate large mft1 LUTs are exact.
+        // A grid-3 3->3 mft1 element is 1665 bytes
+        // (48 + 768 + 27*3 + 768); a 1611-byte element
+        // undercounts the CLUT by its output channels
+        // and is truncated, not capped.
+        for (grid, label) in [
+            (3u8, "pin: colr mft1 grid 3 A2B0"),
+            (9, "pin: colr mft1 grid 9 A2B0"),
+            (17, "pin: colr mft1 grid 17 A2B0"),
+        ] {
+            let element = p236_mft1(3, 3, grid);
+            if grid == 3 {
+                assert_eq!(element.len(), 1665);
+            }
+            add(
+                &p236_profile(
+                    b"mntr",
+                    b"RGB ",
+                    &p236_joined(&[
+                        p236_base(),
+                        vec![(b"A2B0", element), (b"B2A0", p236_mft2(3, 3))],
+                    ]),
+                ),
+                true,
+                label,
+            );
+        }
+        let mut mft1_short = p236_mft1(3, 3, 3);
+        mft1_short.truncate(1611);
+        add(
+            &p236_profile(
+                b"mntr",
+                b"RGB ",
+                &p236_joined(&[
+                    p236_base(),
+                    vec![(b"A2B0", mft1_short), (b"B2A0", p236_mft2(3, 3))],
+                ]),
+            ),
+            false,
+            "colr mft1 1611-byte element CLUT truncated",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC pseq/ncl2/colr cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof236_heif_ilst_png_palette_unfilter_trns() {
+        // Palette PNGs are unfiltered, not just inflated:
+        // every reconstructed index (packed at depths
+        // 1/2/4, one byte at depth 8, Adam7 passes when
+        // interlaced) names a PLTE entry, under every
+        // filter type. tRNS is exact for its colour type:
+        // after PLTE and before IDAT for palette images,
+        // no longer than the palette; two/six sample bytes
+        // in range for gray/RGB; never with an alpha
+        // channel or twice.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let png = |ihdr: Vec<u8>, rest: &[(&[u8; 4], Vec<u8>)]| {
+            let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"IHDR", ihdr)];
+            chunks.extend_from_slice(rest);
+            chunks.push((b"IEND", Vec::new()));
+            p234_png(&chunks)
+        };
+        let pal = |w: u32, h: u32, depth: u8, entries: usize, raw: &[u8]| {
+            png(
+                p234_ihdr(w, h, depth, 3),
+                &[(b"PLTE", vec![0u8; 3 * entries]), (b"IDAT", zlib(raw))],
+            )
+        };
+        add(
+            &pal(2, 1, 8, 2, &[0, 0, 1]),
+            true,
+            "pin: palette indices in range",
+        );
+        add(&pal(1, 1, 8, 2, &[0, 2]), false, "palette index past PLTE");
+        add(&pal(1, 1, 8, 2, &[0, 255]), false, "palette index 255 of 2");
+        add(
+            &pal(2, 1, 4, 2, &[0, 0x01]),
+            true,
+            "pin: palette depth4 packed",
+        );
+        add(
+            &pal(2, 1, 4, 2, &[0, 0x02]),
+            false,
+            "palette depth4 second index",
+        );
+        add(
+            &pal(2, 1, 4, 2, &[0, 0x20]),
+            false,
+            "palette depth4 first index",
+        );
+        add(
+            &pal(1, 1, 4, 2, &[0, 0x0F]),
+            true,
+            "pin: palette depth4 padding nibble ignored",
+        );
+        add(
+            &pal(4, 1, 2, 3, &[0, 0b00_01_10_00]),
+            true,
+            "pin: palette depth2 packed",
+        );
+        add(
+            &pal(4, 1, 2, 3, &[0, 0b00_01_10_11]),
+            false,
+            "palette depth2 index 3 of 3",
+        );
+        add(
+            &pal(8, 1, 1, 1, &[0, 0x00]),
+            true,
+            "pin: palette depth1 zero",
+        );
+        add(
+            &pal(8, 1, 1, 1, &[0, 0x80]),
+            false,
+            "palette depth1 index 1 of 1",
+        );
+        // Filters reconstruct before the index check:
+        // raw filtered bytes alone are all in range.
+        add(
+            &pal(3, 1, 8, 4, &[1, 1, 1, 1]),
+            true,
+            "pin: palette Sub reconstructs 1,2,3",
+        );
+        add(
+            &pal(3, 1, 8, 4, &[1, 1, 2, 1]),
+            false,
+            "palette Sub reconstructs index 4 of 4",
+        );
+        add(
+            &pal(2, 2, 8, 2, &[0, 1, 0, 2, 0, 1]),
+            true,
+            "pin: palette Up reconstructs in range",
+        );
+        add(
+            &pal(2, 2, 8, 2, &[0, 1, 0, 2, 0, 2]),
+            false,
+            "palette Up reconstructs index 2 of 2",
+        );
+        add(
+            &pal(2, 1, 8, 2, &[3, 1, 1]),
+            true,
+            "pin: palette Average reconstructs in range",
+        );
+        add(
+            &pal(2, 1, 8, 2, &[3, 1, 2]),
+            false,
+            "palette Average reconstructs index 2 of 2",
+        );
+        add(
+            &pal(2, 2, 8, 2, &[0, 1, 1, 4, 0, 0]),
+            true,
+            "pin: palette Paeth reconstructs in range",
+        );
+        add(
+            &pal(2, 2, 8, 2, &[0, 1, 1, 4, 0, 1]),
+            false,
+            "palette Paeth reconstructs index 2 of 2",
+        );
+        // Interlaced palette: Adam7 pass rows of
+        // 1,1,2,2,4,4,8 pixels over 1,1,1,2,2,4,4 rows.
+        let interlaced = |bad: bool| {
+            let mut raw = Vec::new();
+            for (rows, pass_w) in [
+                (1usize, 1usize),
+                (1, 1),
+                (1, 2),
+                (2, 2),
+                (2, 4),
+                (4, 4),
+                (4, 8),
+            ] {
+                for _ in 0..rows {
+                    raw.resize(raw.len() + 1 + pass_w, 0);
+                }
+            }
+            if bad {
+                let n = raw.len();
+                raw[n - 1] = 2;
+            }
+            let mut ihdr = p234_ihdr(8, 8, 8, 3);
+            ihdr[12] = 1;
+            png(ihdr, &[(b"PLTE", vec![0u8; 6]), (b"IDAT", zlib(&raw))])
+        };
+        add(&interlaced(false), true, "pin: palette interlaced in range");
+        add(
+            &interlaced(true),
+            false,
+            "palette interlaced last pass index past PLTE",
+        );
+        // tRNS interaction.
+        let pal_trns = |chunks: &[(&[u8; 4], Vec<u8>)]| png(p234_ihdr(1, 1, 8, 3), chunks);
+        let plte2 = (b"PLTE" as &[u8; 4], vec![0u8; 6]);
+        let idat0 = (b"IDAT" as &[u8; 4], zlib(&[0, 0]));
+        add(
+            &pal_trns(&[plte2.clone(), (b"tRNS", vec![128]), idat0.clone()]),
+            true,
+            "pin: palette tRNS shorter than PLTE",
+        );
+        add(
+            &pal_trns(&[plte2.clone(), (b"tRNS", vec![0, 255]), idat0.clone()]),
+            true,
+            "pin: palette tRNS whole PLTE",
+        );
+        add(
+            &pal_trns(&[plte2.clone(), (b"tRNS", vec![0, 0, 0]), idat0.clone()]),
+            false,
+            "palette tRNS past PLTE",
+        );
+        add(
+            &pal_trns(&[(b"tRNS", vec![0]), plte2.clone(), idat0.clone()]),
+            false,
+            "palette tRNS before PLTE",
+        );
+        add(
+            &pal_trns(&[
+                plte2.clone(),
+                (b"tRNS", vec![0]),
+                (b"tRNS", vec![0]),
+                idat0.clone(),
+            ]),
+            false,
+            "palette tRNS twice",
+        );
+        add(
+            &pal_trns(&[plte2.clone(), idat0.clone(), (b"tRNS", vec![0])]),
+            false,
+            "palette tRNS after IDAT",
+        );
+        add(
+            &pal_trns(&[plte2.clone(), (b"tRNS", Vec::new()), idat0.clone()]),
+            false,
+            "palette tRNS empty",
+        );
+        let typed = |depth: u8, colour: u8, trns: Vec<u8>, raw: &[u8]| {
+            png(
+                p234_ihdr(1, 1, depth, colour),
+                &[(b"tRNS", trns), (b"IDAT", zlib(raw))],
+            )
+        };
+        add(
+            &typed(8, 0, vec![0, 7], &[0, 7]),
+            true,
+            "pin: gray tRNS sample",
+        );
+        add(
+            &typed(8, 0, vec![0, 7, 0], &[0, 7]),
+            false,
+            "gray tRNS three bytes",
+        );
+        add(
+            &typed(8, 0, vec![1, 0], &[0, 7]),
+            false,
+            "gray tRNS sample past depth",
+        );
+        add(
+            &typed(8, 2, vec![0, 1, 0, 2, 0, 3], &[0, 1, 2, 3]),
+            true,
+            "pin: rgb tRNS samples",
+        );
+        add(
+            &typed(8, 2, vec![0, 1, 0, 2, 0], &[0, 1, 2, 3]),
+            false,
+            "rgb tRNS five bytes",
+        );
+        add(
+            &typed(8, 6, vec![0, 1], &[0, 1, 2, 3, 4]),
+            false,
+            "rgba tRNS",
+        );
+        add(
+            &typed(8, 4, vec![0, 1], &[0, 1, 2]),
+            false,
+            "gray-alpha tRNS",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG palette/tRNS cases wrong: {bad:?}");
     }
 }
