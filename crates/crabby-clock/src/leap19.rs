@@ -192,6 +192,9 @@ fn parse_hhmm19(text: &str, allow_24: bool) -> Option<u16> {
     if h.len() != 2 || m.len() != 2 {
         return None;
     }
+    if !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let hour: u16 = h.parse().ok()?;
     let minute: u16 = m.parse().ok()?;
     if minute > 59 || hour > 24 || (hour == 24 && (minute != 0 || !allow_24)) {
@@ -293,6 +296,29 @@ pub fn parse_opening_hours19(text: &str) -> Result<OpeningHours19, String> {
 }
 
 impl OpeningHours19 {
+    /// A forged value (public fields) must satisfy the
+    /// parser's invariants before any reader trusts it:
+    /// 1..=cap rules, off rules carry no ranges, open
+    /// rules carry 1..=cap ranges inside the day (an end
+    /// before the start is the overnight spill, an end of
+    /// 1440 is midnight).
+    fn valid19(&self) -> bool {
+        !self.rules.is_empty()
+            && self.rules.len() <= MAX_OPENING_RULES19
+            && self.rules.iter().all(|rule| {
+                if rule.off {
+                    rule.ranges.is_empty()
+                } else {
+                    !rule.ranges.is_empty()
+                        && rule.ranges.len() <= MAX_OPENING_RANGES19
+                        && rule
+                            .ranges
+                            .iter()
+                            .all(|&(start, end)| start < 1440 && end <= 1440 && start != end)
+                }
+            })
+    }
+
     fn rule_matches19(rule: &OpeningRule19, date: CivilDate) -> bool {
         // CivilDate weekday is Sunday-first; selectors are
         // Monday-first.
@@ -312,7 +338,7 @@ impl OpeningHours19 {
         let days = checked_days19(date)?;
         let valid = date_from_days19(days)?;
         let mut map = [false; 1440];
-        if self.rules.len() > MAX_OPENING_RULES19 {
+        if !self.valid19() {
             return None;
         }
         if let Some(yesterday) = date_from_days19(days.checked_sub(1)?) {
@@ -320,7 +346,7 @@ impl OpeningHours19 {
                 if rule.off || !Self::rule_matches19(rule, yesterday) {
                     continue;
                 }
-                for &(start, end) in rule.ranges.iter().take(MAX_OPENING_RANGES19) {
+                for &(start, end) in rule.ranges.iter() {
                     if end <= start && end < 1440 {
                         for minute in map.iter_mut().take(end as usize) {
                             *minute = true;
@@ -336,7 +362,7 @@ impl OpeningHours19 {
             if rule.off {
                 map = [false; 1440];
             } else {
-                for &(start, end) in rule.ranges.iter().take(MAX_OPENING_RANGES19) {
+                for &(start, end) in rule.ranges.iter() {
                     let stop = if end > start { end } else { 1440 };
                     for minute in map.iter_mut().take(stop as usize).skip(start as usize) {
                         *minute = true;
@@ -423,6 +449,9 @@ impl OpeningHours19 {
 
     /// One-line human summary, e.g. `Mo-Fr 09:00-17:00; Su off`.
     pub fn describe19(&self) -> String {
+        if !self.valid19() {
+            return String::new();
+        }
         fn selector<const N: usize>(flags: &[bool; N], codes: &[&str; N]) -> Option<String> {
             if flags.iter().all(|f| *f) {
                 return None;
@@ -450,7 +479,7 @@ impl OpeningHours19 {
             Some(parts.join(","))
         }
         let mut out = Vec::new();
-        for rule in self.rules.iter().take(MAX_OPENING_RULES19) {
+        for rule in &self.rules {
             let mut bits = Vec::new();
             if let Some(m) = selector(&rule.months, &MONTH_CODES19) {
                 bits.push(m);
@@ -464,7 +493,6 @@ impl OpeningHours19 {
                 let ranges: Vec<String> = rule
                     .ranges
                     .iter()
-                    .take(MAX_OPENING_RANGES19)
                     .map(|(s, e)| {
                         format!("{:02}:{:02}-{:02}:{:02}", s / 60, s % 60, e / 60, e % 60)
                     })
@@ -591,6 +619,12 @@ fn gtfs_rows19(text: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     if header.iter().any(|h| h.is_empty()) {
         return Err("GTFS header has an empty field".to_string());
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if header.iter().any(|h| !seen.insert(h.as_str())) {
+            return Err("GTFS header has a duplicate column".to_string());
+        }
+    }
     let mut rows = Vec::new();
     for line in lines {
         if rows.len() >= MAX_GTFS_ROWS19 {
@@ -610,6 +644,18 @@ fn gtfs_col19(header: &[String], name: &str) -> Result<usize, String> {
         .iter()
         .position(|h| h == name)
         .ok_or_else(|| format!("GTFS file is missing required column {name}"))
+}
+
+/// GTFS integers are unsigned decimal; `+1`/`-1` parsed
+/// through `from_str` are not feed values.
+fn gtfs_uint19<T>(value: &str) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 fn gtfs_id19(value: &str) -> Result<String, String> {
@@ -711,7 +757,11 @@ pub fn parse_gtfs_calendar19(text: &str) -> Result<Vec<GtfsCalendar19>, String> 
     let start = gtfs_col19(&header, "start_date")?;
     let end = gtfs_col19(&header, "end_date")?;
     let mut out = Vec::with_capacity(rows.len());
+    let mut seen_ids = std::collections::HashSet::new();
     for row in &rows {
+        if !seen_ids.insert(row[id].as_str()) {
+            return Err("GTFS calendar has a duplicate service_id".to_string());
+        }
         let mut weekdays = [false; 7];
         for (i, col) in day_cols.iter().enumerate() {
             weekdays[i] = match row[*col].as_str() {
@@ -743,10 +793,13 @@ pub fn parse_gtfs_calendar_dates19(text: &str) -> Result<Vec<GtfsCalendarDate19>
     let date = gtfs_col19(&header, "date")?;
     let exception = gtfs_col19(&header, "exception_type")?;
     let mut out = Vec::with_capacity(rows.len());
+    let mut seen_keys = std::collections::HashSet::new();
     for row in &rows {
-        let exception_type: u8 = row[exception]
-            .parse()
-            .map_err(|_| "GTFS exception_type is not a number".to_string())?;
+        if !seen_keys.insert((row[id].as_str(), row[date].as_str())) {
+            return Err("GTFS calendar_dates has a duplicate service/date".to_string());
+        }
+        let exception_type: u8 =
+            gtfs_uint19(&row[exception]).ok_or("GTFS exception_type is not a number")?;
         if exception_type != 1 && exception_type != 2 {
             return Err("GTFS exception_type must be 1 or 2".to_string());
         }
@@ -769,16 +822,18 @@ pub fn parse_gtfs_stop_times19(text: &str) -> Result<Vec<GtfsStopTime19>, String
     let stop = gtfs_col19(&header, "stop_id")?;
     let sequence = gtfs_col19(&header, "stop_sequence")?;
     let mut out = Vec::with_capacity(rows.len());
+    let mut seen_keys = std::collections::HashSet::new();
     for row in &rows {
+        let seq: u32 = gtfs_uint19(&row[sequence]).ok_or("GTFS stop_sequence is not a number")?;
+        if !seen_keys.insert((row[trip].as_str(), seq)) {
+            return Err("GTFS stop_times has a duplicate trip/sequence".to_string());
+        }
         let arrival_secs = parse_gtfs_time19(&row[arrival]).ok_or("GTFS arrival_time invalid")?;
         let departure_secs =
             parse_gtfs_time19(&row[departure]).ok_or("GTFS departure_time invalid")?;
         if departure_secs < arrival_secs {
             return Err("GTFS departure before arrival at a stop".to_string());
         }
-        let seq: u32 = row[sequence]
-            .parse()
-            .map_err(|_| "GTFS stop_sequence is not a number".to_string())?;
         out.push(GtfsStopTime19 {
             trip_id: gtfs_id19(&row[trip])?,
             arrival_secs,
@@ -802,9 +857,8 @@ pub fn parse_gtfs_frequencies19(text: &str) -> Result<Vec<GtfsFrequency19>, Stri
     for row in &rows {
         let start_secs = parse_gtfs_time19(&row[start]).ok_or("GTFS frequency start invalid")?;
         let end_secs = parse_gtfs_time19(&row[end]).ok_or("GTFS frequency end invalid")?;
-        let headway_secs: i64 = row[headway]
-            .parse()
-            .map_err(|_| "GTFS headway_secs is not a number".to_string())?;
+        let headway_secs: i64 =
+            gtfs_uint19(&row[headway]).ok_or("GTFS headway_secs is not a number")?;
         if end_secs <= start_secs || !(1..=86_400).contains(&headway_secs) {
             return Err("GTFS frequency window/headway invalid".to_string());
         }
@@ -840,37 +894,54 @@ pub fn gtfs_service_active19(
 ) -> Option<bool> {
     if calendars.len() > MAX_GTFS_ROWS19
         || exceptions.len() > MAX_GTFS_ROWS19
+        || service_id.is_empty()
         || service_id.chars().count() > MAX_GTFS_ID_CHARS19
     {
         return None;
     }
     let days = checked_days19(date)?;
-    let valid = date_from_days19(days)?;
+    date_from_days19(days)?;
     let mut known = false;
     let mut active = false;
+    let mut seen_calendar = false;
     for cal in calendars {
         if cal.service_id != service_id {
             continue;
         }
+        if seen_calendar {
+            return None; // duplicate primary key
+        }
+        seen_calendar = true;
         known = true;
         let start = checked_days19(cal.start)?;
         let end = checked_days19(cal.end)?;
+        if end < start {
+            return None;
+        }
         let monday_first = ((weekday_from_days(days) + 6) % 7) as usize;
         if days >= start && days <= end && cal.weekdays[monday_first] {
             active = true;
         }
     }
+    let mut seen_exception_days = std::collections::HashSet::new();
     for exception in exceptions {
-        if exception.service_id == service_id && checked_days19(exception.date)? == days {
+        if exception.service_id != service_id {
+            continue;
+        }
+        // Validate every exception for this service, not
+        // only the one whose date matches the query.
+        if exception.exception_type != 1 && exception.exception_type != 2 {
+            return None;
+        }
+        let exception_days = checked_days19(exception.date)?;
+        if !seen_exception_days.insert(exception_days) {
+            return None; // duplicate primary key
+        }
+        if exception_days == days {
             known = true;
-            match exception.exception_type {
-                1 => active = true,
-                2 => active = false,
-                _ => return None,
-            }
+            active = exception.exception_type == 1;
         }
     }
-    let _ = valid;
     if known {
         Some(active)
     } else {
@@ -887,16 +958,51 @@ pub fn gtfs_active_services19(
     if calendars.len() > MAX_GTFS_ROWS19 || exceptions.len() > MAX_GTFS_ROWS19 {
         return None;
     }
-    let mut ids: Vec<&str> = calendars.iter().map(|c| c.service_id.as_str()).collect();
-    ids.extend(exceptions.iter().map(|e| e.service_id.as_str()));
-    ids.sort_unstable();
-    ids.dedup();
-    let mut out = Vec::new();
-    for id in ids {
-        if gtfs_service_active19(calendars, exceptions, id, date)? {
-            out.push(id.to_string());
+    let days = checked_days19(date)?;
+    date_from_days19(days)?;
+    let monday_first = ((weekday_from_days(days) + 6) % 7) as usize;
+    // One pass over each file (the previous form
+    // re-scanned both files for every distinct id, which
+    // is quadratic at the row cap).
+    let mut state: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for cal in calendars {
+        if cal.service_id.is_empty() || cal.service_id.chars().count() > MAX_GTFS_ID_CHARS19 {
+            return None;
+        }
+        let start = checked_days19(cal.start)?;
+        let end = checked_days19(cal.end)?;
+        if end < start {
+            return None;
+        }
+        let active = days >= start && days <= end && cal.weekdays[monday_first];
+        if state.insert(cal.service_id.as_str(), active).is_some() {
+            return None; // duplicate primary key
         }
     }
+    let mut seen_exceptions = std::collections::HashSet::new();
+    for exception in exceptions {
+        if exception.service_id.is_empty()
+            || exception.service_id.chars().count() > MAX_GTFS_ID_CHARS19
+            || (exception.exception_type != 1 && exception.exception_type != 2)
+        {
+            return None;
+        }
+        let exception_days = checked_days19(exception.date)?;
+        if !seen_exceptions.insert((exception.service_id.as_str(), exception_days)) {
+            return None; // duplicate primary key
+        }
+        if exception_days == days {
+            state.insert(exception.service_id.as_str(), exception.exception_type == 1);
+        } else {
+            state.entry(exception.service_id.as_str()).or_insert(false);
+        }
+    }
+    let mut out: Vec<String> = state
+        .into_iter()
+        .filter(|(_, active)| *active)
+        .map(|(id, _)| id.to_string())
+        .collect();
+    out.sort_unstable();
     Some(out)
 }
 
@@ -909,15 +1015,36 @@ pub fn gtfs_service_days_between19(
     from: CivilDate,
     to: CivilDate,
 ) -> Option<u32> {
+    if calendars.len() > MAX_GTFS_ROWS19 || exceptions.len() > MAX_GTFS_ROWS19 {
+        return None;
+    }
     let start = checked_days19(from)?;
     let end = checked_days19(to)?;
     if end < start || end - start > MAX_SERVICE_SPAN_DAYS19 {
         return None;
     }
+    // Filter to this service once; scanning both files
+    // for every day of a five-year span is quadratic in
+    // the row cap.
+    let own_calendars: Vec<GtfsCalendar19> = calendars
+        .iter()
+        .filter(|c| c.service_id == service_id)
+        .cloned()
+        .collect();
+    let own_exceptions: Vec<GtfsCalendarDate19> = exceptions
+        .iter()
+        .filter(|e| e.service_id == service_id)
+        .cloned()
+        .collect();
     let mut count = 0u32;
     let mut day = start;
     while day <= end {
-        if gtfs_service_active19(calendars, exceptions, service_id, date_from_days19(day)?)? {
+        if gtfs_service_active19(
+            &own_calendars,
+            &own_exceptions,
+            service_id,
+            date_from_days19(day)?,
+        )? {
             count += 1;
         }
         day += 1;
@@ -936,12 +1063,22 @@ pub fn gtfs_departures19(
     if stop_times.len() > MAX_GTFS_ROWS19 || active_trips.len() > MAX_GTFS_ROWS19 {
         return None;
     }
+    // Hash the trip set: a linear `contains` per stop
+    // time is quadratic at the row cap.
+    let active: std::collections::HashSet<&str> = active_trips.iter().copied().collect();
     let mut out: Vec<(i64, String)> = Vec::new();
     for stop_time in stop_times {
-        if stop_time.stop_id == stop_id
-            && active_trips.contains(&stop_time.trip_id.as_str())
-            && (0..=MAX_GTFS_TIME_SECS19).contains(&stop_time.departure_secs)
-        {
+        if stop_time.stop_id == stop_id && active.contains(stop_time.trip_id.as_str()) {
+            // A matching row that is inverted or out of
+            // range is a corrupt feed, not a row to drop
+            // silently from the departure board.
+            if stop_time.trip_id.is_empty()
+                || !(0..=MAX_GTFS_TIME_SECS19).contains(&stop_time.arrival_secs)
+                || !(0..=MAX_GTFS_TIME_SECS19).contains(&stop_time.departure_secs)
+                || stop_time.departure_secs < stop_time.arrival_secs
+            {
+                return None;
+            }
             out.push((stop_time.departure_secs, stop_time.trip_id.clone()));
         }
     }
@@ -1007,21 +1144,21 @@ pub fn gtfs_trip_summary19(
         return None;
     }
     rows.sort_by_key(|s| s.sequence);
-    for pair in rows.windows(2) {
-        if pair[1].sequence == pair[0].sequence
-            || pair[1].arrival_secs < pair[0].departure_secs
-            || pair[0].departure_secs < pair[0].arrival_secs
+    for row in &rows {
+        if !(0..=MAX_GTFS_TIME_SECS19).contains(&row.arrival_secs)
+            || !(0..=MAX_GTFS_TIME_SECS19).contains(&row.departure_secs)
+            || row.departure_secs < row.arrival_secs
         {
+            return None;
+        }
+    }
+    for pair in rows.windows(2) {
+        if pair[1].sequence == pair[0].sequence || pair[1].arrival_secs < pair[0].departure_secs {
             return None;
         }
     }
     let first = rows.first()?;
     let last = rows.last()?;
-    if !(0..=MAX_GTFS_TIME_SECS19).contains(&first.departure_secs)
-        || !(0..=MAX_GTFS_TIME_SECS19).contains(&last.arrival_secs)
-    {
-        return None;
-    }
     Some((
         first.departure_secs,
         last.arrival_secs,
@@ -1451,7 +1588,7 @@ fn parse_tz_year19(text: &str) -> Option<i64> {
         "minimum" | "min" => Some(1600),
         "maximum" | "max" => Some(TZ_MAX_YEAR19),
         _ => {
-            let year: i64 = text.parse().ok()?;
+            let year: i64 = parse_tz_uint19(text)?;
             if (1600..=TZ_MAX_YEAR19).contains(&year) {
                 Some(year)
             } else {
@@ -1461,22 +1598,68 @@ fn parse_tz_year19(text: &str) -> Option<i64> {
     }
 }
 
+fn parse_tz_name19(text: &str, full_names: &[&str]) -> Option<usize> {
+    // tzdata allows an unambiguous abbreviation of at
+    // least three letters. Anything else -- trailing
+    // garbage after a 3-letter prefix, multibyte text --
+    // is refused, never sliced (the old &text[..3]
+    // panicked on a non-char-boundary).
+    if text.len() < 3 || !text.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut found = None;
+    for (i, name) in full_names.iter().enumerate() {
+        if name.len() >= text.len() && name[..text.len()].eq_ignore_ascii_case(text) {
+            if found.is_some() {
+                return None; // ambiguous abbreviation
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
 fn parse_tz_month19(text: &str) -> Option<u32> {
     const NAMES: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ];
-    NAMES
-        .iter()
-        .position(|n| text.len() >= 3 && n.eq_ignore_ascii_case(&text[..3]))
-        .map(|i| i as u32 + 1)
+    parse_tz_name19(text, &NAMES).map(|i| i as u32 + 1)
 }
 
 fn parse_tz_weekday19(text: &str) -> Option<u32> {
-    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    NAMES
-        .iter()
-        .position(|n| text.len() >= 3 && n.eq_ignore_ascii_case(&text[..3]))
-        .map(|i| i as u32)
+    const NAMES: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    parse_tz_name19(text, &NAMES).map(|i| i as u32)
+}
+
+/// Unsigned decimal only: `+2024`/`+8` parsed through
+/// `from_str` are not tzdata numbers.
+fn parse_tz_uint19<T>(text: &str) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 fn parse_tz_on19(text: &str) -> Option<TzOn19> {
@@ -1484,20 +1667,20 @@ fn parse_tz_on19(text: &str) -> Option<TzOn19> {
         return Some(TzOn19::LastWeekday(parse_tz_weekday19(rest)?));
     }
     if let Some((weekday, day)) = text.split_once(">=") {
-        let day: u32 = day.parse().ok()?;
+        let day: u32 = parse_tz_uint19(day)?;
         if !(1..=31).contains(&day) {
             return None;
         }
         return Some(TzOn19::WeekdayOnOrAfter(parse_tz_weekday19(weekday)?, day));
     }
     if let Some((weekday, day)) = text.split_once("<=") {
-        let day: u32 = day.parse().ok()?;
+        let day: u32 = parse_tz_uint19(day)?;
         if !(1..=31).contains(&day) {
             return None;
         }
         return Some(TzOn19::WeekdayOnOrBefore(parse_tz_weekday19(weekday)?, day));
     }
-    let day: u32 = text.parse().ok()?;
+    let day: u32 = parse_tz_uint19(text)?;
     if (1..=31).contains(&day) {
         Some(TzOn19::Day(day))
     } else {
@@ -1548,7 +1731,7 @@ fn parse_tz_zone_line19(fields: &[&str]) -> Result<TzZoneLine19, String> {
             1
         };
         let day: u32 = if fields.len() > 5 {
-            fields[5].parse().map_err(|_| "tzdata until day invalid")?
+            parse_tz_uint19(fields[5]).ok_or("tzdata until day invalid")?
         } else {
             1
         };
@@ -1623,6 +1806,9 @@ pub fn parse_tz_source19(text: &str) -> Result<TzSource19, String> {
                 if source.zones.iter().any(|z| z.name == fields[1]) {
                     return Err(format!("duplicate tzdata zone {}", fields[1]));
                 }
+                if source.links.iter().any(|l| l.alias == fields[1]) {
+                    return Err(format!("tzdata zone {} shadows a Link alias", fields[1]));
+                }
                 let line = parse_tz_zone_line19(&fields[2..])?;
                 source.zones.push(TzZone19 {
                     name: fields[1].to_string(),
@@ -1685,6 +1871,12 @@ pub fn parse_tz_source19(text: &str) -> Result<TzSource19, String> {
                 if fields.len() != 3 || !tz_name_ok19(fields[1]) || !tz_name_ok19(fields[2]) {
                     return Err("tzdata Link line invalid".to_string());
                 }
+                if fields[1] == fields[2]
+                    || source.links.iter().any(|l| l.alias == fields[2])
+                    || source.zones.iter().any(|z| z.name == fields[2])
+                {
+                    return Err(format!("duplicate or shadowing tzdata Link {}", fields[2]));
+                }
                 source.links.push(TzLink19 {
                     target: fields[1].to_string(),
                     alias: fields[2].to_string(),
@@ -1695,7 +1887,36 @@ pub fn parse_tz_source19(text: &str) -> Result<TzSource19, String> {
             }
         }
     }
+    for zone in &source.zones {
+        if !tz_zone_shape_ok19(zone) {
+            return Err(format!(
+                "tzdata zone {} ends with an UNTIL or its UNTILs do not move forward",
+                zone.name
+            ));
+        }
+    }
     Ok(source)
+}
+
+/// A zone's lines must end open-ended (a final UNTIL
+/// leaves no state after it, which compilation would
+/// otherwise fabricate forever) and its UNTIL moments
+/// must move strictly forward.
+fn tz_zone_shape_ok19(zone: &TzZone19) -> bool {
+    if zone.lines.is_empty() || zone.lines.last().is_some_and(|l| l.until.is_some()) {
+        return false;
+    }
+    let mut previous: Option<(i64, u32, u32, i64)> = None;
+    for line in &zone.lines {
+        if let Some(until) = line.until {
+            let key = (until.year, until.month, until.day, until.at_secs);
+            if previous.is_some_and(|prev| key <= prev) {
+                return false;
+            }
+            previous = Some(key);
+        }
+    }
+    true
 }
 
 /// Resolve a zone name through `Link` aliases (at most 16
@@ -1718,22 +1939,55 @@ pub fn tz_resolve_zone19<'a>(source: &'a TzSource19, name: &str) -> Option<&'a T
 /// rule letter, `%z` the numeric offset, and `STD/DST`
 /// picks by whether a save is in effect.
 pub fn tz_format_abbrev19(format: &str, save_secs: i64, letter: &str, offset_secs: i64) -> String {
-    let mut out = format.to_string();
+    // Hostile format/letter/offset refuse as empty rather
+    // than fabricating "+00:00", re-splitting a letter
+    // containing '/' as STD/DST, passing an unknown %
+    // escape through, or allocating without bound.
+    if format.is_empty()
+        || format.chars().count() > 32
+        || letter.chars().count() > 8
+        || !letter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
+        || offset_secs.unsigned_abs() > 24 * 3_600
+        || save_secs.unsigned_abs() > 4 * 3_600
+        || format.matches('/').count() > 1
+    {
+        return String::new();
+    }
+    {
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' && !matches!(chars.next(), Some('s') | Some('z')) {
+                return String::new();
+            }
+        }
+    }
+    // Pick STD/DST before substituting, so a substituted
+    // letter can never be re-read as the separator.
+    let picked = match format.split_once('/') {
+        Some((std_part, dst_part)) => {
+            if save_secs != 0 {
+                dst_part
+            } else {
+                std_part
+            }
+        }
+        None => format,
+    };
+    if picked.is_empty() {
+        return String::new();
+    }
+    let mut out = picked.to_string();
     if out.contains("%s") {
         out = out.replace("%s", letter);
     }
     if out.contains("%z") {
-        let numeric = format_tz_offset19(offset_secs)
-            .unwrap_or_else(|| "+00:00".to_string())
-            .replace(':', "");
-        out = out.replace("%z", &numeric);
-    }
-    if let Some((std_part, dst_part)) = out.split_once('/') {
-        out = if save_secs != 0 {
-            dst_part.to_string()
-        } else {
-            std_part.to_string()
+        let numeric = match format_tz_offset19(offset_secs) {
+            Some(text) => text.replace(':', ""),
+            None => return String::new(),
         };
+        out = out.replace("%z", &numeric);
     }
     out
 }
@@ -1801,35 +2055,56 @@ fn tz_source_valid19(source: &TzSource19) -> bool {
         return false;
     }
     let offset_ok = |v: i64| v.unsigned_abs() <= 24 * 3_600;
-    source.rules.iter().all(|r| {
-        tz_name_ok19(&r.name)
-            && (1600..=TZ_MAX_YEAR19).contains(&r.from_year)
-            && (1600..=TZ_MAX_YEAR19).contains(&r.to_year)
-            && r.to_year >= r.from_year
-            && (1..=12).contains(&r.month)
-            && r.at_secs.unsigned_abs() <= 48 * 3_600
-            && r.save_secs.unsigned_abs() <= 4 * 3_600
-            && r.letter.chars().count() <= 8
-    }) && source.zones.iter().all(|z| {
-        tz_name_ok19(&z.name)
-            && !z.lines.is_empty()
-            && z.lines.len() <= MAX_TZ_ZONE_LINES19
-            && z.lines.iter().all(|l| {
-                offset_ok(l.std_offset_secs)
-                    && !l.format.is_empty()
-                    && l.format.chars().count() <= 32
-                    && match &l.rules {
-                        TzRulesRef19::FixedSave(save) => save.unsigned_abs() <= 4 * 3_600,
-                        TzRulesRef19::Named(name) => tz_name_ok19(name),
-                        TzRulesRef19::None => true,
+    let mut zone_names = std::collections::HashSet::new();
+    let mut link_aliases = std::collections::HashSet::new();
+    source
+        .zones
+        .iter()
+        .all(|z| zone_names.insert(z.name.as_str()))
+        && source.links.iter().all(|l| {
+            link_aliases.insert(l.alias.as_str()) && !zone_names.contains(l.alias.as_str())
+        })
+        && source.rules.iter().all(|r| {
+            tz_name_ok19(&r.name)
+                && (1600..=TZ_MAX_YEAR19).contains(&r.from_year)
+                && (1600..=TZ_MAX_YEAR19).contains(&r.to_year)
+                && r.to_year >= r.from_year
+                && (1..=12).contains(&r.month)
+                && r.at_secs.unsigned_abs() <= 48 * 3_600
+                && r.save_secs.unsigned_abs() <= 4 * 3_600
+                && r.letter.chars().count() <= 8
+                && match r.on {
+                    // An out-of-range weekday looped the day
+                    // counter through zero in tz_on_day19.
+                    TzOn19::Day(day) => (1..=31).contains(&day),
+                    TzOn19::LastWeekday(weekday) => weekday <= 6,
+                    TzOn19::WeekdayOnOrAfter(weekday, day)
+                    | TzOn19::WeekdayOnOrBefore(weekday, day) => {
+                        weekday <= 6 && (1..=31).contains(&day)
                     }
-                    && l.until.map_or(true, |u| {
-                        CivilDate::new(u.year, u.month, u.day).is_some()
-                            && (1600..=TZ_MAX_YEAR19).contains(&u.year)
-                            && u.at_secs.unsigned_abs() <= 48 * 3_600
-                    })
-            })
-    })
+                }
+        })
+        && source.zones.iter().all(|z| {
+            tz_zone_shape_ok19(z)
+                && tz_name_ok19(&z.name)
+                && !z.lines.is_empty()
+                && z.lines.len() <= MAX_TZ_ZONE_LINES19
+                && z.lines.iter().all(|l| {
+                    offset_ok(l.std_offset_secs)
+                        && !l.format.is_empty()
+                        && l.format.chars().count() <= 32
+                        && match &l.rules {
+                            TzRulesRef19::FixedSave(save) => save.unsigned_abs() <= 4 * 3_600,
+                            TzRulesRef19::Named(name) => tz_name_ok19(name),
+                            TzRulesRef19::None => true,
+                        }
+                        && l.until.map_or(true, |u| {
+                            CivilDate::new(u.year, u.month, u.day).is_some()
+                                && (1600..=TZ_MAX_YEAR19).contains(&u.year)
+                                && u.at_secs.unsigned_abs() <= 48 * 3_600
+                        })
+                })
+        })
 }
 
 /// Compile a zone's transitions for `[from_year, to_year]`
@@ -2196,9 +2471,14 @@ pub fn crossdate19(
     }
     let mut best: Option<(i64, f64, f64, usize)> = None;
     for lag in -max_lag..=max_lag {
-        // Overlap: master[i] vs floating[i - lag].
+        // Overlap: master[i] vs floating[i - lag]. Lags
+        // beyond either series have no overlap (the plain
+        // subtractions underflowed usize and panicked).
         let start = lag.max(0) as usize;
         let float_start = (-lag).max(0) as usize;
+        if start >= master.len() || float_start >= floating.len() {
+            continue;
+        }
         let overlap = (master.len() - start).min(floating.len() - float_start);
         if overlap < min_overlap {
             continue;
@@ -2234,10 +2514,33 @@ pub fn ring_index19(series: &[f64], window: usize) -> Option<Vec<f64>> {
     }
     let half = window / 2;
     let mut out = Vec::with_capacity(series.len());
+    // Sliding window sum: each element enters and leaves
+    // once, so this is O(n) rather than O(n * window).
+    // Neumaier compensation keeps the running sum accurate
+    // through the add/subtract churn.
+    fn add(sum: &mut f64, comp: &mut f64, delta: f64) {
+        let t = *sum + delta;
+        if sum.abs() >= delta.abs() {
+            *comp += (*sum - t) + delta;
+        } else {
+            *comp += (delta - t) + *sum;
+        }
+        *sum = t;
+    }
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    let (mut cur_lo, mut cur_hi) = (0usize, 0usize);
     for i in 0..series.len() {
         let lo = i.saturating_sub(half);
         let hi = (i + half + 1).min(series.len());
-        let average = mean19(&series[lo..hi]);
+        while cur_hi < hi {
+            add(&mut sum, &mut comp, series[cur_hi]);
+            cur_hi += 1;
+        }
+        while cur_lo < lo {
+            add(&mut sum, &mut comp, -series[cur_lo]);
+            cur_lo += 1;
+        }
+        let average = (sum + comp) / (hi - lo) as f64;
         if average <= 0.0 {
             return None;
         }
@@ -2386,38 +2689,96 @@ pub fn calibrate_radiocarbon19(
     if curve.windows(2).any(|w| w[1].cal_bp <= w[0].cal_bp) {
         return None;
     }
-    // Sample the interpolated curve finely enough to catch
-    // wiggles between points, bounded by the point cap.
+    // Solve each segment analytically. With u the segment
+    // fraction, the expected age and curve sigma are both
+    // linear in u, so
+    //   (d0 + d1 u)^2 <= k^2 (sigma^2 + (s0 + s1 u)^2)
+    // is a quadratic inequality A u^2 + B u + C <= 0.
+    // Fixed-step sampling missed intervals narrower than
+    // the step (e.g. an exact crossing between samples at
+    // zero sigma).
     let mut ranges: Vec<(f64, f64)> = Vec::new();
-    let mut open: Option<f64> = None;
-    let steps_per_segment = 20usize;
-    let total_steps = (curve.len() - 1) * steps_per_segment;
-    for step in 0..=total_steps {
-        let (segment, frac) = if step == total_steps {
-            (curve.len() - 2, 1.0)
-        } else {
-            (
-                step / steps_per_segment,
-                (step % steps_per_segment) as f64 / steps_per_segment as f64,
-            )
-        };
-        let (a, b) = (curve[segment], curve[segment + 1]);
-        let cal = a.cal_bp + frac * (b.cal_bp - a.cal_bp);
-        let expected = a.c14_bp + frac * (b.c14_bp - a.c14_bp);
-        let curve_sigma = a.sigma + frac * (b.sigma - a.sigma);
-        let combined = (sigma * sigma + curve_sigma * curve_sigma).sqrt();
-        let inside = (expected - age_bp).abs() <= k * combined;
-        match (inside, open) {
-            (true, None) => open = Some(cal),
-            (false, Some(start)) => {
-                ranges.push((start, cal));
-                open = None;
+    let push_range = |ranges: &mut Vec<(f64, f64)>, start: f64, end: f64| {
+        if let Some(last) = ranges.last_mut() {
+            // Merge intervals that touch at a shared curve
+            // point (endpoint cal values are exact below).
+            if start <= last.1 + 1e-12 * (1.0 + last.1.abs()) {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                return;
             }
-            _ => {}
         }
-    }
-    if let Some(start) = open {
-        ranges.push((start, curve[curve.len() - 1].cal_bp));
+        ranges.push((start, end));
+    };
+    for segment in curve.windows(2) {
+        let (a, b) = (segment[0], segment[1]);
+        let cal_at = |u: f64| {
+            if u <= 0.0 {
+                a.cal_bp
+            } else if u >= 1.0 {
+                b.cal_bp
+            } else {
+                a.cal_bp + u * (b.cal_bp - a.cal_bp)
+            }
+        };
+        let (d0, d1) = (a.c14_bp - age_bp, b.c14_bp - a.c14_bp);
+        let (s0, s1) = (a.sigma, b.sigma - a.sigma);
+        let qa = d1 * d1 - k * k * s1 * s1;
+        let qb = 2.0 * (d0 * d1 - k * k * s0 * s1);
+        let qc = d0 * d0 - k * k * (sigma * sigma + s0 * s0);
+        // Sub-intervals of [0, 1] satisfying the inequality.
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        if qa == 0.0 {
+            if qb == 0.0 {
+                if qc <= 0.0 {
+                    spans.push((0.0, 1.0));
+                }
+            } else {
+                let root = -qc / qb;
+                if qb > 0.0 {
+                    spans.push((0.0, root.min(1.0)));
+                } else {
+                    spans.push((root.max(0.0), 1.0));
+                }
+            }
+        } else {
+            let disc = qb * qb - 4.0 * qa * qc;
+            // A tangent crossing (disc == 0 mathematically)
+            // can round to a tiny negative; clamp that.
+            let disc_scale = qb * qb + (4.0 * qa * qc).abs();
+            if disc < 0.0 && disc < -1e-12 * disc_scale {
+                if qa < 0.0 {
+                    spans.push((0.0, 1.0));
+                }
+            } else {
+                let sqrt_disc = disc.max(0.0).sqrt();
+                // Stable root pair via the q form.
+                let q = -0.5 * (qb + qb.signum() * sqrt_disc);
+                let (r1, r2) = if q == 0.0 {
+                    let root = -qb / (2.0 * qa);
+                    (root, root)
+                } else {
+                    let (x, y) = (q / qa, qc / q);
+                    if x <= y {
+                        (x, y)
+                    } else {
+                        (y, x)
+                    }
+                };
+                if qa > 0.0 {
+                    spans.push((r1.max(0.0), r2.min(1.0)));
+                } else {
+                    spans.push((0.0, r1.min(1.0)));
+                    spans.push((r2.max(0.0), 1.0));
+                }
+            }
+        }
+        for (lo, hi) in spans {
+            if lo <= hi && hi >= 0.0 && lo <= 1.0 {
+                push_range(&mut ranges, cal_at(lo), cal_at(hi));
+            }
+        }
     }
     Some(ranges)
 }
@@ -2478,7 +2839,7 @@ fn civil_to_unix19(
     second: i64,
     offset_secs: i64,
 ) -> Option<i64> {
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     CivilDate::new(year, month, day)?;
@@ -2527,15 +2888,22 @@ pub fn parse_asn1_generalized_time19(text: &str) -> Option<(i64, u32)> {
     let mut pos = 10;
     let mut minute = 0;
     let mut second = 0;
+    // The fraction, when present, is a fraction of the
+    // least significant component present (hour, minute
+    // or second) -- 12.5 is 12:30, not 12:00:00.5.
+    let mut fraction_unit_secs: i64 = 3_600;
     if let Some(value) = digits19(text, pos, 2) {
         minute = value;
         pos += 2;
+        fraction_unit_secs = 60;
         if let Some(value) = digits19(text, pos, 2) {
             second = value;
             pos += 2;
+            fraction_unit_secs = 1;
         }
     }
     let mut nanos: u32 = 0;
+    let mut extra_secs: i64 = 0;
     if text.get(pos..pos + 1) == Some(".") || text.get(pos..pos + 1) == Some(",") {
         let frac_start = pos + 1;
         let mut end = frac_start;
@@ -2552,15 +2920,16 @@ pub fn parse_asn1_generalized_time19(text: &str) -> Option<(i64, u32)> {
             return None;
         }
         let frac = text.get(frac_start..end)?;
-        let mut scaled = frac.parse::<u32>().ok()?;
-        for _ in frac.len()..9 {
-            scaled *= 10;
-        }
-        nanos = scaled;
+        let scaled: u128 =
+            frac.parse::<u128>().ok()? * (fraction_unit_secs as u128) * 1_000_000_000
+                / 10u128.pow(frac.len() as u32);
+        extra_secs = i64::try_from(scaled / 1_000_000_000).ok()?;
+        nanos = u32::try_from(scaled % 1_000_000_000).ok()?;
         pos = end;
     }
     let offset = zone_offset19(text.get(pos..)?)?;
-    let unix = civil_to_unix19(year, month, day, hour, minute, second, offset)?;
+    let unix =
+        civil_to_unix19(year, month, day, hour, minute, second, offset)?.checked_add(extra_secs)?;
     Some((unix, nanos))
 }
 
@@ -2754,6 +3123,12 @@ pub fn encode_cbor_epoch19(unix_secs: i64, nanos: u32) -> Option<Vec<u8>> {
         out.push(0xfb);
         let value = unix_secs as f64 + f64::from(nanos) / 1e9;
         out.extend_from_slice(&value.to_be_bytes());
+        // At large magnitudes an f64 cannot represent
+        // nanosecond precision; refuse instead of
+        // silently encoding a different instant.
+        if decode_cbor_epoch19(&out) != Some((unix_secs, nanos)) {
+            return None;
+        }
     }
     Some(out)
 }
@@ -2803,8 +3178,21 @@ pub fn decode_cbor_epoch19(bytes: &[u8]) -> Option<(i64, u32)> {
         ) {
             return None;
         }
+        if value.fract() == 0.0 {
+            // Integral epochs use the integer form (this
+            // also refuses -0.0).
+            return None;
+        }
         let secs = value.floor();
         let nanos = ((value - secs) * 1e9).round();
+        if nanos == 1e9 {
+            // Rounding carried into the next second.
+            let carried = secs as i64 + 1;
+            if !bounded_unix19(carried) {
+                return None;
+            }
+            return Some((carried, 0));
+        }
         if !(0.0..1e9).contains(&nanos) {
             return None;
         }
@@ -2831,6 +3219,18 @@ pub fn decode_cbor_epoch19(bytes: &[u8]) -> Option<(i64, u32)> {
         _ => return None,
     };
     if bytes.len() != used || value > MAX_UNIX_MAGNITUDE19 as u64 {
+        return None;
+    }
+    // Shortest-form only: a wider encoding of a value a
+    // narrower form holds is not canonical CBOR.
+    let shortest = match value {
+        0..=23 => 2,
+        24..=0xff => 3,
+        0x100..=0xffff => 4,
+        0x1_0000..=0xffff_ffff => 6,
+        _ => 10,
+    };
+    if used != shortest {
         return None;
     }
     let secs = if major == 0 {

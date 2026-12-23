@@ -79,7 +79,11 @@ impl Biquad {
         } else {
             0.0
         };
-        let q = if q.is_finite() { q.clamp(0.1, 18.0) } else { 1.0 };
+        let q = if q.is_finite() {
+            q.clamp(0.1, 18.0)
+        } else {
+            1.0
+        };
         let a = 10f32.powf(gain_db / 40.0);
         let w = 2.0 * std::f32::consts::PI * f / sr;
         let alpha = w.sin() / (2.0 * q);
@@ -97,6 +101,10 @@ impl Biquad {
         }
     }
     pub fn process(&mut self, x: f32) -> f32 {
+        // Non-finite input is silence, and must not enter the
+        // delay line: a stored NaN poisoned the next two
+        // outputs even though each returned 0.
+        let x = if x.is_finite() { x } else { 0.0 };
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
@@ -123,7 +131,9 @@ pub struct Equalizer {
 }
 impl Equalizer {
     pub fn new(sample_rate: u32, channels: usize, gains_db: [f32; 5], enabled: bool) -> Self {
-        let ch = channels.clamp(1, 8);
+        // 64 matches the decoder channel cap: clamping to 8
+        // aliased channels 8+ onto channels 0.. biquad state.
+        let ch = channels.clamp(1, 64);
         Self {
             bands: (0..ch)
                 .map(|_| {
@@ -178,9 +188,12 @@ pub fn crossfade_mix(
     if total_samples == 0 {
         return;
     }
+    // A non-finite start progress is 0, not a fade pinned
+    // at outgoing-only for the whole chunk (crossfade_gains
+    // maps NaN to t=0 for every sample).
+    let start_t = if start_t.is_finite() { start_t } else { 0.0 };
     for (i, s) in outgoing.iter_mut().enumerate() {
-        let t = start_t
-            + offset_samples.saturating_add(i) as f32 / total_samples as f32;
+        let t = start_t + offset_samples.saturating_add(i) as f32 / total_samples as f32;
         let (g_out, g_in) = crossfade_gains(t);
         let inc = incoming.get(i).copied().unwrap_or(0.0);
         let inc = if inc.is_finite() { inc } else { 0.0 };
@@ -203,14 +216,22 @@ pub fn normalize_gain(peak: f32, rms: f32, target_dbfs: f32, preamp_db: f32) -> 
         return 1.0;
     }
     let want_db = target_dbfs - 20.0 * rms.log10() + preamp_db;
-    let peak_cap_db = -1.0 - 20.0 * peak.log10();
-    let gain_db = want_db.min(peak_cap_db).clamp(-12.0, 12.0);
+    // Forged peak < rms: cap against at least rms, or the
+    // gain pushes the signal far past the -1 dBFS promise.
+    let peak_cap_db = -1.0 - 20.0 * peak.max(rms).log10();
+    // The +/-12 dB limit bounds normalization, but the
+    // peak cap is a safety promise: it wins over the floor
+    // when the signal is already far past full scale.
+    let gain_db = want_db.clamp(-12.0, 12.0).min(peak_cap_db);
     10f32.powf(gain_db / 20.0)
 }
 
 /// Sleep-timer fade gain: 1.0 until the last `fade_secs`,
 /// then linear to 0 at expiry.
 pub fn sleep_fade_gain(remaining_secs: f64, fade_secs: f64) -> f32 {
+    if remaining_secs == f64::INFINITY {
+        return 1.0; // no expiry in sight is not silence
+    }
     if !remaining_secs.is_finite() || remaining_secs <= 0.0 {
         return 0.0;
     }
@@ -225,8 +246,12 @@ pub fn sleep_fade_gain(remaining_secs: f64, fade_secs: f64) -> f32 {
 /// time-stretch). Speed 1.0 returns a copy unchanged.
 pub fn varispeed(pcm: &[f32], channels: usize, speed: f32) -> Vec<f32> {
     let ch = channels.max(1);
+    // Non-finite samples are silence on every path, including
+    // the speed-1 copy: interpolating NaN/inf spread it over
+    // neighbouring output frames.
+    let clean = |s: f32| if s.is_finite() { s } else { 0.0 };
     if !speed.is_finite() || pcm.len() < ch {
-        return pcm.to_vec();
+        return pcm.iter().map(|s| clean(*s)).collect();
     }
     // Clamp once and use the clamped value everywhere:
     // sizing with the clamp but stepping with the raw speed
@@ -234,20 +259,17 @@ pub fn varispeed(pcm: &[f32], channels: usize, speed: f32) -> Vec<f32> {
     // truncated / amplified for speed <= 0.
     let speed = speed.clamp(0.25, 3.0);
     if (speed - 1.0).abs() < 1e-6 {
-        return pcm.to_vec();
+        return pcm.iter().map(|s| clean(*s)).collect();
     }
     let frames = pcm.len() / ch;
     let out_frames = ((frames as f32) / speed).floor() as usize;
     let mut out = Vec::with_capacity(out_frames * ch);
     for i in 0..out_frames {
         let pos = i as f32 * speed;
-        let (a, frac) = (
-            (pos.floor() as usize).min(frames - 1),
-            pos.fract(),
-        );
+        let (a, frac) = ((pos.floor() as usize).min(frames - 1), pos.fract());
         let b = (a + 1).min(frames - 1);
         for c in 0..ch {
-            out.push(pcm[a * ch + c] * (1.0 - frac) + pcm[b * ch + c] * frac);
+            out.push(clean(pcm[a * ch + c]) * (1.0 - frac) + clean(pcm[b * ch + c]) * frac);
         }
     }
     out
@@ -301,10 +323,16 @@ mod tests {
         // consistent clamped resample, finite bounded output.
         for speed in [100.0f32, 3.5, -1.0, 0.0, 0.1, f32::NAN, f32::INFINITY] {
             let out = varispeed(&pcm, 1, speed);
-            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "speed {speed}");
+            assert!(
+                out.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                "speed {speed}"
+            );
             assert!(out.len() <= 400, "speed {speed} len {}", out.len());
         }
-        assert_eq!(varispeed(&pcm, 1, 100.0).len(), varispeed(&pcm, 1, 3.0).len());
+        assert_eq!(
+            varispeed(&pcm, 1, 100.0).len(),
+            varispeed(&pcm, 1, 3.0).len()
+        );
         assert_eq!(varispeed(&pcm, 1, 0.1).len(), 400);
         // Low/zero sample rate and hostile gains: no clamp
         // panic, no NaN coefficients poisoning the chain.
@@ -336,5 +364,73 @@ mod tests {
         assert_eq!(varispeed(&pcm, 1, 1.0), pcm);
         assert_eq!(varispeed(&pcm, 1, 2.0).len(), 2);
         assert_eq!(varispeed(&pcm, 2, 0.5).len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_nonfinite_pcm_never_leaves_dsp_chain() {
+        let mut pcm = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, 0.25];
+        Equalizer::new(48000, 1, [12.0, 0.0, 0.0, 0.0, 0.0], true).process_interleaved(&mut pcm);
+        assert!(pcm.iter().all(|s| s.is_finite()), "EQ emitted {pcm:?}");
+        for speed in [0.5f32, 1.0, 2.0] {
+            let out = varispeed(&[f32::NAN, 0.5, f32::INFINITY, -0.5], 1, speed);
+            assert!(
+                out.iter().all(|s| s.is_finite()),
+                "varispeed {speed}: {out:?}"
+            );
+        }
+        // A single biquad recovers immediately after a NaN.
+        let mut b = Biquad::peaking(48000.0, 1000.0, 6.0, 1.0);
+        assert!(b.process(f32::NAN).is_finite());
+        assert!(b.process(0.5).is_finite());
+        assert!(b.process(0.5).is_finite());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_crossfade_nan_start_and_forged_normalize() {
+        // NaN start_t must not pin the fade at outgoing-only
+        // for the whole chunk; offset/total still progresses.
+        let mut out = vec![1.0f32; 4];
+        crossfade_mix(&mut out, &[0.0; 4], f32::NAN, 4, 3);
+        assert!(out[0] < 0.5, "fade pinned at start: {out:?}");
+        // Forged peak < rms: the peak cap must use at least
+        // rms, or the gain clips far past the -1 dBFS promise.
+        let g = normalize_gain(0.01, 1.0, -14.0, 0.0);
+        assert!(g <= 1.0, "gain {g} pushes rms past full scale");
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_normalize_peak_cap_beats_gain_floor() {
+        // Peak/rms far past full scale: the -12 dB gain floor
+        // must not defeat the -1 dBFS peak promise.
+        let g = normalize_gain(10.0, 10.0, -14.0, 0.0);
+        assert!(10.0 * g <= 0.892, "gain {g} leaves peak past -1 dBFS");
+        assert_eq!(sleep_fade_gain(f64::INFINITY, 30.0), 1.0);
+    }
+    #[test]
+    fn proof30_eq_channels_above_eight_not_aliased() {
+        // Impulse on channel 8 of 16 only: channel 0 must
+        // stay silent (no shared biquad state).
+        let mut pcm = vec![0.0f32; 16 * 64];
+        for frame in 0..64 {
+            pcm[frame * 16 + 8] = 0.5;
+        }
+        Equalizer::new(48_000, 16, [12.0, 0.0, 0.0, 0.0, 0.0], true).process_interleaved(&mut pcm);
+        assert!(
+            pcm.iter().step_by(16).all(|s| *s == 0.0),
+            "ch0 contaminated"
+        );
+        assert!(pcm.iter().skip(8).step_by(16).any(|s| *s != 0.0));
     }
 }

@@ -42,6 +42,9 @@ pub enum FoldKind {
     Marker,
 }
 
+/// Cap on persisted collapsed-fold entries accepted.
+pub const MAX_COLLAPSED_FOLDS: usize = 200_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoldRange {
     /// First line of the block (stays visible when folded).
@@ -119,19 +122,40 @@ fn bracket_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
     }
     let mut out = Vec::new();
     let mut stack: Vec<(u8, usize)> = Vec::new(); // (opener, line)
+                                                  // Per-opener counts: a mismatched closer whose opener is
+                                                  // absent must not rescan the whole stack (quadratic on a
+                                                  // flood of one opener + another closer). A found match
+                                                  // pops everything above it, so the search is amortised.
+    let mut open_counts = [0usize; 3];
+    let count_idx = |b: u8| match b {
+        b'{' => 0,
+        b'[' => 1,
+        _ => 2,
+    };
     let mut in_block_comment = false;
     for (idx, line) in lines.iter().enumerate() {
         for ev in bracket_events(line, lang, &mut in_block_comment) {
             match ev {
-                BracketEvent::Open(b) => stack.push((b, idx)),
+                BracketEvent::Open(b) => {
+                    open_counts[count_idx(b)] += 1;
+                    stack.push((b, idx));
+                }
                 BracketEvent::Close(b) => {
                     let want = match b {
                         b'}' => b'{',
                         b']' => b'[',
                         _ => b'(',
                     };
-                    if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
+                    let found = if open_counts[count_idx(want)] > 0 {
+                        stack.iter().rposition(|&(o, _)| o == want)
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = found {
                         let (_, start) = stack[pos];
+                        for &(o, _) in &stack[pos..] {
+                            open_counts[count_idx(o)] -= 1;
+                        }
                         stack.truncate(pos);
                         if idx > start {
                             let kind = if want == b'{' {
@@ -280,6 +304,12 @@ fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
     };
     let mut out = Vec::new();
     let mut i = 0;
+    // Last line containing each closer, computed lazily on
+    // first need: an unterminated opener otherwise rescans
+    // to EOF, and a flood of unterminated openers rescans
+    // per opener (quadratic).
+    let mut last_closer: std::collections::HashMap<&str, Option<usize>> =
+        std::collections::HashMap::new();
     while i < lines.len() {
         let t = lines[i].trim_start();
         let opener: Option<(&str, &str)> = match block {
@@ -291,7 +321,11 @@ fn comment_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)
         };
         if let Some((open, close)) = opener {
             let rest = &t[open.len()..];
-            if !rest.contains(close) {
+            let closer_may_exist = last_closer
+                .entry(close)
+                .or_insert_with(|| lines.iter().rposition(|l| l.contains(close)))
+                .map_or(false, |last| last > i);
+            if !rest.contains(close) && closer_may_exist {
                 let mut j = i + 1;
                 let mut found = None;
                 while j < lines.len() {
@@ -357,13 +391,20 @@ fn tag_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
     ];
     let mut out = Vec::new();
     let mut stack: Vec<(String, usize)> = Vec::new();
+    // Open-tag counts per name, as in bracket_folds: a closer
+    // with no matching opener must not rescan the stack.
+    let mut open_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut in_comment = false;
     for (idx, line) in lines.iter().enumerate() {
         let b = line.as_bytes();
         let mut i = 0;
         while i < b.len() {
             if in_comment {
-                if line[i..].starts_with("-->") {
+                // Byte compare: i advances bytewise through
+                // multibyte comment text; line[i..] panics
+                // mid-char.
+                if b[i..].starts_with(b"-->") {
                     in_comment = false;
                     i += 3;
                 } else {
@@ -413,14 +454,25 @@ fn tag_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
                 continue;
             }
             if closing {
-                if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
+                let found = if open_counts.get(&name).copied().unwrap_or(0) > 0 {
+                    stack.iter().rposition(|(n, _)| *n == name)
+                } else {
+                    None
+                };
+                if let Some(pos) = found {
                     let start = stack[pos].1;
+                    for (n, _) in &stack[pos..] {
+                        if let Some(c) = open_counts.get_mut(n) {
+                            *c -= 1;
+                        }
+                    }
                     stack.truncate(pos);
                     if idx > start + 1 {
                         out.push((start, idx - 1, FoldKind::Tag));
                     }
                 }
             } else if !inner.ends_with('/') && !VOID.contains(&name.as_str()) {
+                *open_counts.entry(name.clone()).or_insert(0) += 1;
                 stack.push((name, idx));
             }
         }
@@ -630,37 +682,43 @@ fn marker_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
 fn normalize(mut raw: Vec<(usize, usize, FoldKind)>, lines: &[&str]) -> Vec<FoldRange> {
     raw.retain(|(s, e, _)| e > s);
     raw.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let mut kept: Vec<(usize, usize, FoldKind)> = Vec::new();
+    // Kept ranges are laminar (nested or disjoint), so a
+    // stack of open ancestors decides crossing/level in
+    // amortised O(1) per candidate. Scanning all kept folds
+    // per candidate (and again per fold for its level) was
+    // quadratic on fold-dense files.
+    let mut kept: Vec<(usize, usize, FoldKind, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (start, end) of open kept folds
     for cand in raw {
-        if kept.iter().any(|k| k.0 == cand.0) {
+        if kept.last().is_some_and(|k| k.0 == cand.0) {
             continue; // widest for this start already kept
         }
-        // Crossing (not nested, not disjoint) ranges break the
-        // view's hidden-line math; the earlier/wider one wins.
-        let crosses = kept.iter().any(|k| {
-            (k.0 < cand.0 && cand.0 <= k.1 && cand.1 > k.1)
-                || (cand.0 < k.0 && k.0 <= cand.1 && k.1 > cand.1)
-        });
-        if !crosses {
-            kept.push(cand);
+        while stack.last().is_some_and(|&(_, end)| end < cand.0) {
+            stack.pop();
         }
+        // Crossing the innermost open ancestor (starts inside
+        // it, ends past it) breaks hidden-line math; the
+        // earlier/wider range wins.
+        if stack
+            .last()
+            .is_some_and(|&(start, end)| start < cand.0 && cand.0 <= end && cand.1 > end)
+        {
+            continue;
+        }
+        let level = stack.len();
+        stack.push((cand.0, cand.1));
+        kept.push((cand.0, cand.1, cand.2, level));
     }
     kept.iter()
-        .map(|&(start_line, end_line, kind)| {
-            let level = kept
-                .iter()
-                .filter(|k| k.0 < start_line && end_line <= k.1)
-                .count();
-            FoldRange {
-                start_line,
-                end_line,
-                level,
-                kind,
-                fingerprint: lines
-                    .get(start_line)
-                    .map(|l| line_fingerprint(l))
-                    .unwrap_or(0),
-            }
+        .map(|&(start_line, end_line, kind, level)| FoldRange {
+            start_line,
+            end_line,
+            level,
+            kind,
+            fingerprint: lines
+                .get(start_line)
+                .map(|l| line_fingerprint(l))
+                .unwrap_or(0),
         })
         .collect()
 }
@@ -695,7 +753,8 @@ impl FoldState {
     /// [`FoldState::prune`] against fresh ranges afterwards so
     /// entries whose block moved re-anchor and dead ones drop.
     pub fn set_collapsed(&mut self, entries: impl IntoIterator<Item = (usize, u64)>) {
-        self.collapsed = entries.into_iter().collect();
+        // Persisted state is hostile-sized until capped.
+        self.collapsed = entries.into_iter().take(MAX_COLLAPSED_FOLDS).collect();
     }
 
     /// Toggle the fold starting at `line` (or the innermost fold
@@ -816,17 +875,70 @@ impl FoldState {
             .map(|f| f.start_line)
     }
 
+    /// Merged hidden intervals `(first_hidden, last_hidden)`
+    /// from collapsed folds, sorted. One sweep replaces the
+    /// per-line full fold scan (quadratic on fold-dense
+    /// files, paid on every paint/step/report).
+    fn hidden_intervals(&self, folds: &[FoldRange]) -> Vec<(usize, usize)> {
+        let mut intervals: Vec<(usize, usize)> = folds
+            .iter()
+            .filter(|f| self.collapsed.contains_key(&f.start_line) && f.end_line > f.start_line)
+            .map(|f| (f.start_line + 1, f.end_line))
+            .collect();
+        intervals.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            match merged.last_mut() {
+                Some(last) if start <= last.1.saturating_add(1) => {
+                    last.1 = last.1.max(end);
+                }
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
     /// Lines the view should paint, in order.
     pub fn visible_lines(&self, folds: &[FoldRange], total_lines: usize) -> Vec<usize> {
-        (0..total_lines)
-            .filter(|&l| !self.is_hidden(folds, l))
-            .collect()
+        let hidden = self.hidden_intervals(folds);
+        // Clamp the reservation: a forged total_lines of
+        // usize::MAX panicked on capacity overflow before
+        // any line was produced.
+        let mut out = Vec::with_capacity(total_lines.min(1 << 20));
+        let mut idx = 0usize;
+        for line in 0..total_lines {
+            while idx < hidden.len() && hidden[idx].1 < line {
+                idx += 1;
+            }
+            if idx < hidden.len() && hidden[idx].0 <= line && line <= hidden[idx].1 {
+                continue;
+            }
+            out.push(line);
+        }
+        out
     }
 
     /// Total lines currently hidden by collapsed folds (nested
     /// collapses counted once).
     pub fn hidden_line_count(&self, folds: &[FoldRange], total_lines: usize) -> usize {
-        total_lines - self.visible_lines(folds, total_lines).len()
+        // Arithmetic over merged intervals: materialising
+        // every visible line to count the hidden ones made
+        // a forged huge total_lines allocate/panic.
+        if total_lines == 0 {
+            return 0;
+        }
+        self.hidden_intervals(folds)
+            .iter()
+            .map(|&(start, end)| {
+                let end = end.min(total_lines - 1);
+                if start > end {
+                    0
+                } else {
+                    end - start + 1
+                }
+            })
+            .fold(0usize, usize::saturating_add)
+            .min(total_lines)
     }
 
     /// Line reached by stepping `delta` *visible* lines from
@@ -843,15 +955,44 @@ impl FoldState {
         if total_lines == 0 {
             return 0;
         }
-        let vis = self.visible_lines(folds, total_lines);
-        // Index of `from` in visible lines; if `from` itself is
-        // hidden, anchor at the visible line above it.
-        let idx = match vis.binary_search(&from) {
-            Ok(i) => i as isize,
-            Err(i) => i as isize - 1,
-        };
-        let target = (idx + delta).clamp(0, vis.len().saturating_sub(1) as isize);
-        vis[target as usize]
+        // Arithmetic over hidden intervals instead of
+        // materialising every visible line (a forged huge
+        // total_lines allocated/panicked per caret step).
+        let hidden = self.hidden_intervals(folds);
+        let hidden_count = self.hidden_line_count(folds, total_lines);
+        let vis_len = total_lines - hidden_count;
+        if vis_len == 0 {
+            return 0;
+        }
+        // Visible index of `from`; if `from` itself is
+        // hidden, anchor at the visible line above it:
+        // subtracting hidden lines up to and including
+        // `from` gives exactly that anchor's index.
+        let from = from.min(total_lines - 1);
+        let hidden_up_to = hidden
+            .iter()
+            .map(|&(start, end)| {
+                let end = end.min(from);
+                if start > end {
+                    0
+                } else {
+                    end - start + 1
+                }
+            })
+            .fold(0usize, usize::saturating_add);
+        let idx = from.saturating_sub(hidden_up_to);
+        let target = (idx as i128 + delta as i128).clamp(0, vis_len as i128 - 1) as usize;
+        // Line at visible index `target`: shift past each
+        // hidden interval the running line reaches.
+        let mut line = target;
+        for &(start, end) in &hidden {
+            if line >= start {
+                line = line.saturating_add(end - start + 1);
+            } else {
+                break;
+            }
+        }
+        line.min(total_lines - 1)
     }
 
     /// How many of `match_lines` (start line per find match) sit
@@ -862,9 +1003,22 @@ impl FoldState {
         folds: &[FoldRange],
         match_lines: impl IntoIterator<Item = usize>,
     ) -> usize {
+        let hidden = self.hidden_intervals(folds);
         match_lines
             .into_iter()
-            .filter(|&l| self.is_hidden(folds, l))
+            .filter(|&l| {
+                hidden
+                    .binary_search_by(|&(start, end)| {
+                        if l < start {
+                            std::cmp::Ordering::Greater
+                        } else if l > end {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .is_ok()
+            })
             .count()
     }
 
@@ -902,10 +1056,19 @@ impl FoldState {
             }
             // fp == 0 with no fold at the line: dead, drop.
         }
+        // Index folds by fingerprint once; scanning every
+        // fold per moved entry was quadratic after big edits.
+        let mut by_fingerprint: BTreeMap<u64, Vec<&FoldRange>> = BTreeMap::new();
+        for f in folds {
+            by_fingerprint.entry(f.fingerprint).or_default().push(f);
+        }
         for (line, fp) in moved {
-            let candidate = folds
-                .iter()
-                .filter(|f| f.fingerprint == fp && !next.contains_key(&f.start_line))
+            let candidate = by_fingerprint
+                .get(&fp)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|f| !next.contains_key(&f.start_line))
                 .min_by_key(|f| f.start_line.abs_diff(line));
             if let Some(f) = candidate {
                 next.insert(f.start_line, f.fingerprint);
@@ -1370,7 +1533,11 @@ pub fn fold_report(folds: &[FoldRange], state: &FoldState, total_lines: usize) -
         FoldKind::Tag,
         FoldKind::Marker,
     ];
-    let visible = state.visible_lines(folds, total_lines).len();
+    // Arithmetic, not materialised (proof9): a forged
+    // total_lines of usize::MAX made the report allocate
+    // until OOM even though hidden_line_count was already
+    // interval arithmetic.
+    let visible = total_lines.saturating_sub(state.hidden_line_count(folds, total_lines));
     FoldReport {
         total_folds: folds.len(),
         collapsed: folds
@@ -1404,11 +1571,22 @@ impl FoldState {
         if line >= total_lines || self.is_hidden(folds, line) {
             return None;
         }
-        Some(
-            self.visible_lines(folds, total_lines)
-                .binary_search(&line)
-                .ok()?,
-        )
+        // Line minus hidden lines before it, over intervals —
+        // materialising the projection was O(total_lines)
+        // allocation for one index (proof9).
+        let hidden_before: usize = self
+            .hidden_intervals(folds)
+            .iter()
+            .map(|&(start, end)| {
+                let end = end.min(line.saturating_sub(1));
+                if start > end {
+                    0
+                } else {
+                    end - start + 1
+                }
+            })
+            .fold(0usize, usize::saturating_add);
+        Some(line - hidden_before.min(line))
     }
 
     /// Document line at visible-projection `index`
@@ -1419,11 +1597,24 @@ impl FoldState {
         total_lines: usize,
         index: usize,
     ) -> Option<usize> {
-        let visible = self.visible_lines(folds, total_lines);
-        visible
-            .get(index)
-            .copied()
-            .or_else(|| visible.last().copied())
+        if total_lines == 0 {
+            return None;
+        }
+        // Interval arithmetic inverse of visible_index_of_line
+        // (proof9); over-large indices clamp to the last
+        // visible line as before.
+        let visible_count = total_lines.saturating_sub(self.hidden_line_count(folds, total_lines));
+        if visible_count == 0 {
+            return None;
+        }
+        let mut line = index.min(visible_count - 1);
+        for (start, end) in self.hidden_intervals(folds) {
+            if line < start {
+                break;
+            }
+            line = line.saturating_add(end.saturating_sub(start).saturating_add(1));
+        }
+        Some(line.min(total_lines - 1))
     }
 
     /// Collapse exactly the folds at `level`, leaving other
@@ -1590,5 +1781,77 @@ mod leap8_tests {
         assert_eq!(next_fold_start(&folds, 99, false), None);
         assert_eq!(prev_fold_start(&[], 0, true), None);
         assert_eq!(FoldKind::Brace.label(), "brace");
+    }
+    #[test]
+    fn proof4_visible_step_extreme_delta_and_many_folds() {
+        let state = FoldState::new();
+        assert_eq!(state.visible_step(&[], 10, 5, isize::MAX), 9);
+        assert_eq!(state.visible_step(&[], 10, 5, isize::MIN), 0);
+        // Many disjoint folds: normalize/visible must stay near-linear.
+        let text = "{\n x\n}\n".repeat(20_000);
+        let doc = Document::from_path(std::path::PathBuf::from("x.rs"), text);
+        let folds = compute_folds(&doc);
+        assert_eq!(folds.len(), 20_000);
+        assert_eq!(state.visible_lines(&folds, 60_000).len(), 60_000);
+    }
+    #[test]
+    fn proof7_html_comment_multibyte_and_mismatched_floods() {
+        // tag_folds advanced byte-by-byte inside <!-- --> and
+        // sliced line[i..]: panic on multibyte comment text.
+        let doc = Document::from_path(
+            std::path::PathBuf::from("a.html"),
+            "<!-- café 🦀 -->\n<div>\n<p>x</p>\n</div>\n".to_string(),
+        );
+        let _ = compute_folds(&doc);
+        // Mismatched closers rescanned the whole opener stack
+        // per closer (bracket and tag folds): quadratic floods.
+        let text = "(\n".repeat(60_000) + &"]\n".repeat(60_000);
+        let doc = Document::from_path(std::path::PathBuf::from("x.rs"), text);
+        assert!(compute_folds(&doc).is_empty());
+        let text = "<div>\n".repeat(60_000) + &"</span>\n".repeat(60_000);
+        let doc = Document::from_path(std::path::PathBuf::from("a.html"), text);
+        assert!(compute_folds(&doc).is_empty());
+    }
+    #[test]
+    fn proof8_unterminated_comment_flood_and_forged_totals() {
+        // Every unterminated /* opener rescanned all following
+        // lines for the closer: O(lines^2) contains() checks.
+        let doc = Document::from_path(std::path::PathBuf::from("x.rs"), "/* x\n".repeat(60_000));
+        assert!(compute_folds(&doc).is_empty());
+        let doc = Document::from_path(
+            std::path::PathBuf::from("x.html"),
+            "<!-- x\n".repeat(60_000),
+        );
+        assert!(compute_folds(&doc).is_empty());
+        // Forged total_lines: capacity overflow panic /
+        // materialising every line to count hidden ones.
+        let state = FoldState::new();
+        assert_eq!(state.hidden_line_count(&[], usize::MAX), 0);
+        assert_eq!(state.visible_step(&[], usize::MAX, 5, 1), 6);
+        assert_eq!(state.visible_lines(&[], 3), vec![0, 1, 2]);
+    }
+    #[test]
+    fn proof9_fold_report_and_projection_arithmetic_at_huge_total() {
+        let folds = vec![FoldRange {
+            start_line: 0,
+            end_line: 2,
+            level: 0,
+            kind: FoldKind::Brace,
+            fingerprint: 7,
+        }];
+        let mut state = FoldState::new();
+        state.set_collapsed([(0, 7)]);
+        let report = fold_report(&folds, &state, usize::MAX);
+        assert_eq!(report.hidden_lines, 2);
+        assert_eq!(report.visible_lines, usize::MAX - 2);
+        assert_eq!(
+            state.visible_index_of_line(&folds, usize::MAX, usize::MAX - 1),
+            Some(usize::MAX - 3)
+        );
+        assert_eq!(
+            state.line_at_visible_index(&folds, usize::MAX, usize::MAX - 3),
+            Some(usize::MAX - 1)
+        );
+        assert_eq!(state.visible_index_of_line(&folds, usize::MAX, 1), None);
     }
 }

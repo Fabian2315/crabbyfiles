@@ -1000,6 +1000,47 @@ fn css_unescape(style: &str) -> String {
     out
 }
 
+/// A style declaration value with CSS comments removed and
+/// a trailing `!important` (any case, whitespace/comments
+/// between `!` and `important`) stripped, so exact-match
+/// comparisons see the value the cascade applies:
+/// `display:none !important` hides exactly like
+/// `display:none` (Glint cross-review of #922).
+fn css_strip_comments(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("*/") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            // Unterminated comment consumes the rest.
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn css_decl_value(v: &str) -> String {
+    let out = css_strip_comments(v);
+    let trimmed = out.trim();
+    if let Some(tail) = trimmed
+        .len()
+        .checked_sub("important".len())
+        .and_then(|at| trimmed.get(at..))
+        .filter(|tail| tail.eq_ignore_ascii_case("important"))
+    {
+        let head = trimmed[..trimmed.len() - tail.len()].trim_end();
+        if let Some(head) = head.strip_suffix('!') {
+            return head.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn presentation_suppresses(attrs: &[(String, String)], container: bool) -> bool {
     // A class can be styled by a <style> sheet or an
     // external sheet this subset does not evaluate:
@@ -1032,10 +1073,11 @@ fn presentation_suppresses(attrs: &[(String, String)], container: bool) -> bool 
         }
     }
     if let Some(style) = attr(attrs, "style") {
-        let style = css_unescape(style);
+        let style = css_strip_comments(&css_unescape(style));
         for decl in style.split(';') {
             if let Some((k, v)) = decl.split_once(':') {
-                let v = v.trim();
+                let v = css_decl_value(v);
+                let v = v.as_str();
                 let suppresses = match k.trim().to_ascii_lowercase().as_str() {
                     "clip-path" | "mask" | "filter" | "stroke-dasharray" => {
                         !v.eq_ignore_ascii_case("none")

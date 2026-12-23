@@ -251,7 +251,9 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                                  // from `line_start` per token is quadratic on long lines.
     let mut col: u32 = 0;
     let mut i = 0usize;
-    let mut prev_word = String::new();
+    // Previous identifier as a byte range into `text`:
+    // cloning every word allocated per identifier.
+    let mut prev_word: (usize, usize) = (0, 0);
     let mut prev_non_ws: u8 = 0;
 
     while i < bytes.len() {
@@ -276,7 +278,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             i += 1;
             line_start = i;
             col = 0;
-            prev_word.clear();
+            prev_word = (0, 0);
             prev_non_ws = 0;
             continue;
         }
@@ -303,7 +305,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             );
             col = col.saturating_add(len);
             i = end;
-            prev_word.clear();
+            prev_word = (0, 0);
             continue;
         }
         if text[i..].starts_with("/*") {
@@ -389,7 +391,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             line_start = ls;
             col = utf16_len(&text[ls..j]);
             i = j;
-            prev_word.clear();
+            prev_word = (0, 0);
             continue;
         }
         // Strings.
@@ -408,17 +410,50 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 }
             }
             let len = utf16_len(&text[start..j]);
-            push(
-                &mut tokens,
-                SemanticToken {
-                    line,
-                    col: start_col,
-                    len,
-                    token_type: type_index("string").unwrap_or(0),
-                    modifiers: 0,
-                    byte_start: start,
-                },
-            );
+            // LSP tokens cannot span lines: a backtick or
+            // escaped-newline string emits one token per line
+            // segment, like block comments already did. (A
+            // single spanning token painted past its line and
+            // overlapped the next line's tokens.)
+            {
+                let mut seg_start = start;
+                let mut seg_line = line;
+                let mut seg_col = start_col;
+                for (off, ch) in text[start..j].char_indices() {
+                    if ch == '\n' {
+                        let seg_end = start + off;
+                        if seg_end > seg_start {
+                            push(
+                                &mut tokens,
+                                SemanticToken {
+                                    line: seg_line,
+                                    col: seg_col,
+                                    len: utf16_len(&text[seg_start..seg_end]),
+                                    token_type: type_index("string").unwrap_or(0),
+                                    modifiers: 0,
+                                    byte_start: seg_start,
+                                },
+                            );
+                        }
+                        seg_line = seg_line.saturating_add(1);
+                        seg_start = start + off + 1;
+                        seg_col = 0;
+                    }
+                }
+                if j > seg_start {
+                    push(
+                        &mut tokens,
+                        SemanticToken {
+                            line: seg_line,
+                            col: seg_col,
+                            len: utf16_len(&text[seg_start..j]),
+                            token_type: type_index("string").unwrap_or(0),
+                            modifiers: 0,
+                            byte_start: seg_start,
+                        },
+                    );
+                }
+            }
             // A backtick (or escaped-newline) string may span lines:
             // resync line/column from the segment just consumed.
             if let Some(nl) = text[start..j].rfind('\n') {
@@ -430,7 +465,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 col = col.saturating_add(len);
             }
             i = j;
-            prev_word.clear();
+            prev_word = (0, 0);
             prev_non_ws = quote;
             continue;
         }
@@ -463,7 +498,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             );
             col = col.saturating_add((j - start) as u32);
             i = j;
-            prev_word.clear();
+            prev_word = (0, 0);
             prev_non_ws = b'0';
             continue;
         }
@@ -473,7 +508,14 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             let mut j = i;
             while j < bytes.len() {
                 match text[j..].chars().next() {
-                    Some(c) if c.is_alphanumeric() || c == '_' || c == '$' => {
+                    Some(c)
+                        if c.is_alphanumeric()
+                            || c == '_'
+                            || c == '$'
+                            || ('\u{300}'..='\u{36f}').contains(&c)
+                            || ('\u{20d0}'..='\u{20f0}').contains(&c)
+                            || ('\u{fe00}'..='\u{fe0f}').contains(&c) =>
+                    {
                         j += c.len_utf8();
                     }
                     _ => break,
@@ -488,7 +530,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             let next = bytes.get(k).copied().unwrap_or(0);
             let after_dot = prev_non_ws == b'.';
             let is_decl = matches!(
-                prev_word.as_str(),
+                &text[prev_word.0..prev_word.1],
                 "fn" | "def"
                     | "function"
                     | "class"
@@ -537,7 +579,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             if is_decl && !KEYWORDS.contains(&word) && !MODIFIER_WORDS.contains(&word) {
                 mods |= modifier::DECLARATION | modifier::DEFINITION;
             }
-            if prev_word == "async" {
+            if &text[prev_word.0..prev_word.1] == "async" {
                 mods |= modifier::ASYNC;
             }
             let len = utf16_len(word);
@@ -553,7 +595,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 },
             );
             col = col.saturating_add(len);
-            prev_word = word.to_string();
+            prev_word = (start, j);
             prev_non_ws = bytes[j - 1];
             i = j;
             continue;
@@ -577,7 +619,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             );
             col = col.saturating_add((j - start) as u32);
             prev_non_ws = bytes[j - 1];
-            prev_word.clear();
+            prev_word = (0, 0);
             i = j;
             continue;
         }
@@ -586,7 +628,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             b,
             b'.' | b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b','
         ) {
-            prev_word.clear();
+            prev_word = (0, 0);
         }
         col = col.saturating_add(ch.len_utf16() as u32);
         i += ch.len_utf8().max(1);
@@ -610,7 +652,13 @@ pub fn report(text: &str) -> TokenReport {
     by_type.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     TokenReport {
         tokens: tokens.len(),
-        lines: text.lines().count().max(usize::from(!text.is_empty())),
+        // Over-cap text was not classified at all; do not
+        // rescan it whole just to count lines.
+        lines: if text.len() > MAX_TEXT_BYTES {
+            0
+        } else {
+            text.lines().count().max(usize::from(!text.is_empty()))
+        },
         by_type,
         declarations,
         truncated,
@@ -634,11 +682,21 @@ pub fn encode(tokens: &[SemanticToken]) -> Result<Vec<u32>, String> {
         if t.modifiers >> TOKEN_MODIFIERS.len() != 0 {
             return Err(format!("token {idx}: modifier bits outside legend"));
         }
+        if t.len == 0 {
+            return Err(format!("token {idx}: zero length"));
+        }
+        // Checked end: a saturating end column masked tokens
+        // whose col+len overflowed u32 (and any overlap).
+        let end_col = t
+            .col
+            .checked_add(t.len)
+            .ok_or_else(|| format!("token {idx}: end column overflow"))?;
         if let Some((pl, pc)) = prev_end {
             if t.line < pl || (t.line == pl && t.col < pc) {
                 return Err(format!("token {idx}: overlaps or out of order"));
             }
         }
+        let _ = end_col;
         let delta_line = t
             .line
             .checked_sub(prev_line)
@@ -653,7 +711,7 @@ pub fn encode(tokens: &[SemanticToken]) -> Result<Vec<u32>, String> {
         out.extend_from_slice(&[delta_line, delta_col, t.len, t.token_type, t.modifiers]);
         prev_line = t.line;
         prev_col = t.col;
-        prev_end = Some((t.line, t.end_col()));
+        prev_end = Some((t.line, end_col));
     }
     Ok(out)
 }
@@ -673,6 +731,7 @@ pub fn decode(data: &[u32]) -> Result<Vec<SemanticToken>, String> {
     }
     let mut out = Vec::with_capacity(data.len() / 5);
     let (mut line, mut col) = (0u32, 0u32);
+    let mut prev_end: Option<(u32, u32)> = None;
     for (idx, chunk) in data.chunks_exact(5).enumerate() {
         let (dl, dc, len, ty, mods) = (chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]);
         if ty as usize >= TOKEN_TYPES.len() {
@@ -681,12 +740,22 @@ pub fn decode(data: &[u32]) -> Result<Vec<SemanticToken>, String> {
         if mods >> TOKEN_MODIFIERS.len() != 0 {
             return Err(format!("token {idx}: modifier bits outside legend"));
         }
+        if len == 0 {
+            return Err(format!("token {idx}: zero length"));
+        }
         line = line.checked_add(dl).ok_or("line overflow")?;
         col = if dl == 0 {
             col.checked_add(dc).ok_or("column overflow")?
         } else {
             dc
         };
+        let end_col = col.checked_add(len).ok_or("end column overflow")?;
+        if let Some((pl, pc)) = prev_end {
+            if line == pl && col < pc {
+                return Err(format!("token {idx}: overlaps previous token"));
+            }
+        }
+        prev_end = Some((line, end_col));
         out.push(SemanticToken {
             line,
             col,
@@ -729,6 +798,9 @@ pub struct TokenDiff {
     pub only_b: usize,
     pub changed: usize,
     pub identical: usize,
+    /// Either input exceeded MAX_TOKENS and only its first
+    /// MAX_TOKENS tokens were compared.
+    pub truncated: bool,
 }
 
 impl TokenDiff {
@@ -742,24 +814,53 @@ impl TokenDiff {
 
 pub fn diff_tokens(a: &[SemanticToken], b: &[SemanticToken]) -> TokenDiff {
     use std::collections::BTreeMap;
-    let key = |t: &SemanticToken| (t.line, t.col, t.len);
-    let map_a: BTreeMap<_, _> = a
-        .iter()
-        .map(|t| (key(t), (t.token_type, t.modifiers)))
-        .collect();
-    let map_b: BTreeMap<_, _> = b
-        .iter()
-        .map(|t| (key(t), (t.token_type, t.modifiers)))
-        .collect();
-    let mut d = TokenDiff::default();
-    for (k, va) in &map_a {
-        match map_b.get(k) {
-            None => d.only_a += 1,
-            Some(vb) if vb == va => d.identical += 1,
-            Some(_) => d.changed += 1,
-        }
+    // Cap forged inputs: uncapped slices built four maps
+    // over millions of tokens.
+    let truncated = a.len() > MAX_TOKENS || b.len() > MAX_TOKENS;
+    let a = &a[..a.len().min(MAX_TOKENS)];
+    let b = &b[..b.len().min(MAX_TOKENS)];
+    // Multiset diff: duplicate tokens (same position/type)
+    // count individually. Keying a map by position alone
+    // collapsed duplicates and undercounted every bucket.
+    let key = |t: &SemanticToken| (t.line, t.col, t.len, t.token_type, t.modifiers);
+    let pos = |t: &SemanticToken| (t.line, t.col, t.len);
+    let mut counts_a: BTreeMap<_, usize> = BTreeMap::new();
+    let mut counts_b: BTreeMap<_, usize> = BTreeMap::new();
+    let mut positions_a: BTreeMap<_, usize> = BTreeMap::new();
+    let mut positions_b: BTreeMap<_, usize> = BTreeMap::new();
+    for t in a {
+        *counts_a.entry(key(t)).or_default() += 1;
+        *positions_a.entry(pos(t)).or_default() += 1;
     }
-    d.only_b = map_b.keys().filter(|k| !map_a.contains_key(*k)).count();
+    for t in b {
+        *counts_b.entry(key(t)).or_default() += 1;
+        *positions_b.entry(pos(t)).or_default() += 1;
+    }
+    let mut d = TokenDiff {
+        truncated,
+        ..TokenDiff::default()
+    };
+    let mut identical_at: BTreeMap<_, usize> = BTreeMap::new();
+    for (k, na) in &counts_a {
+        let nb = counts_b.get(k).copied().unwrap_or(0);
+        let matched = (*na).min(nb);
+        d.identical += matched;
+        *identical_at.entry((k.0, k.1, k.2)).or_default() += matched;
+    }
+    // At each position, matched pairs beyond the identical
+    // ones are "changed"; the rest are only in A / only in B.
+    let mut positions: Vec<_> = positions_a.keys().chain(positions_b.keys()).collect();
+    positions.sort();
+    positions.dedup();
+    for p in positions {
+        let na = positions_a.get(p).copied().unwrap_or(0);
+        let nb = positions_b.get(p).copied().unwrap_or(0);
+        let identical_here = identical_at.get(p).copied().unwrap_or(0);
+        let changed_here = na.min(nb) - identical_here;
+        d.changed += changed_here;
+        d.only_a += na - identical_here - changed_here;
+        d.only_b += nb - identical_here - changed_here;
+    }
     d
 }
 
@@ -1071,5 +1172,267 @@ mod tests {
         let (toks, truncated) = classify_capped("let x", 0);
         assert!(toks.is_empty());
         assert!(truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    fn tok(line: u32, col: u32, len: u32) -> SemanticToken {
+        SemanticToken {
+            line,
+            col,
+            len,
+            token_type: type_index("keyword").unwrap(),
+            modifiers: 0,
+            byte_start: 0,
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    #[test]
+    fn proof_codec_rejects_zero_overlap_and_overflow() {
+        // Zero-length tokens are not valid wire tokens.
+        assert!(encode(&[tok(0, 0, 0)]).is_err());
+        assert!(decode(&[0, 0, 0, 15, 0]).is_err());
+        // Overlapping tokens (second starts inside first).
+        assert!(encode(&[tok(0, 0, 5), tok(0, 3, 1)]).is_err());
+        assert!(decode(&[0, 0, 5, 15, 0, 0, 3, 1, 15, 0]).is_err());
+        // Duplicate position overlaps too.
+        assert!(decode(&[0, 2, 3, 15, 0, 0, 0, 3, 15, 0]).is_err());
+        // col + len overflowing u32: saturating end_col used
+        // to mask the overlap with the next token.
+        assert!(encode(&[tok(0, u32::MAX - 1, 10)]).is_err());
+        assert!(encode(&[tok(0, u32::MAX - 1, 10), tok(0, u32::MAX, 1)]).is_err());
+        assert!(decode(&[0, u32::MAX - 1, 10, 15, 0]).is_err());
+        // Adjacent and next-line tokens still round-trip.
+        let toks = vec![tok(0, 0, 5), tok(0, 5, 1), tok(2, 0, 3)];
+        assert_eq!(decode(&encode(&toks).unwrap()).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn proof_multiline_strings_split_per_line() {
+        // LSP tokens cannot span lines; block comments already
+        // split, strings must too (backtick and escaped
+        // newline forms).
+        for text in ["let s = `a\nb`;\nlet x = 1;\n", "let s = \"a\\\nb\";\n"] {
+            let toks = classify(text);
+            let strings: Vec<_> = toks.iter().filter(|t| t.type_name() == "string").collect();
+            assert_eq!(strings.len(), 2, "{text:?} -> {toks:?}");
+            assert_eq!(strings[0].line, 0);
+            assert_eq!(strings[1].line, 1);
+            for t in &toks {
+                let slice = &text[t.byte_start..];
+                let taken: String = {
+                    let mut units = 0u32;
+                    let mut out = String::new();
+                    for c in slice.chars() {
+                        if units >= t.len {
+                            break;
+                        }
+                        units += c.len_utf16() as u32;
+                        out.push(c);
+                    }
+                    out
+                };
+                assert!(!taken.contains('\n'), "token spans lines: {t:?} {taken:?}");
+                assert_eq!(utf16_len(&taken), t.len, "{t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn proof_diff_counts_duplicates_as_multiset() {
+        let a = vec![tok(0, 0, 3), tok(0, 0, 3), tok(1, 0, 2)];
+        let b = vec![tok(0, 0, 3)];
+        let d = diff_tokens(&a, &b);
+        assert_eq!(d.identical, 1);
+        assert_eq!(d.only_a, 2);
+        assert_eq!(d.only_b, 0);
+        let d = diff_tokens(&b, &a);
+        assert_eq!(d.only_b, 2);
+        // Same position, different type: changed, not identical.
+        let mut other = tok(0, 0, 3);
+        other.token_type = type_index("string").unwrap();
+        let d = diff_tokens(&[tok(0, 0, 3)], &[other]);
+        assert_eq!(d.changed, 1);
+        assert_eq!(d.identical, 0);
+    }
+
+    #[test]
+    fn proof_seeded_classify_invariants() {
+        let pieces = [
+            "fn ",
+            "let ",
+            "mut ",
+            "éclair",
+            "🦀",
+            "x1",
+            "Foo",
+            "MAX_SIZE",
+            "(",
+            ")",
+            "{",
+            "}",
+            ";",
+            ".",
+            ",",
+            " ",
+            "\t",
+            "\n",
+            "// comment é\n",
+            "/* block\nspan */",
+            "\"str é\"",
+            "`tpl\nline`",
+            "'c'",
+            "42",
+            "3.14",
+            "0xFF",
+            "+",
+            "==",
+            "->",
+            "#tag\n",
+            "a?.b",
+            "e\u{301}",
+            "αβγ",
+            "\"unterminated",
+            "/* unterminated",
+            "\\",
+            "$var",
+            "macro!",
+            "obj.method()",
+            "async ",
+            "pub ",
+            "/// doc\n",
+            "\r\n",
+            "\u{202e}",
+            "snake_case",
+        ];
+        let mut rng = Rng(0x5EED_5EED);
+        for _ in 0..400 {
+            let mut text = String::new();
+            for _ in 0..rng.below(60) {
+                text.push_str(pieces[rng.below(pieces.len())]);
+            }
+            let toks = classify(&text);
+            assert!(toks.len() <= MAX_TOKENS);
+            for pair in toks.windows(2) {
+                assert!(
+                    pair[1].line > pair[0].line || pair[1].col >= pair[0].col + pair[0].len,
+                    "overlap/out of order {pair:?} in {text:?}"
+                );
+                assert!(pair[1].byte_start >= pair[0].byte_start);
+            }
+            for t in &toks {
+                assert!(t.len > 0, "{t:?}");
+                assert_ne!(t.type_name(), "unknown");
+                assert_eq!(t.modifiers >> TOKEN_MODIFIERS.len(), 0);
+                assert!(text.is_char_boundary(t.byte_start), "{t:?}");
+                // The token's UTF-16 length must match the
+                // source slice it claims, with no newline in it.
+                let mut units = 0u32;
+                let mut slice = String::new();
+                for c in text[t.byte_start..].chars() {
+                    if units >= t.len {
+                        break;
+                    }
+                    units += c.len_utf16() as u32;
+                    slice.push(c);
+                }
+                assert_eq!(units, t.len, "{t:?} slice {slice:?} text {text:?}");
+                assert!(!slice.contains('\n'), "{t:?} spans lines in {text:?}");
+            }
+            // Classified tokens must be encodable wire data.
+            let encoded = encode(&toks).unwrap();
+            let decoded = decode(&encoded).unwrap();
+            assert_eq!(decoded.len(), toks.len());
+            for (a, b) in toks.iter().zip(&decoded) {
+                assert_eq!(
+                    (a.line, a.col, a.len, a.token_type, a.modifiers),
+                    (b.line, b.col, b.len, b.token_type, b.modifiers)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proof_seeded_codec_round_trip_and_hostile_decode() {
+        let mut rng = Rng(0xC0DE_C0DE);
+        for _ in 0..300 {
+            // Random valid token stream.
+            let mut toks = Vec::new();
+            let (mut line, mut col) = (0u32, 0u32);
+            for _ in 0..rng.below(50) {
+                if rng.below(4) == 0 {
+                    line += 1 + rng.below(3) as u32;
+                    col = rng.below(10) as u32;
+                } else {
+                    col += rng.below(10) as u32;
+                }
+                let len = 1 + rng.below(8) as u32;
+                let mut t = tok(line, col, len);
+                t.token_type = rng.below(TOKEN_TYPES.len()) as u32;
+                t.modifiers = (rng.next() as u32) & ((1 << TOKEN_MODIFIERS.len()) - 1);
+                toks.push(t);
+                col += len;
+            }
+            let decoded = decode(&encode(&toks).unwrap()).unwrap();
+            assert_eq!(decoded.len(), toks.len());
+            // Hostile wire data: invariants or error, never panic.
+            let mut data = Vec::new();
+            for _ in 0..rng.below(60) * 5 {
+                data.push(match rng.below(6) {
+                    0 => u32::MAX,
+                    1 => 0,
+                    _ => rng.below(30) as u32,
+                });
+            }
+            if let Ok(tokens) = decode(&data) {
+                for pair in tokens.windows(2) {
+                    assert!(
+                        pair[1].line > pair[0].line || pair[1].col >= pair[0].col + pair[0].len
+                    );
+                }
+                for t in &tokens {
+                    assert!(t.len > 0 && t.col.checked_add(t.len).is_some());
+                }
+                // And it re-encodes.
+                assert!(encode(&tokens).is_ok());
+            }
+        }
+    }
+    #[test]
+    fn proof7b_diff_cap_and_report_over_cap() {
+        let tok = SemanticToken {
+            line: 0,
+            col: 0,
+            len: 1,
+            token_type: 0,
+            modifiers: 0,
+            byte_start: 0,
+        };
+        let a = vec![tok; MAX_TOKENS + 5];
+        let d = diff_tokens(&a, &[tok]);
+        assert!(d.truncated);
+        assert_eq!(d.identical, 1);
+        let big = "x\n".repeat(MAX_TEXT_BYTES);
+        let report = report(&big);
+        assert!(report.truncated);
+        assert_eq!(report.lines, 0);
     }
 }

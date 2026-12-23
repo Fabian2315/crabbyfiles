@@ -200,12 +200,24 @@ impl Default for LockPolicy {
     }
 }
 
+/// The only boolean spellings `to_text` emits.
+fn parse_flag(v: &str) -> Option<bool> {
+    match v {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 impl LockPolicy {
     /// Human warnings for risky-but-allowed combinations. These
     /// never silently "fix" the user's choice; Settings shows them.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.idle_timeout_secs == 0 {
+        // `<= 0`, not just `== 0`: a forged/hand-edited
+        // negative timeout also disables auto-lock
+        // (`tick_idle` requires `> 0`) and must warn too.
+        if self.idle_timeout_secs <= 0 {
             w.push("Auto-lock is off: the session stays unlocked until you lock it".into());
         }
         if !self.lock_on_sleep {
@@ -261,68 +273,159 @@ impl LockPolicy {
     /// that field, never to a permissive value: a hand-edited file
     /// cannot disable lockout or enable previews by accident.
     pub fn from_text(text: &str) -> LockPolicy {
+        // The header is mandatory: headerless text is not a
+        // lock policy, and safe defaults stand whole rather
+        // than applying stray permissive lines.
+        let mut lines = text.lines();
+        if lines.next() != Some("crabby-lock-policy\t1") {
+            return LockPolicy::default();
+        }
+        // Canonical decimal only (the writer's spelling):
+        // signed/leading-zero/padded numbers refuse the field
+        // instead of being clamped or repaired into policy.
+        fn canonical(v: &str) -> Option<i64> {
+            let digits = v.strip_prefix('-').unwrap_or(v);
+            if digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || (digits.len() > 1 && digits.starts_with('0'))
+                || v == "-0"
+            {
+                return None;
+            }
+            v.parse().ok()
+        }
         let mut p = LockPolicy::default();
-        for line in text.lines().take(256) {
+        // First VALID occurrence of each key stands: a later
+        // duplicate line must not weaken an earlier strict
+        // one (`idle 60` then `idle 0`), but a malformed first
+        // line must not block a later stricter valid one
+        // (`idle garbage` then `idle 60`) either.
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for line in lines.take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
-            match parts.as_slice() {
-                ["idle", v] => {
-                    if let Ok(n) = v.parse::<i64>() {
-                        p.idle_timeout_secs = n.clamp(0, MAX_IDLE_TIMEOUT_SECS);
-                    }
+            if let Some(key) = parts.first() {
+                if matches!(
+                    *key,
+                    "idle"
+                        | "lock_on_sleep"
+                        | "require"
+                        | "dynamic"
+                        | "attempts"
+                        | "methods"
+                        | "preview"
+                        | "media"
+                        | "widgets"
+                ) && seen.contains(key)
+                {
+                    continue;
                 }
-                ["lock_on_sleep", v] => p.lock_on_sleep = *v != "0",
-                ["require", v] => {
-                    if let Some(r) = RequireSignIn::parse(v) {
+            }
+            let applied = match parts.as_slice() {
+                ["idle", v] => match canonical(v) {
+                    Some(n) if (0..=MAX_IDLE_TIMEOUT_SECS).contains(&n) => {
+                        p.idle_timeout_secs = n;
+                        true
+                    }
+                    _ => false,
+                },
+                ["lock_on_sleep", v] => match parse_flag(v) {
+                    Some(b) => {
+                        p.lock_on_sleep = b;
+                        true
+                    }
+                    None => false,
+                },
+                ["require", v] => match RequireSignIn::parse(v).filter(|r| r.as_str() == *v) {
+                    Some(r) => {
                         p.require_sign_in_after_sleep = r;
+                        true
                     }
-                }
+                    None => false,
+                },
+                // All-or-nothing: a partial dynamic line must
+                // not enable dynamic lock with guessed fields
+                // or block a later complete line.
                 ["dynamic", on, rssi, grace] => {
-                    p.dynamic_lock = *on == "1";
-                    if let Ok(n) = rssi.parse::<i32>() {
-                        p.dynamic_lock_rssi_dbm = n.clamp(-120, -30);
-                    }
-                    if let Ok(n) = grace.parse::<i64>() {
-                        p.dynamic_lock_grace_secs = n.clamp(0, 3600);
-                    }
-                }
-                ["attempts", max, base] => {
-                    if let Ok(n) = max.parse::<u32>() {
-                        p.max_attempts = n.clamp(1, 20);
-                    }
-                    if let Ok(n) = base.parse::<i64>() {
-                        p.base_lockout_secs = n.clamp(1, MAX_LOCKOUT_SECS);
+                    match (parse_flag(on), canonical(rssi), canonical(grace)) {
+                        (Some(b), Some(r), Some(g))
+                            if (-120..=-30).contains(&r) && (0..=3600).contains(&g) =>
+                        {
+                            p.dynamic_lock = b;
+                            p.dynamic_lock_rssi_dbm = r as i32;
+                            p.dynamic_lock_grace_secs = g;
+                            true
+                        }
+                        _ => false,
                     }
                 }
+                ["attempts", max, base] => match (canonical(max), canonical(base)) {
+                    (Some(m), Some(b))
+                        if (1..=20).contains(&m) && (1..=MAX_LOCKOUT_SECS).contains(&b) =>
+                    {
+                        p.max_attempts = m as u32;
+                        p.base_lockout_secs = b;
+                        true
+                    }
+                    _ => false,
+                },
                 ["methods", v] => {
-                    let set: BTreeSet<AuthMethod> =
-                        v.split(',').filter_map(AuthMethod::parse).collect();
-                    if !set.is_empty() {
+                    // Every named method must be exact and
+                    // distinct; junk is not filtered into a
+                    // policy the file did not declare.
+                    let mut set = BTreeSet::new();
+                    let ok = !v.is_empty()
+                        && v.split(',').all(|part| {
+                            AuthMethod::parse(part)
+                                .filter(|m| m.as_str() == part)
+                                .is_some_and(|m| set.insert(m))
+                        });
+                    if ok {
                         p.configured_methods = set;
+                        true
+                    } else {
+                        false
                     }
                 }
-                ["preview", v] => {
-                    if let Some(m) = PreviewMode::parse(v) {
+                ["preview", v] => match PreviewMode::parse(v).filter(|m| m.as_str() == *v) {
+                    Some(m) => {
                         p.preview_mode = m;
+                        true
                     }
+                    None => false,
+                },
+                ["media", v] => match parse_flag(v) {
+                    Some(b) => {
+                        p.media_controls_on_lock = b;
+                        true
+                    }
+                    None => false,
+                },
+                ["widgets", v] => match parse_flag(v) {
+                    Some(b) => {
+                        p.widgets_on_lock = b;
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            if applied {
+                if let Some(key) = parts.first() {
+                    seen.insert(key);
                 }
-                ["media", v] => p.media_controls_on_lock = *v == "1",
-                ["widgets", v] => p.widgets_on_lock = *v == "1",
-                _ => {}
             }
         }
         p
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.to_text())
+        // Atomic replace, 0600 on Unix (shared surface store
+        // writer): a crash mid-write never leaves a torn
+        // policy crabby-lock/login would half-trust.
+        crate::shell_surfaces::write_atomic(path, &self.to_text())
     }
     pub fn load_from(path: &Path) -> LockPolicy {
-        std::fs::read_to_string(path)
-            .map(|t| LockPolicy::from_text(&t))
-            .unwrap_or_default()
+        LockPolicy::from_text(&crate::core::read_text_bounded(path, 64 * 1024))
     }
 }
 
@@ -471,11 +574,14 @@ impl LockSession {
     }
 
     fn register_failure(&mut self, now_unix: i64, tag: &str) -> AttemptVerdict {
-        self.consecutive_failures += 1;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.log(now_unix, &format!("refused:{tag}"));
         if self.consecutive_failures >= self.policy.max_attempts.max(1) {
-            self.lockouts += 1;
-            let until = now_unix + self.policy.lockout_secs(self.lockouts);
+            self.lockouts = self.lockouts.saturating_add(1);
+            // Saturating: an attempt stamped near i64::MAX
+            // (hostile/forged clock) must still lock out,
+            // not overflow-panic or wrap into the past.
+            let until = now_unix.saturating_add(self.policy.lockout_secs(self.lockouts));
             self.state = LockState::Lockout { until_unix: until };
             self.consecutive_failures = 0;
             self.log(now_unix, "lockout-started");
@@ -535,7 +641,15 @@ impl LockSession {
             return false;
         }
         let since = *self.weak_since_unix.get_or_insert(now_unix);
-        if now_unix - since >= self.policy.dynamic_lock_grace_secs {
+        // Saturating subtraction: a clock step (or forged
+        // stamp) from i64::MAX to i64::MIN must not
+        // overflow; a backwards step reads as "not yet"
+        // rather than a huge elapsed span. A negative
+        // (forged) grace clamps to 0, i.e. lock at once —
+        // the fail-closed direction.
+        if now_unix.saturating_sub(since) >= self.policy.dynamic_lock_grace_secs.max(0)
+            && now_unix >= since
+        {
             self.lock(LockReason::DynamicLock, now_unix);
             true
         } else {
@@ -726,14 +840,15 @@ mod tests {
         // Corrupt attempts line cannot disable lockout; empty
         // methods cannot wipe the configured fallback; garbage
         // preview cannot enable showing contents.
+        // Headerless/corrupt text is not a policy at all:
+        // safe defaults stand whole (proof12; previously
+        // fields were clamped into a weaker policy).
         let corrupt = "attempts\t0\t0\nmethods\t\npreview\tshow-everything\nidle\t-5\n";
         let q = LockPolicy::from_text(corrupt);
-        assert_eq!(q.max_attempts, 1);
-        assert!(q.base_lockout_secs >= 1);
-        assert!(!q.configured_methods.is_empty());
-        assert_eq!(q.preview_mode, PreviewMode::HideAll);
-        assert_eq!(q.idle_timeout_secs, 0);
-        assert!(!q.warnings().is_empty());
+        assert_eq!(q, LockPolicy::default());
+        let corrupt = "crabby-lock-policy\t1\nattempts\t0\t0\nmethods\t\npreview\tshow-everything\nidle\t-5\n";
+        let q = LockPolicy::from_text(corrupt);
+        assert_eq!(q, LockPolicy::default());
     }
 
     #[test]
@@ -745,5 +860,109 @@ mod tests {
         }
         assert!(s.audit().len() <= MAX_AUDIT);
         assert!(s.audit().iter().all(|e| !e.event.contains("password=")));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn duplicate_lines_cannot_weaken_lock_policy() {
+        let text = "crabby-lock-policy\t1\nidle\t60\nidle\t0\nattempts\t3\t30\nattempts\t20\t1\nrequire\talways\nrequire\tnever\nlock_on_sleep\t1\nlock_on_sleep\t0\n";
+        let p = LockPolicy::from_text(text);
+        assert_eq!(p.idle_timeout_secs, 60);
+        assert_eq!(p.max_attempts, 3);
+        assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
+        assert!(p.lock_on_sleep);
+    }
+    #[test]
+    fn non_boolean_flag_values_keep_safe_default() {
+        // "yes"/"2"/"" are not booleans the writer emits; they
+        // must not flip a flag either way.
+        let p = LockPolicy::from_text(
+            "lock_on_sleep\tyes\nmedia\tyes\nwidgets\tyes\ndynamic\tyes\t-80\t30\n",
+        );
+        assert!(p.lock_on_sleep, "default true stands");
+        assert!(p.media_controls_on_lock, "default true stands");
+        assert!(!p.widgets_on_lock, "default false stands");
+        assert!(!p.dynamic_lock);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_lockout_and_proximity_extreme_timestamps_no_panic() {
+        let mut p = LockPolicy::default();
+        p.max_attempts = 1;
+        p.configured_methods = [AuthMethod::Password].into_iter().collect();
+        let avail: BTreeSet<AuthMethod> = [AuthMethod::Password].into_iter().collect();
+        let mut s = LockSession::new(p.clone(), 0);
+        let v = s.attempt(
+            AuthMethod::Password,
+            AuthOutcome::WrongCredential,
+            &avail,
+            i64::MAX - 1,
+        );
+        assert!(matches!(v, AttemptVerdict::LockedOut { .. }), "{v:?}");
+        assert!(s.is_locked());
+        // Proximity with a clock step backwards/forwards.
+        p.dynamic_lock = true;
+        p.dynamic_lock_grace_secs = 30;
+        let mut s = LockSession::new(p, 0);
+        s.state = LockState::Unlocked;
+        assert!(!s.proximity_sample(None, i64::MAX));
+        let _ = s.proximity_sample(None, i64::MIN);
+        // Negative idle timeout disables auto-lock: must warn.
+        let mut p = LockPolicy::default();
+        p.idle_timeout_secs = -1;
+        assert!(
+            p.warnings().iter().any(|w| w.contains("Auto-lock is off")),
+            "{:?}",
+            p.warnings()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_malformed_first_key_does_not_block_stricter_valid() {
+        let p = LockPolicy::from_text("crabby-lock-policy\t1\nidle\tgarbage\nidle\t60\n");
+        assert_eq!(p.idle_timeout_secs, 60);
+        // Valid-first still cannot be weakened by a later duplicate.
+        let p2 = LockPolicy::from_text("crabby-lock-policy\t1\nidle\t60\nidle\t0\n");
+        assert_eq!(p2.idle_timeout_secs, 60);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_lock_policy_header_clamp_partial_refused() {
+        // Headerless text is not a lock policy: safe defaults stand.
+        let p = LockPolicy::from_text("idle\t0\npreview\tshow\nrequire\tnever\n");
+        assert_eq!(p, LockPolicy::default(), "headerless policy applied");
+        // Out-of-range / non-canonical values keep defaults, never clamp.
+        let p = LockPolicy::from_text("crabby-lock-policy\t1\nidle\t-5\nattempts\t0\t0\ndynamic\t1\tgarbage\t0\nmethods\tpassword,junk\n");
+        assert_eq!(p.idle_timeout_secs, LockPolicy::default().idle_timeout_secs);
+        assert_eq!(p.max_attempts, DEFAULT_MAX_ATTEMPTS);
+        assert_eq!(p.base_lockout_secs, DEFAULT_BASE_LOCKOUT_SECS);
+        assert!(!p.dynamic_lock, "partial dynamic line applied");
+        assert_eq!(
+            p.configured_methods,
+            LockPolicy::default().configured_methods,
+            "junk method filtered into policy"
+        );
+        let p = LockPolicy::from_text("crabby-lock-policy\t1\nidle\t+060\n");
+        assert_eq!(
+            p.idle_timeout_secs,
+            LockPolicy::default().idle_timeout_secs,
+            "non-canonical idle accepted"
+        );
     }
 }
