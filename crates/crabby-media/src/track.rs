@@ -1301,8 +1301,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// longitude, altitude, speed, track, image
 /// direction, and destination latitude, longitude,
 /// bearing, and distance), directions under 360
-/// degrees. MakerNote is manufacturer-opaque
-/// UNDEFINED; no internal form is stated here.
+/// degrees. Tabular UNDEFINED tags (OECF,
+/// SpatialFrequencyResponse, DeviceSetting-
+/// Description) state their whole table/grid.
+/// MakerNote is manufacturer-opaque UNDEFINED;
+/// no vendor internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
     if data.len() < 8 {
         return false;
@@ -1513,13 +1516,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x829A
                     | 0x829D
                     | 0x8822
+                    | 0x8824
                     | 0x8827
+                    | 0x8828
                     | 0x8830
+                    | 0x8831..=0x8833
                     | 0x9000
                     | 0x9003
                     | 0x9004
+                    | 0x9010..=0x9012
                     | 0x9101
+                    | 0x9102
                     | 0x9201..=0x920A
+                    | 0x9214
                     | 0x927C
                     | 0x9286
                     | 0x9290
@@ -1531,6 +1540,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0xA003
                     | 0xA20B
                     | 0xA20C
+                    | 0xA20D
                     | 0xA20E
                     | 0xA20F
                     | 0xA210
@@ -1740,7 +1750,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = short1(value);
                     ty == 3 && n == 1 && v & !0x7F == 0 && (v >> 1) & 3 != 1 && (v >> 3) & 3 != 3
                 }
+                0x8824 => ty == 2,
                 0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
+                0x8831..=0x8833 => ty == 4 && n == 1 && longs(value)[0] > 0,
+                0x9010..=0x9012 => {
+                    // OffsetTime: "+HH:MM" / "-HH:MM",
+                    // at most +14:00 / -12:00 stated;
+                    // the bound kept is 14 hours.
+                    ty == 2
+                        && n == 7
+                        && matches!(value[0], b'+' | b'-')
+                        && value[3] == b':'
+                        && [1, 2, 4, 5].iter().all(|i| value[*i].is_ascii_digit())
+                        && {
+                            let field = |at: usize| {
+                                u32::from(value[at] - b'0') * 10 + u32::from(value[at + 1] - b'0')
+                            };
+                            field(1) < 14 || (field(1) == 14 && field(4) == 0)
+                        }
+                        && (value[4] - b'0') * 10 + (value[5] - b'0') <= 59
+                }
+                0x9102 => ty == 5 && n == 1,
+                0x9214 => ty == 3 && (2..=4).contains(&n),
                 0x9000 | 0xA000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
                 0x9101 => {
                     ty == 7
@@ -1767,7 +1798,63 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0xA001 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF),
                 0xA002 | 0xA003 => dim(ty, n, value),
                 0xA20B | 0xA20E | 0xA20F | 0xA215 | 0xA404 => ty == 5 && n == 1,
-                0xA20C | 0xA40B => ty == 7,
+                0x8828 | 0xA20C => {
+                    // OECF / SpatialFrequencyResponse
+                    // table: columns and rows SHORTs,
+                    // that many NUL-terminated ASCII
+                    // column names, then rows*columns
+                    // SRATIONAL values (nonzero
+                    // denominators), nothing else.
+                    ty == 7 && value.len() >= 4 && {
+                        let grid = shorts(&value[..4]);
+                        let (cols, rows) = (grid[0] as usize, grid[1] as usize);
+                        let mut at = 4usize;
+                        let mut names_ok = cols > 0 && rows > 0;
+                        for _ in 0..cols {
+                            let start = at;
+                            while at < value.len() && value[at] != 0 {
+                                if !(0x20..=0x7E).contains(&value[at]) {
+                                    names_ok = false;
+                                }
+                                at += 1;
+                            }
+                            if at >= value.len() || at == start {
+                                names_ok = false;
+                                break;
+                            }
+                            at += 1;
+                        }
+                        names_ok
+                            && value.len() - at == rows * cols * 8
+                            && value[at..]
+                                .chunks_exact(8)
+                                .all(|pair| pair[4..8] != [0, 0, 0, 0])
+                    }
+                }
+                0xA20D => ty == 7,
+                0xA40B => {
+                    // DeviceSettingDescription: columns
+                    // and rows SHORTs, then UCS-2
+                    // NUL-terminated setting strings,
+                    // rows*columns of them (a leading
+                    // signature string is also stated
+                    // in some descriptions).
+                    ty == 7 && value.len() >= 6 && value.len() % 2 == 0 && {
+                        let grid = shorts(&value[..4]);
+                        let cells = grid[0] as usize * grid[1] as usize;
+                        let units = shorts(&value[4..]);
+                        cells > 0
+                            && units.last() == Some(&0)
+                            && matches!(
+                                units.iter().filter(|u| **u == 0).count(),
+                                c if c == cells || c == cells + 1
+                            )
+                            && units.iter().all(|u| {
+                                *u == 0
+                                    || (*u >= 0x20 && *u != 0x7F && !(0xD800..=0xDFFF).contains(u))
+                            })
+                    }
+                }
                 0xA214 => ty == 3 && n == 2,
                 0xA210 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0xA217 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
@@ -1884,7 +1971,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     dlon = true;
                     ty == 5 && coord(value, 180)
                 }
-                0x001B | 0x001C => ty == 7,
+                0x001B | 0x001C => {
+                    ty == 7
+                        && n >= 8
+                        && (matches!(
+                            &value[..8],
+                            b"ASCII\0\0\0" | b"JIS\0\0\0\0\0" | b"UNICODE\0"
+                        ) || value[..8] == [0; 8])
+                }
                 0x001D => {
                     ty == 2
                         && n == 11
@@ -3333,8 +3427,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// Whether an ICC tag element is exactly the form
 /// its tag states, for the tags whose form is fixed:
 /// `desc`/`cprt` text forms (desc Macintosh
-/// language/script codes in range, mluc ISO codes
-/// in canonical case) with records inside the
+/// language/script codes in range, mluc assigned
+/// ISO 639-1/3166-1 codes in canonical case) with
+/// records inside the
 /// element, one non-negative XYZ triple for the
 /// primaries/white/black/luminance tags (white Y
 /// positive), exact `curv`/`para` TRCs, a 3x3 `sf32`
@@ -3380,10 +3475,34 @@ fn icc_tag_element_exact(
             let country: [u8; 2] = e[at + 2..at + 4].try_into().unwrap();
             let len = u32::from_be_bytes(e[at + 4..at + 8].try_into().unwrap()) as usize;
             let offset = u32::from_be_bytes(e[at + 8..at + 12].try_into().unwrap()) as usize;
-            // ISO 639 language / ISO 3166 country
-            // codes in canonical case.
-            if !language.iter().all(|b| b.is_ascii_lowercase())
-                || !country.iter().all(|b| b.is_ascii_uppercase())
+            // Assigned ISO 639-1 language / ISO
+            // 3166-1 alpha-2 country codes in
+            // canonical case (deprecated language
+            // synonyms and the exceptionally reserved
+            // UK/EU country codes included).
+            const LANGUAGES: &str = concat!(
+                "aaabaeafakamanarasavayazbabebgbhbibmbnbobrbscacechcocrcscucvcyda",
+                "dedvdzeeeleneoeseteufafffifjfofrfygagdglgngugvhahehihohrhthuhyhz",
+                "iaidieigiiikioisitiujajvkakgkikjkkklkmknkokrkskukvkwkylalblgliln",
+                "loltlulvmgmhmimkmlmnmrmsmtmynanbndnengnlnnnonrnvnyocojomorospapi",
+                "plpsptqurmrnrorurwsascsdsesgsiskslsmsnsosqsrssstsusvswtatetgthti",
+                "tktltntotrtstttyugukuruzvevivowawoxhyiyozazhzuiniwjijwmosh",
+            );
+            const COUNTRIES: &str = concat!(
+                "ADAEAFAGAIALAMAOAQARASATAUAWAXAZBABBBDBEBFBGBHBIBJBLBMBNBOBQBRBS",
+                "BTBVBWBYBZCACCCDCFCGCHCICKCLCMCNCOCRCUCVCWCXCYCZDEDJDKDMDODZECEE",
+                "EGEHERESETFIFJFKFMFOFRGAGBGDGEGFGGGHGIGLGMGNGPGQGRGSGTGUGWGYHKHM",
+                "HNHRHTHUIDIEILIMINIOIQIRISITJEJMJOJPKEKGKHKIKMKNKPKRKWKYKZLALBLC",
+                "LILKLRLSLTLULVLYMAMCMDMEMFMGMHMKMLMMMNMOMPMQMRMSMTMUMVMWMXMYMZNA",
+                "NCNENFNGNINLNONPNRNUNZOMPAPEPFPGPHPKPLPMPNPRPSPTPWPYQARERORSRURW",
+                "SASBSCSDSESGSHSISJSKSLSMSNSOSRSSSTSVSXSYSZTCTDTFTGTHTJTKTLTMTNTO",
+                "TRTTTVTWTZUAUGUMUSUYUZVAVCVEVGVIVNVUWFWSYEYTZAZMZWEUUK",
+            );
+            let assigned = |table: &str, code: [u8; 2]| {
+                table.as_bytes().chunks_exact(2).any(|pair| pair == code)
+            };
+            if !assigned(LANGUAGES, language)
+                || !assigned(COUNTRIES, country)
                 || seen.iter().any(|(l, c)| {
                     l.eq_ignore_ascii_case(&language) && c.eq_ignore_ascii_case(&country)
                 })
@@ -21860,5 +21979,402 @@ mod proof223b_tests {
             bad.is_empty(),
             "ICC desc-agreement/code cases wrong: {bad:?}"
         );
+    }
+
+    #[test]
+    fn proof242_png_exif_table_internals() {
+        // Tabular UNDEFINED tags state their table:
+        // OECF (0x8828) and SpatialFrequencyResponse
+        // (0xA20C) are columns/rows SHORTs, that many
+        // NUL-terminated ASCII column names, then
+        // rows*columns SRATIONAL values with nonzero
+        // denominators. DeviceSettingDescription
+        // (0xA40B) is columns/rows SHORTs then
+        // rows*columns NUL-terminated UCS-2 setting
+        // strings (a leading signature string is also
+        // stated in some descriptions). Adjacent known
+        // Exif tags state their forms (Spectral-
+        // Sensitivity ASCII, CompressedBitsPerPixel
+        // RATIONAL, SubjectArea 2..=4 SHORTs, Offset-
+        // Time "+HH:MM", ISOSpeed LONGs, Noise
+        // UNDEFINED), and GPS processing-method/area
+        // values carry the 8-byte character-code
+        // prefix. MakerNote stays manufacturer-opaque:
+        // no vendor header table is confirmable from
+        // in-repo evidence, so none is invented.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sub = |ptr: u16, entries: &[Vec<u8>], extra: &[u8]| {
+            let mut d = ifd(entries, 0);
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(ptr, 4, 1, lg(26))], 0), &d))
+        };
+        // One Exif-IFD entry whose value sits at 44.
+        let one = |tag: u16, ty: u16, value: &[u8]| {
+            if value.len() <= 4 {
+                let mut field = [0u8; 4];
+                field[..value.len()].copy_from_slice(value);
+                sub(
+                    0x8769,
+                    &[entry(
+                        tag,
+                        ty,
+                        value.len() as u32
+                            / match ty {
+                                3 => 2,
+                                4 => 4,
+                                5 | 10 => 8,
+                                _ => 1,
+                            },
+                        field,
+                    )],
+                    &[],
+                )
+            } else {
+                sub(
+                    0x8769,
+                    &[entry(
+                        tag,
+                        ty,
+                        value.len() as u32
+                            / match ty {
+                                3 => 2,
+                                4 => 4,
+                                5 | 10 => 8,
+                                _ => 1,
+                            },
+                        lg(44),
+                    )],
+                    value,
+                )
+            }
+        };
+        // A 2x2 SFR/OECF table: names "x","y", 4 values.
+        let table = |names: &[u8], values: &[(i32, i32)]| {
+            let mut d = vec![2, 0, 2, 0];
+            d.extend_from_slice(names);
+            for (n, den) in values {
+                d.extend_from_slice(&n.to_le_bytes());
+                d.extend_from_slice(&den.to_le_bytes());
+            }
+            d
+        };
+        let good_table = table(b"x\0y\0", &[(1, 2), (3, 4), (5, 6), (7, 8)]);
+        add(&one(0xA20C, 7, &good_table), true, "pin: SFR 2x2 table");
+        add(&one(0x8828, 7, &good_table), true, "pin: OECF 2x2 table");
+        add(
+            &one(0xA20C, 7, &table(b"x\0y\0", &[(1, 2), (3, 4), (5, 6)])),
+            false,
+            "SFR short values",
+        );
+        add(
+            &one(0xA20C, 7, &table(b"x\0", &[(1, 2), (3, 4), (5, 6), (7, 8)])),
+            false,
+            "SFR one column name",
+        );
+        add(
+            &one(
+                0x8828,
+                7,
+                &table(b"x\0y\0", &[(1, 0), (3, 4), (5, 6), (7, 8)]),
+            ),
+            false,
+            "OECF zero denominator",
+        );
+        add(&one(0xA20C, 7, &[0, 0, 2, 0, 0]), false, "SFR zero columns");
+        add(&one(0xA20C, 7, &[2, 0]), false, "SFR truncated header");
+        add(&one(0x8828, 2, b"abcd\0"), false, "OECF ASCII type");
+        // DeviceSettingDescription 2x2 UCS-2 strings.
+        let settings = |strings: &[&str]| {
+            let mut d = vec![2, 0, 2, 0];
+            for s in strings {
+                for unit in s.encode_utf16().chain([0]) {
+                    d.extend_from_slice(&unit.to_le_bytes());
+                }
+            }
+            d
+        };
+        add(
+            &one(0xA40B, 7, &settings(&["a", "b", "c", "d"])),
+            true,
+            "pin: DeviceSettings 2x2",
+        );
+        add(
+            &one(0xA40B, 7, &settings(&["a"])),
+            false,
+            "DeviceSettings one string for 2x2",
+        );
+        add(
+            &one(0xA40B, 7, &settings(&["a", "b", "c", "d", "e", "f"])),
+            false,
+            "DeviceSettings six strings for 2x2",
+        );
+        let mut unterminated = settings(&["a", "b", "c", "d"]);
+        unterminated.truncate(unterminated.len() - 2);
+        add(
+            &one(0xA40B, 7, &unterminated),
+            false,
+            "DeviceSettings unterminated",
+        );
+        add(
+            &one(0xA40B, 7, &[2, 0, 0, 0, 97, 0, 0, 0]),
+            false,
+            "DeviceSettings zero rows",
+        );
+        add(
+            &one(0xA40B, 7, &[2, 0, 2, 0, 97]),
+            false,
+            "DeviceSettings odd bytes",
+        );
+        // Adjacent known Exif tags.
+        add(
+            &one(0x8824, 2, b"RGB\0"),
+            true,
+            "pin: SpectralSensitivity ASCII",
+        );
+        add(&one(0x8824, 3, &[1, 0]), false, "SpectralSensitivity SHORT");
+        let rat = [4u8, 0, 0, 0, 1, 0, 0, 0];
+        add(
+            &one(0x9102, 5, &rat),
+            true,
+            "pin: CompressedBitsPerPixel RATIONAL",
+        );
+        add(
+            &one(0x9102, 10, &rat),
+            false,
+            "CompressedBitsPerPixel SRATIONAL",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9214, 3, 3, lg(44))],
+                &[10, 0, 20, 0, 5, 0],
+            ),
+            true,
+            "pin: SubjectArea 3 SHORTs",
+        );
+        add(
+            &sub(0x8769, &[entry(0x9214, 3, 1, sh(10))], &[]),
+            false,
+            "SubjectArea count 1",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9214, 3, 5, lg(44))],
+                &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0],
+            ),
+            false,
+            "SubjectArea count 5",
+        );
+        add(&one(0x9010, 2, b"+05:30\0"), true, "pin: OffsetTime +05:30");
+        add(
+            &one(0x9011, 2, b"-12:00\0"),
+            true,
+            "pin: OffsetTimeOriginal -12:00",
+        );
+        add(
+            &one(0x9012, 2, b"05:30\0\0"),
+            false,
+            "OffsetTimeDigitized no sign",
+        );
+        add(&one(0x9010, 2, b"+15:00\0"), false, "OffsetTime +15:00");
+        add(&one(0x9010, 2, b"+05:60\0"), false, "OffsetTime minutes 60");
+        add(
+            &sub(0x8769, &[entry(0x8831, 4, 1, lg(200))], &[]),
+            true,
+            "pin: ISOSpeed LONG",
+        );
+        add(
+            &sub(0x8769, &[entry(0x8831, 3, 1, sh(200))], &[]),
+            false,
+            "ISOSpeed SHORT",
+        );
+        add(
+            &sub(0x8769, &[entry(0x8832, 4, 1, lg(0))], &[]),
+            false,
+            "ISOSpeedLatitudeyyy zero",
+        );
+        add(&one(0xA20D, 7, &[9, 8, 7]), true, "pin: Noise UNDEFINED");
+        add(&one(0xA20D, 2, b"abc\0"), false, "Noise ASCII");
+        // GPS character-code prefixes.
+        let gps_one = |tag: u16, value: &[u8]| {
+            sub(0x8825, &[entry(tag, 7, value.len() as u32, lg(44))], value)
+        };
+        add(
+            &gps_one(0x001B, b"ASCII\0\0\0GPS\0"),
+            true,
+            "pin: GPSProcessingMethod ASCII prefix",
+        );
+        add(
+            &gps_one(0x001C, b"JIS\0\0\0\0\0area"),
+            true,
+            "pin: GPSAreaInformation JIS prefix",
+        );
+        add(
+            &gps_one(0x001B, b"GPS\0"),
+            false,
+            "GPSProcessingMethod no prefix",
+        );
+        add(
+            &gps_one(0x001C, b"BOGUS\0\0\0area"),
+            false,
+            "GPSAreaInformation bogus prefix",
+        );
+        // MakerNote remains opaque (pin only).
+        add(
+            &one(0x927C, 7, &[1, 2, 3, 250, 0, 9]),
+            true,
+            "pin: MakerNote opaque",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf table cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof242_heif_icc_mluc_assigned_fclr() {
+        // An mluc record states an assigned ISO 639-1
+        // language code and an assigned ISO 3166-1
+        // alpha-2 country code (the exceptionally
+        // reserved UK/EU and deprecated language
+        // synonyms iw/in/ji/sh are not false-ready),
+        // in canonical case. The 15-channel colour
+        // space FCLR completes ACLR..FCLR.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with_tag = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let mluc = |language: &[u8; 2], country: &[u8; 2]| {
+            let mut e = b"mluc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            e.extend_from_slice(&12u32.to_be_bytes());
+            e.extend_from_slice(language);
+            e.extend_from_slice(country);
+            e.extend_from_slice(&4u32.to_be_bytes());
+            e.extend_from_slice(&28u32.to_be_bytes());
+            e.extend_from_slice(&[0, b'e', 0, b'n']);
+            e
+        };
+        for (language, country, label) in [
+            (b"en" as &[u8; 2], b"US" as &[u8; 2], "pin: mluc en/US"),
+            (b"la", b"VA", "pin: mluc la/VA assigned"),
+            (b"zh", b"CN", "pin: mluc zh/CN"),
+            (b"iw", b"IL", "pin: mluc iw deprecated synonym"),
+            (b"en", b"UK", "pin: mluc en/UK reserved"),
+            (b"de", b"EU", "pin: mluc de/EU reserved"),
+        ] {
+            add(&with_tag(b"desc", mluc(language, country)), true, label);
+        }
+        for (language, country, label) in [
+            (
+                b"xx" as &[u8; 2],
+                b"US" as &[u8; 2],
+                "mluc language xx unassigned",
+            ),
+            (b"zz", b"US", "mluc language zz unassigned"),
+            (b"qq", b"US", "mluc language qq unassigned"),
+            (b"en", b"AB", "mluc country AB unassigned"),
+            (b"en", b"EN", "mluc country EN unassigned"),
+            (b"fr", b"XX", "mluc country XX unassigned"),
+        ] {
+            add(&with_tag(b"desc", mluc(language, country)), false, label);
+        }
+        // FCLR: 15-channel space with matching LUTs.
+        let lut_tags = |inputs: u8| {
+            let mut tags = p236_base();
+            tags.push((b"A2B0", p236_mft2(inputs, 3)));
+            tags.push((b"B2A0", p236_mft2(3, inputs)));
+            tags
+        };
+        add(
+            &p236_profile(b"spac", b"FCLR", &lut_tags(15)),
+            true,
+            "pin: ICC FCLR 15-channel space",
+        );
+        add(
+            &p236_profile(b"spac", b"ECLR", &lut_tags(14)),
+            true,
+            "pin: ICC ECLR 14-channel space",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC mluc/FCLR cases wrong: {bad:?}");
     }
 }
