@@ -1376,6 +1376,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut track_ref, mut track, mut img_ref, mut img) = (false, false, false, false);
         let (mut dlat_ref, mut dlat, mut dlon_ref, mut dlon) = (false, false, false, false);
         let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
+        let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1510,6 +1511,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0213
                     | 0x0214
                     | 0x8298
+                    | 0x9C9B..=0x9C9F
             );
             let exif_tag = matches!(
                 tag,
@@ -1553,6 +1555,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0xA401..=0xA40C
                     | 0xA420
                     | 0xA430..=0xA435
+                    | 0xA500
             );
             let placed = match kind {
                 Ifd::Main0 | Ifd::Main1 | Ifd::SubIfd => !exif_tag && tag >= 0x00FE,
@@ -1656,7 +1659,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x00FE => ty == 4 && n == 1 && longs(value)[0] & !7 == 0,
                 0x00FF => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0x0100 | 0x0101 | 0x0116 => dim(ty, n, value),
-                0x0102 => ty == 3 && shorts(value).iter().all(|v| (1..=32).contains(v)),
+                0x0102 => {
+                    bps_count = Some(n);
+                    ty == 3 && shorts(value).iter().all(|v| (1..=32).contains(v))
+                }
                 0x0103 => {
                     compression = Some(short1(value));
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 6)
@@ -1674,7 +1680,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     true
                 }
                 0x0112 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
-                0x0115 => ty == 3 && n == 1 && short1(value) > 0,
+                0x0115 => {
+                    spp_value = Some(short1(value));
+                    ty == 3 && n == 1 && short1(value) > 0
+                }
                 0x0117 => {
                     strip_counts = Some(match ty {
                         3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
@@ -1686,13 +1695,47 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x011A | 0x011B => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x011E | 0x011F => ty == 5 && n == 1,
                 0x0122 => ty == 3 && n == 1 && (1..=5).contains(&short1(value)),
-                0x0129 => ty == 3 && n == 2,
+                0x0129 => {
+                    // PageNumber: page, then total pages
+                    // (0 = total unknown).
+                    let v = shorts(value);
+                    ty == 3 && n == 2 && (v[1] == 0 || v[0] < v[1])
+                }
                 0x011C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x0128 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0x012D => ty == 3 && matches!(n, 256 | 768),
                 0x0132 | 0x9003 | 0x9004 => ty == 2 && datetime(value),
-                0x013E | 0x0211 => ty == 5 && n == if tag == 0x013E { 2 } else { 3 },
-                0x013F | 0x0214 => ty == 5 && n == 6,
+                0x013E | 0x013F => {
+                    // WhitePoint / PrimaryChromaticities:
+                    // CIE xy pairs (x + y at most one,
+                    // not the origin).
+                    let r = rats(value);
+                    ty == 5
+                        && n == if tag == 0x013E { 2 } else { 6 }
+                        && r.chunks_exact(2).all(|pair| {
+                            let (x, y) = (pair[0], pair[1]);
+                            (x.0 != 0 || y.0 != 0)
+                                && u128::from(x.0) * u128::from(y.1)
+                                    + u128::from(y.0) * u128::from(x.1)
+                                    <= u128::from(x.1) * u128::from(y.1)
+                        })
+                }
+                0x0211 => {
+                    // YCbCrCoefficients: luma weights, each
+                    // at most one.
+                    ty == 5 && n == 3 && rats(value).iter().all(|r| r.0 <= r.1)
+                }
+                0x0214 => {
+                    // ReferenceBlackWhite: black below
+                    // white in each channel pair.
+                    let r = rats(value);
+                    ty == 5
+                        && n == 6
+                        && r.chunks_exact(2).all(|pair| {
+                            u128::from(pair[0].0) * u128::from(pair[1].1)
+                                < u128::from(pair[1].0) * u128::from(pair[0].1)
+                        })
+                }
                 0x0152 => ty == 3 && shorts(value).iter().all(|v| *v <= 2),
                 0x0201 => {
                     jpeg_offset = Some(longs(value).first().copied().unwrap_or(0));
@@ -1755,8 +1798,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x8831..=0x8833 => ty == 4 && n == 1 && longs(value)[0] > 0,
                 0x9010..=0x9012 => {
                     // OffsetTime: "+HH:MM" / "-HH:MM",
-                    // at most +14:00 / -12:00 stated;
-                    // the bound kept is 14 hours.
+                    // at most +14:00 / -12:00.
                     ty == 2
                         && n == 7
                         && matches!(value[0], b'+' | b'-')
@@ -1766,12 +1808,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             let field = |at: usize| {
                                 u32::from(value[at] - b'0') * 10 + u32::from(value[at + 1] - b'0')
                             };
-                            field(1) < 14 || (field(1) == 14 && field(4) == 0)
+                            let limit = if value[0] == b'+' { 14 } else { 12 };
+                            field(1) < limit || (field(1) == limit && field(4) == 0)
                         }
                         && (value[4] - b'0') * 10 + (value[5] - b'0') <= 59
                 }
                 0x9102 => ty == 5 && n == 1,
-                0x9214 => ty == 3 && (2..=4).contains(&n),
+                0x9214 => {
+                    // SubjectArea: location (2), circle
+                    // diameter (3), or rectangle width and
+                    // height (4); an extent is positive.
+                    let v = shorts(value);
+                    ty == 3 && (2..=4).contains(&n) && v[2..].iter().all(|e| *e > 0)
+                }
                 0x9000 | 0xA000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
                 0x9101 => {
                     ty == 7
@@ -1785,12 +1834,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x9207 => ty == 3 && n == 1 && (short1(value) <= 6 || short1(value) == 255),
                 0x927C => ty == 7,
                 0x9286 => {
+                    // UserComment: an 8-byte character-code
+                    // prefix, then a payload in that code
+                    // (ASCII printable, UNICODE whole
+                    // UTF-16 units; JIS/unstated opaque).
                     ty == 7
                         && n >= 8
-                        && (matches!(
-                            &value[..8],
-                            b"ASCII\0\0\0" | b"JIS\0\0\0\0\0" | b"UNICODE\0"
-                        ) || value[..8] == [0; 8])
+                        && match &value[..8] {
+                            b"ASCII\0\0\0" => value[8..]
+                                .iter()
+                                .all(|b| (0x20..=0x7E).contains(b) || *b == b'\n'),
+                            b"UNICODE\0" => (value.len() - 8) % 2 == 0,
+                            b"JIS\0\0\0\0\0" => true,
+                            b"\0\0\0\0\0\0\0\0" => true,
+                            _ => false,
+                        }
                 }
                 0x9290 | 0x9291 | 0x9292 => {
                     ty == 2 && n >= 2 && value[..value.len() - 1].iter().all(|b| b.is_ascii_digit())
@@ -1856,7 +1914,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     }
                 }
                 0xA214 => ty == 3 && n == 2,
-                0xA210 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
+                0xA210 => {
+                    // FocalPlaneResolutionUnit: none, inch,
+                    // cm, mm, or um.
+                    ty == 3 && n == 1 && (1..=5).contains(&short1(value))
+                }
                 0xA217 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
                 0xA300 => ty == 7 && n == 1 && value[0] == 3,
                 0xA301 => ty == 7 && n == 1 && value[0] == 1,
@@ -1883,7 +1945,35 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0xA40C => ty == 3 && n == 1 && short1(value) <= 3,
                 0xA420 => ty == 2 && n == 33 && value[..32].iter().all(|b| b.is_ascii_hexdigit()),
                 0xA430 | 0xA431 | 0xA433 | 0xA434 | 0xA435 => ty == 2,
-                0xA432 => ty == 5 && n == 4,
+                0xA432 => {
+                    // LensSpecification: minimum/maximum
+                    // focal length, then minimum/maximum
+                    // F-number (0 = unknown); a stated
+                    // minimum does not exceed its maximum.
+                    let r = rats(value);
+                    let ordered = |lo: (u32, u32), hi: (u32, u32)| {
+                        lo.0 == 0
+                            || hi.0 == 0
+                            || u128::from(lo.0) * u128::from(hi.1)
+                                <= u128::from(hi.0) * u128::from(lo.1)
+                    };
+                    ty == 5 && n == 4 && ordered(r[0], r[1]) && ordered(r[2], r[3])
+                }
+                0xA500 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x9C9B..=0x9C9F => {
+                    // XP tags: a NUL-terminated UCS-2
+                    // string stated as BYTEs.
+                    ty == 1 && n >= 2 && n % 2 == 0 && {
+                        let units: Vec<u16> = value
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        units.last() == Some(&0)
+                            && units[..units.len() - 1]
+                                .iter()
+                                .all(|u| *u >= 0x20 && *u != 0x7F && !(0xD800..=0xDFFF).contains(u))
+                    }
+                }
                 // GPS and Interop tags share low numbers;
                 // placement has already stated the IFD.
                 0x0000 => ty == 1 && n == 4,
@@ -2027,6 +2117,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
             || dist_ref != dist
         {
             return false;
+        }
+        // BitsPerSample states one value per sample.
+        if let (Some(bps), Some(spp)) = (bps_count, spp_value) {
+            if bps != u64::from(spp) {
+                return false;
+            }
         }
         match (&strip_offsets, &strip_counts) {
             (None, None) => {}
@@ -3699,18 +3795,111 @@ fn icc_tag_element_exact(
             _ => false,
         },
         b"wtpt" | b"bkpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" | b"lumi" => {
+            // One XYZ triple; the white point Y and the
+            // luminance Y are positive, and lumi states
+            // Y only (X and Z zero).
             kind == b"XYZ "
                 && element.len() == 20
                 && [8, 12, 16]
                     .iter()
                     .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
                 && (sig != b"wtpt" || u32_at(12) != 0)
+                && (sig != b"lumi" || (u32_at(8) == 0 && u32_at(12) != 0 && u32_at(16) == 0))
+        }
+        b"targ" => kind == b"text" && text_exact(element),
+        b"dmdd" | b"dmnd" => kind == b"mluc" && mluc_exact(element),
+        b"meas" => {
+            // measurementType: observer (0 unknown, 1
+            // 1931, 2 1964), measured XYZ, geometry
+            // (0 unknown, 1 0/45, 2 0/d), flare, and the
+            // standard illuminant (0..=8).
+            kind == b"meas"
+                && element.len() == 36
+                && u32_at(8) <= 2
+                && [12, 16, 20]
+                    .iter()
+                    .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
+                && u32_at(24) <= 2
+                && u32_at(32) <= 8
+        }
+        b"view" => {
+            // viewingConditionsType: illuminant XYZ,
+            // surround XYZ, standard illuminant 0..=8.
+            kind == b"view"
+                && element.len() == 36
+                && [8, 12, 16, 20, 24, 28]
+                    .iter()
+                    .all(|at| i32::from_be_bytes(element[*at..*at + 4].try_into().unwrap()) >= 0)
+                && u32_at(32) <= 8
+        }
+        b"chrm" => {
+            // chromaticityType: the profile's channel
+            // count, a phosphor type (0 unknown, 1
+            // BT.709, 2 SMPTE RP145, 3 EBU, 4 P22), and
+            // one CIE xy pair (u16Fixed16) per channel.
+            if kind != b"chrm" || element.len() < 12 {
+                return false;
+            }
+            let count = u16::from_be_bytes(element[8..10].try_into().unwrap());
+            let phosphor = u16::from_be_bytes(element[10..12].try_into().unwrap());
+            count == u16::from(channels)
+                && phosphor <= 4
+                && element.len() == 12 + 8 * count as usize
+                && (0..count as usize).all(|i| {
+                    let x = u32_at(12 + 8 * i) as u64;
+                    let y = u32_at(16 + 8 * i) as u64;
+                    (x != 0 || y != 0) && x + y <= 0x1_0000
+                })
+        }
+        b"clro" => {
+            // colorantOrderType: a count, then that many
+            // channel indices, each stated once.
+            if kind != b"clro" || element.len() < 12 {
+                return false;
+            }
+            let count = u32_at(8) as usize;
+            count > 0
+                && element.len() == 12 + count
+                && element[12..].iter().all(|c| *c < channels)
+                && element[12..]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| !element[12 + i + 1..].contains(c))
+        }
+        b"clrt" => {
+            // colorantTableType: a count, then entries
+            // of a distinct non-empty 32-byte name and
+            // three PCS values.
+            if kind != b"clrt" || element.len() < 12 {
+                return false;
+            }
+            let count = u32_at(8) as usize;
+            if count == 0 || element.len() != 12 + 38 * count {
+                return false;
+            }
+            let mut names: Vec<&[u8]> = Vec::new();
+            for i in 0..count {
+                let field = &element[12 + 38 * i..12 + 38 * i + 32];
+                let text_len = field.iter().position(|b| *b == 0).unwrap_or(32);
+                if text_len == 0
+                    || !field[..text_len].iter().all(|b| (0x20..=0x7E).contains(b))
+                    || !field[text_len..].iter().all(|b| *b == 0)
+                    || names.contains(&&field[..text_len])
+                {
+                    return false;
+                }
+                names.push(&field[..text_len]);
+            }
+            true
         }
         b"rTRC" | b"gTRC" | b"bTRC" | b"kTRC" => match kind {
             b"curv" => {
+                // Count 0 is identity, count 1 a positive
+                // u8Fixed8 gamma, else a table.
                 element.len() >= 12
                     && u32_at(8) as usize == (element.len() - 12) / 2
                     && (element.len() - 12) % 2 == 0
+                    && (u32_at(8) != 1 || element[12..14] != [0, 0])
             }
             b"para" => {
                 if element.len() < 12 || element[10..12] != [0, 0] {
@@ -3725,6 +3914,7 @@ fn icc_tag_element_exact(
                     _ => return false,
                 };
                 element.len() == 12 + 4 * params
+                    && (params != 1 || i32::from_be_bytes(element[12..16].try_into().unwrap()) > 0)
             }
             _ => false,
         },
@@ -22376,5 +22566,674 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ICC mluc/FCLR cases wrong: {bad:?}");
+    }
+    #[test]
+    fn proof243_png_exif_bounds_pairs_forms() {
+        // OffsetTime states at most +14:00 / -12:00.
+        // LensSpecification minima do not exceed their
+        // maxima, a SubjectArea extent is positive, a
+        // PageNumber page lies inside its stated total,
+        // chromaticity pairs name CIE xy points,
+        // ReferenceBlackWhite black lies below white,
+        // YCbCr coefficients are at most one, and
+        // BitsPerSample counts the SamplesPerPixel.
+        // The XP tags are UCS-2 BYTE strings in IFD0,
+        // Gamma is a positive RATIONAL in the Exif IFD,
+        // FocalPlaneResolutionUnit also states mm/um
+        // (4/5), and a UserComment payload matches its
+        // character-code prefix. MakerNote stays opaque
+        // and a DeviceSettingDescription signature
+        // string (cells+1 strings) stays accepted: no
+        // vendor/signature layout is confirmable here.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let sub = |ptr: u16, entries: &[Vec<u8>], extra: &[u8]| {
+            let mut d = ifd(entries, 0);
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(ptr, 4, 1, lg(26))], 0), &d))
+        };
+        let unit = |ty: u16| match ty {
+            3 => 2,
+            4 => 4,
+            5 | 10 => 8,
+            _ => 1,
+        };
+        // One Exif-IFD entry, value external at 44.
+        let one = |tag: u16, ty: u16, value: &[u8]| {
+            if value.len() <= 4 {
+                let mut field = [0u8; 4];
+                field[..value.len()].copy_from_slice(value);
+                sub(
+                    0x8769,
+                    &[entry(tag, ty, value.len() as u32 / unit(ty), field)],
+                    &[],
+                )
+            } else {
+                sub(
+                    0x8769,
+                    &[entry(tag, ty, value.len() as u32 / unit(ty), lg(44))],
+                    value,
+                )
+            }
+        };
+        // One IFD0 entry, value external at 26.
+        let main_one = |tag: u16, ty: u16, value: &[u8]| {
+            if value.len() <= 4 {
+                let mut field = [0u8; 4];
+                field[..value.len()].copy_from_slice(value);
+                rgb(exif(
+                    ifd(&[entry(tag, ty, value.len() as u32 / unit(ty), field)], 0),
+                    &[],
+                ))
+            } else {
+                rgb(exif(
+                    ifd(&[entry(tag, ty, value.len() as u32 / unit(ty), lg(26))], 0),
+                    value,
+                ))
+            }
+        };
+        let rats = |pairs: &[(u32, u32)]| {
+            let mut d = Vec::new();
+            for (n, den) in pairs {
+                d.extend_from_slice(&n.to_le_bytes());
+                d.extend_from_slice(&den.to_le_bytes());
+            }
+            d
+        };
+        let shorts = |values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            d
+        };
+        // OffsetTime bounds, both signs.
+        add(&one(0x9010, 2, b"+14:00\0"), true, "pin: OffsetTime +14:00");
+        add(&one(0x9010, 2, b"-12:00\0"), true, "pin: OffsetTime -12:00");
+        add(&one(0x9010, 2, b"+14:01\0"), false, "OffsetTime +14:01");
+        add(&one(0x9010, 2, b"-12:01\0"), false, "OffsetTime -12:01");
+        add(
+            &one(0x9011, 2, b"-13:00\0"),
+            false,
+            "OffsetTimeOriginal -13:00",
+        );
+        add(
+            &one(0x9012, 2, b"-14:00\0"),
+            false,
+            "OffsetTimeDigitized -14:00",
+        );
+        // MakerNote opaque / DeviceSettings signature pin.
+        add(
+            &one(0x927C, 7, b"Vendor\0\x01\x02\xff"),
+            true,
+            "pin: MakerNote opaque vendor bytes",
+        );
+        let mut settings = vec![2u8, 0, 2, 0];
+        for s in ["sig", "a", "b", "c", "d"] {
+            for u in s.encode_utf16().chain([0]) {
+                settings.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        add(
+            &one(0xA40B, 7, &settings),
+            true,
+            "pin: DeviceSettings signature plus 2x2",
+        );
+        // LensSpecification ordering.
+        add(
+            &one(0xA432, 5, &rats(&[(18, 1), (55, 1), (28, 10), (56, 10)])),
+            true,
+            "pin: LensSpecification ordered",
+        );
+        add(
+            &one(0xA432, 5, &rats(&[(55, 1), (18, 1), (28, 10), (56, 10)])),
+            false,
+            "LensSpecification focal reversed",
+        );
+        add(
+            &one(0xA432, 5, &rats(&[(18, 1), (55, 1), (56, 10), (28, 10)])),
+            false,
+            "LensSpecification aperture reversed",
+        );
+        add(
+            &one(0xA432, 5, &rats(&[(0, 1), (55, 1), (0, 1), (56, 10)])),
+            true,
+            "pin: LensSpecification zero minima unknown",
+        );
+        // SubjectArea extents.
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9214, 3, 3, lg(44))],
+                &shorts(&[10, 20, 5]),
+            ),
+            true,
+            "pin: SubjectArea circle",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9214, 3, 3, lg(44))],
+                &shorts(&[10, 20, 0]),
+            ),
+            false,
+            "SubjectArea zero diameter",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9214, 3, 4, lg(44))],
+                &shorts(&[10, 20, 0, 5]),
+            ),
+            false,
+            "SubjectArea zero width",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9214, 3, 4, lg(44))],
+                &shorts(&[10, 20, 5, 0]),
+            ),
+            false,
+            "SubjectArea zero height",
+        );
+        // PageNumber inside its total (0 = unknown).
+        add(
+            &main_one(0x0129, 3, &shorts(&[0, 3])),
+            true,
+            "pin: PageNumber 0 of 3",
+        );
+        add(
+            &main_one(0x0129, 3, &shorts(&[2, 0])),
+            true,
+            "pin: PageNumber total unknown",
+        );
+        add(
+            &main_one(0x0129, 3, &shorts(&[3, 3])),
+            false,
+            "PageNumber page equals total",
+        );
+        add(
+            &main_one(0x0129, 3, &shorts(&[4, 3])),
+            false,
+            "PageNumber page past total",
+        );
+        // Chromaticity pairs and ReferenceBlackWhite.
+        add(
+            &main_one(0x013E, 5, &rats(&[(3127, 10000), (3290, 10000)])),
+            true,
+            "pin: WhitePoint D65",
+        );
+        add(
+            &main_one(0x013E, 5, &rats(&[(15000, 10000), (0, 1)])),
+            false,
+            "WhitePoint x past one",
+        );
+        add(
+            &main_one(0x013E, 5, &rats(&[(6000, 10000), (6000, 10000)])),
+            false,
+            "WhitePoint x+y past one",
+        );
+        add(
+            &main_one(0x013E, 5, &rats(&[(0, 1), (0, 1)])),
+            false,
+            "WhitePoint origin",
+        );
+        let primaries = rats(&[
+            (64, 100),
+            (33, 100),
+            (30, 100),
+            (60, 100),
+            (15, 100),
+            (6, 100),
+        ]);
+        add(
+            &main_one(0x013F, 5, &primaries),
+            true,
+            "pin: PrimaryChromaticities sRGB",
+        );
+        let mut bad_primaries = primaries.clone();
+        bad_primaries[..8].copy_from_slice(&rats(&[(80, 100)]));
+        add(
+            &main_one(0x013F, 5, &bad_primaries),
+            false,
+            "PrimaryChromaticities red x+y past one",
+        );
+        add(
+            &main_one(
+                0x0214,
+                5,
+                &rats(&[(0, 1), (255, 1), (0, 1), (255, 1), (0, 1), (255, 1)]),
+            ),
+            true,
+            "pin: ReferenceBlackWhite full range",
+        );
+        add(
+            &main_one(
+                0x0214,
+                5,
+                &rats(&[(255, 1), (0, 1), (0, 1), (255, 1), (0, 1), (255, 1)]),
+            ),
+            false,
+            "ReferenceBlackWhite black past white",
+        );
+        add(
+            &main_one(
+                0x0214,
+                5,
+                &rats(&[(16, 1), (16, 1), (0, 1), (255, 1), (0, 1), (255, 1)]),
+            ),
+            false,
+            "ReferenceBlackWhite black equals white",
+        );
+        add(
+            &main_one(0x0211, 5, &rats(&[(299, 1000), (587, 1000), (114, 1000)])),
+            true,
+            "pin: YCbCrCoefficients BT.601",
+        );
+        add(
+            &main_one(0x0211, 5, &rats(&[(2, 1), (0, 1), (0, 1)])),
+            false,
+            "YCbCrCoefficients past one",
+        );
+        // BitsPerSample counts SamplesPerPixel.
+        let bps_spp = |bps: &[u16], spp: u16| {
+            let field = if bps.len() <= 2 {
+                let mut f = [0u8; 4];
+                f[..2 * bps.len()].copy_from_slice(&shorts(bps));
+                f
+            } else {
+                lg(38)
+            };
+            rgb(exif(
+                ifd(
+                    &[
+                        entry(0x0102, 3, bps.len() as u32, field),
+                        entry(0x0115, 3, 1, sh(spp)),
+                    ],
+                    0,
+                ),
+                &if bps.len() <= 2 {
+                    Vec::new()
+                } else {
+                    shorts(bps)
+                },
+            ))
+        };
+        add(
+            &bps_spp(&[8, 8, 8], 3),
+            true,
+            "pin: BitsPerSample 3 for SPP 3",
+        );
+        add(&bps_spp(&[8, 8], 3), false, "BitsPerSample 2 for SPP 3");
+        add(
+            &bps_spp(&[8, 8, 8, 8], 3),
+            false,
+            "BitsPerSample 4 for SPP 3",
+        );
+        add(
+            &main_one(0x0102, 3, &shorts(&[8, 8, 8])),
+            true,
+            "pin: BitsPerSample without SPP",
+        );
+        // XP tags: UCS-2 BYTE in IFD0 only.
+        let xp = shorts(&[72, 105, 0]);
+        add(&main_one(0x9C9B, 1, &xp), true, "pin: XPTitle UCS-2");
+        add(&main_one(0x9C9F, 1, &xp), true, "pin: XPSubject UCS-2");
+        add(&main_one(0x9C9B, 2, b"Hi\0"), false, "XPTitle ASCII type");
+        add(
+            &main_one(0x9C9B, 1, &[72, 0, 105]),
+            false,
+            "XPTitle odd bytes",
+        );
+        add(
+            &main_one(0x9C9B, 1, &shorts(&[72, 105])),
+            false,
+            "XPTitle unterminated",
+        );
+        add(
+            &main_one(0x9C9B, 1, &shorts(&[72, 0, 105, 0])),
+            false,
+            "XPTitle interior NUL",
+        );
+        add(&one(0x9C9B, 1, &xp), false, "XPTitle in Exif IFD");
+        // Gamma: positive RATIONAL in the Exif IFD.
+        add(&one(0xA500, 5, &rats(&[(22, 10)])), true, "pin: Gamma 2.2");
+        add(&one(0xA500, 5, &rats(&[(0, 1)])), false, "Gamma zero");
+        add(
+            &sub(0x8769, &[entry(0xA500, 3, 1, sh(2))], &[]),
+            false,
+            "Gamma SHORT",
+        );
+        add(
+            &main_one(0xA500, 5, &rats(&[(22, 10)])),
+            false,
+            "Gamma in IFD0",
+        );
+        // FocalPlaneResolutionUnit mm/um.
+        add(
+            &sub(0x8769, &[entry(0xA210, 3, 1, sh(2))], &[]),
+            true,
+            "pin: FocalPlaneUnit inch",
+        );
+        add(
+            &sub(0x8769, &[entry(0xA210, 3, 1, sh(4))], &[]),
+            true,
+            "FocalPlaneUnit mm",
+        );
+        add(
+            &sub(0x8769, &[entry(0xA210, 3, 1, sh(5))], &[]),
+            true,
+            "FocalPlaneUnit um",
+        );
+        add(
+            &sub(0x8769, &[entry(0xA210, 3, 1, sh(6))], &[]),
+            false,
+            "FocalPlaneUnit 6",
+        );
+        // UserComment payload matches its prefix.
+        add(
+            &one(0x9286, 7, b"ASCII\0\0\0hi"),
+            true,
+            "pin: UserComment ASCII",
+        );
+        add(
+            &one(0x9286, 7, b"ASCII\0\0\0\x01\x02"),
+            false,
+            "UserComment ASCII controls",
+        );
+        add(
+            &one(0x9286, 7, b"UNICODE\0\0h\0i"),
+            true,
+            "pin: UserComment UNICODE",
+        );
+        add(
+            &one(0x9286, 7, b"UNICODE\0abc"),
+            false,
+            "UserComment UNICODE odd",
+        );
+        add(
+            &one(0x9286, 7, b"JIS\0\0\0\0\0\x1b$B"),
+            true,
+            "pin: UserComment JIS",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "PNG eXIf bounds/pairs cases wrong: {bad:?}");
+    }
+
+    #[test]
+    fn proof243_heif_icc_fixed_tag_forms() {
+        // Fixed-form ICC tags state their form: lumi is
+        // a Y-only XYZ, targ is text, dmdd/dmnd are
+        // mluc, meas/view state their observer/geometry/
+        // illuminant enums over non-negative XYZ, chrm
+        // states one CIE xy pair per channel with a
+        // stated phosphor type, clro names each channel
+        // once, clrt entries carry distinct non-empty
+        // names, and a TRC gamma (para type 0, curv
+        // count 1) is positive.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let elem = |kind: &[u8; 4], body: &[u8]| {
+            let mut e = kind.to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(body);
+            e
+        };
+        let words = |values: &[u32]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_be_bytes());
+            }
+            d
+        };
+        // lumi: Y only, positive.
+        add(
+            &extra(b"lumi", p234_xyz(0, 0x5_0000, 0)),
+            true,
+            "pin: lumi Y only",
+        );
+        add(
+            &extra(b"lumi", p234_xyz(1, 0x5_0000, 0)),
+            false,
+            "lumi X stated",
+        );
+        add(
+            &extra(b"lumi", p234_xyz(0, 0x5_0000, 1)),
+            false,
+            "lumi Z stated",
+        );
+        add(&extra(b"lumi", p234_xyz(0, 0, 0)), false, "lumi zero");
+        // targ text, dmdd/dmnd mluc.
+        add(
+            &extra(b"targ", elem(b"text", b"target\0")),
+            true,
+            "pin: targ text",
+        );
+        add(
+            &extra(b"targ", elem(b"text", b"target")),
+            false,
+            "targ unterminated",
+        );
+        add(&extra(b"targ", p234_mluc()), false, "targ mluc");
+        add(&extra(b"dmdd", p234_mluc()), true, "pin: dmdd mluc");
+        add(&extra(b"dmnd", p234_mluc()), true, "pin: dmnd mluc");
+        add(
+            &extra(b"dmdd", elem(b"text", b"maker\0")),
+            false,
+            "dmdd text",
+        );
+        // meas: observer, XYZ, geometry, flare, illuminant.
+        let meas = |observer: u32, geometry: u32, illuminant: u32| {
+            elem(
+                b"meas",
+                &words(&[observer, 0xF6D6, 0x1_0000, 0xD32D, geometry, 0, illuminant]),
+            )
+        };
+        add(
+            &extra(b"meas", meas(1, 1, 1)),
+            true,
+            "pin: meas stated enums",
+        );
+        add(&extra(b"meas", meas(3, 1, 1)), false, "meas observer 3");
+        add(&extra(b"meas", meas(1, 3, 1)), false, "meas geometry 3");
+        add(&extra(b"meas", meas(1, 1, 9)), false, "meas illuminant 9");
+        add(
+            &extra(
+                b"meas",
+                elem(b"meas", &words(&[1, 0xF6D6, 0x1_0000, 0xD32D, 1, 0])),
+            ),
+            false,
+            "meas truncated",
+        );
+        // view: illuminant XYZ, surround XYZ, type.
+        let view = |kind: u32| {
+            elem(
+                b"view",
+                &words(&[0xF6D6, 0x1_0000, 0xD32D, 0xF6D6, 0x1_0000, 0xD32D, kind]),
+            )
+        };
+        add(&extra(b"view", view(2)), true, "pin: view D65");
+        add(&extra(b"view", view(8)), true, "pin: view F8");
+        add(&extra(b"view", view(9)), false, "view illuminant 9");
+        // chrm: channels, phosphor, xy per channel.
+        let chrm = |channels: u16, phosphor: u16, pairs: &[(u32, u32)]| {
+            let mut body = channels.to_be_bytes().to_vec();
+            body.extend_from_slice(&phosphor.to_be_bytes());
+            for (x, y) in pairs {
+                body.extend_from_slice(&x.to_be_bytes());
+                body.extend_from_slice(&y.to_be_bytes());
+            }
+            elem(b"chrm", &body)
+        };
+        let xy = [(0xA3D7, 0x547A), (0x4CCD, 0x999A), (0x2666, 0x0F5C)];
+        add(&extra(b"chrm", chrm(3, 1, &xy)), true, "pin: chrm BT.709");
+        add(
+            &extra(b"chrm", chrm(2, 1, &xy[..2])),
+            false,
+            "chrm two channels for RGB",
+        );
+        add(&extra(b"chrm", chrm(3, 5, &xy)), false, "chrm phosphor 5");
+        let mut bad_xy = xy;
+        bad_xy[0] = (0xCCCD, 0x547A);
+        add(
+            &extra(b"chrm", chrm(3, 1, &bad_xy)),
+            false,
+            "chrm red x+y past one",
+        );
+        // clro: each channel once.
+        let clro = |order: &[u8]| {
+            let mut body = (order.len() as u32).to_be_bytes().to_vec();
+            body.extend_from_slice(order);
+            elem(b"clro", &body)
+        };
+        add(
+            &extra(b"clro", clro(&[0, 1, 2])),
+            true,
+            "pin: clro RGB order",
+        );
+        add(
+            &extra(b"clro", clro(&[2, 0, 1])),
+            true,
+            "pin: clro permuted",
+        );
+        add(
+            &extra(b"clro", clro(&[0, 1, 1])),
+            false,
+            "clro duplicate channel",
+        );
+        add(
+            &extra(b"clro", clro(&[0, 1, 3])),
+            false,
+            "clro channel past RGB",
+        );
+        add(&extra(b"clro", clro(&[])), false, "clro empty");
+        // clrt: distinct non-empty 32-byte names + PCS.
+        let clrt = |names: &[&[u8]]| {
+            let mut body = (names.len() as u32).to_be_bytes().to_vec();
+            for name in names {
+                let mut field = [0u8; 32];
+                field[..name.len()].copy_from_slice(name);
+                body.extend_from_slice(&field);
+                body.extend_from_slice(&[0; 6]);
+            }
+            elem(b"clrt", &body)
+        };
+        add(
+            &extra(b"clrt", clrt(&[b"red", b"green"])),
+            true,
+            "pin: clrt two colours",
+        );
+        add(
+            &extra(b"clrt", clrt(&[b"red", b"red"])),
+            false,
+            "clrt duplicate name",
+        );
+        add(&extra(b"clrt", clrt(&[b""])), false, "clrt empty name");
+        // TRC gamma positive (para type 0 / curv count 1).
+        let para0 = |gamma: u32| {
+            let mut e = elem(b"para", &[0, 0, 0, 0]);
+            e.extend_from_slice(&gamma.to_be_bytes());
+            e
+        };
+        add(
+            &extra(b"rTRC", para0(0x2_3333)),
+            true,
+            "pin: para gamma 2.2",
+        );
+        add(&extra(b"rTRC", para0(0)), false, "para gamma zero");
+        add(
+            &extra(b"rTRC", para0(0xFFFF_0000)),
+            false,
+            "para gamma negative",
+        );
+        let curv1 = |gamma: u16| {
+            let mut e = elem(b"curv", &1u32.to_be_bytes());
+            e.extend_from_slice(&gamma.to_be_bytes());
+            e
+        };
+        add(&extra(b"rTRC", curv1(0x0233)), true, "pin: curv gamma 2.2");
+        add(&extra(b"rTRC", curv1(0)), false, "curv gamma zero");
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC fixed-tag cases wrong: {bad:?}");
     }
 }
