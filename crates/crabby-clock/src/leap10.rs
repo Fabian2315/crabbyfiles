@@ -1799,7 +1799,10 @@ fn valid_laps(laps_ms: &[i64]) -> bool {
         && laps_ms.len() <= MAX_LAP_SAMPLES
         && laps_ms
             .iter()
-            .all(|&l| (0..=7 * 24 * 3600 * 1000).contains(&l))
+            // A zero-ms lap is not a lap the stopwatch can
+            // record; it read as a fastest lap of 0
+            // (proof 20).
+            .all(|&l| (1..=7 * 24 * 3600 * 1000).contains(&l))
 }
 
 /// Deep lap analytics beyond `model::LapInsights`

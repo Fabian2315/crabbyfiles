@@ -340,12 +340,16 @@ mod tests {
         // CRLF / CR line endings are not the writer's form.
         assert!(deserialize_store(&valid.replace('\n', "\r\n"), NOW_MS).is_err());
         // Same for the v1 alarms file.
-        assert!(deserialize_alarms("crabby-clock-alarms 1\r\nalarm 1 07:30 1111111 1 wake\r\n")
-            .is_err());
-        assert!(deserialize_alarms("\ncrabby-clock-alarms 1\nalarm 1 07:30 1111111 1 wake\n")
-            .is_err());
-        assert!(deserialize_alarms("crabby-clock-alarms 1\n\nalarm 1 07:30 1111111 1 wake\n")
-            .is_err());
+        assert!(
+            deserialize_alarms("crabby-clock-alarms 1\r\nalarm 1 07:30 1111111 1 wake\r\n")
+                .is_err()
+        );
+        assert!(
+            deserialize_alarms("\ncrabby-clock-alarms 1\nalarm 1 07:30 1111111 1 wake\n").is_err()
+        );
+        assert!(
+            deserialize_alarms("crabby-clock-alarms 1\n\nalarm 1 07:30 1111111 1 wake\n").is_err()
+        );
     }
 
     #[test]
@@ -364,33 +368,21 @@ mod tests {
         // Doubled field separators (labels may still carry
         // internal double spaces; the separator may not).
         assert!(deserialize_store(&valid.replace("seen ", "seen  "), NOW_MS).is_err());
-        assert!(deserialize_store(
-            &store_text("alarm 1 07:30 1111111 1  wake\n"),
-            NOW_MS
-        )
-        .is_err());
+        assert!(deserialize_store(&store_text("alarm 1 07:30 1111111 1  wake\n"), NOW_MS).is_err());
         assert!(deserialize_store(
             &store_text("timer 1 60000 idle 60000 -1 1 0  tea\n"),
             NOW_MS
         )
         .is_err());
         assert!(deserialize_store(&store_text("pin  Tokyo\n"), NOW_MS).is_err());
-        assert!(deserialize_store(
-            &store_text("snooze  1 1700000600\n"),
-            NOW_MS
-        )
-        .is_err());
-        assert!(deserialize_store(
-            &valid.replace("hour12=1 sort", "hour12=1  sort"),
-            NOW_MS
-        )
-        .is_err());
+        assert!(deserialize_store(&store_text("snooze  1 1700000600\n"), NOW_MS).is_err());
+        assert!(
+            deserialize_store(&valid.replace("hour12=1 sort", "hour12=1  sort"), NOW_MS).is_err()
+        );
         // Internal double spaces inside a label stay legal.
-        assert!(deserialize_store(
-            &store_text("alarm 1 07:30 1111111 1 wake  up\n"),
-            NOW_MS
-        )
-        .is_ok());
+        assert!(
+            deserialize_store(&store_text("alarm 1 07:30 1111111 1 wake  up\n"), NOW_MS).is_ok()
+        );
     }
 
     #[test]
@@ -405,15 +397,13 @@ mod tests {
             NOW + 600
         ));
         assert!(deserialize_store(&snooze_first, NOW_MS).is_err());
-        let timer_first = store_text(
-            "timer 2 60000 idle 60000 -1 1 0 tea\nalarm 1 07:30 1111111 1 wake\n",
-        );
+        let timer_first =
+            store_text("timer 2 60000 idle 60000 -1 1 0 tea\nalarm 1 07:30 1111111 1 wake\n");
         assert!(deserialize_store(&timer_first, NOW_MS).is_err());
         let pin_late = store_text("alarm 1 07:30 1111111 1 wake\npin Tokyo\n");
         assert!(deserialize_store(&pin_late, NOW_MS).is_err());
-        let focus_late = store_text(
-            "stopwatch 0 -1\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1 0 0 0\n",
-        );
+        let focus_late =
+            store_text("stopwatch 0 -1\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1 0 0 0\n");
         assert!(deserialize_store(&focus_late, NOW_MS).is_err());
         // Writer order still loads, snooze included.
         let ordered = store_text(&format!(
