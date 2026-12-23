@@ -1867,7 +1867,7 @@ pub fn michaelis_menten_time23(vmax: f64, km: f64, s0: f64, s: f64) -> Option<f6
     {
         return None;
     }
-    ok23(((s0 - s) + km * (s0 / s).ln()) / vmax)
+    ok23(((s0 - s) + km * log_ratio23(s0, s)) / vmax)
 }
 
 /// Substrate remaining after a given time under
@@ -1935,7 +1935,20 @@ pub fn competitive_apparent_km23(km: f64, inhibitor: f64, ki: f64) -> Option<f64
     if !positive23(km, 1.0e15) || !nonnegative23(inhibitor, 1.0e15) || !positive23(ki, 1.0e15) {
         return None;
     }
-    ok23(km * (1.0 + inhibitor / ki))
+    // km + km*I/ki: forming I/ki overflowed for tiny ki
+    // even when the apparent Km is finite (proof 14). The
+    // direct product is exact in the normal range; the
+    // log form covers the extremes (including I = 0 with
+    // a subnormal ki, where km/ki * 0 would be NaN).
+    if inhibitor == 0.0 {
+        return ok23(km);
+    }
+    let term = km / ki * inhibitor;
+    if term.is_finite() {
+        ok23(km + term)
+    } else {
+        ok23(km + (km.ln() + inhibitor.ln() - ki.ln()).exp())
+    }
 }
 
 /// Apparent Vmax under pure noncompetitive inhibition,
@@ -2337,8 +2350,11 @@ pub fn logistic_time_to_fraction23(
     {
         return None;
     }
-    let odds0 = (carrying_capacity - initial) / initial;
-    ok23((odds0 * fraction / (1.0 - fraction)).ln() / rate)
+    // Log-odds throughout: the formed odds overflow when
+    // the initial population is subnormal (proof 14).
+    let log_odds0 = log_ratio23(carrying_capacity - initial, initial);
+    let log_odds_target = log_ratio23(fraction, 1.0 - fraction);
+    ok23((log_odds0 + log_odds_target) / rate)
 }
 
 /// Gompertz population `K exp(-b exp(-r t))`.
@@ -2846,7 +2862,13 @@ pub fn selection_sweep_time23(p0: f64, p1: f64, selection_coeff: f64) -> Option<
     }
     // Difference of log-odds, not log of formed odds.
     let logit = |p: f64| p.ln() - (1.0 - p).ln();
-    ok23((logit(p1) - logit(p0)) / selection_coeff)
+    let generations = (logit(p1) - logit(p0)) / selection_coeff;
+    // A negative time means the requested direction is
+    // impossible for the sign of the selection coefficient.
+    if generations < 0.0 {
+        return None;
+    }
+    ok23(generations)
 }
 
 /// Mutation-selection balance frequency for a deleterious

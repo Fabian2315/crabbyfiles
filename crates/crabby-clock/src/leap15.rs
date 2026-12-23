@@ -865,17 +865,21 @@ fn phase_noise_at(points: &[PhaseNoisePoint15], freq_hz: f64) -> f64 {
     if freq_hz <= points[0].offset_hz {
         return points[0].dbc_per_hz;
     }
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if freq_hz <= b.offset_hz {
-            // Log-ratio via ln_1p: log10 differences cancel
-            // for narrow spacing at large offsets.
-            let t = ((freq_hz - a.offset_hz) / a.offset_hz).ln_1p()
-                / ((b.offset_hz - a.offset_hz) / a.offset_hz).ln_1p();
-            return a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz);
-        }
+    // Binary search for the bracketing pair (offsets are
+    // strictly increasing, checked by the caller): the
+    // integrator samples this ~20,000 times over a table
+    // of up to 1,024 points, so a linear scan made the
+    // total work quadratic in the table size.
+    let idx = points.partition_point(|p| p.offset_hz < freq_hz);
+    if idx >= points.len() {
+        return points[points.len() - 1].dbc_per_hz;
     }
-    points[points.len() - 1].dbc_per_hz
+    let (a, b) = (points[idx - 1], points[idx]);
+    // Log-ratio via ln_1p: log10 differences cancel
+    // for narrow spacing at large offsets.
+    let t = ((freq_hz - a.offset_hz) / a.offset_hz).ln_1p()
+        / ((b.offset_hz - a.offset_hz) / a.offset_hz).ln_1p();
+    a.dbc_per_hz + t * (b.dbc_per_hz - a.dbc_per_hz)
 }
 
 /// Integrate phase noise between `from_hz` and `to_hz` and
@@ -908,24 +912,44 @@ pub fn phase_noise_jitter15(
             return None;
         }
     }
-    // Simpson over u = ln f: ∫ g(f) df = ∫ g(e^u) e^u du.
-    // The band width is ln(to/from) via ln_1p: ln(to) -
-    // ln(from) cancels to 0 for a narrow band at a large
-    // offset, reporting zero power and -inf dBc.
-    let segments = 2_000usize;
-    let u0 = from_hz.ln();
-    let u1 = to_hz.ln();
-    let h = ((to_hz - from_hz) / from_hz).ln_1p() / segments as f64;
+    // Simpson over u = ln f: ∫ g(f) df = ∫ g(e^u) e^u du,
+    // split at every table breakpoint inside the band: a
+    // single fixed grid over a wide band steps over a
+    // narrow spike between breakpoints and reports only
+    // the baseline (proof 14). Sub-band widths use ln_1p:
+    // ln(to) - ln(from) cancels to 0 for a narrow band at
+    // a large offset, reporting zero power and -inf dBc.
+    let mut edges: Vec<f64> = vec![from_hz];
+    for p in points {
+        if p.offset_hz > from_hz && p.offset_hz < to_hz {
+            edges.push(p.offset_hz);
+        }
+    }
+    edges.push(to_hz);
     let integrand = |u: f64| {
         let f = u.exp();
         10f64.powf(phase_noise_at(points, f) / 10.0) * f
     };
-    let mut sum = integrand(u0) + integrand(u1);
-    for i in 1..segments {
-        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
-        sum += weight * integrand(u0 + h * i as f64);
+    // Bounded total work: ~2,000 segments shared across
+    // sub-bands, but at least 20 per sub-band so each
+    // breakpoint region is actually sampled — with up to
+    // 1,023 sub-bands (the point cap) that floor, not the
+    // 2,000, is the real bound: ~20,000 segments, each an
+    // O(log points) interpolation.
+    let sub_bands = edges.len() - 1;
+    let segments = (2_000 / sub_bands.max(1)).clamp(20, 2_000) & !1;
+    let mut power = 0.0;
+    for band in edges.windows(2) {
+        let (lo, hi) = (band[0], band[1]);
+        let u0 = lo.ln();
+        let h = ((hi - lo) / lo).ln_1p() / segments as f64;
+        let mut sum = integrand(u0) + integrand(u0 + h * segments as f64);
+        for i in 1..segments {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * integrand(u0 + h * i as f64);
+        }
+        power += sum * h / 3.0;
     }
-    let power = sum * h / 3.0;
     if !power.is_finite() || power <= 0.0 {
         // Zero here is underflow, not silence: refuse
         // rather than report -inf dBc inside Some.
@@ -1428,12 +1452,18 @@ pub fn satellite_look_angles15(
     let north = -lat.sin() * lon.cos() * d[0] - lat.sin() * lon.sin() * d[1] + lat.cos() * d[2];
     let up = lat.cos() * lon.cos() * d[0] + lat.cos() * lon.sin() * d[1] + lat.sin() * d[2];
     let range_km = (d[0].powi(2) + d[1].powi(2) + d[2].powi(2)).sqrt();
+    // Centred difference where both sides propagate;
+    // one-sided at the propagation boundary instead of a
+    // fabricated exact 0.0 for a moving satellite
+    // (proof 14).
     let range_rate_km_s = match (
         unix_secs.checked_add(1).and_then(range_at),
         unix_secs.checked_sub(1).and_then(range_at),
     ) {
         (Some(after), Some(before)) => (after - before) / 2.0,
-        _ => 0.0,
+        (Some(after), None) => after - range_km,
+        (None, Some(before)) => range_km - before,
+        (None, None) => return None,
     };
     Some(LookAngles15 {
         azimuth_deg: norm360_15(east.atan2(north).to_degrees()),
@@ -1485,7 +1515,9 @@ pub struct SatellitePass15 {
 /// `[start_unix, start_unix + window_secs]` by scanning at
 /// `step_secs` (≥ 5 s, window ≤ 7 days) and bisecting the
 /// horizon crossings to the second. A pass already in
-/// progress at the window start is reported from the start.
+/// progress at the window start is reported from the
+/// start, and one still in progress at the window end is
+/// reported clipped to the end.
 pub fn satellite_passes15(
     tle: &Tle15,
     observer: Observer15,
@@ -1568,6 +1600,39 @@ pub fn satellite_passes15(
         }
         prev_elev = elev;
         t = next;
+    }
+    // A pass still in progress at the window end is
+    // reported clipped to the end, symmetric with a pass
+    // already in progress at the start (proof 14: it
+    // previously vanished, falsely reporting no pass).
+    if let Some(aos_t) = aos {
+        if passes.len() < MAX_PASSES {
+            let los_t = end_unix;
+            let (mut a, mut b) = (aos_t as f64, los_t as f64);
+            let gr = (5.0f64.sqrt() - 1.0) / 2.0;
+            let mut c = b - gr * (b - a);
+            let mut d = a + gr * (b - a);
+            for _ in 0..48 {
+                if elevation(c.round() as i64)? < elevation(d.round() as i64)? {
+                    a = c;
+                    c = d;
+                    d = a + gr * (b - a);
+                } else {
+                    b = d;
+                    d = c;
+                    c = b - gr * (b - a);
+                }
+            }
+            let max_at = ((a + b) / 2.0).round() as i64;
+            passes.push(SatellitePass15 {
+                aos_unix: aos_t,
+                los_unix: los_t,
+                max_elevation_deg: elevation(max_at)?,
+                max_elevation_unix: max_at,
+                aos_azimuth_deg: satellite_look_angles15(tle, observer, aos_t)?.azimuth_deg,
+                los_azimuth_deg: satellite_look_angles15(tle, observer, los_t)?.azimuth_deg,
+            });
+        }
     }
     Some(passes)
 }
@@ -2658,33 +2723,43 @@ pub fn parse_verbose_duration15(text: &str) -> Option<i64> {
             if part.is_empty() {
                 continue;
             }
-            let mut words = part.split_whitespace();
-            let number: f64 = words.next()?.parse().ok()?;
-            let unit = words.next()?;
-            if words.next().is_some() || !number.is_finite() || number < 0.0 {
+            // A chunk is a sequence of `<number> <unit>`
+            // pairs, so the formatter's own space-joined
+            // output ("1 hour 30 minutes") parses back
+            // (proof 14); commas and "and" remain accepted
+            // separators between chunks.
+            let words: Vec<&str> = part.split_whitespace().collect();
+            if words.is_empty() || words.len() % 2 != 0 {
                 return None;
             }
-            let unit_ns: i128 = match unit {
-                "millisecond" | "milliseconds" | "ms" => 1_000_000,
-                "second" | "seconds" | "sec" | "secs" | "s" => NS_PER_SEC15,
-                "minute" | "minutes" | "min" | "mins" | "m" => 60 * NS_PER_SEC15,
-                "hour" | "hours" | "hr" | "hrs" | "h" => 3_600 * NS_PER_SEC15,
-                "day" | "days" | "d" => 86_400 * NS_PER_SEC15,
-                "week" | "weeks" | "w" => 604_800 * NS_PER_SEC15,
-                "fortnight" | "fortnights" => 1_209_600 * NS_PER_SEC15,
-                "month" | "months" => 2_629_746 * NS_PER_SEC15,
-                "year" | "years" | "y" => 31_557_600 * NS_PER_SEC15,
-                _ => return None,
-            };
-            let contribution = number * unit_ns as f64;
-            if !contribution.is_finite() || contribution > MAX_DURATION_NS15 as f64 {
-                return None;
+            for pair in words.chunks_exact(2) {
+                let number: f64 = pair[0].parse().ok()?;
+                let unit = pair[1];
+                if !number.is_finite() || number < 0.0 {
+                    return None;
+                }
+                let unit_ns: i128 = match unit {
+                    "millisecond" | "milliseconds" | "ms" => 1_000_000,
+                    "second" | "seconds" | "sec" | "secs" | "s" => NS_PER_SEC15,
+                    "minute" | "minutes" | "min" | "mins" | "m" => 60 * NS_PER_SEC15,
+                    "hour" | "hours" | "hr" | "hrs" | "h" => 3_600 * NS_PER_SEC15,
+                    "day" | "days" | "d" => 86_400 * NS_PER_SEC15,
+                    "week" | "weeks" | "w" => 604_800 * NS_PER_SEC15,
+                    "fortnight" | "fortnights" => 1_209_600 * NS_PER_SEC15,
+                    "month" | "months" => 2_629_746 * NS_PER_SEC15,
+                    "year" | "years" | "y" => 31_557_600 * NS_PER_SEC15,
+                    _ => return None,
+                };
+                let contribution = number * unit_ns as f64;
+                if !contribution.is_finite() || contribution > MAX_DURATION_NS15 as f64 {
+                    return None;
+                }
+                total += contribution.round() as i128;
+                if total > MAX_DURATION_NS15 as i128 {
+                    return None;
+                }
+                any = true;
             }
-            total += contribution.round() as i128;
-            if total > MAX_DURATION_NS15 as i128 {
-                return None;
-            }
-            any = true;
         }
     }
     if !any {

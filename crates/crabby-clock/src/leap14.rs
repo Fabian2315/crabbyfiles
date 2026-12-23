@@ -2116,7 +2116,13 @@ pub fn eclipse_season_centres(seed_unix: i64, count: usize) -> Option<Vec<i64>> 
     let mut out = Vec::with_capacity(count);
     for k in 0..count {
         let offset = (k as f64 * 173.310_038 * 86_400.0).round() as i64;
-        out.push(seed_unix.checked_add(offset)?);
+        let centre = seed_unix.checked_add(offset)?;
+        // Generated centres obey the same bound as the seed,
+        // like eclipse_series_members (proof 14).
+        if !bounded_unix(centre) {
+            return None;
+        }
+        out.push(centre);
     }
     Some(out)
 }
@@ -3178,7 +3184,19 @@ pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<
             // no scaling — their sums cannot overflow.
             let exponent = (max_abs.to_bits() >> 52) & 0x7ff;
             let scale = if exponent == 0 {
-                1.0
+                if max_abs == 0.0 {
+                    1.0
+                } else {
+                    // Subnormal-only inputs: scale by the
+                    // largest power of two not exceeding the
+                    // maximum magnitude (a subnormal with a
+                    // single mantissa bit), so scaled values
+                    // are O(1) and StdDev squares do not
+                    // underflow to a false zero (proof 14).
+                    let mantissa = max_abs.to_bits() & ((1u64 << 52) - 1);
+                    let highest_bit = 63 - mantissa.leading_zeros() as u64;
+                    f64::from_bits(1u64 << highest_bit)
+                }
             } else {
                 f64::from_bits(exponent << 52)
             };
@@ -3372,6 +3390,19 @@ pub fn lttb_downsample(points: &[TsPoint], target: usize) -> Option<Vec<TsPoint>
         return Some(points.to_vec());
     }
     let n = points.len();
+    // Compare triangle areas in normalised coordinates:
+    // x as seconds from the first point, y scaled by the
+    // largest magnitude. Raw bucket averages overflowed to
+    // inf for values near f64::MAX, making every area inf
+    // and losing the spike (proof 14). Area ordering is
+    // invariant under this positive affine transform.
+    let x0 = points[0].unix;
+    let y_scale = points
+        .iter()
+        .map(|p| p.value.abs())
+        .fold(0.0f64, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let norm = |p: &TsPoint| ((p.unix - x0) as f64, p.value / y_scale);
     let bucket_size = (n - 2) as f64 / (target - 2) as f64;
     let mut out = Vec::with_capacity(target);
     out.push(points[0]);
@@ -3382,8 +3413,9 @@ pub fn lttb_downsample(points: &[TsPoint], target: usize) -> Option<Vec<TsPoint>
         let next_end = (((i + 2) as f64 * bucket_size) as usize + 1).min(n);
         let (mut avg_x, mut avg_y) = (0.0f64, 0.0f64);
         for p in &points[next_start..next_end] {
-            avg_x += p.unix as f64;
-            avg_y += p.value;
+            let (x, y) = norm(p);
+            avg_x += x;
+            avg_y += y;
         }
         let next_len = (next_end - next_start).max(1) as f64;
         avg_x /= next_len;
@@ -3392,12 +3424,12 @@ pub fn lttb_downsample(points: &[TsPoint], target: usize) -> Option<Vec<TsPoint>
         // largest triangle with `a` and the next average.
         let cand_start = (i as f64 * bucket_size) as usize + 1;
         let cand_end = (((i + 1) as f64 * bucket_size) as usize + 1).min(n - 1);
-        let (ax, ay) = (points[a].unix as f64, points[a].value);
+        let (ax, ay) = norm(&points[a]);
         let mut best = cand_start;
         let mut best_area = -1.0f64;
         for (j, p) in points.iter().enumerate().take(cand_end).skip(cand_start) {
-            let area =
-                ((ax - avg_x) * (p.value - ay) - (ax - p.unix as f64) * (avg_y - ay)).abs() / 2.0;
+            let (px, py) = norm(p);
+            let area = ((ax - avg_x) * (py - ay) - (ax - px) * (avg_y - ay)).abs() / 2.0;
             if area > best_area {
                 best_area = area;
                 best = j;
