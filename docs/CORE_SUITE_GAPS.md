@@ -347,12 +347,32 @@ nothing here claims real-Windows/Mac proof.
   resource references shown verbatim and preserved unless
   edited, a11y nodes/actions, `properties-customize` scene).
   VM tests only.
+- Closed (2026-12-23, chief lane 1): custom icons decoded
+  and rendered. Core `folder_icon` loads only relative
+  references that stay inside the folder (lexical +
+  canonical containment, so a symlinked icon cannot escape;
+  absolute/UNC/env-var/escaping/resource/theme-name and
+  negative resource ids refuse by name, never read), capped
+  at 4 MiB. ICO/CUR entry nearest the draw size (PNG entries
+  pass through to the render decoder, DIB entries decode in
+  core at 1/4/8/16/24/32 bpp with palette, bitfields, and
+  AND-mask transparency; 32-bpp alpha wins over the mask,
+  legacy zero-alpha uses it), standalone BMP decoded, and
+  PNG/GIF/JPEG/WebP/SVG targets pass through encoded.
+  Explorer list/grid/columns/gallery draw the decoded icon
+  (async worker decode, bounded cache with negative entries,
+  invalidated on listing rescan) and Properties > Customize
+  previews it; unloadable references keep the badge. VM
+  tests only.
 - Still open: `@module,-id` resource strings reported, not
-  resolved; icons classified, not decoded/rendered (badge
-  only); Windows hidden/system attributes + folder
-  read-only bit not set on non-Windows hosts; listing scan
-  caps mean customized children past 8192 examined show
-  real names; no real-Windows/Dolphin proof yet.
+  resolved; PE/DLL/EXE icon resources and KDE theme names
+  not extracted/resolved; absolute-path icons deliberately
+  not read (untrusted-folder rule), so a desktop.ini naming
+  `C:\Icons\x.ico` stays badge-only; Windows hidden/system
+  attributes + folder read-only bit not set on non-Windows
+  hosts; listing scan caps mean customized children past
+  8192 examined show real names; no real-Windows/Dolphin
+  proof yet.
 ## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
 - Closed: the filename portability audit compared siblings
   only under Windows equivalence, so NFC/NFD pairs (one name

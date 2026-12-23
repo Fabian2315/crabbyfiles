@@ -248,6 +248,17 @@ app, the testing still owed before the app can be called done.
       folder showing its localized name in the listing, and
       escaping/UNC/env-var icon references staying
       badge-only (never loaded) for untrusted folders.
+- [ ] Custom-icon rendering proof (2026-12-23, chief lane 1):
+      real Explorer/Dolphin-written folders with relative
+      .ico/.png icons rendering in list/grid/columns/gallery
+      and the Customize preview on real Windows/macOS/Linux
+      (Light/Dark/Glass screenshots), a camera/vendor .ico
+      corpus (multi-size, PNG-entry, palette, legacy mask),
+      and absolute/UNC/env-var/resource references staying
+      badge-only on a real untrusted folder. Offline
+      chief0111 core/app tests cover decode, selection,
+      refusals, symlink escape, and truncation/mutation on
+      Linux only.
 ## Task Manager LaunchDaemons owed (2026-12-22 15:11 EST, chief/1511-lane5b)
 - [ ] Real-Mac proof: LaunchDaemon scan against real
       `/Library/LaunchDaemons` + `/System/Library/LaunchDaemons`

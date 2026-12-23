@@ -251,6 +251,27 @@ version (currently 0.2.0, pre-release; packaging prep on
   stamp-checking not a watcher, no lock file against
   concurrent writers, suite agent bus does not expose the
   verbs yet, VM/unit + headless-render proof only.
+### Files: folder custom icons decoded and rendered (2026-12-23)
+- **desktop.ini / .directory icons now render** (AI-assisted,
+  Roshan-directed; chief lane 1), closing the documented
+  "icons classified, not decoded/rendered (badge only)" gap.
+  New core `folder_icon`: only relative references staying
+  inside the folder are read (lexical + canonical
+  containment; absolute/UNC/env-var/escaping/resource/
+  theme-name and negative resource ids refuse by name),
+  4 MiB cap, ICO/CUR nearest-size entry selection, DIB/BMP
+  decode at 1/4/8/16/24/32 bpp with palette, bitfields, and
+  AND-mask transparency (32-bpp alpha wins, legacy
+  zero-alpha uses the mask), PNG/GIF/JPEG/WebP/SVG
+  passthrough to the render decoder. Explorer
+  list/grid/columns/gallery draw the decoded icon via the
+  thumbnail workers (bounded cache, negative entries,
+  rescan invalidation) and Properties > Customize previews
+  it; unloadable references keep the badge. Honest limits:
+  PE/DLL/EXE icon resources and KDE theme names are not
+  extracted/resolved, absolute-path icons deliberately stay
+  badge-only, VM tests only, no real-Windows/Dolphin proof
+  yet (TESTING_BACKLOG).
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

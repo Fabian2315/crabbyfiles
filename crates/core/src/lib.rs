@@ -13,7 +13,10 @@
 //!   selection summaries
 //! - [`folder_custom`]: folder customization interop (Windows
 //!   `desktop.ini` + KDE `.directory` parse/merge/write, icon
-//!   reference classification without loading, symlink refusal)
+//!   reference classification, symlink refusal)
+//! - [`folder_icon`]: folder custom-icon loading (relative-inside
+//!   trust rule, ICO/CUR entry selection, BMP/DIB decode with AND
+//!   mask, encoded PNG/GIF/JPEG/WebP/SVG passthrough)
 //! - [`checksum`]: checksum manifest create/verify (SHA-256
 //!   default; SHA-512/384 and legacy SHA-1/MD5/SFV CRC-32
 //!   verify), GNU/BSD/SFV/sidecar interop, weak-algorithm
@@ -173,6 +176,7 @@ pub mod entry;
 pub mod file_tools;
 pub mod folder_compare;
 pub mod folder_custom;
+pub mod folder_icon;
 pub mod grouping;
 pub mod index;
 pub mod library;

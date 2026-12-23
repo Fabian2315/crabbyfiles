@@ -3728,6 +3728,27 @@ impl App {
             false,
             true,
         );
+        // Live preview of the current custom icon when it is
+        // loadable (relative inside the folder); leaving-folder
+        // references keep the note below and no image.
+        if let Some(icon) = &custom.icon {
+            if let Some(img) = self.folder_icon_image(&dlg.path, icon) {
+                let box_rect = Rect::new(r.left() + 230.0, top + 232.0, 52.0, 52.0);
+                p.rounded_rect(box_rect, 8.0, t.surface_hover);
+                p.border(box_rect, 8.0, 1.0, t.border);
+                let scale = (44.0 / img.width as f32).min(44.0 / img.height as f32);
+                let dw = img.width as f32 * scale;
+                let dh = img.height as f32 * scale;
+                Self::blit(
+                    p,
+                    &img,
+                    box_rect.center().x - dw / 2.0,
+                    box_rect.center().y - dh / 2.0,
+                    dw,
+                    dh,
+                );
+            }
+        }
         // Honest-state notes, priority order, four lines max.
         let mut notes: Vec<String> = Vec::new();
         notes.push(i18n::tf("prop.cust_real_name", &[("name", &dlg.orig_name)]));
@@ -5118,6 +5139,63 @@ mod tests {
         assert!(custom.is_empty(), "{custom:?}");
         assert_eq!(app.entry_display_name(&entry), "IMG_2026");
         assert!(!app.entry_has_custom_icon(&entry));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief0111_custom_folder_icon_decodes_and_refuses_leaving() {
+        let dir = std::env::temp_dir().join(format!("crabby-icon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("Photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Minimal 1x1 32-bpp ICO (red, opaque) built by hand:
+        // ICONDIR + entry + DIB (40-byte header, XOR pixel, mask).
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&1i32.to_le_bytes());
+        dib.extend_from_slice(&2i32.to_le_bytes()); // XOR+AND height
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[0u8; 24]);
+        dib.extend_from_slice(&0xffff_0000u32.to_le_bytes()); // BGRA red
+        dib.extend_from_slice(&[0u8; 4]); // AND mask row
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 1, 1, 0, 0];
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&dib);
+        std::fs::write(folder.join("family.ico"), &ico).unwrap();
+        std::fs::write(
+            folder.join("desktop.ini"),
+            "[.ShellClassInfo]\nIconResource=family.ico,0\n",
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
+        let entry = Entry::from_path(&folder).unwrap();
+        assert!(app.entry_has_custom_icon(&entry));
+        let icon_ref = app
+            .folder_custom_cache
+            .get(&folder)
+            .and_then(|c| c.icon.clone())
+            .unwrap();
+        let img = crate::decode_folder_icon_image(&folder, &icon_ref).unwrap();
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(img.pixels, vec![0xffff_0000]);
+        // Leaving-folder references never decode.
+        let absolute = crabby_core::folder_custom::parse_desktop_ini(
+            b"[.ShellClassInfo]\nIconResource=C:\\Icons\\family.ico,0\n",
+        )
+        .icon
+        .unwrap();
+        assert!(crate::decode_folder_icon_image(&folder, &absolute).is_none());
+        // A listing rescan invalidates decoded icons for its
+        // children, so an edited icon file is re-read.
+        app.folder_icon_cache
+            .borrow_mut()
+            .insert(folder.clone(), Some(img));
+        app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
+        assert!(!app.folder_icon_cache.borrow().contains_key(&folder));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

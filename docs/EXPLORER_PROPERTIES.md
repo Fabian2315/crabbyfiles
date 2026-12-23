@@ -134,8 +134,14 @@ for operations, sort, search, and rename.
   header/footer are refused rather than rewritten.
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
-- Folder customization: resource strings unresolved, icons
-  badge-only (classified, never decoded/rendered), Windows
+- Folder customization: resource strings unresolved; custom
+  icons are decoded and rendered in list/grid/columns/gallery
+  and previewed on the Customize tab, but only for relative
+  references staying inside the folder (core `folder_icon`:
+  ICO/CUR nearest-size entry, DIB/BMP decode with AND mask,
+  PNG/GIF/JPEG/WebP/SVG passthrough; absolute/UNC/env-var/
+  escaping/resource/theme-name references and PE/DLL icon
+  resources refuse by name and keep the badge). Windows
   hidden/system attributes + folder read-only bit not set on
   non-Windows hosts, listing scan capped (512 reads / 8192
   examined children); real-Windows Explorer / Dolphin proof
