@@ -650,17 +650,31 @@ mod tests {
             crate::metadata::extract_xmp(&data).is_none(),
             "payload crossing IFD extracted as XMP"
         );
-        // Guard: payload wholly after IFD + next pointer.
+        // Guard: payload wholly after IFD + next pointer,
+        // with image geometry/strip entries present.
         let mut good = vec![0u8; 200];
         good[0..4].copy_from_slice(b"II*\0");
         good[4..8].copy_from_slice(&8u32.to_le_bytes());
-        good[8..10].copy_from_slice(&1u16.to_le_bytes());
-        good[10..12].copy_from_slice(&700u16.to_le_bytes());
-        good[12..14].copy_from_slice(&1u16.to_le_bytes());
         let packet = b"<x:xmpmeta></x:xmpmeta>";
-        good[14..18].copy_from_slice(&(packet.len() as u32).to_le_bytes());
-        good[18..22].copy_from_slice(&26u32.to_le_bytes());
-        good[26..26 + packet.len()].copy_from_slice(packet);
+        let packet_at = 8 + 2 + 5 * 12 + 4;
+        good[8..10].copy_from_slice(&5u16.to_le_bytes());
+        for (i, (tag, ty, n, v)) in [
+            (256u16, 4u16, 1u32, 1u32),
+            (257, 4, 1, 1),
+            (273, 4, 1, packet_at as u32),
+            (279, 4, 1, 1),
+            (700, 1, packet.len() as u32, packet_at as u32),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = 10 + i * 12;
+            good[at..at + 2].copy_from_slice(&tag.to_le_bytes());
+            good[at + 2..at + 4].copy_from_slice(&ty.to_le_bytes());
+            good[at + 4..at + 8].copy_from_slice(&n.to_le_bytes());
+            good[at + 8..at + 12].copy_from_slice(&v.to_le_bytes());
+        }
+        good[packet_at..packet_at + packet.len()].copy_from_slice(packet);
         assert!(crate::metadata::extract_xmp(&good).is_some(), "guard");
     }
 

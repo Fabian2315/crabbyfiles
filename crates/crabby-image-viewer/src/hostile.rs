@@ -650,27 +650,115 @@ pub fn audit_svg(data: &[u8]) -> AuditReport {
             "@import is an external stylesheet reference",
         );
     }
-    // Canvas pixel claim, like every raster audit: the
-    // root width/height are the declared geometry.
-    if let Some(at) = text.find("<svg") {
-        let tag_end = text[at..].find('>').map(|k| at + k).unwrap_or(text.len());
-        let tag = &text[at..tag_end];
-        let dim = |attr: &str| -> Option<u64> {
-            let pos = tag.find(attr)?;
-            let after = tag[pos + attr.len()..].trim_start().strip_prefix('=')?;
-            let value = after.trim_start().trim_start_matches(['"', '\'']);
-            let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse().ok()
-        };
-        if let (Some(w), Some(h)) = (dim("width"), dim("height")) {
-            if w.checked_mul(h).is_none_or(|n| n > AUDIT_MAX_PIXELS) {
-                report.error(
-                    "pixel-claim-over-cap",
-                    format!(
-                        "SVG canvas claims {w}x{h}, over the {AUDIT_MAX_PIXELS}-pixel audit cap"
-                    ),
-                );
+    // Canvas pixel claim, like every raster audit: every
+    // svg element's width/height (root or nested, any
+    // namespace prefix) is declared geometry. The old
+    // first-"<svg" search was decoyed by a comment and
+    // missed prefixed/nested roots and exponent lengths.
+    {
+        // Comments are not elements.
+        let mut scrubbed = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        loop {
+            match rest.find("<!--") {
+                Some(at) => {
+                    scrubbed.push_str(&rest[..at]);
+                    match rest[at + 4..].find("-->") {
+                        Some(end) => rest = &rest[at + 4 + end + 3..],
+                        None => break,
+                    }
+                }
+                None => {
+                    scrubbed.push_str(rest);
+                    break;
+                }
             }
+        }
+        let dim = |tag: &str, attr: &str| -> Option<f64> {
+            // Attribute name at a word boundary.
+            let mut search = tag;
+            loop {
+                let pos = search.find(attr)?;
+                let before_ok = pos == 0
+                    || !search.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && search.as_bytes()[pos - 1] != b'-';
+                let after = &search[pos + attr.len()..];
+                if before_ok {
+                    if let Some(after) = after.trim_start().strip_prefix('=') {
+                        let value = after.trim_start().trim_start_matches(['"', '\'']);
+                        let num: String = value
+                            .chars()
+                            .take_while(|c| {
+                                c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-')
+                            })
+                            .collect();
+                        let unit = &value[num.len()..];
+                        if unit.starts_with('%') {
+                            return None; // relative: no claim
+                        }
+                        let factor = if unit.starts_with("in") {
+                            96.0
+                        } else if unit.starts_with("cm") {
+                            37.8
+                        } else if unit.starts_with("mm") {
+                            3.78
+                        } else if unit.starts_with("pt") {
+                            96.0 / 72.0
+                        } else if unit.starts_with("pc") {
+                            16.0
+                        } else if unit.starts_with("em") {
+                            16.0
+                        } else {
+                            1.0
+                        };
+                        return num.parse::<f64>().ok().map(|v| v * factor);
+                    }
+                }
+                search = &search[pos + attr.len()..];
+            }
+        };
+        let bytes = scrubbed.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                i = j;
+                continue;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b':' | b'-' | b'_'))
+            {
+                j += 1;
+            }
+            let name = &scrubbed[name_start..j];
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if local == "svg" {
+                let tag_end = scrubbed[j..]
+                    .find('>')
+                    .map(|k| j + k)
+                    .unwrap_or(scrubbed.len());
+                let tag = &scrubbed[j..tag_end];
+                let (w, h) = (dim(tag, "width"), dim(tag, "height"));
+                let claim = match (w, h) {
+                    (Some(w), Some(h)) => Some(w * h),
+                    (Some(w), None) | (None, Some(w)) => Some(w),
+                    _ => None,
+                };
+                if claim.is_some_and(|n| !n.is_finite() || n > AUDIT_MAX_PIXELS as f64) {
+                    report.error(
+                        "pixel-claim-over-cap",
+                        format!(
+                            "SVG canvas claims {w:?}x{h:?}, over the {AUDIT_MAX_PIXELS}-pixel audit cap"
+                        ),
+                    );
+                }
+            }
+            i = j.max(i + 1);
         }
     }
     if text.contains("<!doctype") && (text.contains("system") || text.contains("public")) {
@@ -5955,6 +6043,19 @@ pub fn audit_ico(data: &[u8]) -> AuditReport {
                     format!("entry {i} PNG: {}", sub.summary()),
                 );
             }
+            // Directory geometry must describe the PNG:
+            // the decoder only opens the largest entry,
+            // so a mismatched smaller entry audited clean.
+            if body.len() >= 24 && &body[12..16] == b"IHDR" {
+                let pw = be_u32(body, 16).unwrap_or(0);
+                let ph = be_u32(body, 20).unwrap_or(0);
+                if pw != w || ph != h {
+                    report.error(
+                        "ico-png-directory-mismatch",
+                        format!("entry {i}: PNG {pw}x{ph} vs directory {w}x{h}"),
+                    );
+                }
+            }
             continue;
         }
         if body.len() < 40 {
@@ -5975,6 +6076,35 @@ pub fn audit_ico(data: &[u8]) -> AuditReport {
         }
         if !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
             report.error("ico-bad-bpp", format!("entry {i} bit depth {bpp}"));
+        } else if dib_w == w as i32 && dib_h2 == (h as i32) * 2 {
+            // Exact DIB length for every entry, not just
+            // the decoded one: trailing/truncated pixel
+            // data in a smaller entry audited clean.
+            let header_size = le_u32(body, 0).unwrap_or(0) as usize;
+            let colors_used = le_u32(body, 32).unwrap_or(0) as usize;
+            let palette_len = if bpp <= 8 {
+                if colors_used == 0 {
+                    1usize << bpp
+                } else {
+                    colors_used
+                }
+            } else {
+                colors_used
+            };
+            let xor_row = ((w as usize * bpp as usize + 31) / 32) * 4;
+            let and_row = ((w as usize + 31) / 32) * 4;
+            let want = header_size
+                .saturating_add(palette_len.saturating_mul(4))
+                .saturating_add((xor_row + and_row).saturating_mul(h as usize));
+            if !matches!(header_size, 40 | 52 | 56 | 108 | 124) || body.len() != want {
+                report.error(
+                    "ico-dib-length-mismatch",
+                    format!(
+                        "entry {i}: DIB is {} bytes, geometry needs {want}",
+                        body.len()
+                    ),
+                );
+            }
         }
         // Directory depth (ICO only; CUR stores hotspot-Y)
         // and palette-index range, as the decoder checks:

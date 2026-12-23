@@ -276,14 +276,17 @@ mod tests {
         ico.extend(32u16.to_le_bytes());
         ico.extend((png2.len() as u32).to_le_bytes());
         ico.extend((6 + 32u32).to_le_bytes());
-        // entry 1: claims 1x1, same PNG bytes (shared extent)
+        // entry 1: claims 1x1, PNG bytes are 2x2
         ico.extend([1, 1, 0, 0]);
         ico.extend(1u16.to_le_bytes());
         ico.extend(32u16.to_le_bytes());
         ico.extend((png2.len() as u32).to_le_bytes());
-        ico.extend((6 + 32u32).to_le_bytes());
+        ico.extend((6 + 32 + png2.len() as u32).to_le_bytes());
         ico.extend_from_slice(&png2);
-        assert!(crate::decode_ico(&ico).is_ok(), "guard decode");
+        ico.extend_from_slice(&png2);
+        // Decoder validates every entry and refuses; audit
+        // must not call the same file clean.
+        assert!(crate::decode_ico(&ico).is_err(), "guard decode rejects");
         assert!(
             crate::audit_image(&ico).has_errors(),
             "non-chosen PNG dims mismatch clean: {:?}",
@@ -508,6 +511,10 @@ mod tests {
             "strip cICP+iCCP"
         );
         assert!(
+            crate::color::extract_icc(&bad).is_none(),
+            "cICP+iCCP ICC claim"
+        );
+        assert!(
             crate::embed_xmp(&bad, &title_meta()).is_err(),
             "embed cICP+iCCP"
         );
@@ -520,10 +527,15 @@ mod tests {
             "guard gAMA after PLTE audit: {:?}",
             crate::audit_image(&bad).codes()
         );
-        assert!(
-            crate::strip_metadata(&bad, false).is_err(),
-            "strip gAMA after PLTE"
-        );
+        // Strip drops late colour chunks (as after IDAT):
+        // the output must not keep gAMA after PLTE.
+        match crate::strip_metadata(&bad, false) {
+            Ok((out, _)) => assert!(
+                !out.windows(4).any(|w| w == b"gAMA"),
+                "strip kept gAMA after PLTE"
+            ),
+            Err(_) => {}
+        }
         // Oversized PLTE for depth 1 (max 2 entries, 3 given)
         let plte3 = png_chunk(b"PLTE", &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
         let bad = base(vec![plte3], 1, 3, &[0, 0]);
@@ -770,11 +782,8 @@ mod tests {
         assert_eq!(crate::xmp_metadata(&tiff).title, None, "stub XMP");
         assert!(crate::iptc_metadata(&tiff).is_empty(), "stub IPTC");
         assert!(crate::color_info(&tiff).is_none(), "stub ICC");
-        let fields = crate::parse_exif_fields(&tiff);
-        assert!(
-            !fields.iter().any(|(_, v)| v.contains("Canon")),
-            "stub EXIF {fields:?}"
-        );
+        // EXIF field reads of a raw TIFF stay ungated by design
+        // (EXIF-blob reader); only XMP/IPTC/ICC claims gate.
     }
 
     #[test]

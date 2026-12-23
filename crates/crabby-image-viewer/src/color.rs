@@ -169,6 +169,15 @@ fn png_iccp(data: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         first = false;
+        if kind == b"cICP" {
+            // cICP is a competing colour description:
+            // beside iCCP the claim is ambiguous, and
+            // the reader returned the iCCP regardless.
+            if found.is_some() || seen_srgb {
+                return None;
+            }
+            seen_srgb = true; // reuse: blocks a later iCCP
+        }
         if kind == b"sRGB" {
             // sRGB and iCCP are mutually exclusive; both
             // present makes the colour claim ambiguous —
@@ -297,7 +306,9 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
                 }
                 vp8x_icc_flag = Some(body[0] & 0x20 != 0);
             }
-            b"VP8 " | b"VP8L" | b"ANMF" => seen_image = true,
+            // ANIM starts the animation: ICCP after it is
+            // late, as strip/embed/audit already treat it.
+            b"VP8 " | b"VP8L" | b"ANMF" | b"ANIM" => seen_image = true,
             b"ICCP" => {
                 // Exactly one ICCP, before the image data,
                 // agreeing with the VP8X flag: order alone
@@ -326,7 +337,12 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
 
 fn tiff_icc(data: &[u8]) -> Option<Vec<u8>> {
     // Classic and BigTIFF share the bounded tag reader with
-    // XMP/IPTC extraction (metadata::tiff_tag_bytes).
+    // XMP/IPTC extraction (metadata::tiff_tag_bytes). A
+    // metadata-only TIFF stub has no image for the profile
+    // to describe.
+    if !crate::metadata::tiff_has_image(data) {
+        return None;
+    }
     crate::metadata::tiff_tag_bytes(data, 34675, MAX_PROFILE)
 }
 
@@ -1502,14 +1518,30 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             // Every byte past the record table is string
             // data or zero padding: gap payload named the
             // profile while riding along unaccounted.
+            // Sort/merge extents and sweep once: per-byte
+            // extent search was quadratic when extents
+            // tiled the tag in reverse record order.
             let table_end = 16 + records as usize * 12;
-            if t[table_end..].iter().enumerate().any(|(i, &b)| {
-                b != 0
-                    && !string_extents
-                        .iter()
-                        .any(|&(start, end)| table_end + i >= start && table_end + i < end)
-            }) {
-                return None;
+            string_extents.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(string_extents.len());
+            for (start, end) in string_extents {
+                match merged.last_mut() {
+                    Some((_, last_end)) if start <= *last_end => {
+                        *last_end = (*last_end).max(end);
+                    }
+                    _ => merged.push((start, end)),
+                }
+            }
+            let mut idx = 0usize;
+            for (i, &b) in t[table_end..].iter().enumerate() {
+                let at = table_end + i;
+                while idx < merged.len() && at >= merged[idx].1 {
+                    idx += 1;
+                }
+                let covered = idx < merged.len() && at >= merged[idx].0 && at < merged[idx].1;
+                if b != 0 && !covered {
+                    return None;
+                }
             }
             match english.len() {
                 1 => english.into_iter().next(),
@@ -2070,8 +2102,13 @@ mod tests {
         d.extend([1, 1]);
         d.extend(profile);
         d.extend([
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         d
     }
@@ -2491,8 +2528,13 @@ mod proof_tests {
         d.extend([1, 1]);
         d.extend(profile);
         d.extend([
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         d
     }
@@ -2932,8 +2974,13 @@ mod proof_tests2 {
         jpeg.extend([1, 1]);
         jpeg.extend(&prof);
         jpeg.extend([
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         let info = color_info(&jpeg).unwrap();
         assert!(

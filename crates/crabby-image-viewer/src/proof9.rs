@@ -183,7 +183,13 @@ mod tests {
     }
 
     fn plain_profile() -> Vec<u8> {
-        icc_profile(b"RGB ", vec![(b"desc", desc_tag(b"Plain\0"))])
+        icc_profile(
+            b"RGB ",
+            vec![
+                (b"desc", desc_tag(b"Plain\0")),
+                (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
+            ],
+        )
     }
 
     // ------------------------------------------------------ iCCP / JPEG ICC strip
@@ -451,7 +457,24 @@ mod tests {
         // the file as truncated and the XMP/IPTC/ICC
         // walkers void it entirely.
         let tiff = exif_tiff_make(26);
-        let mut tail = jpeg_seg(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        let mut tail = jpeg_seg(0xDB, &{
+            let mut b = vec![0u8];
+            b.extend([16u8; 64]);
+            b
+        });
+        tail.extend(jpeg_seg(0xC4, &{
+            let mut b = vec![0u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        tail.extend(jpeg_seg(0xC4, &{
+            let mut b = vec![0x10u8, 1];
+            b.extend([0u8; 15]);
+            b.push(0);
+            b
+        }));
+        tail.extend(jpeg_seg(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
         tail.extend(jpeg_seg(0xDA, &[1, 1, 0, 0, 63, 0]));
         tail.extend_from_slice(&[0x11, 0x22, 0x33]);
         let fields = crate::parse_exif_fields(&exif_jpeg(&tiff, &tail));
@@ -514,7 +537,10 @@ mod tests {
         assert!(!report.removed.is_empty(), "late iCCP removal unreported");
 
         let mut chunks = vp8x(0x20);
-        chunks.extend(webp_chunk(b"VP8 ", &[0u8; 10]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk(b"ICCP", &profile));
         let (out, report) = crate::strip_metadata(&webp(chunks), false).unwrap();
         assert!(!contains(&out, b"ICCP"), "late ICCP kept by strip");
@@ -551,7 +577,10 @@ mod tests {
         let mut chunks = vp8x(0x20);
         chunks.extend(webp_chunk(b"ICCP", &profile));
         chunks.extend(webp_chunk(b"ICCP", &profile));
-        chunks.extend(webp_chunk(b"VP8 ", &[0u8; 10]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         assert!(
             crate::embed_xmp(&webp(chunks), &meta).is_err(),
             "embed accepted duplicate ICCP"
@@ -566,7 +595,10 @@ mod tests {
         // from the VP8L bitstream header, so output
         // declared no alpha for an alpha image.
         let mut chunks = vp8x(0);
-        chunks.extend(webp_chunk(b"VP8 ", &[0u8; 10]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk(b"VP8L", &[0x2F, 0, 0, 0, 0]));
         assert!(
             crate::strip_metadata(&webp(chunks.clone()), false).is_err(),

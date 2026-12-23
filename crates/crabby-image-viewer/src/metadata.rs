@@ -145,25 +145,127 @@ impl XmpMetadata {
 /// (raw TIFF/XMP/IIM) are not gated here.
 pub(crate) fn container_has_image(data: &[u8]) -> bool {
     if data.starts_with(&[0xFF, 0xD8]) {
-        let (mut sof, mut sos, mut scan_before_frame) = (false, false, false);
-        let ok = walk_jpeg_segments_pub(data, &mut |marker, _| {
-            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-                sof = true;
-            }
-            if marker == 0xDA {
-                // A scan before any frame is not an image
-                // a decoder can open, however complete the
-                // segment walk looks afterwards.
-                if !sof {
-                    scan_before_frame = true;
+        // Marker presence is not an image: a frame whose
+        // quant/Huffman tables were never defined, a
+        // baseline frame at 12-bit precision, a
+        // differential frame, or a geometry over the
+        // pixel cap reported XMP/EXIF/IPTC/ICC while
+        // strip/embed and audit refused the same file.
+        let (mut sof, mut sos, mut bad) = (false, false, false);
+        let mut sof_marker = 0u8;
+        let mut sof_quant: Vec<u8> = Vec::new();
+        let mut dqt: Vec<u8> = Vec::new();
+        let mut dht: Vec<u8> = Vec::new();
+        let mut dac: Vec<u8> = Vec::new();
+        let ok = walk_jpeg_segments_pub(data, &mut |marker, seg| {
+            match marker {
+                0xC8 | 0xDE => bad = true, // JPG / DHP reserved
+                0xDB => {
+                    let mut at = 0usize;
+                    while at < seg.len() {
+                        let (precision, id) = (seg[at] >> 4, seg[at] & 0x0F);
+                        let table = if precision == 0 { 64 } else { 128 };
+                        if precision > 1 || id > 3 || at + 1 + table > seg.len() {
+                            bad = true;
+                            break;
+                        }
+                        if !dqt.contains(&id) {
+                            dqt.push(id);
+                        }
+                        at += 1 + table;
+                    }
                 }
-                sos = true;
+                0xC4 => {
+                    let mut at = 0usize;
+                    while at < seg.len() {
+                        if at + 17 > seg.len() {
+                            bad = true;
+                            break;
+                        }
+                        let symbols: usize = seg[at + 1..at + 17].iter().map(|&c| c as usize).sum();
+                        if at + 17 + symbols > seg.len() {
+                            bad = true;
+                            break;
+                        }
+                        if !dht.contains(&seg[at]) {
+                            dht.push(seg[at]);
+                        }
+                        at += 17 + symbols;
+                    }
+                }
+                0xCC => {
+                    for pair in seg.chunks_exact(2) {
+                        if !dac.contains(&pair[0]) {
+                            dac.push(pair[0]);
+                        }
+                    }
+                }
+                0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                    if sof || seg.len() < 6 || seg[5] == 0 || seg.len() != 6 + 3 * seg[5] as usize {
+                        bad = true;
+                    }
+                    sof = true;
+                    sof_marker = marker;
+                    let precision_ok = match marker {
+                        0xC0 => seg.first() == Some(&8),
+                        0xC1 | 0xC2 | 0xC9 | 0xCA => matches!(seg.first(), Some(8 | 12)),
+                        0xC3 | 0xCB => seg.first().is_some_and(|p| (2..=16).contains(p)),
+                        _ => false, // differential: no DHP process
+                    };
+                    if !precision_ok {
+                        bad = true;
+                    }
+                    if seg.len() >= 6 {
+                        let h = u16::from_be_bytes([seg[1], seg[2]]) as u64;
+                        let w = u16::from_be_bytes([seg[3], seg[4]]) as u64;
+                        // Height 0 is DNL-pending; width and
+                        // the pixel cap still bind.
+                        if w == 0
+                            || w.checked_mul(h.max(1))
+                                .is_none_or(|n| n > crate::hostile::AUDIT_MAX_PIXELS)
+                        {
+                            bad = true;
+                        }
+                        sof_quant = (0..seg[5] as usize)
+                            .filter_map(|c| seg.get(8 + 3 * c).copied())
+                            .collect();
+                    }
+                }
+                0xDA => {
+                    if !sof {
+                        bad = true; // scan before frame
+                    }
+                    sos = true;
+                    if sof_quant.iter().any(|q| !dqt.contains(q)) {
+                        bad = true;
+                    }
+                    let arithmetic = matches!(sof_marker, 0xC9 | 0xCA | 0xCB);
+                    if seg.is_empty() || seg.len() != 4 + 2 * seg[0] as usize {
+                        bad = true;
+                    } else {
+                        for c in 0..seg[0] as usize {
+                            let selectors = seg[2 + 2 * c];
+                            let (dc, ac) = (selectors >> 4, selectors & 0x0F);
+                            let defined = if arithmetic {
+                                dac.contains(&dc) && dac.contains(&(0x10 | ac))
+                            } else {
+                                dht.contains(&dc) && dht.contains(&(0x10 | ac))
+                            };
+                            if !defined {
+                                bad = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         });
-        ok && sof && sos && !scan_before_frame
+        ok && sof && sos && !bad
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         let mut pos = 8usize;
         let (mut ihdr, mut idat, mut iend) = (false, false, false);
+        let mut ihdr_facts = (0u32, 0u32, 8u8, 2u8, 0u8);
+        let mut idat_stream: Vec<u8> = Vec::new();
         while pos + 8 <= data.len() {
             let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let kind = &data[pos + 4..pos + 8];
@@ -186,13 +288,27 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                 }
                 let w = u32::from_be_bytes(data[pos + 8..pos + 12].try_into().unwrap());
                 let h = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().unwrap());
-                if w == 0 || h == 0 {
+                // Legal depth/color combination and the
+                // pixel cap bind the claim too: depth-1
+                // RGB and a 100000x100000 canvas reported
+                // XMP for images no decoder opens.
+                if w == 0
+                    || h == 0
+                    || (w as u64)
+                        .checked_mul(h as u64)
+                        .is_none_or(|n| n > crate::hostile::AUDIT_MAX_PIXELS)
+                    || png_raw_size(w, h, data[pos + 16], data[pos + 17], data[pos + 20]).is_none()
+                    || data[pos + 18] != 0
+                    || data[pos + 19] != 0
+                {
                     return false;
                 }
+                ihdr_facts = (w, h, data[pos + 16], data[pos + 17], data[pos + 20]);
                 ihdr = true;
             }
             if kind == b"IDAT" && len > 0 {
                 idat = true;
+                idat_stream.extend_from_slice(&data[pos + 8..pos + 8 + len]);
             }
             if kind == b"IEND" {
                 // Exact end: bytes after IEND are appended
@@ -202,7 +318,21 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             }
             pos = end;
         }
-        ihdr && idat && iend
+        if !(ihdr && idat && iend) {
+            return false;
+        }
+        // The IDAT stream must inflate to exactly the
+        // IHDR geometry: junk IDAT bytes reported XMP
+        // for a non-image (strip/embed refuse it).
+        let (w, h, depth, color_type, interlace) = ihdr_facts;
+        let Some(raw_len) = png_raw_size(w, h, depth, color_type, interlace) else {
+            return false;
+        };
+        if raw_len <= 64 * 1024 * 1024 {
+            inflate_zlib_exact(&idat_stream, raw_len + 1).is_some_and(|raw| raw.len() == raw_len)
+        } else {
+            zlib_exact_len(&idat_stream) == Some(idat_stream.len())
+        }
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         let Some(end) = webp_exact_end(data) else {
             return false;
@@ -217,8 +347,20 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
             // Chunk presence is not an image: an empty
             // VP8 or a header-only ANMF reported XMP/
             // EXIF/ICC for a stub strip/embed refuse.
+            if &kind == b"VP8X" && body.len() == 10 {
+                let w = (body[4] as u64 | (body[5] as u64) << 8 | (body[6] as u64) << 16) + 1;
+                let h = (body[7] as u64 | (body[8] as u64) << 8 | (body[9] as u64) << 16) + 1;
+                if w.checked_mul(h)
+                    .is_none_or(|n| n > crate::hostile::AUDIT_MAX_PIXELS)
+                {
+                    return false;
+                }
+            }
             if matches!(&kind, b"VP8 " | b"VP8L")
-                && crate::hostile::webp_image_dims(&kind, body).is_some()
+                && crate::hostile::webp_image_dims(&kind, body).is_some_and(|(w, h)| {
+                    w.checked_mul(h)
+                        .is_some_and(|n| n <= crate::hostile::AUDIT_MAX_PIXELS)
+                })
             {
                 return true;
             }
@@ -231,7 +373,12 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
                         break;
                     };
                     if matches!(&sub_kind, b"VP8 " | b"VP8L")
-                        && crate::hostile::webp_image_dims(&sub_kind, sub_body).is_some()
+                        && crate::hostile::webp_image_dims(&sub_kind, sub_body).is_some_and(
+                            |(w, h)| {
+                                w.checked_mul(h)
+                                    .is_some_and(|n| n <= crate::hostile::AUDIT_MAX_PIXELS)
+                            },
+                        )
                     {
                         return true;
                     }
@@ -286,6 +433,107 @@ pub(crate) fn container_has_image(data: &[u8]) -> bool {
     }
 }
 
+/// A TIFF file (not an EXIF blob inside another
+/// container) claims XMP/IPTC/ICC only when IFD0 carries
+/// an actual image: nonzero geometry plus strip or tile
+/// data tags. A metadata-only TIFF stub reported title,
+/// headline and profile for a non-image, unlike every
+/// other gated container. EXIF field/orientation reads
+/// of a raw TIFF stay ungated (that is the EXIF-blob
+/// reader's job).
+pub(crate) fn tiff_has_image(data: &[u8]) -> bool {
+    if !is_tiff_container(data) {
+        return false;
+    }
+    let le = data.starts_with(b"II");
+    let u16v = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = data.get(at..at + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let u32v = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let u64v = |at: usize| -> Option<u64> {
+        let b: [u8; 8] = data.get(at..at + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        })
+    };
+    let (ifd, big) = match u16v(2) {
+        Some(42) => (u32v(4).unwrap_or(0) as usize, false),
+        Some(43) => (
+            usize::try_from(u64v(8).unwrap_or(0)).unwrap_or(usize::MAX),
+            true,
+        ),
+        _ => return false,
+    };
+    let (count, entry_size, header) = if big {
+        (
+            usize::try_from(u64v(ifd).unwrap_or(0)).unwrap_or(usize::MAX),
+            20usize,
+            8usize,
+        )
+    } else {
+        (u16v(ifd).unwrap_or(0) as usize, 12usize, 2usize)
+    };
+    if count > 512 {
+        return false;
+    }
+    let (mut w, mut h) = (0u64, 0u64);
+    let (mut strips, mut strip_bytes, mut tiles, mut tile_bytes) = (false, false, false, false);
+    for i in 0..count {
+        let at = ifd + header + i * entry_size;
+        let (Some(tag), Some(typ)) = (u16v(at), u16v(at + 2)) else {
+            return false;
+        };
+        let n = if big {
+            u64v(at + 4).unwrap_or(0)
+        } else {
+            u32v(at + 4).unwrap_or(0) as u64
+        };
+        if n == 0 {
+            continue;
+        }
+        // Inline scalar value (SHORT/LONG, count 1).
+        let scalar = if n == 1 && typ == 3 {
+            u16v(at + if big { 12 } else { 8 }).unwrap_or(0) as u64
+        } else if n == 1 && typ == 4 {
+            u32v(at + if big { 12 } else { 8 }).unwrap_or(0) as u64
+        } else {
+            0 // array form: no inline scalar to trust
+        };
+        match tag {
+            256 => w = scalar,
+            257 => h = scalar,
+            // Strip/tile offsets must point inside the
+            // file; byte counts must be nonzero. Array
+            // forms carry their values out of line, so
+            // presence is all that can be claimed here.
+            273 => strips = n > 1 || (scalar > 0 && (scalar as usize) < data.len()),
+            279 => strip_bytes = n > 1 || scalar > 0,
+            324 => tiles = n > 1 || (scalar > 0 && (scalar as usize) < data.len()),
+            325 => tile_bytes = n > 1 || scalar > 0,
+            _ => {}
+        }
+    }
+    w > 0
+        && h > 0
+        && w.checked_mul(h)
+            .is_some_and(|n| n <= crate::hostile::AUDIT_MAX_PIXELS)
+        && ((strips && strip_bytes) || (tiles && tile_bytes))
+}
+
 pub fn extract_xmp(data: &[u8]) -> Option<String> {
     if !container_has_image(data) {
         return None;
@@ -297,6 +545,9 @@ pub fn extract_xmp(data: &[u8]) -> Option<String> {
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         webp_xmp(data)?.into()
     } else if is_tiff_container(data) {
+        if !tiff_has_image(data) {
+            return None;
+        }
         tiff_tag_bytes(data, 700, MAX_XMP_BYTES)?.into()
     } else if data.starts_with(b"<?xpacket") || data.starts_with(b"<x:xmpmeta") {
         data.into()
@@ -927,7 +1178,11 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     let xml = &xml;
     // A rebound prefix is not Dublin Core / XMP: markup in
     // xmlns:dc="urn:evil" fabricated a title.
-    let dc_ok = namespace_ok(xml, "dc", "http://purl.org/dc/elements/1.1/");
+    // rdf:Alt/Seq/li structure is part of every dc field:
+    // a rebound rdf prefix fabricated titles/keywords
+    // from non-RDF markup.
+    let dc_ok = namespace_ok(xml, "dc", "http://purl.org/dc/elements/1.1/")
+        && namespace_ok(xml, "rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#");
     let xmp_ok = namespace_ok(xml, "xmp", "http://ns.adobe.com/xap/1.0/");
     let dc = |tag: &str| if dc_ok { field_value(xml, tag) } else { None };
     XmpMetadata {
@@ -1273,8 +1528,18 @@ fn creator_value(xml: &str) -> Option<String> {
                 return None;
             }
             let mut names: Vec<String> = Vec::new();
+            let mut seen_names = std::collections::HashSet::new();
+            let mut joined_len = 0usize;
             for (_, text) in entries {
-                if !names.contains(&text) {
+                if seen_names.insert(text.clone()) {
+                    joined_len += text.len() + 2;
+                    // Joined creator bounded like the IPTC
+                    // byline: 1024 names joined uncapped
+                    // (~525 K chars) rode into reports and
+                    // search while embed refused it.
+                    if joined_len > MAX_FIELD_CHARS + 2 {
+                        return None;
+                    }
                     names.push(text);
                 }
             }
@@ -1349,11 +1614,12 @@ fn field_value(xml: &str, tag: &str) -> Option<String> {
         } else {
             unique_value(defaults)
         };
-        if let Some(value) = value {
-            values.push(value);
-        }
+        // An empty occurrence is a stated value that
+        // disagrees with a valued sibling, not an absent
+        // field (empty-duplicate evasion).
+        values.push(value.unwrap_or_default());
     }
-    unique_value(values)
+    unique_value(values).filter(|v| !v.is_empty())
 }
 
 /// Make the packet safe for the substring readers below:
@@ -1695,14 +1961,13 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(Option<&'a str>, &
 /// markup stripped.
 fn element_texts(xml: &str, tag: &str) -> Vec<String> {
     let inners = element_inners(xml, tag);
+    // Empty/malformed occurrences are sentinel values:
+    // filtering them let an empty duplicate hide beside
+    // a valued one.
     let mut out: Vec<String> = inners
         .iter()
-        .filter_map(|inner| inner.and_then(clean_markup))
+        .map(|inner| inner.and_then(clean_markup).unwrap_or_default())
         .collect();
-    if inners.iter().any(|inner| inner.is_none()) {
-        // Nested/malformed occurrence: sentinel conflict.
-        out.push(String::new());
-    }
     if inners.len() > 128 {
         // Past the occurrence cap a disagreeing duplicate
         // hides (129 agreeing ratings + a 130th): sentinel
@@ -1910,9 +2175,9 @@ fn attr_values_in_tag(tag: &str, name: &str) -> Vec<String> {
                     if let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
                         let body = &v[q.len_utf8()..];
                         if let Some(end) = body.find(q) {
-                            if let Some(value) = clean(&body[..end]) {
-                                out.push(value);
-                            }
+                            // Empty stated value counts as an
+                            // occurrence (sentinel), not absence.
+                            out.push(clean(&body[..end]).unwrap_or_default());
                             pos = tag.len() - body.len() + end + q.len_utf8();
                             continue;
                         }
@@ -2017,6 +2282,9 @@ pub fn iptc_metadata(data: &[u8]) -> IptcMetadata {
         return iptc_from_tiff(blob);
     }
     if is_tiff_container(data) {
+        if !tiff_has_image(data) {
+            return IptcMetadata::default();
+        }
         return iptc_from_tiff(data);
     }
     if data.starts_with(&[0xFF, 0xD8]) {
@@ -2394,16 +2662,40 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
             }
             continue;
         };
-        let text = value
+        let filtered: String = value
             .trim()
             .chars()
             .filter(|c| {
                 !c.is_control()
                     && !matches!(c, '\u{61C}' | '\u{200b}' | '\u{2060}' | '\u{00ad}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
             })
-            .take(MAX_FIELD_CHARS)
-            .collect::<String>();
+            .collect();
+        // Caption allows 2000 bytes in IIM but fields cap
+        // at 512 chars: silently reporting the first 512
+        // is partial-as-complete; void instead.
+        if filtered.chars().count() > MAX_FIELD_CHARS {
+            ambiguous.insert(dataset);
+            if dataset == 120 {
+                out.caption = None;
+            }
+            continue;
+        }
+        let text = filtered;
         if text.is_empty() {
+            // An empty/blank repeatable is malformed, not
+            // absent: skipping it reported the remaining
+            // keyword/byline list as complete.
+            match dataset {
+                25 => {
+                    out.keywords.clear();
+                    keywords_overflow = true;
+                }
+                80 => {
+                    ambiguous.insert(80);
+                    out.byline = None;
+                }
+                _ => {}
+            }
             continue;
         }
         match dataset {
@@ -2555,7 +2847,17 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
             );
             // Height 0 is the DNL-pending form; the coding
             // state refuses it at finish if no DNL lands.
-            if !matches!(seg[0], 8 | 9 | 12) || width == 0 {
+            // Per-process precision at audit parity
+            // (proof22): baseline 8-bit only, extended/
+            // progressive 8|12, lossless 2..=16, and
+            // differential frames never (DHP is refused).
+            let precision_ok = match marker {
+                0xC0 => seg[0] == 8,
+                0xC1 | 0xC2 | 0xC9 | 0xCA => matches!(seg[0], 8 | 12),
+                0xC3 | 0xCB => (2..=16).contains(&seg[0]),
+                _ => false,
+            };
+            if !precision_ok || width == 0 {
                 return Err(format!("{what}: malformed JPEG SOF geometry/precision"));
             }
             let mut ids = std::collections::HashSet::new();
@@ -2664,7 +2966,7 @@ fn validate_jpeg_coding_segment(marker: u8, seg: &[u8], what: &str) -> Result<()
                 return bad("DAC");
             }
         }
-        0xC8 => return Err(format!("{what}: reserved JPEG JPG segment")),
+        0xC8 | 0xDE => return Err(format!("{what}: reserved JPEG JPG/DHP segment")),
         0xDC | 0xDD => {
             if seg.len() != 2 {
                 return bad("DNL/DRI");
@@ -2980,6 +3282,21 @@ impl JpegCodingState {
                                     if table[17..].iter().any(|&sym| sym > 11) {
                                         return Err(format!(
                                             "{what}: JPEG DC Huffman table symbol past 11"
+                                        ));
+                                    }
+                                }
+                            }
+                            if class == 1 && !self.lossless() {
+                                // AC symbol size (low nibble)
+                                // is 0..=10, and 0 only for
+                                // EOB/ZRL (audit parity).
+                                if let Some(table) = self.dht.get(&key) {
+                                    if table[17..].iter().any(|&sym| {
+                                        sym & 0x0F > 10
+                                            || (sym & 0x0F == 0 && !matches!(sym, 0x00 | 0xF0))
+                                    }) {
+                                        return Err(format!(
+                                            "{what}: JPEG AC Huffman table symbol out of range"
                                         ));
                                     }
                                 }
@@ -3826,6 +4143,11 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             0xE2 if seg.starts_with(b"ICC_PROFILE\0") => {
                 if strip_icc {
                     Some("ICC profile")
+                } else if seg.len() < 14 {
+                    // Header-only ICC chunk beside a valid
+                    // set: keeping it voided the kept
+                    // profile in the reader.
+                    Some("malformed ICC profile")
                 } else if icc_set_valid {
                     None
                 } else {
@@ -3983,36 +4305,42 @@ pub(crate) fn profile_privacy_ok(profile: &[u8]) -> bool {
         return false;
     }
     let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
-    (0..count).all(|i| {
-        let sig = &profile[132 + i * 12..136 + i * 12];
-        matches!(
-            sig,
-            b"desc"
-                | b"wtpt"
-                | b"bkpt"
-                | b"rXYZ"
-                | b"gXYZ"
-                | b"bXYZ"
-                | b"rTRC"
-                | b"gTRC"
-                | b"bTRC"
-                | b"kTRC"
-                | b"A2B0"
-                | b"A2B1"
-                | b"A2B2"
-                | b"B2A0"
-                | b"B2A1"
-                | b"B2A2"
-                | b"gamt"
-                | b"chad"
-                | b"chrm"
-                | b"lumi"
-                | b"meas"
-                | b"tech"
-                | b"view"
-                | b"clro"
-        )
-    })
+    // A desc-only profile carries free text and no colour
+    // transform at all: keeping it through a privacy strip
+    // preserved the text while describing no colour.
+    let desc_only =
+        count > 0 && (0..count).all(|i| &profile[132 + i * 12..136 + i * 12] == b"desc");
+    !desc_only
+        && (0..count).all(|i| {
+            let sig = &profile[132 + i * 12..136 + i * 12];
+            matches!(
+                sig,
+                b"desc"
+                    | b"wtpt"
+                    | b"bkpt"
+                    | b"rXYZ"
+                    | b"gXYZ"
+                    | b"bXYZ"
+                    | b"rTRC"
+                    | b"gTRC"
+                    | b"bTRC"
+                    | b"kTRC"
+                    | b"A2B0"
+                    | b"A2B1"
+                    | b"A2B2"
+                    | b"B2A0"
+                    | b"B2A1"
+                    | b"B2A2"
+                    | b"gamt"
+                    | b"chad"
+                    | b"chrm"
+                    | b"lumi"
+                    | b"meas"
+                    | b"tech"
+                    | b"view"
+                    | b"clro"
+            )
+        })
 }
 
 fn png_iccp_privacy_ok(body: &[u8]) -> bool {
@@ -4038,6 +4366,7 @@ struct ApngCheck {
     fctl_count: u32,
     seq_expected: u32,
     seen_idat: bool,
+    seen_plte: bool,
     seen_fdat: bool,
     frame_has_data: bool,
     prev_kind: [u8; 4],
@@ -4061,6 +4390,9 @@ impl ApngCheck {
             b"acTL" => {
                 if self.seen_idat {
                     return Err(format!("{what}: PNG acTL after IDAT"));
+                }
+                if self.seen_plte {
+                    return Err(format!("{what}: PNG acTL after PLTE"));
                 }
                 if body.len() == 8 {
                     let frames = be32(0);
@@ -4132,6 +4464,9 @@ impl ApngCheck {
                     self.seen_idat = true;
                 }
             }
+            b"PLTE" => {
+                self.seen_plte = true;
+            }
             b"sPLT" => {
                 if self.seen_idat {
                     return Err(format!("{what}: PNG sPLT after IDAT"));
@@ -4189,6 +4524,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut seen_ihdr = false;
     let mut seen_iccp = false;
     let mut seen_srgb = false;
+    let mut seen_cicp = false;
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     let mut prev_was_idat = false;
     let mut stream_check = PngStreamCheck::default();
@@ -4249,6 +4585,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                 | b"sBIT"
                 | b"PLTE"
                 | b"acTL"
+                | b"cICP"
         ) {
             let key: [u8; 4] = kind.try_into().unwrap();
             if seen_singletons.contains(&key) {
@@ -4309,7 +4646,11 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                 false
             }
             b"PLTE" => {
-                if len == 0 || len % 3 != 0 || len > 768 {
+                if len == 0
+                    || len % 3 != 0
+                    || len > 768
+                    || (color_type == 3 && len / 3 > 1usize << bit_depth.min(8))
+                {
                     return Err("strip metadata: PNG PLTE has an invalid length".into());
                 }
                 if matches!(color_type, 0 | 4) {
@@ -4400,16 +4741,22 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                 }
             }
             b"iCCP" => {
-                if seen_iccp || seen_srgb {
+                if seen_iccp || seen_srgb || seen_cicp {
                     return Err("strip metadata: PNG colour profile claim is ambiguous".into());
                 }
                 seen_iccp = true;
             }
             b"sRGB" => {
-                if seen_iccp || seen_srgb {
+                if seen_iccp || seen_srgb || seen_cicp {
                     return Err("strip metadata: PNG colour profile claim is ambiguous".into());
                 }
                 seen_srgb = true;
+            }
+            b"cICP" => {
+                if seen_iccp || seen_srgb || seen_cicp {
+                    return Err("strip metadata: PNG colour profile claim is ambiguous".into());
+                }
+                seen_cicp = true;
             }
             _ => {}
         }
@@ -4424,7 +4771,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         // spec order and the colour reader voids them:
         // keeping them certified a strip output whose
         // colour claim disagreed with the reader.
-        let late_colour = seen_any_idat
+        let late_colour = (seen_any_idat
             && matches!(
                 kind,
                 b"iCCP"
@@ -4438,7 +4785,10 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
                     | b"PLTE"
                     | b"pHYs"
                     | b"cICP"
-            );
+            ))
+            // Colour chunks after PLTE are out of spec
+            // order (audit errors); strip kept gAMA there.
+            || (seen_plte && matches!(kind, b"gAMA" | b"cHRM" | b"sRGB" | b"sBIT" | b"cICP"));
         // A palette image whose only PLTE is late would
         // strip to a colour-type-3 PNG with no PLTE, which
         // own audit/decoder reject: refuse, as embed does.
@@ -4603,6 +4953,41 @@ fn webp_copy_chunk(data: &[u8], pos: usize, end: usize, kind: &[u8], len: usize)
     chunk
 }
 
+/// A VP8/VP8L chunk writers may carry: a readable
+/// bitstream header whose geometry is inside the pixel
+/// cap. Junk/empty headers and 16384x16384 claims were
+/// certified by strip/embed while audit and the reader
+/// gate refused them.
+fn webp_image_chunk_ok(kind: &[u8], body: &[u8]) -> bool {
+    let kind4: [u8; 4] = match kind.try_into() {
+        Ok(k) => k,
+        Err(_) => return false,
+    };
+    crate::hostile::webp_image_dims(&kind4, body).is_some_and(|(w, h)| {
+        w.checked_mul(h)
+            .is_some_and(|n| n <= crate::hostile::AUDIT_MAX_PIXELS)
+    })
+}
+
+fn webp_canvas(body: &[u8]) -> Option<(u64, u64)> {
+    if body.len() != 10 {
+        return None;
+    }
+    let w = (body[4] as u64 | (body[5] as u64) << 8 | (body[6] as u64) << 16) + 1;
+    let h = (body[7] as u64 | (body[8] as u64) << 8 | (body[9] as u64) << 16) + 1;
+    (w.checked_mul(h)
+        .is_some_and(|n| n <= crate::hostile::AUDIT_MAX_PIXELS))
+    .then_some((w, h))
+}
+
+/// ANMF frame rectangle (x, y, w, h) from its 16-byte header.
+fn webp_frame_rect(header: &[u8]) -> (u64, u64, u64, u64) {
+    let le24 = |at: usize| -> u64 {
+        header[at] as u64 | (header[at + 1] as u64) << 8 | (header[at + 2] as u64) << 16
+    };
+    (le24(0) * 2, le24(3) * 2, le24(6) + 1, le24(9) + 1)
+}
+
 fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
     let mut chunks: Vec<u8> = Vec::new();
     let mut removed = Vec::new();
@@ -4626,6 +5011,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     let mut seen_anim = false;
     let mut seen_anmf = false;
     let mut seen_still = false;
+    let mut canvas: Option<(u64, u64)> = None;
     let mut kept_extended = false;
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     while pos + 8 <= end_limit {
@@ -4661,6 +5047,10 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                 if len != 10 || seen_vp8x || pos != 12 {
                     return Err("strip metadata: WebP VP8X chunk is malformed".into());
                 }
+                canvas = webp_canvas(&data[pos + 8..pos + 8 + len]);
+                if canvas.is_none() {
+                    return Err("strip metadata: WebP VP8X canvas is over the pixel cap".into());
+                }
                 seen_vp8x = true;
             }
             b"ANIM" if len != 6 => {
@@ -4682,7 +5072,13 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             }
             _ => {}
         }
-        if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
+        if matches!(kind, b"VP8 " | b"VP8L") {
+            if !webp_image_chunk_ok(kind, &data[pos + 8..pos + 8 + len]) {
+                return Err(
+                    "strip metadata: WebP image chunk header is unreadable/over the pixel cap"
+                        .into(),
+                );
+            }
             seen_image = true;
             seen_still = true;
         }
@@ -4738,6 +5134,11 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                     frame[15] &= 0x03; // dispose/blend only
                     frame[15] &= 0x03; // dispose/blend only
                     let mut frame_has_image = false;
+                    let mut frame_alphs = 0usize;
+                    let (fx, fy, fw, fh) = webp_frame_rect(&frame);
+                    if canvas.is_some_and(|(cw, ch)| fx + fw > cw || fy + fh > ch) {
+                        return Err("strip metadata: WebP ANMF frame escapes the canvas".into());
+                    }
                     let mut sub = pos + 8 + 16;
                     let stop = pos + 8 + len;
                     while sub < stop {
@@ -4753,8 +5154,24 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                             .filter(|&e| e <= stop)
                             .ok_or("strip metadata: WebP ANMF subchunk is truncated")?;
                         if matches!(sub_kind, b"ALPH" | b"VP8 " | b"VP8L") {
-                            if matches!(sub_kind, b"VP8 " | b"VP8L") && sub_len > 0 {
+                            if matches!(sub_kind, b"VP8 " | b"VP8L") {
+                                if frame_has_image {
+                                    return Err("strip metadata: WebP ANMF frame has duplicate image subchunks".into());
+                                }
+                                let sub_kind4: [u8; 4] = sub_kind.try_into().unwrap();
+                                if crate::hostile::webp_image_dims(
+                                    &sub_kind4,
+                                    &data[sub + 8..sub + 8 + sub_len],
+                                ) != Some((fw, fh))
+                                {
+                                    return Err("strip metadata: WebP ANMF image header does not match the frame rectangle".into());
+                                }
                                 frame_has_image = true;
+                            } else {
+                                frame_alphs += 1;
+                                if frame_alphs > 1 || frame_has_image {
+                                    return Err("strip metadata: WebP ANMF frame alpha subchunk is misplaced".into());
+                                }
                             }
                             frame.extend_from_slice(&data[sub..sub_end]);
                             if sub_len % 2 == 1 {
@@ -5197,7 +5614,10 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         // Kept EXIF must be a well-formed TIFF blob and the
         // kept ICC set one complete sequence (audit parity;
         // strip drops both instead).
-        if (0x02..=0xBF).contains(&marker) || marker == 0xDF || (0xF0..=0xFD).contains(&marker) {
+        if (0x02..=0xBF).contains(&marker)
+            || matches!(marker, 0xDE | 0xDF)
+            || (0xF0..=0xFD).contains(&marker)
+        {
             return Err(format!(
                 "embed XMP: JPEG reserved marker FF{marker:02X} is not image data"
             ));
@@ -5462,7 +5882,13 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         };
         let malformed_kept = match kind {
             b"IEND" => len != 0,
-            b"PLTE" => len == 0 || len % 3 != 0 || len > 768 || matches!(color_type, 0 | 4),
+            b"PLTE" => {
+                len == 0
+                    || len % 3 != 0
+                    || len > 768
+                    || matches!(color_type, 0 | 4)
+                    || (color_type == 3 && len / 3 > 1usize << bit_depth.min(8))
+            }
             b"gAMA" | b"cHRM" | b"pHYs" | b"cICP" | b"mDCv" | b"tEXt" | b"zTXt" | b"iTXt"
             | b"iCCP" | b"sPLT" | b"oFFs" | b"gIFg" | b"gIFt" | b"gIFx" | b"pCAL" | b"sCAL"
             | b"cLLI" | b"tIME" | b"sTER" => !crate::hostile::png_ancillary_value_ok(kind, body),
@@ -5678,6 +6104,8 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
     let mut seen_anim = false;
     let mut seen_anmf = false;
+    let mut seen_still = false;
+    let mut canvas: Option<(u64, u64)> = None;
     let mut metadata_after_anmf = false;
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
@@ -5738,8 +6166,14 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         if kind == b"ICCP" && !profile_exact(&data[pos + 8..pos + 8 + len]) {
             return Err("embed XMP: WebP ICCP chunk is not an exact ICC profile".into());
         }
-        if matches!(kind, b"VP8 " | b"VP8L") && len > 0 {
+        if matches!(kind, b"VP8 " | b"VP8L") {
+            if !webp_image_chunk_ok(kind, &data[pos + 8..pos + 8 + len]) {
+                return Err(
+                    "embed XMP: WebP image chunk header is unreadable/over the pixel cap".into(),
+                );
+            }
             seen_image = true;
+            seen_still = true;
         }
         if kind == b"ANIM" && len != 6 {
             // Strip refuses this; embed kept it verbatim.
@@ -5764,6 +6198,10 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             if len != 10 || has_vp8x || pos != 12 {
                 return Err("embed XMP: WebP VP8X chunk is malformed".into());
             }
+            canvas = webp_canvas(&data[pos + 8..pos + 8 + len]);
+            if canvas.is_none() {
+                return Err("embed XMP: WebP VP8X canvas is over the pixel cap".into());
+            }
             has_vp8x = true;
             let mut chunk = webp_copy_chunk(data, pos, end, kind, len);
             chunk[8] |= 0b0000_0100; // XMP feature flag
@@ -5776,6 +6214,10 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             }
             let mut frame = data[pos + 8..pos + 8 + 16].to_vec();
             frame[15] &= 0x03; // dispose/blend only
+            let (fx, fy, fw, fh) = webp_frame_rect(&frame);
+            if canvas.is_some_and(|(cw, ch)| fx + fw > cw || fy + fh > ch) {
+                return Err("embed XMP: WebP ANMF frame escapes the canvas".into());
+            }
             let mut frame_has_image = false;
             let mut frame_alphs = 0usize;
             let mut sub = pos + 8 + 16;
@@ -5801,9 +6243,15 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                                 "embed XMP: WebP ANMF frame has duplicate image subchunks".into()
                             );
                         }
-                        if sub_len > 0 {
-                            frame_has_image = true;
+                        let sub_kind4: [u8; 4] = sub_kind.try_into().unwrap();
+                        if crate::hostile::webp_image_dims(
+                            &sub_kind4,
+                            &data[sub + 8..sub + 8 + sub_len],
+                        ) != Some((fw, fh))
+                        {
+                            return Err("embed XMP: WebP ANMF image header does not match the frame rectangle".into());
                         }
+                        frame_has_image = true;
                     } else {
                         frame_alphs += 1;
                         if frame_alphs > 1 || frame_has_image {
@@ -5852,6 +6300,9 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     }
     if seen_anim != seen_anmf {
         return Err("embed XMP: WebP ANIM/ANMF chunks do not pair".into());
+    }
+    if seen_still && seen_anim {
+        return Err("embed XMP: WebP has both a still image and animation".into());
     }
     if !seen_image {
         return Err("embed XMP: WebP has no image chunk".into());
@@ -6021,8 +6472,13 @@ mod tests {
         jpeg.extend(((payload.len() + 2) as u16).to_be_bytes());
         jpeg.extend(&payload);
         jpeg.extend([
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         assert_eq!(xmp_metadata(&jpeg).title.as_deref(), Some("Dusk & Coast"));
 
@@ -6125,12 +6581,13 @@ mod tests {
         // Classic TIFF: tag 700 XMP + tag 33723 IIM.
         let iim: &[u8] = b"\x1c\x02\x69\x00\x08Headline\x1c\x02\x19\x00\x05coast";
         let build = |big: bool| -> Vec<u8> {
-            // Layout: header, IFD (2 entries), XMP payload, IIM.
+            // Layout: header, IFD (6 entries incl. image
+            // geometry/strips), XMP payload, IIM.
             let (hdr, entry) = if big { (16usize, 20usize) } else { (8, 12) };
             let ifd_len = if big {
-                8 + 2 * entry + 8
+                8 + 6 * entry + 8
             } else {
-                2 + 2 * entry + 4
+                2 + 6 * entry + 4
             };
             let xmp_at = hdr + ifd_len;
             let iim_at = xmp_at + PACKET.len() + (PACKET.len() & 1);
@@ -6140,10 +6597,14 @@ mod tests {
                 out.extend(8u16.to_le_bytes());
                 out.extend(0u16.to_le_bytes());
                 out.extend(16u64.to_le_bytes());
-                out.extend(2u64.to_le_bytes());
+                out.extend(6u64.to_le_bytes());
                 // XMP is BYTE; IPTC-NAA (33723) is LONG, count in 4-byte units.
                 for (tag, ty, n, at) in [
-                    (700u16, 1u16, PACKET.len(), xmp_at),
+                    (256u16, 4u16, 1usize, 1usize),
+                    (257, 4, 1, 1),
+                    (273, 4, 1, iim_at),
+                    (279, 4, 1, 1),
+                    (700, 1, PACKET.len(), xmp_at),
                     (33723, 4, iim.len().div_ceil(4), iim_at),
                 ] {
                     out.extend(tag.to_le_bytes());
@@ -6155,9 +6616,13 @@ mod tests {
             } else {
                 out.extend(b"II*\0");
                 out.extend(8u32.to_le_bytes());
-                out.extend(2u16.to_le_bytes());
+                out.extend(6u16.to_le_bytes());
                 for (tag, ty, n, at) in [
-                    (700u16, 1u16, PACKET.len(), xmp_at),
+                    (256u16, 4u16, 1usize, 1usize),
+                    (257, 4, 1, 1),
+                    (273, 4, 1, iim_at),
+                    (279, 4, 1, 1),
+                    (700, 1, PACKET.len(), xmp_at),
                     (33723, 4, iim.len().div_ceil(4), iim_at),
                 ] {
                     out.extend(tag.to_le_bytes());
@@ -6243,8 +6708,13 @@ mod tests {
         jpeg.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
         jpeg.extend_from_slice(&seg);
         jpeg.extend_from_slice(&[
-            0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
-            0x11, 0xFF, 0xD9,
+            0xFF, 0xDB, 0, 67, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 0xFF, 0xC4, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF,
+            0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x11,
+            0xFF, 0xD9,
         ]);
         assert_eq!(iptc_metadata(&jpeg), raw);
         assert!(iptc_metadata(b"not an image").is_empty());
@@ -6322,7 +6792,7 @@ mod tests {
         body.extend(wchunk(b"VP8X", &[0x2C, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         body.extend(wchunk(b"EXIF", b"II*\0gps"));
         body.extend(wchunk(b"XMP ", b"<x/>"));
-        body.extend(wchunk(b"VP8 ", &[1, 2, 3, 4]));
+        body.extend(wchunk(b"VP8 ", &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0]));
         let mut webp = b"RIFF".to_vec();
         webp.extend_from_slice(&(body.len() as u32).to_le_bytes());
         webp.extend_from_slice(&body);
@@ -6458,7 +6928,9 @@ mod tests {
         broken.extend(b"WEBPVP8 ");
         broken.extend(4u32.to_le_bytes());
         broken.extend([0; 4]);
-        assert!(embed_xmp(&broken, &meta).unwrap_err().contains("VP8X"));
+        assert!(embed_xmp(&broken, &meta)
+            .unwrap_err()
+            .contains("unreadable"));
         // Empty metadata and bad rating refuse.
         assert!(embed_xmp(&jpeg, &XmpMetadata::default()).is_err());
         let bad = XmpMetadata {
