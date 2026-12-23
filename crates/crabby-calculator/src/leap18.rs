@@ -2369,10 +2369,13 @@ impl Copula {
             Copula::Gaussian { rho } => {
                 let x = normal_quantile_approx(u)?;
                 let y = normal_quantile_approx(v)?;
-                let r2 = rho * rho;
-                let exponent = -(x * x - 2.0 * rho * x * y + y * y) / (2.0 * (1.0 - r2))
-                    + 0.5 * (x * x + y * y);
-                exponent.exp() / (1.0 - r2).sqrt()
+                // (1-rho)(1+rho) and (x-y)^2 + 2(1-rho)xy:
+                // 1 - rho^2 and x^2 - 2 rho xy + y^2 both
+                // cancelled at rho = 1 - 1e-13, x = y.
+                let one_minus_r2 = (1.0 - rho) * (1.0 + rho);
+                let quad = (x - y) * (x - y) + 2.0 * (1.0 - rho) * x * y;
+                let exponent = -quad / (2.0 * one_minus_r2) + 0.5 * (x * x + y * y);
+                exponent.exp() / one_minus_r2.sqrt()
             }
             Copula::Clayton { theta } => {
                 // Log-space like cdf: raw powers overflowed
@@ -2386,19 +2389,26 @@ impl Copula {
                     .exp()
             }
             Copula::Gumbel { theta } => {
+                // Log form with max-scaled a (as in cdf):
+                // x^theta underflowed at large theta with
+                // x, y < 1, reading a = 0 and pdf NaN.
                 let x = -u.ln();
                 let y = -v.ln();
-                let a = (x.powf(theta) + y.powf(theta)).powf(1.0 / theta);
-                let big_c = (-a).exp();
-                big_c / (u * v)
-                    * (x * y).powf(theta - 1.0)
-                    * a.powf(1.0 - 2.0 * theta)
-                    * (a + theta - 1.0)
+                let m = x.max(y);
+                let a = m * ((x / m).powf(theta) + (y / m).powf(theta)).powf(1.0 / theta);
+                (-a - u.ln() - v.ln()
+                    + (theta - 1.0) * (x.ln() + y.ln())
+                    + (1.0 - 2.0 * theta) * a.ln()
+                    + (a + theta - 1.0).ln())
+                .exp()
             }
             Copula::Frank { theta } => {
-                let num = theta * (1.0 - (-theta).exp()) * (-theta * (u + v)).exp();
-                let inner = (1.0 - (-theta).exp())
-                    - (1.0 - (-theta * u).exp()) * (1.0 - (-theta * v).exp());
+                // expm1: 1 - exp(-theta) rounded to 0 at
+                // tiny theta, reading the density 0/0
+                // instead of the independence limit 1.
+                let a = -(-theta).exp_m1();
+                let num = theta * a * (-theta * (u + v)).exp();
+                let inner = a - (-(-theta * u).exp_m1()) * (-(-theta * v).exp_m1());
                 num / (inner * inner)
             }
         };
@@ -2437,23 +2447,25 @@ impl Copula {
             Copula::Gaussian { rho } => {
                 let x = normal_quantile_approx(u)?;
                 let y = normal_quantile_approx(v)?;
-                normal_cdf_approx((y - rho * x) / (1.0 - rho * rho).sqrt())?
+                normal_cdf_approx((y - rho * x) / ((1.0 - rho) * (1.0 + rho)).sqrt())?
             }
             Copula::Clayton { theta } => {
                 let ln_s = clayton_ln_s(theta, u, v);
                 ((-theta - 1.0) * u.ln() + (-1.0 / theta - 1.0) * ln_s).exp()
             }
             Copula::Gumbel { theta } => {
+                // Log form with max-scaled a, as in pdf.
                 let x = -u.ln();
                 let y = -v.ln();
-                let a = (x.powf(theta) + y.powf(theta)).powf(1.0 / theta);
-                (-a).exp() * a.powf(1.0 - theta) * x.powf(theta - 1.0) / u
+                let m = x.max(y);
+                let a = m * ((x / m).powf(theta) + (y / m).powf(theta)).powf(1.0 / theta);
+                (-a + (1.0 - theta) * a.ln() + (theta - 1.0) * x.ln() - u.ln()).exp()
             }
             Copula::Frank { theta } => {
+                // expm1: den cancelled to 0 at tiny theta.
                 let eu = (-theta * u).exp();
-                let ev = (-theta * v).exp();
-                let den = ((-theta).exp() - 1.0) + (eu - 1.0) * (ev - 1.0);
-                eu * (ev - 1.0) / den
+                let den = (-theta).exp_m1() + (-theta * u).exp_m1() * (-theta * v).exp_m1();
+                eu * (-theta * v).exp_m1() / den
             }
         };
         if !c.is_finite() || c < -1e-9 || c > 1.0 + 1e-9 {
@@ -2476,11 +2488,18 @@ impl Copula {
             Copula::Countermonotonic => -1.0,
             Copula::Gaussian { rho } => 2.0 / std::f64::consts::PI * rho.asin(),
             Copula::Clayton { theta } => theta / (theta + 2.0),
-            Copula::Gumbel { theta } => 1.0 - 1.0 / theta,
+            Copula::Gumbel { theta } => (theta - 1.0) / theta,
             Copula::Frank { theta } => {
                 let sign = theta.signum();
                 let t = theta.abs();
-                sign * (1.0 - 4.0 / t + 4.0 * debye1(t)? / t)
+                if t < 0.05 {
+                    // Series t/9 - t^3/900 + t^5/52920: the
+                    // Debye form cancels ~4/t against itself
+                    // (terms 4e8 at t = 1e-8, tau ~ 1e-9).
+                    sign * t * (1.0 / 9.0 + t * t * (-1.0 / 900.0 + t * t / 52920.0))
+                } else {
+                    sign * (1.0 - 4.0 / t + 4.0 * debye1(t)? / t)
+                }
             }
         };
         fin(tau)
@@ -2516,7 +2535,12 @@ impl Copula {
         let pair = match *self {
             Copula::Independence | Copula::Gaussian { .. } | Copula::Frank { .. } => (0.0, 0.0),
             Copula::Clayton { theta } => (2.0f64.powf(-1.0 / theta), 0.0),
-            Copula::Gumbel { theta } => (0.0, 2.0 - 2.0f64.powf(1.0 / theta)),
+            Copula::Gumbel { theta } => (
+                0.0,
+                // 2 - 2^(1/theta) = -2 expm1(-(theta-1)/theta ln 2):
+                // no cancellation at theta near 1.
+                -2.0 * (-(theta - 1.0) / theta * std::f64::consts::LN_2).exp_m1(),
+            ),
             Copula::Comonotonic => (1.0, 1.0),
             Copula::Countermonotonic => (0.0, 0.0),
         };
@@ -3029,10 +3053,17 @@ impl GevParams {
     /// the level exceeded in any given block with probability
     /// `1 / period`.
     pub fn return_level(&self, period: f64) -> Option<f64> {
-        if !period.is_finite() || period <= 1.0 {
+        if !period.is_finite() || period <= 1.0 || !self.is_valid() {
             return None;
         }
-        self.quantile(1.0 - 1.0 / period)
+        // y = -ln(1 - 1/period) formed directly: 1 - 1/period
+        // rounds to exactly 1 for period > 2^53 and the
+        // quantile refused a finite return level.
+        let y = -(-1.0 / period).ln_1p();
+        if self.xi == 0.0 {
+            return fin(self.mu - self.sigma * y.ln());
+        }
+        fin(self.mu + self.sigma * (-self.xi * y.ln()).exp_m1() / self.xi)
     }
 
     /// Log-likelihood of `data` under these parameters.
@@ -3145,13 +3176,23 @@ impl GpdParams {
             return None;
         }
         if self.xi == 0.0 {
-            return fin(1.0 - (-y / self.sigma).exp());
+            // expm1: 1 - exp(-tiny) cancelled to 0.
+            return fin(-(-y / self.sigma).exp_m1());
         }
-        let base = 1.0 + self.xi * y / self.sigma;
-        if base <= 0.0 {
+        let w = self.xi * y / self.sigma;
+        if w <= -1.0 {
             return Some(1.0);
         }
-        fin(1.0 - base.powf(-1.0 / self.xi))
+        // 1 - base^(-1/xi) via expm1 of the log: base rounds
+        // to 1 for tiny xi*y/sigma and the CDF read 0.
+        let log_base = if w.abs() < 0.5 {
+            w.ln_1p()
+        } else if w > 0.0 {
+            w.ln() + (1.0 / w).ln_1p()
+        } else {
+            (1.0 + w).ln()
+        };
+        fin(-(-log_base / self.xi).exp_m1())
     }
 
     /// GPD density at exceedance `y` (0 past the endpoint).
@@ -3179,10 +3220,13 @@ impl GpdParams {
         if !self.is_valid() || !p.is_finite() || p <= 0.0 || p >= 1.0 {
             return None;
         }
+        // ln(1-p) via ln_1p: (1-p).ln() is 0 for p < 1e-16,
+        // zeroing the quantile.
+        let log1mp = (-p).ln_1p();
         if self.xi == 0.0 {
-            return fin(-self.sigma * (1.0 - p).ln());
+            return fin(-self.sigma * log1mp);
         }
-        fin(self.sigma * (-self.xi * (1.0 - p).ln()).exp_m1() / self.xi)
+        fin(self.sigma * (-self.xi * log1mp).exp_m1() / self.xi)
     }
 
     /// Mean exceedance — `None` for `xi >= 1`.
@@ -3190,7 +3234,12 @@ impl GpdParams {
         if !self.is_valid() || self.xi >= 1.0 {
             return None;
         }
-        fin(self.sigma / (1.0 - self.xi))
+        // 1 - xi overflowed to inf at xi = -1e308, reporting
+        // a mean of 0; form the ratio in scaled arithmetic.
+        let one = crate::numeric::ScaledFloat::from_f64(1.0);
+        crate::numeric::ScaledFloat::from_f64(self.sigma)
+            .div(one.sub(crate::numeric::ScaledFloat::from_f64(self.xi)))
+            .to_f64()
     }
 
     /// Variance — `None` for `xi >= 1/2`.
@@ -3198,7 +3247,17 @@ impl GpdParams {
         if !self.is_valid() || self.xi >= 0.5 {
             return None;
         }
-        fin(self.sigma * self.sigma / ((1.0 - self.xi).powi(2) * (1.0 - 2.0 * self.xi)))
+        // sigma^2 overflowed before a huge denominator (very
+        // negative xi) could shrink it; scaled arithmetic
+        // keeps every factor in range.
+        let sf = crate::numeric::ScaledFloat::from_f64;
+        let one = sf(1.0);
+        let d1 = one.sub(sf(self.xi));
+        let d2 = one.sub(sf(self.xi).mul_f64(2.0));
+        sf(self.sigma)
+            .mul(sf(self.sigma))
+            .div(d1.mul(d1).mul(d2))
+            .to_f64()
     }
 
     /// Return level: the level exceeded once per `period`
@@ -3560,7 +3619,15 @@ pub fn gbm_mean_variance(mu: f64, sigma: f64, x0: f64, t: f64) -> Option<(f64, f
         }
     };
     let z = (sigma * t.sqrt()).powi(2);
-    let scaled = mean * z.exp_m1().sqrt();
+    // z itself underflowed to 0 for sigma sqrt(t) < 1e-162
+    // although mean^2 * z is representable: sqrt(expm1(z))
+    // ~ sigma sqrt(t) there, formed without squaring.
+    let root = if z < 1e-8 {
+        sigma * t.sqrt() * (1.0 + z / 4.0)
+    } else {
+        z.exp_m1().sqrt()
+    };
+    let scaled = mean * root;
     let var = scaled * scaled;
     Some((fin(mean)?, fin(var)?))
 }

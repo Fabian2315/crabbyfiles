@@ -793,11 +793,23 @@ pub fn numeric_gradient<F: FnMut(&[f64]) -> f64>(mut f: F, x: &[f64]) -> Option<
     let mut grad = Vec::with_capacity(x.len());
     let mut point = x.to_vec();
     for i in 0..x.len() {
-        let h = 1e-6 * (1.0 + x[i].abs());
-        point[i] = x[i] + h;
-        let plus = f(&point);
-        point[i] = x[i] - h;
-        let minus = f(&point);
+        let mut h = 1e-6 * (1.0 + x[i].abs());
+        // A huge constant offset (f = 1e12 + x^2) quantises
+        // f to ulps far larger than the central difference
+        // at the default h, reading a false zero gradient
+        // far from the optimum. Widen h while the difference
+        // is exactly zero (bounded, so a genuinely flat
+        // function still reads 0).
+        let (plus, minus) = loop {
+            point[i] = x[i] + h;
+            let plus = f(&point);
+            point[i] = x[i] - h;
+            let minus = f(&point);
+            if plus != minus || !plus.is_finite() || h >= 1e-2 * (1.0 + x[i].abs()) {
+                break (plus, minus);
+            }
+            h *= 10.0;
+        };
         point[i] = x[i];
         grad.push(ok((plus - minus) / (2.0 * h))?);
     }
@@ -841,13 +853,16 @@ pub fn gradient_descent<F: FnMut(&[f64]) -> f64>(
                 if cand_value.is_finite()
                     && cand_value <= value - 1e-4 * step * grad_norm * grad_norm
                 {
-                    let improvement = value - cand_value;
+                    // No improvement-based convergence: a huge
+                    // constant offset (f = 1e12 + x^2) made
+                    // tol * (1 + |value|) enormous and the
+                    // first step "converged" far from the
+                    // optimum. Convergence is the gradient
+                    // test at the top of the loop (or a failed
+                    // line search at a small gradient).
                     x = candidate;
                     value = cand_value;
                     accepted = true;
-                    if improvement < tol * (1.0 + value.abs()) {
-                        converged = true;
-                    }
                     break;
                 }
             }
@@ -1545,18 +1560,46 @@ impl Biquad {
         let alpha = omega.sin() / (2.0 * q);
         let cos = omega.cos();
         let a0 = 1.0 + alpha;
+        // 1 - cos(omega) = 2 sin^2(omega/2) and
+        // 1 + cos(omega) = 2 cos^2(omega/2): the direct
+        // forms rounded to 0 for cutoff << sample rate
+        // (lowpass DC gain read 0) and cutoff near Nyquist.
+        let one_minus_cos = 2.0 * (omega / 2.0).sin().powi(2);
+        let one_plus_cos = 2.0 * (omega / 2.0).cos().powi(2);
         let (b0, b1, b2) = if low {
-            ((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0)
+            (one_minus_cos / 2.0, one_minus_cos, one_minus_cos / 2.0)
         } else {
-            ((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0)
+            (one_plus_cos / 2.0, -one_plus_cos, one_plus_cos / 2.0)
         };
-        Biquad::new(
+        let section = Biquad::new(
             b0 / a0,
             b1 / a0,
             b2 / a0,
             -2.0 * cos / a0,
             (1.0 - alpha) / a0,
-        )
+        )?;
+        // At extreme cutoff/sample-rate ratios the f64
+        // coefficients themselves degenerate: 1 + a1 + a2
+        // (the DC denominator, exactly the numerator sum in
+        // exact arithmetic) rounds to 0, so the stored
+        // section has a pole at DC and no finite DC gain.
+        // Refuse the unrepresentable design instead of
+        // returning a filter whose gain is silently wrong.
+        let (num, den) = if low {
+            (
+                section.b0 + section.b1 + section.b2,
+                1.0 + section.a1 + section.a2,
+            )
+        } else {
+            (
+                section.b0 - section.b1 + section.b2,
+                1.0 - section.a1 + section.a2,
+            )
+        };
+        if den <= 0.5 * num || den >= 2.0 * num {
+            return None;
+        }
+        Some(section)
     }
 
     /// Filter a signal with zero initial state. An unstable
@@ -1589,11 +1632,14 @@ impl Biquad {
         let num_im = -self.b1 * w.sin() - self.b2 * (2.0 * w).sin();
         let den_re = 1.0 + self.a1 * w.cos() + self.a2 * (2.0 * w).cos();
         let den_im = -self.a1 * w.sin() - self.a2 * (2.0 * w).sin();
-        let den = den_re * den_re + den_im * den_im;
+        // hypot ratio: squared magnitudes overflowed (or
+        // underflowed) for a pure gain of 1e308 (1e-308),
+        // refusing (zeroing) a representable response.
+        let den = den_re.hypot(den_im);
         if den == 0.0 {
             return None;
         }
-        ok(((num_re * num_re + num_im * num_im) / den).sqrt())
+        ok(num_re.hypot(num_im) / den)
     }
 }
 
@@ -1843,8 +1889,16 @@ pub fn beta_binomial_posterior(
     }
     let a = alpha + successes as f64;
     let b = beta + (trials - successes) as f64;
-    let mean = a / (a + b);
-    let variance = a * b / ((a + b) * (a + b) * (a + b + 1.0));
+    // Scaled forms: a + b overflowed at alpha = beta =
+    // 1e308 (mean read 0) and a * b / (a+b)^2 overflowed
+    // at 1e200 (variance NaN, whole posterior refused);
+    // b / a overflowed at subnormal a (mean read 0 instead
+    // of the minimum subnormal). Form the mean in units
+    // of max(a, b): mean = (a/m) / (a/m + b/m); variance
+    // = mean(1-mean)/(a+b+1) likewise.
+    let m = a.max(b);
+    let mean = (a / m) / (a / m + b / m);
+    let variance = mean * (1.0 - mean) / m / (a / m + b / m + 1.0 / m);
     let tail = (1.0 - mass) / 2.0;
     let quantile = |q: f64| -> Option<f64> {
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
@@ -1869,6 +1923,25 @@ pub fn beta_binomial_posterior(
     })
 }
 
+/// Posterior from the sample mean, in variance-scaled
+/// weights (see `normal_normal_posterior`).
+fn normal_normal_posterior_scaled(
+    prior_mean: f64,
+    prior_var: f64,
+    sample_mean: f64,
+    n: f64,
+    obs_var: f64,
+) -> Option<(f64, f64)> {
+    let scale = prior_var.max(obs_var);
+    let (pv, ov) = (prior_var / scale, obs_var / scale);
+    let denom = ov + n * pv;
+    let w_prior = ov / denom;
+    let w_obs = n * pv / denom;
+    let mean = w_prior * prior_mean + w_obs * sample_mean;
+    let var = scale * pv * ov / denom;
+    Some((ok(mean)?, ok(var)?))
+}
+
 /// Normal-Normal conjugate update (known observation
 /// variance): returns posterior `(mean, variance)`.
 pub fn normal_normal_posterior(
@@ -1883,10 +1956,25 @@ pub fn normal_normal_posterior(
     if observations.len() > MAX_LEAP9_VALUES || !all_finite(observations) {
         return None;
     }
-    let precision = 1.0 / prior_var + observations.len() as f64 / obs_var;
-    let weighted = prior_mean / prior_var + observations.iter().sum::<f64>() / obs_var;
-    let var = 1.0 / precision;
-    Some((ok(weighted * var)?, ok(var)?))
+    // Weight form: 1/prior_var overflowed at subnormal
+    // prior_var (precision inf, mean NaN, refused although
+    // the posterior is the prior). With n observations,
+    // var = prior_var * obs_var / (obs_var + n prior_var)
+    // and the mean weights prior vs sample mean by
+    // obs_var : n prior_var, all formed scaled by the
+    // larger variance so nothing over/underflows.
+    let n = observations.len() as f64;
+    if observations.is_empty() {
+        return Some((prior_mean, prior_var));
+    }
+    let sample_mean = observations.iter().sum::<f64>() / n;
+    if !finite(sample_mean) {
+        // Sum overflowed: rescale by the largest magnitude.
+        let scale = observations.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let scaled: f64 = observations.iter().map(|v| v / scale).sum::<f64>() / n;
+        return normal_normal_posterior_scaled(prior_mean, prior_var, scaled * scale, n, obs_var);
+    }
+    normal_normal_posterior_scaled(prior_mean, prior_var, sample_mean, n, obs_var)
 }
 
 /// Gamma-Poisson conjugate update (shape/rate prior):
@@ -1915,11 +2003,26 @@ pub fn smoothed_probabilities(counts: &[u64], alpha: f64) -> Option<Vec<f64>> {
     if !finite(alpha) || alpha < 0.0 {
         return None;
     }
-    let total: f64 = counts.iter().map(|&c| c as f64).sum::<f64>() + alpha * counts.len() as f64;
+    // Scale by max(alpha, largest count): total overflowed
+    // to inf at alpha = 1e308 and every probability read
+    // alpha/inf = 0, a "distribution" summing to 0.
+    let scale = counts.iter().fold(alpha, |m, &c| m.max(c as f64));
+    if scale <= 0.0 {
+        return None;
+    }
+    let total: f64 = counts
+        .iter()
+        .map(|&c| c as f64 / scale + alpha / scale)
+        .sum();
     if total <= 0.0 || !finite(total) {
         return None;
     }
-    ok_vec(counts.iter().map(|&c| (c as f64 + alpha) / total).collect())
+    ok_vec(
+        counts
+            .iter()
+            .map(|&c| (c as f64 / scale + alpha / scale) / total)
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -2764,6 +2867,22 @@ impl Kalman1d {
         if !finite(measurement) {
             return None;
         }
+        // Public fields: a forged negative measurement
+        // variance made the gain -1 and the filter updated
+        // away from the data, reporting success. Re-validate
+        // the state exactly as `new` does; unchanged on
+        // refusal.
+        if !all_finite(&[
+            self.estimate,
+            self.variance,
+            self.process_var,
+            self.measurement_var,
+        ]) || self.variance < 0.0
+            || self.process_var < 0.0
+            || self.measurement_var <= 0.0
+        {
+            return None;
+        }
         let predicted_var = self.variance + self.process_var;
         let gain = predicted_var / (predicted_var + self.measurement_var);
         let estimate = self.estimate + gain * (measurement - self.estimate);
@@ -2829,6 +2948,15 @@ impl AlphaBeta {
     /// measurement; returns the residual (innovation).
     pub fn update(&mut self, measurement: f64, dt: f64) -> Option<f64> {
         if !finite(measurement) || !finite(dt) || dt <= 0.0 {
+            return None;
+        }
+        // Public fields: forged alpha outside [0, 1] (or a
+        // NaN position) must not dress up as a tracker
+        // update. Re-validate as `new` does.
+        if !all_finite(&[self.position, self.velocity, self.alpha, self.beta])
+            || !(0.0..=1.0).contains(&self.alpha)
+            || !(0.0..=2.0).contains(&self.beta)
+        {
             return None;
         }
         let predicted = self.position + self.velocity * dt;
@@ -2957,11 +3085,22 @@ pub fn singular_values(matrix: &[&[f64]]) -> Option<Vec<f64>> {
     if matrix.iter().any(|r| r.len() != cols || !all_finite(r)) {
         return None;
     }
+    // Scale by the largest entry first: A^T A underflowed
+    // to 0 at 1e-200 scale (singular values read 0) and
+    // overflowed at 1e200 scale. Singular values are
+    // homogeneous, so rescale at the end.
+    let scale = matrix
+        .iter()
+        .flat_map(|r| r.iter())
+        .fold(0.0f64, |s, v| s.max(v.abs()));
+    if scale == 0.0 {
+        return Some(vec![0.0; cols]);
+    }
     let mut ata = vec![vec![0.0; cols]; cols];
     for row in matrix {
         for i in 0..cols {
             for j in 0..cols {
-                ata[i][j] += row[i] * row[j];
+                ata[i][j] += (row[i] / scale) * (row[j] / scale);
             }
         }
     }
@@ -2970,7 +3109,13 @@ pub fn singular_values(matrix: &[&[f64]]) -> Option<Vec<f64>> {
     }
     let refs: Vec<&[f64]> = ata.iter().map(|r| r.as_slice()).collect();
     let eigen = Matrix::from_rows(&refs)?.symmetric_eigen()?;
-    ok_vec(eigen.values.iter().map(|v| v.max(0.0).sqrt()).collect())
+    ok_vec(
+        eigen
+            .values
+            .iter()
+            .map(|v| v.max(0.0).sqrt() * scale)
+            .collect(),
+    )
 }
 
 /// Frobenius-norm condition estimate `σmax / σmin` from

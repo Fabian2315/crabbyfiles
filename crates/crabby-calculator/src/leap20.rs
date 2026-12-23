@@ -654,19 +654,41 @@ pub fn legendre_series_eval(coeffs: &[f64], x: f64) -> Option<f64> {
     {
         return None;
     }
-    let n = coeffs.len() - 1;
+    // Prescale coefficients by a power of two: Clenshaw
+    // intermediates overflowed under cancellation
+    // ([1.7e308, -1.7e308, 1.7e308] at x = 1 sums to
+    // 1.7e308, but 1.5*1.7e308 = inf refused it).
+    let scale = coeffs.iter().fold(0.0f64, |m, c| m.max(c.abs()));
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let e = scale.log2().floor() as i32;
+    let scaled: Vec<f64> = coeffs
+        .iter()
+        .map(|c| {
+            crate::numeric::ScaledFloat::from_f64(*c)
+                .shifted(-(e as i64))
+                .to_f64()
+        })
+        .collect::<Option<Vec<f64>>>()?;
+    let n = scaled.len() - 1;
     let (mut b1, mut b2) = (0.0, 0.0);
     for k in (1..=n).rev() {
         let kf = k as f64;
-        let b = (2.0 * kf + 1.0) / (kf + 1.0) * x * b1 - (kf + 1.0) / (kf + 2.0) * b2 + coeffs[k];
+        let b = (2.0 * kf + 1.0) / (kf + 1.0) * x * b1 - (kf + 1.0) / (kf + 2.0) * b2 + scaled[k];
         if !fin(b) {
             return None;
         }
         b2 = b1;
         b1 = b;
     }
-    let v = coeffs[0] + x * b1 - 0.5 * b2;
-    fin(v).then_some(v)
+    let v = scaled[0] + x * b1 - 0.5 * b2;
+    if !fin(v) {
+        return None;
+    }
+    crate::numeric::ScaledFloat::from_f64(v)
+        .shifted(e as i64)
+        .to_f64()
 }
 
 // ----------------------------------------------------------------
@@ -1060,13 +1082,49 @@ fn cx_sqrt(p: Cx) -> Cx {
 /// shift from the trailing 2x2 block, Givens rotations,
 pub fn nonsymmetric_eigenvalues(a: &[Vec<f64>]) -> Option<Vec<Complex>> {
     let n = square_matrix(a)?;
+    // Prescale by a power of two at extreme entry scale:
+    // det/disc products underflowed at 1e-300 (shift read
+    // 0, QR never deflated) and overflow at 1e300.
+    // Eigenvalues scale linearly with the matrix.
+    let entry_scale = a.iter().flatten().fold(0.0_f64, |s, x| s.max(x.abs()));
+    if entry_scale > 0.0 && !(1e-100..=1e100).contains(&entry_scale) {
+        let e = entry_scale.log2().floor() as i64;
+        let scaled: Vec<Vec<f64>> = a
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|x| {
+                        crate::numeric::ScaledFloat::from_f64(*x)
+                            .shifted(-e)
+                            .to_f64()
+                    })
+                    .collect::<Option<Vec<f64>>>()
+            })
+            .collect::<Option<Vec<Vec<f64>>>>()?;
+        let vals = nonsymmetric_eigenvalues(&scaled)?;
+        return vals
+            .iter()
+            .map(|z| {
+                Some(Complex {
+                    re: crate::numeric::ScaledFloat::from_f64(z.re)
+                        .shifted(e)
+                        .to_f64()?,
+                    im: crate::numeric::ScaledFloat::from_f64(z.im)
+                        .shifted(e)
+                        .to_f64()?,
+                })
+            })
+            .collect();
+    }
     let (h, _) = hessenberg_reduction(a)?;
     let mut m: Vec<Vec<Cx>> = h
         .iter()
         .map(|row| row.iter().map(|x| (*x, 0.0)).collect())
         .collect();
     let scale = a.iter().flatten().fold(0.0_f64, |s, x| s.max(x.abs()));
-    let eps = 1e-13 * (1.0 + scale);
+    // No absolute floor: 1e-13 * (1 + scale) deflated a
+    // +/-1e-300 spectrum to [0, 0].
+    let eps = 1e-13 * scale;
     let mut active = n;
     let mut budget = 200 * n + 200;
     while active > 1 {
@@ -1122,7 +1180,9 @@ pub fn nonsymmetric_eigenvalues(a: &[Vec<f64>]) -> Option<Vec<Complex>> {
         let mut rotations: Vec<(Cx, Cx)> = Vec::new();
         for j in lo..active - 1 {
             let (x, y) = (m[j][j], m[j + 1][j]);
-            let rho = (cx_abs(x).powi(2) + cx_abs(y).powi(2)).sqrt();
+            // hypot: squared magnitudes underflowed at
+            // 1e-300 scale, stalling QR to budget refusal.
+            let rho = cx_abs(x).hypot(cx_abs(y));
             if rho == 0.0 {
                 rotations.push(((1.0, 0.0), (0.0, 0.0)));
                 continue;

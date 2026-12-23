@@ -721,7 +721,10 @@ pub fn weibull_hazard(shape: f64, scale: f64, t: f64) -> Option<f64> {
             None
         };
     }
-    fin((shape / scale) * (t / scale).powf(shape - 1.0))
+    // Log form: t/scale overflowed to inf and
+    // inf^(shape-1) annihilated the prefactor although
+    // the hazard is representable.
+    fin((shape.ln() - scale.ln() + (shape - 1.0) * (t.ln() - scale.ln())).exp())
 }
 
 /// Weibull mean λ·Γ(1 + 1/k) (Lanczos gamma from `engine`).
@@ -1204,10 +1207,23 @@ pub fn in_core(values: &[f64], players: usize, allocation: &[f64]) -> Option<boo
     if allocation.len() != players || allocation.iter().any(|v| !v.is_finite()) {
         return None;
     }
+    // Scale values and allocation together: the raw
+    // allocation sum overflowed (1e308 + 1e308 - 1e308)
+    // before cancellation, reading a valid core allocation
+    // as inefficient. Core membership is homogeneous.
+    let scale = values
+        .iter()
+        .chain(allocation.iter())
+        .fold(0.0f64, |m, v| m.max(v.abs()));
+    let (values_owned, allocation_owned);
+    let (values, allocation): (&[f64], &[f64]) = if scale > 0.0 {
+        values_owned = values.iter().map(|v| v / scale).collect::<Vec<_>>();
+        allocation_owned = allocation.iter().map(|v| v / scale).collect::<Vec<_>>();
+        (&values_owned, &allocation_owned)
+    } else {
+        (values, allocation)
+    };
     let total: f64 = allocation.iter().sum();
-    // An overflowed total is not efficient: with total = inf
-    // the tolerance below also overflowed and `inf > inf`
-    // certified any huge allocation as in-core.
     if !total.is_finite() {
         return Some(false);
     }
@@ -2690,8 +2706,11 @@ pub fn second_order_metrics(omega_n: f64, zeta: f64) -> Option<SecondOrderMetric
         return None;
     }
     if zeta < 1.0 {
-        let wd = omega_n * (1.0 - zeta * zeta).sqrt();
-        let overshoot = 100.0 * (-std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+        // (1-zeta)(1+zeta): 1 - zeta^2 cancelled at
+        // zeta = 1 - 1e-13, corrupting wd and peak time.
+        let root = ((1.0 - zeta) * (1.0 + zeta)).sqrt();
+        let wd = omega_n * root;
+        let overshoot = 100.0 * (-std::f64::consts::PI * zeta / root).exp();
         // Rise time (0-100%): (π - acos ζ)/ωd.
         let rise = (std::f64::consts::PI - zeta.acos()) / wd;
         Some(SecondOrderMetrics {
@@ -2750,8 +2769,9 @@ pub fn second_order_step(t: f64, omega_n: f64, zeta: f64) -> Option<f64> {
         return fin(1.0 - (-wn * t).exp() * (1.0 + wn * t));
     }
     if zeta < 1.0 {
-        let wd = wn * (1.0 - zeta * zeta).sqrt();
-        let env = (-zeta * wn * t).exp() / (1.0 - zeta * zeta).sqrt();
+        let root = ((1.0 - zeta) * (1.0 + zeta)).sqrt();
+        let wd = wn * root;
+        let env = (-zeta * wn * t).exp() / root;
         // y = 1 - env * sin(wd t + acos ζ)
         return fin(1.0 - env * (wd * t + zeta.acos()).sin());
     }
@@ -2778,7 +2798,8 @@ pub fn damping_from_pole(re: f64, im: f64) -> Option<(f64, f64)> {
     if !re.is_finite() || !im.is_finite() || re >= 0.0 {
         return None;
     }
-    let wn = fin((re * re + im * im).sqrt())?;
+    // hypot: re^2 + im^2 overflowed for im = 1e200.
+    let wn = fin(re.hypot(im))?;
     if wn == 0.0 {
         return None;
     }
@@ -2882,11 +2903,15 @@ pub fn simulate_pid_first_order(
         return None;
     }
     let a = (-pid.dt / tau).exp();
+    // -expm1 for the input gain, as in zoh_first_order:
+    // 1 - a cancelled to 0 for dt << tau and the plant
+    // never moved.
+    let one_minus_a = -(-pid.dt / tau).exp_m1();
     let mut y = 0.0;
     let mut out = Vec::with_capacity(steps);
     for _ in 0..steps {
         let u = pid.step(setpoint, y)?;
-        y = fin(a * y + plant_gain * (1.0 - a) * u)?;
+        y = fin(a * y + plant_gain * one_minus_a * u)?;
         out.push(y);
     }
     Some(out)

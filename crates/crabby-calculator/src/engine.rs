@@ -1806,7 +1806,23 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             // exact endpoints stay exact.
             [a, b, t] if a == b || *t == 0.0 => *a,
             [_, b, t] if *t == 1.0 => *b,
-            [a, b, t] => a * (1.0 - t) + b * t,
+            [a, b, t] => {
+                // ScaledFloat: a*(1-t) + b*t overflowed in
+                // the cancelling terms (lerp(1,2,1e308) was
+                // -1e308 + inf = Overflow for a value that
+                // rounds to 1e308).
+                let v = crate::numeric::ScaledFloat::from_f64(*a)
+                    .mul(crate::numeric::ScaledFloat::from_f64(1.0 - t))
+                    .add(
+                        crate::numeric::ScaledFloat::from_f64(*b)
+                            .mul(crate::numeric::ScaledFloat::from_f64(*t)),
+                    );
+                v.to_f64().unwrap_or(if v.is_negative() {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                })
+            }
             _ => {
                 return Err(CalcError::WrongArity(format!(
                     "lerp takes exactly 3 arguments, got {}",
