@@ -188,38 +188,79 @@ impl ScaleFactor {
 /// Parse a user/env scale override: `"1.5"`, `"150%"`, `"150"`,
 /// `"3/2"`. Returns `None` for garbage so callers fall through to
 /// the OS-reported scale.
+/// Canonical decimal spelling only: `0`, `150`, `1.5`, `0.75`.
+/// No sign, bare fraction (`.5`), trailing dot (`1.`), leading
+/// zero (`01.5`), or exponent (`1e0`) -- one spelling per value,
+/// as with the Xft.dpi readback.
+fn parse_canonical_decimal(s: &str) -> Option<f32> {
+    let (int, frac) = match s.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (s, None),
+    };
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 pub fn parse_scale_override(s: &str) -> Option<ScaleFactor> {
-    let s = s.trim();
+    // ASCII padding only: a NBSP/em-space wrapped override is
+    // not the token a reviewer sees in the environment.
+    if s.chars()
+        .any(|c| c.is_whitespace() && !c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    fn ascii_trim(t: &str) -> &str {
+        t.trim_matches(|c: char| c.is_ascii_whitespace())
+    }
+    let s = ascii_trim(s);
     if s.is_empty() {
         return None;
     }
     if let Some(dpi) = s.to_ascii_lowercase().strip_suffix("dpi") {
-        return dpi
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| *v > 0.0 && v.is_finite())
+        return parse_canonical_decimal(ascii_trim(dpi))
+            .filter(|v| *v > 0.0)
             .map(ScaleFactor::from_dpi);
     }
-    let s = s.strip_suffix(['x', 'X']).map(str::trim).unwrap_or(s);
+    // One suffix only: peeling "x" off "150%x" would fabricate
+    // a percent override from stacked suffixes.
+    let s = match s.strip_suffix(['x', 'X']) {
+        Some(stripped) => {
+            let stripped = ascii_trim(stripped);
+            if stripped.ends_with('%') {
+                return None;
+            }
+            stripped
+        }
+        None => s,
+    };
     if let Some(pct) = s.strip_suffix('%') {
-        return pct
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| *v > 0.0 && v.is_finite())
+        return parse_canonical_decimal(ascii_trim(pct))
+            .filter(|v| *v > 0.0)
             .map(ScaleFactor::from_percent);
     }
     if let Some((num, den)) = s.split_once('/') {
-        let num: f32 = num.trim().parse().ok()?;
-        let den: f32 = den.trim().parse().ok()?;
-        if den <= 0.0 || num <= 0.0 || !num.is_finite() || !den.is_finite() {
+        let num = parse_canonical_decimal(ascii_trim(num))?;
+        let den = parse_canonical_decimal(ascii_trim(den))?;
+        if den <= 0.0 || num <= 0.0 {
             return None;
         }
-        return Some(ScaleFactor::new(num / den));
+        // Finite operands can still overflow to infinity or
+        // underflow to zero; ScaleFactor::new would silently
+        // report 1.0 for both, fabricating an override.
+        let ratio = num / den;
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return None;
+        }
+        return Some(ScaleFactor::new(ratio));
     }
-    let v: f32 = s.parse().ok()?;
-    if v <= 0.0 || !v.is_finite() {
+    let v = parse_canonical_decimal(s)?;
+    if v <= 0.0 {
         return None;
     }
     // Bare numbers above the max factor are read as percentages:
@@ -359,5 +400,47 @@ mod tests {
         assert!((s.snap_length(1.0) - 2.0 / 1.5).abs() < 0.001);
         assert_eq!(s.font_px(f32::NAN), 0.0);
         assert_eq!(s.physical_size(u32::MAX, 1).0, u32::MAX);
+    }
+
+    #[test]
+    fn proof56_scale_suffixes_do_not_stack() {
+        // One suffix only: "150%x" must not parse as 150% by
+        // peeling suffixes until a number remains.
+        for bad in ["150%x", "150%X", "1.5xx", "144dpix", "150%%"] {
+            assert!(parse_scale_override(bad).is_none(), "{bad}");
+        }
+        assert_eq!(parse_scale_override("150%").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("1.5x").unwrap().get(), 1.5);
+    }
+    #[test]
+    fn proof136_scale_override_canonical_numerics_and_ascii_space_only() {
+        // Unicode whitespace is not env-token padding, and the
+        // numeric spelling is canonical: no sign, bare fraction,
+        // trailing dot, leading zero, or exponent fabricates a
+        // scale a reviewer did not see.
+        for bad in [
+            "\u{a0}1.5",
+            "1.5\u{2003}",
+            "150\u{a0}%",
+            "3\u{a0}/2",
+            "+1.5",
+            ".5",
+            "1.",
+            "01.5",
+            "1e0",
+            "15e1%",
+            "+3/2",
+            "3/02",
+            "0144dpi",
+            "1.50e0x",
+        ] {
+            assert!(parse_scale_override(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(parse_scale_override("1.5").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("150%").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("3/2").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("144 DPI").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override(" 2 ").unwrap().get(), 2.0);
+        assert_eq!(parse_scale_override("0.75x").unwrap().get(), 0.75);
     }
 }

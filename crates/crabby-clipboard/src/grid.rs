@@ -17,7 +17,9 @@
 //! content-free apart from header names the caller supplied.
 
 use crate::model::{looks_sensitive, Entry};
-use crate::structured::{parse_table, Table, MAX_STRUCTURED_OUTPUT_BYTES, MAX_TABLE_COLUMNS};
+use crate::structured::{
+    parse_table, Table, MAX_STRUCTURED_OUTPUT_BYTES, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS,
+};
 
 /// Rendered output cap (shared with `structured`).
 pub const MAX_GRID_OUTPUT_BYTES: usize = MAX_STRUCTURED_OUTPUT_BYTES;
@@ -97,6 +99,22 @@ fn validate_grid(table: &Table) -> Result<(), String> {
     }
     if table.header.len() > MAX_TABLE_COLUMNS {
         return Err(format!("table exceeds {MAX_TABLE_COLUMNS} columns"));
+    }
+    // Hand-built tables bypass the parser's caps: bound
+    // rows and total cell bytes before any rendering
+    // allocates (the output cap alone was checked only
+    // after the full escaped string existed).
+    if table.rows.len() + 1 > MAX_TABLE_ROWS {
+        return Err(format!("table exceeds {MAX_TABLE_ROWS} rows"));
+    }
+    let mut cell_bytes = 0usize;
+    for cell in table.header.iter().chain(table.rows.iter().flatten()) {
+        cell_bytes = cell_bytes.saturating_add(cell.len());
+        if cell_bytes > MAX_GRID_OUTPUT_BYTES {
+            return Err(format!(
+                "table cells exceed {MAX_GRID_OUTPUT_BYTES} bytes in total"
+            ));
+        }
     }
     for (i, row) in table.rows.iter().enumerate() {
         if row.len() != table.header.len() {
@@ -461,7 +479,7 @@ pub fn profile_grid(table: &Table) -> Vec<GridColumnProfile> {
     let mut profiles = Vec::with_capacity(table.header.len());
     for (col, name) in table.header.iter().enumerate() {
         let mut kinds: Vec<GridColumnType> = Vec::new();
-        let mut distinct: Vec<String> = Vec::new();
+        let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
         let (mut non_empty, mut empty, mut max_cell_chars) = (0usize, 0usize, 0usize);
         let (mut min, mut max, mut sum) = (None::<f64>, None::<f64>, 0.0f64);
         let mut numeric_cells = 0usize;
@@ -477,9 +495,8 @@ pub fn profile_grid(table: &Table) -> Vec<GridColumnProfile> {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
-            let key = cell.trim().to_string();
-            if distinct.len() < 1_024 && !distinct.contains(&key) {
-                distinct.push(key);
+            if distinct.len() < 1_024 {
+                distinct.insert(cell.trim().to_string());
             }
             if matches!(kind, GridColumnType::Integer | GridColumnType::Decimal) {
                 if let Some(value) = parse_grid_number(cell) {
@@ -516,7 +533,14 @@ pub fn profile_grid(table: &Table) -> Vec<GridColumnProfile> {
             max_cell_chars,
             numeric_min: if numeric { min } else { None },
             numeric_max: if numeric { max } else { None },
-            numeric_sum: if numeric { Some(sum) } else { None },
+            // Finite cells can still overflow the sum to
+            // inf/NaN; report no sum rather than a
+            // non-finite one.
+            numeric_sum: if numeric && sum.is_finite() {
+                Some(sum)
+            } else {
+                None
+            },
         });
     }
     profiles
@@ -571,14 +595,12 @@ pub fn sort_grid(table: &Table, column: usize, ascending: bool) -> Result<Table,
 /// Drop exact duplicate rows, keeping first occurrences.
 /// Returns the new table and how many rows were removed.
 pub fn dedupe_grid(table: &Table) -> (Table, usize) {
-    let mut seen: Vec<&Vec<String>> = Vec::new();
+    let mut seen: std::collections::HashSet<&Vec<String>> = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for row in &table.rows {
-        if seen.contains(&row) {
-            continue;
+        if seen.insert(row) {
+            rows.push(row.clone());
         }
-        seen.push(row);
-        rows.push(row.clone());
     }
     let removed = table.rows.len() - rows.len();
     (
@@ -651,7 +673,23 @@ pub fn select_grid_columns(table: &Table, names: &[&str]) -> Result<Table, Strin
 
 /// Result of converting one entry's table, with profiles and
 /// warnings a UI should surface alongside the output.
-#[derive(Clone, Debug, PartialEq)]
+/// Hand-written `Debug`: payload text must never ride a
+/// `{:?}` into logs (proof rounds 10-12). Counts only.
+impl std::fmt::Debug for GridConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GridConversion")
+            .field("output_bytes", &self.output.len())
+            .field("format", &self.format)
+            .field("rows", &self.rows)
+            .field("columns", &self.columns)
+            .field("delimiter_label", &self.delimiter_label)
+            .field("profiles", &self.profiles.len())
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct GridConversion {
     pub output: String,
     pub format: GridFormat,

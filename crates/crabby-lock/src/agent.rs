@@ -144,7 +144,9 @@ impl AgentApi {
             vpn_active: network.vpn_active,
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures,
-            auto_lock_idle_minutes: policy.idle_minutes,
+            // Directly-constructed policies are not trusted:
+            // report the same clamped range persist enforces.
+            auto_lock_idle_minutes: policy.idle_minutes.map(|m| m.clamp(1, 480)),
             lock_on_suspend: policy.lock_on_suspend,
         })
     }
@@ -338,6 +340,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         };
         let battery = BatteryStatus::new(82, BatteryState::Discharging, Some(215));
         let network = NetworkStatus {

@@ -841,7 +841,7 @@ pub fn validate_label(fs_type: &str, label: &str) -> Vec<LabelIssue> {
         issues.push(LabelIssue::TooLong { max, got: count });
     }
     for ch in label.chars() {
-        let invalid = ch.is_control()
+        let invalid = crate::dup_detect::is_hostile_char(ch)
             || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             || (class == FsClass::Fat && matches!(ch, '.' | ',' | ';' | '=' | '[' | ']' | '+'));
         if invalid {
@@ -1736,3 +1736,15 @@ The command completed successfully.
         }
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_label_rejects_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            assert!(validate_label("ntfs", &format!("Da{c}ta")).iter().any(|i| matches!(i, LabelIssue::InvalidChar(_))), "{c:?} accepted");
+        }
+    }
+}
+

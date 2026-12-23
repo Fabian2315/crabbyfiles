@@ -115,11 +115,27 @@ pub fn find_matches_with(
     }
     let sensitive = options.case.sensitive(query);
     let needle: Vec<char> = query.chars().flat_map(|c| fold(c, sensitive)).collect();
-    let qlen = query.chars().count();
+    let qchars: Vec<char> = query.chars().collect();
+    let qlen = qchars.len();
+    // KMP failure table: plain find was O(n*m) on
+    // a^100k-style queries, and whole-word re-collected the
+    // query per hit (proof 12).
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
     let mut out = Vec::new();
     for (line_idx, line) in lines.iter().enumerate() {
-        // Folded char stream plus, for each folded char, the cell
-        // column it came from (lowercasing can expand a char).
+        if out.len() >= MAX_PLAIN_MATCHES {
+            break;
+        }
         let mut hay: Vec<char> = Vec::new();
         let mut cols: Vec<usize> = Vec::new();
         for (col, c) in line.chars().enumerate() {
@@ -133,30 +149,40 @@ pub fn find_matches_with(
             if !options.whole_word {
                 return true;
             }
-            let q: Vec<char> = query.chars().collect();
-            let before_ok = !is_word_char(q[0]) || col == 0 || !is_word_char(cells[col - 1]);
+            let before_ok = !is_word_char(qchars[0]) || col == 0 || !is_word_char(cells[col - 1]);
             let end = col + qlen;
-            let after_ok =
-                !is_word_char(q[q.len() - 1]) || end >= cells.len() || !is_word_char(cells[end]);
+            let after_ok = !is_word_char(qchars[qchars.len() - 1])
+                || end >= cells.len()
+                || !is_word_char(cells[end]);
             before_ok && after_ok
         };
+        let mut matched = 0usize; // needle prefix length
         let mut i = 0usize;
-        while i + needle.len() <= hay.len() {
-            if hay[i..i + needle.len()] == needle[..] && whole_word_ok(cols[i]) {
-                out.push(SearchMatch {
-                    line: line_idx,
-                    col: cols[i],
-                    len: qlen,
-                });
-                // Resume after this match's cells, not after the
-                // folded needle, so expansions cannot re-match
-                // inside the same cells.
-                let end_col = cols[i] + qlen;
-                while i < hay.len() && cols[i] < end_col {
-                    i += 1;
+        while i < hay.len() && out.len() < MAX_PLAIN_MATCHES {
+            while matched > 0 && hay[i] != needle[matched] {
+                matched = fail[matched - 1];
+            }
+            if hay[i] == needle[matched] {
+                matched += 1;
+            }
+            i += 1;
+            if matched == needle.len() {
+                let start = i - needle.len();
+                if whole_word_ok(cols[start]) {
+                    out.push(SearchMatch {
+                        line: line_idx,
+                        col: cols[start],
+                        len: qlen,
+                    });
+                    // Resume after this match's cells.
+                    let end_col = cols[start] + qlen;
+                    while i < hay.len() && cols[i] < end_col {
+                        i += 1;
+                    }
+                    matched = 0;
+                } else {
+                    matched = fail[matched - 1];
                 }
-            } else {
-                i += 1;
             }
         }
     }
@@ -165,9 +191,11 @@ pub fn find_matches_with(
 
 /// Match cap for regex find. Scrollback is bounded (2,000
 /// lines of grid width), so this only bites on a pattern like
-/// `.` over a huge grid; plain find keeps its historical
-/// uncapped behaviour.
+/// `.` over a huge grid.
 pub const MAX_REGEX_MATCHES: usize = 100_000;
+/// Match cap for plain find (proof 12): a one-char query over
+/// hostile scrollback must not mint unbounded matches.
+pub const MAX_PLAIN_MATCHES: usize = 100_000;
 
 /// [`find_matches_with`] that reports a regex pattern error
 /// instead of returning no matches, so the find bar can show
@@ -239,6 +267,9 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
     if matches.is_empty() {
         return None;
     }
+    // A forged/stale `current` past the end wraps from the
+    // clamped position instead of overflowing (proof 9).
+    let current = current.map(|i| i.min(matches.len() - 1));
     Some(match (current, forward) {
         (None, true) => 0,
         (None, false) => matches.len() - 1,

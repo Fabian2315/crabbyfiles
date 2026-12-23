@@ -537,13 +537,18 @@ fn parse_graph_datetime(value: Option<&Json>) -> Option<(DateTime, TimeZone)> {
     );
     let zone = if zone_name.eq_ignore_ascii_case("UTC") {
         TimeZone::utc()
-    } else if zone_name.contains('/') {
-        TimeZone::named(zone_name)
     } else {
-        // Windows zone names ("Eastern Standard Time") are
-        // not IANA; keep wall time, labelled floating rather
-        // than pretending a conversion happened.
-        TimeZone::floating()
+        // IANA names and Windows zone names ("Eastern Standard
+        // Time", which is what Graph usually sends) both
+        // resolve through the embedded table; a name with no
+        // known rules keeps wall time, labelled floating
+        // rather than pretending a conversion happened.
+        let named = TimeZone::named(zone_name);
+        if named.offset_is_known() {
+            named
+        } else {
+            TimeZone::floating()
+        }
     };
     Some((dt, zone))
 }
