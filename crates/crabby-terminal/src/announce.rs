@@ -307,8 +307,15 @@ impl Announcer {
 
     fn prune_expired(&mut self, now_ms: u64) {
         let before = self.queue.len();
-        self.queue
-            .retain(|a| (0..EXPIRY_MS as i128).contains(&age_ms(now_ms, a.created_ms)));
+        // proof21: a future-dated announcement (clock
+        // stepped back) has negative age and was pruned as
+        // expired. Keep it within one expiry window of
+        // clock regression; an absurdly future stamp still
+        // prunes so the queue recovers (proof14).
+        self.queue.retain(|a| {
+            let age = age_ms(now_ms, a.created_ms);
+            age > -(EXPIRY_MS as i128) && age < EXPIRY_MS as i128
+        });
         self.expired += (before - self.queue.len()) as u64;
     }
 }

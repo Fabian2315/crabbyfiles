@@ -603,7 +603,7 @@ pub fn summary(plan: &PlaybackPlan) -> String {
     // forged audit, so they are not echoed here; the
     // dropped count itself is capped at the event cap.
     format!(
-        "cast playback: {} event(s), duration={}ms playback={}ms, {} keyframe(s), {} chapter(s), input_events={} osc52={} bad_resizes={} out_of_order={} over_duration={} dropped={} truncated={}",
+        "cast playback: {} event(s), duration={}ms playback={}ms, {} keyframe(s), {} chapter(s), input_events={} osc52={} osc52_unaudited={} chapters_dropped={} bad_resizes={} out_of_order={} over_duration={} dropped={} truncated={}",
         plan.events().len(),
         plan.events().last().map(|e| e.time_ms).unwrap_or(0),
         plan.playback_times.last().copied().unwrap_or(0),
@@ -611,11 +611,19 @@ pub fn summary(plan: &PlaybackPlan) -> String {
         plan.chapters().len(),
         input_events,
         osc52,
+        // proof21: osc52 is a lower bound past the audit
+        // budget; echo the unaudited count (capped like the
+        // other audit echoes) so it cannot read as a total.
+        plan.audit.osc52_unaudited_events.min(MAX_EVENTS),
+        plan.audit.chapters_dropped.min(MAX_EVENTS),
         bad_resizes,
         plan.audit.out_of_order.min(MAX_EVENTS),
         plan.audit.over_duration.min(MAX_EVENTS),
         plan.audit.dropped_events.min(MAX_EVENTS),
-        plan.truncated || plan.audit.dropped_events > 0
+        plan.truncated
+            || plan.audit.dropped_events > 0
+            || plan.audit.osc52_unaudited_events > 0
+            || plan.audit.chapters_dropped > 0
     )
 }
 

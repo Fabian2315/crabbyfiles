@@ -299,7 +299,13 @@ impl LinkPlan {
         // credentials / http / a non-default port / an
         // executable file path must not read as Open.
         let mut out: Vec<Risk> = Vec::new();
-        for risk in &self.risks {
+        // proof21: examined-bound the scan itself; summary/
+        // confirm_reasons called this without the
+        // effective_verdict cap and scanned a forged vec
+        // whole. Past 4096 the verdict is Refuse regardless
+        // (effective_verdict), so nothing is hidden by
+        // stopping here.
+        for risk in self.risks.iter().take(4096) {
             if !out.contains(risk) {
                 out.push(*risk);
                 if out.len() >= 16 {
@@ -322,6 +328,9 @@ impl LinkPlan {
     pub fn confirm_reasons(&self) -> Vec<&'static str> {
         if self.effective_verdict() == Verdict::Open {
             return Vec::new();
+        }
+        if self.risks.len() > 4096 {
+            return vec!["the link plan carries an implausible number of risks"];
         }
         self.deduped_risks().iter().map(|r| r.describe()).collect()
     }
@@ -1027,18 +1036,37 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         }
     }
     // Visible-text mismatch: the OSC 8 lie.
-    if !visible.trim().is_empty() {
+    // Bound before trimming (proof21): visible.trim() scanned
+    // a whitespace flood whole, and an over-long whitespace
+    // visible text read as "no lie" although whatever it
+    // hides past the examined bound is unverifiable.
+    let bounded_visible: String = visible.chars().take(MAX_VISIBLE_CHARS + 64).collect();
+    let visible_trimmed = bounded_visible.trim();
+    if visible_trimmed.is_empty() && visible.len() > bounded_visible.len() {
+        push(Risk::VisibleTextHostMismatch, &mut risks);
+    }
+    if !visible_trimmed.is_empty() {
         // Userinfo in the visible URL (bank.example@evil)
         // reduces to the real host and hid the lie, and
         // smuggled characters in a host-shaped label made
         // extraction return None (proof 20). Both are
-        // mismatch signals in themselves.
-        let bounded_visible: String = visible.chars().take(MAX_VISIBLE_CHARS + 64).collect();
-        let visible_trimmed = bounded_visible.trim();
+        // mismatch signals in themselves. proof21: bare-form
+        // userinfo (bank.example@evil.example, no scheme)
+        // hid the same lie.
         let visible_authority = visible_trimmed
             .split_once("://")
             .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""));
-        if visible_authority.is_some_and(|a| a.contains('@')) {
+        let bare_userinfo = !visible_trimmed.contains("://")
+            && visible_trimmed
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|authority| {
+                    authority
+                        .rsplit_once('@')
+                        .is_some_and(|(user, _)| user.contains('.'))
+                });
+        if visible_authority.is_some_and(|a| a.contains('@')) || bare_userinfo && scheme != "mailto"
+        {
             push(Risk::VisibleTextHostMismatch, &mut risks);
         } else if has_smuggled(visible_trimmed) {
             let stripped: String = visible_trimmed
@@ -1051,14 +1079,34 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
                 push(Risk::VisibleTextHostMismatch, &mut risks);
             }
         }
+        // The host the visible text claims must be the host
+        // the target reaches (proof21: file/mailto targets
+        // have an empty parsed host, so the check was skipped
+        // entirely; mailto compares against the address
+        // domain, file against localhost/empty).
+        let target_host = if scheme == "mailto" {
+            parsed
+                .path
+                .rsplit_once('@')
+                .map(|(_, domain)| domain.to_lowercase())
+                .unwrap_or_default()
+        } else {
+            host.clone()
+        };
         if let Some(vhost) = visible_text_host(visible) {
-            if !host.is_empty() && vhost != host {
-                // www. equivalence is not a lie.
-                let strip = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_string();
-                if strip(&vhost) != strip(&host) {
-                    push(Risk::VisibleTextHostMismatch, &mut risks);
-                }
+            let strip = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_string();
+            if strip(&vhost) != strip(&target_host) {
+                push(Risk::VisibleTextHostMismatch, &mut risks);
             }
+        }
+        // A visible e-mail address naming a different mailbox
+        // than a mailto target is the same lie in address form.
+        if scheme == "mailto"
+            && visible_trimmed.contains('@')
+            && !visible_trimmed.contains(char::is_whitespace)
+            && !visible_trimmed.eq_ignore_ascii_case(&parsed.path)
+        {
+            push(Risk::VisibleTextHostMismatch, &mut risks);
         }
     }
     // The display host is shown in a confirmation dialog:
@@ -1087,6 +1135,9 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
 
 /// Content-free summary: verdict + risk codes, never the URI.
 pub fn summary(plan: &LinkPlan) -> String {
+    if plan.risks.len() > 4096 {
+        return "link policy: verdict=refuse, 1 risk(s) [excessive-forged-risks]".to_string();
+    }
     let codes: Vec<&str> = plan.deduped_risks().iter().map(|r| r.code()).collect();
     format!(
         "link policy: verdict={}, {} risk(s) [{}]",

@@ -727,6 +727,17 @@ impl ShellIntegration {
                         if let Some(output) = last.output_line {
                             last.end_line = Some(line.saturating_sub(1).max(output));
                             last.duration_ms = last.started_ms.map(|s| now_ms.saturating_sub(s));
+                        } else if last.command_line.is_some() || last.command.is_some() {
+                            // proof21: B/E seen but no C
+                            // (Ctrl-C at prompt): close the
+                            // dangling block instead of leaving
+                            // it open forever.
+                            let floor = last
+                                .command_line
+                                .unwrap_or(last.prompt_line)
+                                .max(last.prompt_line);
+                            last.end_line = Some(line.saturating_sub(1).max(floor));
+                            last.duration_ms = last.started_ms.map(|s| now_ms.saturating_sub(s));
                         } else if last.command_line.is_none() && last.command.is_none() {
                             // Pure prompt redraw (resize, Ctrl+L):
                             // move the pending prompt instead of

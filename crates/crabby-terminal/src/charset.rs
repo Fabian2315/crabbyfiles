@@ -219,7 +219,8 @@ pub fn parse_designation(input: &[u8]) -> Option<Designation> {
     };
     // Optional intermediate bytes 0x20..=0x2f, then a final
     // byte 0x30..=0x7e. Only `%` intermediates are folded;
-    // others still parse but resolve as unsupported.
+    // others are refused (proof21: they parsed as
+    // Unsupported despite the documented refusal).
     let mut idx = 0;
     let mut intermediate = None;
     while idx < rest.len() && (0x20..=0x2f).contains(&rest[idx]) {
@@ -237,7 +238,8 @@ pub fn parse_designation(input: &[u8]) -> Option<Designation> {
         // %5 = DEC Supplemental, %6 = Portuguese, %4 =
         // Hebrew, %2 = Turkish: only %5 is table-mapped.
         Some(b'%') if final_byte == b'5' => Charset::DecSupplemental,
-        Some(_) => Charset::Unsupported(final_byte),
+        Some(b'%') => Charset::Unsupported(final_byte),
+        Some(_) => return None,
         None => Charset::from_designator(final_byte),
     };
     Some(Designation {

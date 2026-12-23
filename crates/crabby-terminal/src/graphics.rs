@@ -827,6 +827,33 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// proof21: a final f=100 transmission must actually carry
+/// a PNG header; non-PNG payloads parsed as ready. Only the
+/// header prefix is decoded.
+fn validate_png_payload(cmd: &KittyCommand) -> Result<(), GraphicsError> {
+    if !cmd.is_transmission()
+        || cmd.continuation
+        || cmd.more_chunks
+        || cmd.compressed
+        || cmd.format != KittyFormat::Png
+    {
+        return Ok(());
+    }
+    let prefix: String = cmd.payload_b64.chars().take(44).collect();
+    let decoded = base64_decode_capped(&prefix, 64).unwrap_or_default();
+    match png_dimensions(&decoded) {
+        Some((w, h)) => {
+            if cmd.width.is_some_and(|cw| cw != w) || cmd.height.is_some_and(|ch| ch != h) {
+                return Err(GraphicsError::Malformed(
+                    "kitty PNG dimensions do not match s=/v=",
+                ));
+            }
+            Ok(())
+        }
+        None => Err(GraphicsError::Malformed("kitty f=100 payload is not a PNG")),
+    }
+}
+
 /// Parse one kitty APC payload: the part after `ESC _`, i.e.
 /// `G<control>;<base64>` (payload optional for delete/put).
 pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
@@ -1060,6 +1087,7 @@ pub fn parse_kitty(payload: &[u8]) -> Result<KittyCommand, GraphicsError> {
         }
     }
     cmd.payload_b64 = b64.to_string();
+    validate_png_payload(&cmd)?;
     Ok(cmd)
 }
 
@@ -1073,6 +1101,18 @@ fn validate_kitty_operands(
     seen_keys: &std::collections::HashSet<char>,
 ) -> Result<(), GraphicsError> {
     if cmd.continuation {
+        // proof21: continuation chunks carry only m= and
+        // payload; a delete spec (or other semantic operand
+        // keys) on one was silently swallowed.
+        if cmd.delete.is_some()
+            || seen_keys
+                .iter()
+                .any(|k| matches!(k, 'd' | 'a' | 'f' | 's' | 'v' | 'o' | 'q' | 'C' | 'c' | 'r'))
+        {
+            return Err(GraphicsError::Malformed(
+                "kitty continuation chunk carries semantic operands",
+            ));
+        }
         return Ok(());
     }
     if cmd.delete.is_some() && cmd.action != KittyAction::Delete {
@@ -1255,6 +1295,7 @@ fn validate_kitty_chunk(cmd: &KittyCommand) -> Result<(), GraphicsError> {
         }
     }
     validate_kitty_operands(cmd, &std::collections::HashSet::new())?;
+    validate_png_payload(cmd)?;
     Ok(())
 }
 
@@ -1327,6 +1368,14 @@ impl KittyAssembler {
                 }
                 // Continuation chunks carry only m= (and payload)
                 // per spec; an id, if present, must agree.
+                // proof21: a delete spec on a continuation was
+                // swallowed as payload.
+                if chunk.delete.is_some() {
+                    self.abandon();
+                    return Err(GraphicsError::Malformed(
+                        "kitty continuation chunk carries a delete spec",
+                    ));
+                }
                 if let (Some(a), Some(b)) = (head.image_id, chunk.image_id) {
                     if a != b {
                         self.abandon();
@@ -1374,6 +1423,12 @@ impl KittyAssembler {
                             "assembled kitty payload length mismatch",
                         ));
                     }
+                    // proof21: validate the assembled whole
+                    // like a single shot: payload smuggled
+                    // onto a delete via continuations, and
+                    // non-PNG f=100 payloads, assembled ready.
+                    validate_kitty_operands(&done, &std::collections::HashSet::new())?;
+                    validate_png_payload(&done)?;
                     Ok(Some(done))
                 }
             }

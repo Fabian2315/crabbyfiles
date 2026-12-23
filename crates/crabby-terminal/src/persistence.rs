@@ -324,6 +324,24 @@ impl SessionState {
             {
                 return Err("refusing to save: cwd over the session cap".to_string());
             }
+            // proof21: a title carrying controls/spoof
+            // characters saved Ok as a different (sanitised)
+            // title, and a NUL cwd reloaded as empty.
+            if tab
+                .title
+                .chars()
+                .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            {
+                return Err("refusing to save: title contains control characters".to_string());
+            }
+            #[cfg(unix)]
+            if std::os::unix::ffi::OsStrExt::as_bytes(tab.cwd.as_os_str()).contains(&0) {
+                return Err("refusing to save: cwd contains NUL".to_string());
+            }
+            #[cfg(not(unix))]
+            if tab.cwd.to_string_lossy().contains('\0') {
+                return Err("refusing to save: cwd contains NUL".to_string());
+            }
             if tab.custom_title && sanitize_title(&tab.title).trim().is_empty() {
                 return Err("refusing to save: custom title is empty".to_string());
             }

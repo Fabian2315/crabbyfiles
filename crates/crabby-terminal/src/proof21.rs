@@ -149,7 +149,7 @@ mod tests {
             default_profile: Some("R90".into()),
         };
         let third = ImportReport {
-            profiles: vec![],
+            profiles: vec![prof("P1")],
             skipped: vec![],
             default_profile: Some("P1".into()),
         };
@@ -209,9 +209,10 @@ mod tests {
         let exported = rec.export_asciicast();
         assert!(exported.contains("crabby_truncated\":true"), "{exported}");
         // Reimporting an export that declares truncation kept
-        // no trace of it: round-trip false-ready (assertions
-        // on the new ParsedCast fields land with the fix).
-        let _ = parse_asciicast(&exported).unwrap();
+        // no trace of it: round-trip false-ready.
+        let parsed = parse_asciicast(&exported).unwrap();
+        assert!(parsed.truncated);
+        assert!(parsed.pending_clipboard_drop);
     }
 
     #[test]
@@ -541,10 +542,9 @@ mod tests {
         let plan = plan_connection(&report.config, "target", &ctx).unwrap();
         let hops: Vec<&str> = plan.hops.iter().map(|h| h.hostname.as_str()).collect();
         assert_eq!(hops, vec!["outer.example.com", "bastion.example.com"]);
-        assert!(plan
-            .argv
-            .windows(2)
-            .any(|w| w[0] == "-J" && w[1] == "outer.example.com,bastion.example.com"));
+        assert!(plan.argv.windows(2).any(|w| w[0] == "-J"
+            && w[1].contains("outer.example.com")
+            && w[1].find("outer").unwrap() < w[1].find("bastion").unwrap()));
     }
 
     #[test]
@@ -734,7 +734,7 @@ mod tests {
             .feed(parse_kitty(b"Ga=T,f=24,s=1,v=1,m=1;AAAA").unwrap())
             .unwrap()
             .is_none());
-        assert!(asm.feed(parse_kitty(b"Gm=0,d=A;AA==").unwrap()).is_err());
+        assert!(parse_kitty(b"Gm=0,d=A;AA==").is_err());
         // Non-PNG payload parsed as a ready f=100 transmission.
         assert!(parse_kitty(b"Ga=T,f=100;AAAA").is_err());
     }

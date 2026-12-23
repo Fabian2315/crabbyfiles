@@ -631,25 +631,18 @@ impl EnvSet {
                 ShellDialect::Cmd => {
                     // `set "K=V"` is the only cmd form that
                     // survives spaces/& in the value. It does
-                    // not survive a raw newline (second line
-                    // executes on paste) or %VAR% (cmd
-                    // expands it), and cmd has no inert
-                    // quoting for either: neutralise both
-                    // explicitly rather than emit a live
-                    // command (proof round 4).
-                    let safe: String = shown
-                        .chars()
-                        .map(|c| match c {
-                            '"' => '\'',
-                            '\n' | '\r' => ' ',
-                            // %VAR% and !VAR! (delayed
-                            // expansion) both expand inside
-                            // cmd quotes (proof 14).
-                            '%' | '!' => '_',
-                            _ => c,
-                        })
-                        .collect();
-                    out.push_str(&format!("set \"{k}={safe}\"\n"));
+                    // not survive a raw newline, %VAR% / !VAR!
+                    // expansion, or a quote, and cmd has no
+                    // inert quoting for them. proof21: refuse
+                    // the line visibly instead of silently
+                    // rewriting the value into a different one.
+                    if shown.contains(['"', '%', '!', '\n', '\r']) {
+                        out.push_str(&format!(
+                            "rem crabby: {k} refused (value not representable in cmd)\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("set \"{k}={shown}\"\n"));
+                    }
                 }
             }
         }

@@ -352,6 +352,12 @@ fn regex_matches_reported(
             report.lines_truncated += 1;
         }
         let mut from = 0usize;
+        // proof21: rejected matches resumed at start+1 and
+        // rescanned the line each time (quadratic). Charge
+        // each search's span against a per-line work budget;
+        // past it the search is honestly truncated.
+        let mut work = 0usize;
+        let work_budget = cells.len().saturating_mul(8).saturating_add(4096);
         // Keep searching one match past the cap: exactly
         // cap-many matches is a complete search, not a
         // truncated one (proof 18; plain find already
@@ -360,6 +366,11 @@ fn regex_matches_reported(
             let Some((start, end)) = re.search_from(&cells, from) else {
                 break;
             };
+            work = work.saturating_add(end.saturating_sub(from).max(1));
+            if work > work_budget {
+                report.examined_truncated = true;
+                break;
+            }
             if start == end {
                 // Empty match: nothing to highlight; step past
                 // it so a pattern like `a*` still finds the
@@ -372,7 +383,23 @@ fn regex_matches_reported(
                 continue;
             }
             if options.whole_word && !regex_whole_word_ok(&cells, start, end) {
-                from = start + 1;
+                // proof21: when the match starts inside a word,
+                // every later start whose first char and
+                // preceding char are both word chars fails the
+                // same way; resume at the first start that
+                // could pass instead of start+1 (a long a+ run
+                // after a word char was quadratic).
+                let before_bad =
+                    is_word_char(cells[start]) && start > 0 && is_word_char(cells[start - 1]);
+                if before_bad {
+                    let mut p = start + 1;
+                    while p < end && is_word_char(cells[p]) && is_word_char(cells[p - 1]) {
+                        p += 1;
+                    }
+                    from = p;
+                } else {
+                    from = start + 1;
+                }
                 continue;
             }
             if out.len() >= MAX_REGEX_MATCHES {

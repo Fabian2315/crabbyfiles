@@ -1733,7 +1733,8 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
 /// declared default profile.
 pub fn merge_reports(reports: Vec<ImportReport>) -> ImportReport {
     let mut merged = ImportReport::default();
-    for r in reports {
+    let report_count = reports.len();
+    for (index, r) in reports.into_iter().enumerate() {
         // Validate each report before applying merge caps
         // (proof 19): filling the examined room with
         // invalid profiles starved valid ones behind them,
@@ -1742,16 +1743,60 @@ pub fn merge_reports(reports: Vec<ImportReport>) -> ImportReport {
         // apply to kept profiles.
         let r = validate_report(r);
         let room = MAX_PROFILES.saturating_sub(merged.profiles.len());
-        if r.profiles.len() > room {
+        // proof21: reserve one skipped-note slot per later
+        // report, so an early report's note flood cannot
+        // silently starve later reports' notes (validate
+        // saw exactly 256 and added no omission marker).
+        let reserve = report_count - index - 1;
+        let note_room = |merged: &ImportReport| {
+            256usize
+                .saturating_sub(merged.skipped.len())
+                .saturating_sub(reserve)
+        };
+        if r.profiles.len() > room && note_room(&merged) > 0 {
             merged
                 .skipped
                 .push("profile limit reached; excess merged profiles not imported".to_string());
         }
+        let kept_names: Vec<String> = r
+            .profiles
+            .iter()
+            .take(room)
+            .map(|p| p.name.to_lowercase())
+            .collect();
         merged.profiles.extend(r.profiles.into_iter().take(room));
-        let room = 256usize.saturating_sub(merged.skipped.len());
+        let room = note_room(&merged);
+        let dropped_notes = r.skipped.len() > room;
         merged.skipped.extend(r.skipped.into_iter().take(room));
+        if dropped_notes
+            && merged.skipped.len() < 256
+            && !merged
+                .skipped
+                .iter()
+                .any(|s| s == "further skipped notes omitted")
+        {
+            // Only when a slot is actually free (the reserve
+            // for later reports is not ours to spend); the
+            // final validate adds its own marker past 256.
+            if merged.skipped.len() + reserve < 256 {
+                merged
+                    .skipped
+                    .push("further skipped notes omitted".to_string());
+            }
+        }
+        // proof21: a default naming a profile dropped by the
+        // merge cap must not block a later surviving default.
         if merged.default_profile.is_none() {
-            merged.default_profile = r.default_profile;
+            if let Some(default) = r.default_profile {
+                let in_kept = kept_names.contains(&default.to_lowercase())
+                    || merged
+                        .profiles
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&default));
+                if in_kept {
+                    merged.default_profile = Some(default);
+                }
+            }
         }
     }
     validate_report(merged)

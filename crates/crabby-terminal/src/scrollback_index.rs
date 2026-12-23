@@ -380,6 +380,19 @@ impl ScrollbackIndex {
                 reason: "index-degraded",
             };
         }
+        // proof21: index folding is one-char-in/one-char-out
+        // (İ indexes as i), while a query carrying the
+        // expanded fold (i + combining dot) or a character
+        // whose lowercase expands cannot be narrowed by
+        // trigrams without losing true matches.
+        if query.chars().any(|c| {
+            c.to_lowercase().count() > 1
+                || matches!(c as u32, 0x300..=0x36F | 0x483..=0x489 | 0x591..=0x5BD | 0x610..=0x61A | 0x64B..=0x65F | 0x20D0..=0x20F0 | 0xFE20..=0xFE2F)
+        }) {
+            return QueryPlan::ScanAll {
+                reason: "query-fold-expansion",
+            };
+        }
         let folded: Vec<char> = query.chars().take(MAX_QUERY_CHARS).map(fold_char).collect();
         if folded.len() < 3 {
             return QueryPlan::ScanAll {
@@ -535,7 +548,25 @@ impl ScrollbackIndex {
                 self.postings += 1;
             }
         }
-        self.next_id = base.saturating_add(other.next_id.saturating_sub(other.oldest_live));
+        // proof21: merging two at-cap indexes bypassed the
+        // indexed-line cap entirely (lines_indexed doubled,
+        // degraded=false). Lines past the cap are unindexed
+        // and degrade queries while live.
+        let live_before = base.saturating_sub(self.oldest_live);
+        let other_live = other.next_id.saturating_sub(other.oldest_live);
+        if live_before.saturating_add(other_live) > MAX_INDEXED_LINES as u64 {
+            let keep = (MAX_INDEXED_LINES as u64).saturating_sub(live_before);
+            if other_live > keep {
+                self.mark_unindexed_range(
+                    base.saturating_add(keep),
+                    base.saturating_add(other_live - 1),
+                );
+                self.lines_overflowed = self
+                    .lines_overflowed
+                    .saturating_add((other_live - keep) as usize);
+            }
+        }
+        self.next_id = base.saturating_add(other_live);
         self.lines_overflowed = self.lines_overflowed.saturating_add(other.lines_overflowed);
         self.lines_truncated = self.lines_truncated.saturating_add(other.lines_truncated);
         // Only the other index's *live* unindexed ranges
