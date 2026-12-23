@@ -359,6 +359,12 @@ impl NotificationAssembler {
             payload.to_string()
         };
         if id.is_empty() {
+            if !done {
+                // `d=0` promises more chunks; without an id
+                // they can never join, so completing now
+                // would notify twice (proof 13).
+                return None;
+            }
             // No id: cannot chunk; treat as one-shot.
             let urgency = urgency.unwrap_or_default();
             return if kind == "body" {
@@ -637,10 +643,10 @@ impl Progress {
     pub fn label(self) -> String {
         match self.state {
             ProgressState::Remove => "progress cleared".to_string(),
-            ProgressState::Normal => format!("{}%", self.percent),
-            ProgressState::Error => format!("error at {}%", self.percent),
+            ProgressState::Normal => format!("{}%", self.percent.min(100)),
+            ProgressState::Error => format!("error at {}%", self.percent.min(100)),
             ProgressState::Indeterminate => "working\u{2026}".to_string(),
-            ProgressState::Paused => format!("paused at {}%", self.percent),
+            ProgressState::Paused => format!("paused at {}%", self.percent.min(100)),
         }
     }
 }

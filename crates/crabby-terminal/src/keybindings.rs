@@ -607,6 +607,11 @@ impl Conflict {
 /// Every conflict in `bindings`, in table order. The default
 /// table has none (pinned by test).
 pub fn conflicts(bindings: &[Binding]) -> Vec<Conflict> {
+    // A forged slice must not mint unbounded conflicts:
+    // examine a bounded prefix (parsed tables are far
+    // smaller) and report one conflict per chord/action
+    // shape (proof 13).
+    let bindings = &bindings[..bindings.len().min(1024)];
     let mut out = Vec::new();
     let mut first_by_chord: std::collections::HashMap<Chord, Action> =
         std::collections::HashMap::new();

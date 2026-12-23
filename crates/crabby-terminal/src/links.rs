@@ -116,10 +116,16 @@ fn trim_token(token: &str) -> &str {
 /// allocating; it is skipped whole rather than classified
 /// into an unbounded `target` string.
 pub const MAX_LINK_TOKEN_CHARS: usize = 4096;
+/// Most chars of one line scanned for links, and most
+/// links returned: a hostile megabyte line must not
+/// allocate a char vec / link list without bound
+/// (proof 13).
+pub const MAX_LINK_LINE_CHARS: usize = 65_536;
+pub const MAX_LINKS_PER_LINE: usize = 4096;
 
 /// All links in one rendered line, left to right, non-overlapping.
 pub fn find_links(line: &str) -> Vec<Link> {
-    let chars: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = line.chars().take(MAX_LINK_LINE_CHARS).collect();
     let mut out: Vec<Link> = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -156,6 +162,9 @@ pub fn find_links(line: &str) -> Vec<Link> {
             {
                 i += link.len;
                 out.push(link);
+                if out.len() >= MAX_LINKS_PER_LINE {
+                    break;
+                }
                 continue;
             }
             i = j;
