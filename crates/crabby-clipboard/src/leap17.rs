@@ -96,12 +96,40 @@ pub const MAX_SERIES_MAGNITUDE: f64 = 1.0e15;
 /// below passes through: sensitive entries are dropped here,
 /// before any of their text is touched by Leap-17 code.
 fn visible_entries(history: &History) -> Vec<&Entry> {
-    history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_LEAP17_ENTRIES)
-        .collect()
+    // Bounded gate (Leap-18 pattern): examined-entry cap,
+    // O(1) flag skip, oversize skip before detection, and
+    // sensitivity/parse byte budgets charged before the
+    // detector runs. Filtering first and capping after
+    // would scan an unbounded history.
+    const MAX_EXAMINED: usize = 8_192;
+    const MAX_SENSITIVITY_BYTES: usize = 4 << 20;
+    const MAX_PARSE_BYTES: usize = 4 << 20;
+    let mut out: Vec<&Entry> = Vec::new();
+    let mut sensitivity_bytes = 0usize;
+    let mut parse_bytes = 0usize;
+    for entry in history.entries.iter().take(MAX_EXAMINED) {
+        if out.len() >= MAX_LEAP17_ENTRIES {
+            break;
+        }
+        if entry.sensitive {
+            continue;
+        }
+        if entry.text.len() > MAX_LEAP17_SCAN_BYTES {
+            continue;
+        }
+        if sensitivity_bytes.saturating_add(entry.text.len()) > MAX_SENSITIVITY_BYTES
+            || parse_bytes.saturating_add(entry.text.len()) > MAX_PARSE_BYTES
+        {
+            continue;
+        }
+        sensitivity_bytes += entry.text.len();
+        if entry.is_sensitive() {
+            continue;
+        }
+        parse_bytes += entry.text.len();
+        out.push(entry);
+    }
+    out
 }
 
 /// Gate for text handed in directly: bounded and not
@@ -121,13 +149,17 @@ fn check_text(text: &str) -> Result<(), String> {
 
 /// Gate for a single entry.
 fn check_entry(entry: &Entry) -> Result<(), String> {
-    if entry.is_sensitive() {
+    if entry.sensitive {
         return Err("sensitive entries are refused".into());
     }
     if entry.text.len() > MAX_LEAP17_SCAN_BYTES {
         return Err(format!(
             "entry exceeds {MAX_LEAP17_SCAN_BYTES} byte scan cap"
         ));
+    }
+    // Detector last, after the O(1) flag and length gates.
+    if entry.is_sensitive() {
+        return Err("sensitive entries are refused".into());
     }
     Ok(())
 }
@@ -3636,7 +3668,9 @@ mod tests {
             secret_entry(3, 0),
         ]);
         let census = env_census_history(&h, 10).unwrap();
-        assert_eq!(census.scanned, 2);
+        // MY_CREDENTIAL is generic-sensitive now, so it is
+        // excluded before counting like any other secret.
+        assert_eq!(census.scanned, 1);
         assert_eq!(census.env_shaped, 1);
         assert_eq!(census.hits[0].0, 1);
     }

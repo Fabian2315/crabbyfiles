@@ -46,6 +46,8 @@ pub const MAX_BATCH_LINES: usize = 4096;
 pub const MAX_FIRINGS_PER_BATCH: usize = 256;
 /// Default per-rule cooldown.
 pub const DEFAULT_COOLDOWN_MS: u64 = 5_000;
+/// Longest cooldown a rule may carry.
+pub const MAX_COOLDOWN_MS: u64 = 3_600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TriggerAction {
@@ -83,7 +85,7 @@ impl TriggerAction {
                 "action '{name}' refused: triggers never execute or type; \
                  output must not become code execution"
             )),
-            other => Err(format!("unknown trigger action '{other}'")),
+            _other => Err("unknown trigger action".to_string()),
         }
     }
 }
@@ -147,8 +149,21 @@ impl TriggerRule {
         if name.is_empty() || name.chars().count() > 64 {
             return Err("trigger name must be 1..=64 chars".to_string());
         }
-        if name.chars().any(|c| c.is_control()) {
+        if name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+        {
             return Err("trigger name contains control characters".to_string());
+        }
+        // The text format is `name | pattern | actions` per
+        // line: a separator or newline in either field
+        // round-trips into extra fields / whole injected
+        // rules (proof round 6).
+        if name.contains('|') {
+            return Err("trigger name must not contain '|'".to_string());
+        }
+        if pattern.contains(['\n', '\r']) {
+            return Err("trigger pattern must not contain a newline".to_string());
         }
         if pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_CHARS {
             return Err(format!("pattern must be 1..={MAX_PATTERN_CHARS} chars"));
@@ -191,7 +206,7 @@ impl TriggerRule {
         Ok(self)
     }
     pub fn with_cooldown(mut self, cooldown_ms: u64) -> Self {
-        self.cooldown_ms = cooldown_ms.min(3_600_000);
+        self.cooldown_ms = cooldown_ms.min(MAX_COOLDOWN_MS);
         self
     }
     pub fn once(mut self) -> Self {
@@ -267,10 +282,42 @@ impl TriggerSet {
         if self.rules.len() >= MAX_RULES {
             return Err(format!("too many trigger rules (cap {MAX_RULES})"));
         }
-        if self.rules.iter().any(|r| r.name == rule.name) {
-            return Err(format!("duplicate trigger name '{}'", rule.name));
+        // Revalidate and recompile: the rule's fields are pub,
+        // so a forged/mutated rule can carry a stored pattern
+        // that no longer matches its compiled regex (firing on
+        // the old pattern while `to_text` persists the new
+        // one), empty/duplicate actions, a spoof-format name,
+        // or an unvalidated colour (proof round 9). Firing
+        // state is preserved.
+        if rule.actions.is_empty() {
+            return Err("trigger needs at least one action".to_string());
         }
-        self.rules.push(rule);
+        if rule.cooldown_ms > MAX_COOLDOWN_MS {
+            // Refuse, do not clamp silently (proof 13).
+            return Err("trigger cooldown exceeds the cap".to_string());
+        }
+        let mut actions: Vec<TriggerAction> = Vec::new();
+        for action in &rule.actions {
+            if actions.contains(action) {
+                return Err("duplicate trigger action".to_string());
+            }
+            actions.push(*action);
+        }
+        let mut clean = TriggerRule::new(&rule.name, &rule.pattern, rule.insensitive, actions)?;
+        if let Some(color) = &rule.color {
+            clean = clean.with_color(color)?;
+        }
+        clean = clean.with_cooldown(rule.cooldown_ms);
+        clean.once = rule.once;
+        clean.enabled = rule.enabled;
+        clean.last_fired_ms = rule.last_fired_ms;
+        clean.fired_count = rule.fired_count;
+        clean.suppressed_count = rule.suppressed_count;
+        clean.armed = rule.armed;
+        if self.rules.iter().any(|r| r.name == clean.name) {
+            return Err(format!("duplicate trigger name '{}'", clean.name));
+        }
+        self.rules.push(clean);
         Ok(())
     }
 
@@ -336,7 +383,7 @@ impl TriggerSet {
                 }
                 let matched: String = chars[span.0..span.1]
                     .iter()
-                    .filter(|c| !c.is_control())
+                    .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
                     .take(120)
                     .collect();
                 report.firings.push(Firing {
@@ -453,37 +500,62 @@ fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
     // the pattern compiles with the right case sensitivity.
     let mut options: Vec<(String, String)> = Vec::new();
     for part in &parts[3..] {
+        // Never echo the option: it is the hostile text.
         let (k, v) = part
             .split_once('=')
-            .ok_or_else(|| format!("bad option '{part}' (want key=value)"))?;
+            .ok_or_else(|| "bad trigger option (want key=value)".to_string())?;
+        // Duplicate options are refused, not last-wins:
+        // `enabled=0 | enabled=1` must not silently re-enable
+        // a rule a reviewer read as disabled (proof round 9).
+        if options.iter().any(|(seen, _)| seen == k.trim()) {
+            return Err(format!("duplicate trigger option '{}'", k.trim()));
+        }
         if k.trim() == "insensitive" {
-            insensitive = v.trim() == "1";
+            insensitive = match v.trim() {
+                "1" => true,
+                "0" => false,
+                _ => return Err("bad insensitive value".to_string()),
+            };
         }
         options.push((k.trim().to_string(), v.trim().to_string()));
     }
     let mut actions = Vec::new();
     for name in parts[2].split(',') {
         let action = TriggerAction::from_name(name.trim())?;
-        if !actions.contains(&action) {
-            actions.push(action);
+        if actions.contains(&action) {
+            return Err("duplicate trigger action".to_string());
         }
+        actions.push(action);
     }
     let mut rule = TriggerRule::new(&parts[0], &parts[1], insensitive, actions)?;
     for (k, v) in options {
         match k.as_str() {
             "color" => rule = rule.with_color(&v)?,
             "cooldown_ms" => {
-                let ms: u64 = v.parse().map_err(|_| format!("bad cooldown_ms '{v}'"))?;
+                // Canonical decimal only (`+5`/`005` are not
+                // spellings `to_text` emits); do not echo `v`.
+                let canonical = !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_digit())
+                    && !(v.len() > 1 && v.starts_with('0'));
+                let ms: u64 = canonical
+                    .then(|| v.parse().ok())
+                    .flatten()
+                    .filter(|ms| *ms <= MAX_COOLDOWN_MS)
+                    .ok_or_else(|| "bad cooldown_ms".to_string())?;
                 rule = rule.with_cooldown(ms);
             }
-            "once" => {
-                if v == "1" {
-                    rule = rule.once();
-                }
-            }
-            "enabled" => rule.enabled = v != "0",
+            "once" => match v.as_str() {
+                "1" => rule = rule.once(),
+                "0" => {}
+                _ => return Err("bad once value".to_string()),
+            },
+            "enabled" => match v.as_str() {
+                "1" => rule.enabled = true,
+                "0" => rule.enabled = false,
+                _ => return Err("bad enabled value".to_string()),
+            },
             "insensitive" => {}
-            other => return Err(format!("unknown option '{other}'")),
+            _other => return Err("unknown trigger option".to_string()),
         }
     }
     Ok(rule)

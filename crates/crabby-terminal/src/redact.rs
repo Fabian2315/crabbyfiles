@@ -150,11 +150,27 @@ const SECRET_KEYWORDS: &[&str] = &[
     "session_key",
     "encryption_key",
     "signing_key",
+    "passphrase",
+    "passcode",
+    "cookie",
+    "database_url",
 ];
 
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    SECRET_KEYWORDS.iter().any(|k| lower.contains(k)) || lower.ends_with("_key") || lower == "key"
+    if SECRET_KEYWORDS.iter().any(|k| lower.contains(k))
+        || lower.ends_with("_key")
+        || lower == "key"
+    {
+        return true;
+    }
+    // Short names match as whole segments only, so
+    // `auth=`/`session=`/`dsn=` redact but `author=` and
+    // `session_count=`-style neighbours are judged by
+    // their other segments (proof 14).
+    lower
+        .split(['_', '-'])
+        .any(|segment| matches!(segment, "auth" | "session" | "dsn" | "passwd"))
 }
 
 /// A candidate span found by a detector: char range + kind.
@@ -235,9 +251,7 @@ pub fn redact(input: &str) -> RedactionReport {
 
 fn push_clean(out: &mut String, chars: &[char], stripped: &mut usize) {
     for &c in chars {
-        if (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
-        {
+        if (c.is_control() && c != '\n' && c != '\t') || crate::proof3::is_spoof_format(c) {
             *stripped = stripped.saturating_add(1);
         } else {
             out.push(c);
@@ -521,9 +535,9 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                         value_start += 1;
                     }
                 }
-                if let Some(end) = value_span(chars, value_start) {
+                if let Some((start, end)) = value_span_quoted(chars, value_start) {
                     out.push(Candidate {
-                        start: value_start,
+                        start,
                         end,
                         kind: SecretKind::CliFlag,
                     });
@@ -563,15 +577,10 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
                         value_start = Some(k);
                     }
                 }
-                if let Some(mut vs) = value_start {
-                    // Skip an opening quote; redact inside it.
-                    let quoted = vs < chars.len() && (chars[vs] == '"' || chars[vs] == '\'');
-                    if quoted {
-                        vs += 1;
-                    }
-                    if let Some(end) = value_span(chars, vs) {
+                if let Some(vs) = value_start {
+                    if let Some((start, end)) = value_span_quoted(chars, vs) {
                         out.push(Candidate {
-                            start: vs,
+                            start,
                             end,
                             kind: if name.chars().all(|c| !c.is_ascii_lowercase()) {
                                 SecretKind::EnvAssignment
@@ -591,6 +600,47 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
     }
 }
 
+/// Value span honouring quotes: `"correct horse battery"`
+/// is one value, spaces included (proof round 11: the
+/// unquoted span stopped at the first space, leaking the
+/// rest of a quoted secret). Returns the span *inside*
+/// the quotes so the quotes themselves survive. An
+/// unterminated quote runs to end of input — over-redact
+/// rather than leak.
+fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    if at < chars.len() && (chars[at] == '"' || chars[at] == '\'') {
+        let quote = chars[at];
+        let start = at + 1;
+        let mut end = start;
+        while end < chars.len() && chars[end] != quote && chars[end] != '\n' {
+            // Backslash escapes the next char inside double
+            // quotes; it does not end the value.
+            if quote == '"' && chars[end] == '\\' && end + 1 < chars.len() {
+                end += 1;
+            }
+            end += 1;
+        }
+        if end - start < MIN_SECRET_CHARS {
+            return None;
+        }
+        let lower: String = chars[start..end]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if matches!(
+            lower.trim(),
+            "null" | "true" | "false" | "none" | "undefined" | "changeme" | "example"
+        ) || starts_with_at(chars, start, "[REDACTED")
+            || starts_with_at(chars, start, "${")
+        {
+            return None;
+        }
+        Some((start, end))
+    } else {
+        value_span(chars, at).map(|end| (at, end))
+    }
+}
+
 /// Span of a value starting at `at`: up to whitespace/quote/
 /// delimiter, at least [`MIN_SECRET_CHARS`], not a placeholder
 /// or obvious non-secret (`null`, `true`, `${VAR}`, `***`).
@@ -606,7 +656,11 @@ fn value_span(chars: &[char], at: usize) -> Option<usize> {
     let mut end = at;
     while end < chars.len() {
         let c = chars[end];
-        if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>') {
+        // ',' and ';' are value characters, not terminators:
+        // stopping there emitted the tail in clear (proof
+        // 14). Over-redacting a trailing delimiter is the
+        // safe direction.
+        if c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>') {
             break;
         }
         end += 1;

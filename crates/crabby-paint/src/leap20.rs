@@ -45,6 +45,11 @@ pub const MAX_LEAP20_PIXELS: usize = 4_194_304;
 /// Work budget: checked products of cost factors must stay
 /// under this bound.
 pub const MAX_LEAP20_WORK: usize = 536_870_912;
+/// Largest SGM disparity volume (pixels x disparities).
+/// Cost + aggregate + per-pass previous volumes are three
+/// live u32 volumes, so the work cap alone allowed
+/// ~1.3 GiB of allocation (proof round 13).
+pub const MAX_SGM_VOLUME_ENTRIES: usize = 33_554_432;
 /// Largest stereo disparity searched (pixels).
 pub const MAX_DISPARITY: u32 = 256;
 /// Largest census window radius (7x7 window, 48-bit signature).
@@ -59,6 +64,10 @@ pub const MAX_SDF_PRIMITIVES: usize = 256;
 pub const MAX_RADON_ANGLES: u32 = 720;
 /// Most points in a k-d tree / DBSCAN point set.
 pub const MAX_CLUSTER_POINTS: usize = 65_536;
+/// Most sorted-insert work (points x k) one k-nearest
+/// query may do: the best list insertion is O(n*k) element
+/// moves, uncharged before proof round 14.
+pub const MAX_KNN_WORK: usize = 16_777_216;
 /// Most points in agglomerative clustering (cubic algorithm).
 pub const MAX_HIERARCHICAL_POINTS: usize = 384;
 /// Largest symmetric matrix side for Jacobi eigendecomposition.
@@ -112,8 +121,18 @@ fn channels(color: u32) -> (u8, u8, u8, u8) {
 }
 
 fn luma(color: u32) -> f64 {
-    let (_, r, g, b) = channels(color);
-    0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
+    // Premultiplied: stored RGB under alpha 0 is invisible
+    // and semi-transparent colour counts only in proportion
+    // to its alpha (proof round 6, as in leap19).
+    let (a, r, g, b) = channels(color);
+    (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) * a as f64 / 255.0
+}
+
+/// Premultiplied RGB in 0..=255 channel units.
+fn premul_rgb(color: u32) -> [f64; 3] {
+    let (a, r, g, b) = channels(color);
+    let a = a as f64 / 255.0;
+    [r as f64 * a, g as f64 * a, b as f64 * a]
 }
 
 fn luma_field(canvas: &Canvas) -> Vec<f64> {
@@ -518,6 +537,12 @@ pub fn sgm_disparity(left: &Canvas, right: &Canvas, spec: &StereoSpec) -> Option
         return None;
     }
     let disparities = spec.max_disparity as usize + 1;
+    if w.checked_mul(h)
+        .and_then(|px| px.checked_mul(disparities))
+        .map_or(true, |e| e > MAX_SGM_VOLUME_ENTRIES)
+    {
+        return None;
+    }
     // pixels x disparities x (4 SGM paths + cost volume).
     if !work_ok(&[w * h, disparities, 5]) {
         return None;
@@ -544,6 +569,12 @@ pub fn stereo_consistency_check(
         return None;
     }
     let disparities = spec.max_disparity as usize + 1;
+    if w.checked_mul(h)
+        .and_then(|px| px.checked_mul(disparities))
+        .map_or(true, |e| e > MAX_SGM_VOLUME_ENTRIES)
+    {
+        return None;
+    }
     if !work_ok(&[w * h, disparities, 10]) {
         return None;
     }
@@ -596,19 +627,25 @@ pub fn fill_occlusions(map: &DisparityMap) -> Option<DisparityMap> {
             }
             continue;
         }
+        // Two-pointer sweep: rescanning valid_xs per invalid
+        // pixel was quadratic on alternating rows.
+        let mut next_valid = 0usize;
         for x in 0..w {
+            while next_valid < valid_xs.len() && valid_xs[next_valid] <= x {
+                next_valid += 1;
+            }
             if map.valid[row + x] {
                 continue;
             }
-            let before = valid_xs.iter().rev().find(|&&vx| vx < x);
-            let after = valid_xs.iter().find(|&&vx| vx > x);
+            let before = next_valid.checked_sub(1).map(|i| valid_xs[i]);
+            let after = valid_xs.get(next_valid).copied();
             out.disparity[row + x] = match (before, after) {
-                (Some(&a), Some(&b)) => {
+                (Some(a), Some(b)) => {
                     let t = (x - a) as f32 / (b - a) as f32;
                     map.disparity[row + a] * (1.0 - t) + map.disparity[row + b] * t
                 }
-                (Some(&a), None) => map.disparity[row + a],
-                (None, Some(&b)) => map.disparity[row + b],
+                (Some(a), None) => map.disparity[row + a],
+                (None, Some(b)) => map.disparity[row + b],
                 (None, None) => median,
             };
         }
@@ -630,19 +667,22 @@ pub fn depth_from_disparity(map: &DisparityMap, focal_px: f64, baseline: f64) ->
     {
         return None;
     }
-    Some(
-        map.disparity
-            .iter()
-            .zip(&map.valid)
-            .map(|(&d, &v)| {
-                if v && d > 0.0 {
-                    (focal_px * baseline / d as f64) as f32
-                } else {
-                    0.0
-                }
-            })
-            .collect(),
-    )
+    // Finite inputs must not yield infinite depth: a
+    // subnormal disparity at the focal/baseline caps
+    // overflowed f32 (proof round 14).
+    let mut out = Vec::with_capacity(map.disparity.len());
+    for (&d, &v) in map.disparity.iter().zip(&map.valid) {
+        if v && d > 0.0 {
+            let z = focal_px * baseline / d as f64;
+            if !z.is_finite() || z > f32::MAX as f64 {
+                return None;
+            }
+            out.push(z as f32);
+        } else {
+            out.push(0.0);
+        }
+    }
+    Some(out)
 }
 
 /// Render a disparity map as a grayscale canvas scaled by
@@ -676,9 +716,12 @@ pub fn anaglyph(left: &Canvas, right: &Canvas) -> Option<Canvas> {
         .iter()
         .zip(&right.pixels)
         .map(|(&l, &r)| {
-            let (_, lr, _, _) = channels(l);
-            let (_, _, rg, rb) = channels(r);
-            0xff00_0000 | ((lr as u32) << 16) | ((rg as u32) << 8) | rb as u32
+            // Premultiplied channels: invisible stored RGB
+            // must not become visible opaque colour.
+            let lr = premul_rgb(l)[0].round() as u32;
+            let rg = premul_rgb(r)[1].round() as u32;
+            let rb = premul_rgb(r)[2].round() as u32;
+            0xff00_0000 | (lr << 16) | (rg << 8) | rb
         })
         .collect();
     Canvas::from_pixels(w as u32, h as u32, pixels)
@@ -994,12 +1037,26 @@ pub struct CaResult {
 impl CaResult {
     pub fn validate(&self) -> bool {
         let (w, h) = (self.width as usize, self.height as usize);
+        let Some(n) = w.checked_mul(h) else {
+            return false;
+        };
+        // History, period and extinction must agree with the
+        // cells they describe (proof round 6): every history
+        // entry is a population of this grid, the last one is
+        // the final population, a period fits inside the run,
+        // and extinction is exactly a final population of 0.
         w >= 1
             && h >= 1
-            && w.checked_mul(h)
-                .map_or(false, |n| n <= MAX_LEAP20_PIXELS && n == self.cells.len())
+            && n <= MAX_LEAP20_PIXELS
+            && n == self.cells.len()
             && !self.population_history.is_empty()
             && self.population_history.len() <= MAX_CA_STEPS as usize + 1
+            && self.population_history.iter().all(|&p| p <= n)
+            && self.population_history.last() == Some(&self.population())
+            && self
+                .period
+                .is_none_or(|p| p >= 1 && p < self.population_history.len())
+            && self.extinct == (self.population() == 0)
     }
 
     pub fn population(&self) -> usize {
@@ -1135,9 +1192,11 @@ pub fn render_cells(
     if w < 1 || h < 1 || n > MAX_LEAP20_PIXELS || cells.len() != n {
         return None;
     }
+    // Alpha-0 colours render as canonical transparent black.
+    let canon = |c: u32| if c >> 24 == 0 { 0 } else { c };
     let pixels: Vec<u32> = cells
         .iter()
-        .map(|&c| if c { alive } else { dead })
+        .map(|&c| canon(if c { alive } else { dead }))
         .collect();
     Canvas::from_pixels(width, height, pixels)
 }
@@ -1539,7 +1598,14 @@ pub fn sdf_volume(
                         smooth_min(dist, sd, blend_k)?
                     };
                 }
-                values[(z * h + y) * w + x] = dist as f32;
+                // Huge spacing/origin distances overflow f32:
+                // refuse rather than return a field that fails
+                // its own validate().
+                let value = dist as f32;
+                if !value.is_finite() {
+                    return None;
+                }
+                values[(z * h + y) * w + x] = value;
             }
         }
     }
@@ -1590,7 +1656,7 @@ impl IsoMesh {
                 self.vertices[f[2] as usize],
             );
         }
-        Some(area)
+        area.is_finite().then_some(area)
     }
 
     /// Enclosed volume by the divergence theorem,
@@ -1614,7 +1680,7 @@ impl IsoMesh {
             volume +=
                 (a[0] as f64 * cross[0] + a[1] as f64 * cross[1] + a[2] as f64 * cross[2]) / 6.0;
         }
-        Some(volume)
+        volume.is_finite().then_some(volume)
     }
 
     /// Euler characteristic `V - E + F` (2 for a sphere-like
@@ -1669,10 +1735,11 @@ impl IsoMesh {
             }
             total += area;
         }
-        if total <= 0.0 {
+        if total <= 0.0 || !total.is_finite() {
             return None;
         }
-        Some([acc[0] / total, acc[1] / total, acc[2] / total])
+        let centroid = [acc[0] / total, acc[1] / total, acc[2] / total];
+        centroid.iter().all(|v| v.is_finite()).then_some(centroid)
     }
 }
 
@@ -1880,12 +1947,25 @@ pub fn marching_tetrahedra(field: &ScalarField, iso: f64) -> Option<IsoMesh> {
                         if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
                             faces.push(tri);
                         }
+                        // Output must satisfy IsoMesh::validate
+                        // caps; a checkerboard field otherwise
+                        // returns a mesh that fails its own
+                        // validation after unbounded allocation.
+                        if faces.len() > MAX_VOLUME_VOXELS * 4
+                            || vertices.len() > MAX_VOLUME_VOXELS * 2
+                        {
+                            return None;
+                        }
                     }
                 }
             }
         }
     }
-    Some(IsoMesh { vertices, faces })
+    let mesh = IsoMesh { vertices, faces };
+    // Extreme spacing interpolated vertices past f32::MAX
+    // to inf: never emit a mesh validate() rejects
+    // (proof round 14).
+    mesh.validate().then_some(mesh)
 }
 
 /// Orthographic shaded render of an iso mesh (view along -Z,
@@ -1921,6 +2001,9 @@ pub fn render_iso_mesh(mesh: &IsoMesh, width: u32, height: u32) -> Option<Canvas
         [l[0] / n, l[1] / n, l[2] / n]
     };
     let mut zbuf = vec![f64::NEG_INFINITY; w * h];
+    // Cumulative raster budget: per-face bbox checks alone
+    // let many duplicate faces each scan the canvas.
+    let mut raster_budget = MAX_LEAP20_WORK;
     for f in &mesh.faces {
         let a3 = mesh.vertices[f[0] as usize];
         let b3 = mesh.vertices[f[1] as usize];
@@ -1966,10 +2049,11 @@ pub fn render_iso_mesh(mesh: &IsoMesh, width: u32, height: u32) -> Option<Canvas
         if max_x < min_x || max_y < min_y {
             continue;
         }
-        // Bound the rasterisation work per face.
-        if !work_ok(&[(max_x - min_x + 1) as usize, (max_y - min_y + 1) as usize]) {
-            continue;
+        let bbox = (max_x - min_x + 1) as usize * (max_y - min_y + 1) as usize;
+        if bbox > raster_budget {
+            return None;
         }
+        raster_budget -= bbox;
         for py in min_y..=max_y {
             for px in min_x..=max_x {
                 let (fx, fy) = (px as f64 + 0.5, py as f64 + 0.5);
@@ -2015,14 +2099,25 @@ pub struct Sinogram {
 impl Sinogram {
     pub fn validate(&self) -> bool {
         let (a, b) = (self.angles as usize, self.bins as usize);
+        // Bins and value range are producer invariants: bins
+        // is ceil(diagonal)+1 for the source size, and a
+        // line integral of a [0,1] field lies in
+        // [0, diagonal+2]. A forged sinogram outside them
+        // back-projected to inf (proof round 14).
+        let diag =
+            ((self.source_width as f64).powi(2) + (self.source_height as f64).powi(2)).sqrt();
         a >= 1
             && a <= MAX_RADON_ANGLES as usize
             && b >= 1
             && self.source_width >= 1
             && self.source_height >= 1
+            && b == diag.ceil() as usize + 1
             && a.checked_mul(b)
                 .map_or(false, |n| n <= MAX_LEAP20_PIXELS && n == self.values.len())
-            && self.values.iter().all(|v| v.is_finite())
+            && self
+                .values
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v <= diag + 2.0)
     }
 
     fn bin_offset(&self) -> f64 {
@@ -2240,6 +2335,9 @@ pub fn filtered_back_projection(sinogram: &Sinogram, filter: RampFilter) -> Opti
             out[y * w + x] = sum * scale;
         }
     }
+    if out.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     Some(out)
 }
 
@@ -2382,7 +2480,18 @@ impl<const D: usize> KdTree<D> {
 
     /// The `k` nearest points, sorted by distance then index.
     pub fn k_nearest(&self, query: &[f64; D], k: usize) -> Option<Vec<(usize, f64)>> {
-        if query.iter().any(|v| !v.is_finite()) || k == 0 || k > self.points.len() {
+        // Queries share the points' coordinate cap: past it
+        // squared distances overflow to inf and "nearest"
+        // becomes an arbitrary tie at distance inf.
+        if query.iter().any(|v| !v.is_finite() || v.abs() > 1.0e9)
+            || k == 0
+            || k > self.points.len()
+            || self
+                .points
+                .len()
+                .checked_mul(k)
+                .map_or(true, |w| w > MAX_KNN_WORK)
+        {
             return None;
         }
         // Best list kept sorted ascending by (dist2, index).
@@ -2436,7 +2545,10 @@ impl<const D: usize> KdTree<D> {
 
     /// All point indices within `radius` of `query`, sorted.
     pub fn radius_search(&self, query: &[f64; D], radius: f64) -> Option<Vec<usize>> {
-        if query.iter().any(|v| !v.is_finite()) || !radius.is_finite() || radius < 0.0 {
+        if query.iter().any(|v| !v.is_finite() || v.abs() > 1.0e9)
+            || !radius.is_finite()
+            || radius < 0.0
+        {
             return None;
         }
         let mut out = Vec::new();
@@ -2487,18 +2599,37 @@ pub struct DbscanResult {
 
 impl DbscanResult {
     pub fn validate(&self) -> bool {
-        !self.labels.is_empty()
-            && self.labels.len() <= MAX_CLUSTER_POINTS
-            && self.labels.len() == self.core.len()
-            && self
-                .labels
-                .iter()
-                .all(|&l| l == -1 || (l >= 0 && (l as usize) < self.clusters.max(1)))
-            && self.noise == self.labels.iter().filter(|&&l| l == -1).count()
+        // Every claimed cluster must actually occur: a forged
+        // count otherwise inflates cluster_sizes with empty
+        // clusters (proof round 6).
+        if self.labels.is_empty()
+            || self.labels.len() > MAX_CLUSTER_POINTS
+            || self.labels.len() != self.core.len()
+            || self.clusters > self.labels.len()
+            || self.noise != self.labels.iter().filter(|&&l| l == -1).count()
+        {
+            return false;
+        }
+        let mut seen = vec![false; self.clusters];
+        for &label in &self.labels {
+            if label == -1 {
+                continue;
+            }
+            if label < 0 || label as usize >= self.clusters {
+                return false;
+            }
+            seen[label as usize] = true;
+        }
+        seen.iter().all(|&s| s)
     }
 
     /// Size of each cluster, in label order.
     pub fn cluster_sizes(&self) -> Vec<usize> {
+        // Forged cluster counts must not allocate/panic
+        // (proof round 13: clusters = usize::MAX).
+        if !self.validate() {
+            return Vec::new();
+        }
         let mut sizes = vec![0usize; self.clusters];
         for &label in &self.labels {
             if label >= 0 && (label as usize) < self.clusters {
@@ -2530,10 +2661,19 @@ pub fn dbscan<const D: usize>(
     }
     let tree = KdTree::new(points)?;
     let n = points.len();
-    let neighbourhoods: Vec<Vec<usize>> = points
-        .iter()
-        .map(|p| tree.radius_search(p, eps).unwrap_or_default())
-        .collect();
+    // Neighbourhoods are materialised, so their total size
+    // is the memory term: coincident points make it n^2
+    // entries from an n-point input. Budget it (proof 6).
+    let mut neighbourhoods: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut entries = 0usize;
+    for p in points {
+        let nb = tree.radius_search(p, eps)?;
+        entries = entries.checked_add(nb.len())?;
+        if entries > MAX_LEAP20_WORK / 16 {
+            return None;
+        }
+        neighbourhoods.push(nb);
+    }
     let core: Vec<bool> = neighbourhoods
         .iter()
         .map(|nb| nb.len() >= min_points)
@@ -2589,14 +2729,7 @@ pub fn dbscan_canvas_colors(canvas: &Canvas, eps: f64, min_points: usize) -> Opt
     if w * h > MAX_CLUSTER_POINTS {
         return None;
     }
-    let points: Vec<[f64; 3]> = canvas
-        .pixels
-        .iter()
-        .map(|&p| {
-            let (_, r, g, b) = channels(p);
-            [r as f64, g as f64, b as f64]
-        })
-        .collect();
+    let points: Vec<[f64; 3]> = canvas.pixels.iter().map(|&p| premul_rgb(p)).collect();
     dbscan(&points, eps, min_points)
 }
 
@@ -2658,18 +2791,33 @@ pub struct Dendrogram {
 
 impl Dendrogram {
     pub fn validate(&self) -> bool {
-        self.n >= 1
-            && self.n <= MAX_HIERARCHICAL_POINTS
-            && self.merges.len() == self.n - 1
-            && self.merges.iter().enumerate().all(|(i, m)| {
-                m.left < self.n + i
-                    && m.right < self.n + i
-                    && m.left != m.right
-                    && m.height.is_finite()
-                    && m.height >= 0.0
-                    && m.size >= 2
-                    && m.size <= self.n
-            })
+        if self.n < 1 || self.n > MAX_HIERARCHICAL_POINTS || self.merges.len() != self.n - 1 {
+            return false;
+        }
+        // Each cluster is consumed by exactly one merge and
+        // merge sizes are the sum of the child sizes: a
+        // forged tree reusing a cluster otherwise makes
+        // labels_at silently return fewer than k clusters.
+        let mut size = vec![1usize; self.n];
+        let mut consumed = vec![false; self.n];
+        for (i, m) in self.merges.iter().enumerate() {
+            if m.left >= self.n + i
+                || m.right >= self.n + i
+                || m.left == m.right
+                || consumed[m.left]
+                || consumed[m.right]
+                || !m.height.is_finite()
+                || m.height < 0.0
+                || m.size != size[m.left] + size[m.right]
+            {
+                return false;
+            }
+            consumed[m.left] = true;
+            consumed[m.right] = true;
+            size.push(m.size);
+            consumed.push(false);
+        }
+        true
     }
 
     /// Flat labels cutting the tree to `k` clusters
@@ -2896,6 +3044,11 @@ pub fn davies_bouldin<const D: usize>(points: &[[f64; D]], labels: &[i32]) -> Op
         return None;
     }
     let groups = label_groups(labels)?;
+    // The pairwise cluster comparison is quadratic in the
+    // cluster count; charge it like silhouette charges n^2.
+    if !work_ok(&[groups.len(), groups.len()]) {
+        return None;
+    }
     let mut centroids: Vec<(i32, [f64; D], f64)> = Vec::new();
     for (&label, members) in &groups {
         let mut centroid = [0f64; D];
@@ -2922,10 +3075,14 @@ pub fn davies_bouldin<const D: usize>(points: &[[f64; D]], labels: &[i32]) -> Op
                 continue;
             }
             let separation = dist2(ci, cj).sqrt();
+            // Coincident centroids with nonzero scatter have
+            // no finite index; returning inf was a
+            // false-ready score (proof round 14).
+            if separation == 0.0 && si + sj > 0.0 {
+                return None;
+            }
             let ratio = if separation > 0.0 {
                 (si + sj) / separation
-            } else if si + sj > 0.0 {
-                f64::INFINITY
             } else {
                 0.0
             };
@@ -2933,7 +3090,8 @@ pub fn davies_bouldin<const D: usize>(points: &[[f64; D]], labels: &[i32]) -> Op
         }
         total += worst;
     }
-    Some(total / centroids.len() as f64)
+    let index = total / centroids.len() as f64;
+    index.is_finite().then_some(index)
 }
 
 // ---------------------------------------------------------------------
@@ -2956,11 +3114,28 @@ impl EigenDecomp {
             && n <= MAX_EIGEN_DIM
             && self.vectors.len() == n
             && self.values.iter().all(|v| v.is_finite())
-            && self
-                .vectors
-                .iter()
-                .all(|v| v.len() == n && v.iter().all(|x| x.is_finite()))
+            && self.vectors.iter().all(|v| {
+                v.len() == n
+                    && v.iter().all(|x| x.is_finite())
+                    // Documented as unit eigenvectors; a zero
+                    // or scaled vector is a forged basis.
+                    && (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() <= 1.0e-6
+            })
             && self.values.windows(2).all(|w| w[0] >= w[1])
+            // Unit vectors are not a basis unless pairwise
+            // orthogonal: duplicate vectors validated as an
+            // eigendecomposition (proof round 14).
+            && (0..n).all(|i| {
+                (i + 1..n).all(|j| {
+                    self.vectors[i]
+                        .iter()
+                        .zip(&self.vectors[j])
+                        .map(|(a, b)| a * b)
+                        .sum::<f64>()
+                        .abs()
+                        <= 1.0e-6
+                })
+            })
     }
 }
 
@@ -3079,11 +3254,45 @@ impl PcaModel {
                 .components
                 .iter()
                 .all(|c| c.len() == d && c.iter().all(|x| x.is_finite()))
-            && self.eigenvalues.iter().all(|v| v.is_finite())
+            && self
+                .eigenvalues
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+            && self.eigenvalues.windows(2).all(|w| w[0] >= w[1])
             && self
                 .explained_variance_ratio
                 .iter()
-                .all(|v| v.is_finite() && *v >= 0.0)
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            // Ratios are shares of the total variance: they
+            // sum to 1, or to 0 for a zero-variance model.
+            && {
+                let sum: f64 = self.explained_variance_ratio.iter().sum();
+                sum <= 1.0e-9 || (sum - 1.0).abs() <= 1.0e-6
+            }
+            // Components are unit, pairwise-orthogonal
+            // axes and each ratio is its eigenvalue's
+            // share (proof round 12): zero components and
+            // inverted ratios validated, so project()
+            // returned zeros and components_for_variance
+            // lied about the split.
+            && self.components.iter().all(|c| {
+                (c.iter().map(|x| x * x).sum::<f64>().sqrt() - 1.0).abs() <= 1.0e-6
+            })
+            && self.components.iter().enumerate().all(|(i, a)| {
+                self.components[i + 1..].iter().all(|b| {
+                    a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>().abs() <= 1.0e-6
+                })
+            })
+            && {
+                let total: f64 = self.eigenvalues.iter().sum();
+                self.eigenvalues
+                    .iter()
+                    .zip(&self.explained_variance_ratio)
+                    .all(|(value, ratio)| {
+                        let want = if total > 0.0 { value / total } else { 0.0 };
+                        (ratio - want).abs() <= 1.0e-6
+                    })
+            }
     }
 
     /// Project a sample onto the first `k` components.
@@ -3127,6 +3336,9 @@ impl PcaModel {
         if !self.validate() || !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
             return None;
         }
+        if fraction == 0.0 {
+            return Some(0);
+        }
         let mut cumulative = 0f64;
         for (i, ratio) in self.explained_variance_ratio.iter().enumerate() {
             cumulative += ratio;
@@ -3134,7 +3346,10 @@ impl PcaModel {
                 return Some(i + 1);
             }
         }
-        Some(self.explained_variance_ratio.len())
+        // The retained ratios never reach the requested
+        // fraction (e.g. a flat, zero-variance model):
+        // claiming all components suffice is false-ready.
+        None
     }
 }
 
@@ -3220,14 +3435,13 @@ pub fn canvas_color_pca(canvas: &Canvas) -> Option<PcaModel> {
         .pixels
         .iter()
         .step_by(stride)
-        .map(|&p| {
-            let (_, r, g, b) = channels(p);
-            vec![r as f64, g as f64, b as f64]
-        })
+        .map(|&p| premul_rgb(p).to_vec())
         .collect();
     if samples.len() < 2 {
-        // Single-colour canvas: PCA is the identity basis.
-        return pca_fit(&[vec![0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]]);
+        // Single pixel: zero-variance model around that
+        // pixel's actual colour, not a zero-mean identity.
+        let sample = samples.into_iter().next().unwrap_or_else(|| vec![0.0; 3]);
+        return pca_fit(&[sample.clone(), sample]);
     }
     pca_fit(&samples)
 }
@@ -3362,8 +3576,16 @@ pub struct NmfResult {
 
 impl NmfResult {
     pub fn validate(&self) -> bool {
+        // The reconstruction is rows x cols: cap it at the
+        // matrix-entry budget so a forged result cannot
+        // demand an unbounded allocation in reconstruct().
         self.rows >= 1
             && self.cols >= 1
+            && self
+                .rows
+                .checked_mul(self.cols)
+                .is_some_and(|n| n <= MAX_MATRIX_ENTRIES)
+            && self.error_history.len() <= MAX_NMF_ITERATIONS as usize + 1
             && self.rank >= 1
             && self.rank <= MAX_FACTOR_RANK
             && self
@@ -3404,10 +3626,12 @@ impl NmfResult {
     /// Final relative Frobenius error `||A - WH|| / ||A||`
     /// given the original matrix.
     pub fn relative_error(&self, original: &[f64]) -> Option<f64> {
-        let recon = self.reconstruct()?;
-        if original.len() != recon.len() || original.iter().any(|v| !v.is_finite()) {
+        if original.len() != self.rows.checked_mul(self.cols)?
+            || original.iter().any(|v| !v.is_finite())
+        {
             return None;
         }
+        let recon = self.reconstruct()?;
         let num: f64 = original
             .iter()
             .zip(&recon)
@@ -3444,6 +3668,20 @@ pub fn nmf(
             .iter()
             .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0e9)
         || !work_ok(&[entries, rank, iterations.max(1) as usize])
+        // Factor storage and Gram-matrix work: rows*rank /
+        // rank*cols entries and rank^2*(rows+cols) inner
+        // iterations per sweep were uncharged (a 4M x 1
+        // rank-64 call allocated 2 GB for W alone).
+        || rows
+            .checked_mul(rank)
+            .and_then(|a| rank.checked_mul(cols).and_then(|b| a.checked_add(b)))
+            .is_none_or(|n| n > MAX_MATRIX_ENTRIES)
+        || !work_ok(&[
+            rank,
+            rank,
+            rows.saturating_add(cols),
+            iterations.max(1) as usize,
+        ])
     {
         return None;
     }
