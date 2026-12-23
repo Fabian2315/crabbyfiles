@@ -390,6 +390,19 @@ impl ListingHealth {
 /// absolute paths, drive letters, `..` components, backslash
 /// separators smuggling traversal, and empty names are unsafe.
 pub fn unsafe_entry_name(name: &str) -> bool {
+    // Fullwidth separator/dot/colon spellings are path
+    // spellings other toolchains normalize; judge the
+    // normalized form, not only the ASCII one.
+    let normalized: String = name
+        .chars()
+        .map(|c| match c {
+            '\u{ff0f}' | '\u{ff3c}' => '/',
+            '\u{ff0e}' => '.',
+            '\u{ff1a}' => ':',
+            _ => c,
+        })
+        .collect();
+    let name = normalized.as_str();
     let n = name.trim();
     if n.is_empty() || name.len() > 4096 {
         // Over-long names exceed PATH_MAX on extraction
@@ -1415,8 +1428,8 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     // Windows strips trailing dots/spaces from the final
     // component: `inner.zip.` extracts as `inner.zip`.
     let name = name.trim_end_matches(['.', ' ']);
-    let lower = name.to_ascii_lowercase();
-    const EXTS: [&str; 32] = [
+    let lower = name.replace('\u{ff0e}', ".").to_ascii_lowercase();
+    const EXTS: [&str; 47] = [
         ".zip",
         ".tar",
         ".tar.gz",
@@ -1449,6 +1462,21 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".epub",
         ".dmg",
         ".img",
+        ".whl",
+        ".nupkg",
+        ".crate",
+        ".gem",
+        ".msi",
+        ".xar",
+        ".wim",
+        ".ova",
+        ".tbz",
+        ".tlz",
+        ".cbz",
+        ".cbr",
+        ".cb7",
+        ".zstd",
+        ".ear",
     ];
     EXTS.iter().any(|e| lower.ends_with(e))
 }

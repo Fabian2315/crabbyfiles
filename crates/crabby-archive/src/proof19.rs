@@ -854,8 +854,10 @@ fn proof19_agent_sensitive_fullwidth_letters_and_backslash() {
     );
     let dir = tempdir19("agent-sensitive");
     for name in [fullwidth.as_str(), &format!("x\\{stem}")] {
-        let bytes = create_archive(CreateSpec::default(), &[item19(name, b"data")]).unwrap();
-        let doc = ArchiveDoc::open_bytes("x.zip".into(), bytes).unwrap();
+        // Forged listing: the create path itself now
+        // refuses some of these spellings, but an opened
+        // hostile archive can still carry them.
+        let doc = doc19(vec![forged19(0, name, 4)]);
         let mut api = crate::agent::AgentApi::new(
             doc,
             Some(dir.clone()),

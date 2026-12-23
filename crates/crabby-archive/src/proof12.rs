@@ -222,7 +222,7 @@ fn cpio_entry12(name: &str, mode: u32, data: &[u8], mutate: &dyn Fn(&mut [u32; 1
     // newc fields: ino,mode,uid,gid,nlink,mtime,size,devmaj,
     // devmin,rdevmaj,rdevmin,namesize,check
     let mut fields = [
-        1u32,
+        if name == "TRAILER!!!" { 0 } else { 1 },
         mode,
         0,
         0,
@@ -258,7 +258,7 @@ fn odc_entry12(name: &str, mode: u32, rdev: u32, data: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}",
         0,
-        1,
+        if name == "TRAILER!!!" { 0 } else { 1 },
         mode,
         0,
         0,
