@@ -870,6 +870,15 @@ pub fn range_decode(input: &[u8]) -> Result<Vec<u8>> {
     if fnv1a(&out) != checksum {
         return err("range stream checksum mismatch (truncated or corrupt)");
     }
+    // Trailing garbage was silently accepted (proof16):
+    // concatenated/corrupt-tail streams decoded as the
+    // first message. The decoder's 32-bit lookahead plus
+    // the encoder's final flush/padding account for at
+    // most ~40 unconsumed payload bits in a genuine
+    // stream; anything beyond is not part of this message.
+    if (input.len() - 8).saturating_mul(8) > dec.bit_pos.saturating_add(40) {
+        return err("range stream has trailing garbage after EOF");
+    }
     Ok(out)
 }
 

@@ -2294,6 +2294,9 @@ pub struct SelectorReport {
     pub selector: String,
     pub specificity: Specificity,
     pub parts: Vec<SelectorPart>,
+    /// The breakdown hit its cap; `specificity` is still
+    /// exact, but `parts` is a prefix (proof16).
+    pub parts_truncated: bool,
 }
 
 /// Legacy pseudo-elements that count as types even with a
@@ -2316,6 +2319,7 @@ struct SelectorParser<'a> {
     pos: usize,
     depth: usize,
     parts: Vec<SelectorPart>,
+    parts_truncated: bool,
     source: &'a str,
 }
 
@@ -2344,6 +2348,9 @@ impl<'a> SelectorParser<'a> {
         )
     }
     fn record(&mut self, kind: SelectorPartKind, text: String, contribution: Specificity) {
+        if self.parts.len() >= 512 {
+            self.parts_truncated = true;
+        }
         if self.parts.len() < 512 {
             self.parts.push(SelectorPart {
                 kind,
@@ -2449,37 +2456,90 @@ impl<'a> SelectorParser<'a> {
     }
 
     /// Consume an attribute selector `[…]` (the `[` is
-    /// current), returning its raw text.
+    /// current), returning its raw text. The grammar is
+    /// validated (proof16: anything up to `]` was accepted,
+    /// so `[!!!]`, `[]` and `[a==b]` scored as valid):
+    /// optional namespace, identifier, optional operator
+    /// (`= ~= |= ^= $= *=`) with identifier/string value and
+    /// optional `i`/`s` modifier.
     fn attribute(&mut self) -> Result<String, String> {
         let start = self.pos;
         self.bump(); // '['
-        loop {
-            match self.bump() {
-                None => return Err(self.err("unterminated attribute selector")),
-                Some('"') | Some('\'') => {
-                    let quote = self.chars[self.pos - 1];
-                    loop {
-                        match self.bump() {
-                            None => {
-                                return Err(self.err("unterminated string"));
-                            }
-                            Some('\\') => {
-                                self.bump();
-                            }
-                            Some(q) if q == quote => break,
-                            Some(_) => {}
-                        }
-                    }
-                }
-                Some(']') => {
-                    return Ok(self.chars[start..self.pos].iter().collect());
-                }
-                Some(_) => {}
-            }
-            if self.pos - start > MAX_SELECTOR_BYTES {
-                return Err(self.err("attribute selector too long"));
+        self.skip_ws();
+        // Optional namespace prefix: `ns|`, `*|`, `|`
+        // (but `|=` after the name is the dash-match op).
+        if self.peek() == Some('|') && self.chars.get(self.pos + 1) != Some(&'=') {
+            self.pos += 1;
+        } else if self.peek() == Some('*')
+            && self.chars.get(self.pos + 1) == Some(&'|')
+            && self.chars.get(self.pos + 2) != Some(&'=')
+        {
+            self.pos += 2;
+        } else {
+            let save = self.pos;
+            if self.ident().is_ok()
+                && self.peek() == Some('|')
+                && self.chars.get(self.pos + 1) != Some(&'=')
+            {
+                self.pos += 1;
+            } else {
+                self.pos = save;
             }
         }
+        self.ident()?;
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            return Ok(self.chars[start..self.pos].iter().collect());
+        }
+        match self.peek() {
+            Some('=') => {
+                self.pos += 1;
+            }
+            Some(c @ ('~' | '|' | '^' | '$' | '*')) => {
+                if self.chars.get(self.pos + 1) != Some(&'=') {
+                    return Err(self.err(&format!("bad attribute operator '{c}'")));
+                }
+                self.pos += 2;
+            }
+            _ => return Err(self.err("expected attribute operator or ']'")),
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(quote @ ('"' | '\'')) => {
+                self.pos += 1;
+                loop {
+                    match self.bump() {
+                        None => return Err(self.err("unterminated string")),
+                        Some('\\') => {
+                            self.bump();
+                        }
+                        Some(q) if q == quote => break,
+                        Some(_) => {}
+                    }
+                }
+            }
+            _ => {
+                self.ident()?;
+            }
+        }
+        self.skip_ws();
+        // Optional case modifier.
+        if matches!(self.peek(), Some(c) if c.is_alphabetic()) {
+            let modifier = self.ident()?;
+            if !modifier.eq_ignore_ascii_case("i") && !modifier.eq_ignore_ascii_case("s") {
+                return Err(self.err("bad attribute modifier"));
+            }
+            self.skip_ws();
+        }
+        if self.peek() != Some(']') {
+            return Err(self.err("expected ']' after attribute selector"));
+        }
+        self.pos += 1;
+        if self.pos - start > MAX_SELECTOR_BYTES {
+            return Err(self.err("attribute selector too long"));
+        }
+        Ok(self.chars[start..self.pos].iter().collect())
     }
 
     /// Specificity of a selector *list* argument: the maximum
@@ -2500,6 +2560,7 @@ impl<'a> SelectorParser<'a> {
                 pos: 0,
                 depth: self.depth + 1,
                 parts: Vec::new(),
+                parts_truncated: false,
                 source: self.source,
             };
             let spec = sub.complex_selector()?;
@@ -2660,10 +2721,23 @@ impl<'a> SelectorParser<'a> {
                             ":where(…)".to_string(),
                             Specificity::default(),
                         );
-                    } else if NTH_PSEUDOS.contains(&name.as_str()) && functional {
+                    } else if NTH_PSEUDOS.contains(&name.as_str()) {
+                        if !functional {
+                            return Err(self.err("nth pseudo-class needs an argument"));
+                        }
                         let inner = self.paren_group()?;
                         let mut contribution = Specificity::new(0, 1, 0);
-                        if let Some((_, of_part)) = split_nth_of(&inner) {
+                        // Validate the An+B microsyntax
+                        // (proof16: `:nth-child(banana)` and a
+                        // dangling `of` scored as valid).
+                        let (an_plus_b, of_part) = match split_nth_of(&inner) {
+                            Some((head, tail)) => (head, Some(tail)),
+                            None => (inner.as_str(), None),
+                        };
+                        if !valid_an_plus_b(an_plus_b) {
+                            return Err(self.err("invalid An+B argument"));
+                        }
+                        if let Some(of_part) = of_part {
                             contribution.add(self.list_specificity(of_part.trim())?);
                         }
                         spec.add(contribution);
@@ -2773,6 +2847,51 @@ fn split_selector_list(inner: &str) -> Vec<String> {
     out
 }
 
+/// An+B microsyntax: `odd`, `even`, a signed integer, or
+/// `[sign][coefficient]n [sign integer]` (whitespace is
+/// allowed around the B sign, not inside tokens).
+fn valid_an_plus_b(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    if text == "odd" || text == "even" {
+        return true;
+    }
+    // Reject whitespace inside tokens (`2 n`, `+ 1`): only
+    // spaces around a `+`/`-` that follows the `n` term are
+    // legal, which the compact check below then verifies.
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let coeff_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return i > coeff_start; // plain integer
+    }
+    if bytes[i] != b'n' {
+        return false;
+    }
+    i += 1;
+    if i == bytes.len() {
+        return true;
+    }
+    if !matches!(bytes[i], b'+' | b'-') {
+        return false;
+    }
+    i += 1;
+    let b_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i == bytes.len() && i > b_start
+}
+
 /// Split `:nth-child(2n+1 of .item, #x)` into the An+B part
 /// and the selector list, on a top-level ` of `.
 fn split_nth_of(inner: &str) -> Option<(&str, &str)> {
@@ -2804,6 +2923,7 @@ pub fn selector_report(selector: &str) -> Result<SelectorReport, String> {
         pos: 0,
         depth: 0,
         parts: Vec::new(),
+        parts_truncated: false,
         source: selector,
     };
     let specificity = parser.complex_selector()?;
@@ -2815,6 +2935,7 @@ pub fn selector_report(selector: &str) -> Result<SelectorReport, String> {
         selector: selector.to_string(),
         specificity,
         parts: parser.parts,
+        parts_truncated: parser.parts_truncated,
     })
 }
 

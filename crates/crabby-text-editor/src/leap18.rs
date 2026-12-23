@@ -1003,15 +1003,23 @@ pub fn parse_yaml_documents(text: &str) -> Res<Vec<JsonValue>> {
     if docs.len() > 256 {
         return Err(err("too many documents"));
     }
-    docs.iter().map(|d| parse_yaml_one(d)).collect()
+    // Node/alias budgets are aggregate across the stream
+    // (proof16: each document reset them, so 256 documents
+    // expanded >200 MB of alias scalars from <1 MiB input).
+    let mut budget = (0usize, 0usize);
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        out.push(parse_yaml_one(doc, &mut budget)?);
+    }
+    Ok(out)
 }
-fn parse_yaml_one(text: &str) -> Res<JsonValue> {
+fn parse_yaml_one(text: &str, budget: &mut (usize, usize)) -> Res<JsonValue> {
     let mut p = YamlParser {
         lines: yaml_lines(text)?,
         pos: 0,
         anchors: HashMap::new(),
-        nodes: 0,
-        alias_scalar_bytes: 0,
+        nodes: budget.0,
+        alias_scalar_bytes: budget.1,
     };
     let value = p.parse_block(0, 0)?;
     p.skip_blank();
@@ -1022,6 +1030,7 @@ fn parse_yaml_one(text: &str) -> Res<JsonValue> {
             "unexpected content (bad indentation?)",
         ));
     }
+    *budget = (p.nodes, p.alias_scalar_bytes);
     Ok(value)
 }
 impl YamlParser {
@@ -3618,7 +3627,10 @@ pub fn parse_rrule(value: &str) -> Res<RRule> {
             "BYDAY" | "BYWEEKDAY" => {
                 for item in val.split(',') {
                     let item = item.trim().to_ascii_uppercase();
-                    if item.len() < 2 {
+                    // ASCII check before slicing the weekday
+                    // code off the end (proof16: a multibyte
+                    // item panicked in split_at).
+                    if item.len() < 2 || !item.is_ascii() {
                         return Err(err("bad BYDAY entry"));
                     }
                     let (ordinal, code) = item.split_at(item.len() - 2);
@@ -3659,6 +3671,7 @@ pub fn parse_rrule(value: &str) -> Res<RRule> {
     if rule.count.is_some() && rule.until.is_some() {
         return Err(err("COUNT and UNTIL must not both appear"));
     }
+    validate_rrule(&rule)?;
     Ok(rule)
 }
 fn rrule_u32(val: &str, max: u32) -> Res<u32> {
@@ -3679,14 +3692,25 @@ fn rrule_ints(val: &str, lo: i32, hi: i32) -> Res<Vec<i32>> {
         .collect()
 }
 fn validate_rrule(rule: &RRule) -> Res<()> {
-    let ok = (1..=10_000).contains(&rule.interval)
+    // Ordinal BYDAY is only meaningful monthly/yearly
+    // (per month here), and a month has at most 5 of a
+    // weekday (proof16: WEEKLY silently dropped the
+    // ordinal, YEARLY 20MO walked past year 9999 and
+    // panicked; both are refused as unsupported instead).
+    let ordinal_ok = rule.byday.iter().all(|(o, _)| match o {
+        None => true,
+        Some(n) => {
+            matches!(rule.freq, RRuleFreq::Monthly | RRuleFreq::Yearly)
+                && *n != 0
+                && (-5..=5).contains(n)
+        }
+    });
+    let ok = ordinal_ok
+        && (1..=10_000).contains(&rule.interval)
         && rule.count.is_none_or(|n| n >= 1)
         && rule.until.is_none_or(|u| u.is_valid())
         && rule.byday.len() <= 64
-        && rule
-            .byday
-            .iter()
-            .all(|(o, w)| *w <= 6 && o.is_none_or(|n| n != 0 && (-53..=53).contains(&n)))
+        && rule.byday.iter().all(|(_, w)| *w <= 6)
         && rule.bymonthday.len() <= 64
         && rule
             .bymonthday
@@ -3792,7 +3816,10 @@ pub fn expand_rrule(start: CivilDateTime, rule: &RRule, limit: usize) -> Res<Vec
             }
             RRuleFreq::Yearly => {
                 let year = start.date.year as i64 + period * interval;
-                let Ok(year) = i32::try_from(year) else { break };
+                if !(1..=9999).contains(&year) {
+                    break;
+                }
+                let year = year as i32;
                 let months: Vec<u32> = if rule.bymonth.is_empty() {
                     vec![start.date.month]
                 } else {
@@ -3820,6 +3847,11 @@ pub fn expand_rrule(start: CivilDateTime, rule: &RRule, limit: usize) -> Res<Vec
         if stop {
             break;
         }
+    }
+    // A COUNT that the period cap / calendar range could
+    // not reach returned a silent subset (proof16).
+    if rule.count.is_some() && out.len() < want {
+        return Err(err("COUNT cannot be reached within the expansion range"));
     }
     Ok(out)
 }
@@ -3865,7 +3897,9 @@ fn rrule_month_days(rule: &RRule, year: i32, month: u32, default_day: u32) -> Ve
         }
     }
     for &(ordinal, weekday) in &rule.byday {
-        let first = CivilDate::new(year, month, 1).expect("valid month");
+        let Some(first) = CivilDate::new(year, month, 1) else {
+            return Vec::new();
+        };
         let offset = (weekday + 7 - first.weekday()) % 7;
         let mut occurrences: Vec<u32> = Vec::new();
         let mut day = 1 + offset;

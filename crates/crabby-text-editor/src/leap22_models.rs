@@ -440,6 +440,9 @@ impl Hmm {
             .max_by(|&a, &b| delta[a].total_cmp(&delta[b]))
             .unwrap();
         let best = delta[state];
+        // Impossible observations returned an arbitrary path
+        // at -inf as if it were the decode (proof16).
+        ensure(best.is_finite(), "zero-probability observation sequence")?;
         let mut path = vec![state];
         for ptr in back.iter().rev() {
             state = ptr[state];
@@ -453,6 +456,8 @@ impl Hmm {
         if obs.is_empty() {
             return Ok(Vec::new());
         }
+        // Rows summing to 0 are not a posterior (proof16).
+        ensure(ll.is_finite(), "zero-probability observation sequence")?;
         let beta = self.backward(obs)?;
         let mut out = Vec::new();
         for (a, b) in alpha.iter().zip(&beta) {
@@ -505,6 +510,14 @@ impl Hmm {
             self.check_obs(s)?;
         }
         let (n, m) = (self.initial.len(), self.emission[0].len());
+        // Work is iters x obs x states^2 (the xi loop);
+        // the caps were independent, so individually legal
+        // parameters multiplied to ~1e11 operations
+        // (proof16). Budget the product up front.
+        let work = (iters as u128)
+            .saturating_mul(total as u128)
+            .saturating_mul((n as u128).saturating_mul(n as u128));
+        ensure(work <= 64_000_000, "baum-welch work budget")?;
         let mut history = Vec::new();
         let (mut iterations, mut prev) = (0, None);
         for _ in 0..iters {
@@ -672,7 +685,11 @@ impl BloomFilter {
         out
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        ensure(bytes.len() <= MAX_INPUT_BYTES, "byte cap")?;
+        // Cap at the largest serialization `with_params`
+        // can produce (proof16: the generic 1 MB input cap
+        // made large filters unable to round-trip their own
+        // `to_bytes` output).
+        ensure(bytes.len() <= 24 + (16_777_216 / 64) * 8, "byte cap")?;
         if bytes.len() < 24 {
             return Err(at_err("truncated Bloom header", bytes.len()));
         }

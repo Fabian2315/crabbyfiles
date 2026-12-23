@@ -431,8 +431,18 @@ impl PieceTable {
         // Add-buffer reclaim: insert/delete churn kept pieces
         // few while the append-only add buffer (retained
         // deleted text) grew without bound. Materialise when
-        // retained add bytes dwarf the live text.
-        let add_bloat = self.add.len() > 1024 * 1024 && self.add.len() > self.len.saturating_mul(4);
+        // *dead* add bytes (no longer referenced by any
+        // piece) pass a fixed slack (proof16: the old
+        // `add > 4 * len` rule retained toward 4x the
+        // document — ~252 MiB at the table cap). Live add
+        // bytes from typing never trigger this.
+        let live_add: usize = self
+            .pieces
+            .iter()
+            .filter(|p| p.source == Source::Add)
+            .map(|p| p.len)
+            .sum();
+        let add_bloat = self.add.len().saturating_sub(live_add) > 2 * 1024 * 1024;
         if self.pieces.len() <= MAX_PIECES && !add_bloat {
             return;
         }

@@ -1223,8 +1223,12 @@ impl Grammar {
     }
     /// Standard ordered algorithm: rewrite `Ai -> Aj γ` (j < i) through Aj,
     /// then `Ai -> Ai α | β` becomes `Ai -> β Ai'`, `Ai' -> α Ai' | ε`
-    /// (fresh `Ai__lr`). All-left-recursive nonterminals are left as-is.
-    /// Language-preserving for generating grammars.
+    /// (fresh `Ai__lr`). Nullable prefixes are expanded first
+    /// (proof16: recursion hidden behind a nullable symbol
+    /// survived elimination while the detector saw it).
+    /// Errors rather than returning a grammar that still has
+    /// left recursion. Language-preserving for generating
+    /// grammars.
     pub fn eliminate_left_recursion(&self) -> Result<Grammar> {
         self.validate()?;
         let mut ord = self.order();
@@ -1232,6 +1236,58 @@ impl Grammar {
         let mut map: BTreeMap<String, Vec<Vec<Symbol>>> = BTreeMap::new();
         for p in &self.1 {
             map.entry(p.0.clone()).or_default().push(p.1.clone());
+        }
+        if self.has_left_recursion() {
+            // Expand nullable first symbols: `A -> B γ` with
+            // B nullable becomes `A -> γ | δ γ` for each
+            // B-production δ, so hidden left corners become
+            // literal first symbols the ordered algorithm
+            // can rewrite. Bounded rounds; the final check
+            // below refuses if recursion survives anyway.
+            let nullable = self.nullable();
+            for _ in 0..32 {
+                let mut changed = false;
+                for lhs in ord.clone() {
+                    let mut rewritten: Vec<Vec<Symbol>> = Vec::new();
+                    for rhs in map.get(&lhs).cloned().unwrap_or_default() {
+                        let expand = match rhs.first() {
+                            Some(Symbol::Nonterminal(n)) if n != &lhs && nullable.contains(n) => {
+                                Some(n.clone())
+                            }
+                            _ => None,
+                        };
+                        match expand {
+                            Some(n) => {
+                                changed = true;
+                                let tail = &rhs[1..];
+                                let mut variants = vec![tail.to_vec()];
+                                for delta in map.get(&n).cloned().unwrap_or_default() {
+                                    if !delta.is_empty() {
+                                        let mut variant = delta;
+                                        variant.extend(tail.iter().cloned());
+                                        variants.push(variant);
+                                    }
+                                }
+                                for variant in variants {
+                                    if !rewritten.contains(&variant) {
+                                        rewritten.push(variant);
+                                    }
+                                }
+                            }
+                            None => {
+                                if !rewritten.contains(&rhs) {
+                                    rewritten.push(rhs);
+                                }
+                            }
+                        }
+                        ensure(rewritten.len() <= MAX_PRODUCTIONS, "elimination expands")?;
+                    }
+                    map.insert(lhs, rewritten);
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
         for i in 0..orig {
             let ai = ord[i].clone();
@@ -1286,7 +1342,12 @@ impl Grammar {
                 flat.push(pr(n, rhs));
             }
         }
-        grammar_from(self.0.clone(), flat)
+        let out = grammar_from(self.0.clone(), flat)?;
+        ensure(
+            !out.has_left_recursion(),
+            "left recursion could not be eliminated",
+        )?;
+        Ok(out)
     }
     /// `A -> α β | α γ` becomes `A -> α A__lf`, `A__lf -> β | γ` (longest
     /// common prefix of the group sharing a first symbol; repeated for
