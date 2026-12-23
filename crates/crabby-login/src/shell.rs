@@ -530,10 +530,13 @@ pub fn diagnose(
             "Selected session index is out of range".into(),
         ));
     }
-    let mut seen_users: Vec<&str> = Vec::new();
-    let mut seen_uids: Vec<u32> = Vec::new();
-    for user in controller.users.iter().take(MAX_TREE_USERS) {
-        if seen_users.contains(&user.username.as_str()) {
+    // Duplicate checks scan the whole readout (proof19):
+    // stopping at the tree cap diagnosed a duplicate past
+    // it as clean.
+    let mut seen_users: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_uids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for user in controller.users.iter() {
+        if seen_users.contains(user.username.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-username",
@@ -541,9 +544,9 @@ pub fn diagnose(
             ));
             break;
         }
-        seen_users.push(&user.username);
+        seen_users.insert(user.username.as_str());
     }
-    for user in controller.users.iter().take(MAX_TREE_USERS) {
+    for user in controller.users.iter() {
         if seen_uids.contains(&user.uid) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -552,11 +555,11 @@ pub fn diagnose(
             ));
             break;
         }
-        seen_uids.push(user.uid);
+        seen_uids.insert(user.uid);
     }
-    let mut seen_sessions: Vec<&str> = Vec::new();
-    for session in controller.sessions.iter().take(MAX_TREE_SESSIONS) {
-        if seen_sessions.contains(&session.id.as_str()) {
+    let mut seen_sessions: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for session in controller.sessions.iter() {
+        if seen_sessions.contains(session.id.as_str()) {
             out.push(diag(
                 DiagnosticSeverity::Warning,
                 "duplicate-session-id",
@@ -564,7 +567,7 @@ pub fn diagnose(
             ));
             break;
         }
-        seen_sessions.push(&session.id);
+        seen_sessions.insert(session.id.as_str());
     }
     if controller.users.iter().any(|u| u.sample) {
         out.push(diag(

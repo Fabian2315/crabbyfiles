@@ -206,7 +206,10 @@ impl Battery {
         } else {
             "On battery"
         };
-        match self.minutes_left {
+        // An implausible estimate (zero, or beyond a week)
+        // is omitted, not labelled (proof19).
+        let minutes_left = self.minutes_left.filter(|m| (1..=7 * 24 * 60).contains(m));
+        match minutes_left {
             Some(m) if !self.charging => {
                 format!(
                     "{}% - {state}, about {}",

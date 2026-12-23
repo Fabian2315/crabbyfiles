@@ -191,7 +191,11 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            brightness: (self.state.brightness <= 100).then_some(self.state.brightness),
+            // Below the slider floor (5) is forged state,
+            // not a reading (proof19).
+            brightness: (5..=100)
+                .contains(&self.state.brightness)
+                .then_some(self.state.brightness),
             volume: (self.state.volume <= 100).then_some(self.state.volume),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),

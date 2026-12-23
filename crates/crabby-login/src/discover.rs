@@ -563,7 +563,15 @@ pub fn session_dirs() -> Vec<(PathBuf, SessionKind)> {
 /// tests). Duplicate ids keep the first occurrence (so
 /// `/usr/local/share` wins over `/usr/share`). Sorted by name.
 pub fn discover_sessions_in(dirs: &[(PathBuf, SessionKind)]) -> Vec<DesktopSession> {
-    discover_sessions_capped(dirs, MAX_SESSION_ENTRIES_SCANNED, MAX_SESSIONS * 8)
+    discover_sessions_capped(
+        dirs,
+        MAX_SESSION_ENTRIES_SCANNED,
+        // Parse attempts cover the whole scanned entry
+        // budget: a smaller attempt cap let sorted junk
+        // .desktop files crowd out the real session
+        // (proof19, extending proof18).
+        MAX_SESSION_ENTRIES_SCANNED,
+    )
 }
 
 fn discover_sessions_capped(

@@ -445,6 +445,16 @@ fn fold_for_sensitivity(text: &str) -> String {
 /// leet/homoglyph-obfuscated keyword, and digit-code forms
 /// all count. Bare `verification`/`security` stay sensitive.
 pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &str) -> bool {
+    // The fold scans a head+tail window (4096 chars each);
+    // a field longer than both windows has an unscanned
+    // middle where a keyword/code could hide, so oversized
+    // content is sensitive by default (proof19).
+    if [app, title, body, category]
+        .iter()
+        .any(|f| f.chars().take(8193).count() > 8192)
+    {
+        return true;
+    }
     // Fold each field with its own budget: concatenating
     // first let a padded category/app push the actual
     // code/keyword in title/body past the fold window.
@@ -1801,7 +1811,11 @@ pub fn should_lock(
             None => false,
             Some(mins) => {
                 idle_secs >= i64::from(mins) * 60
-                    && since_wake_secs > policy.grace_secs.clamp(0, 300)
+                    // A negative since-wake (clock stepped
+                    // back) is unknown elapsed time, not a
+                    // grace window that never ends (proof19).
+                    && (since_wake_secs < 0
+                        || since_wake_secs > policy.grace_secs.clamp(0, 300))
             }
         },
     }

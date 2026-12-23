@@ -532,8 +532,22 @@ impl Default for RuleSet {
 
 impl RuleSet {
     pub fn new(rules: Vec<WindowRule>) -> RuleSet {
-        let mut rules = rules;
-        rules.truncate(MAX_RULES);
+        // Cap enabled and disabled separately (proof19):
+        // truncating the raw list let disabled junk crowd
+        // out an enabled rule past the cap.
+        let (mut enabled, mut disabled) = (0usize, 0usize);
+        let rules: Vec<WindowRule> = rules
+            .into_iter()
+            .filter(|r| {
+                let count = if r.enabled {
+                    &mut enabled
+                } else {
+                    &mut disabled
+                };
+                *count += 1;
+                *count <= MAX_RULES
+            })
+            .collect();
         RuleSet {
             rules,
             fired_once: Vec::new(),
@@ -543,8 +557,11 @@ impl RuleSet {
     }
 
     pub fn validate_all(&self) -> Vec<RuleDiagnostic> {
+        // `rules` is pub: a forged oversized vec must not
+        // make validation unbounded (proof19).
         self.rules
             .iter()
+            .take(MAX_RULES * 2)
             .enumerate()
             .flat_map(|(i, r)| validate_rule(i, r))
             .collect()
@@ -556,13 +573,23 @@ impl RuleSet {
     /// with the result after actually placing the window, so
     /// a preview resolution cannot consume a once-rule.
     pub fn resolve(&self, app: &str, title: &str) -> ResolvedPlacement {
-        let mut matching: Vec<(usize, &WindowRule)> = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.matches(app, title))
-            .filter(|(i, r)| !(r.once && self.fired_once_indices.contains(i)))
-            .collect();
+        // Consider at most MAX_RULES enabled rules even
+        // when the pub vec was forged past the cap
+        // (proof19); disabled rules never match.
+        let mut considered = 0usize;
+        let mut matching: Vec<(usize, &WindowRule)> = Vec::new();
+        for (i, r) in self.rules.iter().enumerate() {
+            if !r.enabled {
+                continue;
+            }
+            considered += 1;
+            if considered > MAX_RULES {
+                break;
+            }
+            if r.matches(app, title) && !(r.once && self.fired_once_indices.contains(&i)) {
+                matching.push((i, r));
+            }
+        }
         // Stable sort by priority: equal priorities keep list
         // order, and later application wins per-field.
         matching.sort_by_key(|(_, r)| r.priority);

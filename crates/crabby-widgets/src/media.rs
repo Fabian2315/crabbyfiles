@@ -796,15 +796,14 @@ pub fn player_names_from_list_names(reply: &[Value]) -> Vec<String> {
         if element != "s" {
             return names;
         }
-        // Filter before the cap (proof15): MAX_NAMES junk
-        // names must not crowd the real player out of the
-        // scan. The scan itself stays bounded.
+        // Collect every valid distinct name in the bounded
+        // scan, then sort+cap (proof19): capping in list
+        // order let valid-but-junk names crowd out the
+        // player that sorts into the kept set.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in items.iter().take(65_536) {
-            if names.len() >= MAX_NAMES {
-                break;
-            }
             if let Value::String(name) = unvariant(item) {
-                if valid_mpris_bus_name(name) && !names.contains(name) {
+                if valid_mpris_bus_name(name) && seen.insert(name.as_str()) {
                     names.push(name.clone());
                 }
             }

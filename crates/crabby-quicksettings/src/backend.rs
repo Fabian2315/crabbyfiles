@@ -467,6 +467,7 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
     // the whole probe unverifiable.
     let rfkill = |t: &str| -> Option<Vec<(Option<String>, bool, bool)>> {
         let mut entries: Vec<(Option<String>, Option<bool>, Option<bool>)> = Vec::new();
+        let mut seen_indices: Vec<&str> = Vec::new();
         for line in t.lines() {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("Soft blocked:") {
@@ -496,7 +497,22 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 // radio exists) but never verify one, since
                 // the enumeration is not known complete.
                 let mut parts = line.splitn(3, ": ");
-                let ty = match (parts.next(), parts.next(), parts.next()) {
+                let (index, name, ty_raw) = (parts.next(), parts.next(), parts.next());
+                // A duplicated header index makes the
+                // enumeration ambiguous (proof19).
+                if let Some(index) = index {
+                    if !index.is_empty()
+                        && index.bytes().all(|b| b.is_ascii_digit())
+                        && name.is_some()
+                        && ty_raw.is_some()
+                    {
+                        if seen_indices.contains(&index) {
+                            return None;
+                        }
+                        seen_indices.push(index);
+                    }
+                }
+                let ty = match (index, name, ty_raw) {
                     (Some(index), Some(name), Some(ty))
                         if !index.is_empty()
                             && index.bytes().all(|b| b.is_ascii_digit())
@@ -691,8 +707,15 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                     && !(s.len() > 1 && s.starts_with('0'))
             };
             let mut pcts: Vec<i64> = Vec::new();
+            let mut channels: Vec<&str> = Vec::new();
             for channel in body.split(',') {
                 let (name, rest) = channel.trim().split_once(':')?;
+                // A duplicated channel is ambiguous evidence,
+                // not a stereo readout (proof19).
+                if channels.contains(&name) {
+                    return None;
+                }
+                channels.push(name);
                 if name.is_empty()
                     || !name
                         .bytes()

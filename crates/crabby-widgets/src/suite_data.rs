@@ -287,6 +287,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut seen_notebooks: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut seen_next_id = false;
     let mut next_id: Option<u64> = None;
     for (n, line) in lines.enumerate() {
@@ -357,12 +358,31 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 seen_next_id = true;
                 next_id = canonical(f[0]);
             }
-            Some("notebook" | "body" | "attachment") => {
-                if fields.next().is_none() {
+            Some(kind @ ("notebook" | "body" | "attachment")) => {
+                // Auxiliary payloads are validated too
+                // (proof19): a bad escape or duplicate
+                // notebook id must not hide in a file
+                // reported as a clean store. Shapes:
+                // notebook id color name; body id text;
+                // attachment id + fields.
+                let f: Vec<&str> = fields.collect();
+                let shape_ok = match kind {
+                    "notebook" => f.len() == 3,
+                    "body" => f.len() == 2,
+                    _ => f.len() >= 2,
+                };
+                let id = f.first().and_then(|v| canonical(v)).filter(|id| *id > 0);
+                if !shape_ok || id.is_none() {
                     return Err(format!(
                         "notes store line {}: malformed auxiliary record",
                         n + 2
                     ));
+                }
+                if kind == "notebook" && !seen_notebooks.insert(id.unwrap()) {
+                    return Err(format!("notes store line {}: duplicate notebook id", n + 2));
+                }
+                for field in &f[1..] {
+                    unescape_notes_field(field)?;
                 }
             }
             Some(other) => {

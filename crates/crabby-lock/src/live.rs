@@ -482,6 +482,11 @@ pub fn battery_minutes(
         if mins == 0 && remaining > 0 {
             return None;
         }
+        // Charging at full is contradictory state, not a
+        // "0 min to full" estimate (proof19).
+        if mins == 0 && remaining == 0 && state == BatteryState::Charging {
+            return None;
+        }
         // Range-check in i128: casting first could wrap a huge
         // counter/estimate into a plausible-looking small
         // minute count.
@@ -565,11 +570,14 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         if kind != "Battery" {
             continue;
         }
-        if read_bounded(&dir.join("scope"), 4096)
-            .map(|v| v.trim().to_string())
-            .is_ok_and(|scope| scope == "Device")
-        {
-            continue;
+        // Only a missing scope or the exact kernel values
+        // System/Unknown are system batteries: "device" or
+        // garbage scope is a peripheral/forged entry and
+        // must not shadow the real battery (proof19).
+        if let Ok(scope) = read_bounded(&dir.join("scope"), 4096) {
+            if !matches!(scope.trim(), "System" | "Unknown") {
+                continue;
+            }
         }
         if read_sys_i64(&dir, "present") == Some(0) {
             continue;

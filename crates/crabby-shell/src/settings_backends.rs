@@ -590,7 +590,17 @@ pub struct Backlight {
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    // Canonical sysfs decimal only (proof19): signed or
+    // leading-zero spellings are not a reading.
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// First backlight under `root` (production: `/sys/class/backlight`;
@@ -910,6 +920,7 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
     names.sort();
     let mut detail: Option<BatteryDetail> = None;
     let mut ac_online = None;
+    let mut ac_conflict = false;
     for name in names {
         let dir = root.join(&name);
         let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
@@ -917,7 +928,13 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
             "Battery" if detail.is_none() => {
                 let ratio = |full: &str, design: &str| -> Option<u8> {
                     let (f, d) = (read_u64(&dir.join(full))?, read_u64(&dir.join(design))?);
-                    (d > 0).then(|| ((f as u128 * 100) / d as u128).min(100) as u8)
+                    if d == 0 {
+                        return None;
+                    }
+                    // Health past 100% is incoherent, not
+                    // clamped to a perfect battery (proof19).
+                    let pct = (f as u128 * 100) / d as u128;
+                    (pct <= 100).then_some(pct as u8)
                 };
                 detail = Some(BatteryDetail {
                     name: std::fs::read_to_string(dir.join("model_name"))
@@ -925,10 +942,21 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
                         .ok()
                         .filter(|m| !m.is_empty())
                         .unwrap_or_else(|| name.clone()),
-                    pct: read_u64(&dir.join("capacity")).map(|v| v.min(100) as u8),
+                    // Capacity past 100 is unknown, not
+                    // clamped to full (proof19).
+                    pct: read_u64(&dir.join("capacity"))
+                        .filter(|v| *v <= 100)
+                        .map(|v| v as u8),
                     status: std::fs::read_to_string(dir.join("status"))
                         .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| "Unknown".into()),
+                        .ok()
+                        .filter(|s| {
+                            matches!(
+                                s.as_str(),
+                                "Charging" | "Discharging" | "Full" | "Not charging" | "Unknown"
+                            )
+                        })
+                        .unwrap_or_else(|| "Unknown".into()),
                     health_pct: ratio("energy_full", "energy_full_design")
                         .or_else(|| ratio("charge_full", "charge_full_design")),
                     cycle_count: read_u64(&dir.join("cycle_count")).filter(|c| *c > 0),
@@ -936,7 +964,25 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
                 });
             }
             "Mains" => {
-                ac_online = read_u64(&dir.join("online")).map(|v| v != 0).or(ac_online);
+                // Only canonical 0/1, and conflicting Mains
+                // entries are ambiguous (proof19).
+                let value = match read_u64(&dir.join("online")) {
+                    Some(0) => Some(false),
+                    Some(1) => Some(true),
+                    _ => None,
+                };
+                match (ac_online, value) {
+                    (Some(prev), Some(v)) if prev != v => {
+                        ac_online = None;
+                        // Poison: a later entry must not
+                        // resurrect a definite answer.
+                        // (Encoded by clearing and relying on
+                        // the conflict flag below.)
+                        ac_conflict = true;
+                    }
+                    (None, Some(v)) if !ac_conflict => ac_online = Some(v),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -949,23 +995,51 @@ pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
 
 /// `upower -i /org/freedesktop/UPower/devices/battery_BAT0` text.
 pub fn parse_upower(text: &str) -> Option<BatteryDetail> {
-    let get = |key: &str| -> Option<String> {
-        text.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            (k.trim() == key).then(|| v.trim().to_string())
-        })
+    // Duplicate keys are ambiguous, and percentages are
+    // canonical 0..=100 with a single % (proof19): 250%,
+    // inf% and 55%% must not clamp/cast into a reading.
+    let get = |key: &str| -> Option<Option<String>> {
+        let mut found: Option<String> = None;
+        for l in text.lines() {
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            if k.trim() == key {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v.trim().to_string());
+            }
+        }
+        Some(found)
     };
-    let pct = get("percentage")?
-        .trim_end_matches('%')
-        .parse::<f64>()
-        .ok()?;
+    let percent = |raw: &str| -> Option<u8> {
+        let digits = raw.strip_suffix('%')?;
+        let (whole, frac) = match digits.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (digits, None),
+        };
+        if whole.is_empty()
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || (whole.len() > 1 && whole.starts_with('0'))
+            || frac.is_some_and(|f| {
+                f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return None;
+        }
+        let value: f64 = digits.parse().ok()?;
+        (0.0..=100.0).contains(&value).then_some(value as u8)
+    };
+    let pct = percent(&get("percentage")??)?;
     Some(BatteryDetail {
-        name: get("model").unwrap_or_else(|| "Battery".into()),
-        pct: Some(pct.clamp(0.0, 100.0) as u8),
-        status: get("state").unwrap_or_else(|| "Unknown".into()),
-        health_pct: get("capacity")
-            .and_then(|v| v.trim_end_matches('%').parse::<f64>().ok())
-            .map(|v| v.clamp(0.0, 100.0) as u8),
+        name: get("model")?.unwrap_or_else(|| "Battery".into()),
+        pct: Some(pct),
+        status: get("state")?.unwrap_or_else(|| "Unknown".into()),
+        health_pct: match get("capacity")? {
+            Some(v) => Some(percent(&v)?),
+            None => None,
+        },
         cycle_count: None,
         ac_online: None,
     })
@@ -1146,9 +1220,18 @@ pub fn plan_display_mode(
     let (w, h) = mode
         .split_once('x')
         .ok_or_else(|| format!("invalid mode: {mode}"))?;
-    if w.parse::<u32>().map(|v| v == 0).unwrap_or(true)
-        || h.parse::<u32>().map(|v| v == 0).unwrap_or(true)
-    {
+    // Canonical dimensions only (proof19): signed or
+    // leading-zero spellings are not a mode.
+    let dim = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse::<u32>().ok().filter(|n| (1..=16384).contains(n))
+    };
+    if dim(w).is_none() || dim(h).is_none() {
         return Err(format!("invalid mode: {mode}"));
     }
     if let Some(k) = known {
@@ -1158,7 +1241,21 @@ pub fn plan_display_mode(
     }
     let mut steps = vec!["xrandr", "--output", output, "--mode", mode];
     if let Some(r) = rate {
-        if r.parse::<f64>().map(|v| v <= 0.0).unwrap_or(true) {
+        // Canonical plain decimal in a plausible range
+        // (proof19): NaN/inf/scientific/signed spellings
+        // passed the old <= 0 check into the xrandr plan.
+        let (whole, frac) = match r.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (r, None),
+        };
+        let plain = !whole.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && !(whole.len() > 1 && whole.starts_with('0'))
+            && frac.is_none_or(|f| {
+                !f.is_empty() && f.len() <= 3 && f.bytes().all(|b| b.is_ascii_digit())
+            });
+        let value = if plain { r.parse::<f64>().ok() } else { None };
+        if value.is_none_or(|v| !v.is_finite() || !(0.0 < v && v <= 1000.0)) {
             return Err(format!("invalid refresh rate: {r}"));
         }
         steps.push("--rate");

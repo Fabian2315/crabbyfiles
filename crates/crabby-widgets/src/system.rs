@@ -277,13 +277,21 @@ pub struct NetInterface {
 /// Parse `/proc/net/dev`. Header lines are skipped by shape:
 /// data lines carry a `name:` prefix and 16 counters.
 pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<NetInterface> = Vec::new();
+    let mut conflicted: Vec<String> = Vec::new();
+    for line in text.lines().take(65_536) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim();
-        if name.is_empty() || name.contains(char::is_whitespace) {
+        // Interface names are plain tokens; control/format
+        // characters are not a name (proof19).
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
             continue;
         }
         // Strict positional parse (see parse_cpu_times).
@@ -298,26 +306,37 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
                 }
             }
         }
-        // Exactly the kernel's 16 counters, first interface
-        // of a name wins, and the list is capped: duplicates
-        // and floods must not crowd out or shadow real rows.
-        if malformed || nums.len() != 16 || name.len() > 64 {
+        // Exactly the kernel's 16 counters, and the list is
+        // capped: floods must not crowd out real rows.
+        if malformed || nums.len() != 16 {
             continue;
         }
-        if out.iter().any(|i: &NetInterface| i.name == name) {
-            continue;
-        }
-        if out.len() >= 256 {
-            break;
-        }
-        out.push(NetInterface {
+        let iface = NetInterface {
             name: name.to_string(),
             rx_bytes: nums[0],
             rx_packets: nums[1],
             tx_bytes: nums[8],
             tx_packets: nums[9],
-        });
+        };
+        // A conflicting duplicate drops the interface
+        // (proof19): first-wins let a spoofed first row
+        // shadow the real counters. Identical duplicates
+        // collapse to one.
+        match out.iter().find(|i| i.name == name) {
+            Some(prev) if *prev != iface => {
+                if !conflicted.iter().any(|n| n == name) {
+                    conflicted.push(name.to_string());
+                }
+            }
+            Some(_) => {}
+            None => {
+                if out.len() < 256 {
+                    out.push(iface);
+                }
+            }
+        }
     }
+    out.retain(|i| !conflicted.iter().any(|n| n == &i.name));
     out
 }
 

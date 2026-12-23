@@ -260,6 +260,14 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
             // `settings://<module>/<native-row>` and the
             // pages-listing form `settings://<cat>/ext.<module>`
             // normalize to the full registry row id.
+            // A case variant of the ext. prefix is not a
+            // native row either (proof19).
+            if r.split('.')
+                .next()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("ext") && seg != "ext")
+            {
+                return Err("settings row belongs to a different category".into());
+            }
             if let Some(module) = r.strip_prefix("ext.") {
                 // An ext row must name a known module hosted in
                 // this link's category (proof14: a display link

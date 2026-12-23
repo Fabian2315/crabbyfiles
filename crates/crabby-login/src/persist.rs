@@ -272,7 +272,15 @@ fn clean_value(raw: &str) -> Option<String> {
                     | '\u{FEFF}'
             )
     };
-    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
+    // Identifiers are exact: padded or path-shaped values
+    // are not remembered choices the writer emits (proof19).
+    if value.is_empty()
+        || value.chars().count() > MAX_VALUE_CHARS
+        || value.chars().any(hostile)
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+    {
         None
     } else {
         Some(value)

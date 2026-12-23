@@ -38,7 +38,7 @@ use platform::dbus::Value;
 #[cfg(unix)]
 use platform::dbus_client::{parse_bus_addresses, Connection};
 
-use crate::model::{PowerAction, SecureEntry, SessionKind};
+use crate::model::{PowerAction, SecureEntry, SessionKind, LOCALES};
 use crate::shell::sanitize_display_text;
 
 #[cfg(unix)]
@@ -422,12 +422,10 @@ fn is_executable_file(path: &Path) -> bool {
 /// wholesale from the greeter environment.
 pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
     let mut env = Vec::new();
-    if !locale_code.is_empty()
-        && locale_code.len() <= 64
-        && locale_code
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
-    {
+    // Only a known picker locale becomes LANG: a
+    // character-class check let "..." / "@" through as a
+    // session locale (proof19).
+    if LOCALES.iter().any(|l| l.code == locale_code) {
         env.push(format!("LANG={locale_code}"));
     }
     match kind {

@@ -361,8 +361,14 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         // Truncation is a repair, never clean (proof14).
         report.dropped_lines += all_lines.len() - 8192;
     }
+    // Raw CR never appears in serializer output (fields
+    // escape it): a CRLF file is a repair, not clean
+    // (proof19).
+    report.clamped_values += text.matches('\r').count();
     for line in all_lines.into_iter().take(8192) {
         if line.is_empty() {
+            // Blank lines are not serializer output either.
+            report.dropped_lines += 1;
             continue;
         }
         if line.len() > 8192 {
@@ -370,14 +376,37 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        // Duplicate singleton lines: first wins, later ones
-        // are counted as repairs instead of silently winning.
+        // Duplicate singleton lines: first *valid* wins
+        // (proof19), later ones are counted as repairs
+        // instead of silently winning. A garbage first
+        // line must not claim the slot and block the valid
+        // value behind it.
         if let Some(key) = parts.first().copied() {
-            if matches!(key, "policy" | "layout" | "focused" | "mru" | "z")
-                && !seen_singletons.insert(key)
-            {
-                report.clamped_values += 1;
-                continue;
+            if matches!(key, "policy" | "layout" | "focused" | "mru" | "z") {
+                let valid = match key {
+                    "policy" => parts.len() == 2 && parse_policy(parts[1]).is_some(),
+                    "layout" => {
+                        parts.len() == 5
+                            && parse_canonical_i64(parts[1])
+                                .and_then(|v| i32::try_from(v).ok())
+                                .is_some()
+                            && parse_canonical_i64(parts[2])
+                                .and_then(|v| i32::try_from(v).ok())
+                                .is_some()
+                            && parse_canonical_i64(parts[3])
+                                .and_then(|v| u32::try_from(v).ok())
+                                .is_some()
+                            && parse_canonical_i64(parts[4])
+                                .and_then(|v| usize::try_from(v).ok())
+                                .is_some()
+                    }
+                    "focused" => parts.len() == 2 && parse_id(parts[1]).is_some(),
+                    _ => parts.len() == 2,
+                };
+                if valid && !seen_singletons.insert(key) {
+                    report.clamped_values += 1;
+                    continue;
+                }
             }
         }
         match parts.first().copied() {

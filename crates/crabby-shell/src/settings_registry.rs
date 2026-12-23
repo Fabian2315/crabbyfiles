@@ -1389,11 +1389,19 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     use crate::settings_bundle::{category_label, fold, Lang};
     // Bounded: an agent-supplied query must not turn into an
     // unbounded per-row token loop.
-    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
-        .split_whitespace()
-        .take(16)
-        .map(str::to_string)
-        .collect();
+    // Dedupe before the cap (proof19): 16 copies of one
+    // token must not crowd out a distinct AND token, and
+    // more than 16 distinct tokens is refused rather than
+    // silently truncated into a broader search.
+    let mut tokens: Vec<String> = Vec::new();
+    for token in fold(query).split_whitespace().take(4096) {
+        if !tokens.iter().any(|t| t == token) {
+            tokens.push(token.to_string());
+            if tokens.len() > 16 {
+                return Vec::new();
+            }
+        }
+    }
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -2085,6 +2093,17 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
     for (key, value) in overrides {
+        // An override is one key=value line (proof19): a
+        // newline/control in key or value would smuggle a
+        // second setting past the confirmed row.
+        if key.is_empty()
+            || key
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '=')
+            || value.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
         // Override spellings (on/off, NN%) translate against the
         // model line they replace: boolean lines take true/false,
         // numeric lines take the bare number. Anything else is

@@ -1434,7 +1434,19 @@ impl WeatherCache {
 }
 
 fn cache_key(location: &str) -> String {
-    sanitize_weather_text(location, MAX_PLACE_CHARS * 2).to_lowercase()
+    // The sanitised prefix alone collided for long
+    // locations sharing it (proof19): bind the key to the
+    // full location text as well.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in location.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(
+        "{}#{}:{hash:016x}",
+        sanitize_weather_text(location, MAX_PLACE_CHARS * 2).to_lowercase(),
+        location.len()
+    )
 }
 
 /// Real provider: Open-Meteo geocoding + forecast, no API
