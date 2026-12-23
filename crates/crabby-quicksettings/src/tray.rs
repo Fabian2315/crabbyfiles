@@ -539,17 +539,13 @@ impl TrayItem {
                 self.path
             ));
         }
-        if !self.app_id.is_empty() && !valid_app_id(&self.app_id) {
-            // A malformed Id is not an identity: drop it to the
-            // service fallback below instead of refusing an
-            // otherwise addressable item, and never store a
-            // spoofable/path-like Id as fact.
-            self.app_id.clear();
-        }
-        if self.app_id.is_empty() {
-            // SNI Id is required by the spec; fall back to the
-            // service so the item stays addressable and honest.
-            self.app_id = self.service.clone();
+        if !valid_app_id(&self.app_id) {
+            // SNI Id is required evidence of an item: a
+            // missing/malformed Id is not an identity, and
+            // inventing one from the service name registered
+            // items from empty/malformed GetAll replies
+            // (proof15). Refuse, never repair.
+            return Err(format!("tray item {:?} has no valid SNI Id", self.service));
         }
         if self.menu_path.is_empty() {
             // Clickable entries without a menu identity are
@@ -559,7 +555,9 @@ impl TrayItem {
         }
         self.title = sanitize_text(&self.title, MAX_TITLE_CHARS);
         if self.title.is_empty() {
-            self.title = self.app_id.clone();
+            // Likewise Title: no descriptive name was read,
+            // so there is no item to show.
+            return Err(format!("tray item {:?} has no SNI Title", self.service));
         }
         self.icon_name = sanitize_text(&self.icon_name, MAX_ID_CHARS);
         if !valid_icon_name(&self.icon_name) {
@@ -1104,7 +1102,7 @@ mod tests {
         TrayItem {
             service: service.into(),
             path: "/StatusNotifierItem".into(),
-            app_id: service.into(),
+            app_id: "app".into(),
             title: service.into(),
             category: TrayCategory::ApplicationStatus,
             status,
@@ -1221,23 +1219,25 @@ mod tests {
         noisy.title = format!("Evil\u{7}\u{1b}[31m{}", "x".repeat(500));
         noisy.tooltip = "y".repeat(1000);
         noisy.menu_items = (0..100).map(|i| format!("item {i}")).collect();
-        noisy.app_id = String::new();
         assert_eq!(r.try_register(noisy), Ok(false));
+        // Missing Id is refused, never invented from service.
+        let mut no_id = item(":1.12", TrayStatus::Active);
+        no_id.app_id = String::new();
+        assert!(r.try_register(no_id).is_err());
         let stored = r.get(":1.10", "/StatusNotifierItem").unwrap();
         assert!(stored.title.chars().count() <= MAX_TITLE_CHARS);
         assert!(!stored.title.chars().any(|c| c.is_control()));
         assert!(stored.tooltip.chars().count() <= MAX_TOOLTIP_CHARS);
         assert_eq!(stored.menu_items.len(), MAX_MENU_ITEMS);
-        assert_eq!(stored.app_id, ":1.10", "app_id falls back to service");
+        assert_eq!(stored.app_id, "app");
 
-        // Empty title falls back to app_id; display updates sanitize.
+        // Empty title is refused, never invented from app_id;
+        // display updates on a registered item sanitize.
         let mut blank = item(":1.11", TrayStatus::Passive);
         blank.title = "   ".into();
-        r.register(blank);
-        assert_eq!(
-            r.get(":1.11", "/StatusNotifierItem").unwrap().title,
-            ":1.11"
-        );
+        assert!(r.try_register(blank).is_err());
+        assert!(r.get(":1.11", "/StatusNotifierItem").is_none());
+        r.register(item(":1.11", TrayStatus::Passive));
         assert!(r.update_display(
             ":1.11",
             "/StatusNotifierItem",
@@ -1288,14 +1288,10 @@ mod tests {
         noisy.title = format!("{}Mail", "\u{7}".repeat(100_000));
         noisy.menu_items = (0..100_000).map(|_| "\u{7}".to_string()).collect();
         let mut r2 = TrayRegistry::new();
-        r2.try_register(noisy).unwrap();
-        let stored = r2.get(":1.999", "/StatusNotifierItem").unwrap();
-        assert_eq!(
-            stored.title, ":1.999",
-            "bounded scan falls back, never stores controls"
-        );
-        assert!(stored.menu_items.is_empty());
-        assert!(!stored.matches_query(&"x".repeat(100_000)));
+        // Bounded scan reaches no title text: refused, never
+        // stored with controls or an invented title (proof15).
+        assert!(r2.try_register(noisy).is_err());
+        assert!(r2.is_empty());
     }
 
     #[test]
@@ -1362,10 +1358,13 @@ mod proof2_tests {
             assert!(r.try_register(item).is_err(), "path {path:?} refused");
         }
         assert!(r.is_empty());
-        // Spoof-shaped Id / path-like icon / malformed menu are
-        // cleared to fallbacks, not stored as identity.
+        // Spoof-shaped Id refuses the item (proof15: no
+        // invented identity); path-like icon / malformed
+        // menu are cleared, not stored as identity.
+        let mut spoof = base("org.example.Mail");
+        spoof.app_id = "org.example.Other App".into();
+        assert!(r.try_register(spoof).is_err());
         let mut item = base("org.example.Mail");
-        item.app_id = "org.example.Other App".into();
         item.icon_name = "../../etc/passwd".into();
         item.menu_path = "/bad menu".into();
         item.menu_entries = vec![TrayMenuEntry {
@@ -1378,7 +1377,7 @@ mod proof2_tests {
         }];
         r.try_register(item).unwrap();
         let stored = r.get("org.example.Mail", "/StatusNotifierItem").unwrap();
-        assert_eq!(stored.app_id, "org.example.Mail");
+        assert_eq!(stored.app_id, "mail");
         assert_eq!(stored.icon_name, "");
         assert_eq!(stored.menu_path, "");
         assert!(
@@ -1568,8 +1567,11 @@ mod proof156_tests {
                 separator: false,
                 depth: 0,
             }],
-            app_id: String::new(),
-            title: String::new(),
+            // Valid Id/Title (proof15: missing identity is
+            // refused, never invented); the bad menu path is
+            // what this test exercises.
+            app_id: "app".into(),
+            title: "App".into(),
             category: TrayCategory::ApplicationStatus,
             status: TrayStatus::Active,
             icon_name: String::new(),

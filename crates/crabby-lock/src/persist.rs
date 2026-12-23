@@ -1173,6 +1173,25 @@ mod proof10_tests {
 }
 
 #[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_conflicting_duplicate_prefs_fall_back_to_safe_defaults() {
+        let prefs = LockPrefs::deserialize("crabby-lock\t1\nidle\tnever\nidle\t1\nprivacy\tshow-all\nprivacy\thide-all\nsuspend\t0\nsuspend\t1\n");
+        let d = LockPrefs::default();
+        assert_eq!(
+            prefs.policy.idle_minutes, d.policy.idle_minutes,
+            "weaker idle won"
+        );
+        assert_eq!(prefs.policy.privacy, d.policy.privacy, "weaker privacy won");
+        assert_eq!(
+            prefs.policy.lock_on_suspend, d.policy.lock_on_suspend,
+            "weaker suspend won"
+        );
+    }
+}
+
+#[cfg(test)]
 mod proof37_tests {
     use super::*;
     #[test]
@@ -1181,6 +1200,31 @@ mod proof37_tests {
             let prefs =
                 LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
             assert_eq!(prefs, LockPrefs::default(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_malformed_duplicate_keeps_strict_first_value() {
+        // Adapted to main's exact writer grammar (proof154),
+        // which supersedes proof14/15 per-key fallback: a
+        // garbage duplicate makes the file non-canonical, so
+        // safe defaults load whole. The proof15 invariant
+        // retained is that a malformed duplicate never lets a
+        // weaker-than-default value apply.
+        let strict = "crabby-lock\t1\nidle\t1\nsuspend\t1\nlid\t1\ngrace\t0\nprivacy\thide-all\nmedia\t0\nswitching\t0\na11y\t0\t0\t0\t0\t0\n";
+        let prefs = LockPrefs::deserialize(strict);
+        assert_eq!(prefs.policy.idle_minutes, Some(1));
+        assert_eq!(prefs.policy.privacy, NotificationPrivacy::HideAll);
+        for bad in [
+            format!("{strict}idle\tgarbage\n"),
+            strict.replace("privacy\thide-all\n", "privacy\thide-all\nprivacy\tgarbage\n"),
+            "crabby-lock\t1\nidle\t1\nidle\tgarbage\nprivacy\thide-all\nprivacy\tgarbage\nmedia\t0\nmedia\tgarbage\nswitching\t0\nswitching\tgarbage\n".to_string(),
+        ] {
+            assert_eq!(LockPrefs::deserialize(&bad), LockPrefs::default(), "{bad:?}");
         }
     }
 }

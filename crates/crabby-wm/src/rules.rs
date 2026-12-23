@@ -506,10 +506,15 @@ pub struct ResolvedPlacement {
     seal: u64,
 }
 
-/// FNV-1a over the matched indices and rule names; 0 is the
-/// unsealed (default/forged) value and never a valid seal for
-/// a non-empty match set.
-fn resolution_seal(indices: &[usize], names: &[String]) -> u64 {
+/// FNV-1a over the set identity, matched indices/names, and
+/// every resolved action field + trace (proof14: tampering
+/// with actions after resolve, or presenting the resolution
+/// to a different RuleSet with same name/index, still
+/// consumed once-rules). 0 is the unsealed value.
+fn resolution_seal(set_id: u64, resolved: &ResolvedPlacement) -> u64 {
+    if resolved.matched_indices.is_empty() && resolved.matched_rules.is_empty() {
+        return 0;
+    }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for b in bytes {
@@ -517,16 +522,47 @@ fn resolution_seal(indices: &[usize], names: &[String]) -> u64 {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    for (index, name) in indices.iter().zip(names) {
+    mix(&set_id.to_le_bytes());
+    // Bind both lengths: zip alone would ignore an appended
+    // index (or name) past the shorter vec, leaving the seal
+    // intact over a matched set resolve never produced.
+    mix(&resolved.matched_indices.len().to_le_bytes());
+    mix(&resolved.matched_rules.len().to_le_bytes());
+    for (index, name) in resolved.matched_indices.iter().zip(&resolved.matched_rules) {
         mix(&index.to_le_bytes());
         mix(name.as_bytes());
         mix(&[0xff]);
     }
-    if indices.is_empty() {
-        0
-    } else {
-        hash.max(1)
+    // Debug form covers every action field deterministically.
+    let actions = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        resolved.workspace,
+        resolved.monitor,
+        resolved.floating,
+        resolved.sticky,
+        resolved.always_on_top,
+        resolved.snap,
+        resolved.initial_state,
+        resolved.min_w,
+        resolved.min_h,
+        resolved.opacity_milli,
+        resolved.layer,
+        resolved.focus_on_open,
+        resolved.follow_on_open,
+        resolved.rect,
+    );
+    mix(actions.as_bytes());
+    for line in &resolved.trace {
+        mix(line.as_bytes());
+        mix(&[0xfe]);
     }
+    hash.max(1)
+}
+
+fn next_set_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ResolvedPlacement {
@@ -537,11 +573,25 @@ impl ResolvedPlacement {
 }
 
 /// A set of rules plus once-rule firing state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RuleSet {
     pub rules: Vec<WindowRule>,
     fired_once: Vec<String>,
     fired_once_idx: Vec<usize>,
+    /// Identity bound into resolution seals (proof14).
+    /// Clones share identity; independently built sets differ.
+    set_id: u64,
+}
+
+impl Default for RuleSet {
+    fn default() -> Self {
+        RuleSet {
+            rules: Vec::new(),
+            fired_once: Vec::new(),
+            fired_once_idx: Vec::new(),
+            set_id: next_set_id(),
+        }
+    }
 }
 
 impl RuleSet {
@@ -552,6 +602,7 @@ impl RuleSet {
             rules,
             fired_once: Vec::new(),
             fired_once_idx: Vec::new(),
+            set_id: next_set_id(),
         }
     }
 
@@ -606,7 +657,7 @@ impl RuleSet {
             out.matched_indices.push(i);
             merge_rule(&mut out, rule);
         }
-        out.seal = resolution_seal(&out.matched_indices, &out.matched_rules);
+        out.seal = resolution_seal(self.set_id, &out);
         out
     }
 
@@ -615,7 +666,7 @@ impl RuleSet {
         // Only a placement `resolve` actually produced (seal
         // intact over its matched set) may consume once-rules;
         // a forged or tampered one is ignored (proof13).
-        if resolved.seal != resolution_seal(&resolved.matched_indices, &resolved.matched_rules) {
+        if resolved.seal != resolution_seal(self.set_id, resolved) {
             return;
         }
         if !resolved.matched_indices.is_empty() {
@@ -1214,6 +1265,37 @@ mod proof13_tests {
 }
 
 #[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_seal_binds_actions_and_ruleset_identity() {
+        let rule = || {
+            WindowRule::new("once")
+                .app(Pattern::exact("Firefox"))
+                .once(true)
+        };
+        let mut set = RuleSet::new(vec![rule()]);
+        let mut resolved = set.resolve("Firefox", "");
+        resolved.opacity_milli = Some(500);
+        set.mark_fired(&resolved);
+        assert_eq!(
+            set.resolve("Firefox", "").matched_indices,
+            vec![0],
+            "tampered actions consumed once-rule"
+        );
+        // Same name/index in a different set must not consume it.
+        let mut other = RuleSet::new(vec![rule()]);
+        let resolved = set.resolve("Firefox", "");
+        other.mark_fired(&resolved);
+        assert_eq!(
+            other.resolve("Firefox", "").matched_indices,
+            vec![0],
+            "cross-set resolution consumed once-rule"
+        );
+    }
+}
+
+#[cfg(test)]
 mod proof80_tests {
     use super::*;
 
@@ -1317,6 +1399,43 @@ mod proof80_tests {
             });
         let diags = validate_rule(0, &rule);
         assert!(diags.len() >= 3, "{diags:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_seal_binds_appended_matched_index_and_name() {
+        // Rule 0 matches Firefox (not once); rule 1 is a
+        // once-rule for Chrome that this resolution never
+        // matched. Appending its index after resolve must
+        // break the seal, not consume it via mark_fired.
+        let mut set = RuleSet::new(vec![
+            WindowRule::new("ff").app(Pattern::exact("Firefox")),
+            WindowRule::new("chrome-once")
+                .app(Pattern::exact("Chrome"))
+                .once(true),
+        ]);
+        let mut resolved = set.resolve("Firefox", "");
+        assert_eq!(resolved.matched_indices, vec![0]);
+        resolved.matched_indices.push(1);
+        set.mark_fired(&resolved);
+        assert_eq!(
+            set.resolve("Chrome", "").matched_indices,
+            vec![1],
+            "appended unmatched index consumed the once-rule"
+        );
+        // Appending only a name (indices untouched) must
+        // likewise break the seal: the matched set the seal
+        // covers is indices *and* names, at full length.
+        let mut resolved = set.resolve("Firefox", "");
+        resolved.matched_rules.push("chrome-once".into());
+        assert_ne!(
+            resolved.seal,
+            resolution_seal(set.set_id, &resolved),
+            "appended matched name left the seal intact"
+        );
     }
 }
 

@@ -936,6 +936,30 @@ mod proof10_tests {
 }
 
 #[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_conflicting_duplicate_prefs_reset_key_to_default() {
+        // Adapted to main's exact writer grammar (proof154),
+        // which supersedes proof15 per-key reset: conflicting
+        // (or identical) duplicates make the file
+        // non-canonical, so defaults load whole and neither
+        // an appended nor a prepended forged row can pick
+        // the remembered user/session/locale/a11y state.
+        for text in [
+            "crabby-greeter\t1\nuser\talice\nuser\tbob\nsession\tplasma\nsession\tgnome\nlocale\tde_DE.UTF-8\nlocale\tfr_FR.UTF-8\na11y\t1\t0\t0\t0\t0\t0\t0\na11y\t0\t1\t0\t0\t0\t0\t0\n",
+            "crabby-greeter\t1\nuser\talice\nuser\talice\n",
+        ] {
+            assert_eq!(
+                GreeterPrefs::deserialize(text),
+                GreeterPrefs::default(),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod proof154_tests {
     use super::*;
 

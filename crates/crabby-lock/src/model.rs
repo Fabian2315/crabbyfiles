@@ -177,6 +177,33 @@ fn fold_for_sensitivity(text: &str) -> String {
                     char::from_u32('a' as u32 + idx - 26).unwrap_or(c)
                 }
             }
+            // Modifier letters + accented vowels (proof14
+            // lowercase, proof15 uppercase): they spell the
+            // keyword visually in either case.
+            '\u{1d43}' | '\u{e0}'..='\u{e5}' | '\u{c0}'..='\u{c5}' => 'a',
+            '\u{1d47}' => 'b',
+            '\u{1d9c}' | '\u{e7}' | '\u{c7}' => 'c',
+            '\u{1d48}' | '\u{1d30}' => 'd',
+            '\u{1d49}' | '\u{e8}'..='\u{eb}' | '\u{c8}'..='\u{cb}' => 'e',
+            '\u{da0}' => 'f',
+            '\u{1d4d}' => 'g',
+            '\u{2b0}' => 'h',
+            '\u{2071}' | '\u{ec}'..='\u{ef}' | '\u{cc}'..='\u{cf}' => 'i',
+            '\u{2b2}' => 'j',
+            '\u{1d4f}' => 'k',
+            '\u{2e1}' => 'l',
+            '\u{1d50}' => 'm',
+            '\u{207f}' | '\u{f1}' | '\u{d1}' => 'n',
+            '\u{1d52}' | '\u{f2}'..='\u{f6}' | '\u{d2}'..='\u{d6}' => 'o',
+            '\u{1d56}' => 'p',
+            '\u{2b3}' | '\u{1d3f}' => 'r',
+            '\u{2e2}' => 's',
+            '\u{1d57}' => 't',
+            '\u{1d58}' | '\u{f9}'..='\u{fc}' | '\u{d9}'..='\u{dc}' => 'u',
+            '\u{2b7}' => 'w',
+            '\u{2e3}' => 'x',
+            '\u{2b8}' | '\u{fd}' | '\u{ff}' | '\u{dd}' => 'y',
+            '\u{1dbb}' => 'z',
             // Latin small capitals (proof13): they spell the
             // keyword visually while folding to nothing above.
             '\u{1d00}' => 'a',
@@ -431,8 +458,19 @@ fn fold_for_sensitivity(text: &str) -> String {
         // Same extended format set the display sanitiser
         // strips: a narrower fold let a code/short term split
         // by U+206A/U+180B past the classifiers while
-        // rendering as the plain sensitive text.
-        if c.is_control() || crabby_auth::is_format_spoof(c) {
+        // rendering as the plain sensitive text. Combining
+        // diacriticals (proof15) fold away too:
+        // `pa\u{301}ssword` displays as the keyword with an
+        // accent, so the mark must not split the fold.
+        if c.is_control()
+            || crabby_auth::is_format_spoof(c)
+            || matches!(
+                c,
+                '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                    | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+                    | '\u{fe20}'..='\u{fe2f}'
+            )
+        {
             continue;
         }
         out.extend(c.to_lowercase());
@@ -583,41 +621,39 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
                 | '('
                 | ')'
                 | ':'
+                | ';'
                 | '_'
                 | ','
+                | '|'
+                | '\u{a0}'
                 | '\u{b7}'
                 | '\u{2022}'
                 | '\u{2013}'
                 | '\u{2014}'
-                | '\u{a0}'
-                | '\u{2009}'
-                | '\u{202f}'
+                // Unicode spaces (thin space proof15, and
+                // its kin) separate digit groups visually.
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
         )
     };
+    // Single pass: separators between digit groups keep the
+    // run alive however wide the padding (proof15: ten
+    // spaces), but any other character ends it. A separator
+    // run with no following digit adds nothing.
     let mut run = 0usize;
-    let mut i = 0usize;
-    while i < digits.len() {
-        if digits[i].is_ascii_digit() {
+    for c in digits {
+        if c.is_ascii_digit() {
             run += 1;
-            i += 1;
-        } else if is_sep(digits[i])
-            && run > 0
-            && digits[i + 1..]
-                .iter()
-                .take(4)
-                .find(|c| !is_sep(**c))
-                .is_some_and(|c| c.is_ascii_digit())
-        {
-            i += 1; // separator inside a digit run, e.g. "(123) 456"
-        } else {
             if run >= 6 {
                 return true;
             }
+        } else if is_sep(c) && run > 0 {
+            // Separator inside a digit run, e.g. "(123) 456".
+        } else {
             run = 0;
-            i += 1;
         }
     }
-    run >= 6
+    false
 }
 
 pub fn preview_notification(
@@ -3131,6 +3167,53 @@ mod proof13_tests {
             "Seed phrase backup",
             // Bare code split by a middle-dot separator.
             "123\u{b7}456",
+        ];
+        let missed: Vec<&str> = cases
+            .into_iter()
+            .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
+            .collect();
+        assert!(missed.is_empty(), "not sensitive: {missed:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_sensitivity_separator_padding_keycap_accent_modifier() {
+        let cases = [
+            "123     456",
+            "123|456",
+            "123\u{a0}456",
+            "1\u{20e3}2\u{20e3}3\u{20e3}4\u{20e3}5\u{20e3}6\u{20e3}",
+            "p\u{e0}ssword: hunter2",
+            "\u{1d56}\u{1d43}\u{2e2}\u{2e2}\u{2b7}\u{1d52}\u{1d3f}\u{1d30}",
+        ];
+        let missed: Vec<&str> = cases
+            .into_iter()
+            .filter(|t| !notification_is_sensitive("Chat", t, "hunter2", ""))
+            .collect();
+        assert!(missed.is_empty(), "not sensitive: {missed:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_sensitivity_uppercase_accent_combining_and_digit_separators() {
+        let cases = [
+            // Uppercase accented letters spell the keyword
+            // visually (proof14 covered lowercase à only).
+            "P\u{c0}SSWORD: hunter2",
+            "S\u{c9}CRET: hunter2",
+            // Combining acute accent inside the keyword.
+            "pa\u{301}ssword: hunter2",
+            // Digit groups: wider padding than proof14, a
+            // thin space, and a semicolon separator.
+            "123          456",
+            "123\u{2009}456",
+            "123;456",
         ];
         let missed: Vec<&str> = cases
             .into_iter()

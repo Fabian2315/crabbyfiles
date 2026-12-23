@@ -1473,7 +1473,15 @@ pub fn parse_forecast(
         .ok_or_else(|| "forecast utc_offset_seconds missing or implausible".to_string())?
         as i64;
     let observed_unix = observed - offset;
-    if fetched_unix - observed_unix > 2 * 3600 || observed_unix - fetched_unix > 3600 {
+    // Checked arithmetic (proof14): extreme fetched_unix
+    // overflowed the freshness subtraction.
+    let stale = fetched_unix
+        .checked_sub(observed_unix)
+        .is_none_or(|d| d > 2 * 3600);
+    let future = observed_unix
+        .checked_sub(fetched_unix)
+        .is_none_or(|d| d > 3600);
+    if stale || future {
         return Err(format!(
             "forecast observation at {observed_unix} is stale or future-dated for fetch at {fetched_unix}; refusing to label it fresh"
         ));
@@ -2532,5 +2540,16 @@ mod proof13_tests {
             }
         }
         assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_forecast_freshness_extreme_fetch_time_refused() {
+        let payload: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","temperature_2m":4.2,"weather_code":2,"wind_speed_10m":12.5}}"#;
+        assert!(parse_forecast(payload, "X", i64::MIN).is_err());
+        assert!(parse_forecast(payload, "X", i64::MAX).is_err());
     }
 }

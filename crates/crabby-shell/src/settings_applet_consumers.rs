@@ -229,11 +229,30 @@ pub fn effective_timeouts_now(
 ) -> settings_power_plans::EffectiveTimeouts {
     let prefix = if on_ac { "ac" } else { "dc" };
     if let Ok(Some(text)) = read_bounded_regular(&power_plan_file(roots)) {
+        // The synced file is machine-written with canonical
+        // bounded decimals, each key once. Anything else —
+        // duplicated key, sign/leading-zero/whitespace form, or
+        // a value past the power-plan timeout bound — is not
+        // adopted; fall through to backend state/defaults.
         let get = |key: &str| -> Option<u32> {
-            text.lines()
+            let mut values = text
+                .lines()
                 .filter_map(|l| l.split_once('='))
-                .find(|(k, _)| k.trim() == key)
-                .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v);
+            let v = values.next()?;
+            if values.next().is_some() {
+                return None;
+            }
+            if v.is_empty()
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>()
+                .ok()
+                .filter(|mins| *mins <= settings_power_plans::MAX_TIMEOUT_MINS)
         };
         if let (Some(d), Some(s), Some(h)) = (
             get(&format!("{prefix}.display_mins")),
@@ -1340,6 +1359,71 @@ mod integrity_tests {
         assert_eq!(
             std::fs::read_to_string(victim_dir.join("50-crabby-hidden.conf")).unwrap(),
             "keep"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletcons-proof15-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn seed_synced(roots: &BackendRoots, text: &str) {
+        let path = power_plan_file(roots);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn proof15_synced_power_timeout_garbage_not_adopted() {
+        // The synced plan file is only ever written with bounded
+        // canonical timeouts; absurd, duplicated, or non-canonical
+        // values in it must not be adopted by the idle watcher.
+        let r = roots("huge");
+        seed_synced(
+            &r,
+            "ac.display_mins=15\nac.sleep_mins=4294967295\nac.hibernate_mins=0\n",
+        );
+        assert_ne!(
+            effective_timeouts_now(&r, true).sleep_mins,
+            4294967295,
+            "absurd synced sleep timeout adopted"
+        );
+        let r = roots("duplicate");
+        seed_synced(
+            &r,
+            "ac.display_mins=15\nac.sleep_mins=4294967295\nac.sleep_mins=30\n\
+             ac.hibernate_mins=0\n",
+        );
+        assert_ne!(
+            effective_timeouts_now(&r, true).sleep_mins,
+            4294967295,
+            "duplicated synced sleep timeout adopted"
+        );
+        let r = roots("noncanonical");
+        seed_synced(
+            &r,
+            "ac.display_mins=11\nac.sleep_mins=+30\nac.hibernate_mins=12\n",
+        );
+        let got = effective_timeouts_now(&r, true);
+        assert_ne!(
+            (got.display_mins, got.sleep_mins, got.hibernate_mins),
+            (11, 30, 12),
+            "non-canonical synced timeouts adopted"
         );
     }
 }

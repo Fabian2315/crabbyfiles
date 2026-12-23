@@ -341,6 +341,16 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     if total == 0 || run > total || canonical_u64(pid)? == 0 {
         return None;
     }
+    if parts.len() == 5 {
+        // Last pid is a pid_t (proof14, mirroring QS proof13).
+        if canonical_u64(parts[4])
+            .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
+            .is_none()
+        {
+            return None;
+        }
+    }
+    // NaN/inf/negative/absurd load is corrupt, not a reading.
     // Absurd load is corrupt, not a reading (proof9 cap on
     // top of main canonical shape).
     [a, b, c]
@@ -1169,5 +1179,14 @@ mod proof11_tests {
             None,
             "case-variant status"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_loadavg_pid_beyond_u32_refused() {
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4294967296"), None);
     }
 }
