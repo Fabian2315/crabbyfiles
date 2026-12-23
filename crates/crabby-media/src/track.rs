@@ -392,6 +392,186 @@ fn isobmff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// One `iloc` item location: construction method,
+/// data-reference index, and its extents as
+/// (offset, length) pairs.
+type IlocItem = (u32, u16, u16, Vec<(u64, u64)>);
+
+/// Parse a `meta` > `iloc` box (versions 0-2) exactly:
+/// field sizes are 0/4/8, counts are bounded, and the box
+/// must be consumed whole — a location table read
+/// differently by a decoder is where a derived item's
+/// real payload hides.
+fn parse_iloc(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<IlocItem>> {
+    let version = *bytes.get(payload)?;
+    if version > 2 || end - payload < 6 {
+        return None;
+    }
+    let mut at = payload + 4; // version/flags
+    let read = |bytes: &[u8], at: &mut usize, n: usize| -> Option<u64> {
+        if n > 8 || *at + n > end {
+            return None;
+        }
+        let mut value = 0u64;
+        for i in 0..n {
+            value = (value << 8) | bytes[*at + i] as u64;
+        }
+        *at += n;
+        Some(value)
+    };
+    let sizes = *bytes.get(at)?;
+    at += 1;
+    let (offset_size, length_size) = ((sizes >> 4) as usize, (sizes & 0xF) as usize);
+    let sizes2 = *bytes.get(at)?;
+    at += 1;
+    let base_offset_size = (sizes2 >> 4) as usize;
+    let index_size = if version == 0 {
+        if sizes2 & 0xF != 0 {
+            return None; // reserved in version 0
+        }
+        0
+    } else {
+        (sizes2 & 0xF) as usize
+    };
+    if [offset_size, length_size, base_offset_size, index_size]
+        .iter()
+        .any(|n| !matches!(n, 0 | 4 | 8))
+    {
+        return None;
+    }
+    let item_count = if version == 2 {
+        read(bytes, &mut at, 4)?
+    } else {
+        read(bytes, &mut at, 2)?
+    };
+    if item_count > 4096 {
+        return None;
+    }
+    let mut items: Vec<IlocItem> = Vec::new();
+    for _ in 0..item_count {
+        let item_id = if version == 2 {
+            read(bytes, &mut at, 4)? as u32
+        } else {
+            read(bytes, &mut at, 2)? as u32
+        };
+        if items.iter().any(|(id, ..)| *id == item_id) {
+            return None; // duplicate location for one item
+        }
+        let construction = if version == 0 {
+            0
+        } else {
+            read(bytes, &mut at, 2)? as u16
+        };
+        let data_reference = read(bytes, &mut at, 2)? as u16;
+        let base_offset = read(bytes, &mut at, base_offset_size)?;
+        let extent_count = read(bytes, &mut at, 2)?;
+        if extent_count > 256 {
+            return None;
+        }
+        let mut extents = Vec::new();
+        for _ in 0..extent_count {
+            if index_size > 0 {
+                read(bytes, &mut at, index_size)?; // extent_index
+            }
+            let offset = base_offset.checked_add(read(bytes, &mut at, offset_size)?)?;
+            let length = read(bytes, &mut at, length_size)?;
+            extents.push((offset, length));
+        }
+        items.push((item_id, construction, data_reference, extents));
+    }
+    if at != end {
+        return None; // trailing bytes are not locations
+    }
+    Some(items)
+}
+
+/// Derived-item (`grid`/`iovl`) output geometry from its
+/// payload header, located through `iloc` (file offsets,
+/// or `idat`-relative). The output canvas — not the tile
+/// `ispe`s — is what a decoder allocates, so a derived
+/// item whose payload cannot be read exactly, or whose
+/// canvas breaks the cover caps, fails closed.
+fn derived_output_dimensions(
+    bytes: &[u8],
+    item_type: &[u8; 4],
+    item: &IlocItem,
+    idat: Option<(usize, usize)>,
+) -> Option<(u32, u32)> {
+    let (_, construction, data_reference, extents) = item;
+    if *data_reference != 0 || extents.is_empty() {
+        return None; // external file / no payload
+    }
+    // Gather the payload header across extents (bounded:
+    // the header is at most 18 bytes; extents past it are
+    // still bounds-checked).
+    let mut header = Vec::new();
+    let mut total = 0u64;
+    for &(offset, length) in extents {
+        total = total.checked_add(length)?;
+        let start = match construction {
+            0 => {
+                if offset == 0 {
+                    return None; // offset 0 is the ftyp, not a payload
+                }
+                usize::try_from(offset).ok()?
+            }
+            1 => {
+                let (idat_start, idat_end) = idat?;
+                let start = idat_start.checked_add(usize::try_from(offset).ok()?)?;
+                if start.checked_add(usize::try_from(length).ok()?)? > idat_end {
+                    return None;
+                }
+                start
+            }
+            _ => return None, // item-offset construction: unverifiable here
+        };
+        let end = start.checked_add(usize::try_from(length).ok()?)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if header.len() < 18 {
+            let take = (18 - header.len()).min(length as usize);
+            header.extend_from_slice(&bytes[start..start + take]);
+        }
+    }
+    let be16 = |at: usize| -> Option<u32> {
+        Some(u16::from_be_bytes(header.get(at..at + 2)?.try_into().ok()?) as u32)
+    };
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
+    };
+    // version(1) flags(1); flag bit 0 selects 32-bit
+    // output dimensions, the rest are reserved.
+    if header.first() != Some(&0) || header.get(1).is_none_or(|f| f & !1 != 0) {
+        return None;
+    }
+    let wide = header[1] & 1 != 0;
+    let (dims_at, needed) = if item_type == b"grid" {
+        // rows_minus_one(1) columns_minus_one(1) follow.
+        (4usize, if wide { 12 } else { 8 })
+    } else {
+        // iovl: overlay fill RGBA as four u16s follow.
+        (10usize, if wide { 18 } else { 14 })
+    };
+    if total < needed as u64 || header.len() < needed {
+        return None;
+    }
+    let (w, h) = if wide {
+        (be32(dims_at)?, be32(dims_at + 4)?)
+    } else {
+        (be16(dims_at)?, be16(dims_at + 2)?)
+    };
+    if w == 0
+        || h == 0
+        || w > MAX_COVER_DIMENSION
+        || h > MAX_COVER_DIMENSION
+        || w as u64 * h as u64 > MAX_COVER_PIXELS
+    {
+        return None;
+    }
+    Some((w, h))
+}
+
 /// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
 /// `meta` > `iprp` > `ipco` > `ispe` property path (the
 /// only place the format puts them; an `ispe` planted in
@@ -401,12 +581,24 @@ fn isobmff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 /// must fit the cover caps — a skinny over-cap or
 /// zero-dimension `ispe` must not hide behind a larger
 /// area one, since a decoder may allocate for any of
-/// them. A malformed box anywhere on the walk, or an
-/// `ispe` that is not exactly the version-0 full box
-/// holding width and height, fails closed.
+/// them. Transformative properties are bounded too:
+/// `irot`/`imir` must be their exact one-byte forms, and
+/// every `clap` crop (ceiling of its fractions) must fit
+/// the caps and the largest `ispe` envelope — a crop
+/// claiming a canvas past every `ispe` is a bomb the
+/// `ispe` alone does not bound. Derived `grid`/`iovl`
+/// items (named in `iinf`/`infe`, located via `iloc`)
+/// must state an output canvas inside the caps, however
+/// small their tile `ispe`s are. A malformed box anywhere
+/// on the walk fails closed.
 fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     isobmff_image_mime(bytes)?;
     let mut largest: Option<(u32, u32)> = None;
+    let mut claps: Vec<(u64, u64)> = Vec::new();
+    let mut derived: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut iloc_items: Vec<IlocItem> = Vec::new();
+    let mut saw_iloc = false;
+    let mut idat: Option<(usize, usize)> = None;
     let mut at = 0usize;
     while at < bytes.len() {
         let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
@@ -418,52 +610,198 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             let mut child = payload + 4;
             while child < box_end {
                 let (kind, payload, child_end) = isobmff_box(bytes, child, box_end)?;
-                if kind == b"iprp" {
-                    let mut grandchild = payload;
-                    while grandchild < child_end {
-                        let (kind, payload, gc_end) = isobmff_box(bytes, grandchild, child_end)?;
-                        if kind == b"ipco" {
-                            let mut prop = payload;
-                            while prop < gc_end {
-                                let (kind, payload, prop_end) = isobmff_box(bytes, prop, gc_end)?;
-                                if kind == b"ispe" {
-                                    if prop_end - payload != 12
-                                        || bytes.get(payload..payload + 4)
-                                            != Some([0, 0, 0, 0].as_slice())
-                                    {
-                                        return None;
+                match kind {
+                    b"iprp" => {
+                        let mut grandchild = payload;
+                        while grandchild < child_end {
+                            let (kind, payload, gc_end) =
+                                isobmff_box(bytes, grandchild, child_end)?;
+                            if kind == b"ipco" {
+                                let mut prop = payload;
+                                while prop < gc_end {
+                                    let (kind, payload, prop_end) =
+                                        isobmff_box(bytes, prop, gc_end)?;
+                                    let prop_bytes = &bytes[payload..prop_end];
+                                    match kind {
+                                        b"ispe" => {
+                                            if prop_bytes.len() != 12
+                                                || prop_bytes[..4] != [0, 0, 0, 0]
+                                            {
+                                                return None;
+                                            }
+                                            let w = u32::from_be_bytes(
+                                                prop_bytes[4..8].try_into().ok()?,
+                                            );
+                                            let h = u32::from_be_bytes(
+                                                prop_bytes[8..12].try_into().ok()?,
+                                            );
+                                            if w == 0
+                                                || h == 0
+                                                || w > MAX_COVER_DIMENSION
+                                                || h > MAX_COVER_DIMENSION
+                                                || w as u64 * h as u64 > MAX_COVER_PIXELS
+                                            {
+                                                return None;
+                                            }
+                                            if largest.is_none_or(|(lw, lh)| {
+                                                w as u64 * h as u64 > lw as u64 * lh as u64
+                                            }) {
+                                                largest = Some((w, h));
+                                            }
+                                        }
+                                        // Rotation/mirror: one byte,
+                                        // reserved bits zero. They
+                                        // only swap/flip axes, so
+                                        // the ispe caps still bound
+                                        // the result; a malformed
+                                        // form is not that transform.
+                                        b"irot" => {
+                                            if prop_bytes.len() != 1 || prop_bytes[0] & 0xFC != 0 {
+                                                return None;
+                                            }
+                                        }
+                                        b"imir" => {
+                                            if prop_bytes.len() != 1 || prop_bytes[0] & 0xFE != 0 {
+                                                return None;
+                                            }
+                                        }
+                                        b"clap" => {
+                                            if prop_bytes.len() != 32 {
+                                                return None;
+                                            }
+                                            let field = |i: usize| -> u32 {
+                                                u32::from_be_bytes(
+                                                    prop_bytes[i * 4..i * 4 + 4]
+                                                        .try_into()
+                                                        .unwrap(),
+                                                )
+                                            };
+                                            // Width/height fractions,
+                                            // then offset fractions
+                                            // whose denominators must
+                                            // also be non-zero.
+                                            let (wn, wd, hn, hd) =
+                                                (field(0), field(1), field(2), field(3));
+                                            if wn == 0
+                                                || hn == 0
+                                                || wd == 0
+                                                || hd == 0
+                                                || field(5) == 0
+                                                || field(7) == 0
+                                            {
+                                                return None;
+                                            }
+                                            claps.push((
+                                                (wn as u64).div_ceil(wd as u64),
+                                                (hn as u64).div_ceil(hd as u64),
+                                            ));
+                                        }
+                                        _ => {}
                                     }
-                                    let w = u32::from_be_bytes(
-                                        bytes[payload + 4..payload + 8].try_into().ok()?,
-                                    );
-                                    let h = u32::from_be_bytes(
-                                        bytes[payload + 8..payload + 12].try_into().ok()?,
-                                    );
-                                    if w == 0
-                                        || h == 0
-                                        || w > MAX_COVER_DIMENSION
-                                        || h > MAX_COVER_DIMENSION
-                                        || w as u64 * h as u64 > MAX_COVER_PIXELS
-                                    {
-                                        return None;
-                                    }
-                                    let area = w as u64 * h as u64;
-                                    if largest.is_none_or(|(lw, lh)| area > lw as u64 * lh as u64) {
-                                        largest = Some((w, h));
-                                    }
+                                    prop = prop_end;
                                 }
-                                prop = prop_end;
                             }
+                            grandchild = gc_end;
                         }
-                        grandchild = gc_end;
                     }
+                    b"iinf" => {
+                        let version = *bytes.get(payload)?;
+                        let (count, mut entry) = match version {
+                            0 => (
+                                u16::from_be_bytes(
+                                    bytes.get(payload + 4..payload + 6)?.try_into().ok()?,
+                                ) as u32,
+                                payload + 6,
+                            ),
+                            1 => (
+                                u32::from_be_bytes(
+                                    bytes.get(payload + 4..payload + 8)?.try_into().ok()?,
+                                ),
+                                payload + 8,
+                            ),
+                            _ => return None,
+                        };
+                        if count > 4096 {
+                            return None;
+                        }
+                        for _ in 0..count {
+                            let (kind, payload, entry_end) = isobmff_box(bytes, entry, child_end)?;
+                            if kind == b"infe" {
+                                let body = &bytes[payload..entry_end];
+                                // v2: item_ID u16, protection
+                                // u16, item_type; v3: item_ID
+                                // u32. Older versions carry no
+                                // item type, so no derived
+                                // item can hide in one.
+                                let (item_id, item_type) = match body.first() {
+                                    Some(2) if body.len() >= 12 => (
+                                        u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
+                                        &body[8..12],
+                                    ),
+                                    Some(3) if body.len() >= 14 => (
+                                        u32::from_be_bytes(body[4..8].try_into().ok()?),
+                                        &body[10..14],
+                                    ),
+                                    Some(0..=1) => (0, &[][..]),
+                                    _ => return None,
+                                };
+                                if item_type == b"grid" || item_type == b"iovl" {
+                                    if derived.iter().any(|(id, _)| *id == item_id) {
+                                        return None;
+                                    }
+                                    derived.push((item_id, item_type.try_into().ok()?));
+                                }
+                            }
+                            entry = entry_end;
+                        }
+                        if entry != child_end {
+                            return None;
+                        }
+                    }
+                    b"iloc" => {
+                        if saw_iloc {
+                            return None;
+                        }
+                        saw_iloc = true;
+                        iloc_items = parse_iloc(bytes, payload, child_end)?;
+                    }
+                    b"idat" => {
+                        if idat.is_some() {
+                            return None;
+                        }
+                        idat = Some((payload, child_end));
+                    }
+                    _ => {}
                 }
                 child = child_end;
             }
         }
         at = box_end;
     }
-    largest
+    let mut largest = largest?;
+    // Every clap crop fits the caps and the largest-ispe
+    // envelope (either axis: a rotation may precede it).
+    let envelope = largest.0.max(largest.1) as u64;
+    for (w, h) in claps {
+        if w > MAX_COVER_DIMENSION as u64
+            || h > MAX_COVER_DIMENSION as u64
+            || w * h > MAX_COVER_PIXELS
+            || w > envelope
+            || h > envelope
+        {
+            return None;
+        }
+    }
+    // Every derived item's output canvas is bounded, and
+    // counts toward the reported geometry.
+    for (item_id, item_type) in &derived {
+        let item = iloc_items.iter().find(|(id, ..)| id == item_id)?;
+        let dims = derived_output_dimensions(bytes, item_type, item, idat)?;
+        if dims.0 as u64 * dims.1 as u64 > largest.0 as u64 * largest.1 as u64 {
+            largest = dims;
+        }
+    }
+    Some(largest)
 }
 
 /// JPEG XL dimensions from the codestream SizeHeader
@@ -554,17 +892,24 @@ fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// TIFF dimensions from the IFD chain (classic TIFF and
-/// BigTIFF, both byte orders). Every IFD in the chain
-/// must state exactly one width (tag 256) and one height
-/// (tag 257), each a single BYTE/SHORT/LONG (LONG8 in
-/// BigTIFF) value fitting the cover caps — a bomb page
-/// behind a thumbnail page refuses the whole cover, and
-/// the largest page geometry is returned. Duplicate
-/// dimension tags, other types/counts, a cyclic or
-/// out-of-bounds or odd-aligned IFD offset, and a table
-/// that overruns the file all fail closed: another
-/// decoder reading any of those differently is exactly
-/// what the caps must bound.
+/// BigTIFF, both byte orders), including SubIFDs (tag
+/// 330): a reduced-resolution or main image page can live
+/// only in a SubIFD, and a bomb page can hide in one
+/// behind a small main page. Every image IFD reached —
+/// chain or SubIFD — must state exactly one width (tag
+/// 256) and one height (tag 257), each a single
+/// BYTE/SHORT/LONG (LONG8 in BigTIFF) value fitting the
+/// cover caps, and the largest page geometry is returned.
+/// An IFD stating neither dimension is a container only
+/// when it points at SubIFDs; exactly one dimension is a
+/// partial page. Duplicate dimension/SubIFD tags, a
+/// SubIFD entry that is not LONG/IFD (LONG8/IFD8 in
+/// BigTIFF) with a bounded count and in-bounds array, a
+/// cyclic or out-of-bounds or odd-aligned IFD offset, and
+/// a table that overruns the file all fail closed:
+/// another decoder reading any of those differently is
+/// exactly what the caps must bound. EXIF/GPS/interop
+/// IFDs are not image pages and are not traversed.
 fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let le = match bytes.get(0..2)? {
         b"II" => true,
@@ -597,7 +942,7 @@ fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     };
     // (header length, first IFD offset, count field bytes,
     // entry bytes, next-offset field bytes)
-    let (header, mut ifd, count_len, entry_len, next_len, big) = match u16_at(2)? {
+    let (header, first_ifd, count_len, entry_len, next_len, big) = match u16_at(2)? {
         42 => (8usize, u32_at(4)? as u64, 2usize, 12usize, 4usize, false),
         43 => {
             if u16_at(4)? != 8 || u16_at(6)? != 0 {
@@ -609,7 +954,17 @@ fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     };
     let mut largest: Option<(u32, u32)> = None;
     let mut visited: Vec<u64> = Vec::new();
-    while ifd != 0 {
+    // Worklist of IFD offsets: the next-IFD chain plus
+    // every SubIFD, sharing one visited set so a cycle
+    // through either path fails closed.
+    let mut pending: Vec<u64> = vec![first_ifd];
+    while let Some(ifd) = pending.pop() {
+        if ifd == 0 {
+            // Only the chain terminator may be zero, and it
+            // is never queued; a queued zero is a SubIFD
+            // pointing nowhere (or a missing first IFD).
+            return None;
+        }
         if visited.len() >= 64 || visited.contains(&ifd) || ifd % 2 != 0 {
             return None;
         }
@@ -626,15 +981,12 @@ fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
         let (mut width, mut height) = (None, None);
+        let mut subifds: Option<Vec<u64>> = None;
         for i in 0..count as usize {
             let entry = entries_at + i * entry_len;
             let tag = u16_at(entry)?;
-            if tag != 256 && tag != 257 {
+            if tag != 256 && tag != 257 && tag != 330 {
                 continue;
-            }
-            let slot = if tag == 256 { &mut width } else { &mut height };
-            if slot.is_some() {
-                return None; // duplicate dimension tag
             }
             let ty = u16_at(entry + 2)?;
             let values = if big {
@@ -642,12 +994,59 @@ fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             } else {
                 u32_at(entry + 4)? as u64
             };
+            // The value field (4 bytes classic, 8 BigTIFF):
+            // small values are inline, left-justified.
+            let field = entry + if big { 12 } else { 8 };
+            if tag == 330 {
+                if subifds.is_some() {
+                    return None; // duplicate SubIFD tag
+                }
+                // LONG/IFD offsets, LONG8/IFD8 in BigTIFF.
+                let value_len = match ty {
+                    4 | 13 => 4usize,
+                    16 | 18 if big => 8usize,
+                    _ => return None,
+                };
+                if values == 0 || values > 64 {
+                    return None;
+                }
+                let count = values as usize;
+                let array_len = count.checked_mul(value_len)?;
+                let array_at = if array_len <= if big { 8 } else { 4 } {
+                    field
+                } else {
+                    let offset = if big {
+                        u64_at(field)?
+                    } else {
+                        u32_at(field)? as u64
+                    };
+                    if offset % 2 != 0 {
+                        return None;
+                    }
+                    usize::try_from(offset).ok()?
+                };
+                if array_at.checked_add(array_len)? > bytes.len() {
+                    return None;
+                }
+                let mut offsets = Vec::new();
+                for j in 0..count {
+                    let at = array_at + j * value_len;
+                    offsets.push(if value_len == 8 {
+                        u64_at(at)?
+                    } else {
+                        u32_at(at)? as u64
+                    });
+                }
+                subifds = Some(offsets);
+                continue;
+            }
+            let slot = if tag == 256 { &mut width } else { &mut height };
+            if slot.is_some() {
+                return None; // duplicate dimension tag
+            }
             if values != 1 {
                 return None;
             }
-            // The value is inline, left-justified in the
-            // value field (4 bytes classic, 8 BigTIFF).
-            let field = entry + if big { 12 } else { 8 };
             let value: u64 = match ty {
                 1 => *bytes.get(field)? as u64, // BYTE
                 3 => u16_at(field)? as u64,     // SHORT
@@ -657,23 +1056,34 @@ fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             };
             *slot = Some(u32::try_from(value).unwrap_or(u32::MAX));
         }
-        let (w, h) = (width?, height?);
-        if w == 0
-            || h == 0
-            || w > MAX_COVER_DIMENSION
-            || h > MAX_COVER_DIMENSION
-            || w as u64 * h as u64 > MAX_COVER_PIXELS
-        {
-            return None;
+        match (width, height) {
+            (Some(w), Some(h)) => {
+                if w == 0
+                    || h == 0
+                    || w > MAX_COVER_DIMENSION
+                    || h > MAX_COVER_DIMENSION
+                    || w as u64 * h as u64 > MAX_COVER_PIXELS
+                {
+                    return None;
+                }
+                if largest.is_none_or(|(lw, lh)| w as u64 * h as u64 > lw as u64 * lh as u64) {
+                    largest = Some((w, h));
+                }
+            }
+            (None, None) if subifds.is_some() => {} // container IFD
+            _ => return None,                       // partial / dimension-less page
         }
-        if largest.is_none_or(|(lw, lh)| w as u64 * h as u64 > lw as u64 * lh as u64) {
-            largest = Some((w, h));
+        if let Some(offsets) = subifds {
+            pending.extend(offsets);
         }
-        ifd = if big {
+        let next = if big {
             u64_at(next_at)?
         } else {
             u32_at(next_at)? as u64
         };
+        if next != 0 {
+            pending.push(next);
+        }
     }
     largest
 }
@@ -875,10 +1285,19 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
         m if m.starts_with("image/") => {}
         _ => return None,
     }
-    // The declared mime/extension is attacker-controlled
-    // (embedded tag, planted folder file): only accept bytes
-    // whose magic matches a real image format, and report
-    // the sniffed type, never the claimed one.
+    validated_cover_art(bytes)
+}
+
+/// Cover art from bytes alone, with no claimed type: the
+/// sniffed format and its bounded dimensions decide. The
+/// declared mime/extension/indicator is attacker-controlled
+/// (embedded tag, planted folder file): only accept bytes
+/// whose magic matches a real image format, and report
+/// the sniffed type, never the claimed one.
+pub(crate) fn validated_cover_art(bytes: &[u8]) -> Option<CoverArt> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return None;
+    }
     let sniffed = sniff_image_mime(bytes)?;
     // Dimensions must parse exactly and fit the caps: an
     // unparseable header is not a small image, it is a
@@ -1578,7 +1997,7 @@ pub(crate) fn id3_frame_body_plain(version: u8, status_flags: u8, format_flags: 
 /// (the UI would show its generated tile instead of real
 /// art); alone, each is still the cover, for when
 /// decoding lands.
-fn cover_decodable(mime: &str) -> bool {
+pub(crate) fn cover_decodable(mime: &str) -> bool {
     matches!(
         mime,
         "image/jpeg" | "image/png" | "image/gif" | "image/bmp" | "image/webp"
@@ -4466,5 +4885,347 @@ mod proof223b_tests {
         assert!(cover_from("heic", &avif(b"heic", &[b"heic"], &ispe(8, 8))).is_some());
         assert!(cover_from("jxl", &jxl_small(7, 4)).is_some());
         assert!(cover_from("tif", &tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]])).is_some());
+    }
+
+    // ---- proof223d seeded helpers ----
+    fn clap(wn: u32, wd: u32, hn: u32, hd: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for v in [wn, wd, hn, hd] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        // horizOffN/D, vertOffN/D: centred, denominators 1.
+        for v in [0u32, 1, 0, 1] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        bx(b"clap", &payload)
+    }
+    fn heic_props(props: &[u8]) -> Vec<u8> {
+        avif(b"heic", &[b"heic", b"mif1"], props)
+    }
+    fn grid_payload(flags: u8, rows: u8, cols: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0u8, flags, rows - 1, cols - 1];
+        if flags & 1 != 0 {
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+        } else {
+            out.extend_from_slice(&(w as u16).to_be_bytes());
+            out.extend_from_slice(&(h as u16).to_be_bytes());
+        }
+        out
+    }
+    /// HEIC whose primary item is a derived (`grid`/`iovl`)
+    /// item: iinf/infe v2 names it, iloc v0 points at its
+    /// payload in `mdat`, ipco carries only a small tile
+    /// `ispe`. `iloc_mode`: 0 = correct extent, 1 = no iloc,
+    /// 2 = extent past EOF, 3 = extent length truncated.
+    fn heic_derived(item_type: &[u8; 4], payload: &[u8], iloc_mode: u8) -> Vec<u8> {
+        let build = |extent_offset: u32, extent_len: u32| -> Vec<u8> {
+            let mut infe_body = vec![2u8, 0, 0, 0]; // version 2
+            infe_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID
+            infe_body.extend_from_slice(&0u16.to_be_bytes()); // protection
+            infe_body.extend_from_slice(item_type);
+            infe_body.push(0); // item_name
+            let mut iinf_body = vec![0u8, 0, 0, 0]; // full box
+            iinf_body.extend_from_slice(&1u16.to_be_bytes()); // entry_count
+            iinf_body.extend_from_slice(&bx(b"infe", &infe_body));
+            let mut meta_children = bx(b"iinf", &iinf_body);
+            if iloc_mode != 1 {
+                let mut iloc_body = vec![0u8, 0, 0, 0]; // version 0
+                iloc_body.push(0x44); // offset_size=4, length_size=4
+                iloc_body.push(0x00); // base_offset_size=0
+                iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_count
+                iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID
+                iloc_body.extend_from_slice(&0u16.to_be_bytes()); // data_ref
+                iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent_count
+                iloc_body.extend_from_slice(&extent_offset.to_be_bytes());
+                iloc_body.extend_from_slice(&extent_len.to_be_bytes());
+                meta_children.extend_from_slice(&bx(b"iloc", &iloc_body));
+            }
+            let iprp = bx(b"iprp", &bx(b"ipco", &ispe(512, 512)));
+            meta_children.extend_from_slice(&iprp);
+            let mut meta_payload = vec![0u8, 0, 0, 0];
+            meta_payload.extend_from_slice(&meta_children);
+            let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+            out.extend_from_slice(&bx(b"meta", &meta_payload));
+            out
+        };
+        let prefix_len = build(0, 0).len();
+        let extent_offset = (prefix_len + 8) as u32; // mdat header
+        let (off, len) = match iloc_mode {
+            2 => (extent_offset + 99999, payload.len() as u32),
+            3 => (extent_offset, 2),
+            _ => (extent_offset, payload.len() as u32),
+        };
+        let mut out = build(off, len);
+        out.extend_from_slice(&bx(b"mdat", payload));
+        out
+    }
+    /// Classic LE TIFF: IFD0 with optional dims plus a
+    /// SubIFD (330) entry pointing at `subs` (inline for
+    /// one, offset array for several).
+    fn tiff_subifds(main: Option<(u32, u32)>, subs: &[Vec<(u16, u16, u32, u32)>]) -> Vec<u8> {
+        let main_entries = if main.is_some() { 3 } else { 1 };
+        let ifd0_len = 2 + main_entries * 12 + 4;
+        let mut sub_offsets = Vec::new();
+        let mut at = 8 + ifd0_len;
+        for sub in subs {
+            sub_offsets.push(at as u32);
+            at += 2 + sub.len() * 12 + 4;
+        }
+        let array_at = at as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(main_entries as u16).to_le_bytes());
+        if let Some((w, h)) = main {
+            for (tag, value) in [(256u16, w), (257, h)] {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&4u16.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&330u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        out.extend_from_slice(&(subs.len() as u32).to_le_bytes());
+        let field = if subs.len() == 1 {
+            sub_offsets[0]
+        } else {
+            array_at
+        };
+        out.extend_from_slice(&field.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+        for sub in subs {
+            out.extend_from_slice(&(sub.len() as u16).to_le_bytes());
+            for &(tag, ty, count, value) in sub {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        if subs.len() > 1 {
+            for off in &sub_offsets {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn proof223d_heif_transform_properties_bounded() {
+        // Valid transforms on a bounded ispe still pass:
+        // irot 90 degrees (angle 1), imir either axis, and a
+        // clap crop inside the ispe (fractions included).
+        for extra in [
+            bx(b"irot", &[1]),
+            bx(b"irot", &[3]),
+            bx(b"imir", &[0]),
+            bx(b"imir", &[1]),
+            clap(400, 1, 300, 1),
+            clap(1281, 2, 961, 2), // ceil 641x481 > ispe? no: see below
+        ] {
+            let mut props = ispe(640, 480);
+            // The fractional clap above is 641x481 after
+            // ceil, one pixel past the ispe: it must refuse,
+            // so only the first five are accept cases.
+            let expect_some = extra != clap(1281, 2, 961, 2);
+            props.extend_from_slice(&extra);
+            assert_eq!(
+                cover_from("image/heic", &heic_props(&props)).is_some(),
+                expect_some,
+                "{extra:?}"
+            );
+        }
+        // A clap claiming a canvas far past every ispe is a
+        // dimension bomb the ispe alone does not bound: a
+        // decoder applying the crop allocates the clap size.
+        let mut props = ispe(100, 100);
+        props.extend_from_slice(&clap(8000, 1, 100, 1));
+        assert!(
+            cover_from("image/heic", &heic_props(&props)).is_none(),
+            "clap bomb"
+        );
+        let mut props = ispe(100, 100);
+        props.extend_from_slice(&clap(6000, 1, 6000, 1));
+        assert!(
+            cover_from("image/heic", &heic_props(&props)).is_none(),
+            "clap area"
+        );
+        // Zero denominators / zero crop / truncated clap:
+        // not a geometry any decoder reads the same way.
+        for bad in [
+            clap(100, 0, 100, 1),
+            clap(0, 1, 100, 1),
+            bx(b"clap", &[0; 16]),
+        ] {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&bad);
+            assert!(
+                cover_from("image/heic", &heic_props(&props)).is_none(),
+                "{bad:?}"
+            );
+        }
+        // irot/imir are exactly one byte with reserved bits
+        // zero; anything else is not the transform it claims.
+        for bad in [
+            bx(b"irot", &[0x40]), // reserved bits set
+            bx(b"irot", &[1, 0]), // two bytes
+            bx(b"irot", &[]),     // empty
+            bx(b"imir", &[0x02]), // reserved bits set
+            bx(b"imir", &[0, 1]), // two bytes
+        ] {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&bad);
+            assert!(
+                cover_from("image/heic", &heic_props(&props)).is_none(),
+                "{bad:?}"
+            );
+        }
+        // Same rules on AVIF (shared ipco walk).
+        let mut props = ispe(100, 100);
+        props.extend_from_slice(&clap(8000, 1, 100, 1));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &props)).is_none());
+    }
+
+    #[test]
+    fn proof223d_heif_grid_overlay_output_bounded() {
+        // A grid whose output canvas fits the caps passes
+        // even though the only ispe is a 512 tile.
+        let ok = heic_derived(b"grid", &grid_payload(1, 2, 2, 1024, 768), 0);
+        assert!(cover_from("image/heic", &ok).is_some(), "valid grid");
+        let ok16 = heic_derived(b"grid", &grid_payload(0, 1, 1, 512, 512), 0);
+        assert!(cover_from("image/heic", &ok16).is_some(), "16-bit grid");
+        // Grid output past the caps hiding behind small tile
+        // ispes: the canvas is the allocation, not the tile.
+        for (w, h) in [(20000, 20000), (6000, 6000), (8193, 8), (0, 512)] {
+            let bomb = heic_derived(b"grid", &grid_payload(1, 4, 4, w, h), 0);
+            assert!(
+                cover_from("image/heic", &bomb).is_none(),
+                "grid {w}x{h} behind tile ispe"
+            );
+        }
+        // A grid item whose payload cannot be located/read
+        // exactly (no iloc, extent past EOF, truncated
+        // extent, bad version) fails closed: its output
+        // geometry is unverifiable, not small.
+        for mode in [1u8, 2, 3] {
+            let bad = heic_derived(b"grid", &grid_payload(1, 2, 2, 1024, 768), mode);
+            assert!(cover_from("image/heic", &bad).is_none(), "iloc mode {mode}");
+        }
+        let mut bad_version = grid_payload(1, 2, 2, 1024, 768);
+        bad_version[0] = 1;
+        assert!(cover_from("image/heic", &heic_derived(b"grid", &bad_version, 0)).is_none());
+        // Overlay (iovl) derived items state an output canvas
+        // the same way, after the fill values.
+        let mut iovl = vec![0u8, 1]; // version, 32-bit dims
+        iovl.extend_from_slice(&[0; 8]); // fill RGBA u16s
+        iovl.extend_from_slice(&20000u32.to_be_bytes());
+        iovl.extend_from_slice(&20000u32.to_be_bytes());
+        assert!(
+            cover_from("image/heic", &heic_derived(b"iovl", &iovl, 0)).is_none(),
+            "iovl bomb behind tile ispe"
+        );
+        let mut iovl_ok = vec![0u8, 1];
+        iovl_ok.extend_from_slice(&[0; 8]);
+        iovl_ok.extend_from_slice(&800u32.to_be_bytes());
+        iovl_ok.extend_from_slice(&600u32.to_be_bytes());
+        assert!(cover_from("image/heic", &heic_derived(b"iovl", &iovl_ok, 0)).is_some());
+    }
+
+    #[test]
+    fn proof223d_tiff_subifd_dimensions_bounded() {
+        let dims = |w: u32, h: u32| vec![(256u16, 4u16, 1u32, w), (257, 4, 1, h)];
+        // Valid SubIFD thumbnail under a bounded main page.
+        let ok = tiff_subifds(Some((800, 600)), &[dims(160, 120)]);
+        assert!(cover_from("image/tiff", &ok).is_some(), "valid SubIFD");
+        // Main image only in a SubIFD (IFD0 is a container):
+        // the cover is the SubIFD geometry, not missing.
+        let only = tiff_subifds(None, &[dims(640, 480)]);
+        assert_eq!(
+            cover_from("image/tiff", &only)
+                .expect("SubIFD-only cover")
+                .mime,
+            "image/tiff"
+        );
+        // A bomb page in a SubIFD behind a small main page
+        // refuses the whole cover, single and array forms.
+        let bomb = tiff_subifds(Some((160, 120)), &[dims(100000, 100000)]);
+        assert!(cover_from("image/tiff", &bomb).is_none(), "SubIFD bomb");
+        let bomb_array = tiff_subifds(Some((160, 120)), &[dims(80, 60), dims(8193, 8)]);
+        assert!(
+            cover_from("image/tiff", &bomb_array).is_none(),
+            "SubIFD array bomb"
+        );
+        let ok_array = tiff_subifds(Some((160, 120)), &[dims(80, 60), dims(64, 48)]);
+        assert!(
+            cover_from("image/tiff", &ok_array).is_some(),
+            "SubIFD array ok"
+        );
+        // SubIFD cycle back to IFD0, and a SubIFD pointing at
+        // itself, fail closed instead of looping/ignoring.
+        let mut cycle = tiff_subifds(Some((160, 120)), &[dims(80, 60)]);
+        // IFD0: header 8 + count 2 + 2 dim entries; the 330
+        // value field is at 8+2+24+8 = 42.
+        cycle[42..46].copy_from_slice(&8u32.to_le_bytes());
+        assert!(
+            cover_from("image/tiff", &cycle).is_none(),
+            "SubIFD cycle to IFD0"
+        );
+        // Hostile 330 forms: SHORT type, count 0, duplicate
+        // tag, array offset past EOF.
+        let page2_at = 8 + (2 + 3 * 12 + 4);
+        let short_typed = tiff(
+            true,
+            &[
+                vec![
+                    (256, 4, 1, 160),
+                    (257, 4, 1, 120),
+                    (330, 3, 1, page2_at as u32),
+                ],
+                dims(80, 60),
+            ],
+        );
+        assert!(
+            cover_from("image/tiff", &short_typed).is_none(),
+            "SHORT SubIFD"
+        );
+        let zero_count = tiff(
+            true,
+            &[vec![(256, 4, 1, 160), (257, 4, 1, 120), (330, 4, 0, 0)]],
+        );
+        assert!(
+            cover_from("image/tiff", &zero_count).is_none(),
+            "SubIFD count 0"
+        );
+        let dup = tiff(
+            true,
+            &[
+                vec![
+                    (256, 4, 1, 160),
+                    (257, 4, 1, 120),
+                    (330, 4, 1, page2_at as u32 + 12),
+                    (330, 4, 1, page2_at as u32 + 12),
+                ],
+                dims(80, 60),
+            ],
+        );
+        assert!(cover_from("image/tiff", &dup).is_none(), "duplicate SubIFD");
+        let array_oob = tiff(
+            true,
+            &[vec![(256, 4, 1, 160), (257, 4, 1, 120), (330, 4, 2, 99999)]],
+        );
+        assert!(
+            cover_from("image/tiff", &array_oob).is_none(),
+            "SubIFD array OOB"
+        );
+        // A SubIFD with only one dimension is a partial page.
+        let partial = tiff_subifds(Some((160, 120)), &[vec![(256, 4, 1, 80)]]);
+        assert!(
+            cover_from("image/tiff", &partial).is_none(),
+            "partial SubIFD"
+        );
     }
 }
