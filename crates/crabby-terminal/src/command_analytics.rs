@@ -269,9 +269,13 @@ pub fn contains_secret_marker(command: &str) -> bool {
     // marker (`pass\u{200b}word=`) evaded the raw scan,
     // then display sanitising removed it and showed the
     // secret cleaned.
+    // Unicode whitespace normalises to ASCII space too
+    // (proof23): Bearer<NBSP> evaded "bearer ", then
+    // display sanitising collapsed it to a space.
     let normalised: String = command
         .chars()
         .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
     let hay = normalised.as_bytes();
     if SECRET_MARKERS.iter().any(|marker| {

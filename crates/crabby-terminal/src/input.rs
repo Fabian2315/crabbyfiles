@@ -276,6 +276,11 @@ impl InputModes {
 
     /// `CSI ? mode ; status $ y` DECRQM response.
     pub fn decrqm_response(&self, mode: u32) -> Vec<u8> {
+        // Same domain as mode_report::reply (proof22/23):
+        // never mint a reply the crate's parsers refuse.
+        if !(1..=99_999).contains(&mode) {
+            return Vec::new();
+        }
         format!("\x1b[?{};{}$y", mode, self.decrqm_status(mode)).into_bytes()
     }
 
@@ -733,7 +738,10 @@ impl SyncOutput {
     /// call [`SyncOutput::expire`].
     pub fn should_defer(&self, now_ms: u64) -> bool {
         match self.begun_ms {
-            Some(begun) => now_ms.saturating_sub(begun) < SYNC_TIMEOUT_MS,
+            // A regressed clock is a deadline reached, not
+            // zero elapsed (proof23): deferring until the
+            // clock catches up is the freeze this prevents.
+            Some(begun) => now_ms >= begun && now_ms - begun < SYNC_TIMEOUT_MS,
             None => false,
         }
     }

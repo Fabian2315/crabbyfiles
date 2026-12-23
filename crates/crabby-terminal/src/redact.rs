@@ -178,7 +178,16 @@ fn is_secret_name(name: &str) -> bool {
     lower.split(['_', '-', '.']).any(|segment| {
         matches!(
             segment,
-            "auth" | "session" | "dsn" | "passwd" | "pwd" | "pass" | "sig" | "key"
+            "auth"
+                | "authorization"
+                | "bearer"
+                | "session"
+                | "dsn"
+                | "passwd"
+                | "pwd"
+                | "pass"
+                | "sig"
+                | "key"
         )
     })
 }
@@ -609,7 +618,9 @@ fn detect_assignments_and_flags(chars: &[char], out: &mut Vec<Candidate>) {
             if is_secret_name(&name) {
                 let mut value_start = j;
                 if value_start < chars.len() && chars[value_start] == '=' {
-                    value_start += 1;
+                    // --token= value: whitespace after '='
+                    // is spelling, not an empty value.
+                    value_start = skip_value_ws(chars, value_start + 1);
                 } else {
                     value_start = skip_value_ws(chars, value_start);
                 }
@@ -709,6 +720,21 @@ fn skip_value_ws(chars: &[char], mut at: usize) -> usize {
 /// unterminated quote runs to end of input — over-redact
 /// rather than leak.
 fn value_span_quoted(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    // JSON array value: {"api_key": ["..."]} — the secret
+    // is the quoted element, not the bracket (proof23).
+    if at < chars.len() && chars[at] == '[' {
+        let mut i = at + 1;
+        while i < chars.len() && chars[i] != ']' {
+            if chars[i] == '"' || chars[i] == '\'' {
+                return value_span_quoted(chars, i);
+            }
+            if !chars[i].is_whitespace() && chars[i] != ',' {
+                break;
+            }
+            i += 1;
+        }
+        return None;
+    }
     if at < chars.len() && (chars[at] == '"' || chars[at] == '\'') {
         let quote = chars[at];
         let start = at + 1;

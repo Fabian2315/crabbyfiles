@@ -444,6 +444,17 @@ impl ReviewBuffer {
 
     /// Utterance for one character at the current verbosity.
     pub fn speak_char(&self, c: char) -> String {
+        // Controls/spoof-format never reach speech raw
+        // (proof23, same rule as speak_line proof18).
+        if c.is_control() || crate::proof2::is_hidden_format(c) {
+            return match c {
+                '\x1b' => "escape".to_string(),
+                '\t' => "tab".to_string(),
+                '\r' => "carriage return".to_string(),
+                '\n' => "newline".to_string(),
+                _ => "control character".to_string(),
+            };
+        }
         match self.verbosity {
             Verbosity::Low => {
                 if c == ' ' {

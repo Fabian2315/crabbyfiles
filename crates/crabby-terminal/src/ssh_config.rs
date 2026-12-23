@@ -1152,7 +1152,13 @@ pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
         if let Some(value) = eff.extras.get(key) {
             if value
                 .split_whitespace()
-                .any(|p| p == "/dev/null" || p.eq_ignore_ascii_case("nul"))
+                // OpenSSH `none` disables the file too
+                // (proof23), same as the null device.
+                .any(|p| {
+                    p == "/dev/null"
+                        || p.eq_ignore_ascii_case("nul")
+                        || p.eq_ignore_ascii_case("none")
+                })
             {
                 push(
                     Severity::High,
@@ -1345,6 +1351,26 @@ fn parse_jump_element(element: &str) -> Option<(Option<String>, String, Option<u
     Some((user, host, Some(port)))
 }
 
+/// Local-command hooks that would run on connect
+/// (proof23): a permitted LocalCommand and any
+/// KnownHostsCommand block the plan like ProxyCommand.
+fn command_hook_block(eff: &EffectiveHost) -> Option<String> {
+    let permitted = eff
+        .extras
+        .get("permitlocalcommand")
+        .map(|v| truthy(v))
+        .unwrap_or(false);
+    if eff.local_command.is_some() && permitted {
+        return Some("LocalCommand is permitted; connecting would run a local command".to_string());
+    }
+    if eff.extras.contains_key("knownhostscommand") {
+        return Some(
+            "KnownHostsCommand is configured; host-key lookup runs a local command".to_string(),
+        );
+    }
+    None
+}
+
 /// Resolve `alias` and its whole `ProxyJump` chain
 /// (each hop itself resolved against the config, bounded,
 /// cycle-checked) into a connection plan.
@@ -1370,6 +1396,9 @@ pub fn plan_connection(
             "ProxyCommand is configured; the planner will not put a local command in the argv"
                 .to_string(),
         );
+    }
+    if blocked.is_none() {
+        blocked = command_hook_block(&target);
     }
     // Walk the jump chain depth-first, outermost first
     // (proof21): a hop's own ProxyJump list precedes the hop
@@ -1409,6 +1438,10 @@ pub fn plan_connection(
                 blocked = Some(format!(
                     "jump host '{host}' uses ProxyCommand; not planned into argv"
                 ));
+            }
+            if blocked.is_none() {
+                blocked =
+                    command_hook_block(&hop_eff).map(|why| format!("jump host '{host}': {why}"));
             }
             stack.push((element, true));
             if let Some(nested) = &hop_eff.proxy_jump {

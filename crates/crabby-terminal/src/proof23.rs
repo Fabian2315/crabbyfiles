@@ -11,7 +11,7 @@
 mod tests {
     #[test]
     fn proof23_vt_private_intermediate_csi_not_benign() {
-        use crate::vt::{scan, sanitize_for_replay, ReplayPolicy, Risk};
+        use crate::vt::{sanitize_for_replay, scan, ReplayPolicy, Risk};
         // A private marker or intermediate makes the final
         // byte a different function; ?A is not CUU, ?J is
         // not ED, $m is not SGR. None may read Benign or
@@ -37,15 +37,17 @@ mod tests {
         use crate::vt::{parse_sgr, scan, SgrAttribute};
         // sgr_state refuses these whole; vt::parse_sgr must
         // not reinterpret the remains as a colour/attribute.
-        for seq in [&b"\x1b[38;5:9;196m"[..], b"\x1b[38;;5m", b"\x1b[48;2::1;2;3m"] {
+        for seq in [
+            &b"\x1b[38;5:9;196m"[..],
+            b"\x1b[38;;5m",
+            b"\x1b[48;2::1;2;3m",
+        ] {
             let report = scan(seq);
             let attrs = parse_sgr(seq, &report.sequences[0]);
             assert!(
                 !attrs.iter().any(|a| matches!(
                     a,
-                    SgrAttribute::Foreground(_)
-                        | SgrAttribute::Background(_)
-                        | SgrAttribute::Blink
+                    SgrAttribute::Foreground(_) | SgrAttribute::Background(_) | SgrAttribute::Blink
                 )),
                 "{seq:?} desynced into {attrs:?}"
             );
@@ -127,7 +129,9 @@ mod tests {
 
     #[test]
     fn proof23_keyboard_legacy_collides_ctrl_equivalents() {
-        use crate::keyboard::{encode_modify_other_keys, legacy_collides, KeyMods, ModifyOtherKeys};
+        use crate::keyboard::{
+            encode_modify_other_keys, legacy_collides, KeyMods, ModifyOtherKeys,
+        };
         let ctrl = KeyMods {
             ctrl: true,
             ..KeyMods::NONE
@@ -283,7 +287,12 @@ mod tests {
                 "crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp{esc}x\t\ntab\tbash\t/home\t\n"
             );
             let state = SessionState::parse(&text).unwrap();
-            assert_eq!(state.tabs.len(), 1, "{esc} tab accepted: {:?}", state.tabs.len());
+            assert_eq!(
+                state.tabs.len(),
+                1,
+                "{esc} tab accepted: {:?}",
+                state.tabs.len()
+            );
         }
     }
 
@@ -291,10 +300,13 @@ mod tests {
     fn proof23_prompt_render_module_error_bounded() {
         use crate::prompt_theme::{render_module, PromptContext, RenderOptions};
         let name = format!("{}\x1b]52;c;AAAA\x07", "x".repeat(100_000));
-        let err = render_module(&name, &PromptContext::default(), &RenderOptions::default())
-            .unwrap_err();
+        let err =
+            render_module(&name, &PromptContext::default(), &RenderOptions::default()).unwrap_err();
         assert!(err.len() < 128, "error echoes {} bytes", err.len());
-        assert!(!err.chars().any(|c| c.is_control()), "error carries controls");
+        assert!(
+            !err.chars().any(|c| c.is_control()),
+            "error carries controls"
+        );
     }
 
     #[test]
@@ -315,7 +327,11 @@ mod tests {
             can_execute: true,
             ..Default::default()
         });
-        for loader in ["ld-musl-x86_64.so.1", "ld64.so.1", "/lib/ld-musl-aarch64.so.1"] {
+        for loader in [
+            "ld-musl-x86_64.so.1",
+            "ld64.so.1",
+            "/lib/ld-musl-aarch64.so.1",
+        ] {
             let err = api
                 .run_argv(
                     loader,
@@ -514,7 +530,8 @@ mod tests {
     #[test]
     fn proof23_leap23_bdf_min_dim_no_panic() {
         use crate::leap23::bdf_font::BdfFont;
-        let text = "STARTCHAR x\nENCODING 88\nDWIDTH -2147483648 0\nBBX 1 1 0 0\nBITMAP\n80\nENDCHAR\n";
+        let text =
+            "STARTCHAR x\nENCODING 88\nDWIDTH -2147483648 0\nBBX 1 1 0 0\nBITMAP\n80\nENDCHAR\n";
         let font = BdfFont::parse(text);
         assert!(font.glyphs.is_empty(), "i32::MIN advance retained");
         assert!(!font.diagnostics.is_empty());
@@ -642,10 +659,16 @@ mod tests {
         // "+31" parses as u32 in Rust but ESC[+31m is not
         // SGR ('+' is an intermediate byte).
         assert!(!valid_sgr("+31"));
-        assert_eq!(LsColors::parse("di=+31").indicator(Indicator::Directory), None);
+        assert_eq!(
+            LsColors::parse("di=+31").indicator(Indicator::Directory),
+            None
+        );
         let c = LsColors::parse("di=34");
         let out = c.escape("31m\x1b]52;c;?\x07");
-        assert!(!out.contains("]52"), "escape passed hostile text raw: {out:?}");
+        assert!(
+            !out.contains("]52"),
+            "escape passed hostile text raw: {out:?}"
+        );
         assert_eq!(c.escape("31"), "\x1b[31m");
     }
 

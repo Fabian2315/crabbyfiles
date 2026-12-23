@@ -601,6 +601,7 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
             out.push(path.to_string());
         }
     };
+    let mut output_dir: Option<String> = None;
     for (i, tok) in toks.iter().enumerate() {
         match tok.as_str() {
             // Tokens are lowercased, so `-O` arrives as
@@ -615,9 +616,14 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
                     }
                 }
             }
-            ">" => {
+            ">" | ">>" | "1>" | "1>>" | "&>" | "&>>" => {
                 if let Some(next) = toks.get(i + 1) {
                     push(next);
+                }
+            }
+            "--output-dir" => {
+                if let Some(next) = toks.get(i + 1) {
+                    output_dir = Some(next.clone());
                 }
             }
             _ => {
@@ -649,10 +655,10 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
                             push(next);
                         }
                     }
-                } else if let Some(path) = tok.strip_prefix('>') {
-                    if !path.is_empty() {
-                        push(path);
-                    }
+                } else if let Some(dir) = tok.strip_prefix("--output-dir=") {
+                    output_dir = Some(dir.to_string());
+                } else if let Some(path) = redirect_target(tok) {
+                    push(path);
                 }
             }
         }
@@ -681,7 +687,35 @@ fn download_targets(cmds: &[String], toks: &[String]) -> Vec<String> {
             }
         }
     }
+    // --output-dir relocates remote-name downloads
+    // (proof23): record the joined path too.
+    if let Some(dir) = output_dir {
+        let joined: Vec<String> = out
+            .iter()
+            .filter(|p| !p.contains('/'))
+            .map(|p| format!("{}/{p}", dir.trim_end_matches('/')))
+            .collect();
+        for path in joined {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
     out
+}
+
+/// Attached redirect target: `>tool`, `>>tool`, `1>tool`,
+/// `1>>tool`, `&>tool` (proof23). Fd 2 is stderr, not the
+/// downloaded body.
+fn redirect_target(tok: &str) -> Option<&str> {
+    let rest = tok
+        .strip_prefix("&>>")
+        .or_else(|| tok.strip_prefix("&>"))
+        .or_else(|| tok.strip_prefix("1>>"))
+        .or_else(|| tok.strip_prefix("1>"))
+        .or_else(|| tok.strip_prefix(">>"))
+        .or_else(|| tok.strip_prefix('>'))?;
+    (!rest.is_empty()).then_some(rest)
 }
 
 /// Analyse `text`. `bracketed` says whether the focused

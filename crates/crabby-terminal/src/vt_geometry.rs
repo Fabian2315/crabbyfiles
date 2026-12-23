@@ -853,7 +853,12 @@ impl VtGeometry {
                         }
                         i += 1;
                     }
-                    for _ in 0..width_cells.min(MAX_DIM * 4) {
+                    // Every printable in the examined chunk
+                    // advances (proof23): capping at
+                    // MAX_DIM*4 silently lost the rest of
+                    // the run. The chunk is already bounded
+                    // by MAX_FEED_BYTES.
+                    for _ in 0..width_cells {
                         last = self.print_advance(1);
                     }
                 }

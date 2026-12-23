@@ -121,15 +121,30 @@ impl Grid {
                         Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
                             chars.next();
                             let mut prev = '\0';
-                            for c in chars.by_ref() {
+                            // Bounded examined input (proof23):
+                            // an unterminated mega-OSC must not
+                            // be scanned whole to fill one row.
+                            for c in chars.by_ref().take(8192) {
                                 if c == '\x07' || (prev == '\x1b' && c == '\\') {
                                     break;
                                 }
                                 prev = c;
                             }
                         }
+                        // ESC ESC: the second ESC starts the
+                        // real sequence (proof23).
+                        Some('\x1b') => {}
                         Some(_) => {
-                            chars.next();
+                            // Intermediates + final whole
+                            // (proof23): ESC ( B designation
+                            // left B as a cell.
+                            let mut c = chars.next().unwrap_or('\0');
+                            while ('\x20'..='\x2f').contains(&c) {
+                                match chars.next() {
+                                    Some(next) => c = next,
+                                    None => break,
+                                }
+                            }
                         }
                         None => {}
                     }

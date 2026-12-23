@@ -517,6 +517,19 @@ impl DamageTracker {
             return FramePlan::Full;
         }
         rects = cap_rects(rects, self.config.max_rects);
+        // Cap-merging can union distant cells into a
+        // grid-sized rect (proof23): re-check coverage on
+        // the merged rects, or a full repaint reports as
+        // rects (and scroll saving is credited for cells
+        // the rects repaint anyway).
+        let covered: u64 = rects.iter().map(|r| r.area()).sum();
+        if grid_area > 0
+            && covered.saturating_mul(1000)
+                >= grid_area.saturating_mul(u64::from(self.config.full_threshold_permille))
+        {
+            self.full_frames = self.full_frames.saturating_add(1);
+            return FramePlan::Full;
+        }
         match scroll {
             Some(op) if op.saving() > 0 => {
                 self.scroll_frames = self.scroll_frames.saturating_add(1);

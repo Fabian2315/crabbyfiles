@@ -838,7 +838,10 @@ pub fn render_module(
             if let Some(key) = name.strip_prefix("custom:") {
                 ctx.custom.get(key).map(|v| sanitize(v)).unwrap_or_default()
             } else {
-                return Err(format!("unknown module '${name}'"));
+                // Bounded sanitised echo only (proof23):
+                // the name is hostile input, not a message.
+                let shown: String = sanitize(name).chars().take(32).collect();
+                return Err(format!("unknown module '${shown}'"));
             }
         }
     };

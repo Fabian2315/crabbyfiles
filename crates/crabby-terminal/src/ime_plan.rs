@@ -333,7 +333,13 @@ impl CandidateList {
         // validate() refuses out-of-domain values; it does not
         // silently clamp selection/page size into different
         // ones the IME never asked for.
-        if !(1..=26).contains(&page_size) {
+        // Digits labels cover ten slots; a wider page
+        // strands candidates unlabelled (proof23).
+        let max_page = match labels {
+            LabelStyle::Digits => 10,
+            LabelStyle::Letters => 26,
+        };
+        if !(1..=max_page).contains(&page_size) {
             return Err(ImeError::PageSizeOutOfRange { page_size });
         }
         if selected >= items.len() && !(items.is_empty() && selected == 0) {

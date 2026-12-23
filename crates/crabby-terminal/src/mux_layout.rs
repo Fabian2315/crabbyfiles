@@ -799,6 +799,15 @@ pub fn preset_layout(
                 split(Dir::Horizontal, ids.iter().map(|i| leaf(*i)).collect())
             }
             Preset::EvenVertical => split(Dir::Vertical, ids.iter().map(|i| leaf(*i)).collect()),
+            // n == 2: the secondary container is one pane;
+            // a single-child split fails validate_tiling
+            // and serialises to "" (proof23).
+            Preset::MainHorizontal if n == 2 => {
+                split(Dir::Vertical, vec![leaf(ids[0]), leaf(ids[1])])
+            }
+            Preset::MainVertical if n == 2 => {
+                split(Dir::Horizontal, vec![leaf(ids[0]), leaf(ids[1])])
+            }
             Preset::MainHorizontal => split(
                 Dir::Vertical,
                 vec![

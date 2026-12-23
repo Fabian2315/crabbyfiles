@@ -678,71 +678,71 @@ pub fn plan_image(request: &ImageRequest) -> Result<ImagePlan, String> {
     }
 
     let mut warnings = Vec::new();
-    let max_w_px = request.viewport_cols.saturating_mul(request.cell_w_px);
-    let max_h_px = request.viewport_rows.saturating_mul(request.cell_h_px);
-    let mut w = resolve_axis(
+    let max_w_px = u64::from(request.viewport_cols) * u64::from(request.cell_w_px);
+    let max_h_px = u64::from(request.viewport_rows) * u64::from(request.cell_h_px);
+    // u64 geometry until the final cap (proof23): deriving
+    // the aspect axis in u64 then casting to u32 wrapped
+    // 2^36 to a 0-height Ok plan.
+    let mut w = u64::from(resolve_axis(
         request.want_width,
         request.intrinsic_w_px,
         request.cell_w_px,
         request.viewport_cols,
-    );
-    let mut h = resolve_axis(
+    ));
+    let mut h = u64::from(resolve_axis(
         request.want_height,
         request.intrinsic_h_px,
         request.cell_h_px,
         request.viewport_rows,
-    );
+    ));
     if request.preserve_aspect {
-        // If only one axis was specified, derive the other; if
-        // both were, fit inside the box.
         let iw = u64::from(request.intrinsic_w_px);
         let ih = u64::from(request.intrinsic_h_px);
         match (request.want_width, request.want_height) {
             (Dimension::Auto, Dimension::Auto) => {}
             (_, Dimension::Auto) => {
-                h = ((u64::from(w) * ih).div_ceil(iw)).max(1) as u32;
+                h = (w * ih).div_ceil(iw).max(1);
             }
             (Dimension::Auto, _) => {
-                w = ((u64::from(h) * iw).div_ceil(ih)).max(1) as u32;
+                w = (h * iw).div_ceil(ih).max(1);
             }
             _ => {
-                // Fit inside the box with exact rational
-                // arithmetic: the permille scale floored to
-                // 1 and yielded 8x8 for a requested 1x1 box
-                // (proof 17).
-                if u64::from(w) * ih <= u64::from(h) * iw {
-                    h = ((ih * u64::from(w)) / iw).max(1) as u32;
+                if w * ih <= h * iw {
+                    h = ((ih * w) / iw).max(1);
                 } else {
-                    w = ((iw * u64::from(h)) / ih).max(1) as u32;
+                    w = ((iw * h) / ih).max(1);
                 }
             }
         }
     }
-    if !request.allow_upscale && (w > request.intrinsic_w_px || h > request.intrinsic_h_px) {
-        // Clamp by the larger overshoot so aspect survives.
-        let over_w = u64::from(w) * 1000 / u64::from(request.intrinsic_w_px);
-        let over_h = u64::from(h) * 1000 / u64::from(request.intrinsic_h_px);
+    if !request.allow_upscale
+        && (w > u64::from(request.intrinsic_w_px) || h > u64::from(request.intrinsic_h_px))
+    {
+        let over_w = w * 1000 / u64::from(request.intrinsic_w_px);
+        let over_h = h * 1000 / u64::from(request.intrinsic_h_px);
         let over = over_w.max(over_h).max(1001);
-        w = ((u64::from(w) * 1000) / over).max(1) as u32;
-        h = ((u64::from(h) * 1000) / over).max(1) as u32;
+        w = ((w * 1000) / over).max(1);
+        h = ((h * 1000) / over).max(1);
         warnings.push("upscale refused; clamped to intrinsic size".into());
     }
     if w > max_w_px || h > max_h_px {
-        // Exact rational shrink by the limiting axis: the
-        // permille scale floored to 1 for very large requests
-        // and left the plan thousands of pixels past the
-        // viewport it claimed to fit.
-        let (num, den) = if u64::from(max_w_px) * u64::from(h.max(1))
-            <= u64::from(max_h_px) * u64::from(w.max(1))
-        {
-            (u64::from(max_w_px), u64::from(w.max(1)))
+        let (num, den) = if max_w_px * h.max(1) <= max_h_px * w.max(1) {
+            (max_w_px, w.max(1))
         } else {
-            (u64::from(max_h_px), u64::from(h.max(1)))
+            (max_h_px, h.max(1))
         };
-        w = ((u64::from(w) * num) / den).max(1) as u32;
-        h = ((u64::from(h) * num) / den).max(1) as u32;
+        w = ((w * num) / den).max(1);
+        h = ((h * num) / den).max(1);
         warnings.push("shrunk to fit viewport".into());
     }
+    // Display axes never exceed the image dimension cap.
+    if w > u64::from(MAX_IMAGE_DIM) || h > u64::from(MAX_IMAGE_DIM) {
+        w = w.min(u64::from(MAX_IMAGE_DIM));
+        h = h.min(u64::from(MAX_IMAGE_DIM));
+        warnings.push("display size capped at image dimension limit".into());
+    }
+    let w = w.max(1) as u32;
+    let h = h.max(1) as u32;
     let cols = w
         .div_ceil(request.cell_w_px)
         .clamp(1, request.viewport_cols);

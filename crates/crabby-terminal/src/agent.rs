@@ -2887,6 +2887,10 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
         || REFUSED_PROGRAMS.contains(&base.as_str())
         || base.starts_with("ld-linux")
         || base.starts_with("ld.so")
+        // musl/other dynamic loaders execute their argv
+        // program just like ld-linux (proof23).
+        || (base.starts_with("ld-") && base.contains(".so"))
+        || (base.starts_with("ld") && base.contains(".so."))
         || base.starts_with("qemu-")
         // `mkfs.ext4` does not reduce to `mkfs` under the
         // stem loop; `git-lfs`/`docker-compose` are the

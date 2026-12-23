@@ -382,15 +382,10 @@ fn classify(col: usize, token: &str) -> Option<Link> {
         });
     }
     if lower.starts_with("www.")
-        && token[4..]
+        && token
             .split(['/', '?', '#'])
             .next()
-            .is_some_and(|host| {
-                host.contains('.')
-                    && !host.starts_with('.')
-                    && !host.ends_with('.')
-                    && host.chars().any(|c| c.is_alphanumeric())
-            })
+            .is_some_and(|authority| authority.contains('.') && valid_authority(authority))
     {
         return Some(Link {
             col,
@@ -514,7 +509,15 @@ fn bare_host_port(col: usize, token: &str) -> Option<Link> {
         Some(1..) => {}
         _ => return None,
     }
-    let local = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+    // 127.evil.com is a public name, not loopback: only a
+    // numeric 127.0.0.0/8 literal is local (proof23).
+    let loopback_v4 = host.strip_prefix("127.").is_some_and(|rest| {
+        rest.split('.').count() == 3
+            && rest
+                .split('.')
+                .all(|o| crate::proof2::parse_small_decimal(o, 255).is_some())
+    });
+    let local = host == "localhost" || loopback_v4 || host == "[::1]";
     Some(Link {
         col,
         len: token.chars().count(),
