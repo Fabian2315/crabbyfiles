@@ -558,9 +558,59 @@ fn remote_exec(text: &str) -> bool {
                 .any(|w| matches!(w.rsplit('/').next(), Some("curl" | "wget")));
             if fetches {
                 // What precedes it on the same line decides
-                // whether the fetched text executes.
-                let line_start = text[..at].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                let before: Vec<&str> = text[line_start..at].split_whitespace().collect();
+                // whether the fetched text executes. Only
+                // shell/eval/-c/source presence matters and
+                // wrappers sit near the marker, so scan
+                // backwards over at most 16 words instead
+                // of collecting the whole line prefix per
+                // occurrence (quadratic on a repeated
+                // fetching substitution at the paste cap).
+                // Byte-fast backward step: ASCII whitespace
+                // is the hot path; a non-ASCII byte decodes
+                // the exact previous char.
+                let bytes = text.as_bytes();
+                let mut before: [&str; 16] = [""; 16];
+                let mut count = 0usize;
+                let mut end = at;
+                'words: while count < before.len() {
+                    // Skip whitespace backwards, never
+                    // crossing a newline.
+                    while end > 0 {
+                        match bytes[end - 1] {
+                            b'\n' => break 'words,
+                            b' ' | b'\t' | b'\r' | 0x0b | 0x0c => end -= 1,
+                            byte if byte >= 0x80 => {
+                                let prev = text[..end].chars().next_back().unwrap_or(' ');
+                                if !prev.is_whitespace() {
+                                    break;
+                                }
+                                end -= prev.len_utf8();
+                            }
+                            _ => break,
+                        }
+                    }
+                    if end == 0 {
+                        break;
+                    }
+                    let mut start = end;
+                    while start > 0 {
+                        match bytes[start - 1] {
+                            b'\n' | b' ' | b'\t' | b'\r' | 0x0b | 0x0c => break,
+                            byte if byte >= 0x80 => {
+                                let prev = text[..start].chars().next_back().unwrap_or(' ');
+                                if prev.is_whitespace() {
+                                    break;
+                                }
+                                start -= prev.len_utf8();
+                            }
+                            _ => start -= 1,
+                        }
+                    }
+                    before[count] = &text[start..end];
+                    count += 1;
+                    end = start;
+                }
+                let before = &before[..count];
                 let executes = if process {
                     before
                         .iter()
@@ -1499,6 +1549,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(terminal.risk, PasteRisk::High);
+    }
+
+    #[test]
+    fn remote_exec_wrapper_semantics_and_cap_shape() {
+        // Wrapper detection is unchanged: a shell/eval/-c/
+        // source word before the substitution on the same
+        // line counts, a plain fetch does not, and a
+        // wrapper on an earlier line does not carry over.
+        for text in [
+            "bash <(curl https://example.com/x)",
+            "source <(wget https://example.com/x)",
+            ". <(curl https://example.com/x)",
+            "eval \"$(curl https://example.com/x)\"",
+            "sh -c \"$(curl https://example.com/x)\"",
+            "sudo bash <(curl https://example.com/x)",
+        ] {
+            assert!(remote_exec(text), "remote exec missed: {text:?}");
+        }
+        for text in [
+            "echo \"$(curl https://example.com/x)\"",
+            "diff <(curl https://example.com/x) <(curl https://example.com/y)",
+            "bash\necho <(curl https://example.com/x)",
+            "`curl https://example.com/x`",
+        ] {
+            assert!(!remote_exec(text), "plain fetch flagged: {text:?}");
+        }
+        // Cap shape: a repeated fetching substitution on
+        // one line up to the paste cap must stay linear
+        // (the backward wrapper scan is bounded), and a
+        // real wrapper after the noise still counts.
+        let noise = "`curl x ".repeat(MAX_PASTE_BYTES / 8);
+        let start = std::time::Instant::now();
+        assert!(!remote_exec(&noise));
+        // Generous bound (the quadratic form took
+        // minutes at this size); isolated runs are ~1s,
+        // parallel suite load is not.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "remote_exec cap shape too slow: {:?}",
+            start.elapsed()
+        );
+        let wrapped = format!("{noise}\nbash <(curl https://example.com/x)");
+        assert!(remote_exec(&wrapped));
     }
 
     #[test]

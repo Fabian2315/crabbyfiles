@@ -534,4 +534,128 @@ mod tests {
             vec![0xfb, 0xff]
         );
     }
+
+    #[test]
+    fn proof15_review_encoded_label_phrase_not_benign_prose() {
+        // The encoded-benign-prose exemption must consult
+        // the label-phrase/CLI detector too: base64 of a
+        // label phrase plus a plain-alpha value has no
+        // assignment operator and no core shape, so it
+        // laundered through the exemption. Fixtures are
+        // runtime-constructed from parts.
+        let secret = format!("{} {} {}{}", "seed", "phrase", "hunter", "two");
+        let encoded = crate::transform::base64_encode(secret.as_bytes());
+        assert!(
+            looks_sensitive(&encoded),
+            "encoded label phrase laundered as benign prose"
+        );
+        // Encoded ordinary prose, and encoded prose about
+        // the label, stay visible.
+        for benign in ["hello brave new world", "seed phrase policy is documented"] {
+            let encoded = crate::transform::base64_encode(benign.as_bytes());
+            assert!(
+                !looks_sensitive(&encoded),
+                "encoded benign prose masked: {benign:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof15_review_pure_alpha_url_tokens() {
+        // A long pure-alpha token in a credential URL
+        // position is the credential; the digit+letter
+        // requirement let it read as a plain slug, bare
+        // and embedded. Length separates it from short
+        // benign slugs.
+        let token = format!("{}{}", "huntertwo", "hunter");
+        let sensitive = [
+            format!("https://example.com/reset/{token}"),
+            format!("https://example.com/invite/{token}"),
+            format!("https://example.com/?session={token}"),
+            format!("https://example.com/?token={token}"),
+            format!("https://example.com/#session={token}"),
+            format!("go https://example.com/invite/{token} now"),
+            format!("go https://example.com/?session={token} now"),
+            format!("see ?session={token} here"),
+        ];
+        for text in &sensitive {
+            assert!(
+                looks_sensitive(text),
+                "pure-alpha URL token missed: {text:?}"
+            );
+        }
+        check(
+            &[],
+            &[
+                "https://example.com/invite/friends",
+                "https://example.com/verify/email",
+                "https://example.com/magic/how-it-works",
+                "https://example.com/confirm/order",
+                "https://example.com/unsubscribe/preferences",
+                "https://example.com/?session=short",
+                "https://example.com/?key=home",
+                "https://example.com/docs?page=2&q=rust",
+                "go https://example.com/invite/friends now",
+                // Word-pair invite codes stay strip-not-
+                // refuse territory, as do digit+letter
+                // session values embedded in prose.
+                "https://example.com/invite/springpicnic",
+                "https://example.com/?invite=springpicnic&next=/home",
+                "see https://user@example.com/x?session=sessvalue9&ok=1 here",
+            ],
+        );
+    }
+
+    #[test]
+    fn proof15_review_crlf_card_and_iban() {
+        // CRLF group separators: the card separator set
+        // had LF but not CR, and the IBAN collector
+        // accepted CR only before an alphanumeric, so
+        // CRLF-grouped numbers broke both runs. Fixtures
+        // are runtime-constructed from parts.
+        let group = format!("{}{}", "41", "11");
+        let ones = "1".repeat(4);
+        let card = [group.as_str(), &ones, &ones, &ones].join("\r\n");
+        let card_text = format!("card {card} on file");
+        let iban_groups = [
+            format!("{}{}", "DE", "89"),
+            "3704".to_string(),
+            "0044".to_string(),
+            "0532".to_string(),
+            "0130".to_string(),
+            "00".to_string(),
+        ];
+        let iban_text = format!("iban {} today", iban_groups.join("\r\n"));
+        assert!(looks_sensitive(&card_text), "CRLF card missed");
+        assert!(looks_sensitive(&iban_text), "CRLF IBAN missed");
+        // Luhn-invalid CRLF groups and ordinary CRLF
+        // prose stay visible.
+        let bad_card = [group.as_str(), &ones, &ones, "1112"].join("\r\n");
+        assert!(!looks_sensitive(&format!("card {bad_card} on file")));
+        assert!(!looks_sensitive("the meeting\r\nis at noon\r\ntoday"));
+        // Vault scanners pin: CRLF spans are detected,
+        // and tokenising never hands the number back.
+        let plan = crate::vault::scan_text(&card_text).unwrap();
+        assert_eq!(
+            plan.count(crate::vault::VaultKind::PaymentCard),
+            1,
+            "vault missed CRLF card span"
+        );
+        let plan = crate::vault::scan_text(&iban_text).unwrap();
+        assert_eq!(
+            plan.count(crate::vault::VaultKind::Iban),
+            1,
+            "vault missed CRLF IBAN span"
+        );
+        for text in [&card_text, &iban_text] {
+            match crate::vault::tokenize_text(text) {
+                Ok(out) => assert!(
+                    !out.text.contains(&group) && !out.text.contains(&iban_groups[0]),
+                    "vault left credential in clear: {}",
+                    out.text
+                ),
+                Err(_) => {}
+            }
+        }
+    }
 }

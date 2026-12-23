@@ -1964,7 +1964,20 @@ fn assignment_value_counts(
                         .split(|c: char| !c.is_ascii_alphanumeric())
                         .any(|part| part == *w)
                 }) {
-                    if start > 0 && matches!(bytes[start - 1], b'?' | b'&') {
+                    // The query-parameter exemption does
+                    // not cover a long pure-alpha token
+                    // under a session-style name: that is
+                    // the credential, scheme or no scheme.
+                    // (Digit+letter query values embedded
+                    // in prose keep the exemption: link
+                    // redactors strip them rather than
+                    // refusing the whole text, and a bare
+                    // URL carrying one is already sensitive
+                    // via the core rules.)
+                    if start > 0
+                        && matches!(bytes[start - 1], b'?' | b'&')
+                        && !pure_alpha_long_url_value(token)
+                    {
                         return false;
                     }
                     let lone = bare[token.len()..]
@@ -5336,7 +5349,10 @@ fn decode_html_entity(chars: &[char]) -> Option<(char, usize)> {
 /// alphabetic prose (words and spaces only). Such a token
 /// is an encoded note, not a credential; any digit or
 /// punctuation in the decoded form keeps it masked by the
-/// core long-token rule.
+/// core long-token rule. A decoded label phrase or CLI
+/// form (`seed phrase <value>`) is a secret with no
+/// assignment operator and no core shape, so the
+/// phrase/CLI detector is consulted too.
 fn encoded_benign_prose(t: &str, ctx: Option<&ScanContext>) -> bool {
     if t.len() < 20 || t.len() > 65_536 || t.len() % 4 != 0 {
         return false;
@@ -5363,6 +5379,7 @@ fn encoded_benign_prose(t: &str, ctx: Option<&ScanContext>) -> bool {
             if text.contains(' ')
                 && text.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
                 && !has_secret_key_assignment(text, None)
+                && !has_secret_phrase_or_cli(text, None)
                 && !looks_sensitive_core(text, None)
             {
                 return true;
@@ -5824,6 +5841,38 @@ fn caesar_or_atbash_looks_sensitive(t: &str) -> bool {
     false
 }
 
+/// A long pure-alpha token in a credential URL position
+/// (`/reset/huntertwohunter`, `?session=huntertwohunter`):
+/// 15+ alphabetic chars. Length separates it from benign
+/// slugs and word-pair invite codes (`/invite/friends`,
+/// `/unsubscribe/preferences`, `?invite=springpicnic`),
+/// which stay visible / strip-not-refuse.
+fn pure_alpha_long_url_value(value: &str) -> bool {
+    let value = value
+        .split(['&', '#', ';'])
+        .next()
+        .unwrap_or(value)
+        .trim_end_matches(['.', ',', ';']);
+    value.len() >= 15 && value.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// A credential-shaped value in a credential URL position
+/// (secret-named path segment, credential query/fragment
+/// parameter): digit+letter at 8+ chars, or a long
+/// pure-alpha token. The digit requirement alone let the
+/// alpha-only form read as a plain slug.
+fn credential_shaped_url_value(value: &str) -> bool {
+    let value = value
+        .split(['&', '#', ';'])
+        .next()
+        .unwrap_or(value)
+        .trim_end_matches(['.', ',', ';']);
+    (value.len() >= 8
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+        && value.bytes().any(|b| b.is_ascii_digit()))
+        || pure_alpha_long_url_value(value)
+}
+
 /// A plain lowercase URL with only short slug segments and
 /// short query values (`https://example.com/docs?page=2`)
 /// is a link, not a long mixed token. Anything that could
@@ -5941,9 +5990,7 @@ fn plain_url_slug(t: &str) -> bool {
                     | "unsubscribe"
                     | "activate"
                     | "claim"
-            ) && pair[1].len() >= 8
-                && pair[1].bytes().any(|b| b.is_ascii_digit())
-                && pair[1].bytes().any(|b| b.is_ascii_alphabetic())
+            ) && credential_shaped_url_value(pair[1])
             {
                 return false;
             }
@@ -5964,9 +6011,7 @@ fn plain_url_slug(t: &str) -> bool {
                             | "code"
                             | "password"
                             | "secret"
-                    ) && value.len() >= 8
-                        && value.bytes().any(|b| b.is_ascii_digit())
-                        && value.bytes().any(|b| b.is_ascii_alphabetic())
+                    ) && credential_shaped_url_value(value)
                     {
                         return false;
                     }
@@ -6007,9 +6052,7 @@ fn plain_url_slug(t: &str) -> bool {
                         | "apikey"
                         | "api_key"
                         | "access_token"
-                ) && value.len() >= 8
-                    && value.bytes().any(|b| b.is_ascii_digit())
-                    && value.bytes().any(|b| b.is_ascii_alphabetic())
+                ) && credential_shaped_url_value(value)
                 {
                     return false;
                 }
@@ -6505,23 +6548,27 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             }
         }
     }
-    // Token-bearing URL paths embedded in prose
-    // (`go https://example.com/invite/abc123def456 now`):
-    // the whole-text slug exemption does not apply inside a
-    // sentence, so scan each URL-shaped token directly.
-    // Plain slugs (`/invite/friends`) stay visible; secret query
-    // params embedded in prose are stripped by the link/share
-    // redactors, and a bare URL carrying one is already
-    // sensitive via the slug exemption above.
+    // Token-bearing URL paths and credential parameters,
+    // bare or embedded in prose (`go
+    // https://example.com/invite/abc123def456 now`): the
+    // whole-text slug exemption does not apply inside a
+    // sentence, and removing the exemption alone does not
+    // mask a pure-alpha token (only two character
+    // classes), so scan each URL-shaped token directly.
+    // Plain slugs (`/invite/friends`) and short parameter
+    // values (`?session=short`) stay visible.
     for token in t.split_whitespace() {
         let token = token.trim_matches(['"', '\'', '`', ',', ';', '(', ')', '<', '>', '[', ']']);
-        let Some((_, rest)) = token.split_once("://") else {
-            continue;
+        let rest = match token.split_once("://") {
+            Some((_, rest)) => rest,
+            None => match token.strip_prefix("//") {
+                Some(rest) => rest,
+                None => continue,
+            },
         };
         let path = rest.split(['?', '#']).next().unwrap_or(rest);
         let segments: Vec<&str> = path.split('/').collect();
         for pair in segments.windows(2) {
-            let value = pair[1].trim_end_matches(['.', ',', ';']);
             if matches!(
                 pair[0].to_ascii_lowercase().as_str(),
                 "reset"
@@ -6537,11 +6584,53 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                     | "unsubscribe"
                     | "activate"
                     | "claim"
-            ) && value.len() >= 8
-                && value.bytes().any(|b| b.is_ascii_digit())
-                && value.bytes().any(|b| b.is_ascii_alphabetic())
+            ) && credential_shaped_url_value(pair[1])
             {
                 return true;
+            }
+        }
+        // Credential-named query/fragment parameters
+        // (`?session=<token>`, `#token=<token>`), pure-
+        // alpha long form only: digit+letter values
+        // embedded in prose are stripped by the link
+        // redactors rather than refusing the whole text,
+        // and a bare URL carrying one is already
+        // sensitive via the slug/core rules. The
+        // alpha-only form had no other detector.
+        let params = rest
+            .split_once('?')
+            .map(|(_, query)| query)
+            .into_iter()
+            .chain(rest.split_once('#').map(|(_, fragment)| fragment));
+        for part in params {
+            for pair in part.split(['&', ';']) {
+                if let Some((key, value)) = pair.split_once('=') {
+                    if matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "key"
+                            | "sig"
+                            | "signature"
+                            | "code"
+                            | "otp"
+                            | "invite"
+                            | "state"
+                            | "nonce"
+                            | "ticket"
+                            | "session"
+                            | "sid"
+                            | "jwt"
+                            | "auth"
+                            | "token"
+                            | "password"
+                            | "secret"
+                            | "apikey"
+                            | "api_key"
+                            | "access_token"
+                    ) && pure_alpha_long_url_value(value)
+                    {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -7082,8 +7171,12 @@ fn contains_iban(t: &str) -> bool {
             } else if matches!(b, b' ' | b'-' | b'\t' | b'\n' | b'\r')
                 && compact.len() >= 4
                 && (bytes.get(j + 1).is_some_and(|n| n.is_ascii_alphanumeric())
-                    || (b == b' '
-                        && bytes.get(j + 1) == Some(&b' ')
+                    // A two-character separator (`\r\n`,
+                    // double space) is one group break;
+                    // mod-97 still decides.
+                    || (bytes
+                        .get(j + 1)
+                        .is_some_and(|n| matches!(n, b' ' | b'-' | b'\t' | b'\n' | b'\r'))
                         && bytes.get(j + 2).is_some_and(|n| n.is_ascii_alphanumeric())))
             {
                 j += 1; // group separator
@@ -7154,14 +7247,15 @@ fn contains_card_number(t: &str) -> bool {
             let sep_len = if j + 1 < bytes.len()
                 && matches!(
                     bytes[j],
-                    b' ' | b'-' | b'.' | b'_' | b':' | b'/' | b'\t' | b'\n'
+                    b' ' | b'-' | b'.' | b'_' | b':' | b'/' | b'\t' | b'\n' | b'\r'
                 )
                 && bytes[j + 1].is_ascii_digit()
             {
                 1
             } else if j + 2 < bytes.len()
-                && bytes[j] == b' '
-                && bytes[j + 1] == b' '
+                && ((bytes[j] == b' ' && bytes[j + 1] == b' ')
+                    // CRLF is one line-break separator.
+                    || (bytes[j] == b'\r' && bytes[j + 1] == b'\n'))
                 && bytes[j + 2].is_ascii_digit()
             {
                 2
@@ -7173,7 +7267,7 @@ fn contains_card_number(t: &str) -> bool {
                 // card uses one separator throughout, so
                 // CIDR/IP dotted-slash runs cannot combine.
                 sep_before = match bytes[j] {
-                    b'\t' | b'\n' | b' ' => b' ',
+                    b'\t' | b'\n' | b'\r' | b' ' => b' ',
                     other => other,
                 };
                 j += sep_len;

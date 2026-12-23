@@ -941,8 +941,9 @@ fn is_boundary(text: &str, at: usize) -> bool {
 }
 
 fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
-    // Runs of digits with single space/dash/colon
-    // separators: payment cards (13-19 digits, Luhn) and
+    // Runs of digits with single space/dash/colon or
+    // line-break (LF/CRLF) separators: payment cards
+    // (13-19 digits, Luhn) and
     // dashed SSNs. Colon grouping (`4111:1111:…`) is the
     // same card; the group-shape rule below keeps times
     // and dates from counting.
@@ -957,11 +958,12 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
         let mut end = i;
         while end < bytes.len()
             && (bytes[end].is_ascii_digit()
-                || (matches!(bytes[end], b' ' | b'-' | b':' | b'\t')
+                || (matches!(bytes[end], b' ' | b'-' | b':' | b'\t' | b'\n' | b'\r')
                     && end + 1 < bytes.len()
                     && (bytes[end + 1].is_ascii_digit()
-                        || (bytes[end] == b' '
-                            && bytes[end + 1] == b' '
+                        // Two-character separators (double
+                        // space, CRLF) are one group break.
+                        || (matches!(bytes[end + 1], b' ' | b'\n' | b'\r')
                             && end + 2 < bytes.len()
                             && bytes[end + 2].is_ascii_digit()))))
         {
@@ -971,7 +973,7 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
         let digits: String = run.chars().filter(|c| c.is_ascii_digit()).collect();
         // Dashed SSN shape ddd-dd-dddd exactly.
         let parts: Vec<&str> = run
-            .split(['-', ' ', '\t'])
+            .split(['-', ' ', '\t', '\n', '\r'])
             .filter(|part| !part.is_empty())
             .collect();
         if parts.len() == 3
@@ -998,7 +1000,7 @@ fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
             // together: a card run's groups are 4-6 digits
             // or one compact group.
             && run
-                .split([' ', '-', ':', '\t'])
+                .split([' ', '-', ':', '\t', '\n', '\r'])
                 .filter(|g| !g.is_empty())
                 .all(|g| g.len() >= 2)
         {
@@ -1239,8 +1241,9 @@ fn scan_spaced_nino(text: &str, spans: &mut Vec<VaultSpan>) {
 }
 
 fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
-    // Groups of four separated by single spaces, starting
-    // CCdd. Consume the longest run that validates.
+    // Groups of four separated by single spaces (or
+    // line breaks, LF/CRLF), starting CCdd. Consume the
+    // longest run that validates.
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
@@ -1254,16 +1257,22 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
             continue;
         }
         // An IBAN is at most 34 compact characters
-        // (~42 spaced). Consuming an unbounded
-        // alphanumeric run and shrinking it group by group
-        // was quadratic on entry-sized input.
-        let limit = (i + 48).min(bytes.len());
+        // (~42 spaced, ~50 CRLF-grouped). Consuming an
+        // unbounded alphanumeric run and shrinking it
+        // group by group was quadratic on entry-sized
+        // input.
+        let limit = (i + 56).min(bytes.len());
         let mut end = i;
         while end < limit
             && (bytes[end].is_ascii_alphanumeric()
-                || (matches!(bytes[end], b' ' | b'-' | b'\t')
+                || (matches!(bytes[end], b' ' | b'-' | b'\t' | b'\n' | b'\r')
                     && end + 1 < bytes.len()
-                    && bytes[end + 1].is_ascii_alphanumeric()))
+                    && (bytes[end + 1].is_ascii_alphanumeric()
+                        // CRLF / double separator is one
+                        // group break; mod-97 decides.
+                        || (matches!(bytes[end + 1], b' ' | b'\n' | b'\r')
+                            && end + 2 < bytes.len()
+                            && bytes[end + 2].is_ascii_alphanumeric()))))
         {
             end += 1;
         }
@@ -1274,15 +1283,15 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
         while try_end > i + 14 {
             let compact: String = text[i..try_end]
                 .chars()
-                .filter(|c| !matches!(c, ' ' | '-' | '\t'))
+                .filter(|c| !matches!(c, ' ' | '-' | '\t' | '\n' | '\r'))
                 .collect::<String>()
                 .to_ascii_uppercase();
-            if text[i..try_end].contains([' ', '-', '\t']) && iban_valid(&compact) {
+            if text[i..try_end].contains([' ', '-', '\t', '\n', '\r']) && iban_valid(&compact) {
                 found = Some(try_end);
                 break;
             }
             // Step back to the previous group boundary.
-            match text[i..try_end].rfind([' ', '-', '\t']) {
+            match text[i..try_end].rfind([' ', '-', '\t', '\n', '\r']) {
                 Some(space) => try_end = i + space,
                 None => break,
             }
