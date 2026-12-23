@@ -602,12 +602,13 @@ pub fn punycode_decode(label: &str) -> Result<String, String> {
         Some(pos) => (&label[..pos], &label[pos + 1..]),
         None => ("", label),
     };
-    // The delimiter separates a non-empty basic string
-    // from a non-empty encoded remainder; the encoder
-    // never emits it otherwise. `-9ca` (empty basic) and
-    // `abc-` (empty remainder) are non-canonical
-    // spellings, not labels to reinterpret.
-    if label.contains('-') && (basic.is_empty() || rest.is_empty()) {
+    // The delimiter follows a non-empty basic string;
+    // `-9ca` (empty basic) is a non-canonical spelling,
+    // not a label to reinterpret. An empty remainder
+    // (`example-`) is the canonical all-ASCII form the
+    // encoder emits (RFC 3492 delimiter after the basic
+    // code points), so it decodes to the basic string.
+    if label.contains('-') && basic.is_empty() {
         return Err("non-canonical punycode delimiter".into());
     }
     if basic.chars().any(|c| c.is_control()) {
