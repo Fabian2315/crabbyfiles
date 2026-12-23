@@ -7386,6 +7386,192 @@ fn predefined_cmap_name(name: &str) -> bool {
 }
 
 fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool {
+    // A huge ASCII name whose `-`-separated
+    // segments are periodic up to a short tail is
+    // settled on a bounded representative: the
+    // first two periods (at least eight thousand
+    // segments), spliced at the same
+    // phase into the same tail, so the
+    // representative is the original with whole
+    // middle periods removed (proof223 perf: the
+    // still larger decoy keeps repeat a seven- to
+    // twelve-thousand-segment period past a million
+    // segments, and every sub-check below rescanned
+    // every repetition under every confusable
+    // variant, so the keeps were refused on time
+    // alone). Canonicalisation is per segment for
+    // such a name (single separators, alphanumeric
+    // segments), so the representative
+    // canonicalises to the representative of the
+    // canonical name. Exactness, per check family
+    // below: the representative and the original
+    // spell the same distinct segment texts,
+    // present mask and per-segment confusable
+    // readings (period plus tail), the same
+    // opening segments and the same tail preceded
+    // by the same phase, and every period segment
+    // occurs at least twice in the representative
+    // (and, for a short period, thousands of times
+    // in the eight thousand segments) and at least
+    // twenty-four times in the original. Every bounded
+    // pattern a check looks for -- segment runs and
+    // windows (at most a few hundred segments, with
+    // thirty-two segments of context), squashed
+    // substrings of a known/family name, anchored
+    // near-miss windows, interleaved pieces (at
+    // most three, in any order, with a gap either
+    // spelling can open by choosing farther period
+    // occurrences), permuted split windows (every
+    // period and tail segment starts with a letter,
+    // so no digit-only run widens a window past
+    // its letter segments), mixed-reading windows
+    // and their literal context, and the piece
+    // subsequence (capped at three per text, so
+    // settled within the first periods and the
+    // tail) -- occurs in the representative exactly
+    // when it occurs in the original: a pattern in
+    // the periodic part occurs at its phase in the
+    // representative, a pattern crossing into the
+    // tail crosses the splice identically, and a
+    // pattern in the representative occurs in the
+    // original the same way. Whole-name shapes are
+    // settled by the shared opening (prefix and
+    // short stripped forms), by lengths both names
+    // are far past, or by a tail shape a
+    // letter-bearing period breaks in both. Work
+    // budgets charge distinct windows, readings and
+    // candidates, whose sets are the same, and the
+    // extraction cost of both names is past the
+    // whole extraction budget, so a charged
+    // extraction fails closed in both. A name that
+    // is not periodic in this sense, or whose
+    // period search spends its comparison budget,
+    // is checked whole exactly as before.
+    if name.len() > 1_048_576 && name.is_ascii() {
+        let bytes = name.as_bytes();
+        // Segment starts, for the first segments a
+        // period can span.
+        let mut starts: Vec<usize> = vec![0];
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'-' {
+                starts.push(index + 1);
+                if starts.len() > 16_385 {
+                    break;
+                }
+            }
+        }
+        if starts.len() > 16_385 {
+            let first = &name[..starts[1] - 1];
+            let mut scanned = 0usize;
+            for period in 1..=16_384usize {
+                let period_bytes = starts[period];
+                if period_bytes > 262_144 || &name[period_bytes..starts[period + 1] - 1] != first {
+                    continue;
+                }
+                // The period spells letter-starting
+                // alphanumeric segments, single
+                // separators only.
+                let period_shape =
+                    bytes[..period_bytes - 1]
+                        .iter()
+                        .enumerate()
+                        .all(|(index, byte)| {
+                            byte.is_ascii_alphanumeric()
+                                || (*byte == b'-' && bytes[index + 1].is_ascii_alphabetic())
+                        })
+                        && starts[..period]
+                            .iter()
+                            .all(|start| bytes[*start].is_ascii_alphabetic());
+                if !period_shape {
+                    continue;
+                }
+                // First byte breaking the period, by
+                // chunked slice comparison.
+                let mut mismatch = bytes.len();
+                let mut offset = period_bytes;
+                let mut chunk = 8_192usize;
+                while offset < bytes.len() {
+                    let take = chunk.min(bytes.len() - offset);
+                    if bytes[offset..offset + take]
+                        != bytes[offset - period_bytes..offset - period_bytes + take]
+                    {
+                        mismatch = offset
+                            + bytes[offset..offset + take]
+                                .iter()
+                                .zip(&bytes[offset - period_bytes..])
+                                .position(|(a, b)| a != b)
+                                .unwrap_or(take);
+                        break;
+                    }
+                    offset += take;
+                    chunk = (chunk * 8).min(1_048_576);
+                }
+                scanned += mismatch - period_bytes;
+                if scanned > bytes.len().saturating_mul(2) {
+                    break;
+                }
+                // The tail is the segment the mismatch
+                // falls in, and everything after it.
+                let tail_start = if mismatch == bytes.len() {
+                    bytes.len()
+                } else {
+                    bytes[..mismatch]
+                        .iter()
+                        .rposition(|byte| *byte == b'-')
+                        .map_or(0, |index| index + 1)
+                };
+                if bytes.len() - tail_start > 65_536 {
+                    continue;
+                }
+                let tail = &bytes[tail_start..];
+                let tail_shape = tail.iter().enumerate().all(|(index, byte)| {
+                    byte.is_ascii_alphanumeric()
+                        || (*byte == b'-'
+                            && index + 1 < tail.len()
+                            && tail[index + 1].is_ascii_alphabetic())
+                }) && tail.first().is_none_or(|byte| byte.is_ascii_alphabetic());
+                if !tail_shape {
+                    continue;
+                }
+                let tail_segments = if tail.is_empty() {
+                    0
+                } else {
+                    tail.iter().filter(|byte| **byte == b'-').count() + 1
+                };
+                if tail_segments > 4_096 {
+                    continue;
+                }
+                // Segments before the tail: whole
+                // periods plus the period segments
+                // starting in the remainder.
+                let remainder = tail_start % period_bytes;
+                let periodic_segments = tail_start / period_bytes * period
+                    + starts[..period]
+                        .iter()
+                        .filter(|start| **start < remainder)
+                        .count();
+                let segments = periodic_segments + tail_segments;
+                if segments <= 524_288 || periodic_segments < period * 24 {
+                    continue;
+                }
+                let mut representative_segments = (period * 2).max(8_192);
+                representative_segments += (periodic_segments % period + period
+                    - representative_segments % period)
+                    % period;
+                if representative_segments + tail_segments >= segments / 2 {
+                    continue;
+                }
+                let representative_start = representative_segments / period * period_bytes
+                    + starts[representative_segments % period];
+                let mut representative = name[..representative_start - 1].to_string();
+                if !tail.is_empty() {
+                    representative.push('-');
+                    representative.push_str(&name[tail_start..]);
+                }
+                return predefined_cmap_name_inner(&representative, extraction_budget);
+            }
+        }
+    }
     let canonical = canonical_cmap_name(name);
     // The candidate's segments are split once and
     // shared by every sub-check (proof221 perf: each
@@ -8067,18 +8253,28 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
     // under a changed reading are tried, changed
     // first and literal first.
     if windowed || segments.len() > 24 {
+        // The union mask and changed readings are
+        // settled per distinct segment text: a
+        // segment spelled again in the recent ring
+        // contributes neither again (proof223 perf:
+        // rescanning every occurrence's readings and
+        // rehashing them into a seen set multiplied
+        // both scans by the repetition count of a
+        // periodic decoy name).
         let mut whole_union_mask = 0u64;
+        let mut changed_readings: Vec<&str> = Vec::new();
+        let mut recent_segments: [Option<&str>; 16] = [None; 16];
+        let mut recent_segments_next = 0usize;
         for (segment, choices) in segments.iter().zip(&strong_choices) {
+            if recent_segments.contains(&Some(segment)) {
+                continue;
+            }
+            recent_segments[recent_segments_next] = Some(segment);
+            recent_segments_next = (recent_segments_next + 1) % recent_segments.len();
             whole_union_mask |= alnum_mask(segment);
             for reading in choices.iter() {
                 whole_union_mask |= alnum_mask(reading);
-            }
-        }
-        let mut changed_readings: Vec<&str> = Vec::new();
-        let mut seen_readings: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (segment, choices) in segments.iter().zip(&strong_choices) {
-            for reading in choices.iter() {
-                if reading != segment && seen_readings.insert(reading.as_str()) {
+                if reading != segment && !changed_readings.contains(&reading.as_str()) {
                     changed_readings.push(reading.as_str());
                 }
             }
@@ -8129,117 +8325,148 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // (piece text, changed reading, source
                 // pieces it spells, edited spelling)
                 type SubPiece = (String, bool, Vec<String>, bool);
-                let mut choice_cache: std::collections::HashMap<&str, Option<SubPiece>> =
-                    std::collections::HashMap::new();
+                let mut choice_cache: std::collections::HashMap<
+                    &str,
+                    Option<SubPiece>,
+                    std::hash::BuildHasherDefault<FastHasher>,
+                > = std::collections::HashMap::default();
                 let mut subsequence: Vec<SubPiece> = Vec::new();
-                let mut text_counts: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
-                let mut last_chosen: Option<(&str, Option<SubPiece>)> = None;
+                // Piece-text counts by linear search
+                // over the few distinct texts, and the
+                // chosen piece of recent segments in a
+                // ring (proof223 perf: a hash-map entry
+                // and a cloned piece text at every
+                // occurrence, for every candidate
+                // source, multiplied the subsequence
+                // scan by the repetition count of a
+                // periodic decoy name; the cap and the
+                // chosen piece are settled by segment
+                // and piece text exactly as before).
+                let mut text_counts: Vec<(String, usize)> = Vec::new();
+                let mut recent_chosen: [Option<(&str, Option<SubPiece>)>; 16] =
+                    std::array::from_fn(|_| None);
+                let mut recent_chosen_next = 0usize;
                 for (segment, choices) in segments.iter().zip(&strong_choices) {
-                    if let Some((last, chosen)) = &last_chosen {
-                        if last == segment {
-                            let chosen = chosen.clone();
-                            let Some(chosen) = chosen else {
-                                continue;
-                            };
-                            let count = text_counts.entry(chosen.0.clone()).or_insert(0);
-                            if *count >= 3 {
-                                continue;
-                            }
-                            *count += 1;
-                            subsequence.push(chosen);
-                            continue;
-                        }
-                    }
-                    let chosen = choice_cache
-                        .entry(segment)
-                        .or_insert_with(|| {
-                            let exact_changed = choices
-                                .iter()
-                                .find(|reading| {
-                                    reading.as_str() != *segment
-                                        && source.contains(reading.as_str())
-                                })
-                                .cloned();
-                            let exact_literal = if source.contains(segment) {
-                                Some(segment.to_string())
-                            } else {
-                                None
-                            };
-                            let edited_changed = choices.iter().find_map(|reading| {
-                                if reading.as_str() == *segment {
-                                    return None;
-                                }
-                                let targets = edited_targets(reading);
-                                (!targets.is_empty()).then(|| (reading.clone(), targets))
-                            });
-                            let edited_literal = {
-                                let targets = edited_targets(segment);
-                                (!targets.is_empty()).then(|| (segment.to_string(), targets))
-                            };
-                            // A piece buried in a long
-                            // segment, exactly as spelled
-                            // there or under a changed
-                            // reading (proof214).
-                            let buried_piece = |text: &str| {
-                                (3..=source.len()).rev().find_map(|len| {
-                                    (0..=source.len() - len)
-                                        .map(|start| &source[start..start + len])
-                                        .find(|piece| text.contains(piece))
-                                        .map(str::to_string)
-                                })
-                            };
-                            let buried_changed = (segment.len() <= 48)
-                                .then(|| {
-                                    choices
+                    let chosen = match recent_chosen
+                        .iter()
+                        .find(|entry| matches!(entry, Some((known, _)) if known == segment))
+                    {
+                        Some(Some((_, chosen))) => chosen.clone(),
+                        _ => {
+                            let chosen = choice_cache
+                                .entry(segment)
+                                .or_insert_with(|| {
+                                    let exact_changed = choices
                                         .iter()
-                                        .filter(|reading| reading.as_str() != *segment)
-                                        .find_map(|reading| buried_piece(reading))
+                                        .find(|reading| {
+                                            reading.as_str() != *segment
+                                                && source.contains(reading.as_str())
+                                        })
+                                        .cloned();
+                                    let exact_literal = if source.contains(segment) {
+                                        Some(segment.to_string())
+                                    } else {
+                                        None
+                                    };
+                                    let edited_changed = choices.iter().find_map(|reading| {
+                                        if reading.as_str() == *segment {
+                                            return None;
+                                        }
+                                        let targets = edited_targets(reading);
+                                        (!targets.is_empty()).then(|| (reading.clone(), targets))
+                                    });
+                                    let edited_literal = {
+                                        let targets = edited_targets(segment);
+                                        (!targets.is_empty())
+                                            .then(|| (segment.to_string(), targets))
+                                    };
+                                    // A piece buried in a long
+                                    // segment, exactly as spelled
+                                    // there or under a changed
+                                    // reading (proof214).
+                                    let buried_piece = |text: &str| {
+                                        (3..=source.len()).rev().find_map(|len| {
+                                            (0..=source.len() - len)
+                                                .map(|start| &source[start..start + len])
+                                                .find(|piece| text.contains(piece))
+                                                .map(str::to_string)
+                                        })
+                                    };
+                                    let buried_changed = (segment.len() <= 48)
+                                        .then(|| {
+                                            choices
+                                                .iter()
+                                                .filter(|reading| reading.as_str() != *segment)
+                                                .find_map(|reading| buried_piece(reading))
+                                        })
+                                        .flatten();
+                                    let buried_literal = (segment.len() <= 48)
+                                        .then(|| buried_piece(segment))
+                                        .flatten();
+                                    let exact = |text: String, changed: bool| {
+                                        let targets = vec![text.clone()];
+                                        (text, changed, targets, false)
+                                    };
+                                    if prefer_changed {
+                                        exact_changed
+                                            .map(|text| exact(text, true))
+                                            .or_else(|| {
+                                                exact_literal.map(|text| exact(text, false))
+                                            })
+                                            .or_else(|| {
+                                                edited_changed.map(|(text, targets)| {
+                                                    (text, true, targets, true)
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                edited_literal.map(|(text, targets)| {
+                                                    (text, false, targets, true)
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                buried_changed.map(|text| exact(text, true))
+                                            })
+                                            .or_else(|| {
+                                                buried_literal.map(|text| exact(text, false))
+                                            })
+                                    } else {
+                                        exact_literal
+                                            .map(|text| exact(text, false))
+                                            .or_else(|| exact_changed.map(|text| exact(text, true)))
+                                            .or_else(|| {
+                                                edited_literal.map(|(text, targets)| {
+                                                    (text, false, targets, true)
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                edited_changed.map(|(text, targets)| {
+                                                    (text, true, targets, true)
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                buried_literal.map(|text| exact(text, false))
+                                            })
+                                            .or_else(|| {
+                                                buried_changed.map(|text| exact(text, true))
+                                            })
+                                    }
                                 })
-                                .flatten();
-                            let buried_literal = (segment.len() <= 48)
-                                .then(|| buried_piece(segment))
-                                .flatten();
-                            let exact = |text: String, changed: bool| {
-                                let targets = vec![text.clone()];
-                                (text, changed, targets, false)
-                            };
-                            if prefer_changed {
-                                exact_changed
-                                    .map(|text| exact(text, true))
-                                    .or_else(|| exact_literal.map(|text| exact(text, false)))
-                                    .or_else(|| {
-                                        edited_changed
-                                            .map(|(text, targets)| (text, true, targets, true))
-                                    })
-                                    .or_else(|| {
-                                        edited_literal
-                                            .map(|(text, targets)| (text, false, targets, true))
-                                    })
-                                    .or_else(|| buried_changed.map(|text| exact(text, true)))
-                                    .or_else(|| buried_literal.map(|text| exact(text, false)))
-                            } else {
-                                exact_literal
-                                    .map(|text| exact(text, false))
-                                    .or_else(|| exact_changed.map(|text| exact(text, true)))
-                                    .or_else(|| {
-                                        edited_literal
-                                            .map(|(text, targets)| (text, false, targets, true))
-                                    })
-                                    .or_else(|| {
-                                        edited_changed
-                                            .map(|(text, targets)| (text, true, targets, true))
-                                    })
-                                    .or_else(|| buried_literal.map(|text| exact(text, false)))
-                                    .or_else(|| buried_changed.map(|text| exact(text, true)))
-                            }
-                        })
-                        .clone();
-                    last_chosen = Some((segment, chosen.clone()));
+                                .clone();
+                            recent_chosen[recent_chosen_next] = Some((segment, chosen.clone()));
+                            recent_chosen_next = (recent_chosen_next + 1) % recent_chosen.len();
+                            chosen
+                        }
+                    };
                     let Some(chosen) = chosen else {
                         continue;
                     };
-                    let count = text_counts.entry(chosen.0.clone()).or_insert(0);
+                    let count = match text_counts.iter_mut().find(|(text, _)| *text == chosen.0) {
+                        Some((_, count)) => count,
+                        None => {
+                            text_counts.push((chosen.0.clone(), 0));
+                            &mut text_counts.last_mut().unwrap().1
+                        }
+                    };
                     if *count >= 3 {
                         continue;
                     }
@@ -8390,13 +8617,31 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // out). The union mask is a superset of any
         // one combination's mask, so a combination
         // the gate would pass still passes here.
-        let literal_local = segments[context_start..context_end].join("-");
-        let mut union_mask = alnum_mask(&literal_local);
-        for choice in &strong_choices[start..end] {
-            for reading in choice.iter() {
-                union_mask |= alnum_mask(reading);
+        // The distinct texts of the context and the
+        // window readings, settled once for the
+        // union mask and the piece cover below
+        // (proof223 perf: joining the whole literal
+        // context and rescanning it for its mask at
+        // every distinct decoy window, then
+        // re-deriving the distinct texts inside the
+        // cover, cost more than the gate; the union
+        // over the distinct texts is the union over
+        // every occurrence).
+        let mut window_texts: Vec<&str> = Vec::new();
+        for position in context_start..context_end {
+            if (start..end).contains(&position) {
+                for choice in strong_choices[position].iter() {
+                    if !window_texts.contains(&choice.as_str()) {
+                        window_texts.push(choice.as_str());
+                    }
+                }
+            } else if !window_texts.contains(&segments[position]) {
+                window_texts.push(segments[position]);
             }
         }
+        let union_mask = window_texts
+            .iter()
+            .fold(0u64, |mask, text| mask | alnum_mask(text));
         // Aggregate cover is no completing piece
         // (proof213: digit-suffix strong decoys,
         // proof214: the same cover in long segments,
@@ -8423,20 +8668,17 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // remaining material as such pieces, or
         // buried in a segment the extraction below
         // substitutes whole.
-        let mut piece_cover: std::collections::HashMap<usize, u64> =
-            std::collections::HashMap::new();
-        let mut window_texts: Vec<&str> = Vec::new();
+        let mut piece_cover: std::collections::HashMap<
+            usize,
+            u64,
+            std::hash::BuildHasherDefault<FastHasher>,
+        > = std::collections::HashMap::default();
         let window_gate_passes = (start..end).any(|index| {
             strong_choices[index].iter().any(|reading| {
                 if reading == segments[index] || reading.len() > 5 {
                     return false;
                 }
-                let candidates: Vec<(usize, u64, bool)> = reading_gate_candidates(
-                    &mut gate_cache,
-                    &mut long_gate_cache,
-                    &mut gate_sources,
-                    reading,
-                );
+                let candidates = gate_candidates(&mut gate_cache, &mut gate_sources, reading);
                 candidates
                     .iter()
                     .any(|(source_index, source_mask, exact_piece)| {
@@ -8444,27 +8686,28 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                             return false;
                         }
                         let cover = *piece_cover.entry(*source_index).or_insert_with(|| {
-                            if window_texts.is_empty() {
-                                let mut seen_texts: std::collections::HashSet<&str> =
-                                    std::collections::HashSet::new();
-                                for position in context_start..context_end {
-                                    if (start..end).contains(&position) {
-                                        for choice in strong_choices[position].iter() {
-                                            if seen_texts.insert(choice.as_str()) {
-                                                window_texts.push(choice.as_str());
-                                            }
-                                        }
-                                    } else if seen_texts.insert(segments[position]) {
-                                        window_texts.push(segments[position]);
-                                    }
-                                }
-                            }
                             let source = gate_sources
                                 .as_ref()
-                                .map(|sources| sources[*source_index].0.clone())
+                                .map(|sources| sources[*source_index].0.as_str())
                                 .unwrap_or_default();
                             let mut cover = 0u64;
                             for text in &window_texts {
+                                // The cached contribution is
+                                // settled by borrowed lookup;
+                                // the text is cloned only on
+                                // a miss (proof223 perf:
+                                // cloning and rehashing every
+                                // distinct text for every
+                                // candidate source at every
+                                // distinct decoy window cost
+                                // more than the cover).
+                                if let Some(contribution) = piece_cover_cache
+                                    .get(*text)
+                                    .and_then(|by_source| by_source.get(source_index))
+                                {
+                                    cover |= *contribution;
+                                    continue;
+                                }
                                 let contribution = piece_cover_cache
                                     .entry(text.to_string())
                                     .or_default()
@@ -8535,6 +8778,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             );
             continue;
         }
+        let literal_local = segments[context_start..context_end].join("-");
         let mut window_key = String::new();
         for segment in &segments[context_start..start] {
             window_key.push_str(segment);
@@ -8601,23 +8845,18 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                     .iter()
                     .filter(|reading| reading.len() <= 5)
                     .any(|reading| {
-                        reading_gate_candidates(
-                            &mut gate_cache,
-                            &mut long_gate_cache,
-                            &mut gate_sources,
-                            reading,
-                        )
-                        .iter()
-                        .any(|(_, source_mask, exact_piece)| {
-                            // An edited piece has spent
-                            // the claim's one edit, so
-                            // the local variant must spell
-                            // every character of its
-                            // source; an exact piece may
-                            // leave one character to an
-                            // edit elsewhere.
-                            (source_mask & !local_mask).count_ones() <= u32::from(*exact_piece)
-                        })
+                        gate_candidates(&mut gate_cache, &mut gate_sources, reading)
+                            .iter()
+                            .any(|(_, source_mask, exact_piece)| {
+                                // An edited piece has spent
+                                // the claim's one edit, so
+                                // the local variant must spell
+                                // every character of its
+                                // source; an exact piece may
+                                // leave one character to an
+                                // edit elsewhere.
+                                (source_mask & !local_mask).count_ones() <= u32::from(*exact_piece)
+                            })
                     })
             };
             if variant != literal_local && gate_passes && seen.insert(variant.clone()) {
