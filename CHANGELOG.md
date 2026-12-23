@@ -7,6 +7,16 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Clock: NOAA solar-time verification (2026-12-23)
+
+- Use date-specific solar terms and refine sunrise and sunset at
+  their estimated crossing times. This corrects high-latitude
+  timing errors, including an almost 12-minute sunset error in
+  Tromsø. After the fix, 34 cases match an independently run
+  NOAA-derived reference within two minutes, including four
+  polar cases with solar noon and no sunrise or sunset.
+  [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
+
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
