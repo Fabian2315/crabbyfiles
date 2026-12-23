@@ -324,7 +324,7 @@ mod tests {
             ])
         };
         assert!(!crate::hostile::audit_jpeg(&build(0xC0, 8)).has_errors());
-        assert!(!crate::hostile::audit_jpeg(&build(0xC2, 12)).has_errors());
+        assert!(!crate::hostile::audit_jpeg(&build(0xC1, 12)).has_errors());
         for (marker, precision) in [(0xC0u8, 9u8), (0xC0, 12), (0xC5, 8), (0xC1, 9)] {
             assert!(
                 crate::hostile::audit_jpeg(&build(marker, precision)).has_errors(),
@@ -415,7 +415,10 @@ mod tests {
         // entry's IEND were unaccounted payload: audit
         // propagated only error-level PNG findings and
         // the render decode accepts trailing bytes.
-        let png = png_with(vec![]);
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend(png_ihdr(1, 1, 6));
+        png.extend(png_chunk(b"IDAT", &stored_zlib(&[0, 255, 0, 0, 255])));
+        png.extend(png_chunk(b"IEND", &[]));
         let clean = ico_wrap(&png);
         assert!(crate::decode_ico(&clean).is_ok(), "guard");
         let mut dirty_png = png.clone();
@@ -481,7 +484,7 @@ mod tests {
         // profile data/size at +112/+116 (file offsets
         // +14).
         out[14 + 56..14 + 60].copy_from_slice(b"MBED");
-        out[14 + 112..14 + 116].copy_from_slice(&((14 + 124) as u32).to_le_bytes());
+        out[14 + 112..14 + 116].copy_from_slice(&124u32.to_le_bytes());
         out[14 + 116..14 + 120].copy_from_slice(&(profile.len() as u32).to_le_bytes());
         out[14 + 124..].copy_from_slice(profile);
         out.extend_from_slice(&pixels);
@@ -814,7 +817,7 @@ mod tests {
         // == packet offset. The packet is not a valid
         // IFD, but the claim must void on overlap alone.
         let mut entries = gray_entries(0);
-        entries.push((700, 7, packet.len() as u32, 0));
+        entries.push((700, 1, packet.len() as u32, 0));
         let ifd_len = 2 + entries.len() * 12 + 4;
         let strip_at = 8 + ifd_len;
         let packet_at = strip_at + 1;

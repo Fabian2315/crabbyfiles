@@ -138,7 +138,7 @@ mod tests {
     fn webp_metadata_chunks_must_agree_with_vp8x_flags() {
         let exif = crate::hostile::seed_exif_tiff();
         let packet = crate::hostile::seed_xmp_packet();
-        let vp8 = webp_chunk(b"VP8 ", &[0x10, 2, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0]);
+        let vp8 = webp_chunk(b"VP8 ", &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0]);
         // No VP8X at all: EXIF/XMP chunks in a simple WebP
         // are not extended-format metadata.
         let mut chunks = vp8.clone();

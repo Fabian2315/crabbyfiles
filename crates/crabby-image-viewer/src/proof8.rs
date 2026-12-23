@@ -243,7 +243,10 @@ mod tests {
         let mut vp8x = vec![0x04, 0, 0, 0];
         vp8x.extend_from_slice(&[0; 6]);
         let mut chunks = webp_chunk(b"VP8X", &vp8x);
-        chunks.extend(webp_chunk(b"VP8 ", &[0u8; 10]));
+        chunks.extend(webp_chunk(
+            b"VP8 ",
+            &[0x30, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, 0],
+        ));
         chunks.extend(webp_chunk(b"XMP ", packet.as_bytes()));
         let data = webp(chunks);
         assert_eq!(

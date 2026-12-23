@@ -223,6 +223,15 @@ pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
 pub struct Gallery {
     pub paths: Vec<PathBuf>,
     pub index: usize,
+    /// Length of `paths` when it was last proven
+    /// effective (distinct/capped) by `new`/`normalize`.
+    /// Navigation trusted nothing and rebuilt the
+    /// deduped gallery every step: one slideshow cycle
+    /// over a capped gallery was quadratic. A direct
+    /// same-length replacement of the public `paths`
+    /// vec is not revalidated until its length changes
+    /// or a new gallery is constructed.
+    pub(crate) normalized_len: Option<usize>,
 }
 
 impl Gallery {
@@ -249,7 +258,11 @@ impl Gallery {
             })
             .collect();
         if paths.is_empty() {
-            return Self { paths, index: 0 };
+            return Self {
+                normalized_len: Some(paths.len()),
+                paths,
+                index: 0,
+            };
         }
         let index = selected
             .and_then(|sel| {
@@ -269,13 +282,18 @@ impl Gallery {
                 paths.truncate(MAX_GALLERY - 1);
                 paths.push(selected);
                 return Self {
+                    normalized_len: Some(paths.len()),
                     paths,
                     index: MAX_GALLERY - 1,
                 };
             }
             paths.truncate(MAX_GALLERY);
         }
-        Self { paths, index }
+        Self {
+            normalized_len: Some(paths.len()),
+            paths,
+            index,
+        }
     }
     /// Distinct non-empty photos, in order. `paths` is a
     /// public field: a forged vec of empties/duplicates
@@ -372,6 +390,17 @@ impl Gallery {
     /// Rewrite forged state to the effective gallery so
     /// index-based mutation lands on the listed photo.
     pub(crate) fn normalize(&mut self) {
+        // Fast path: paths already proven effective at
+        // this length by new/normalize and index in
+        // range. Rebuilding the deduped list with
+        // normalized_path allocations on every step made
+        // one slideshow cycle over a capped gallery
+        // quadratic.
+        if self.normalized_len == Some(self.paths.len())
+            && (self.paths.is_empty() && self.index == 0 || self.index < self.paths.len())
+        {
+            return;
+        }
         // Single effective pass: current_pos +
         // effective_paths each rebuilt the deduped list,
         // making navigation over a capped gallery
@@ -385,6 +414,7 @@ impl Gallery {
                     .position(|p| crate::library::normalized_path(p) == sel)
             })
             .unwrap_or(0);
+        self.normalized_len = Some(paths.len());
         self.paths = paths;
     }
     pub fn len(&self) -> usize {

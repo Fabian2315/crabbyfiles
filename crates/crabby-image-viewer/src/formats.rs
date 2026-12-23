@@ -772,6 +772,31 @@ fn decode_ico_entry(
                 }
             }
         }
+        // Entry tiling is exact, but bytes past the PNG
+        // IEND inside the entry are unaccounted payload
+        // the render decoder accepts silently.
+        {
+            let mut pos = 8usize;
+            let mut exact = false;
+            while pos + 8 <= entry.len() {
+                let len = u32::from_be_bytes(entry[pos..pos + 4].try_into().unwrap()) as usize;
+                let kind = &entry[pos + 4..pos + 8];
+                let Some(end) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+                    break;
+                };
+                if end > entry.len() {
+                    break;
+                }
+                if kind == b"IEND" {
+                    exact = len == 0 && end == entry.len();
+                    break;
+                }
+                pos = end;
+            }
+            if !exact {
+                return Err("ICO: PNG entry does not end exactly at IEND".into());
+            }
+        }
         let img = render::decode_image(entry).map_err(|e| format!("ICO PNG entry: {e}"))?;
         // The directory entry is the size contract; a PNG
         // claiming different dimensions is a corrupt icon,
@@ -818,6 +843,42 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
         return Err(format!(
             "ICO: unsupported planes {planes} / compression {compression}"
         ));
+    }
+    if (d.len() as u32) < header_size {
+        return Err("ICO: truncated extended DIB header".into());
+    }
+    // Extended-header fields past byte 40, mirroring
+    // BMP audit: negative ppm, bitfield masks under
+    // BI_RGB, unknown CSType, negative gamma, bad V5
+    // intent/reserved/profile were unchecked payload.
+    let le32 = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+    if (le32(24) as i32) < 0 || (le32(28) as i32) < 0 {
+        return Err("ICO: negative pixels-per-metre in DIB".into());
+    }
+    let mask_fields: &[usize] = match header_size {
+        52 => &[40, 44, 48],
+        56 | 108 | 124 => &[40, 44, 48, 52],
+        _ => &[],
+    };
+    if mask_fields.iter().any(|&at| le32(at) != 0) {
+        return Err("ICO: bitfield masks present under BI_RGB".into());
+    }
+    if matches!(header_size, 108 | 124) {
+        let cstype = &d[56..60];
+        if !matches!(cstype, b"sRGB" | b"Win " | [0, 0, 0, 0]) {
+            return Err("ICO: DIB CSType is not sRGB/Win/zero (no room for a profile)".into());
+        }
+        if [96usize, 100, 104].iter().any(|&at| (le32(at) as i32) < 0) {
+            return Err("ICO: negative gamma in DIB".into());
+        }
+    }
+    if header_size == 124 {
+        if !matches!(le32(108), 0 | 1 | 2 | 4 | 8) {
+            return Err("ICO: DIB intent is not an LCS_GM value".into());
+        }
+        if le32(112) != 0 || le32(116) != 0 || le32(120) != 0 {
+            return Err("ICO: DIB profile/reserved fields are not zero".into());
+        }
     }
     if width <= 0 || height2 <= 0 || height2 % 2 != 0 {
         return Err("ICO: bad DIB dimensions".into());
@@ -2014,6 +2075,15 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
         // planar RGB / grayscale files: payload there
         // is not a PCX the writer produced.
         return Err("PCX: unused header palette is not zero".into());
+    }
+    if let Some(trailer) = trailer_palette {
+        // With a trailer palette the header palette is
+        // redundant: zero, or an exact mirror of the
+        // first 16 trailer entries. Anything else is
+        // payload readers disagree about.
+        if header_palette.iter().any(|&b| b != 0) && header_palette != &trailer[..48] {
+            return Err("PCX: header palette disagrees with the trailer palette".into());
+        }
     }
     if grayscale && trailer_palette.is_some() {
         return Err("PCX: grayscale file carries a colour trailer palette".into());

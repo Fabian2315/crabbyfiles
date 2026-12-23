@@ -522,6 +522,9 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
                         invalid = true;
                         break;
                     }
+                    if sub_len % 2 == 1 && sub[8 + sub_len] != 0 {
+                        invalid = true; // nonzero pad byte
+                    }
                     match &sub[0..4] {
                         b"VP8 " | b"VP8L" => {
                             images += 1;

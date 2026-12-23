@@ -1137,10 +1137,11 @@ mod tests {
         };
         let ifd_end = 8 + tiff_ifd(&[(513, 4, 1, 0), (514, 4, 1, 0)], 0).len();
         let jpeg_thumb = [0xFF, 0xD8, 0xFF, 0xD9];
+        // Proof22: thumbnail is sub-audited as JPEG;
+        // SOI+EOI with no frame/scan is not clean.
         assert!(
-            !crate::hostile::audit_exif_tiff(&build(ifd_end as u32, 4, &jpeg_thumb)).has_errors(),
-            "thumbnail guard: {:?}",
-            crate::hostile::audit_exif_tiff(&build(ifd_end as u32, 4, &jpeg_thumb)).codes()
+            crate::hostile::audit_exif_tiff(&build(ifd_end as u32, 4, &jpeg_thumb)).has_errors(),
+            "empty JPEG thumbnail clean"
         );
         for (what, data) in [
             ("past EOF", build(ifd_end as u32, 100, &jpeg_thumb)),

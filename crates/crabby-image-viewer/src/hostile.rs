@@ -581,17 +581,96 @@ pub fn audit_svg(data: &[u8]) -> AuditReport {
         return report;
     }
     let text = String::from_utf8_lossy(data).to_ascii_lowercase();
-    for (needle, code, what) in [
-        ("<script", "svg-script", "script element"),
-        (
-            "<foreignobject",
-            "svg-foreign-object",
-            "foreignObject element",
-        ),
-        ("<!entity", "svg-entity", "ENTITY declaration"),
-    ] {
-        if text.contains(needle) {
-            report.error(code, format!("active content: {what}"));
+    if text.contains("<!entity") {
+        report.error("svg-entity", "active content: ENTITY declaration");
+    }
+    // Element local names: a namespace prefix
+    // (<s:script>) is the same active element the
+    // needle search for "<script" missed. SMIL
+    // animate/set retargeting href to a non-local
+    // value is a reference like any href.
+    {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b':' | b'-' | b'_'))
+            {
+                j += 1;
+            }
+            let name = &text[name_start..j];
+            let local = name.rsplit(':').next().unwrap_or(name);
+            match local {
+                "script" => report.error("svg-script", "active content: script element"),
+                "foreignobject" => report.error(
+                    "svg-foreign-object",
+                    "active content: foreignObject element",
+                ),
+                "animate" | "set" => {
+                    let tag_end = text[j..].find('>').map(|k| j + k).unwrap_or(text.len());
+                    let tag = &text[j..tag_end];
+                    if tag.contains("attributename") && tag.contains("href") {
+                        for attr in ["values", "to", "from", "by"] {
+                            if let Some(at) = tag.find(attr) {
+                                let after = tag[at + attr.len()..].trim_start();
+                                if let Some(after) = after.strip_prefix('=') {
+                                    let value =
+                                        after.trim_start().trim_start_matches(['"', '\'']).trim();
+                                    if !value.is_empty()
+                                        && !value.starts_with('#')
+                                        && !value.starts_with("data:image/")
+                                    {
+                                        report.error(
+                                            "svg-external-reference",
+                                            "SMIL href animation is not a local fragment",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i = j.max(i + 1);
+        }
+    }
+    if text.contains("@import") {
+        report.error(
+            "svg-external-reference",
+            "@import is an external stylesheet reference",
+        );
+    }
+    // Canvas pixel claim, like every raster audit: the
+    // root width/height are the declared geometry.
+    if let Some(at) = text.find("<svg") {
+        let tag_end = text[at..].find('>').map(|k| at + k).unwrap_or(text.len());
+        let tag = &text[at..tag_end];
+        let dim = |attr: &str| -> Option<u64> {
+            let pos = tag.find(attr)?;
+            let after = tag[pos + attr.len()..].trim_start().strip_prefix('=')?;
+            let value = after.trim_start().trim_start_matches(['"', '\'']);
+            let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        };
+        if let (Some(w), Some(h)) = (dim("width"), dim("height")) {
+            if w.checked_mul(h).is_none_or(|n| n > AUDIT_MAX_PIXELS) {
+                report.error(
+                    "pixel-claim-over-cap",
+                    format!(
+                        "SVG canvas claims {w}x{h}, over the {AUDIT_MAX_PIXELS}-pixel audit cap"
+                    ),
+                );
+            }
         }
     }
     if text.contains("<!doctype") && (text.contains("system") || text.contains("public")) {
@@ -624,34 +703,43 @@ pub fn audit_svg(data: &[u8]) -> AuditReport {
         }
         i += 1;
     }
-    // href values must be local fragments or data:image.
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("href") {
-        let after = &rest[at + 4..];
-        let after = after.trim_start();
-        if let Some(after) = after.strip_prefix('=') {
+    // href/src values must be local fragments or
+    // raster data:image (a nested data:image/svg+xml
+    // is active content, not a picture).
+    for attr in ["href", "src"] {
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(attr) {
+            let after = &rest[at + attr.len()..];
             let after = after.trim_start();
-            let value = after
-                .strip_prefix('"')
-                .and_then(|v| v.split('"').next())
-                .or_else(|| after.strip_prefix('\'').and_then(|v| v.split('\'').next()))
-                .unwrap_or("");
-            let value = value.trim();
-            if !value.is_empty() && !value.starts_with('#') && !value.starts_with("data:image/") {
-                report.error(
-                    "svg-external-reference",
-                    "href is not a local fragment or data:image",
-                );
-                break;
+            if let Some(after) = after.strip_prefix('=') {
+                let after = after.trim_start();
+                let value = after
+                    .strip_prefix('"')
+                    .and_then(|v| v.split('"').next())
+                    .or_else(|| after.strip_prefix('\'').and_then(|v| v.split('\'').next()))
+                    .unwrap_or("");
+                let value = value.trim();
+                if !value.is_empty()
+                    && !value.starts_with('#')
+                    && (!value.starts_with("data:image/") || value.starts_with("data:image/svg"))
+                {
+                    report.error(
+                        "svg-external-reference",
+                        "href/src is not a local fragment or raster data:image",
+                    );
+                    break;
+                }
             }
+            rest = &rest[at + attr.len()..];
         }
-        rest = &rest[at + 4..];
     }
     // CSS url(...) references likewise.
     let mut rest = text.as_str();
     while let Some(at) = rest.find("url(") {
         let value = rest[at + 4..].trim_start().trim_start_matches(['"', '\'']);
-        if !value.starts_with('#') && !value.starts_with("data:image/") {
+        if !value.starts_with('#')
+            && (!value.starts_with("data:image/") || value.starts_with("data:image/svg"))
+        {
             report.error("svg-external-reference", "url() is not a local fragment");
             break;
         }
@@ -905,10 +993,29 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                             ),
                         );
                     }
-                    if !matches!(body[0], 8 | 9 | 12) {
+                    // Per-process precision: baseline is
+                    // 8-bit only, extended/progressive
+                    // 8/12, lossless 2..=16; differential
+                    // processes need a hierarchical DHP
+                    // frame this stream does not carry.
+                    let precision_ok = match marker {
+                        0xC0 => body[0] == 8,
+                        0xC1 | 0xC2 | 0xC9 | 0xCA => matches!(body[0], 8 | 12),
+                        0xC3 | 0xCB => (2..=16).contains(&body[0]),
+                        _ => matches!(body[0], 8 | 12),
+                    };
+                    if !precision_ok {
                         report.error(
                             "jpeg-bad-sof-precision",
-                            format!("SOF sample precision {}", body[0]),
+                            format!("SOF{marker:02X} sample precision {}", body[0]),
+                        );
+                    }
+                    if matches!(marker, 0xC5..=0xC7 | 0xCD..=0xCF) {
+                        report.error(
+                            "jpeg-differential-without-dhp",
+                            format!(
+                                "differential SOF{marker:02X} without a hierarchical DHP process"
+                            ),
                         );
                     }
                     // Component ids unique, sampling factors
@@ -1195,6 +1302,24 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                                             report.error(
                                                 "jpeg-dht-dc-symbol-range",
                                                 format!("DC Huffman table {id} symbol past 11"),
+                                            );
+                                        }
+                                    }
+                                }
+                                // AC symbols are run/size:
+                                // size (low nibble) is
+                                // 0..=10, and size 0 only
+                                // for EOB (0x00) / ZRL
+                                // (0xF0).
+                                if class == 1 && !lossless {
+                                    if let Some(table) = dht_tables.get(&key) {
+                                        if table[17..].iter().any(|&sym| {
+                                            sym & 0x0F > 10
+                                                || (sym & 0x0F == 0 && !matches!(sym, 0x00 | 0xF0))
+                                        }) {
+                                            report.error(
+                                                "jpeg-dht-ac-symbol-range",
+                                                format!("AC Huffman table {id} symbol size out of range"),
                                             );
                                         }
                                     }
@@ -1487,7 +1612,7 @@ pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
                 }
             }
             0xFE => report.info("jpeg-comment-present", "COM segment present"),
-            0x02..=0xBF | 0xDF | 0xF0..=0xFD => {
+            0x02..=0xBF | 0xC8 | 0xDE | 0xDF | 0xF0..=0xFD => {
                 report.error(
                     "jpeg-reserved-marker",
                     format!("reserved marker FF{marker:02X} is not image data"),
@@ -1969,6 +2094,11 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     let mut bkgd_before_plte = false;
     let mut interlace = 0u8;
     let mut idat_ranges: Vec<(usize, usize)> = Vec::new();
+    // APNG fdAT frames: (frame w, h, payload ranges).
+    // Audit inflated IDAT exactly but never fdAT, so a
+    // corrupt later frame audited clean.
+    let mut fdat_frames: Vec<(u32, u32, Vec<(usize, usize)>)> = Vec::new();
+    let mut current_frame: Option<(u32, u32)> = None;
     while pos + 8 <= data.len() {
         let Some(len) = be_u32(data, pos) else { break };
         let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
@@ -2472,6 +2602,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                             }
                         }
                     }
+                    current_frame = Some((w, h));
                     if body[24] > 2 || body[25] > 1 {
                         report.error(
                             "png-apng-bad-ops",
@@ -2501,6 +2632,17 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 seen_fdat = true;
                 if len > 4 {
                     frame_has_data = true;
+                    if let Some((fw, fh)) = current_frame {
+                        let range = (pos + 12, pos + 8 + len);
+                        match fdat_frames.last_mut() {
+                            Some((lw, lh, ranges))
+                                if *lw == fw && *lh == fh && &prev_kind == b"fdAT" =>
+                            {
+                                ranges.push(range);
+                            }
+                            _ => fdat_frames.push((fw, fh, vec![range])),
+                        }
+                    }
                 }
                 if len < 4 {
                     report.error("png-bad-fdat", "fdAT too short for its sequence number");
@@ -2717,6 +2859,55 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
             }
         }
     }
+    // fdAT streams inflate exactly to their fcTL frame
+    // geometry, under the same aggregate pixel budget
+    // as the IDAT audit.
+    {
+        const MAX_AUDIT_PIXELS: u64 = 16_777_216;
+        let mut budget: u64 = 0;
+        for (fw, fh, ranges) in &fdat_frames {
+            budget = budget.saturating_add(*fw as u64 * *fh as u64);
+            if budget > MAX_AUDIT_PIXELS {
+                report.error(
+                    "png-audit-pixel-budget",
+                    "APNG frames exceed the audit pixel budget (incomplete audit)",
+                );
+                break;
+            }
+            let Some(expected) =
+                crate::metadata::png_raw_size(*fw, *fh, bit_depth, color_type, interlace)
+            else {
+                continue;
+            };
+            let mut stream = Vec::new();
+            for &(start, end) in ranges {
+                stream.extend_from_slice(&data[start..end]);
+            }
+            match crate::metadata::inflate_zlib_exact(&stream, expected + 1) {
+                Some(raw) if raw.len() == expected => {
+                    let mut off = 0usize;
+                    'frows: for (row_len, repeat) in
+                        crate::metadata::png_row_lens(*fw, *fh, bit_depth, color_type, interlace)
+                    {
+                        for _ in 0..repeat {
+                            if raw.get(off).is_none_or(|&f| f > 4) {
+                                report.error(
+                                    "png-bad-filter-byte",
+                                    "fdAT row filter byte is not 0..=4",
+                                );
+                                break 'frows;
+                            }
+                            off += row_len;
+                        }
+                    }
+                }
+                _ => report.error(
+                    "png-fdat-not-exact",
+                    "fdAT stream does not inflate to exactly the fcTL frame raw size",
+                ),
+            }
+        }
+    }
     (chunks, report)
 }
 
@@ -2911,6 +3102,11 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                     ),
                 ),
                 Some((w, h)) => {
+                    // Simple (no VP8X) images get the
+                    // same pixel-claim cap as the canvas.
+                    if vp8x_canvas.is_none() {
+                        check_pixel_claim(&mut report, "WebP image", w, h);
+                    }
                     if let Some((canvas_w, canvas_h)) = vp8x_canvas {
                         if (w, h) != (canvas_w, canvas_h) {
                             report.error(
@@ -3035,6 +3231,12 @@ pub fn audit_webp(data: &[u8]) -> AuditReport {
                             "ANMF sub-chunk past the frame end",
                         );
                         break;
+                    }
+                    if sub_len % 2 == 1 && sub[8 + sub_len] != 0 {
+                        report.error(
+                            "webp-nonzero-padding",
+                            "ANMF sub-chunk pad byte is not zero",
+                        );
                     }
                     match &sub_kind {
                         b"VP8 " | b"VP8L" => {
@@ -3918,6 +4120,21 @@ pub fn audit_bmp(data: &[u8]) -> AuditReport {
                 "bV5CSType promises an ICC profile but bV5ProfileSize is zero",
             );
         }
+        // MBED profile content must be exactly its
+        // declared ICC profile, as in PNG iCCP / WebP
+        // ICCP / JPEG APP2: gap accounting alone let
+        // garbage ride under an ICC label the colour
+        // reader rejects. (LINK is a filename form.)
+        if cstype == b"MBED" && profile_len > 0 {
+            let profile_at = 14 + le_u32(data, 14 + 112).unwrap_or(0) as usize;
+            let profile = data.get(profile_at..profile_at + profile_len as usize);
+            if !profile.is_some_and(crate::metadata::profile_exact) {
+                report.error(
+                    "bmp-mbed-profile-not-exact",
+                    "MBED profile range is not exactly its declared ICC profile",
+                );
+            }
+        }
         if matches!(cstype, b"sRGB" | b"Win ") && profile_len != 0 {
             report.error(
                 "bmp-v5-profile-unexpected",
@@ -4628,6 +4845,15 @@ impl TiffAudit<'_> {
                     );
                 } else if let (Ok(start), Ok(len)) = (usize::try_from(off), usize::try_from(len)) {
                     segment_extents.push((start, start.saturating_add(len)));
+                    // Framing (SOI/EOI) is not structure:
+                    // the thumbnail gets the JPEG
+                    // sub-audit EXIF/XMP/ICC carriers get.
+                    if audit_jpeg(&self.data[start..start + len]).has_errors() {
+                        report.error(
+                            "tiff-thumbnail-subaudit",
+                            "JPEG thumbnail is not a well-formed JPEG stream",
+                        );
+                    }
                 }
             }
             (None, None) => {}

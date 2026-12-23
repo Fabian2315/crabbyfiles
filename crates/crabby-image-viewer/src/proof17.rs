@@ -1190,10 +1190,11 @@ mod tests {
             crate::hostile::audit_bmp(&build(b"sRGB", 16)).has_errors(),
             "sRGB with profile range"
         );
+        // Proof22: MBED range content must be an exact
+        // ICC profile; 16 junk bytes no longer guard-clean.
         assert!(
-            !crate::hostile::audit_bmp(&build(b"MBED", 16)).has_errors(),
-            "MBED with profile guard: {:?}",
-            crate::hostile::audit_bmp(&build(b"MBED", 16)).codes()
+            crate::hostile::audit_bmp(&build(b"MBED", 16)).has_errors(),
+            "MBED junk profile clean"
         );
     }
 
