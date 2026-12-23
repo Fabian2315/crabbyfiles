@@ -86,6 +86,10 @@ pub struct ListingHealth {
     /// allowance, so the aggregate expansion ratio cannot
     /// be judged from the listing: not clean, never guessed.
     pub aggregate_ratio_unknown: bool,
+    /// A problem list hit its retained cap: the lists are
+    /// bounded examples, the verdict is unchanged, and the
+    /// truncation is stated rather than silent.
+    pub lists_truncated: bool,
 }
 
 impl ListingHealth {
@@ -270,6 +274,7 @@ impl ListingHealth {
             && self.dirs_with_data.is_empty()
             && !self.aggregate_over_budget
             && !self.aggregate_ratio_unknown
+            && !self.lists_truncated
     }
 
     /// One-line health verdict for the sidebar/status bar.
@@ -297,6 +302,7 @@ impl ListingHealth {
             && self.dirs_with_data.is_empty()
             && !self.aggregate_over_budget
             && !self.aggregate_ratio_unknown
+            && !self.lists_truncated
         {
             return "Empty listing".into();
         }
@@ -367,6 +373,9 @@ impl ListingHealth {
         }
         if self.aggregate_ratio_unknown {
             parts.push("packed size unknown (aggregate ratio unjudged)".to_string());
+        }
+        if self.lists_truncated {
+            parts.push("problem lists truncated".to_string());
         }
         if parts.is_empty() {
             // Not clean, but no named cause: the counts
@@ -1444,6 +1453,17 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
     EXTS.iter().any(|e| lower.ends_with(e))
 }
 
+/// Retained cap for each health problem list.
+pub(crate) const MAX_HEALTH_LIST: usize = 128;
+
+fn push_health(list: &mut Vec<String>, truncated: &mut bool, name: String) {
+    if list.len() < MAX_HEALTH_LIST {
+        list.push(name);
+    } else {
+        *truncated = true;
+    }
+}
+
 pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     let mut h = ListingHealth::default();
     let mut exact: std::collections::HashMap<&str, (usize, bool)> =
@@ -1496,22 +1516,38 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
                     .next()
                     .is_some_and(|last| last == "."));
         if folder_shaped_file {
-            h.unsafe_names.push(e.name.clone());
+            push_health(&mut h.unsafe_names, &mut h.lists_truncated, e.name.clone());
         } else if !root_dir && (canonical_empty || unsafe_name) {
-            h.unsafe_names.push(e.name.clone());
+            push_health(&mut h.unsafe_names, &mut h.lists_truncated, e.name.clone());
         } else if !root_dir && windows_hostile {
-            h.windows_hostile.push(e.name.clone());
+            push_health(
+                &mut h.windows_hostile,
+                &mut h.lists_truncated,
+                e.name.clone(),
+            );
         }
-        if !e.is_dir && nested {
-            h.nested_archives.push(e.name.clone());
+        // Declared totals/largest/savings describe regular
+        // files only, as the listing summary judges: link
+        // and special declared sizes are not file bytes.
+        let regular_file = !e.is_dir && !e.is_refused_kind();
+        if regular_file && nested {
+            push_health(
+                &mut h.nested_archives,
+                &mut h.lists_truncated,
+                e.name.clone(),
+            );
         }
-        if !e.is_dir && ratio_budget_refuses(e.size, e.packed_size) {
-            h.extreme_ratio.push(e.name.clone());
+        if regular_file && ratio_budget_refuses(e.size, e.packed_size) {
+            push_health(&mut h.extreme_ratio, &mut h.lists_truncated, e.name.clone());
         }
         if e.is_link || e.link_kind.is_some() || e.link_target.is_some() {
             h.links += 1;
             if e.link_escape().is_some_and(LinkEscape::escapes) {
-                h.escaping_links.push(e.name.clone());
+                push_health(
+                    &mut h.escaping_links,
+                    &mut h.lists_truncated,
+                    e.name.clone(),
+                );
             }
         }
         if e.special.is_some() {
@@ -1529,13 +1565,20 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         if e.is_dir {
             h.directories += 1;
             if e.dir_carries_payload() {
-                h.dirs_with_data.push(e.name.clone());
+                push_health(
+                    &mut h.dirs_with_data,
+                    &mut h.lists_truncated,
+                    e.name.clone(),
+                );
             }
+            continue;
+        }
+        if e.is_refused_kind() {
             continue;
         }
         h.files += 1;
         h.total_unpacked = h.total_unpacked.saturating_add(e.size);
-        if e.size == 0 && !e.is_link && e.link_kind.is_none() && e.link_target.is_none() {
+        if e.size == 0 {
             h.empty_files += 1;
         }
         match e.packed_size {
@@ -1573,6 +1616,10 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         .map(|(name, _)| name.to_string())
         .collect();
     h.duplicate_names.sort();
+    if h.duplicate_names.len() > MAX_HEALTH_LIST {
+        h.duplicate_names.truncate(MAX_HEALTH_LIST);
+        h.lists_truncated = true;
+    }
     h.case_collisions = folded
         .into_values()
         .filter(|g| g.len() > 1)
@@ -1587,13 +1634,23 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
                 && g.iter().all(|name| dir_only_keys.contains(name.as_str())))
         })
         .collect();
+    for group in &mut h.case_collisions {
+        if group.len() > MAX_HEALTH_LIST {
+            group.truncate(MAX_HEALTH_LIST);
+            h.lists_truncated = true;
+        }
+    }
+    if h.case_collisions.len() > MAX_HEALTH_LIST {
+        h.case_collisions.truncate(MAX_HEALTH_LIST);
+        h.lists_truncated = true;
+    }
     // File-is-parent on the destination fold, so `Docs` file
     // + `docs/a.txt` (one destination tree on Windows/macOS)
     // is named here exactly as extraction refuses it.
     {
         let file_folds: HashSet<String> = entries
             .iter()
-            .filter(|e| !e.is_dir)
+            .filter(|e| !e.is_dir && !e.is_refused_kind())
             .map(|e| e.name.as_str())
             .collect::<HashSet<_>>()
             .into_iter()
@@ -1612,7 +1669,11 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
             let mut ancestor = fold.as_str();
             while let Some((parent, _)) = ancestor.rsplit_once('/') {
                 if file_folds.contains(parent) && reported.insert(parent.to_string()) {
-                    h.file_is_parent.push(parent.to_string());
+                    push_health(
+                        &mut h.file_is_parent,
+                        &mut h.lists_truncated,
+                        parent.to_string(),
+                    );
                 }
                 ancestor = parent;
             }
@@ -1915,8 +1976,10 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         };
     }
     let mut total_name_bytes: u64 = 0;
-    let mut exact: BTreeMap<String, usize> = BTreeMap::new();
+    let mut exact: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
+    let mut reported_collisions: HashSet<String> = HashSet::new();
+    let mut reported_duplicates: HashSet<String> = HashSet::new();
     let mut file_names: Vec<String> = Vec::new();
     let mut item_folds: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
@@ -1944,9 +2007,13 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         } else if !root_dir && windows_hostile_name(&key) {
             push_problem!(CreateProblem::WindowsHostile(item.archive_name.clone()));
         }
-        let count = exact.entry(key.clone()).or_default();
-        *count += 1;
-        if *count == 2 {
+        // Duplicate payload-free directory items dedupe
+        // like every other surface; a duplicate involving
+        // a file (or a data-carrying folder) still refuses.
+        let slot = exact.entry(key.clone()).or_insert((0, true));
+        slot.0 += 1;
+        slot.1 = slot.1 && item.is_dir && item.data.is_empty();
+        if slot.0 >= 2 && !slot.1 && reported_duplicates.insert(key.clone()) {
             push_problem!(CreateProblem::DuplicateName(key.clone()));
         }
         // One fold per item, reused for the collision map,
@@ -1955,7 +2022,11 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         let fold = destination_fold(&item.archive_name);
         match folded.get(&fold) {
             Some(prev) if *prev != key => {
-                push_problem!(CreateProblem::CaseCollision(prev.clone(), key.clone()));
+                // One problem per colliding destination,
+                // however many case variants follow.
+                if reported_collisions.insert(fold.clone()) {
+                    push_problem!(CreateProblem::CaseCollision(prev.clone(), key.clone()));
+                }
             }
             _ => {
                 folded.insert(fold.clone(), key.clone());
@@ -2077,7 +2148,10 @@ mod tests {
         assert_eq!(h.duplicate_names, vec!["Docs/Readme.txt"]);
         assert_eq!(h.case_collisions.len(), 1);
         assert_eq!(h.unsafe_names.len(), 2);
-        assert_eq!(h.packed_unknown, 2, "abs + link: unknown, not estimated");
+        assert_eq!(
+            h.packed_unknown, 1,
+            "regular abs only: link packed bytes are not payload"
+        );
         assert_eq!(h.empty_files, 1);
         assert_eq!(h.links, 1);
         assert!(h.summary().contains("unsafe"));
@@ -2316,6 +2390,9 @@ mod chunk4_tests {
             .collect();
         let h = analyze_listing(&entries);
         assert_eq!(h.case_collisions.len(), 1);
-        assert_eq!(h.case_collisions[0].len(), 2048);
+        // Retained examples are capped; truncation is named,
+        // never a silently shortened collision group.
+        assert_eq!(h.case_collisions[0].len(), 128);
+        assert!(h.lists_truncated);
     }
 }

@@ -423,6 +423,7 @@ fn proof16_probe_zip_forged_disk_strong_aes() {
         strong_encryption: false,
         strong_encryption_unknown: false,
         directory_disagreement: false,
+        security_extras: false,
     };
     for zip in [
         ZipProbe {
@@ -996,6 +997,7 @@ fn proof16_health_largest_sum_encryption_sum() {
         dirs_with_data: Vec::new(),
         aggregate_over_budget: false,
         aggregate_ratio_unknown: false,
+        lists_truncated: false,
     };
     assert!(!h.is_clean(), "largest sum half the total (one file) clean");
     h.largest = vec![("a.txt".into(), 100)];

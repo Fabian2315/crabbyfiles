@@ -328,6 +328,10 @@ pub struct DeclaredTotals {
     /// Directory entries declaring data bytes (dropped by
     /// every extraction/conversion surface).
     pub dirs_with_data: usize,
+    /// Link/special entries: counted here, never as files
+    /// or file bytes (declared totals describe regular
+    /// files, as the listing summary judges).
+    pub refused: usize,
 }
 
 pub fn declared_totals(entries: &[EntryView]) -> DeclaredTotals {
@@ -343,6 +347,10 @@ pub fn declared_totals(entries: &[EntryView]) -> DeclaredTotals {
             if e.dir_carries_payload() {
                 t.dirs_with_data += 1;
             }
+            continue;
+        }
+        if e.is_refused_kind() {
+            t.refused += 1;
             continue;
         }
         t.files += 1;
@@ -392,7 +400,17 @@ impl DestinationAudit {
                 .totals
                 .files
                 .checked_add(self.totals.directories)
+                .and_then(|n| n.checked_add(self.totals.refused))
                 .is_some_and(|n| n == self.totals.entries)
+            && self.totals.refused == 0
+            && self.totals.largest.is_none_or(|largest| {
+                self.totals.total_unpacked.is_some_and(|total| {
+                    (total == 0) == (largest == 0)
+                        && (self.totals.files != 1 || largest == total)
+                })
+            })
+            && (self.totals.packed_unknown < self.totals.files
+                || self.totals.total_packed_known == Some(0))
             && self.totals.total_unpacked.is_some()
             && self.totals.total_packed_known.is_some()
             && self.totals.entries <= MAX_AUDIT_ENTRIES
@@ -445,6 +463,11 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
         .map(|(name, _)| name.to_string())
         .collect();
     duplicate_names.sort();
+    let mut lists_truncated = false;
+    if duplicate_names.len() > crate::analysis::MAX_HEALTH_LIST {
+        duplicate_names.truncate(crate::analysis::MAX_HEALTH_LIST);
+        lists_truncated = true;
+    }
     for name in &duplicate_names {
         f.refusal(
             "dest.duplicate",
@@ -468,6 +491,17 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
                     }))
             })
             .collect();
+    let mut collisions = collisions;
+    for group in &mut collisions {
+        if group.names.len() > crate::analysis::MAX_HEALTH_LIST {
+            group.names.truncate(crate::analysis::MAX_HEALTH_LIST);
+            lists_truncated = true;
+        }
+    }
+    if collisions.len() > crate::analysis::MAX_HEALTH_LIST {
+        collisions.truncate(crate::analysis::MAX_HEALTH_LIST);
+        lists_truncated = true;
+    }
     for group in &collisions {
         f.refusal(
             "dest.windows-collision",
@@ -482,7 +516,7 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
     // is caught too.
     let file_folds: HashSet<String> = entries
         .iter()
-        .filter(|e| !e.is_dir)
+        .filter(|e| !e.is_dir && !e.is_refused_kind())
         .map(|e| e.name.as_str())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -503,11 +537,15 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
         let mut ancestor = fold.as_str();
         while let Some((parent, _)) = ancestor.rsplit_once('/') {
             if file_folds.contains(parent) && reported.insert(parent.to_string()) {
-                file_is_parent.push(parent.to_string());
-                f.refusal(
-                    "dest.file-is-parent",
-                    format!("{parent:?} is both a file and a parent directory"),
-                );
+                if file_is_parent.len() < crate::analysis::MAX_HEALTH_LIST {
+                    file_is_parent.push(parent.to_string());
+                    f.refusal(
+                        "dest.file-is-parent",
+                        format!("{parent:?} is both a file and a parent directory"),
+                    );
+                } else {
+                    lists_truncated = true;
+                }
             }
             ancestor = parent;
         }
@@ -669,7 +707,7 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
     }
     DestinationAudit {
         findings: f.list,
-        findings_truncated: f.truncated,
+        findings_truncated: f.truncated || lists_truncated,
         duplicate_names,
         collisions,
         file_is_parent,
@@ -895,9 +933,9 @@ fn judge_extra_singletons(
     where_: &str,
     f: &mut Findings,
 ) {
-    const SINGLETONS: [u16; 12] = [
+    const SINGLETONS: [u16; 19] = [
         0x5455, 0x000a, 0x7075, 0x6375, 0x7875, 0x7855, 0x756e, 0x000d, 0x5855, 0x2605, 0x554e,
-        0x0017,
+        0x0017, 0x0014, 0x0015, 0x0016, 0x0019, 0x0021, 0x0022, 0x0023,
     ];
     // Set membership, not a linear scan per tag, and a
     // capped display name: formatting a 60 KB name into
@@ -2378,7 +2416,8 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                         }
                         for tag in [
                             0x5455u16, 0x000a, 0x7875, 0x7855, 0x756e, 0x000d, 0x6375, 0x7075,
-                            0x5855, 0x2605, 0x554e, 0x0017,
+                            0x5855, 0x2605, 0x554e, 0x0017, 0x0014, 0x0015, 0x0016, 0x0019, 0x0021,
+                            0x0022, 0x0023,
                         ] {
                             let central = bodies(extra, tag);
                             let local_b = bodies(local_extra, tag);
@@ -2407,8 +2446,30 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                             // have spec'd one-sided shapes;
                             // name/comment twins are judged
                             // by their own arms.)
-                            if matches!(tag, 0x000a | 0x7875 | 0x7855 | 0x756e | 0x0017)
-                                && central.is_empty() != local_b.is_empty()
+                            // Name/signature extras are in
+                            // the same class: a Unicode-path,
+                            // alternate-name, or certificate
+                            // claim in one header only splits
+                            // streaming vs directory readers
+                            // on the name or signature.
+                            if matches!(
+                                tag,
+                                0x000a
+                                    | 0x7875
+                                    | 0x7855
+                                    | 0x756e
+                                    | 0x0017
+                                    | 0x7075
+                                    | 0x2605
+                                    | 0x554e
+                                    | 0x0014
+                                    | 0x0015
+                                    | 0x0016
+                                    | 0x0019
+                                    | 0x0021
+                                    | 0x0022
+                                    | 0x0023
+                            ) && central.is_empty() != local_b.is_empty()
                             {
                                 f.warning(
                                     "zip.extra-one-sided",
@@ -5218,12 +5279,14 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             // metadata extractors may apply to the table.
             if matches!(raw_name.as_str(), "/" | "//" | "/SYM64/")
                 && (ar_decimal(&header[28..34]).is_some_and(|v| v != 0)
-                    || ar_decimal(&header[34..40]).is_some_and(|v| v != 0))
+                    || ar_decimal(&header[34..40]).is_some_and(|v| v != 0)
+                    || ar_decimal(&header[16..28]).is_some_and(|v| v != 0)
+                    || ar_decimal(&header[40..48]).is_some_and(|v| v != 0))
             {
                 f.warning(
                     "ar.table-identity",
                     format!(
-                        "GNU table {raw_name:?} carries uid/gid identity fields; index members claim no owner"
+                        "GNU table {raw_name:?} carries uid/gid/mtime/mode identity fields; index members claim no owner, time, or mode"
                     ),
                 );
             }
@@ -5253,6 +5316,12 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             // entries: unreferenced hostile entries are
             // index metadata table-listing readers surface,
             // as the whole symbol-string set is judged.
+            if body.is_empty() {
+                f.warning(
+                    "ar.longname-table-entry",
+                    "long-name table is empty; name offsets into it resolve nowhere".into(),
+                );
+            }
             if !body.is_empty() {
                 if body.last() != Some(&b'\n') {
                     f.refusal(
@@ -5261,6 +5330,12 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                     );
                 }
                 let pieces: Vec<&[u8]> = body.split(|&b| b == b'\n').collect();
+                // Duplicate (exact or fold) entries are
+                // index content like duplicate symbols:
+                // table readers surface both spellings of
+                // one destination.
+                let mut seen_longnames: HashSet<String> = HashSet::new();
+                let mut seen_longname_folds: HashSet<String> = HashSet::new();
                 for (i, entry) in pieces.iter().enumerate() {
                     // Only the empty tail past the final
                     // newline is not an entry.
@@ -5286,6 +5361,17 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
                         continue;
                     }
                     let entry_name = String::from_utf8_lossy(name_bytes).into_owned();
+                    if !seen_longnames.insert(entry_name.clone())
+                        || !seen_longname_folds
+                            .insert(crate::analysis::destination_fold(&entry_name))
+                    {
+                        f.warning(
+                            "ar.longname-table-entry",
+                            format!(
+                                "long-name table carries a duplicate entry {entry_name:?}; readers split on which offset names it"
+                            ),
+                        );
+                    }
                     match classify_entry_name(&entry_name) {
                         NameClass::Unsafe(why) => f.refusal(
                             "ar.longname-table-entry",
@@ -5462,6 +5548,12 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             };
             match read_be(0) {
                 Some(count) => {
+                    if count == 0 {
+                        f.warning(
+                            "ar.symbol-table-empty",
+                            "symbol table declares zero symbols; it indexes nothing".into(),
+                        );
+                    }
                     let offsets_end = width as u64 + count.saturating_mul(width as u64);
                     if offsets_end > body.len() as u64 {
                         f.refusal(
@@ -7633,12 +7725,14 @@ mod tests {
     }
 
     fn ar_member(name: &str, data: &[u8]) -> Vec<u8> {
+        // GNU index/long-name tables claim no mode.
+        let table = matches!(name, "/" | "//" | "/SYM64/");
         let mut out = format!(
             "{name:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
             0,
             0,
             0,
-            0o100644,
+            if table { 0 } else { 0o100644 },
             data.len()
         )
         .into_bytes();

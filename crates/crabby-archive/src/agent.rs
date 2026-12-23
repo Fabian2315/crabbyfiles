@@ -269,10 +269,15 @@ fn verb_refused(doc: &ArchiveDoc, entry: &EntryView) -> bool {
 }
 
 fn sensitive_component(rel: &Path) -> Option<String> {
-    rel.components().find_map(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        sensitive_name(&name).then(|| name.into_owned())
-    })
+    // Fullwidth solidus/reverse-solidus are separator
+    // spellings other toolchains normalize: judge the
+    // components they spell, not the whole string.
+    let text = rel.to_string_lossy();
+    let normalized = text.replace(['\u{ff0f}', '\u{ff3c}'], "/");
+    normalized
+        .split('/')
+        .find(|name| sensitive_name(name))
+        .map(|name| name.to_string())
 }
 
 /// Bounded index list for audit detail: first 16, tail

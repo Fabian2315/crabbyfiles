@@ -404,6 +404,7 @@ fn proof18_destination_audit_forged_totals() {
             extreme_ratio: 0,
             largest,
             dirs_with_data: 0,
+            ..Default::default()
         }
     };
     assert!(

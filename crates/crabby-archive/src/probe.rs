@@ -171,6 +171,10 @@ pub struct ZipProbe {
     /// on which directory description counts, so encryption
     /// state is reported unknown and the audit refuses.
     pub directory_disagreement: bool,
+    /// A certificate/policy extra (0x0014/15/16/19/21/22/23)
+    /// was seen on a walked entry: a signature claim this
+    /// probe does not verify, named rather than plain.
+    pub security_extras: bool,
 }
 
 /// Cap on central-directory entries walked during a probe. Listing
@@ -350,6 +354,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             strong_encryption: false,
             strong_encryption_unknown: true,
             directory_disagreement,
+            security_extras: false,
         });
     }
 
@@ -358,6 +363,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
     let multi_disk = disk_number != 0 || cd_disk != 0 || entries_this_disk != entries_total;
     // Walk the central directory only when it lies inside this file.
     let (mut encrypted, mut aes, mut strong) = (None, None, false);
+    let mut security_extras = false;
     if !multi_disk && !directory_disagreement && entries_total <= MAX_PROBE_CD_ENTRIES {
         if let Ok(mut pos) = usize::try_from(cd_offset) {
             let mut enc = 0usize;
@@ -408,9 +414,10 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 // AES extra behind it, and a WinZip AES
                 // extra (0x9901) must agree with method 99
                 // in both directions.
-                let extra_claims = |extra: &[u8]| -> Option<(bool, bool)> {
+                let extra_claims = |extra: &[u8]| -> Option<(bool, bool, bool)> {
                     let mut strong_extra = false;
                     let mut aes_extra = false;
+                    let mut security_extra = false;
                     let mut at = 0usize;
                     while at < extra.len() {
                         let tag = u16le(extra, at)?;
@@ -418,6 +425,9 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                         let body = extra.get(at + 4..at + 4 + len)?;
                         match tag {
                             0x0017 => strong_extra = true,
+                            0x0014 | 0x0015 | 0x0016 | 0x0019 | 0x0021 | 0x0022 | 0x0023 => {
+                                security_extra = true
+                            }
                             0x9901 => {
                                 if body.len() != 7 || &body[2..4] != b"AE" {
                                     return None;
@@ -428,7 +438,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                         }
                         at += 4 + len;
                     }
-                    Some((strong_extra, aes_extra))
+                    Some((strong_extra, aes_extra, security_extra))
                 };
                 let central_name = data.get(pos + 46..pos + 46 + nl as usize);
                 let central_extra = {
@@ -496,7 +506,8 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 {
                     let extra = central_extra;
                     match extra.and_then(extra_claims) {
-                        Some((strong_extra, aes_extra)) => {
+                        Some((strong_extra, aes_extra, security_extra)) => {
+                            security_extras |= security_extra;
                             if strong_extra && method != 99 {
                                 entry_encrypted = true;
                                 strong = true;
@@ -551,7 +562,8 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                                 let extra_at = local + 30 + lnl as usize;
                                 let extra = data.get(extra_at..extra_at + lel as usize);
                                 match extra.and_then(extra_claims) {
-                                    Some((strong_extra, aes_extra)) => {
+                                    Some((strong_extra, aes_extra, security_extra)) => {
+                                        security_extras |= security_extra;
                                         if strong_extra && method != 99 {
                                             strong = true;
                                             if !entry_encrypted {
@@ -608,6 +620,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         strong_encryption: strong,
         strong_encryption_unknown: encrypted.is_none(),
         directory_disagreement,
+        security_extras,
     })
 }
 
@@ -1800,6 +1813,11 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             probe
                 .warnings
                 .push("strong encryption flag set; decryption is not supported".into());
+        }
+        if z.security_extras {
+            probe.warnings.push(
+                "certificate/policy extra present; the signature claim is not verified here".into(),
+            );
         }
         if z.directory_disagreement {
             probe.warnings.push(
