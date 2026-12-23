@@ -463,7 +463,8 @@ fn proof2_domain_table_never_leaks_non_finite() {
         "legendrep(2.5,0)",
         "hurwitzzeta(1,1)",
         "ellipk(1)",
-        "airyai(100)",
+        // Airy past the old cap is valid (proof22); Bi overflow refuses.
+        "airybi(200)",
     ] {
         match evaluate(expr, AngleMode::Deg) {
             Err(_) => {}
