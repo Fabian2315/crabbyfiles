@@ -183,6 +183,197 @@ fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option
     Some(PathBuf::from(home).join(".config/crabby").join(file))
 }
 
+/// Copy extended attributes from `from` to `to` (the temp
+/// about to be renamed over it). Any failure refuses the
+/// save: silently dropping xattrs/ACLs while reporting
+/// success was the false-ready shape. Linux and macOS
+/// listxattr/getxattr/setxattr via libc symbols directly
+/// (no new dependency); other platforms have no xattr
+/// surface wired and keep the previous behaviour.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn copy_xattrs(from: &Path, to: &Path, what: &str) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    extern "C" {
+        fn listxattr(path: *const u8, list: *mut u8, size: usize) -> isize;
+        fn getxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> isize;
+        fn setxattr(
+            path: *const u8,
+            name: *const u8,
+            value: *const u8,
+            size: usize,
+            flags: i32,
+        ) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    extern "C" {
+        fn listxattr(path: *const u8, list: *mut u8, size: usize, options: i32) -> isize;
+        fn getxattr(
+            path: *const u8,
+            name: *const u8,
+            value: *mut u8,
+            size: usize,
+            position: u32,
+            options: i32,
+        ) -> isize;
+        fn setxattr(
+            path: *const u8,
+            name: *const u8,
+            value: *const u8,
+            size: usize,
+            position: u32,
+            options: i32,
+        ) -> i32;
+    }
+    let cfrom = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let cto = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let list_len = unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            listxattr(cfrom.as_ptr() as *const u8, std::ptr::null_mut(), 0)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            listxattr(cfrom.as_ptr() as *const u8, std::ptr::null_mut(), 0, 0)
+        }
+    };
+    if list_len < 0 {
+        // ENOTSUP and friends: the filesystem has no xattr
+        // surface, so nothing can be lost.
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(95) | Some(45) | Some(93)) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if list_len == 0 {
+        return Ok(());
+    }
+    if list_len > 64 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what}: refusing to replace file with an oversized xattr name list"),
+        ));
+    }
+    let mut names = vec![0u8; list_len as usize];
+    let got = unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            listxattr(cfrom.as_ptr() as *const u8, names.as_mut_ptr(), names.len())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            listxattr(
+                cfrom.as_ptr() as *const u8,
+                names.as_mut_ptr(),
+                names.len(),
+                0,
+            )
+        }
+    };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    names.truncate(got as usize);
+    for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let cname = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xattr name contains NUL"))?;
+        let value_len = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            }
+        };
+        if value_len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if value_len > 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{what}: refusing to replace file with an oversized xattr value"),
+            ));
+        }
+        let mut value = vec![0u8; value_len as usize];
+        let got = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_mut_ptr(),
+                    value.len(),
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                getxattr(
+                    cfrom.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_mut_ptr(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            }
+        };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        value.truncate(got as usize);
+        let rc = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                setxattr(
+                    cto.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_ptr(),
+                    value.len(),
+                    0,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                setxattr(
+                    cto.as_ptr() as *const u8,
+                    cname.as_ptr() as *const u8,
+                    value.as_ptr(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            }
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn copy_xattrs(_from: &Path, _to: &Path, _what: &str) -> io::Result<()> {
+    Ok(())
+}
+
 /// Atomic private write: refuse a symlink at `path` (planted
 /// in an untrusted photo folder), refuse to clobber an
 /// existing file larger than `max_existing` (oversized/corrupt
@@ -275,9 +466,10 @@ pub fn write_atomic_private(
     // and renaming it over a 0644 sidecar silently
     // tightened access for other readers, or dropped a
     // setuid/setgid bit outright. New files stay 0600.
-    // Ownership/xattrs cannot be carried by a rename of
-    // a fresh temp without privileges; see proof17
-    // chief-calls.
+    // Ownership/xattrs do not survive a rename of a fresh
+    // temp: xattrs are copied onto the temp before rename
+    // (failure refuses the save, original intact), and an
+    // owner change refuses outright.
     #[cfg(unix)]
     let existing_mode = std::fs::symlink_metadata(path).ok().and_then(|meta| {
         use std::os::unix::fs::PermissionsExt;
@@ -302,6 +494,27 @@ pub fn write_atomic_private(
                     if let Some(mode) = existing_mode {
                         use std::os::unix::fs::PermissionsExt;
                         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    }
+                    #[cfg(unix)]
+                    if existing_mode.is_some() {
+                        // Owner must not change silently: the
+                        // temp is owned by us, so replacing a
+                        // file owned by someone else (writable
+                        // via group/other) would transfer it.
+                        use std::os::unix::fs::MetadataExt;
+                        let old = std::fs::symlink_metadata(path)?;
+                        let new = file.metadata()?;
+                        if old.uid() != new.uid() || old.gid() != new.gid() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "{what}: refusing to replace file owned by {}:{} (save would change ownership)",
+                                    old.uid(),
+                                    old.gid()
+                                ),
+                            ));
+                        }
+                        copy_xattrs(path, &tmp, what)?;
                     }
                     file.sync_all()?;
                     drop(file);

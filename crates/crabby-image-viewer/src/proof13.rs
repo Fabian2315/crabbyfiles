@@ -446,7 +446,12 @@ mod tests {
             body.extend(&100u32.to_le_bytes()[..3]); // duration
             body.push(flags);
             if with_image {
-                body.extend(chunk(b"VP8 ", &[0, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0]));
+                body.extend(chunk(
+                    b"VP8 ",
+                    &[
+                        0x90, 0, 0, 0x9D, 0x01, 0x2A, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    ],
+                ));
             }
             chunk(b"ANMF", &body)
         };

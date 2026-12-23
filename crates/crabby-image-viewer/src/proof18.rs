@@ -1303,7 +1303,7 @@ mod tests {
         // all certified, and readers that stop at the image
         // never see the metadata a privacy UI reports.
         let mut chunks = vp8x(0x08); // EXIF flag
-        chunks.extend(webp_chunk(b"EXIF", b"II*\0\x08\0\0\0\0\0"));
+        chunks.extend(webp_chunk(b"EXIF", b"II*\0\x08\0\0\0\0\0\0\0\0\0"));
         chunks.extend(webp_chunk(b"VP8L", &vp8l_1x1()));
         let data = webp_wrap(chunks);
         assert!(
@@ -1325,7 +1325,7 @@ mod tests {
         // Guard: EXIF after the image.
         let mut chunks = vp8x(0x08);
         chunks.extend(webp_chunk(b"VP8L", &vp8l_1x1()));
-        chunks.extend(webp_chunk(b"EXIF", b"II*\0\x08\0\0\0\0\0"));
+        chunks.extend(webp_chunk(b"EXIF", b"II*\0\x08\0\0\0\0\0\0\0\0\0"));
         let data = webp_wrap(chunks);
         assert!(
             !crate::hostile::audit_webp(&data).has_errors(),

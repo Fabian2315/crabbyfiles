@@ -618,6 +618,8 @@ mod tests {
             gif_plaintext(),
             gif_gce(20, None),
             image.clone(),
+            gif_gce(20, None),
+            image.clone(),
         ]);
         assert!(
             !crate::hostile::audit_gif(&data).has_errors(),
@@ -865,15 +867,23 @@ mod tests {
             }
             webp_wrap(chunks)
         };
-        for (what, data) in [
+        for (what, data, embed_refuses) in [
             (
                 "EXIF garbage",
                 build(0x08, webp_chunk(b"EXIF", b"ZZZZZZZZZZZZ")),
+                true,
             ),
-            ("XMP garbage", build(0x04, webp_chunk(b"XMP ", b"not xml"))),
+            // Embed replaces XMP, so garbage XMP is an audit
+            // error but not an embed refusal.
+            (
+                "XMP garbage",
+                build(0x04, webp_chunk(b"XMP ", b"not xml")),
+                false,
+            ),
             (
                 "ICCP garbage",
                 build(0x20, webp_chunk(b"ICCP", b"garbage!")),
+                true,
             ),
         ] {
             assert!(
@@ -881,8 +891,9 @@ mod tests {
                 "audit {what}: {:?}",
                 crate::hostile::audit_webp(&data).codes()
             );
-            assert!(
+            assert_eq!(
                 crate::embed_xmp(&data, &title_meta()).is_err(),
+                embed_refuses,
                 "embed {what}"
             );
         }

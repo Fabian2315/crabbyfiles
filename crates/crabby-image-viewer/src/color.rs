@@ -99,6 +99,8 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         webp_iccp(data).map(|p| (p, "WebP ICCP"))
     } else if crate::metadata::is_tiff_container(data) {
         tiff_icc(data).map(|p| (p, "TIFF 34675"))
+    } else if data.starts_with(b"BM") {
+        bmp_icc(data).map(|p| (p, "BMP V5 profile"))
     } else {
         None
     }?;
@@ -106,6 +108,26 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     // carrying them as "the profile" smuggled payload
     // through extraction and ICC-keeping strips.
     crate::metadata::profile_exact(&found.0).then_some(found)
+}
+
+/// BMP V5 embedded (MBED) profile: bV5ProfileData is an
+/// offset from the DIB header start (file offset 14).
+/// LINK names an external file, never extracted.
+fn bmp_icc(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 14 + 124 {
+        return None;
+    }
+    let dib_size = u32::from_le_bytes(data[14..18].try_into().ok()?);
+    if dib_size != 124 || &data[14 + 56..14 + 60] != b"MBED" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(data[14 + 112..14 + 116].try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(data[14 + 116..14 + 120].try_into().ok()?) as usize;
+    if offset < 124 || len == 0 {
+        return None;
+    }
+    let start = 14usize.checked_add(offset)?;
+    data.get(start..start.checked_add(len)?).map(|p| p.to_vec())
 }
 
 fn png_crc32(kind: &[u8], body: &[u8]) -> u32 {
@@ -1086,6 +1108,114 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             Some(b"desc" | b"mluc") => parse_desc(t).is_some(),
             _ => false,
         });
+    // Further named bodies (proof18 candidate): lumi XYZ
+    // with Y>0, view/meas fixed structures with enum
+    // fields, meta dictType, tech signatureType naming a
+    // known technology, chrm chromaticityType, clro
+    // colorantOrderType, targ textType.
+    let be32 = |t: &[u8], at: usize| -> Option<u32> {
+        t.get(at..at + 4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+    };
+    let reserved_zero = |t: &[u8]| t.get(4..8).is_some_and(|b| b.iter().all(|&v| v == 0));
+    let lumi_valid = !present(b"lumi")
+        || xyz(b"lumi")
+            .is_some_and(|v| v[1] > 0.0 && v.iter().all(|c| (-1.0..=10000.0).contains(c)));
+    let view_valid = !present(b"view")
+        || tag(b"view").is_some_and(|t| {
+            t.len() == 36
+                && t.get(..4) == Some(b"view".as_slice())
+                && reserved_zero(t)
+                && be32(t, 32).is_some_and(|v| v <= 8)
+                && (0..6).all(|i| s15(&t[8 + i * 4..]).is_some_and(|v| (-1.0..=2.0).contains(&v)))
+        });
+    let meas_valid = !present(b"meas")
+        || tag(b"meas").is_some_and(|t| {
+            t.len() == 36
+                && t.get(..4) == Some(b"meas".as_slice())
+                && reserved_zero(t)
+                && be32(t, 8).is_some_and(|v| v <= 2)
+                && be32(t, 24).is_some_and(|v| v <= 2)
+                && be32(t, 32).is_some_and(|v| v <= 8)
+                && s15(&t[28..]).is_some_and(|v| (0.0..=1.0).contains(&v))
+        });
+    let meta_valid = !present(b"meta")
+        || tag(b"meta").is_some_and(|t| {
+            // dictType: sig, reserved, count, record size,
+            // then records of (name/value/display offsets
+            // and sizes) inside the tag.
+            if t.len() < 16 || t.get(..4) != Some(b"dict".as_slice()) || !reserved_zero(t) {
+                return false;
+            }
+            let (Some(count), Some(record_size)) = (be32(t, 8), be32(t, 12)) else {
+                return false;
+            };
+            if !matches!(record_size, 16 | 24 | 32) {
+                return false;
+            }
+            let records_end = 16usize.checked_add(
+                (count as usize)
+                    .checked_mul(record_size as usize)
+                    .unwrap_or(usize::MAX),
+            );
+            records_end.is_some_and(|end| end <= t.len())
+        });
+    let tech_valid = !present(b"tech")
+        || tag(b"tech").is_some_and(|t| {
+            t.len() == 12
+                && t.get(..4) == Some(b"sig ".as_slice())
+                && reserved_zero(t)
+                && matches!(
+                    &t[8..12],
+                    b"fscn"
+                        | b"dcam"
+                        | b"rscn"
+                        | b"ijet"
+                        | b"twax"
+                        | b"epho"
+                        | b"esta"
+                        | b"dsub"
+                        | b"rpho"
+                        | b"fprn"
+                        | b"vidm"
+                        | b"vidc"
+                        | b"pjtv"
+                        | b"CRT "
+                        | b"PMD "
+                        | b"AMD "
+                        | b"KPCD"
+                        | b"imgs"
+                        | b"grav"
+                        | b"offs"
+                        | b"silk"
+                        | b"flex"
+                )
+        });
+    let chrm_valid = !present(b"chrm")
+        || tag(b"chrm").is_some_and(|t| {
+            if t.len() < 12 || t.get(..4) != Some(b"chrm".as_slice()) || !reserved_zero(t) {
+                return false;
+            }
+            let channels = u16::from_be_bytes([t[8], t[9]]) as usize;
+            t.len() == 12 + channels * 8
+                && (0..channels * 2)
+                    .all(|i| s15(&t[12 + i * 4..]).is_some_and(|v| (0.0..=1.0).contains(&v)))
+        });
+    let clro_valid = !present(b"clro")
+        || tag(b"clro").is_some_and(|t| {
+            if t.len() < 12 || t.get(..4) != Some(b"clro".as_slice()) || !reserved_zero(t) {
+                return false;
+            }
+            be32(t, 8).is_some_and(|count| (count as usize) <= 15 && t.len() >= 12 + count as usize)
+        });
+    let targ_valid = !present(b"targ")
+        || tag(b"targ").is_some_and(|t| {
+            t.len() > 8
+                && t.get(..4) == Some(b"text".as_slice())
+                && reserved_zero(t)
+                && t.last() == Some(&0)
+                && !t[8..t.len() - 1].contains(&0)
+        });
     let matrix_tags_valid = [b"rXYZ", b"gXYZ", b"bXYZ", b"wtpt", b"bkpt"]
         .iter()
         .all(|sig| xyz_tag_valid(sig))
@@ -1093,7 +1223,15 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             .iter()
             .all(|sig| !present(sig) || tag(sig).is_some_and(|t| parse_trc(t).is_some()))
         && chad_valid
-        && cprt_valid;
+        && cprt_valid
+        && lumi_valid
+        && view_valid
+        && meas_valid
+        && meta_valid
+        && tech_valid
+        && chrm_valid
+        && clro_valid
+        && targ_valid;
     // Tag extents: 4-byte aligned, inside the profile, and
     // not partially overlapping (identical sharing is the
     // legal dedup form). Unknown tags were never read, so
@@ -1141,7 +1279,40 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
             && date_fields[3] < 24
             && date_fields[4] < 60
             && date_fields[5] <= 60);
-    let header_sane = desc_valid
+    // Class/space/PCS agreement and reserved header bits:
+    // flags bits 0..=1 and attributes bits 0..=3 are the
+    // defined fields; platform/manufacturer/creator are
+    // printable signatures or zero.
+    let class_space_valid = {
+        let rgb_class = matches!(&class, b"mntr" | b"scnr" | b"spac" | b"abst" | b"nmcl");
+        let space_ok = match &class {
+            b"mntr" | b"scnr" => matches!(&space, b"RGB " | b"GRAY"),
+            b"prtr" => matches!(
+                &space,
+                b"RGB " | b"CMYK" | b"GRAY" | b"Lab " | b"XYZ " | b"YCbr" | b"Yxy "
+            ),
+            b"link" => true,
+            _ if rgb_class => matches!(&space, b"RGB " | b"GRAY" | b"Lab " | b"XYZ "),
+            _ => false,
+        };
+        let pcs_ok = matches!(&pcs, b"XYZ " | b"Lab ");
+        let flags = u32::from_be_bytes(p[44..48].try_into().unwrap());
+        let attributes = u64::from_be_bytes(p[56..64].try_into().unwrap());
+        let printable_sig = |at: usize| {
+            p[at..at + 4]
+                .iter()
+                .all(|&b| b == 0 || (0x20..=0x7E).contains(&b))
+        };
+        space_ok
+            && pcs_ok
+            && flags & !0b011 == 0
+            && attributes & !0b1111 == 0
+            && printable_sig(40)
+            && printable_sig(48)
+            && printable_sig(80)
+    };
+    let header_sane = class_space_valid
+        && desc_valid
         && transform_tags_valid
         && matrix_tags_valid
         && extents_valid
