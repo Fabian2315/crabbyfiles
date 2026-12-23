@@ -1297,8 +1297,12 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// length in IFD1 under Compression 6 naming a JPEG
 /// stream inside the profile, or StripOffsets with
 /// matching StripByteCounts, never both; GPS
-/// latitude/longitude references pair with their
-/// coordinates.
+/// references pair with their values (latitude,
+/// longitude, altitude, speed, track, image
+/// direction, and destination latitude, longitude,
+/// bearing, and distance), directions under 360
+/// degrees. MakerNote is manufacturer-opaque
+/// UNDEFINED; no internal form is stated here.
 fn png_exif_exact(data: &[u8]) -> bool {
     if data.len() < 8 {
         return false;
@@ -1365,6 +1369,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut jpeg_length: Option<u32> = None;
         let mut compression: Option<u16> = None;
         let (mut lat_ref, mut lat, mut lon_ref, mut lon) = (false, false, false, false);
+        let (mut alt_ref, mut alt, mut speed_ref, mut speed) = (false, false, false, false);
+        let (mut track_ref, mut track, mut img_ref, mut img) = (false, false, false, false);
+        let (mut dlat_ref, mut dlat, mut dlon_ref, mut dlon) = (false, false, false, false);
+        let (mut bear_ref, mut bear, mut dist_ref, mut dist) = (false, false, false, false);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1459,11 +1467,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
             // Known tags in their stated IFD only.
             let main_tag = matches!(
                 tag,
-                0x0100
+                0x00FE
+                    | 0x00FF
+                    | 0x0100
                     | 0x0101
                     | 0x0102
                     | 0x0103
                     | 0x0106
+                    | 0x010D
                     | 0x010E
                     | 0x010F
                     | 0x0110
@@ -1475,7 +1486,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x011A
                     | 0x011B
                     | 0x011C
+                    | 0x011D
+                    | 0x011E
+                    | 0x011F
+                    | 0x0122
                     | 0x0128
+                    | 0x0129
                     | 0x012D
                     | 0x0131
                     | 0x0132
@@ -1627,6 +1643,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     && (u64::from(r[0].0) < max * u64::from(r[0].1) || (r[1].0 == 0 && r[2].0 == 0))
             };
             let form = match tag {
+                0x00FE => ty == 4 && n == 1 && longs(value)[0] & !7 == 0,
+                0x00FF => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0x0100 | 0x0101 | 0x0116 => dim(ty, n, value),
                 0x0102 => ty == 3 && shorts(value).iter().all(|v| (1..=32).contains(v)),
                 0x0103 => {
@@ -1634,7 +1652,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 6)
                 }
                 0x0106 => ty == 3 && n == 1 && matches!(short1(value), 0 | 1 | 2 | 3 | 6),
-                0x010E | 0x010F | 0x0110 | 0x011D | 0x0131 | 0x013B | 0x013C | 0x8298 => ty == 2,
+                0x010D | 0x010E | 0x010F | 0x0110 | 0x011D | 0x0131 | 0x013B | 0x013C | 0x8298 => {
+                    ty == 2
+                }
                 0x0111 => {
                     strip_offsets = Some(match ty {
                         3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
@@ -1654,6 +1674,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     true
                 }
                 0x011A | 0x011B => ty == 5 && n == 1 && rats(value)[0].0 > 0,
+                0x011E | 0x011F => ty == 5 && n == 1,
+                0x0122 => ty == 3 && n == 1 && (1..=5).contains(&short1(value)),
+                0x0129 => ty == 3 && n == 2,
                 0x011C => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x0128 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0x012D => ty == 3 && matches!(n, 256 | 768),
@@ -1680,6 +1703,43 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x0213 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2),
                 0x829A | 0x829D | 0x920A => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x8822 => ty == 3 && n == 1 && short1(value) <= 8,
+                0x8830 => ty == 3 && n == 1 && (1..=7).contains(&short1(value)),
+                0x9201 | 0x9203 | 0x9204 => ty == 10 && n == 1,
+                0x9202 | 0x9205 | 0x9206 => ty == 5 && n == 1,
+                0x9208 => {
+                    ty == 3
+                        && n == 1
+                        && matches!(
+                            short1(value),
+                            0 | 1
+                                | 2
+                                | 3
+                                | 4
+                                | 9
+                                | 10
+                                | 11
+                                | 12
+                                | 13
+                                | 14
+                                | 15
+                                | 17
+                                | 18
+                                | 19
+                                | 20
+                                | 21
+                                | 22
+                                | 23
+                                | 24
+                                | 255
+                        )
+                }
+                0x9209 => {
+                    // Flash: bits 0..=6 stated (fired,
+                    // return, mode, function, red-eye);
+                    // return 1 and mode 3 are reserved.
+                    let v = short1(value);
+                    ty == 3 && n == 1 && v & !0x7F == 0 && (v >> 1) & 3 != 1 && (v >> 3) & 3 != 3
+                }
                 0x8827 => ty == 3 && shorts(value).iter().all(|v| *v > 0),
                 0x9000 | 0xA000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
                 0x9101 => {
@@ -1701,13 +1761,32 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             b"ASCII\0\0\0" | b"JIS\0\0\0\0\0" | b"UNICODE\0"
                         ) || value[..8] == [0; 8])
                 }
+                0x9290 | 0x9291 | 0x9292 => {
+                    ty == 2 && n >= 2 && value[..value.len() - 1].iter().all(|b| b.is_ascii_digit())
+                }
                 0xA001 => ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 0xFFFF),
                 0xA002 | 0xA003 => dim(ty, n, value),
-                0xA20E | 0xA20F => ty == 5 && n == 1,
+                0xA20B | 0xA20E | 0xA20F | 0xA215 | 0xA404 => ty == 5 && n == 1,
+                0xA20C | 0xA40B => ty == 7,
+                0xA214 => ty == 3 && n == 2,
                 0xA210 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
                 0xA217 => ty == 3 && n == 1 && (1..=8).contains(&short1(value)),
                 0xA300 => ty == 7 && n == 1 && value[0] == 3,
                 0xA301 => ty == 7 && n == 1 && value[0] == 1,
+                0xA302 => {
+                    // CFAPattern: repeat rows/columns as
+                    // SHORTs, then that many colour codes
+                    // 0..=6 (red, green, blue, cyan,
+                    // magenta, yellow, white).
+                    ty == 7 && n >= 5 && {
+                        let grid = shorts(&value[..4]);
+                        let (rows, cols) = (grid[0] as u64, grid[1] as u64);
+                        rows > 0
+                            && cols > 0
+                            && n == 4 + rows * cols
+                            && value[4..].iter().all(|b| *b <= 6)
+                    }
+                }
                 0xA401 | 0xA403 => ty == 3 && n == 1 && short1(value) <= 1,
                 0xA402 => ty == 3 && n == 1 && short1(value) <= 2,
                 0xA405 => ty == 3 && n == 1,
@@ -1715,7 +1794,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0xA407 => ty == 3 && n == 1 && short1(value) <= 4,
                 0xA408 | 0xA409 | 0xA40A => ty == 3 && n == 1 && short1(value) <= 2,
                 0xA40C => ty == 3 && n == 1 && short1(value) <= 3,
-                0xA420 => ty == 2 && n == 33,
+                0xA420 => ty == 2 && n == 33 && value[..32].iter().all(|b| b.is_ascii_hexdigit()),
                 0xA430 | 0xA431 | 0xA433 | 0xA434 | 0xA435 => ty == 2,
                 0xA432 => ty == 5 && n == 4,
                 // GPS and Interop tags share low numbers;
@@ -1739,8 +1818,19 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     lon = true;
                     ty == 5 && coord(value, 180)
                 }
-                0x0005 => ty == 1 && n == 1 && value[0] <= 1,
-                0x0006 | 0x000B | 0x000D | 0x000F | 0x0017 | 0x0019 | 0x001F => ty == 5 && n == 1,
+                0x0005 => {
+                    alt_ref = true;
+                    ty == 1 && n == 1 && value[0] <= 1
+                }
+                0x0006 | 0x000B | 0x000D | 0x001A | 0x001F => {
+                    match tag {
+                        0x0006 => alt = true,
+                        0x000D => speed = true,
+                        0x001A => dist = true,
+                        _ => {}
+                    }
+                    ty == 5 && n == 1
+                }
                 0x0007 => {
                     let r = rats(value);
                     ty == 5
@@ -1749,20 +1839,51 @@ fn png_exif_exact(data: &[u8]) -> bool {
                         && u64::from(r[1].0) < 60 * u64::from(r[1].1)
                         && u64::from(r[2].0) < 61 * u64::from(r[2].1)
                 }
-                0x0008 | 0x0012 | 0x001A => ty == 2,
+                0x0008 | 0x0012 => ty == 2,
                 0x0009 => ty == 2 && n == 2 && matches!(value[0], b'A' | b'V'),
                 0x000A => ty == 2 && n == 2 && matches!(value[0], b'2' | b'3'),
-                0x000C | 0x0018 => ty == 2 && n == 2 && matches!(value[0], b'K' | b'M' | b'N'),
-                0x000E | 0x0010 => ty == 2 && n == 2 && matches!(value[0], b'T' | b'M'),
-                0x0011 => {
+                0x000C | 0x0019 => {
+                    if tag == 0x000C {
+                        speed_ref = true;
+                    } else {
+                        dist_ref = true;
+                    }
+                    ty == 2 && n == 2 && matches!(value[0], b'K' | b'M' | b'N')
+                }
+                0x000E | 0x0010 | 0x0017 => {
+                    match tag {
+                        0x000E => track_ref = true,
+                        0x0010 => img_ref = true,
+                        _ => bear_ref = true,
+                    }
+                    ty == 2 && n == 2 && matches!(value[0], b'T' | b'M')
+                }
+                0x000F | 0x0011 | 0x0018 => {
+                    match tag {
+                        0x000F => track = true,
+                        0x0011 => img = true,
+                        _ => bear = true,
+                    }
                     ty == 5
                         && n == 1
                         && u64::from(rats(value)[0].0) < 360 * u64::from(rats(value)[0].1)
                 }
-                0x0013 => ty == 2 && n == 2 && matches!(value[0], b'N' | b'S'),
-                0x0014 => ty == 5 && coord(value, 90),
-                0x0015 => ty == 2 && n == 2 && matches!(value[0], b'E' | b'W'),
-                0x0016 => ty == 5 && coord(value, 180),
+                0x0013 => {
+                    dlat_ref = true;
+                    ty == 2 && n == 2 && matches!(value[0], b'N' | b'S')
+                }
+                0x0014 => {
+                    dlat = true;
+                    ty == 5 && coord(value, 90)
+                }
+                0x0015 => {
+                    dlon_ref = true;
+                    ty == 2 && n == 2 && matches!(value[0], b'E' | b'W')
+                }
+                0x0016 => {
+                    dlon = true;
+                    ty == 5 && coord(value, 180)
+                }
                 0x001B | 0x001C => ty == 7,
                 0x001D => {
                     ty == 2
@@ -1778,7 +1899,16 @@ fn png_exif_exact(data: &[u8]) -> bool {
                             let field = |at: usize| {
                                 u32::from(value[at] - b'0') * 10 + u32::from(value[at + 1] - b'0')
                             };
-                            (1..=12).contains(&field(5)) && (1..=31).contains(&field(8))
+                            let year = field(0) * 100 + field(2);
+                            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                            let days = match field(5) {
+                                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                                4 | 6 | 9 | 11 => 30,
+                                2 if leap => 29,
+                                2 => 28,
+                                _ => 0,
+                            };
+                            (1..=days).contains(&field(8))
                         }
                 }
                 0x001E => ty == 3 && n == 1 && short1(value) <= 1,
@@ -1791,7 +1921,17 @@ fn png_exif_exact(data: &[u8]) -> bool {
             }
         }
         // Thumbnail/GPS pairs stated whole.
-        if lat_ref != lat || lon_ref != lon {
+        if lat_ref != lat
+            || lon_ref != lon
+            || alt_ref != alt
+            || speed_ref != speed
+            || track_ref != track
+            || img_ref != img
+            || dlat_ref != dlat
+            || dlon_ref != dlon
+            || bear_ref != bear
+            || dist_ref != dist
+        {
             return false;
         }
         match (&strip_offsets, &strip_counts) {
@@ -3392,7 +3532,24 @@ fn icc_tag_element_exact(
         }
         let script_count = tail[script_at + 2] as usize;
         let field = &tail[script_at + 3..];
+        // One description three ways: a stated string
+        // in the ASCII range is the ASCII string, not
+        // a second description. A non-ASCII Unicode
+        // string may transliterate differently and is
+        // not compared byte-wise.
+        let ascii = &e[12..11 + count];
+        let unicode_agrees = units.is_empty()
+            || units[..units.len() - 1].iter().any(|unit| *unit > 0x7E)
+            || (units.len() - 1 == ascii.len()
+                && units[..units.len() - 1]
+                    .iter()
+                    .zip(ascii)
+                    .all(|(unit, byte)| *unit == u16::from(*byte)));
+        let script_agrees =
+            script_count == 0 || (script_count <= 67 && &field[..script_count - 1] == ascii);
         unicode_ok
+            && unicode_agrees
+            && script_agrees
             && script_count <= 67
             && script_count != 1
             && (script_count != 0 || script_code == 0)
@@ -3842,6 +3999,7 @@ fn icc_profile_exact(profile: &[u8]) -> Option<u8> {
         }
         b"CMYK" => 4,
         [digit, b'C', b'L', b'R'] if (b'2'..=b'9').contains(digit) => digit - b'0',
+        [letter, b'C', b'L', b'R'] if (b'A'..=b'F').contains(letter) => 10 + (letter - b'A'),
         _ => return None,
     };
     if !matches!(&profile[20..24], b"XYZ " | b"Lab ") {
@@ -19179,7 +19337,11 @@ mod proof223b_tests {
                 b"desc",
                 desc(
                     b"test",
-                    &desc_tail(&[b'a' as u16, b'b' as u16, 0], 3, b"ab\0"),
+                    &desc_tail(
+                        &[b't' as u16, b'e' as u16, b's' as u16, b't' as u16, 0],
+                        5,
+                        b"test\0",
+                    ),
                 ),
             ),
             true,
@@ -20127,7 +20289,7 @@ mod proof223b_tests {
         add(
             &with_tag(
                 b"desc",
-                desc(&desc_tail(0, &[0xD83D, 0xDE00, 0], 0, 3, b"ab\0")),
+                desc(&desc_tail(0, &[0xD83D, 0xDE00, 0], 0, 5, b"test\0")),
             ),
             true,
             "pin: desc Unicode surrogate pair",
@@ -20999,11 +21161,11 @@ mod proof223b_tests {
             e.extend_from_slice(&5u32.to_be_bytes());
             e.extend_from_slice(b"test\0");
             e.extend_from_slice(&language.to_be_bytes());
-            e.extend_from_slice(&2u32.to_be_bytes());
-            e.extend_from_slice(&[0, b'a', 0, 0]);
+            e.extend_from_slice(&5u32.to_be_bytes());
+            e.extend_from_slice(&[0, b't', 0, b'e', 0, b's', 0, b't', 0, 0]);
             e.extend_from_slice(&script_code.to_be_bytes());
-            e.push(3);
-            let mut field = b"ab\0".to_vec();
+            e.push(5);
+            let mut field = b"test\0".to_vec();
             field.resize(67, 0);
             e.extend_from_slice(&field);
             e
@@ -21086,6 +21248,617 @@ mod proof223b_tests {
         assert!(
             bad.is_empty(),
             "ICC desc-code/mluc-case cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof241_png_exif_gps_pairs_enums() {
+        // GPS reference/value pairs are stated whole:
+        // altitude, speed, track, image direction, and
+        // destination latitude/longitude/bearing/
+        // distance each pair a reference with its value
+        // (destination bearing/distance references are
+        // 0x0017/0x0019, their values 0x0018/0x001A),
+        // directions are under 360 degrees, and a GPS
+        // date stamp is a real calendar date. Remaining
+        // Exif enums state only their assigned values
+        // (SensitivityType, LightSource, Flash reserved
+        // bits/fields), rational Exif tags state their
+        // signed/unsigned form, SubSecTime is digits,
+        // CFAPattern is a rows/columns grid of colour
+        // codes 0..=6, ImageUniqueID is 32 hex digits,
+        // and MakerNote is manufacturer-opaque UNDEFINED
+        // (its internals are not a stated form here).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let sh = |v: u16| {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&v.to_le_bytes());
+            f
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let rats = |pairs: &[(u32, u32)]| {
+            let mut d = Vec::new();
+            for (n, den) in pairs {
+                d.extend_from_slice(&n.to_le_bytes());
+                d.extend_from_slice(&den.to_le_bytes());
+            }
+            d
+        };
+        let one = |e: Vec<u8>, extra: &[u8]| rgb(exif(ifd(&[e], 0), extra));
+        let sub = |ptr: u16, entries: &[Vec<u8>], extra: &[u8]| {
+            let mut d = ifd(entries, 0);
+            d.extend_from_slice(extra);
+            rgb(exif(ifd(&[entry(ptr, 4, 1, lg(26))], 0), &d))
+        };
+        // A GPS ref/value pair: 2 entries, value at 56.
+        let gps_pair =
+            |ref_tag: u16, ref_field: [u8; 4], ref_ty: u16, val_tag: u16, rat: (u32, u32)| {
+                sub(
+                    0x8825,
+                    &[
+                        entry(ref_tag, ref_ty, if ref_ty == 1 { 1 } else { 2 }, ref_field),
+                        entry(val_tag, 5, 1, lg(56)),
+                    ],
+                    &rats(&[rat]),
+                )
+            };
+        // Pins: whole GPS pairs.
+        add(
+            &gps_pair(0x0005, [1, 0, 0, 0], 1, 0x0006, (10, 1)),
+            true,
+            "pin: GPS altitude pair",
+        );
+        add(
+            &gps_pair(0x000C, *b"K\0\0\0", 2, 0x000D, (25, 2)),
+            true,
+            "pin: GPS speed pair",
+        );
+        add(
+            &gps_pair(0x000E, *b"T\0\0\0", 2, 0x000F, (359, 1)),
+            true,
+            "pin: GPS track pair",
+        );
+        add(
+            &gps_pair(0x0010, *b"M\0\0\0", 2, 0x0011, (0, 1)),
+            true,
+            "pin: GPS image direction pair",
+        );
+        add(
+            &gps_pair(0x0017, *b"T\0\0\0", 2, 0x0018, (45, 1)),
+            true,
+            "pin: GPS dest bearing pair",
+        );
+        add(
+            &gps_pair(0x0019, *b"K\0\0\0", 2, 0x001A, (3, 1)),
+            true,
+            "pin: GPS dest distance pair",
+        );
+        // Destination lat/lon pairs: 4 entries end at
+        // 80, coordinates there and at 104.
+        add(
+            &sub(
+                0x8825,
+                &[
+                    entry(0x0013, 2, 2, *b"N\0\0\0"),
+                    entry(0x0014, 5, 3, lg(80)),
+                    entry(0x0015, 2, 2, *b"E\0\0\0"),
+                    entry(0x0016, 5, 3, lg(104)),
+                ],
+                &[
+                    rats(&[(37, 1), (0, 1), (0, 1)]),
+                    rats(&[(122, 1), (0, 1), (0, 1)]),
+                ]
+                .concat(),
+            ),
+            true,
+            "pin: GPS dest lat/lon pairs",
+        );
+        // Unpaired GPS refs and values.
+        for (tag, ty, field, label) in [
+            (
+                0x0005u16,
+                1u16,
+                [0, 0, 0, 0],
+                "GPSAltitudeRef without altitude",
+            ),
+            (0x000C, 2, *b"K\0\0\0", "GPSSpeedRef without speed"),
+            (0x000E, 2, *b"T\0\0\0", "GPSTrackRef without track"),
+            (
+                0x0010,
+                2,
+                *b"T\0\0\0",
+                "GPSImgDirectionRef without direction",
+            ),
+            (
+                0x0013,
+                2,
+                *b"N\0\0\0",
+                "GPSDestLatitudeRef without latitude",
+            ),
+            (
+                0x0015,
+                2,
+                *b"E\0\0\0",
+                "GPSDestLongitudeRef without longitude",
+            ),
+            (0x0017, 2, *b"T\0\0\0", "GPSDestBearingRef without bearing"),
+            (
+                0x0019,
+                2,
+                *b"K\0\0\0",
+                "GPSDestDistanceRef without distance",
+            ),
+        ] {
+            let count = if ty == 1 { 1 } else { 2 };
+            add(
+                &sub(0x8825, &[entry(tag, ty, count, field)], &[]),
+                false,
+                label,
+            );
+        }
+        for (tag, label) in [
+            (0x0006u16, "GPSAltitude without ref"),
+            (0x000D, "GPSSpeed without ref"),
+            (0x000F, "GPSTrack without ref"),
+            (0x0011, "GPSImgDirection without ref"),
+            (0x0018, "GPSDestBearing without ref"),
+            (0x001A, "GPSDestDistance without ref"),
+        ] {
+            add(
+                &sub(0x8825, &[entry(tag, 5, 1, lg(44))], &rats(&[(1, 1)])),
+                false,
+                label,
+            );
+        }
+        add(
+            &sub(
+                0x8825,
+                &[entry(0x0014, 5, 3, lg(44))],
+                &rats(&[(37, 1), (0, 1), (0, 1)]),
+            ),
+            false,
+            "GPSDestLatitude without ref",
+        );
+        add(
+            &sub(
+                0x8825,
+                &[entry(0x0016, 5, 3, lg(44))],
+                &rats(&[(122, 1), (0, 1), (0, 1)]),
+            ),
+            false,
+            "GPSDestLongitude without ref",
+        );
+        // Wrong ref alphabets and direction range.
+        add(
+            &gps_pair(0x000C, *b"X\0\0\0", 2, 0x000D, (1, 1)),
+            false,
+            "GPSSpeedRef X",
+        );
+        add(
+            &gps_pair(0x000E, *b"K\0\0\0", 2, 0x000F, (1, 1)),
+            false,
+            "GPSTrackRef K",
+        );
+        add(
+            &gps_pair(0x0010, *b"K\0\0\0", 2, 0x0011, (1, 1)),
+            false,
+            "GPSImgDirectionRef K",
+        );
+        add(
+            &gps_pair(0x0017, *b"K\0\0\0", 2, 0x0018, (1, 1)),
+            false,
+            "GPSDestBearingRef K",
+        );
+        add(
+            &gps_pair(0x0019, *b"T\0\0\0", 2, 0x001A, (1, 1)),
+            false,
+            "GPSDestDistanceRef T",
+        );
+        add(
+            &gps_pair(0x000E, *b"T\0\0\0", 2, 0x000F, (360, 1)),
+            false,
+            "GPSTrack 360",
+        );
+        add(
+            &gps_pair(0x0017, *b"T\0\0\0", 2, 0x0018, (360, 1)),
+            false,
+            "GPSDestBearing 360",
+        );
+        add(
+            &sub(0x8825, &[entry(0x001D, 2, 11, lg(44))], b"2023:02:29\0"),
+            false,
+            "GPSDateStamp Feb 29 non-leap",
+        );
+        add(
+            &sub(0x8825, &[entry(0x001D, 2, 11, lg(44))], b"2024:02:29\0"),
+            true,
+            "pin: GPSDateStamp Feb 29 leap",
+        );
+        // Exif enum pins and rejects.
+        add(
+            &sub(
+                0x8769,
+                &[
+                    entry(0x8830, 3, 1, sh(3)),
+                    entry(0x9208, 3, 1, sh(17)),
+                    entry(0x9209, 3, 1, sh(0x57)),
+                ],
+                &[],
+            ),
+            true,
+            "pin: Exif SensitivityType/LightSource/Flash",
+        );
+        for (tag, value, label) in [
+            (0x8830u16, 0u16, "SensitivityType 0"),
+            (0x8830, 8, "SensitivityType 8"),
+            (0x9208, 5, "LightSource 5"),
+            (0x9208, 16, "LightSource 16"),
+            (0x9208, 25, "LightSource 25"),
+            (0x9209, 0x0080, "Flash reserved bit"),
+            (0x9209, 0x0003, "Flash return reserved"),
+            (0x9209, 0x0019, "Flash mode reserved"),
+        ] {
+            add(
+                &sub(0x8769, &[entry(tag, 3, 1, sh(value))], &[]),
+                false,
+                label,
+            );
+        }
+        // Rational-form Exif tags: pin signed/unsigned,
+        // reject the opposite or a SHORT.
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x9201, 10, 1, lg(44))],
+                &rats(&[(u32::MAX, 2)]),
+            ),
+            true,
+            "pin: ShutterSpeedValue SRATIONAL",
+        );
+        for (tag, ty, label) in [
+            (0x9201u16, 5u16, "ShutterSpeedValue RATIONAL"),
+            (0x9202, 10, "ApertureValue SRATIONAL"),
+            (0x9203, 5, "BrightnessValue RATIONAL"),
+            (0x9204, 5, "ExposureBiasValue RATIONAL"),
+            (0x9205, 10, "MaxApertureValue SRATIONAL"),
+            (0x9206, 3, "SubjectDistance SHORT"),
+            (0xA20B, 3, "FlashEnergy SHORT"),
+            (0xA215, 3, "ExposureIndex SHORT"),
+            (0xA404, 3, "DigitalZoomRatio SHORT"),
+        ] {
+            let (field, extra): ([u8; 4], &[u8]) = if ty == 3 {
+                (sh(1), &[])
+            } else {
+                (lg(44), &rats(&[(1, 1)]))
+            };
+            let extra_owned = extra.to_vec();
+            add(
+                &sub(0x8769, &[entry(tag, ty, 1, field)], &extra_owned),
+                false,
+                label,
+            );
+        }
+        add(
+            &sub(0x8769, &[entry(0xA214, 3, 2, [10, 0, 20, 0])], &[]),
+            true,
+            "pin: SubjectLocation pair",
+        );
+        add(
+            &sub(0x8769, &[entry(0xA214, 3, 1, sh(10))], &[]),
+            false,
+            "SubjectLocation count 1",
+        );
+        // SubSecTime digits.
+        add(
+            &sub(0x8769, &[entry(0x9290, 2, 4, *b"123\0")], &[]),
+            true,
+            "pin: SubSecTime digits",
+        );
+        add(
+            &sub(0x8769, &[entry(0x9290, 2, 4, *b"12a\0")], &[]),
+            false,
+            "SubSecTime non-digit",
+        );
+        add(
+            &sub(0x8769, &[entry(0x9291, 2, 1, [0, 0, 0, 0])], &[]),
+            false,
+            "SubSecTimeOriginal empty",
+        );
+        add(
+            &sub(0x8769, &[entry(0x9292, 3, 1, sh(1))], &[]),
+            false,
+            "SubSecTimeDigitized SHORT",
+        );
+        // CFAPattern grid.
+        add(
+            &sub(
+                0x8769,
+                &[entry(0xA302, 7, 8, lg(44))],
+                &[2, 0, 2, 0, 0, 1, 1, 2],
+            ),
+            true,
+            "pin: CFAPattern 2x2",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0xA302, 7, 7, lg(44))],
+                &[2, 0, 2, 0, 0, 1, 1],
+            ),
+            false,
+            "CFAPattern short grid",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0xA302, 7, 8, lg(44))],
+                &[2, 0, 2, 0, 0, 1, 1, 7],
+            ),
+            false,
+            "CFAPattern colour 7",
+        );
+        add(
+            &sub(0x8769, &[entry(0xA302, 7, 5, lg(44))], &[0, 0, 1, 0, 0]),
+            false,
+            "CFAPattern zero rows",
+        );
+        // ImageUniqueID hex, MakerNote opaque.
+        let hex_id = b"0123456789abcdef0123456789ABCDEF\0";
+        add(
+            &sub(0x8769, &[entry(0xA420, 2, 33, lg(44))], hex_id),
+            true,
+            "pin: ImageUniqueID hex",
+        );
+        let bad_id = b"0123456789abcdef0123456789abcdeg\0";
+        add(
+            &sub(0x8769, &[entry(0xA420, 2, 33, lg(44))], bad_id),
+            false,
+            "ImageUniqueID non-hex",
+        );
+        add(
+            &sub(
+                0x8769,
+                &[entry(0x927C, 7, 6, lg(44))],
+                &[1, 2, 3, 250, 0, 9],
+            ),
+            true,
+            "pin: MakerNote opaque UNDEFINED",
+        );
+        add(
+            &sub(0x8769, &[entry(0x927C, 2, 4, *b"abcd")], &[]),
+            false,
+            "MakerNote ASCII",
+        );
+        // Adjacent main enums.
+        add(
+            &one(entry(0x00FE, 4, 1, lg(1)), &[]),
+            true,
+            "pin: NewSubfileType reduced",
+        );
+        add(
+            &one(entry(0x00FE, 4, 1, lg(8)), &[]),
+            false,
+            "NewSubfileType reserved bit",
+        );
+        add(
+            &one(entry(0x00FF, 3, 1, sh(4)), &[]),
+            false,
+            "SubfileType 4",
+        );
+        add(
+            &one(entry(0x0122, 3, 1, sh(6)), &[]),
+            false,
+            "GrayResponseUnit 6",
+        );
+        add(
+            &one(entry(0x0129, 3, 1, sh(1)), &[]),
+            false,
+            "PageNumber count 1",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf GPS-pair/enum cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof241_heif_icc_desc_agreement_codes() {
+        // A desc element states one description three
+        // ways: an ASCII string, a Unicode string, and
+        // a ScriptCode string. Where a stated string is
+        // in the ASCII range it is the same text as the
+        // ASCII string, not a second description; a
+        // non-ASCII Unicode string may transliterate
+        // differently and is not compared byte-wise.
+        // Colour-space signatures include the assigned
+        // 10..=15-channel codes ACLR..FCLR beside
+        // 2CLR..9CLR. (Full ISO 639/3166 assigned-code
+        // tables for mluc are not confirmable offline;
+        // canonical case stays the stated rule.)
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let with_tag = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let desc = |unicode: &[u16], script: &[u8]| {
+            let mut e = b"desc".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&5u32.to_be_bytes());
+            e.extend_from_slice(b"test\0");
+            e.extend_from_slice(&0u32.to_be_bytes());
+            let units: Vec<u16> = if unicode.is_empty() {
+                Vec::new()
+            } else {
+                unicode.iter().copied().chain([0]).collect()
+            };
+            e.extend_from_slice(&(units.len() as u32).to_be_bytes());
+            for unit in &units {
+                e.extend_from_slice(&unit.to_be_bytes());
+            }
+            e.extend_from_slice(&0u16.to_be_bytes());
+            if script.is_empty() {
+                e.push(0);
+                e.extend_from_slice(&[0; 67]);
+            } else {
+                e.push((script.len() + 1) as u8);
+                let mut field = script.to_vec();
+                field.push(0);
+                field.resize(67, 0);
+                e.extend_from_slice(&field);
+            }
+            e
+        };
+        let test_units: Vec<u16> = "test".encode_utf16().collect();
+        add(
+            &with_tag(b"desc", desc(&test_units, b"test")),
+            true,
+            "pin: desc strings agree",
+        );
+        add(
+            &with_tag(b"desc", desc(&[0x00E9], b"test")),
+            true,
+            "pin: desc Unicode non-ASCII",
+        );
+        add(
+            &with_tag(b"desc", desc(&[], b"test")),
+            true,
+            "pin: desc ScriptCode agrees",
+        );
+        add(
+            &with_tag(b"desc", desc(&test_units, &[])),
+            true,
+            "pin: desc Unicode agrees",
+        );
+        let tast_units: Vec<u16> = "tast".encode_utf16().collect();
+        add(
+            &with_tag(b"desc", desc(&tast_units, b"test")),
+            false,
+            "desc Unicode disagrees",
+        );
+        add(
+            &with_tag(b"desc", desc(&test_units, b"tast")),
+            false,
+            "desc ScriptCode disagrees",
+        );
+        let longer_units: Vec<u16> = "testx".encode_utf16().collect();
+        add(
+            &with_tag(b"desc", desc(&longer_units, b"test")),
+            false,
+            "desc Unicode longer",
+        );
+        add(
+            &with_tag(b"desc", desc(&test_units, b"tes")),
+            false,
+            "desc ScriptCode shorter",
+        );
+        add(
+            &with_tag(b"cprt", desc(&tast_units, b"test")),
+            false,
+            "cprt desc Unicode disagrees",
+        );
+        // Assigned multi-channel colour-space codes.
+        let lut_tags = |inputs: u8| {
+            let mut tags = p236_base();
+            tags.push((b"A2B0", p236_mft2(inputs, 3)));
+            tags.push((b"B2A0", p236_mft2(3, inputs)));
+            tags
+        };
+        add(
+            &p236_profile(b"spac", b"ACLR", &lut_tags(10)),
+            true,
+            "pin: ICC ACLR 10-channel space",
+        );
+        add(
+            &p236_profile(b"spac", b"9CLR", &lut_tags(9)),
+            true,
+            "pin: ICC 9CLR space",
+        );
+        add(
+            &p236_profile(b"spac", b"GCLR", &lut_tags(10)),
+            false,
+            "ICC GCLR unassigned space",
+        );
+        add(
+            &p236_profile(b"spac", b"1CLR", &lut_tags(10)),
+            false,
+            "ICC 1CLR unassigned space",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "ICC desc-agreement/code cases wrong: {bad:?}"
         );
     }
 }
