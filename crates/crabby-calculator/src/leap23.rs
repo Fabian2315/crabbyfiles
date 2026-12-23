@@ -374,7 +374,37 @@ pub fn mohr_circle(sigma_x: f64, sigma_y: f64, tau_xy: f64) -> Option<MohrCircle
     let center = 0.5 * (sigma_x + sigma_y);
     // hypot: squared terms underflowed at 1e-200 stress.
     let radius = (0.5 * (sigma_x - sigma_y)).hypot(tau_xy);
-    let (s1, s2) = (center + radius, center - radius);
+    // Smaller-magnitude principal stress via the product
+    // sigma1 * sigma2 = sigma_x sigma_y - tau^2: center +/-
+    // radius cancelled to exactly 0 for (-1e15, 0, 1),
+    // whose sigma1 is 1e-15.
+    let (s1, s2) = if center >= 0.0 {
+        let s1 = center + radius;
+        let s2 = if s1 != 0.0 {
+            ScaledFloat::from_f64(sigma_x)
+                .mul(ScaledFloat::from_f64(sigma_y))
+                .sub(ScaledFloat::from_f64(tau_xy).mul(ScaledFloat::from_f64(tau_xy)))
+                .div(ScaledFloat::from_f64(s1))
+                .to_f64()
+                .unwrap_or(center - radius)
+        } else {
+            center - radius
+        };
+        (s1, s2)
+    } else {
+        let s2 = center - radius;
+        let s1 = if s2 != 0.0 {
+            ScaledFloat::from_f64(sigma_x)
+                .mul(ScaledFloat::from_f64(sigma_y))
+                .sub(ScaledFloat::from_f64(tau_xy).mul(ScaledFloat::from_f64(tau_xy)))
+                .div(ScaledFloat::from_f64(s2))
+                .to_f64()
+                .unwrap_or(center + radius)
+        } else {
+            center + radius
+        };
+        (s1, s2)
+    };
     let tau_abs = radius.max(s1.abs() / 2.0).max(s2.abs() / 2.0);
     let m = MohrCircle {
         center,
@@ -1095,8 +1125,17 @@ pub fn pump_operating_point(
     {
         return None;
     }
-    let q = ((shutoff_head - static_head) / (pump_k + system_k)).sqrt();
-    let head = static_head + system_k * q * q;
+    // Scaled ratio: (shutoff - static)/(pump_k + system_k)
+    // overflowed for system_k ~ 1e-297 although q and head
+    // are ordinary. head = static + diff * system_k/(sum)
+    // avoids q^2 entirely.
+    let diff = ScaledFloat::from_f64(shutoff_head).sub(ScaledFloat::from_f64(static_head));
+    let k_sum = ScaledFloat::from_f64(pump_k).add(ScaledFloat::from_f64(system_k));
+    let q = diff.div(k_sum).sqrt().to_f64().unwrap_or(f64::INFINITY);
+    let head = ScaledFloat::from_f64(static_head)
+        .add(diff.mul(ScaledFloat::from_f64(system_k).div(k_sum)))
+        .to_f64()
+        .unwrap_or(f64::INFINITY);
     if fin(q) && fin(head) {
         Some(PumpOperatingPoint { flow: q, head })
     } else {
@@ -1189,13 +1228,21 @@ pub fn heat_radiation_exchange_gray_plates(
         return None;
     }
     // Factored T1^4 - T2^4: the direct difference cancelled
-    // for near-equal plate temperatures.
-    ok(HEAT_STEFAN_BOLTZMANN_W_M2_K4
-        * area
-        * (t1_k - t2_k)
-        * (t1_k + t2_k)
-        * (t1_k * t1_k + t2_k * t2_k)
-        / (1.0 / emissivity1 + 1.0 / emissivity2 - 1.0))
+    // for near-equal plate temperatures. Denominator as
+    // (e1 + e2 - e1 e2)/(e1 e2) in scaled arithmetic:
+    // 1/e overflowed for subnormal emissivities although
+    // sigma A T^4 e/2 is representable.
+    let e1 = ScaledFloat::from_f64(emissivity1);
+    let e2 = ScaledFloat::from_f64(emissivity2);
+    let denom = e1.add(e2).sub(e1.mul(e2)).div(e1.mul(e2));
+    ScaledFloat::from_f64(HEAT_STEFAN_BOLTZMANN_W_M2_K4)
+        .mul(ScaledFloat::from_f64(area))
+        .mul(ScaledFloat::from_f64(t1_k - t2_k))
+        .mul(ScaledFloat::from_f64(t1_k + t2_k))
+        .mul(ScaledFloat::from_f64(t1_k * t1_k + t2_k * t2_k))
+        .div(denom)
+        .to_f64()
+        .and_then(ok)
 }
 /// Straight-fin efficiency with adiabatic tip, `tanh(m L) / (m L)` (dimensionless, in `(0, 1]`).
 pub fn heat_fin_efficiency(
@@ -1221,6 +1268,13 @@ pub fn heat_fin_efficiency(
         .div(ScaledFloat::from_f64(k).mul(ScaledFloat::from_f64(cross_area)))
         .sqrt();
     let ml = m.mul(ScaledFloat::from_f64(length));
+    // Branch on the scaled magnitude, not to_f64: tiny mL
+    // (1e-640) underflows to_f64() to 0 and fell into the
+    // huge-mL 1/(mL) fallback, refusing an efficiency of 1.
+    if ml.cmp_abs(ScaledFloat::from_f64(1e-8)) == std::cmp::Ordering::Less {
+        // tanh(v)/v = 1 - v^2/3 + ...; v^2 < 1e-16 here.
+        return Some(1.0);
+    }
     match ml.to_f64() {
         Some(v) if pos(v) && v <= 20.0 => ok(v.tanh() / v),
         _ => ScaledFloat::from_f64(1.0).div(ml).to_f64(),
@@ -1822,14 +1876,28 @@ pub fn cycle_diesel_efficiency(
     {
         return None;
     }
-    if (cutoff_ratio - 1.0).abs() < 1.0e-12 {
+    if cutoff_ratio == 1.0 {
         return cycle_otto_efficiency(compression_ratio, gamma);
     }
-    // expm1/ln_1p factor: rc^gamma - 1 cancelled for rc
-    // barely above the Otto-shortcut threshold.
-    let factor = (gamma * (cutoff_ratio - 1.0).ln_1p()).exp_m1() / (gamma * (cutoff_ratio - 1.0));
-    let eta =
-        -(((1.0 - gamma) * (compression_ratio - 1.0).ln_1p()) + (factor - 1.0).ln_1p()).exp_m1();
+    // ln factor where factor = (rc^gamma - 1)/(gamma (rc - 1)).
+    // An absolute rc - 1 < 1e-12 Otto shortcut returned twice
+    // the true efficiency when r - 1 was equally small (the
+    // correction is O(rc - 1) absolutely but O(1) relative
+    // to eta). Series in w = rc - 1 for small w:
+    // ln factor = ln(expm1(u)/u) + ln(ln_1p(w)/w), u = gamma
+    // ln_1p(w), with ln(expm1(u)/u) = u/2 - u^2/24 + u^4/2880
+    // and ln(ln_1p(w)/w) = -w/2 + 5w^2/24 - w^3/8 + ...;
+    // direct log form otherwise.
+    let w = cutoff_ratio - 1.0;
+    let ln_factor = if w < 1e-4 {
+        let l = w.ln_1p();
+        let u = gamma * l;
+        (u / 2.0 - u * u / 24.0 + u.powi(4) / 2880.0)
+            + (-w / 2.0 + 5.0 * w * w / 24.0 - w * w * w / 8.0)
+    } else {
+        (gamma * w.ln_1p()).exp_m1().ln() - (gamma * w).ln()
+    };
+    let eta = -(((1.0 - gamma) * (compression_ratio - 1.0).ln_1p()) + ln_factor).exp_m1();
     if fin(eta) && (0.0..1.0).contains(&eta) {
         Some(eta)
     } else {
@@ -2027,7 +2095,10 @@ pub fn nozzle_critical_pressure_ratio(gamma: f64) -> Option<f64> {
     if !partb_gamma_ok(gamma) {
         return None;
     }
-    ok((2.0 / (gamma + 1.0)).powf(gamma / (gamma - 1.0)))
+    // exp(-gamma/(gamma-1) * ln_1p((gamma-1)/2)): the base
+    // 2/(gamma+1) rounds to exactly 1 for gamma = 1 + 2^-52,
+    // returning 1 instead of ~e^-1/2.
+    ok((-gamma / (gamma - 1.0) * ((gamma - 1.0) / 2.0).ln_1p()).exp())
 }
 /// Choked (maximum) mass flux, kg/(s*m^2) of throat area, for stagnation pressure `p0_pa`, stagnation temperature `t0_k` and specific
 /// gas constant `r_j_per_kg_k`: `G = p0/sqrt(T0) * sqrt(gamma/R) * (1 + (gamma-1)/2)^(-(gamma+1)/(2(gamma-1)))`.
@@ -2045,10 +2116,10 @@ pub fn nozzle_choked_mass_flux_kg_per_s_m2(
     {
         return None;
     }
-    let exponent = -(gamma + 1.0) / (2.0 * (gamma - 1.0));
+    // Log form for the same gamma -> 1 base rounding.
     ok(p0_pa / t0_k.sqrt()
         * (gamma / r_j_per_kg_k).sqrt()
-        * (1.0 + 0.5 * (gamma - 1.0)).powf(exponent))
+        * (-(gamma + 1.0) / (2.0 * (gamma - 1.0)) * (0.5 * (gamma - 1.0)).ln_1p()).exp())
 }
 /// Ratios across a normal shock wave (state 2 downstream / state 1 upstream).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2070,10 +2141,29 @@ pub fn gas_normal_shock(mach1: f64, gamma: f64) -> Option<NormalShock> {
     let rho_ratio = (gamma + 1.0) * m2_sq / ((gamma - 1.0) * m2_sq + 2.0);
     let t_ratio = p_ratio / rho_ratio;
     let mach2 = (((gamma - 1.0) * m2_sq + 2.0) / (2.0 * gamma * m2_sq - (gamma - 1.0))).sqrt();
-    // Rayleigh pitot formula for p02/p01.
-    let p0_ratio = (((gamma + 1.0) * m2_sq) / ((gamma - 1.0) * m2_sq + 2.0))
-        .powf(gamma / (gamma - 1.0))
-        * ((gamma + 1.0) / (2.0 * gamma * m2_sq - (gamma - 1.0))).powf(1.0 / (gamma - 1.0));
+    // Rayleigh pitot formula for p02/p01 in log form: at
+    // gamma = 1.001 the two factors overflow/underflow to
+    // inf * 0 and refused the whole shock. ln p0 =
+    // [gamma ln A + ln B] / (gamma - 1) with ln A / ln B by
+    // ln_1p; series in eps = gamma - 1 below 1e-4, where
+    // the numerator cancels (it vanishes at eps = 0).
+    let eps = gamma - 1.0;
+    let ln_p0 = if eps < 1e-4 {
+        let m2 = m2_sq;
+        let c = 1.0 - 1.0 / (2.0 * m2);
+        let a1 = (1.0 - m2) / 2.0;
+        let b1 = -0.5 + 1.0 / (2.0 * m2);
+        let a2 = (m2 * m2 - 1.0) / 8.0;
+        let b2 = -1.0 / 8.0 + c * c / 2.0;
+        let a3 = (1.0 - m2 * m2 * m2) / 24.0;
+        let b3 = 1.0 / 24.0 - c * c * c / 3.0;
+        m2.ln() + (a1 + b1) + eps * (a2 + b2 + a1) + eps * eps * (a3 + b3 + a2)
+    } else {
+        let ln_a = ((2.0 * m2_sq - 2.0) / (eps * m2_sq + 2.0)).ln_1p();
+        let ln_b = -(2.0 * gamma * (m2_sq - 1.0) / (gamma + 1.0)).ln_1p();
+        (gamma * ln_a + ln_b) / eps
+    };
+    let p0_ratio = ln_p0.exp();
     if [p_ratio, t_ratio, rho_ratio, mach2, p0_ratio]
         .iter()
         .any(|x| !fin(*x) || *x <= 0.0)
@@ -3337,18 +3427,29 @@ fn ml23_linkage_distance(
             } else {
                 0.0
             };
+            // Average linkage summed in scaled arithmetic:
+            // 16384 pairwise distances of 1e308 overflowed
+            // the f64 accumulator before the division,
+            // refusing a representable mean height.
+            let mut acc_scaled = ScaledFloat::zero();
             for &i in a {
                 for &j in b {
                     let dist = ml23_distance(&points[i], &points[j])?;
                     acc = match linkage {
                         Linkage23::Single => acc.min(dist),
                         Linkage23::Complete => acc.max(dist),
-                        _ => acc + dist, // Average: summed, divided below
+                        _ => acc,
                     };
+                    if linkage == Linkage23::Average {
+                        acc_scaled = acc_scaled.add(ScaledFloat::from_f64(dist));
+                    }
                 }
             }
             if linkage == Linkage23::Average {
-                acc /= (a.len() * b.len()) as f64;
+                return acc_scaled
+                    .div_f64((a.len() * b.len()) as f64)
+                    .to_f64()
+                    .and_then(ok);
             }
             ok(acc)
         }
@@ -4203,7 +4304,15 @@ pub fn idw_interpolate(
     }
     let (mut num, mut den) = (0.0, 0.0);
     for i in 0..n {
-        let w = (d_min / dists[i]).powf(power);
+        // Log form when the ratio underflows: d_min/d = 0
+        // zeroed a far point whose weight is ~1 at tiny
+        // power (exp(power * ln(d_min/d)) ~ 1).
+        let ratio = d_min / dists[i];
+        let w = if ratio < 1e-8 {
+            (power * (d_min.ln() - dists[i].ln())).exp()
+        } else {
+            ratio.powf(power)
+        };
         if !fin(w) {
             return None;
         }
@@ -4341,8 +4450,26 @@ pub fn variogram_value(
     }
     // 1 - rho formed without cancellation: rho rounded to
     // exactly 1 at tiny h/range, zeroing the semivariance
-    // however large the sill.
+    // however large the sill. At tiny t the product
+    // sill * (1 - rho) is formed in scaled arithmetic from
+    // h and range separately: t itself underflows to 0 for
+    // h = 1e-300, range = 1e308 although sill * 3h/range
+    // is representable.
     let t = h / range;
+    if t < 1e-8 {
+        let hs = ScaledFloat::from_f64(h);
+        let rs = ScaledFloat::from_f64(range);
+        let sill_sf = ScaledFloat::from_f64(sill);
+        let term = match model {
+            VariogramModel23::Spherical => sill_sf.mul(hs).div(rs).mul_f64(1.5),
+            VariogramModel23::Exponential => sill_sf.mul(hs).div(rs).mul_f64(3.0 * (1.0 - 1.5 * t)),
+            VariogramModel23::Gaussian => sill_sf.mul(hs).mul(hs).div(rs).div(rs).mul_f64(3.0),
+        };
+        return ScaledFloat::from_f64(nugget)
+            .add(term)
+            .to_f64()
+            .and_then(ok);
+    }
     let one_minus_rho = match model {
         VariogramModel23::Spherical => {
             if t >= 1.0 {

@@ -702,8 +702,15 @@ pub fn weibull_reliability(shape: f64, scale: f64, t: f64) -> Option<f64> {
     if positive(shape).is_none() || positive(scale).is_none() || !t.is_finite() || t < 0.0 {
         return None;
     }
-    let x = fin((t / scale).powf(shape))?;
-    prob((-x).exp())
+    if t == 0.0 {
+        return Some(1.0);
+    }
+    // Log form: t/scale overflowed to inf (refused) or
+    // underflowed to 0 (read reliability 1) although
+    // (t/scale)^shape is ordinary at extreme ratios with
+    // small shape. exp(-exp(y)) saturates honestly at
+    // both ends.
+    prob((-((shape * (t.ln() - scale.ln())).exp())).exp())
 }
 
 /// Weibull hazard h(t) = (k/λ)(t/λ)^(k−1); at t = 0 this is
@@ -1053,7 +1060,20 @@ pub fn mixed_nash_2x2(row_pay: &[Vec<f64>], col_pay: &[Vec<f64>]) -> Option<(f64
     // Column mixes q on col 0 to make the row player
     // indifferent: q(a-c) + (1-q)(b-d) = 0 in row payoffs
     // [[a,b],[c,d]].
-    let (a, b, c, d) = (row_pay[0][0], row_pay[0][1], row_pay[1][0], row_pay[1][1]);
+    // Scale each matrix by its max magnitude first: payoff
+    // differences overflowed to inf at 1e308 scale although
+    // the mixes are scale-invariant.
+    let scale = |pay: &[Vec<f64>]| pay.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+    let (rs, cs) = (scale(row_pay), scale(col_pay));
+    if rs == 0.0 || cs == 0.0 {
+        return None;
+    }
+    let (a, b, c, d) = (
+        row_pay[0][0] / rs,
+        row_pay[0][1] / rs,
+        row_pay[1][0] / rs,
+        row_pay[1][1] / rs,
+    );
     let denom_q = (a - c) - (b - d);
     if denom_q == 0.0 {
         return None;
@@ -1061,7 +1081,12 @@ pub fn mixed_nash_2x2(row_pay: &[Vec<f64>], col_pay: &[Vec<f64>]) -> Option<(f64
     let q = (d - b) / denom_q;
     // Row mixes p on row 0 to make the column player
     // indifferent in column payoffs [[e,f],[g,h]].
-    let (e, f, g, h) = (col_pay[0][0], col_pay[0][1], col_pay[1][0], col_pay[1][1]);
+    let (e, f, g, h) = (
+        col_pay[0][0] / cs,
+        col_pay[0][1] / cs,
+        col_pay[1][0] / cs,
+        col_pay[1][1] / cs,
+    );
     let denom_p = (e - f) - (g - h);
     if denom_p == 0.0 {
         return None;
@@ -2742,15 +2767,15 @@ pub fn second_order_metrics(omega_n: f64, zeta: f64) -> Option<SecondOrderMetric
         })
     } else {
         // Dominant pole magnitude: ωn(ζ - sqrt(ζ²-1))
-        // = ωn/(ζ + sqrt(ζ²-1)). The direct form overflowed
-        // zeta^2 at huge zeta, giving -inf pole and -0.0
-        // settling/rise times; sqrt via hypot-style scaling.
-        let root = if zeta > 1e150 {
-            zeta * (1.0 - 0.5 / (zeta * zeta))
+        // = (ωn/ζ) / (1 + sqrt(1 - ζ^-2)). Forming
+        // ζ + sqrt(ζ²-1) overflowed at ζ = ωn = 1e308
+        // although the pole is 0.5.
+        let root_ratio = if zeta > 1e150 {
+            (1.0 - (1.0 / zeta) * (1.0 / zeta)).sqrt()
         } else {
-            (zeta * zeta - 1.0).sqrt()
+            ((zeta - 1.0) * (zeta + 1.0)).sqrt() / zeta
         };
-        let dom = omega_n / (zeta + root);
+        let dom = (omega_n / zeta) / (1.0 + root_ratio);
         Some(SecondOrderMetrics {
             overshoot_percent: 0.0,
             peak_time: None,

@@ -303,7 +303,10 @@ pub fn spherical_harmonic(l: usize, m: i32, theta: f64, phi: f64) -> Option<Comp
     // degree (Y_90^90 came out 0); the normalised values
     // stay O(1) throughout.
     let x = theta.cos();
-    let somx2 = ((1.0 - x) * (1.0 + x)).max(0.0).sqrt();
+    // sin(theta) directly: recovering it from cos(theta)
+    // lost theta^2 to rounding (Y_1^1 at theta = 1e-8
+    // read -0.0). theta in [0, pi] is validated above.
+    let somx2 = theta.sin();
     let mut amp = 1.0 / (4.0 * std::f64::consts::PI).sqrt();
     for mm in 1..=am {
         amp *= -somx2 * ((2 * mm + 1) as f64 / (2 * mm) as f64).sqrt();
@@ -3534,26 +3537,47 @@ pub fn kepler_solve_elliptic(mean_anomaly: f64, eccentricity: f64) -> Option<f64
     }
     let turns = (mean_anomaly / (2.0 * std::f64::consts::PI)).round();
     let m = mean_anomaly - turns * 2.0 * std::f64::consts::PI;
+    // Bracket [m-1, m+1] (E = m + e sin E, e < 1) with
+    // safeguarded Newton: plain Newton from +pi diverged
+    // for m < 0, e -> 1 (first step lands where f' ~ 0,
+    // next jumps hundreds of radians) and refused.
+    let (mut lo, mut hi) = (m - 1.0, m + 1.0);
     let mut e_anom = if eccentricity < 0.8 {
         m
     } else {
-        std::f64::consts::PI
-    };
-    for _ in 0..100 {
-        let f = e_anom - eccentricity * e_anom.sin() - m;
-        let fp = 1.0 - eccentricity * e_anom.cos();
-        let step = f / fp;
-        e_anom -= step;
-        if step.abs() <= 1e-14 {
-            let v = e_anom + turns * 2.0 * std::f64::consts::PI;
-            return fin(v).then_some(v);
-        }
+        std::f64::consts::PI.copysign(m)
     }
-    None
+    .clamp(lo, hi);
+    for _ in 0..200 {
+        let f = e_anom - eccentricity * e_anom.sin() - m;
+        if f > 0.0 {
+            hi = e_anom;
+        } else if f < 0.0 {
+            lo = e_anom;
+        } else {
+            break;
+        }
+        if hi - lo <= 1e-15 {
+            e_anom = 0.5 * (lo + hi);
+            break;
+        }
+        let fp = 1.0 - eccentricity * e_anom.cos();
+        let newton = e_anom - f / fp;
+        e_anom = if newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    let v = e_anom + turns * 2.0 * std::f64::consts::PI;
+    fin(v).then_some(v)
 }
 
 /// Solve hyperbolic Kepler's equation `M = e sinh H - H` for
-/// `H` (`e > 1`) by Newton iteration with a logarithmic start.
+/// `H` (`e > 1`) by bracketed Newton on the scaled equation
+/// `sinh H - H/e = M/e`, so neither `2M/e` nor `e sinh H`
+/// materialises (both overflowed, refusing representable H
+/// at M = 1e308 and at e = 1e308).
 pub fn kepler_solve_hyperbolic(mean_anomaly: f64, eccentricity: f64) -> Option<f64> {
     if !fin(mean_anomaly) || !fin(eccentricity) || eccentricity <= 1.0 {
         return None;
@@ -3563,23 +3587,56 @@ pub fn kepler_solve_hyperbolic(mean_anomaly: f64, eccentricity: f64) -> Option<f
     }
     let sign = mean_anomaly.signum();
     let m = mean_anomaly.abs();
-    let mut h = (2.0 * m / eccentricity + 1.0).ln().max(1e-6);
-    for _ in 0..100 {
-        let f = eccentricity * h.sinh() - h - m;
-        let fp = eccentricity * h.cosh() - 1.0;
-        if fp <= 0.0 || !fin(f) || !fin(fp) {
-            return None;
-        }
-        let step = f / fp;
-        h -= step;
-        if h < 0.0 {
-            h = 0.0;
-        }
-        if step.abs() <= 1e-14 * (1.0 + h) {
-            return fin(sign * h).then_some(sign * h);
+    let e = eccentricity;
+    let r = m / e;
+    if r == 0.0 {
+        // H ~ M/(e-1) is below the subnormal floor.
+        return Some(0.0);
+    }
+    let g = |h: f64| h.sinh() - h / e - r;
+    let mut lo = 0.0f64;
+    let mut hi = if r > 1.0 {
+        (2.0f64.ln() + m.ln() - e.ln() + 1.0).max(1.0)
+    } else {
+        1.0
+    };
+    while g(hi) < 0.0 {
+        hi *= 2.0;
+        if hi > 2000.0 {
+            break;
         }
     }
-    None
+    let mut h = if r > 1.0 {
+        (2.0f64.ln() + m.ln() - e.ln()).clamp(lo, hi)
+    } else {
+        r.min(hi)
+    };
+    for _ in 0..300 {
+        let gv = g(h);
+        if gv > 0.0 {
+            hi = h;
+        } else if gv < 0.0 {
+            lo = h;
+        } else {
+            break;
+        }
+        if hi - lo <= 1e-15 * (1.0 + h) {
+            h = 0.5 * (lo + hi);
+            break;
+        }
+        let gp = h.cosh() - 1.0 / e;
+        let newton = if gp.is_finite() && gp > 0.0 {
+            h - gv / gp
+        } else {
+            f64::NAN
+        };
+        h = if newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    fin(sign * h).then_some(sign * h)
 }
 
 /// Barker's equation for parabolic orbits: solve

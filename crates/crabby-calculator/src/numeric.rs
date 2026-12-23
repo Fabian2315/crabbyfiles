@@ -270,6 +270,21 @@ impl ScaledFloat {
         self.div(ScaledFloat::from_f64(v))
     }
 
+    pub(crate) fn cbrt(self) -> ScaledFloat {
+        if self.is_zero() || !self.mantissa.is_finite() {
+            return ScaledFloat {
+                mantissa: self.mantissa.cbrt(),
+                exponent: 0,
+            };
+        }
+        // value = mantissa * 2^exponent, exponent = 3k + r:
+        // cbrt = cbrt(mantissa * 2^r) * 2^k, sign preserved
+        // by f64::cbrt on the signed mantissa.
+        let k = self.exponent.div_euclid(3);
+        let r = self.exponent.rem_euclid(3);
+        ScaledFloat::normalized((self.mantissa * (1u32 << r) as f64).cbrt(), k)
+    }
+
     pub(crate) fn sqrt(self) -> ScaledFloat {
         if self.is_zero() || self.mantissa < 0.0 {
             return ScaledFloat {

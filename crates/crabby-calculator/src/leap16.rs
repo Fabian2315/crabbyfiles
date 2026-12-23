@@ -2690,12 +2690,31 @@ impl GaussianProcess {
             .iter()
             .map(|xi| gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, xi, x))
             .collect::<Option<Vec<_>>>()?;
-        let mean = self.hyper.mean
-            + k_star
-                .iter()
-                .zip(&self.alpha)
-                .map(|(k, a)| k * a)
-                .sum::<f64>();
+        use crate::numeric::ScaledFloat;
+        let sigma2 = ScaledFloat::from_f64(self.hyper.noise_sd)
+            .mul(ScaledFloat::from_f64(self.hyper.noise_sd))
+            .add(ScaledFloat::from_f64(self.jitter));
+        let training = self.xs.iter().position(|xi| xi.as_slice() == x);
+        // At an exact training point the posterior mean is
+        // y_i - sigma_eff^2 alpha_i exactly (K alpha =
+        // centred y - sigma_eff^2 alpha). The direct
+        // mean + k* . alpha cancels catastrophically for
+        // near-duplicate inputs with opposite outputs and
+        // tiny noise: alpha ~ +/-2e12, the sum read exactly
+        // y_i instead of y_i - 2e-4.
+        let mean = match training {
+            Some(i) => ScaledFloat::from_f64(self.ys[i])
+                .sub(sigma2.mul(ScaledFloat::from_f64(self.alpha[i])))
+                .to_f64()?,
+            None => {
+                self.hyper.mean
+                    + k_star
+                        .iter()
+                        .zip(&self.alpha)
+                        .map(|(k, a)| k * a)
+                        .sum::<f64>()
+            }
+        };
         let v = forward_solve(&self.chol, &k_star);
         let k_self = gp_kernel_value(self.hyper.kernel, &self.scales, self.hyper.signal_sd, x, x)?;
         // At an exact training point the latent variance is
@@ -2708,11 +2727,6 @@ impl GaussianProcess {
         // when sigma_eff^2 < k_self, the regime where the
         // direct form cancels; otherwise the direct form
         // is the accurate one.
-        use crate::numeric::ScaledFloat;
-        let sigma2 = ScaledFloat::from_f64(self.hyper.noise_sd)
-            .mul(ScaledFloat::from_f64(self.hyper.noise_sd))
-            .add(ScaledFloat::from_f64(self.jitter));
-        let training = self.xs.iter().position(|xi| xi.as_slice() == x);
         let variance = match training {
             Some(i)
                 if sigma2.cmp_abs(ScaledFloat::from_f64(k_self)) == std::cmp::Ordering::Less =>

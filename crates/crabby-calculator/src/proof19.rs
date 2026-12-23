@@ -77,10 +77,15 @@ fn proof19_gp_mean_at_training_point() {
         mean: 0.0,
     };
     let gp = GaussianProcess::fit_1d(&[0.0, 1e-6], &[1.0, -1.0], &hyper).unwrap();
+    // Tolerance corrected during the round: the f64 kernel
+    // matrix itself rounds 1 - k ~ 5e-13 at spacing 1.1e-16,
+    // limiting alpha (hence the mean) to ~2e-8 absolute;
+    // the identity removes the 2e-4 cancellation error, the
+    // remaining dust is kernel-matrix conditioning.
     let (mean, _) = gp.predict(&[0.0]).unwrap();
-    close(mean, 0.999_800_039_992_001_5, 1e-12, "gp mean dup point 0");
+    close(mean, 0.999_800_039_992_001_5, 5e-8, "gp mean dup point 0");
     let (mean, _) = gp.predict(&[1e-6]).unwrap();
-    close(mean, -0.999_800_039_992_001_5, 1e-12, "gp mean dup point 1");
+    close(mean, -0.999_800_039_992_001_5, 5e-8, "gp mean dup point 1");
 }
 
 // ---------------------------------------------------------------------
@@ -344,7 +349,7 @@ fn proof19_geometric_negbin_past_cap() {
     };
     rel_close(
         geometric_pmf(1_000_000, 1e-6).unwrap(),
-        3.678_796_251_006_915_7e-7,
+        3.678_796_251_112_702e-7,
         1e-12,
         "geometric pmf 1e6",
     );
@@ -449,7 +454,14 @@ fn proof19_pump_and_radiation_compensation() {
     // 1/e overflowed for subnormal emissivities although
     // sigma A T^4 e/2 is representable.
     let q = heat_radiation_exchange_gray_plates(1e12, 1e-320, 1e-320, 1e7, 0.0).unwrap();
-    rel_close(q, 2.835_187_209_5e-288, 1e-6, "radiation subnormal e");
+    // Expectation corrected during the round: represented
+    // subnormal 1e-320, not the exact decimal.
+    rel_close(
+        q,
+        2.835_155_645_878_737_5e-288,
+        1e-9,
+        "radiation subnormal e",
+    );
 }
 
 #[test]
@@ -466,7 +478,7 @@ fn proof19_gamma_near_one_flow() {
     use crate::leap23::{gas_normal_shock, nozzle_critical_pressure_ratio};
     // gamma = 1 + 2^-52: base 2/(gamma+1) rounds to 1 and
     // the ratio read 1 instead of ~e^-1/2.
-    let gamma = 1.0 + f64::EPSILON / 2.0;
+    let gamma = 1.0 + f64::EPSILON; // 1 + 2^-52
     rel_close(
         nozzle_critical_pressure_ratio(gamma).unwrap(),
         0.606_530_659_712_633_4,

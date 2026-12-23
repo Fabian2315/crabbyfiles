@@ -1257,20 +1257,52 @@ fn erfc_nonneg(x: f64) -> f64 {
     }
 }
 
-/// Largest trial count the binomial helpers accept. The PMF
-/// sums O(min(k, n-k)) log terms and the CDF walks O(n)
-/// recurrence steps; without a cap a hostile `n` (up to
-/// u32::MAX) would stall for minutes.
+/// Trial count past which the binomial helpers switch from
+/// the O(n) recurrence / log-sum to O(1) KL/Stirling and
+/// incomplete-beta forms. (Formerly a refusal cap: Bin(1e6,
+/// 1/2) at the mode refused although the probability is
+/// ordinary. The O(1) forms keep hostile n = u32::MAX from
+/// stalling, which was the cap's purpose.)
 pub const MAX_BINOMIAL_N: u32 = 100_000;
+
+/// ln P(X = k) for X ~ Bin(n, p), 0 < p < 1, in KL form:
+/// -n KL(k/n || p) - (1/2) ln(2 pi n q (1-q)) + Stirling
+/// corrections. The log-coefficient sum and the lgamma
+/// difference both cancel ~n-magnitude terms at the mode
+/// for large n. Small k or n-k goes through ln_beta, whose
+/// small-parameter expansion stays accurate there.
+fn ln_binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
+    let (nf, kf) = (n as f64, k as f64);
+    if k == 0 {
+        return Some(nf * (-p).ln_1p());
+    }
+    if k == n {
+        return Some(nf * p.ln());
+    }
+    if k.min(n - k) < 32 {
+        return Some(
+            -crate::applied::ln_beta(kf + 1.0, nf - kf + 1.0)? - (nf + 1.0).ln()
+                + kf * p.ln()
+                + (nf - kf) * (-p).ln_1p(),
+        );
+    }
+    let q = kf / nf;
+    // KL(q || p) with ln1p ratios so q ~ p stays accurate.
+    let kl = q * ((q - p) / p).ln_1p() + (1.0 - q) * ((p - q) / (1.0 - p)).ln_1p();
+    let corr = 1.0 / (12.0 * nf) - 1.0 / (12.0 * kf) - 1.0 / (12.0 * (nf - kf));
+    Some(-nf * kl - 0.5 * (2.0 * std::f64::consts::PI * nf * q * (1.0 - q)).ln() + corr)
+}
 
 /// Binomial probability of exactly `k` successes in `n` trials
 /// with success probability `p`. Log-space coefficient, so
-/// large n does not overflow; `None` for invalid inputs or
-/// `n` over [`MAX_BINOMIAL_N`]. Probabilities too small for
-/// f64 underflow to 0.
+/// large n does not overflow; `None` for invalid inputs.
+/// Probabilities too small for f64 underflow to 0.
 pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
-    if k > n || n > MAX_BINOMIAL_N || !(0.0..=1.0).contains(&p) {
+    if k > n || !(0.0..=1.0).contains(&p) {
         return None;
+    }
+    if n > MAX_BINOMIAL_N && p > 0.0 && p < 1.0 {
+        return Some(ln_binomial_pmf(n, k, p)?.exp().clamp(0.0, 1.0));
     }
     if p == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
@@ -1295,8 +1327,12 @@ pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
 /// so it is O(n) with every ratio <= 1: no overflow, and an
 /// underflowed starting term correctly means 0 or 1.
 pub fn binomial_cdf(n: u32, k: u32, p: f64) -> Option<f64> {
-    if n > MAX_BINOMIAL_N || !(0.0..=1.0).contains(&p) {
+    if !(0.0..=1.0).contains(&p) {
         return None;
+    }
+    if n > MAX_BINOMIAL_N && k < n && p > 0.0 && p < 1.0 {
+        // P(X <= k) = I_{1-p}(n-k, k+1), O(1) in n.
+        return regularized_beta_xy(1.0 - p, p, (n - k) as f64, (k + 1) as f64);
     }
     if k >= n {
         return Some(1.0);
@@ -1708,19 +1744,35 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
 }
 
 /// Poisson PMF/CDF for mean `lambda`. Log-space PMF; CDF by
-/// recurrence from k downward/upward like the binomial.
-/// `None` for invalid inputs or lambda over the cap.
+/// recurrence from k downward/upward like the binomial,
+/// switching to KL / incomplete-gamma forms past the caps
+/// below (formerly refusals: Poisson(1e6) at the mode
+/// refused although the probability is ordinary).
+/// `None` for invalid inputs.
 pub const MAX_POISSON_LAMBDA: f64 = 100_000.0;
 
 pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
-    // Cap first: the ln-factorial sum used to run over
-    // 2..=k before this check, so k = u32::MAX burned
-    // billions of ln evaluations to return None.
-    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
+    if !lambda.is_finite() || lambda < 0.0 {
         return None;
     }
     if lambda == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
+    }
+    if lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
+        // KL/Stirling form: -lambda + k ln lambda -
+        // lgamma(k+1) cancels ~k ln k terms at the mode
+        // for large k. ln pmf = -(lambda-k) + k ln(lambda/k)
+        // - (1/2) ln(2 pi k) - 1/(12k) + 1/(360 k^3).
+        let kf = k as f64;
+        let ln_pmf = if k < 32 {
+            -lambda + kf * lambda.ln() - ln_gamma(kf + 1.0)?
+        } else {
+            -(lambda - kf) + kf * (lambda.ln() - kf.ln())
+                - 0.5 * (2.0 * std::f64::consts::PI * kf).ln()
+                - 1.0 / (12.0 * kf)
+                + 1.0 / (360.0 * kf * kf * kf)
+        };
+        return Some(ln_pmf.exp().clamp(0.0, 1.0));
     }
     let ln_fact = ln_gamma(k as f64 + 1.0)?;
     Some(
@@ -1731,11 +1783,15 @@ pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
 }
 
 pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
-    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
+    if !lambda.is_finite() || lambda < 0.0 {
         return None;
     }
     if lambda == 0.0 {
         return Some(1.0);
+    }
+    if lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
+        // P(X <= k) = Q(k+1, lambda), O(1) in k.
+        return crate::applied::regularized_gamma_q(k as f64 + 1.0, lambda);
     }
     if (k as f64) < lambda {
         let mut term = poisson_pmf(lambda, k)?;
@@ -1780,12 +1836,10 @@ fn ln_gamma(x: f64) -> Option<f64> {
     crate::engine::lgamma(x).ok()
 }
 
-/// Regularised incomplete beta I_x(a, b), a/b > 0, x in [0, 1].
-/// Delegates to the applied kernel, which handles the
-/// large-shape regimes (Stirling front factor, step limit)
-/// this module's old copy overflowed or refused on.
-fn regularized_beta(x: f64, a: f64, b: f64) -> Option<f64> {
-    crate::applied::regularized_incomplete_beta(x, a, b)
+/// I_x(a, b) with y = 1 - x formed accurately by the caller
+/// (see applied::regularized_incomplete_beta_xy).
+fn regularized_beta_xy(x: f64, y: f64, a: f64, b: f64) -> Option<f64> {
+    crate::applied::regularized_incomplete_beta_xy(x, y, a, b)
 }
 
 /// Student-t CDF at `t` with `df` degrees of freedom
@@ -1819,10 +1873,15 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
     // overflowed at |t| > 1e154, zeroing representable
     // tails (student_t_cdf(-1e200, 1) ~ 3.18e-201).
     let log_ratio = 2.0 * (t.abs().ln() - 0.5 * df.ln());
-    let x = if log_ratio > 0.0 {
-        (-log_ratio).exp() / (1.0 + (-log_ratio).exp())
+    // x and y = 1 - x = (t^2/df) / (1 + t^2/df) both formed
+    // accurately: at tiny t x rounds to exactly 1 and the
+    // CDF read exactly 0.5, losing the pdf(0) * t offset.
+    let (x, y) = if log_ratio > 0.0 {
+        let u = (-log_ratio).exp();
+        (u / (1.0 + u), 1.0 / (1.0 + u))
     } else {
-        1.0 / (1.0 + log_ratio.exp())
+        let u = log_ratio.exp();
+        (1.0 / (1.0 + u), u / (1.0 + u))
     };
     let ib = if x < 1e-8 {
         // I_x(a, 1/2) ~ x^a / (a B(a, 1/2)) for tiny x, in
@@ -1838,8 +1897,18 @@ pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
         // difference: lgamma(a) overflows at huge df.
         let ln_beta = crate::applied::ln_beta(a, 0.5)?;
         (a * ln_x - a.ln() - ln_beta).exp()
+    } else if y < 0.5 {
+        // I_x(a, 1/2) = 1 - I_y(1/2, a): form the small
+        // complement directly so 1 - ib/2 (or ib/2 below
+        // 0.5) does not cancel the offset from 0.5.
+        let complement = regularized_beta_xy(y, x, 0.5, df / 2.0)?;
+        return Some(if t > 0.0 {
+            0.5 + 0.5 * complement
+        } else {
+            0.5 - 0.5 * complement
+        });
     } else {
-        regularized_beta(x, df / 2.0, 0.5)?
+        regularized_beta_xy(x, y, df / 2.0, 0.5)?
     };
     Some(if t > 0.0 { 1.0 - 0.5 * ib } else { 0.5 * ib })
 }
@@ -2073,8 +2142,9 @@ pub fn chi_square_goodness_of_fit(observed: &[f64], expected: &[f64]) -> Option<
 // for nonsense instead of a NaN probability; discrete CDFs
 // walk a PMF recurrence with a bounded step count.
 
-/// Largest count argument the discrete helpers below accept
-/// (same bound as the binomial helpers, same reason).
+/// Count past which the discrete helpers below switch to
+/// O(1) / truncated forms (same bound as the binomial
+/// helpers; formerly a refusal cap).
 pub const MAX_DISTRIBUTION_N: u32 = 100_000;
 
 fn valid_probability(p: f64) -> bool {
@@ -2084,7 +2154,7 @@ fn valid_probability(p: f64) -> bool {
 /// Geometric PMF: probability the first success is on trial
 /// `k` (k >= 1) with per-trial success probability `p`.
 pub fn geometric_pmf(k: u32, p: f64) -> Option<f64> {
-    if k == 0 || k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+    if k == 0 || !valid_probability(p) {
         return None;
     }
     if p == 0.0 {
@@ -2104,7 +2174,7 @@ pub fn geometric_pmf(k: u32, p: f64) -> Option<f64> {
 /// before trial `k`. Closed form `1 - (1-p)^k`, computed via
 /// expm1/log1p so tiny p does not cancel to zero.
 pub fn geometric_cdf(k: u32, p: f64) -> Option<f64> {
-    if k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+    if !valid_probability(p) {
         return None;
     }
     if k == 0 || p == 0.0 {
@@ -2120,7 +2190,7 @@ pub fn geometric_cdf(k: u32, p: f64) -> Option<f64> {
 /// before the `r`-th success (r >= 1), per-trial success `p`.
 /// Log-space coefficient, like the binomial PMF.
 pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
-    if r == 0 || r > MAX_DISTRIBUTION_N || k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+    if r == 0 || !valid_probability(p) {
         return None;
     }
     if p == 0.0 {
@@ -2129,19 +2199,36 @@ pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
     if p == 1.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
     }
-    let ln_coeff = ln_gamma((k + r) as f64)? - ln_gamma(r as f64)? - ln_gamma((k + 1) as f64)?;
-    Some(
-        (ln_coeff + r as f64 * p.ln() + k as f64 * (-p).ln_1p())
-            .exp()
-            .clamp(0.0, 1.0),
-    )
+    let (kf, rf) = (k as f64, r as f64);
+    let ln_pmf = if r > MAX_DISTRIBUTION_N || k > MAX_DISTRIBUTION_N {
+        if k.min(r) < 32 {
+            // C(k+r-1, k) = 1 / ((k+r) B(r, k+1)).
+            -crate::applied::ln_beta(rf, kf + 1.0)? - (kf + rf).ln()
+                + rf * p.ln()
+                + kf * (-p).ln_1p()
+        } else {
+            // KL form over N = k+r-1 trials (see
+            // ln_binomial_pmf): ln pmf = -N KL(k/N || 1-p)
+            // - (1/2) ln(2 pi N q (1-q)) + corr + ln p.
+            let nf = kf + rf - 1.0;
+            let q = kf / nf;
+            let prob = 1.0 - p;
+            let kl = q * ((q - prob) / prob).ln_1p() + (1.0 - q) * ((prob - q) / p).ln_1p();
+            let corr = 1.0 / (12.0 * nf) - 1.0 / (12.0 * kf) - 1.0 / (12.0 * (nf - kf));
+            -nf * kl - 0.5 * (2.0 * std::f64::consts::PI * nf * q * (1.0 - q)).ln() + corr + p.ln()
+        }
+    } else {
+        let ln_coeff = ln_gamma(kf + rf)? - ln_gamma(rf)? - ln_gamma(kf + 1.0)?;
+        ln_coeff + rf * p.ln() + kf * (-p).ln_1p()
+    };
+    Some(ln_pmf.exp().clamp(0.0, 1.0))
 }
 
 /// Negative-binomial CDF: at most `k` failures before the
 /// `r`-th success, via the regularised incomplete beta
 /// identity P(X <= k) = I_p(r, k + 1).
 pub fn negative_binomial_cdf(k: u32, r: u32, p: f64) -> Option<f64> {
-    if r == 0 || r > MAX_DISTRIBUTION_N || k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+    if r == 0 || !valid_probability(p) {
         return None;
     }
     if p == 0.0 {
@@ -2150,7 +2237,7 @@ pub fn negative_binomial_cdf(k: u32, r: u32, p: f64) -> Option<f64> {
     if p == 1.0 {
         return Some(1.0);
     }
-    regularized_beta(p, r as f64, (k + 1) as f64)
+    regularized_beta_xy(p, 1.0 - p, r as f64, k as f64 + 1.0)
 }
 
 fn ln_choose(n: u32, k: u32) -> Option<f64> {
@@ -2166,13 +2253,53 @@ fn ln_choose(n: u32, k: u32) -> Option<f64> {
 /// marked items in the draw. `k` outside the attainable
 /// range is probability 0; impossible parameters are `None`.
 pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -> Option<f64> {
-    if population > MAX_DISTRIBUTION_N || successes > population || draws > population {
+    if successes > population || draws > population {
         return None;
     }
     let lo = draws.saturating_sub(population - successes);
     let hi = draws.min(successes);
     if k < lo || k > hi {
         return Some(0.0);
+    }
+    if population > MAX_DISTRIBUTION_N {
+        // KL/Stirling form over the 2x2 table (cells k,
+        // successes-k, draws-k, population-successes-draws+k
+        // against independence expectations): the three
+        // ln_choose lgamma differences cancel ~population
+        // terms at the mode. Small cells go through ln_beta
+        // ln_choose, whose expansion stays accurate there.
+        let (nf, sf, df, kf) = (population as f64, successes as f64, draws as f64, k as f64);
+        let cells = [kf, sf - kf, df - kf, nf - sf - df + kf];
+        if cells.iter().all(|c| *c >= 32.0) {
+            let expected = [
+                sf * df / nf,
+                sf * (nf - df) / nf,
+                (nf - sf) * df / nf,
+                (nf - sf) * (nf - df) / nf,
+            ];
+            let kl: f64 = cells
+                .iter()
+                .zip(&expected)
+                .map(|(c, e)| c * ((c - e) / e).ln_1p())
+                .sum();
+            // Stirling prefactors of the three ln_choose.
+            let pref = |n: f64, kk: f64| {
+                -0.5 * (2.0 * std::f64::consts::PI * kk * (n - kk) / n).ln() + 1.0 / (12.0 * n)
+                    - 1.0 / (12.0 * kk)
+                    - 1.0 / (12.0 * (n - kk))
+            };
+            let ln = -kl + pref(sf, kf) + pref(nf - sf, df - kf) - pref(nf, df);
+            return Some(ln.exp().clamp(0.0, 1.0));
+        }
+        let ln_choose_beta = |n: u32, kk: u32| -> Option<f64> {
+            Some(
+                -crate::applied::ln_beta(kk as f64 + 1.0, (n - kk) as f64 + 1.0)?
+                    - (n as f64 + 1.0).ln(),
+            )
+        };
+        let ln = ln_choose_beta(successes, k)? + ln_choose_beta(population - successes, draws - k)?
+            - ln_choose_beta(population, draws)?;
+        return Some(ln.exp().clamp(0.0, 1.0));
     }
     let ln = ln_choose(successes, k)? + ln_choose(population - successes, draws - k)?
         - ln_choose(population, draws)?;
@@ -2182,7 +2309,7 @@ pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -
 /// Hypergeometric CDF: at most `k` marked items, summed from
 /// the nearer tail by PMF recurrence (bounded steps).
 pub fn hypergeometric_cdf(k: u32, population: u32, successes: u32, draws: u32) -> Option<f64> {
-    if population > MAX_DISTRIBUTION_N || successes > population || draws > population {
+    if successes > population || draws > population {
         return None;
     }
     let lo = draws.saturating_sub(population - successes);
@@ -2201,6 +2328,42 @@ pub fn hypergeometric_cdf(k: u32, population: u32, successes: u32, draws: u32) -
         let denom_tail = population as i64 - successes as i64 - draws as i64 + i as i64 + 1;
         ((successes - i) as f64 * (draws - i) as f64) / ((i + 1) as f64 * denom_tail as f64)
     };
+    if population > MAX_DISTRIBUTION_N {
+        // Walk from k toward the nearer tail, truncating
+        // once the geometric tail bound is negligible: the
+        // full range can be ~u32::MAX/2 steps, but terms
+        // decay Gaussianly with sd <= sqrt(population)/2.
+        let mode = (((draws as u64 + 1) * (successes as u64 + 1)) / (population as u64 + 2)) as u32;
+        if k < mode {
+            let mut term = hypergeometric_pmf(k, population, successes, draws)?;
+            let mut total = term;
+            let mut i = k;
+            while i > lo {
+                // P(X=i-1)/P(X=i) = 1/ratio(i-1).
+                let down = 1.0 / ratio(i - 1);
+                term *= down;
+                total += term;
+                i -= 1;
+                if down < 1.0 && term * down / (1.0 - down) < 1e-17 {
+                    break;
+                }
+            }
+            return Some(total.clamp(0.0, 1.0));
+        }
+        let mut term = hypergeometric_pmf(k + 1, population, successes, draws)?;
+        let mut tail = term;
+        let mut i = k + 1;
+        while i < hi {
+            let up = ratio(i);
+            term *= up;
+            tail += term;
+            i += 1;
+            if up < 1.0 && term * up / (1.0 - up) < 1e-17 {
+                break;
+            }
+        }
+        return Some((1.0 - tail).clamp(0.0, 1.0));
+    }
     if k - lo <= hi - k {
         let mut term = hypergeometric_pmf(lo, population, successes, draws)?;
         let mut total = term;
@@ -2286,13 +2449,17 @@ pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
     // although x itself is a representable subnormal and
     // the CDF is moderate.
     let e = d2.ln() - d1.ln() - f.ln();
-    let x = if e > 0.0 {
+    // x and y = 1 - x both accurate: x alone rounds to 1
+    // when d2 << d1 f, although with d2/2 tiny the CDF is
+    // ~1e-7, not 1 (f_cdf(1, 1e8, 1e-8)).
+    let (x, y) = if e > 0.0 {
         let t = (-e).exp();
-        t / (1.0 + t)
+        (t / (1.0 + t), 1.0 / (1.0 + t))
     } else {
-        1.0 / (1.0 + e.exp())
+        let t = e.exp();
+        (1.0 / (1.0 + t), t / (1.0 + t))
     };
-    regularized_beta(x, d1 / 2.0, d2 / 2.0)
+    regularized_beta_xy(x, y, d1 / 2.0, d2 / 2.0)
 }
 
 /// One-way ANOVA result: F statistic, degrees of freedom
@@ -2374,13 +2541,14 @@ pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
     // F survival via the complementary incomplete beta:
     // 1 - f_cdf rounded to 0 for strong effects.
     let e = df_between.ln() + f_statistic.ln() - df_within.ln();
-    let x = if e > 0.0 {
+    let (x, y) = if e > 0.0 {
         let t = (-e).exp();
-        t / (1.0 + t)
+        (t / (1.0 + t), 1.0 / (1.0 + t))
     } else {
-        1.0 / (1.0 + e.exp())
+        let t = e.exp();
+        (1.0 / (1.0 + t), t / (1.0 + t))
     };
-    let p = regularized_beta(x, df_within / 2.0, df_between / 2.0)?;
+    let p = regularized_beta_xy(x, y, df_within / 2.0, df_between / 2.0)?;
     Some(Anova {
         f_statistic,
         df_between,
@@ -2985,8 +3153,10 @@ mod hardening_tests {
 
     #[test]
     fn binomial_caps_and_cdf_recurrence() {
-        assert!(binomial_pmf(MAX_BINOMIAL_N + 1, 0, 0.5).is_none());
-        assert!(binomial_cdf(MAX_BINOMIAL_N + 1, 0, 0.5).is_none());
+        // Past the former cap the O(1) forms answer:
+        // Bin(100001, 1/2) at k = 0 underflows to 0.
+        assert_eq!(binomial_pmf(MAX_BINOMIAL_N + 1, 0, 0.5), Some(0.0));
+        assert_eq!(binomial_cdf(MAX_BINOMIAL_N + 1, 0, 0.5), Some(0.0));
         assert!(binomial_pmf(10, 5, f64::NAN).is_none());
         // CDF recurrence agrees with summing the PMF.
         for (n, p) in [(20u32, 0.3f64), (50, 0.7), (100, 0.05)] {
@@ -3259,7 +3429,8 @@ mod hardening_tests {
         close(geometric_pmf(2, 0.0), 0.0);
         assert_eq!(geometric_pmf(0, 0.5), None);
         assert_eq!(geometric_cdf(3, 1.5), None);
-        assert_eq!(geometric_cdf(u32::MAX, 0.5), None);
+        // Past the former cap the closed form answers.
+        assert_eq!(geometric_cdf(u32::MAX, 0.5), Some(1.0));
         // Negative binomial: failures before r-th success.
         close(negative_binomial_pmf(0, 3, 0.5), 0.125);
         close(negative_binomial_pmf(2, 3, 0.5), 6.0 / 32.0);

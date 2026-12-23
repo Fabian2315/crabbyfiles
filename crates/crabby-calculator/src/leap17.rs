@@ -1737,13 +1737,20 @@ pub fn gaussian_mixture_em(
     // The 1e100 entry cap refused these representable fits
     // although prediction already accepted them. The scale
     // is at least sqrt(reg_covar) so the scaled
-    // regularisation reg/scale^2 stays <= 1; if it
-    // underflows f64 (regularisation negligible against a
-    // spread past ~1e162 * sqrt(reg)) the fit refuses
-    // rather than reporting a floored covariance.
+    // regularisation reg/scale^2 stays <= 1, and at most
+    // sqrt(reg_covar) * 1e140 so reg/scale^2 >= 1e-280
+    // stays representable: tight clusters 1e200 apart with
+    // reg 1e-6 have a representable model (covariance reg
+    // in the separated coordinate), but scaling by the full
+    // spread underflowed reg_scaled and refused. The cap
+    // is only usable while transformed deviations stay
+    // within the core entry cap (spread <= sqrt(reg) *
+    // 1e240); past that the fit still refuses rather than
+    // reporting a floored covariance.
     use crate::numeric::ScaledFloat;
     let center = data[0].clone();
-    let mut scale = ScaledFloat::from_f64(reg_covar).sqrt();
+    let sqrt_reg = ScaledFloat::from_f64(reg_covar).sqrt();
+    let mut scale = sqrt_reg;
     for row in data {
         for j in 0..dim {
             let dev = ScaledFloat::from_f64(row[j])
@@ -1753,6 +1760,10 @@ pub fn gaussian_mixture_em(
                 scale = dev;
             }
         }
+    }
+    let scale_cap = sqrt_reg.mul_f64(1e140);
+    if scale.cmp_abs(scale_cap) == std::cmp::Ordering::Greater {
+        scale = scale_cap;
     }
     let reg_scaled = ScaledFloat::from_f64(reg_covar)
         .div(scale.mul(scale))

@@ -240,15 +240,64 @@ pub fn black_scholes(
         crate::analysis::normal_cdf(-d2)
     };
     let theta_vol = spot * pdf_d1 * vol / (2.0 * sqrt_t);
+    // Difference form at small total vol (as black76 /
+    // the Asian payoff): spot * N(d1) - disc_strike * N(d2)
+    // cancels catastrophically at-the-money (spot = strike
+    // = 100, vol 1e-12: price 4e-11 from two ~50 terms).
+    // call = (spot - disc_strike) N(d2) + spot (N(d1) - N(d2)),
+    // put  = (disc_strike - spot) N(-d1) + disc_strike (N(d1) - N(d2)),
+    // with the CDF difference Simpson-integrated from the
+    // pdf in scaled arithmetic (a pdf past f64 underflow
+    // can still compensate a huge spot). Gated on
+    // s * |d2| < 1, where the terms cancel and Simpson
+    // resolves the pdf.
+    let cdf_diff = if s_vol < 0.25
+        && d1.is_finite()
+        && d2.is_finite()
+        && s_vol * d2.abs() < 1.0
+        && disc_strike.is_finite()
+    {
+        use crate::numeric::ScaledFloat;
+        let panels = 64usize;
+        let h = s_vol / panels as f64;
+        let pdf = |z: f64| {
+            // exp(-z^2/2) / sqrt(2 pi) as a scaled float.
+            let log_pdf = -0.5 * z * z - 0.5 * std::f64::consts::TAU.ln();
+            let k = (log_pdf / std::f64::consts::LN_2).floor();
+            ScaledFloat::from_f64((log_pdf - k * std::f64::consts::LN_2).exp()).shifted(k as i64)
+        };
+        let mut sum = pdf(d2).add(pdf(d1));
+        for i in 1..panels {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum = sum.add(pdf(d2 + i as f64 * h).mul_f64(weight));
+        }
+        Some(sum.mul_f64(h / 3.0))
+    } else {
+        None
+    };
     let (price, delta, theta, rho) = match kind {
         OptionKind::Call => (
-            spot * n_d1 - disc_strike * n_d2,
+            match cdf_diff {
+                Some(diff) => crate::numeric::ScaledFloat::from_f64(spot - disc_strike)
+                    .mul_f64(n_d2)
+                    .add(crate::numeric::ScaledFloat::from_f64(spot).mul(diff))
+                    .to_f64()
+                    .unwrap_or(f64::INFINITY),
+                None => spot * n_d1 - disc_strike * n_d2,
+            },
             n_d1,
             -theta_vol - rate * disc_strike * n_d2,
             rho_unit * n_d2,
         ),
         OptionKind::Put => (
-            disc_strike * n_neg_d2 - spot * n_neg_d1,
+            match cdf_diff {
+                Some(diff) => crate::numeric::ScaledFloat::from_f64(disc_strike - spot)
+                    .mul_f64(n_neg_d1)
+                    .add(crate::numeric::ScaledFloat::from_f64(disc_strike).mul(diff))
+                    .to_f64()
+                    .unwrap_or(f64::INFINITY),
+                None => disc_strike * n_neg_d2 - spot * n_neg_d1,
+            },
             -n_neg_d1,
             -theta_vol + rate * disc_strike * n_neg_d2,
             -rho_unit * n_neg_d2,
@@ -313,13 +362,18 @@ pub fn implied_volatility(
     let (mut lo, mut hi) = (0.0_f64, 5.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
+        if mid == lo || mid == hi {
+            break;
+        }
         let p = black_scholes(kind, spot, strike, rate, mid, years)?.price;
         if p < price {
             lo = mid;
         } else {
             hi = mid;
         }
-        if hi - lo < 1e-12 {
+        // Relative stopping rule: an absolute 1e-12 bracket
+        // returned ~2.8e-13 for a true vol of 1e-15.
+        if hi - lo <= 1e-12 * hi {
             break;
         }
     }
