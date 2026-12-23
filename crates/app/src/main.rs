@@ -712,12 +712,37 @@ pub(crate) enum ThumbJob {
     Film(Entry),
     Gallery(Entry),
     Preview(Entry),
+    /// Decode a folder's custom icon (desktop.ini / .directory)
+    /// off the UI thread; the core loader enforces the
+    /// relative-inside-folder trust rule.
+    FolderIcon(PathBuf, crabby_core::folder_custom::IconRef),
 }
 
 pub(crate) enum ThumbResult {
     Film(ThumbKey, Option<render::Image>),
     Gallery(PathBuf, Option<render::Image>),
     Preview(Box<PreviewData>),
+    FolderIcon(PathBuf, Option<render::Image>),
+}
+
+/// Decode one folder custom icon to a draw-ready image (at most
+/// 96x96). `None` for every refusal (leaving-folder reference,
+/// missing/corrupt/oversize file, PE resource, theme name): the
+/// listing keeps the kind icon plus badge, never a fake image.
+pub(crate) fn decode_folder_icon_image(
+    folder: &Path,
+    icon: &crabby_core::folder_custom::IconRef,
+) -> Option<render::Image> {
+    use crabby_core::folder_icon::{load_folder_icon, FolderIconData};
+    let loaded = load_folder_icon(folder, icon, 64).ok()?;
+    let img = match loaded.data {
+        FolderIconData::Pixels { argb } => render::Image::new(loaded.width, loaded.height, argb),
+        FolderIconData::Encoded { bytes, .. } => render::image::decode_image(&bytes).ok()?,
+    };
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    Some(img.thumbnail(96, 96))
 }
 
 fn spawn_thumb_workers() -> (
@@ -751,6 +776,10 @@ fn spawn_thumb_workers() -> (
                 }
                 ThumbJob::Preview(entry) => {
                     ThumbResult::Preview(Box::new(App::build_preview(&entry)))
+                }
+                ThumbJob::FolderIcon(folder, icon) => {
+                    let img = decode_folder_icon_image(&folder, &icon);
+                    ThumbResult::FolderIcon(folder, img)
                 }
             };
             if res_tx.send(result).is_err() {
@@ -831,6 +860,13 @@ struct App {
     /// not re-stat customization files every frame. Reloading
     /// a folder as the current listing rescans it.
     folder_custom_scanned: std::collections::HashSet<PathBuf>,
+    /// Decoded folder custom icons keyed by folder path (`None`
+    /// = refused/undecodable, cached so a hostile or broken icon
+    /// is not re-read every frame). Bounded; invalidated with
+    /// `folder_custom_cache` when a listing rescans.
+    folder_icon_cache: RefCell<std::collections::HashMap<PathBuf, Option<render::Image>>>,
+    /// Folder icons with a decode in flight.
+    folder_icon_pending: RefCell<std::collections::HashSet<PathBuf>>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
     /// Eased hover highlights keyed by surface (rows, buttons,
@@ -1071,6 +1107,8 @@ impl App {
             properties: None,
             folder_custom_cache: std::collections::HashMap::new(),
             folder_custom_scanned: std::collections::HashSet::new(),
+            folder_icon_cache: RefCell::new(std::collections::HashMap::new()),
+            folder_icon_pending: RefCell::new(std::collections::HashSet::new()),
             last_click: None,
             hover: Point::ZERO,
             hover_anim: RefCell::new(HoverMap::new(settings.reduce_motion)),
@@ -1512,6 +1550,15 @@ impl App {
                         changed = true;
                     }
                 }
+                ThumbResult::FolderIcon(folder, img) => {
+                    self.folder_icon_pending.borrow_mut().remove(&folder);
+                    let mut cache = self.folder_icon_cache.borrow_mut();
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(folder, img);
+                    changed = true;
+                }
             }
         }
         changed
@@ -1523,6 +1570,9 @@ impl App {
     pub(crate) fn refresh_folder_custom_cache(&mut self, parent: &Path, child_dirs: &[PathBuf]) {
         self.folder_custom_scanned.insert(parent.to_path_buf());
         self.folder_custom_cache
+            .retain(|path, _| path.parent() != Some(parent));
+        self.folder_icon_cache
+            .borrow_mut()
             .retain(|path, _| path.parent() != Some(parent));
         for (path, custom) in crabby_core::folder_custom::scan_listing_customizations(child_dirs) {
             self.folder_custom_cache.insert(path, custom);
@@ -1545,8 +1595,6 @@ impl App {
     }
 
     /// Whether the folder carries a custom icon reference.
-    /// Presence only: icon files are classified in Properties,
-    /// never loaded for the listing badge.
     pub(crate) fn entry_has_custom_icon(&self, entry: &Entry) -> bool {
         entry.is_dir
             && self
@@ -1555,13 +1603,78 @@ impl App {
                 .is_some_and(|custom| custom.icon.is_some())
     }
 
-    /// Small accent dot marking a custom icon reference,
-    /// drawn at the icon's lower-right corner.
+    /// Small accent dot marking a custom icon reference whose
+    /// image could not be loaded (leaving-folder reference, PE
+    /// resource, theme name, missing/corrupt file), drawn at the
+    /// icon's lower-right corner. A loaded custom icon replaces
+    /// the kind icon outright and needs no badge.
     pub(crate) fn draw_custom_icon_badge(&self, p: &mut Painter, entry: &Entry, cx: f32, cy: f32) {
-        if self.entry_has_custom_icon(entry) {
+        if self.entry_has_custom_icon(entry) && !self.folder_icon_loaded(entry) {
             p.circle(Point::new(cx, cy), 4.0, self.theme.accent);
             p.circle(Point::new(cx, cy), 1.8, self.theme.accent_text);
         }
+    }
+
+    fn folder_icon_loaded(&self, entry: &Entry) -> bool {
+        self.folder_icon_cache
+            .borrow()
+            .get(&entry.path)
+            .is_some_and(|img| img.is_some())
+    }
+
+    /// Decoded custom icon for `folder`, enqueueing a worker
+    /// decode on first sight. `None` while decoding and for
+    /// every refusal (cached, so it is not retried per frame).
+    pub(crate) fn folder_icon_image(
+        &self,
+        folder: &Path,
+        icon: &crabby_core::folder_custom::IconRef,
+    ) -> Option<render::Image> {
+        {
+            let cache = self.folder_icon_cache.borrow();
+            if let Some(hit) = cache.get(folder) {
+                return hit.clone();
+            }
+        }
+        let mut pending = self.folder_icon_pending.borrow_mut();
+        if pending.len() < 256 && pending.insert(folder.to_path_buf()) {
+            let _ = self
+                .thumb_tx
+                .send(ThumbJob::FolderIcon(folder.to_path_buf(), icon.clone()));
+        }
+        None
+    }
+
+    /// Draw `entry`'s icon into `rect`: the folder's decoded
+    /// custom icon when it has a loadable one (enqueued on the
+    /// thumbnail workers on first sight, kind icon until it
+    /// lands), else the kind icon. Aspect is preserved and the
+    /// image is centered, so rows do not jump when it arrives.
+    pub(crate) fn draw_entry_icon(&self, p: &mut Painter, rect: Rect, entry: &Entry) {
+        if entry.is_dir {
+            if let Some(icon) = self
+                .folder_custom_cache
+                .get(&entry.path)
+                .and_then(|custom| custom.icon.clone())
+            {
+                if let Some(img) = self.folder_icon_image(&entry.path, &icon) {
+                    let scale =
+                        (rect.width() / img.width as f32).min(rect.height() / img.height as f32);
+                    let dw = img.width as f32 * scale;
+                    let dh = img.height as f32 * scale;
+                    Self::blit(
+                        p,
+                        &img,
+                        rect.center().x - dw / 2.0,
+                        rect.center().y - dh / 2.0,
+                        dw,
+                        dh,
+                    );
+                    return;
+                }
+            }
+        }
+        icons::entry(p, rect, entry.kind, entry.is_dir, &self.theme);
     }
 
     /// Queue an async streaming load of the active tab/pane folder.
@@ -3447,12 +3560,10 @@ impl App {
                 );
             }
             let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
-            icons::entry(
+            self.draw_entry_icon(
                 p,
                 Rect::new(icon_x, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
-                entry.kind,
-                entry.is_dir,
-                t,
+                entry,
             );
             self.draw_custom_icon_badge(
                 p,
@@ -3722,7 +3833,7 @@ impl App {
                 };
                 if !drew_thumb {
                     let icon = thumb_rect.height().min(52.0);
-                    icons::entry(
+                    self.draw_entry_icon(
                         p,
                         Rect::new(
                             cell.center().x - icon / 2.0,
@@ -3730,9 +3841,7 @@ impl App {
                             icon,
                             icon,
                         ),
-                        entry.kind,
-                        entry.is_dir,
-                        t,
+                        entry,
                     );
                 }
                 self.draw_custom_icon_badge(

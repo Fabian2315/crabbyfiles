@@ -16,7 +16,355 @@ version (currently 0.2.0, pre-release; packaging prep on
   NOAA-derived reference within two minutes, including four
   polar cases with solar noon and no sunrise or sunset.
   [#850](https://github.com/crabbyfiles/crabbyfiles/issues/850)
-
+### Files: JPEG EXIF Details editing (2026-12-22)
+- **JPEG Title/Artist/Year/Comment are writable in Properties**
+  (AI-assisted, Roshan-directed; chief lane 1), closing the
+  documented "JPEG fields beyond Comment are read-only" gap.
+  Core `properties` reads/edits EXIF XP tags with legacy
+  `ImageDescription`/`Artist` sync, `DateTimeOriginal` Year
+  (month/day/time preserved on year-only edits, calendar
+  validated), `UserComment` read fallback and COM sync,
+  creating the EXIF segment when absent, through the existing
+  tag dispatch (Properties dialog + agent `files.properties`,
+  no catalog change). The TIFF graph is rebuilt with
+  recomputed offsets: unmanaged entries, Exif/GPS/Interop/
+  SubIFDs, IFD1 thumbnail and strip/tile blobs preserved
+  byte-exact, XMP/scan verbatim; comments-only strip removes
+  COM + XPComment + UserComment. Honest limits:
+  Album/Track/Genre/Composer refuse (no EXIF equivalent),
+  MakerNote/BigTIFF/unknown TIFF types/duplicate EXIF refuse
+  before writing, corrupt EXIF still allows Comment-via-COM;
+  synthetic fixtures only, no camera corpus or
+  Windows/Finder proof yet.
+### Browser: extension bookmarks backing model (2026-12-22)
+- **`chrome.bookmarks` now has a backing model**
+  (AI-assisted, Roshan-directed; chief lane 2), closing
+  the documented owed-namespace gap in
+  `crates/crabby-browser` (`src/extension_bookmarks.rs`,
+  dispatch wiring in `src/extension_api.rs`). One
+  profile-global bookmark tree with the permanent folders
+  (root / Bookmarks bar / Other / Mobile), stable string
+  IDs, `parentId`/`index` ordering, `dateAdded` /
+  `dateGroupModified`, create/update/move/remove/
+  removeTree, get/getChildren/getRecent/getSubTree/
+  getTree/search (free-text token-AND and exact
+  `{title, url}` query objects), policy-managed
+  `unmodifiable: "managed"` nodes, import-bracket event
+  suppression, onCreated/onRemoved/onChanged/onMoved/
+  onChildrenReordered/onImportBegan/onImportEnded
+  deliveries broadcast to every listening extension, a
+  bridge to/from the flat library bookmarks model, and
+  bounded persistence re-validated whole on load (API host
+  state v3, v1/v2 still load). Honest limits: the shell
+  bookmarks page still reads the flat library model, no
+  sync transport, `javascript:` bookmarklets refuse
+  (library click-to-run rule), and no extension code
+  executes yet.
+### Mail: IMAP PARTIAL paged search/fetch + FUZZY relevancy search (2026-12-22)
+- **RFC 9394 PARTIAL and RFC 6203 FUZZY protocol surface**
+  (AI-assisted, Roshan-directed; chief lane 3), closing
+  the pair named as still-owed in the ESEARCH notes.
+  `crates/crabby-mail/src/imap_esearch.rs` gains
+  `PartialRange` (from-start `1:500` and from-end
+  `-1:-100` pages, endpoint-order normalisation,
+  next/prev page arithmetic, 100k page bound),
+  `PARTIAL`/`RELEVANCY` in `EsearchReturn`/`EsearchResult`
+  (NIL pages kept distinct from short pages, scores
+  1..=100 paired with ALL or the page, cross-field
+  disagreements as warnings, ALL+PARTIAL refused
+  locally), and the RELEVANCY sort key. `ImapSearch`
+  gains `fuzzy` (one `FUZZY (...)` key; bare-ALL fuzzy
+  refused) and `ImapClient` gates every path by name
+  (`PARTIAL` or RFC 5267 `CONTEXT=SEARCH`/`CONTEXT=SORT`,
+  `SEARCH=FUZZY`; RELEVANCY return/sort without FUZZY
+  refused locally, nothing sent), plus
+  `fetch_headers_partial` (`UID FETCH ... (PARTIAL ...)`,
+  optional CHANGEDSINCE in the same modifier list).
+  Honest limits: protocol layer only — sync/GUI still
+  plain `UID SEARCH` + local sort/thread, fuzzy matching
+  is server-defined and never approximated locally, no
+  real-server proof; mock-server tests only.
+### Office/Sheets: probability-distribution family (2026-12-22)
+- **The entire Excel distribution family is now evaluated**
+  (AI-assisted, Roshan-directed; chief lane 4, 23:11 EST
+  cycle), previously absent (zero occurrences), so
+  statistical workbooks imported these as dead names.
+  New `crates/crabby-office/src/dist_funcs.rs` (pure Rust,
+  no dependencies): Lanczos log-gamma, regularized
+  incomplete gamma/beta (series + continued fractions,
+  tail-accurate), erf/erfc, normal CDF + Halley-refined
+  inverse, bisection gamma/beta/chi-square/F/t inverses.
+  Modern names `NORM.DIST`/`NORM.S.DIST`/`NORM.INV`/
+  `NORM.S.INV`, `LOGNORM.*`, `EXPON.DIST`,
+  `WEIBULL.DIST`, `BINOM.DIST`/`BINOM.INV`/
+  `BINOM.DIST.RANGE`, `POISSON.DIST`, `HYPGEOM.DIST`,
+  `NEGBINOM.DIST`, `GAMMA.DIST`/`GAMMA.INV`/
+  `GAMMALN.PRECISE`, `BETA.DIST`/`BETA.INV`,
+  `CHISQ.*`, `F.*`, `T.*`, `CONFIDENCE.NORM`/
+  `CONFIDENCE.T`, `ERF.PRECISE`/`ERFC.PRECISE`, plus all
+  legacy compatibility names (`NORMSDIST`, `CHIDIST`,
+  `TDIST`, `CRITBINOM`, `ERF`, ...). Excel semantics:
+  count/df truncation, cumulative flags, `#NUM!` domain
+  refusals, elementwise broadcast/spill; dotted names
+  carry `_xlfn.` in .xlsx and `COM.MICROSOFT.*` in .ods,
+  legacy names bare, all stripped back on import.
+  Honest limits: `HYPGEOM.DIST` cumulative refuses past
+  a bounded term count, Excel/LibreOffice recalculation
+  unverified, no GUI function-picker entry.
+### Notifications: sound engine plays the recorded decision (2026-12-22)
+- **Notification sound is real** (AI-assisted, Roshan-directed;
+  chief lane 5), closing the documented "no sound engine yet"
+  gap left by the per-app sound settings bundle. New
+  `crates/crabby-notifications/src/sound.rs` honours the
+  recorded `SoundDecision` at every post site (GUI test post,
+  `--serve-dbus` Notify, one-shot `--post`): a freedesktop
+  theme sound when the sender named a resolvable one (strict
+  name grammar, theme-root containment incl. symlink-escape
+  refusal, 2 MiB cap; unresolvable names fall back to the
+  chime, never an arbitrary path), else a pure-Rust
+  synthesised chime (one/two/three tones by urgency,
+  amplitude-capped, click-free). Playback spawns one
+  allowlisted OS player with fixed argv and no shell — Linux
+  `paplay`/`pw-cat`/`aplay`, macOS `afplay`, Windows
+  fixed-script SoundPlayer with the path via environment —
+  coalesces bursts (900ms, 300ms critical), reaps/kills
+  wedged players, and reports honest outcomes (played via X /
+  coalesced / silent / disabled / no player / failed).
+  `--sound-test low|normal|critical [--sound-name NAME]`
+  auditions; `--no-sound` / `CRABBY_NOTIFICATIONS_SOUND=off`
+  disables per process; demo/render never play; the D-Bus
+  `sound` capability is advertised only when the engine is
+  enabled and a player exists. Honest limits: no player on
+  the host means no sound (labelled), theme files are handed
+  to the player undecoded, no volume/device selection yet,
+  and real Windows/macOS/PipeWire-desktop playback proof is
+  still owed (docs/TESTING_BACKLOG.md).
+### Files: Trash byte-exact non-UTF-8 names + local DeletionDate (2026-12-23)
+- **Trash no longer mangles non-UTF-8 names, and
+  `DeletionDate` is local time** (AI-assisted,
+  Roshan-directed; chief lane 1), closing the two
+  still-open items in `docs/CORE_SUITE_GAPS.md`
+  § Files/Trash. `.trashinfo` `Path=` percent-codecs run
+  over raw Unix path bytes; payload/info naming, listing,
+  restore/restore-to, delete, empty, health/orphan purge,
+  retention prune (fingerprint binds raw name bytes),
+  multi-root entry keys, and the `directorysizes` cache
+  key on the new byte-exact `name_os` (`name` is
+  display-only), so foreign GNOME/KDE items and lossy
+  display twins work exactly. `DeletionDate` writes the
+  local wall clock through the core TZif/POSIX-TZ offset
+  resolver (lifted from the app, which delegates), and
+  naive timestamps parse as local for age/retention
+  (`parse_deletion_date_at` for an explicit offset).
+  Honest limits: Windows names with unpaired surrogates
+  stay lossy and its timezone bias is current-rules only;
+  GNOME/KDE and real-zone/DST proof still owed
+  (TESTING_BACKLOG); VM tests only.
+### Browser: chrome.history backing model (2026-12-23)
+- **`chrome.history` now has a backing model**
+  the documented history-namespace gap in
+  `crates/crabby-browser` (`src/extension_history.rs`,
+  dispatch wiring in `src/extension_api.rs`).
+  `history.search`/`getVisits`/`addUrl`/`deleteUrl`/
+  `deleteRange`/`deleteAll` dispatch into per-URL
+  HistoryItems and per-navigation VisitItems with all
+  eleven transition types, typed counting,
+  referring-visit chains, token-AND search with Chrome's
+  24-hour/100-result defaults, partial-range deletions
+  that decrement counts, `allHistory` delete-all shaping,
+  and `onVisited`/`onVisitRemoved` deliveries gated per
+  listener extension. Incognito visits are never
+  recorded; the store seeds from the library history with
+  counts preserved, evicts/prunes at labeled caps, and
+  persists bounded with whole-state re-validation on
+  load. Honest limits: dispatch/model layer only -- live
+  navigation recording into the store, shell
+  seeding/persistence adoption, executing extension code,
+  and real-Windows Browser TLS proof remain owed.
+### Mail: SMTP submission options end to end (2026-12-23)
+- **Compose/outbox half of DSN + REQUIRETLS + FUTURERELEASE
+  + DELIVERBY + MT-PRIORITY** (AI-assisted, Roshan-directed;
+  chief lane 3), closing the owed half named in
+  `crates/crabby-mail/GAPS.md` (the protocol layer landed
+  2026-12-22). Strict bounded `SmtpSendOptions`
+  serialize/parse (unknown/duplicate/out-of-range refused
+  by name, mutation-tested), persisted on `ComposeDraft`
+  and `QueuedMessage` (old stores load as plain; a corrupt
+  queued record parks as Failed with the reason named,
+  never a silent plain send), compose delivery chips
+  (DSN / Require TLS / Priority / Hold / Deadline) over a
+  tested form model (`src/send_options.rs`) with a11y
+  labels, queueing carries options draft -> outbox on the
+  GUI, agent and vacation paths, the SMTP drain sends
+  exactly the queued options, MT-PRIORITY adds the
+  RFC 6710 message header at queue time, and JMAP
+  submission refuses non-default options by name leaving
+  mail queued. Honest limits: no real-provider proof,
+  chip screenshots (Light/Dark/Glass) owed,
+  ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI
+  field (they persist and send when set on the draft).
+### Backup: job hook execution (2026-12-23)
+- **Leap-40 hooks now execute** (AI-assisted,
+  Roshan-directed; chief lane 4): recorded pre/post/
+  on-failure hooks were plan-only; `--job-hooks <dir>
+  --hook-run <phase>` and agent `job_hooks_run`
+  (control + confirmation) now run that phase's enabled
+  hooks in recorded order with no shell (whitespace
+  argv, quoted arguments refuse), absolute program path
+  required, environment cleared except the recorded
+  env-name allowlist from the caller environment,
+  per-hook timeout with kill, bounded sanitized output,
+  and abort/continue failure-policy semantics (abort
+  names not-run hooks; CLI exits nonzero on any
+  failure). Honest limits: the daemon does not yet run
+  hooks automatically around a backup, no GUI run
+  surface, Windows/macOS execution proof owed.
+### Search: saved searches end to end (2026-12-23)
+- **Saved searches are reachable from the product**
+  (AI-assisted, Roshan-directed; chief lane 5), closing the
+  `docs/SEARCH_OVERLAY.md` checklist gap: the
+  `SavedSearchStore` model/persistence existed with no
+  provider, UI, CLI or agent verb. New `Saved` category
+  (`saved:` prefix, Saved chip, bookmark icon) and
+  `ApplySavedSearch` action; shared store handle
+  (`crates/crabby-search/src/saved_searches.rs`) behind the
+  provider, overlay keys and agent facade so all surfaces
+  mutate one store. With `--saved-searches PATH`: atomic
+  persistence, stamp-refresh on query (external edits
+  appear, deleted store clears, unreadable store keeps
+  last loaded entries labelled, foreign files never parsed
+  or overwritten, write failures roll back). Enter applies
+  the saved query and records the run (nothing else
+  executes); Ctrl+S saves the current query under a name
+  typed in the search field; Delete removes the selected
+  saved search behind a confirm press (undoable).
+  Headless `--saved-list` / `--saved-add NAME QUERY` /
+  `--saved-remove NAME` / `--saved-run NAME`. Agent verbs
+  `list_saved_searches` (can_query) and
+  `save_saved_search` / `delete_saved_search`
+  (can_execute + confirmation, undoable, audit counts
+  only); executing a saved result returns `apply_query`.
+  Credential-shaped names/queries are marked sensitive for
+  agent reads and saved queries are never federated.
+  Honest limits: no default store path yet (opt-in flag,
+  demo fixture labelled, not-wired otherwise), refresh is
+  stamp-checking not a watcher, no lock file against
+  concurrent writers, suite agent bus does not expose the
+  verbs yet, VM/unit + headless-render proof only.
+### Files: folder custom icons decoded and rendered (2026-12-23)
+- **desktop.ini / .directory icons now render** (AI-assisted,
+  Roshan-directed; chief lane 1), closing the documented
+  "icons classified, not decoded/rendered (badge only)" gap.
+  New core `folder_icon`: only relative references staying
+  inside the folder are read (lexical + canonical
+  containment; absolute/UNC/env-var/escaping/resource/
+  theme-name and negative resource ids refuse by name),
+  4 MiB cap, ICO/CUR nearest-size entry selection, DIB/BMP
+  decode at 1/4/8/16/24/32 bpp with palette, bitfields, and
+  AND-mask transparency (32-bpp alpha wins, legacy
+  zero-alpha uses the mask), PNG/GIF/JPEG/WebP/SVG
+  passthrough to the render decoder. Explorer
+  list/grid/columns/gallery draw the decoded icon via the
+  thumbnail workers (bounded cache, negative entries,
+  rescan invalidation) and Properties > Customize previews
+  it; unloadable references keep the badge. Honest limits:
+  PE/DLL/EXE icon resources and KDE theme names are not
+  extracted/resolved, absolute-path icons deliberately stay
+  badge-only, VM tests only, no real-Windows/Dolphin proof
+  yet (TESTING_BACKLOG).
+### Office: Bessel + bitwise engineering functions (2026-12-23)
+- **Engineering category completed** (AI-assisted,
+  Roshan-directed; chief lane 4): `BESSELI`/`BESSELJ`/
+  `BESSELK`/`BESSELY` and `BITAND`/`BITOR`/`BITXOR`/
+  `BITLSHIFT`/`BITRSHIFT` were entirely absent. New
+  `crates/crabby-office/src/eng_funcs.rs` (pure Rust, no
+  dependencies): J by Miller backward recurrence
+  (Hankel asymptotics at very large x), I by log-space
+  positive series, Y/K from logarithmic seed series or
+  Hankel asymptotics plus forward recurrence; order
+  truncation, negative order and K/Y non-positive x
+  `#NUM!`, J/I parity sign, overflow `#NUM!`. Bitwise
+  operands truncated to `0..=2^48-1`, negative shift
+  reverses, left shift past the ceiling `#NUM!`.
+  Elementwise broadcast; BESSEL* bare .xlsx/.ods,
+  BIT* `_xlfn.`/`COM.MICROSOFT.` spellings stripped
+  back on import. Honest limits: Excel/LibreOffice
+  recalculation of edge semantics unverified (testing
+  backlog); no GUI function-picker entry.
+### Browser: chrome.tabs + chrome.windows + chrome.tabGroups backing model (2026-12-23)
+- **Full tabs/windows extension API family** (AI-assisted,
+  Roshan-directed; chief lane 2), previously catalogued
+  refusals with no backing model. New
+  `crates/crabby-browser/src/extension_tabs.rs`:
+  window/tab/group inventory with pinned/active/
+  highlighted invariants, incognito separation (no
+  cross-incognito moves, incognito hidden from extensions
+  without incognito access and never persisted),
+  create/update/move/duplicate/reload/discard/highlight/
+  group/ungroup/query, zoom + zoom settings, per-tab
+  back/forward stacks, windows get/getCurrent/
+  getLastFocused/getAll/create/update/remove with focus
+  and bounds tracking, every tabs/windows/tabGroups event
+  planned per listener (sensitive Tab fields shaped only
+  with the `tabs` permission or granted host access),
+  shell seeding/feed methods, print/save-as-PDF/
+  reader-mode shell plans, and bounded persistence
+  re-validated whole on load. Dispatch wiring in
+  `extension_api.rs` with strict argument validation.
+  Honest limits: dispatch/model layer only -- shell
+  adoption of real windows/tabs, `captureVisibleTab`
+  pixels, `detectLanguage`, MV2 script/CSS injection, and
+  executing extension code remain owed; real-Windows
+  Browser proof still owed.
+### Mail: IMAP4rev2 session, atomic REPLACE draft save, message limits (2026-12-23)
+- **RFC 9051 IMAP4rev2 + RFC 8508 REPLACE + RFC 9738
+  MESSAGELIMIT/SAVELIMIT** (AI-assisted, Roshan-directed;
+  chief lane 3), previously zero code — a rev2 server
+  omitting folded-in tokens (UIDPLUS/MOVE/UNSELECT/…)
+  was treated as not offering them, and edited drafts
+  replaced their server copy via APPEND + STORE +
+  EXPUNGE with a duplicate window. New
+  `crates/crabby-mail/src/imap_rev2.rs` (implied-capability
+  interpretation, session profile, limit parsing/batch
+  planning, UIDAFTER/UIDBEFORE criteria, REPLACE
+  validation/result parsing incl. untagged APPENDUID);
+  `ImapClient` counts folded-in extensions as offered,
+  attempts `ENABLE IMAP4rev2` best-effort post-auth
+  (refusal keeps the honest rev1 session, reported in
+  the profile), asks STATUS DELETED instead of the
+  removed RECENT item on rev2 sessions, and gains
+  capability-gated `replace_message`/`replace_draft`;
+  draft upload uses atomic `UID REPLACE` when advertised
+  (APPEND fallback, refusal named); MULTIAPPEND is
+  pre-flighted against SAVELIMIT; cycle summary and the
+  diagnostics dialog show the session profile; agent
+  verb `mail.plan_imap_session` (stateless, sensitive).
+  Honest limits: mock-server tests only, no real-server
+  proof yet; real-Windows Mail launch retest still owed.
+### Files: natural file-name sorting verification (#918)
+- Added a deterministic 88-name corpus for path completion that checks
+  exact order, comparator laws, and repeatability with digit runs up to
+  4,097 digits. Added coverage for the Files listing's raw-name tie-break.
+### Browser: omnibox URL and search classification
+- Add a 97-case offline address-bar corpus for web and file URLs,
+  internal pages, data pages, searches, and invalid input (#911).
+  Recognize standalone IPv6 literals and punycode suffixes, keep
+  embedded URL markers in their surrounding query or phrase, and
+  handle malformed authorities, ports, and incomplete schemes
+  consistently.
+### Calculator: verify unit conversions (2026-12-23)
+- Added definition and round-trip checks for all 37 conversion categories
+  (#920). Corrected the pressure factors for psi and conventional inHg and
+  rounded four other factors to the nearest binary64 value. Absolute
+  temperature conversions now validate the input scale's absolute zero
+  directly, and small Kelvin and Rankine values retain their precision.
+  Conversions between fuel-economy units now avoid an intermediate
+  reciprocal that could overflow.
+### Docs: offline Markdown link and anchor checker (2026-12-23)
+- Add a standard-library Python checker for broken local documentation links
+  and heading anchors (including duplicate slugs), plus deterministic
+  regression tests. No network calls or new dependencies. LLM-only
+  contribution via @mitaliudani; ChatGPT/Codex (AI:R/W/X).
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

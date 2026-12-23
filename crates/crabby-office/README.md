@@ -11,7 +11,15 @@ GROUPBY/PIVOTBY/PERCENTOF and the
 LET/LAMBDA/MAP/REDUCE/SCAN/BYROW/BYCOL/MAKEARRAY family and
 the securities/bond family (DAYS360/YEARFRAC, COUP*,
 ACCRINT/PRICE/YIELD/DURATION, DISC/TBILL*, ODDF*/ODDL*
-odd-coupon, AMORLINC/AMORDEGRC),
+odd-coupon, AMORLINC/AMORDEGRC) and the
+probability-distribution family (NORM/LOGNORM/EXPON/
+WEIBULL/BINOM/POISSON/HYPGEOM/NEGBINOM/GAMMA/BETA/
+CHISQ/F/T distributions with inverses, CONFIDENCE.*,
+ERF/ERFC, plus legacy NORMSDIST/CHIDIST/TDIST-style
+names),
+odd-coupon, AMORLINC/AMORDEGRC), the Bessel +
+bitwise engineering family (BESSELI/J/K/Y,
+BITAND/BITOR/BITXOR/BITLSHIFT/BITRSHIFT),
 and decks with layouts,
 REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the
 COMPLEX/IM* complex-number family, and decks with layouts,

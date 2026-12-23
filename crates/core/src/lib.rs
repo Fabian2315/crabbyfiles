@@ -13,7 +13,10 @@
 //!   selection summaries
 //! - [`folder_custom`]: folder customization interop (Windows
 //!   `desktop.ini` + KDE `.directory` parse/merge/write, icon
-//!   reference classification without loading, symlink refusal)
+//!   reference classification, symlink refusal)
+//! - [`folder_icon`]: folder custom-icon loading (relative-inside
+//!   trust rule, ICO/CUR entry selection, BMP/DIB decode with AND
+//!   mask, encoded PNG/GIF/JPEG/WebP/SVG passthrough)
 //! - [`checksum`]: checksum manifest create/verify (SHA-256
 //!   default; SHA-512/384 and legacy SHA-1/MD5/SFV CRC-32
 //!   verify), GNU/BSD/SFV/sidecar interop, weak-algorithm
@@ -173,6 +176,7 @@ pub mod entry;
 pub mod file_tools;
 pub mod folder_compare;
 pub mod folder_custom;
+pub mod folder_icon;
 pub mod grouping;
 pub mod index;
 pub mod library;
@@ -244,11 +248,10 @@ pub use bzip2::{decode_bzip2, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
     build_manifest, create_manifest, find_manifest, format_manifest, is_manifest_name,
-    is_root_manifest_name, parse_manifest, parse_manifest_named, verify_manifest,
-    ChecksumAlg, ManifestBuild,
-    ManifestCreate, ManifestCreateError, ManifestEntry, ManifestError, ManifestOptions,
-    ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport,
-    VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
+    is_root_manifest_name, parse_manifest, parse_manifest_named, verify_manifest, ChecksumAlg,
+    ManifestBuild, ManifestCreate, ManifestCreateError, ManifestEntry, ManifestError,
+    ManifestOptions, ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions,
+    VerifyReport, VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use cleanup::{
     classify_file as cleanup_classify_file, execute_cleanup, execute_cleanup_per_volume,
@@ -287,22 +290,22 @@ pub use entry::{
 pub use folder_compare::{
     apply_folder_sync_plan, compare_folders, compare_rel_has_non_utf8, decode_compare_rel,
     encode_compare_name, format_folder_compare_report, plan_folder_sync, sync_folders,
-    FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
-    FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderNameCollision, FolderNameCollisionKind, FolderRenameCandidate,
-    FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
-    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
-    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
+    FolderCompareEntry, FolderCompareFailure, FolderCompareKind, FolderCompareOptions,
+    FolderCompareReport, FolderCompareStatus, FolderCompareSummary, FolderHashMode,
+    FolderNameCollision, FolderNameCollisionKind, FolderRenameCandidate, FolderSideInfo,
+    FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions, FolderSyncApplyReport,
+    FolderSyncMode, FolderSyncPlan, FolderSyncSummary, DEFAULT_COMPARE_MAX_DEPTH,
+    DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
     grouped_grid_cell_top, grouped_grid_cell_top_with_tops, grouped_grid_col,
     grouped_grid_content_height, grouped_grid_header_top, grouped_grid_header_tops,
     grouped_grid_hit, grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
-    is_structured_filter_query, local_day, name_bucket, parse_date, parse_filter_query, parse_size,
-    posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec, summarize_selection,
-    tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups, EntryFilter,
-    EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
+    is_structured_filter_query, local_day, local_utc_offset_minutes, name_bucket, parse_date,
+    parse_filter_query, parse_size, posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec,
+    summarize_selection, tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups,
+    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
     GroupedVisible, SelectionSummary, SortLevel, SortSpec,
 };
 pub use index::{
@@ -452,16 +455,16 @@ pub use transfer_plan::{
     MAX_TRANSFER_LISTED, MAX_TRANSFER_PATH_BYTES, MAX_TRANSFER_RENAME_SUFFIX, MAX_TRANSFER_WORKERS,
     MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
-pub use trash::{Trash, TrashItem};
+pub use trash::{format_local_datetime, Trash, TrashItem};
 pub use trash_service::{
     choose_trash_root, current_uid, decide_volume_trash_root, directorysizes_stamp,
     discover_trash_roots, encode_recycle_info_v2, filetime_to_unix, format_directorysizes,
-    mount_point_for_path, parse_deletion_date, parse_directorysizes, parse_proc_status_uid,
-    parse_recycle_info, probe_volume_trash, scan_macos_trash, scan_recycle_bin,
-    stats_of as trash_stats_of, stats_of_rooted as trash_stats_of_rooted, trash_age_days,
-    trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry, MultiTrash,
-    MultiTrashHealth, MultiTrashListing, OrphanPurge, PruneCandidate, PrunePlan, PruneReason,
-    RecycleBinEntry, RecycleInfo, RestorePolicy, RetentionPolicy, RootedTrashEntry,
+    mount_point_for_path, parse_deletion_date, parse_deletion_date_at, parse_directorysizes,
+    parse_proc_status_uid, parse_recycle_info, probe_volume_trash, scan_macos_trash,
+    scan_recycle_bin, stats_of as trash_stats_of, stats_of_rooted as trash_stats_of_rooted,
+    trash_age_days, trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry,
+    MultiTrash, MultiTrashHealth, MultiTrashListing, OrphanPurge, PruneCandidate, PrunePlan,
+    PruneReason, RecycleBinEntry, RecycleInfo, RestorePolicy, RetentionPolicy, RootedTrashEntry,
     TrashBatchReport, TrashEntry, TrashEntryKey, TrashHealth, TrashRootProblem, TrashRootRef,
     TrashRouter, TrashSize, TrashSort, TrashStats, VolumeTrashProbe, TRASH_MAX_ROOTS,
     TRASH_ROUTER_CACHE_CAP, TRASH_SIZE_MAX_ENTRIES,

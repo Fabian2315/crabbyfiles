@@ -25,7 +25,13 @@
 //! when one is supplied (`--clipboard-store`, read-only,
 //! refreshes when the store file changes, sensitive
 //! entries excluded) and is honestly
-//! not wired otherwise, the global-hotkey chord/overlay model
+//! not wired otherwise, saved searches read/write the
+//! saved-searches store when one is supplied
+//! (`--saved-searches`, refreshes when the store file
+//! changes, foreign files never overwritten; demo fixture
+//! labelled, not wired otherwise; Enter applies the saved
+//! query and records the run, Ctrl+S saves, Delete removes
+//! with confirmation), the global-hotkey chord/overlay model
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the
 //! agent API is a library facade, not a network endpoint.
@@ -44,6 +50,7 @@ pub mod overlay_chips;
 pub use crabby_suite_ui::png;
 pub mod providers;
 pub mod query_recovery;
+pub mod saved_searches;
 pub mod settings_catalog;
 pub mod smart_folder;
 pub mod unit_convert;
@@ -51,8 +58,8 @@ pub mod unit_convert;
 pub use agent::{
     host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, DiagnosticView, Execution,
     ExplainView, FederationResultView, FederationView, ForgetPlanView, HostPlan,
-    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SmartFolderMatchView,
-    SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
+    IndexMaintenanceView, RelaxationView, ResultView, RootPlanView, SavedSearchView,
+    SavedSearchesView, SmartFolderMatchView, SmartFolderView, SuggestionView, MAX_EXPLAIN_RESULTS,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -93,14 +100,17 @@ pub use overlay_chips::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
-    conversion_item, conversion_item_from_id, demo_providers, live_providers,
-    live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
-    ClipboardProvider, FilesProvider, UnitConversionProvider,
+    conversion_item, conversion_item_from_id, demo_providers, demo_providers_with_saved,
+    live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
+    live_providers_indexed_with_clipboard_and_saved, live_providers_with_clipboard,
+    live_providers_with_clipboard_and_saved, ClipboardProvider, FilesProvider,
+    UnitConversionProvider,
 };
 pub use query_recovery::{
     diagnose_query, plan_relaxations, recovery_report, DiagnosticKind, QueryDiagnostic,
     RecoveryReport, Relaxation, RelaxationKind, Severity, KNOWN_OPERATORS,
 };
+pub use saved_searches::{saved_item_id, AppliedSavedSearch, SavedSearches, SavedSearchesProvider};
 pub use settings_catalog::{
     is_openable_settings_page, settings_page, SettingsBackend, SettingsPage, LEGACY_SETTINGS_SLUGS,
     SETTINGS_PAGES,

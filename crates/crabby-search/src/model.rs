@@ -29,16 +29,18 @@ pub enum Category {
     Action,
     Calculator,
     Clipboard,
+    SavedSearch,
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [
+    pub const ALL: [Category; 7] = [
         Category::App,
         Category::File,
         Category::Setting,
         Category::Action,
         Category::Calculator,
         Category::Clipboard,
+        Category::SavedSearch,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -48,6 +50,7 @@ impl Category {
             Category::Action => "Actions",
             Category::Calculator => "Calculator",
             Category::Clipboard => "Clipboard",
+            Category::SavedSearch => "Saved",
         }
     }
     pub fn singular(self) -> &'static str {
@@ -58,6 +61,7 @@ impl Category {
             Category::Action => "Action",
             Category::Calculator => "Calculator",
             Category::Clipboard => "Clipboard",
+            Category::SavedSearch => "Saved search",
         }
     }
     /// Query prefix that scopes search to this category.
@@ -69,6 +73,7 @@ impl Category {
             Category::Action => "act:",
             Category::Calculator => "=",
             Category::Clipboard => "clip:",
+            Category::SavedSearch => "saved:",
         }
     }
     /// Ranking prior so a strong match in the category people
@@ -84,6 +89,10 @@ impl Category {
             Category::Setting => 160,
             Category::File => 60,
             Category::Clipboard => 20,
+            // A named query the user saved on purpose, but
+            // re-running it only rewrites the query: below
+            // direct actions/settings, above raw files.
+            Category::SavedSearch => 140,
         }
     }
 }
@@ -135,6 +144,12 @@ pub enum ItemAction {
     RunAction(String),
     /// Copy text to the clipboard (real, via the platform).
     CopyText(String),
+    /// Apply a saved search by name: the overlay replaces
+    /// its query with the saved one (and records the run);
+    /// nothing else executes. The query text itself lives
+    /// in the saved-searches store, never in the action, so
+    /// a stale item cannot smuggle a different query.
+    ApplySavedSearch(String),
     /// Informational row; Enter only explains.
     Info,
 }
@@ -147,6 +162,7 @@ impl ItemAction {
             ItemAction::OpenSetting(_) => "Open setting",
             ItemAction::RunAction(_) => "Run",
             ItemAction::CopyText(_) => "Copy",
+            ItemAction::ApplySavedSearch(_) => "Run search",
             ItemAction::Info => "Details",
         }
     }
@@ -163,6 +179,7 @@ impl ItemAction {
     pub fn is_wired(&self) -> bool {
         match self {
             ItemAction::CopyText(_)
+            | ItemAction::ApplySavedSearch(_)
             | ItemAction::LaunchApp(_)
             | ItemAction::OpenPath(_)
             | ItemAction::OpenSetting(_) => true,
@@ -913,6 +930,7 @@ pub struct ParsedQuery {
 /// long forms people actually type (`apps:`, `settings:`,
 /// `clipboard:`, `calc:`) beside the terse canonical ones.
 const SCOPE_PREFIXES: &[(&str, Category)] = &[
+    ("saved-searches:", Category::SavedSearch),
     ("clipboard:", Category::Clipboard),
     ("calculator:", Category::Calculator),
     ("settings:", Category::Setting),
@@ -923,6 +941,7 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
     ("file:", Category::File),
     ("apps:", Category::App),
     ("app:", Category::App),
+    ("saved:", Category::SavedSearch),
     ("clip:", Category::Clipboard),
     ("calc:", Category::Calculator),
     ("convert:", Category::Calculator),

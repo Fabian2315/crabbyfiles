@@ -16,6 +16,13 @@ Detail: `README.md`, `docs/CRABBY_MAIL.md`.
 
 Known gaps / not proven:
 
+- IMAP4rev2/REPLACE/limits (2026-12-23): implied-capability
+  handling, best-effort `ENABLE IMAP4rev2`, STATUS DELETED,
+  atomic `UID REPLACE` draft save and RFC 9738 limit
+  pre-flight are in with mock-server tests; no real-server
+  proof (Cyrus/Dovecot/Stalwart/Gmail variants) yet, and the
+  real-Windows Mail launch retest is still owed.
+
 - Sieve (Leap-4/5/6): parser/validator/evaluator,
   rules-to-Sieve generation, ManageSieve framing and a
   transport session over any stream (`ManageSieveSession`,
@@ -237,29 +244,50 @@ this parser (SMTPUTF8 envelope path separate in
 `src/protocol.rs`); account autodiscovery refuses literal
 domains rather than looking them up.
 
-SMTP submission-extension notes (2026-12-22): REQUIRETLS
-(RFC 8689), FUTURERELEASE (RFC 4865), DELIVERBY (RFC 2852)
-and MT-PRIORITY (RFC 6710) are implemented at the protocol
-layer in `src/protocol.rs` (`SmtpSendOptions`, EHLO limit
+SMTP submission-extension notes (2026-12-22, compose/outbox
+half 2026-12-23): REQUIRETLS (RFC 8689), FUTURERELEASE
+(RFC 4865), DELIVERBY (RFC 2852), MT-PRIORITY (RFC 6710)
+and DSN (RFC 3461) are implemented at the protocol layer
+in `src/protocol.rs` (`SmtpSendOptions`, EHLO limit
 parsing, pre-`MAIL FROM` gates, receipt reporting,
-mock-server tests). Still owed/honest: compose UI and outbox
-persistence for these options (same as DSN), real-provider
-proof (advertisement variants, server refusal codes for
-over-limit holds/deadlines, REQUIRETLS behaviour across a
-real relay chain), and the MT-PRIORITY message header is not
-added for the caller (envelope parameter only).
+mock-server tests) and now end to end: strict bounded
+serialize/parse, persisted on `ComposeDraft` and
+`QueuedMessage` (old stores load as plain; a corrupt
+queued record parks as Failed with the reason named,
+never a silent plain send), compose delivery chips
+(DSN / Require TLS / Priority / Hold / Deadline,
+`src/send_options.rs` form model, a11y labels), queueing
+carries options draft -> outbox on the GUI, agent and
+vacation paths, the SMTP drain sends exactly the queued
+options, MT-PRIORITY also adds the RFC 6710 message
+header at queue time, and JMAP submission refuses
+non-default options by name leaving mail queued. Still
+owed/honest: real-provider proof (advertisement variants,
+server refusal codes for over-limit holds/deadlines,
+REQUIRETLS behaviour across a real relay chain), compose
+chip screenshots (Light/Dark/Glass), and DSN ENVID /
+HOLDUNTIL / DELIVERBY trace have no dedicated GUI field
+(they persist and send when set on the draft record).
 
 IMAP search-extension notes (2026-12-22): ESEARCH (RFC 4731),
 ESORT (RFC 5267), SEARCHRES (RFC 5182), SORT/THREAD
 (RFC 5256, DISPLAYFROM/DISPLAYTO RFC 5957) are implemented at
 the protocol layer in `src/imap_esearch.rs` + `ImapClient`
 methods (capability-gated by name, bounded parsers,
-mock-server tests). Still owed/honest: sync/GUI wiring (plain
-`UID SEARCH` + local sort/thread remain the live path),
-PARTIAL (RFC 9394) and FUZZY (RFC 6203), and real-server
-(Cyrus/Dovecot/Gmail) proof of advertisement spellings,
-ESORT ALL ordering, and saved-result lifetime across
-SELECT/EXPUNGE.
+mock-server tests). PARTIAL (RFC 9394) and FUZZY (RFC 6203)
+landed 2026-12-22 in the same module: paged SEARCH/ESORT
+return option (from-start and from-end ranges, NIL pages,
+ALL+PARTIAL refused locally, CONTEXT=SEARCH/SORT spellings
+honoured at the gate), `UID FETCH (PARTIAL ...)` header
+pages with optional CHANGEDSINCE, `FUZZY (...)` criteria
+wrapping, RELEVANCY scores and sort key (RELEVANCY without
+FUZZY refused locally; matching stays server-defined).
+Still owed/honest: sync/GUI wiring (plain `UID SEARCH` +
+local sort/thread remain the live path; no paged/fuzzy GUI
+surface), and real-server (Cyrus/Dovecot/Gmail) proof of
+advertisement spellings, ESORT ALL ordering, saved-result
+lifetime across SELECT/EXPUNGE, PARTIAL page stability
+while the mailbox changes, and FUZZY relevancy behaviour.
 IMAP access-extension notes (2026-12-22): BINARY (RFC 3516),
 CATENATE (RFC 4469), MULTIAPPEND (RFC 3502), APPENDLIMIT
 (RFC 7889), UNSELECT (RFC 3691), SAVEDATE (RFC 8514),

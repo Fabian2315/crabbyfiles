@@ -110,6 +110,26 @@
 //! incognito never persisted); the API host owns the store
 //! and exposes its jars for the shell to adopt, while live
 //! fetch/`document.cookie` sync remains owed.
+//! [`extension_history`] is the `chrome.history` backing
+//! model (search/getVisits/addUrl/deleteUrl/deleteRange/
+//! deleteAll over per-URL items and per-navigation visits
+//! with transition types and referring-visit chains,
+//! `onVisited`/`onVisitRemoved` change planning, incognito
+//! visits never recorded, seeding from the library history,
+//! bounded persistence re-validated whole on load); the API
+//! host owns the store and exposes it for the shell to
+//! adopt, while live navigation recording into it remains
+//! owed.
+//! [`extension_tabs`] is the `chrome.tabs`/`chrome.windows`/
+//! `chrome.tabGroups` backing model (window/tab/group
+//! inventory with pinned/active/highlighted invariants,
+//! incognito separation, zoom and per-tab navigation stacks,
+//! event change planning, bounded persistence with incognito
+//! never written); the API host owns it, shapes sensitive Tab
+//! fields only with the `tabs` permission or granted host
+//! access, and exposes it for the shell to seed/adopt, while
+//! live adoption, pixel capture, and language detection
+//! remain owed.
 //! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
@@ -170,6 +190,17 @@
 //! `commands.getAll` shaping, and bounded persistence; it
 //! draws no native menu, installs no key listener, and
 //! executes no extension code.
+//! [`extension_bookmarks`] is the `chrome.bookmarks`
+//! backing model: one profile-global bookmark tree with the
+//! permanent folders (root / Bookmarks bar / Other / Mobile),
+//! stable string IDs and `parentId`/`index` ordering,
+//! create/update/move/remove/removeTree, get/getChildren/
+//! getRecent/getSubTree/getTree/search, policy-managed
+//! unmodifiable nodes, import-bracket event suppression, a
+//! bridge to and from the flat [`library`] bookmarks model,
+//! and bounded persistence re-validated whole on load; the
+//! dispatch core delivers its `bookmarks.on*` events, and no
+//! extension code executes.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -216,14 +247,17 @@ pub mod downloads;
 pub mod editor;
 pub mod engine;
 pub mod extension_background;
+pub mod extension_bookmarks;
 pub mod extension_menus;
 pub mod extension_api;
 pub mod extension_cookies;
+pub mod extension_history;
 pub mod extension_action;
 pub mod extension_install;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
+pub mod extension_tabs;
 pub mod extension_update;
 pub mod extensions;
 pub mod favicon;
@@ -354,6 +388,15 @@ pub use extension_api::{
     MAX_ALARMS_PER_EXTENSION, MAX_API_LISTENERS, MAX_API_PORTS, MAX_API_STATE_BYTES,
     MAX_BADGE_TEXT_CHARS, MAX_MESSAGE_BYTES, MAX_PENDING_MESSAGES, MIN_ALARM_PERIOD_MS,
 };
+pub use extension_tabs::{
+    glob_match as tab_glob_match, tab_url_matches, validate_tab_url, CreateTabProps,
+    CreateWindowProps, ExtTab, ExtTabGroup, ExtWindow, ExtensionTabs, GroupColor as TabGroupColor, GroupQuery,
+    MutedInfo as TabMutedInfo, TabChangeInfo, TabQuery, TabStatus, TabWindowEvent, TabsMutation,
+    UpdateTabProps, UpdateWindowProps, WindowState, WindowType, ZoomSettings,
+    DEFAULT_ZOOM_FACTOR, MAX_INVENTORY_TABS, MAX_TAB_GROUPS, MAX_TAB_NAV_STACK,
+    MAX_TAB_TITLE_CHARS, MAX_TAB_URL_CHARS, MAX_TAB_WINDOWS, MAX_TABS_STATE_BYTES,
+    TAB_GROUP_ID_NONE, TAB_ID_NONE, WINDOW_ID_CURRENT, WINDOW_ID_NONE,
+};
 pub use extension_cookies::{
     ChangeCause as CookieChangeCause, CookieCaller, CookieChange, CookieStoreId, CookieStoreInfo,
     ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails as CookieGetAllDetails,
@@ -361,6 +404,12 @@ pub use extension_cookies::{
     PartitionKeyInput, RemoveDetails as CookieRemoveDetails, RemoveOutcome as CookieRemoveOutcome,
     SetDetails as CookieSetDetails, SetOutcome as CookieSetOutcome, INCOGNITO_STORE_ID,
     MAX_COOKIE_STATE_BYTES, MAX_COOKIE_TABS, NORMAL_STORE_ID,
+};
+pub use extension_history::{
+    DeleteRangeOutcome as HistoryDeleteRangeOutcome, ExtensionHistory, HistoryItem,
+    HistoryRemoved, HistorySearchQuery, RecordOutcome as HistoryRecordOutcome, TransitionType,
+    VisitItem, MAX_HISTORY_ITEMS, MAX_HISTORY_SEARCH_CHARS, MAX_HISTORY_SEARCH_RESULTS,
+    MAX_HISTORY_STATE_BYTES, MAX_HISTORY_VISITS,
 };
 pub use extension_action::{
     ActionChange, ActionClickEvent, ActionField, ActionKind, ActionStateView, ActionUiUsage,
@@ -370,6 +419,13 @@ pub use extension_action::{
     MAX_ACTION_STATE_BYTES, MAX_ACTION_TABS_PER_EXTENSION, MAX_ACTION_TITLE_CHARS,
     MAX_BADGE_TEXT_CHARS as MAX_ACTION_BADGE_TEXT_CHARS, MAX_ICON_SIZES, MAX_ICON_SIZE_PX, MAX_QUEUED_CLICK_EVENTS,
     POPUP_MAX_HEIGHT_PX, POPUP_MAX_WIDTH_PX, POPUP_MIN_PX,
+};
+pub use extension_bookmarks::{
+    BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch,
+    BookmarkTree, BookmarkUnmodifiable, BookmarkUpdate, BOOKMARKS_BAR_ID, MANAGED_BOOKMARKS_ID,
+    MAX_BOOKMARK_DEPTH, MAX_BOOKMARK_NODES, MAX_BOOKMARK_RECENT, MAX_BOOKMARK_STATE_BYTES,
+    MAX_BOOKMARK_TITLE_CHARS, MAX_MANAGED_BOOKMARKS, MOBILE_BOOKMARKS_ID, OTHER_BOOKMARKS_ID,
+    ROOT_ID as BOOKMARK_ROOT_ID,
 };
 pub use extension_install::{
     AckKind, AuditEntry, AuditEvent, CapabilityInventory, CleanupStep, ConsentItem,

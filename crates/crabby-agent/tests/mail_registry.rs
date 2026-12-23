@@ -50,7 +50,7 @@ fn mail_verbs_registered_with_honest_gating() {
         .into_iter()
         .filter(|(d, _, _)| d.app == "mail")
         .collect();
-    assert_eq!(mail.len(), 100); // Leap-35 mail depth verbs included
+    assert_eq!(mail.len(), 101); // Leap-35 + plan_imap_session (2026-12-23)
     let mutating: Vec<_> = mail.iter().filter(|(d, _, _)| d.mutates).collect();
     assert_eq!(mutating.len(), 30); // Leap-35 mail depth mutations included
     assert!(
@@ -59,7 +59,7 @@ fn mail_verbs_registered_with_honest_gating() {
     );
     assert_eq!(
         mail.iter().filter(|(d, _, _)| d.sensitive).count(),
-        81,
+        82,
         "metadata/body reads and the Leap-35 depth verbs over mailbox content are sensitive, excluded from readonly"
     );
     let unavailable: Vec<&str> = mail
@@ -67,6 +67,10 @@ fn mail_verbs_registered_with_honest_gating() {
         .filter(|(d, _, _)| !d.available)
         .map(|(d, _, _)| d.name.as_str())
         .collect();
+    assert!(
+        mail.iter().any(|(d, _, _)| d.name == "plan_imap_session" && d.sensitive && !d.mutates),
+        "plan_imap_session is a sensitive read-only verb"
+    );
     assert_eq!(
         unavailable,
         ["send_message", "delete_permanently", "sync_account"],

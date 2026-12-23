@@ -422,7 +422,29 @@ what is real today; this file is the owed list.
   `commands.getAll`, and bounded persistence re-validated
   whole on load. Still owed there: shell rendering of the
   menu plan (Light/Dark/Glass), a native key listener, and
-  executing extension handlers.
+  executing extension handlers. The bookmarks backing model
+  landed 2026-12-22 (`src/extension_bookmarks.rs`): one
+  profile-global `chrome.bookmarks` tree (permanent root /
+  Bookmarks bar / Other / Mobile folders, stable string
+  IDs, `parentId`/`index` ordering, `dateAdded` /
+  `dateGroupModified`), create/update/move/remove/
+  removeTree, get/getChildren/getRecent/getSubTree/
+  getTree/search (free-text token-AND and exact
+  `{title, url}` query objects), policy-managed
+  `unmodifiable: "managed"` nodes extensions cannot touch,
+  import-bracket event suppression
+  (onImportBegan/onImportEnded), onCreated/onRemoved/
+  onChanged/onMoved/onChildrenReordered deliveries
+  broadcast to every listening extension through the
+  dispatch core, a bridge to/from the flat
+  `library::Bookmarks` shell model (import dedupes by URL),
+  and bounded persistence re-validated whole on load (API
+  host state v3; v1/v2 states still load). Still owed
+  there: the shell bookmarks page adopting the tree (it
+  still reads the flat library model), executing extension
+  handlers, sync transport, and `javascript:` bookmarklets
+  (refused by the library model's click-to-run rule, a
+  labeled subset choice).
   The declarativeNetRequest static-ruleset model landed on top
   of the manifest model (2026-12-22,
   `src/declarative_net.rs`): ruleset parse/validate with
@@ -444,8 +466,10 @@ what is real today; this file is the owed list.
   connect port routing with sender validation, alarms
   scheduling/firing, action/browserAction/pageAction
   per-tab state with click planning, i18n predefined
-  messages, and tabs messaging; namespaces without a
-  backing model (cookies, history, bookmarks, downloads,
+  messages, tabs messaging, contextMenus/commands, and
+  bookmarks (profile-global tree, events broadcast to all
+  listeners); namespaces without a
+  backing model (cookies, history, downloads,
   notifications, webNavigation, webRequest,
   messages, tabs messaging, and (2026-12-22,
   `src/extension_cookies.rs`) `cookies.get`/`getAll`/`set`/
@@ -458,11 +482,50 @@ what is real today; this file is the owed list.
   planning (explicit/overwrite/expired_overwrite/expired/
   evicted) gated per listener extension, a tab-to-store
   registry, and bounded persistence re-validated on load
+  with incognito never persisted. The `chrome.history`
+  backing model landed next (2026-12-23,
+  `src/extension_history.rs`): per-URL HistoryItems and
+  per-navigation VisitItems with all eleven transition
+  types, typed counting, referring-visit chains,
+  token-AND search with Chrome's 24-hour/100-result
+  defaults, getVisits, addUrl, deleteUrl, deleteRange
+  (partial ranges decrement counts; emptied items are
+  named in onVisitRemoved), deleteAll (`allHistory`
+  shaping), onVisited/onVisitRemoved deliveries gated per
+  listener extension, incognito visits never recorded,
+  seeding from the library history with counts preserved,
+  cap eviction/pruning, and bounded persistence
+  re-validated whole on load. Namespaces still without
+  a backing model (bookmarks, downloads,
+  notifications, webNavigation, webRequest,
+  management, identity, scripting, tabs/windows inventory,
   with incognito never persisted. Namespaces still without
   a backing model (history, bookmarks, downloads,
   notifications, contextMenus, webNavigation, webRequest,
-  management, identity, scripting, tabs/windows inventory,
+  management, identity, scripting,
   and the rest of the catalog) refuse by name after gating.
+  The `chrome.tabs`/`chrome.windows`/`chrome.tabGroups`
+  backing model landed (2026-12-23,
+  `src/extension_tabs.rs`): window/tab/group inventory
+  with pinned/active/highlighted invariants, incognito
+  separation (tabs cannot move across it, incognito is
+  hidden from extensions without incognito access and
+  never persisted), create/update/move/duplicate/reload/
+  discard/highlight/group/ungroup/query (url/title filters
+  need the `tabs` permission; sensitive Tab fields shape
+  only with `tabs` or granted host access), zoom +
+  zoom settings, per-tab back/forward stacks, windows
+  get/getCurrent/getLastFocused/getAll/create/update/
+  remove with focus/last-focused/bounds tracking, every
+  tabs/windows/tabGroups event planned per listener, shell
+  seeding/feed methods, print/save-as-PDF/reader-mode as
+  shell plans, and bounded persistence re-validated whole
+  on load. Still owed there: shell adoption of real
+  windows/tabs into the inventory (dispatch/model layer
+  only), `tabs.captureVisibleTab` pixels,
+  `tabs.detectLanguage`, MV2 `tabs.executeScript`/
+  `insertCSS`/`removeCSS` (superseded by scripting), and
+  executing extension code.
   Still owed there: a runtime that executes extension code
   and injects the JS facade into contexts (dispatch is a
   model; plans for reload/options/permission-prompt/update
@@ -470,7 +533,11 @@ what is real today; this file is the owed list.
   backing models, live fetch/`document.cookie` sync with
   the cookies store and web `Set-Cookie` onChanged firing
   (the API host owns the store and exposes its jars for the
-  shell to adopt; that adoption is not wired yet),
+  shell to adopt; that adoption is not wired yet), live
+  navigation recording into the history store and seeding
+  it from the library history in the running shell (the
+  host exposes the store and a record hook; neither is
+  called by the shell yet),
   `i18n.getMessage` locale-catalog loading,
   `runtime.getContexts`, native messaging, and
   real-Windows proof.

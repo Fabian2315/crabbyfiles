@@ -6760,6 +6760,15 @@ fn is_elementwise_function(name: &str) -> bool {
             | "OCT2DEC"
             | "OCT2HEX"
             | "CONVERT"
+            | "BESSELI"
+            | "BESSELJ"
+            | "BESSELK"
+            | "BESSELY"
+            | "BITAND"
+            | "BITOR"
+            | "BITXOR"
+            | "BITLSHIFT"
+            | "BITRSHIFT"
             | "DAYS360"
             | "YEARFRAC"
             | "COUPDAYBS"
@@ -6790,6 +6799,68 @@ fn is_elementwise_function(name: &str) -> bool {
             | "ODDLYIELD"
             | "AMORLINC"
             | "AMORDEGRC"
+            | "NORM.DIST"
+            | "NORM.S.DIST"
+            | "NORM.INV"
+            | "NORM.S.INV"
+            | "LOGNORM.DIST"
+            | "LOGNORM.INV"
+            | "EXPON.DIST"
+            | "WEIBULL.DIST"
+            | "BINOM.DIST"
+            | "BINOM.INV"
+            | "BINOM.DIST.RANGE"
+            | "POISSON.DIST"
+            | "HYPGEOM.DIST"
+            | "NEGBINOM.DIST"
+            | "GAMMA.DIST"
+            | "GAMMA.INV"
+            | "GAMMALN.PRECISE"
+            | "BETA.DIST"
+            | "BETA.INV"
+            | "CHISQ.DIST"
+            | "CHISQ.DIST.RT"
+            | "CHISQ.INV"
+            | "CHISQ.INV.RT"
+            | "F.DIST"
+            | "F.DIST.RT"
+            | "F.INV"
+            | "F.INV.RT"
+            | "T.DIST"
+            | "T.DIST.2T"
+            | "T.DIST.RT"
+            | "T.INV"
+            | "T.INV.2T"
+            | "CONFIDENCE.NORM"
+            | "CONFIDENCE.T"
+            | "ERF.PRECISE"
+            | "ERFC.PRECISE"
+            | "NORMDIST"
+            | "NORMSDIST"
+            | "NORMINV"
+            | "NORMSINV"
+            | "LOGNORMDIST"
+            | "EXPONDIST"
+            | "WEIBULL"
+            | "BINOMDIST"
+            | "CRITBINOM"
+            | "POISSON"
+            | "HYPGEOMDIST"
+            | "NEGBINOMDIST"
+            | "GAMMADIST"
+            | "GAMMAINV"
+            | "GAMMALN"
+            | "BETADIST"
+            | "BETAINV"
+            | "CHIDIST"
+            | "CHIINV"
+            | "FDIST"
+            | "FINV"
+            | "TDIST"
+            | "TINV"
+            | "CONFIDENCE"
+            | "ERF"
+            | "ERFC"
     )
 }
 
@@ -9989,6 +10060,22 @@ impl Sheet {
                     Err("#NUM!".into())
                 };
             }
+            "BESSELI" | "BESSELJ" | "BESSELK" | "BESSELY" | "BITAND" | "BITOR" | "BITXOR"
+            | "BITLSHIFT" | "BITRSHIFT" => {
+                // Engineering completion (chief lane 4,
+                // 2026-12-23): Bessel + bitwise families in
+                // `eng_funcs`; broadcasts elementwise.
+                // Missing (,,) arguments stay missing so
+                // arity refuses honestly.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::eng_funcs::eval_eng_family(name, &values);
+            }
             "DAYS360" | "YEARFRAC" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD"
             | "COUPNUM" | "COUPPCD" | "ACCRINT" | "ACCRINTM" | "PRICE" | "PRICEDISC"
             | "PRICEMAT" | "YIELD" | "YIELDDISC" | "YIELDMAT" | "DURATION" | "MDURATION"
@@ -10011,6 +10098,25 @@ impl Sheet {
                     values.push(self.eval(arg, visiting)?);
                 }
                 return crate::bond_funcs::eval_bond_family(name, &values);
+            }
+            "NORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "NORM.S.INV" | "LOGNORM.DIST" | "LOGNORM.INV" | "EXPON.DIST" | "WEIBULL.DIST" | "BINOM.DIST" | "BINOM.INV" | "BINOM.DIST.RANGE" | "POISSON.DIST" | "HYPGEOM.DIST" | "NEGBINOM.DIST" | "GAMMA.DIST" | "GAMMA.INV" | "GAMMALN.PRECISE" | "BETA.DIST" | "BETA.INV" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.2T" | "T.DIST.RT" | "T.INV" | "T.INV.2T" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "ERF.PRECISE" | "ERFC.PRECISE" | "NORMDIST" | "NORMSDIST" | "NORMINV" | "NORMSINV" | "LOGNORMDIST" | "EXPONDIST" | "WEIBULL" | "BINOMDIST" | "CRITBINOM" | "POISSON" | "HYPGEOMDIST" | "NEGBINOMDIST" | "GAMMADIST" | "GAMMAINV" | "GAMMALN" | "BETADIST" | "BETAINV" | "CHIDIST" | "CHIINV" | "FDIST" | "FINV" | "TDIST" | "TINV" | "CONFIDENCE" | "ERF" | "ERFC" => {
+                // Probability-distribution family (chief
+                // lane 4, 2026-12-22 23:11 EST): modern
+                // dotted names plus legacy compatibility
+                // names in `dist_funcs`; every name
+                // broadcasts elementwise over array
+                // arguments via the elementwise path.
+                // Missing (,,) arguments stay missing so
+                // arity refuses honestly instead of
+                // coercing to zero.
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        return Err("#VALUE!".into());
+                    }
+                    values.push(self.eval(arg, visiting)?);
+                }
+                return crate::dist_funcs::eval_dist_family(name, &values);
             }
             "XNPV" | "XIRR" => {
                 // XNPV(rate, values, dates) discounts each flow
@@ -18572,6 +18678,42 @@ mod tests {
     }
 
     #[test]
+    fn probability_distribution_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr_: &str, formula: &str| {
+            s.set(CellAddr::parse(addr_).unwrap(), formula);
+            s.display(CellAddr::parse(addr_).unwrap())
+        };
+        assert_eq!(
+            put(&mut s, "A1", "=ROUND(NORM.DIST(42,40,1.5,TRUE),7)"),
+            "0.9087888"
+        );
+        assert_eq!(
+            put(&mut s, "A2", "=ROUND(NORMSINV(0.9087888),6)"),
+            "1.333333"
+        );
+        assert_eq!(put(&mut s, "A3", "=BINOM.DIST.RANGE(10,0.5,3,5)"), "0.568359375");
+        assert_eq!(put(&mut s, "A4", "=ROUND(T.DIST.2T(1.96,60),6)"), "0.054645");
+        assert_eq!(put(&mut s, "A5", "=NORMSINV(1)"), "#NUM!");
+        assert_eq!(put(&mut s, "A6", "=NORM.DIST(42,,1.5,TRUE)"), "#VALUE!");
+        // Broadcast: CHIDIST over a column of x values
+        // spills right-tail probabilities, a negative
+        // element stays an error cell in the spill.
+        s.set(addr("H1"), "18.307");
+        s.set(addr("H2"), "3.94");
+        s.set(addr("H3"), "-1");
+        s.set(addr("C1"), "=ROUND(CHIDIST(H1:H3,10),4)");
+        assert_eq!(s.display(addr("C1")), "0.05");
+        assert_eq!(s.display(addr("C2")), "0.95");
+        assert_eq!(s.display(addr("C3")), "#NUM!");
+        // Nested composition: NORM.S.INV inverts NORM.S.DIST.
+        assert_eq!(
+            put(&mut s, "D1", "=ROUND(NORM.S.INV(NORM.S.DIST(1.5,TRUE)),10)"),
+            "1.5"
+        );
+    }
+
+    #[test]
     fn securities_bond_family() {
         let mut s = Sheet::new("t");
         let put = |s: &mut Sheet, addr_: &str, formula: &str| {
@@ -18680,6 +18822,37 @@ mod tests {
         assert_eq!(s.display(addr("F1")), "330");
         assert_eq!(s.display(addr("F2")), "776");
         assert_eq!(s.display(addr("F3")), "0");
+    }
+
+    #[test]
+    fn bessel_bitwise_engineering_family() {
+        let mut s = Sheet::new("t");
+        let put = |s: &mut Sheet, addr: &str, formula: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            s.display(CellAddr::parse(addr).unwrap())
+        };
+        // Microsoft's documented examples (chief lane 4,
+        // 2026-12-23).
+        assert_eq!(put(&mut s, "A1", "=ROUND(BESSELI(1.5,1),9)"), "0.981666429");
+        assert_eq!(put(&mut s, "A2", "=ROUND(BESSELJ(1.9,2),9)"), "0.329925728");
+        assert_eq!(put(&mut s, "A3", "=ROUND(BESSELK(1.5,1),9)"), "0.2773878");
+        assert_eq!(put(&mut s, "A4", "=ROUND(BESSELY(2.5,1),9)"), "0.145918138");
+        assert_eq!(
+            put(&mut s, "A5", "=BITAND(1,5)+BITOR(23,10)+BITXOR(5,3)"),
+            "38"
+        );
+        assert_eq!(put(&mut s, "A6", "=BITLSHIFT(4,2)+BITRSHIFT(13,2)"), "19");
+        assert_eq!(put(&mut s, "A7", "=BESSELK(0,0)"), "#NUM!");
+        assert_eq!(put(&mut s, "A8", "=BITLSHIFT(1,48)"), "#NUM!");
+        // Broadcast over a column of orders spills, error
+        // cells included.
+        s.set(addr("H1"), "0");
+        s.set(addr("H2"), "1");
+        s.set(addr("H3"), "-1");
+        s.set(addr("C1"), "=ROUND(BESSELJ(1,H1:H3),6)");
+        assert_eq!(s.display(addr("C1")), "0.765198");
+        assert_eq!(s.display(addr("C2")), "0.440051");
+        assert_eq!(s.display(addr("C3")), "#NUM!");
     }
 
     #[test]

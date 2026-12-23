@@ -57,11 +57,17 @@ pub fn now_unix() -> i64 {
 pub mod charset_mb;
 mod charset_mb_tables;
 pub mod imap_access;
+pub mod imap_rev2;
 pub use imap_access::{
     parse_append_limit, parse_binary_section, parse_extended_status_line, parse_imap_date_time,
     parse_message_meta, parse_multi_appenduid, preview_param, valid_object_id,
     validate_catenate_parts, validate_catenate_url, AppendLimit, BinarySection, CatenatePart,
     ExtendedFolderStatus, MessageMeta, MultiAppendResult,
+};
+pub use imap_rev2::{
+    capability_offered, parse_message_limits, parse_replace_result, session_profile,
+    uid_after_criterion, uid_before_criterion, validate_replace, ImapSessionProfile, LimitKind,
+    MessageLimits, ReplaceResult, REV2_IMPLIED_CAPS,
 };
 pub mod pop3;
 pub use pop3::{
@@ -70,6 +76,8 @@ pub use pop3::{
     MAX_POP3_MESSAGE_BYTES,
 };
 pub mod protocol;
+pub mod send_options;
+pub use send_options::DeliveryOptionsForm;
 pub mod sasl;
 pub use protocol::{
     apply_mailbox_events, attachment_refetch_blocker, compact_uid_set, drain_queue,
@@ -78,14 +86,14 @@ pub use protocol::{
     push_pending_moves_with_client, push_pending_server_changes_with_client,
     refetch_attachment_with_client, remote_attachment_ref, send_message, send_message_auth,
     send_queued, send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth,
-    xtext_encode, AppendResult, AttachmentRefetch, AuthCredential, ChangedSinceVanished,
-    ConditionalStoreResult, ConnectionState, DeliverBy, DeliverByMode, DrainReport, DsnNotify,
-    DsnRet, EventApplyReport, FlagStoreMode, FolderStatus, FutureRelease, IdleEvent, ImapClient,
-    ImapSearch, MailError, MailResult, MailboxEvent, MovePushReport, MoveResult, OutgoingMessage,
-    PendingMove, QresyncParams, QresyncSelect, QueueState, QueuedMessage, RemoteAttachmentRef,
-    RemoteFolder, RemoteMessage, Secret, SelectInfo, ServerChangePushReport, SmtpClient,
-    SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
-    MAX_REFETCH_ATTACHMENT_BYTES,
+    with_mt_priority_header, xtext_decode, xtext_encode, AppendResult, AttachmentRefetch,
+    AuthCredential, ChangedSinceVanished, ConditionalStoreResult, ConnectionState, DeliverBy,
+    DeliverByMode, DrainReport, DsnNotify, DsnRet, EventApplyReport, FlagStoreMode, FolderStatus,
+    FutureRelease, IdleEvent, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
+    MovePushReport, MoveResult, OutgoingMessage, PendingMove, QresyncParams, QresyncSelect,
+    QueueState, QueuedMessage, RemoteAttachmentRef, RemoteFolder, RemoteMessage, Secret,
+    SelectInfo, ServerChangePushReport, SmtpClient, SmtpReceipt, SmtpSendOptions, SyncReport,
+    Transport, IDLE_REISSUE_SECS, MAX_REFETCH_ATTACHMENT_BYTES,
 };
 pub use sasl::SaslMechanism;
 
@@ -430,11 +438,12 @@ pub use mailbox::{
 };
 pub mod imap_esearch;
 pub use imap_esearch::{
-    capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_sort_line,
-    parse_thread_line, sort_keys_wire, validate_saved_ref, validate_search_charset, EsearchResult,
-    EsearchReturn, SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode, MAX_CHARSET_BYTES,
-    MAX_ESEARCH_RANGES, MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_SORT_KEYS, MAX_SORT_RESULTS,
-    MAX_THREAD_NODES,
+    capabilities_offer_search, parse_esearch_all, parse_esearch_line, parse_partial_range,
+    parse_sort_line, parse_thread_line, sort_keys_wire, validate_saved_ref,
+    validate_search_charset, EsearchResult, EsearchReturn, PartialRange, PartialResult,
+    SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode, MAX_CHARSET_BYTES, MAX_ESEARCH_RANGES,
+    MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_PARTIAL_PAGE, MAX_RELEVANCY_SCORES, MAX_SORT_KEYS,
+    MAX_SORT_RESULTS, MAX_THREAD_NODES,
 };
 pub mod search_index;
 pub mod threading;
@@ -2784,13 +2793,20 @@ impl MailStore {
         for draft in drafts {
             let recipient = draft.to.first().cloned().unwrap_or_default();
             let outgoing = OutgoingMessage::from_draft(&draft, from.clone(), now_unix);
-            match QueuedMessage::new(
-                &format!("queue-{}", draft.id),
-                account_id,
-                &draft.id,
-                &outgoing,
-                now_unix,
-            ) {
+            let queued = draft
+                .parsed_send_options()
+                .map_err(crate::MailError::InvalidInput)
+                .and_then(|options| {
+                    QueuedMessage::new_with_options(
+                        &format!("queue-{}", draft.id),
+                        account_id,
+                        &draft.id,
+                        &outgoing,
+                        now_unix,
+                        options,
+                    )
+                });
+            match queued {
                 Ok(queued) => {
                     self.outbox_queue.retain(|q| q.id != queued.id);
                     self.outbox_queue.push(queued);
@@ -5437,6 +5453,12 @@ pub struct ComposeDraft {
     /// confirmed a plaintext downgrade for. No key material,
     /// no passphrase, ever.
     pub crypto_state: Option<String>,
+    /// Compose delivery options (serialized
+    /// `SmtpSendOptions`: DSN / REQUIRETLS / FUTURERELEASE /
+    /// DELIVERBY / MT-PRIORITY). `None` = plain submission.
+    /// Persisted with the draft and carried into the queued
+    /// message at queue time; never silently dropped.
+    pub send_options: Option<String>,
 }
 
 impl ComposeDraft {
@@ -5464,6 +5486,7 @@ impl ComposeDraft {
             uploaded_revision: None,
             pgp_mime_content_type: None,
             crypto_state: None,
+            send_options: None,
         }
     }
 
@@ -5505,6 +5528,27 @@ impl ComposeDraft {
         } else {
             "Not saved yet".into()
         }
+    }
+
+    /// Parsed delivery options (`None` text = plain
+    /// submission). A corrupt stored record is an error,
+    /// never a silent downgrade to plain.
+    pub fn parsed_send_options(&self) -> Result<SmtpSendOptions, String> {
+        match &self.send_options {
+            None => Ok(SmtpSendOptions::default()),
+            Some(text) => SmtpSendOptions::parse(text).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Set delivery options from the compose form; the
+    /// default clears the field so plain drafts stay plain.
+    pub fn set_send_options(&mut self, options: &SmtpSendOptions, now_unix: i64) {
+        self.send_options = if options.is_default() {
+            None
+        } else {
+            Some(options.serialize())
+        };
+        self.touch(now_unix);
     }
 
     /// Blocking problems that stop queueing to the Outbox.
@@ -5562,6 +5606,9 @@ impl ComposeDraft {
             errors.push(format!(
                 "attachments total {attachment_bytes} bytes, over the {MAX_TOTAL_STORED_ATTACHMENT_BYTES} byte cap"
             ));
+        }
+        if let Err(e) = self.parsed_send_options() {
+            errors.push(format!("delivery options are invalid: {e}"));
         }
         for att in &self.attachments {
             if att.data.is_empty() && att.size_bytes > 0 {
@@ -6740,6 +6787,7 @@ fn folder_status_json(status: FolderStatus) -> Json {
         ("uid_next".into(), num(status.uid_next)),
         ("uid_validity".into(), num(status.uid_validity)),
         ("highest_modseq".into(), num(status.highest_modseq)),
+        ("deleted".into(), num(status.deleted)),
     ])
 }
 
@@ -6754,6 +6802,7 @@ fn folder_status_from_json(j: &Json) -> Option<FolderStatus> {
         uid_next: get("uid_next"),
         uid_validity: get("uid_validity"),
         highest_modseq: get("highest_modseq"),
+        deleted: get("deleted"),
     };
     (status != FolderStatus::default()).then_some(status)
 }
@@ -7354,6 +7403,10 @@ impl MailStore {
                                     "crypto_state".into(),
                                     d.crypto_state.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "send_options".into(),
+                                    d.send_options.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -7493,6 +7546,14 @@ impl MailStore {
                                 (
                                     "jmap_email_id".into(),
                                     q.jmap_email_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "send_options".into(),
+                                    if q.send_options.is_default() {
+                                        Json::Null
+                                    } else {
+                                        Json::Str(q.send_options.serialize())
+                                    },
                                 ),
                             ])
                         })
@@ -7885,6 +7946,14 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string)
                     .filter(|v| v.len() <= 8192),
+                // Kept verbatim (bounded); parsed strictly at
+                // validate/queue time so a corrupt record is
+                // named there, not silently dropped here.
+                send_options: d
+                    .get("send_options")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 512),
             });
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
@@ -7982,6 +8051,20 @@ impl MailStore {
             });
         }
         for q in j.get("outbox_queue").and_then(Json::as_arr).unwrap_or(&[]) {
+            // Delivery options parse strictly: a corrupt
+            // record parks the entry as Failed with the
+            // reason named, never a silent plain send.
+            // Absent in older stores = plain submission.
+            let (send_options, options_error) = match q.get("send_options").and_then(Json::as_str) {
+                None => (SmtpSendOptions::default(), None),
+                Some(text) => match SmtpSendOptions::parse(text) {
+                    Ok(options) => (options, None),
+                    Err(e) => (
+                        SmtpSendOptions::default(),
+                        Some(format!("stored delivery options are invalid: {e}")),
+                    ),
+                },
+            };
             store.outbox_queue.push(QueuedMessage {
                 id: q.str_or("id", ""),
                 account_id: q.str_or("account_id", ""),
@@ -8000,20 +8083,25 @@ impl MailStore {
                     .and_then(Json::as_i64)
                     .unwrap_or(0),
                 // Sending recovers to Queued (crash mid-send).
-                state: q
-                    .get("state")
-                    .and_then(Json::as_str)
-                    .and_then(QueueState::from_str)
-                    .unwrap_or(QueueState::Queued),
-                last_error: q
-                    .get("last_error")
-                    .and_then(Json::as_str)
-                    .map(str::to_string),
+                state: if options_error.is_some() {
+                    QueueState::Failed
+                } else {
+                    q.get("state")
+                        .and_then(Json::as_str)
+                        .and_then(QueueState::from_str)
+                        .unwrap_or(QueueState::Queued)
+                },
+                last_error: options_error.or_else(|| {
+                    q.get("last_error")
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                }),
                 jmap_email_id: q
                     .get("jmap_email_id")
                     .and_then(Json::as_str)
                     .filter(|v| !v.is_empty() && v.len() <= 255)
                     .map(str::to_string),
+                send_options,
             });
         }
         // Absent in older stores: empty incremental state.
@@ -9433,6 +9521,69 @@ mod tests {
             SyncState::from_str("offline-stub"),
             Some(SyncState::Offline)
         );
+    }
+
+    #[test]
+    fn send_options_survive_draft_and_queue_store_round_trip() {
+        let mut store = demo_mailbox(NOW);
+        let account = store.accounts[0].id.clone();
+        let options = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify::success_and_failure()),
+            dsn_ret: Some(DsnRet::Headers),
+            dsn_orcpt: true,
+            require_tls: true,
+            mt_priority: Some(5),
+            ..Default::default()
+        };
+        let mut draft = ComposeDraft::new("draft-opts", &account, NOW);
+        draft.to = vec!["alice@example.com".into()];
+        draft.subject = "Options".into();
+        draft.body = "body".into();
+        draft.set_send_options(&options, NOW);
+        assert!(draft.validate().is_empty(), "{:?}", draft.validate());
+        store.drafts.push(draft.clone());
+        let from = Address::new(Some("Demo"), &store.accounts[0].email.clone());
+        let outgoing = OutgoingMessage::from_draft(&draft, from, NOW);
+        store.outbox_queue.push(
+            QueuedMessage::new_with_options(
+                "queue-draft-opts",
+                &account,
+                &draft.id,
+                &outgoing,
+                NOW,
+                options.clone(),
+            )
+            .unwrap(),
+        );
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.drafts, store.drafts);
+        assert_eq!(back.outbox_queue, store.outbox_queue);
+        assert_eq!(back.outbox_queue[0].send_options, options);
+        // Corrupt stored options park the entry as Failed
+        // with the reason named; the mail is kept, not sent
+        // plain and not dropped.
+        let corrupt = store
+            .serialize()
+            .replace(&options.serialize(), "v1;priority=99");
+        let back = MailStore::deserialize(&corrupt).unwrap();
+        assert_eq!(back.outbox_queue[0].state, QueueState::Failed);
+        assert!(
+            back.outbox_queue[0]
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("delivery options"),
+            "{:?}",
+            back.outbox_queue[0].last_error
+        );
+        // A draft with corrupt options cannot queue.
+        let mut bad = draft.clone();
+        bad.send_options = Some("v1;bogus=1".into());
+        assert!(bad
+            .validate()
+            .iter()
+            .any(|e| e.contains("delivery options")));
+        assert!(bad.queue_outbox(NOW).is_err());
     }
 
     #[test]

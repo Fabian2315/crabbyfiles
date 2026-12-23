@@ -2766,7 +2766,7 @@ impl AgentApi {
             ),
             mk(
                 "job_hooks_plan",
-                "Recorded job hook run-order plan for a job directory (pre/post/on-failure, timeouts, failure policies); plan only, nothing is executed and the daemon does not run hooks yet",
+                "Recorded job hook run-order plan for a job directory (pre/post/on-failure, timeouts, failure policies); plan only, executes nothing (job_hooks_run executes; the daemon does not run hooks automatically yet)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2774,6 +2774,13 @@ impl AgentApi {
             mk(
                 "job_hooks_record",
                 "Record one job hook (id|phase|program|timeout|abort|continue|enabled|env-names) in the job directory; shell metacharacters and secret material refuse, nothing is executed",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_hooks_run",
+                "Execute one phase (pre|post|on-failure) of enabled recorded job hooks for real: no shell, absolute program path, env-name allowlist from the caller environment, timeout kill, abort/continue policy; reports per-hook status and bounded output",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -3838,8 +3845,51 @@ impl AgentApi {
         Ok(vec![
             format!("Recorded {line}"),
             book.summary(),
-            "Plan only: nothing was executed and the daemon does not run hooks yet.".into(),
+            "Recorded only: nothing was executed; job_hooks_run executes a phase explicitly (the daemon does not run hooks automatically yet).".into(),
         ])
+    }
+
+    /// Execute one phase of enabled recorded job hooks
+    /// (Leap-40; control + confirmation). No shell;
+    /// absolute program path, env-name allowlist from this
+    /// process environment, timeout kill, abort/continue
+    /// policy. A phase with any failed/timed-out/refused
+    /// hook returns Err carrying the full report lines.
+    pub fn job_hooks_run(
+        &mut self,
+        job_id: &str,
+        phase: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_hooks_run", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_hooks(&job.job_dir())?.unwrap_or_default();
+        let report = book.execute_phase(phase, Some(&job.job_dir()), &|name| {
+            std::env::var(name).ok()
+        })?;
+        let lines = report.lines();
+        self.log(
+            now,
+            "job_hooks_run",
+            format!(
+                "ran {} hooks for job {job_id}: {} executed, aborted={}",
+                report.phase.key(),
+                report.outcomes.len(),
+                report.aborted
+            ),
+            report.success(),
+            if report.success() {
+                "all enabled hooks succeeded"
+            } else {
+                "a hook failed, timed out, or was refused"
+            },
+        );
+        if report.success() {
+            Ok(lines)
+        } else {
+            Err(lines.join("\n"))
+        }
     }
 
     /// Media rotation next-media plan (Leap-40).

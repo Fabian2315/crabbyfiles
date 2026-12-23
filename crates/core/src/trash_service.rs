@@ -36,12 +36,15 @@
 //!   deletions through the OS on Windows/macOS.
 
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ops::{move_path, unique_destination, ConflictPolicy};
-use crate::trash::{percent_decode_path, percent_encode_path, Trash, TrashItem};
+use crate::trash::{
+    os_str_bytes, percent_decode_path, percent_encode_path, strip_os_suffix, Trash, TrashItem,
+};
 
 /// Default bound on entries visited while sizing one trashed
 /// directory, so a hostile or huge tree cannot stall listing.
@@ -84,11 +87,43 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// timestamp) to Unix seconds. Accepts
 /// `YYYY-MM-DDTHH:MM:SS` with an optional `.fraction`, an
 /// optional trailing `Z`, or a `±HH:MM` / `±HHMM` offset.
-/// A space may replace `T`. Naive timestamps are taken as UTC,
-/// matching what [`crate::trash`] writes. Returns `None` for
-/// anything malformed or out of range (month 13, Feb 30,
+/// A space may replace `T`. Naive timestamps are local time —
+/// what the freedesktop spec mandates and GNOME/KDE write, and
+/// what [`crate::trash`] now writes — resolved through
+/// [`crate::grouping::local_utc_offset_minutes`] at that instant
+/// (one refinement pass across a DST boundary). Returns `None`
+/// for anything malformed or out of range (month 13, Feb 30,
 /// hour 24, leap second 60, …) instead of guessing.
 pub fn parse_deletion_date(s: &str) -> Option<i64> {
+    let (secs, naive) = parse_deletion_date_inner(s)?;
+    if !naive {
+        return Some(secs);
+    }
+    // `secs` is the wall clock read as UTC; shift by the local
+    // offset in force at the true instant (refine once: the
+    // offset at the wall-clock-as-UTC guess can differ across a
+    // DST transition).
+    let offset = crate::grouping::local_utc_offset_minutes(secs);
+    let shifted = secs - i64::from(offset) * 60;
+    let offset2 = crate::grouping::local_utc_offset_minutes(shifted);
+    Some(secs - i64::from(offset2) * 60)
+}
+
+/// [`parse_deletion_date`] with an explicit naive-timestamp UTC
+/// offset in minutes (hosts/tests that already resolved the
+/// zone; `Z`/explicit-offset inputs ignore it).
+pub fn parse_deletion_date_at(s: &str, naive_offset_minutes: i32) -> Option<i64> {
+    let (secs, naive) = parse_deletion_date_inner(s)?;
+    Some(if naive {
+        secs - i64::from(naive_offset_minutes) * 60
+    } else {
+        secs
+    })
+}
+
+/// `(unix_seconds, was_naive)`; naive wall clock is returned
+/// read-as-UTC for the caller to shift.
+fn parse_deletion_date_inner(s: &str) -> Option<(i64, bool)> {
     let s = s.trim();
     let bytes = s.as_bytes();
     if bytes.len() < 19 {
@@ -126,7 +161,8 @@ pub fn parse_deletion_date(s: &str) -> Option<i64> {
         }
         rest = &frac[digits..];
     }
-    let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+    let naive = rest.is_empty();
+    let offset_secs: i64 = if naive || rest == "Z" || rest == "z" {
         0
     } else {
         let sign = match rest.as_bytes().first() {
@@ -155,7 +191,10 @@ pub fn parse_deletion_date(s: &str) -> Option<i64> {
         sign * (oh * 3600 + om * 60)
     };
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
+    Some((
+        days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs,
+        naive,
+    ))
 }
 
 /// Whole days between a deletion timestamp and `now_unix`
@@ -344,7 +383,9 @@ pub struct PruneCandidate {
     /// deletion by root+name; single-root plans carry their
     /// one root).
     pub root: PathBuf,
+    /// Display name (lossy for non-UTF-8); `name_os` is identity.
     pub name: String,
+    pub name_os: OsString,
     pub original_path: PathBuf,
     pub deletion_date: String,
     pub bytes: u64,
@@ -375,8 +416,11 @@ impl PrunePlan {
             material.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{:?}\n",
                 c.root.display(),
-                c.name,
-                c.original_path.display(),
+                // Percent-encoded raw bytes: lossy display twins
+                // (names differing only in non-UTF-8 bytes) must
+                // not share a fingerprint.
+                percent_encode_path(Path::new(&c.name_os)),
+                percent_encode_path(&c.original_path),
                 c.deletion_date,
                 c.bytes,
                 c.reason
@@ -425,7 +469,10 @@ pub struct OrphanPurge {
 /// `<size> <YYYYMMDDTHHMMSS> <percent-encoded trash name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectorySize {
+    /// Display name (lossy for non-UTF-8); `name_os` round-trips
+    /// through the cache file byte-exactly.
     pub name: String,
+    pub name_os: OsString,
     pub bytes: u64,
     pub stamp: String,
 }
@@ -441,20 +488,24 @@ pub fn parse_directorysizes(content: &str) -> Vec<DirectorySize> {
         let Ok(bytes) = bytes.trim().parse::<u64>() else {
             continue;
         };
-        let name = percent_decode_path(name.trim())
-            .to_string_lossy()
-            .into_owned();
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
+        let decoded = percent_decode_path(name.trim());
+        let name_os = decoded.as_os_str().to_os_string();
+        let name_bytes = os_str_bytes(&name_os);
+        // A cache line names one trash item: bare component only,
+        // no separator/NUL/control smuggling into later joins.
+        if name_bytes.is_empty()
+            || name_bytes.as_ref() == b"."
+            || name_bytes.as_ref() == b".."
+            || name_bytes.contains(&b'/')
+            || name_bytes.iter().any(|b| *b < 0x20 || *b == 0x7f)
+            || (cfg!(windows) && name_bytes.contains(&b'\\'))
             || !valid_directorysizes_stamp(stamp.trim())
         {
             continue;
         }
         out.push(DirectorySize {
-            name,
+            name: name_os.to_string_lossy().into_owned(),
+            name_os,
             bytes,
             stamp: stamp.trim().to_string(),
         });
@@ -485,13 +536,14 @@ pub fn format_directorysizes(entries: &[DirectorySize]) -> String {
             "{} {} {}\n",
             e.bytes,
             stamp,
-            percent_encode_path(Path::new(&e.name))
+            percent_encode_path(Path::new(&e.name_os))
         ));
     }
     out
 }
 
-/// `YYYYMMDDTHHMMSS` stamp for a Unix time (UTC), the
+/// `YYYYMMDDTHHMMSS` stamp for a Unix time (UTC; the spec's
+/// cache stamp is a freshness token, not a displayed date), the
 /// `directorysizes` timestamp shape.
 pub fn directorysizes_stamp(unix: i64) -> String {
     let iso = crate::trash::format_datetime(unix);
@@ -918,16 +970,50 @@ impl Trash {
     }
 
     fn find(&self, name: &str) -> io::Result<TrashItem> {
-        Self::validate_name(name)?;
+        // Listed items are already byte-validated; an unlisted
+        // name must pass strict string validation first.
+        match self
+            .list()?
+            .into_iter()
+            .find(|i| i.name == name || i.name_os == OsStr::new(name))
+        {
+            Some(item) => Ok(item),
+            None => {
+                Self::validate_name(name)?;
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{name} not in trash"),
+                ))
+            }
+        }
+    }
+
+    fn find_os(&self, name_os: &OsStr) -> io::Result<TrashItem> {
+        Self::validate_name_os(name_os)?;
         self.list()?
             .into_iter()
-            .find(|i| i.name == name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} not in trash")))
+            .find(|i| i.name_os == name_os)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} not in trash", name_os.to_string_lossy()),
+                )
+            })
     }
 
     /// Restore with an explicit conflict policy.
     pub fn restore_with(&self, name: &str, policy: RestorePolicy) -> io::Result<PathBuf> {
         let item = self.find(name)?;
+        self.restore_with_item(item, policy)
+    }
+
+    /// [`Self::restore_with`] by byte-exact trash name.
+    pub fn restore_with_os(&self, name_os: &OsStr, policy: RestorePolicy) -> io::Result<PathBuf> {
+        let item = self.find_os(name_os)?;
+        self.restore_with_item(item, policy)
+    }
+
+    fn restore_with_item(&self, item: TrashItem, policy: RestorePolicy) -> io::Result<PathBuf> {
         if policy == RestorePolicy::Fail && Self::occupied(&item.original_path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -977,8 +1063,7 @@ impl Trash {
                     ) {
                         Ok(Some(_)) => {
                             let _ = fs::remove_file(&staged);
-                            let _ =
-                                fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
+                            let _ = fs::remove_file(self.info_path_for_name(&item.name_os));
                             return Ok(item.original_path.clone());
                         }
                         _ => {
@@ -1002,7 +1087,7 @@ impl Trash {
         )
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "restore skipped"))?;
-        let _ = fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
+        let _ = fs::remove_file(self.info_path_for_name(&item.name_os));
         Ok(dest)
     }
 
@@ -1010,6 +1095,16 @@ impl Trash {
     /// file name, unique-sibling on conflict).
     pub fn restore_to(&self, name: &str, dest_dir: &Path) -> io::Result<PathBuf> {
         let item = self.find(name)?;
+        self.restore_to_item(item, dest_dir)
+    }
+
+    /// [`Self::restore_to`] by byte-exact trash name.
+    pub fn restore_to_os(&self, name_os: &OsStr, dest_dir: &Path) -> io::Result<PathBuf> {
+        let item = self.find_os(name_os)?;
+        self.restore_to_item(item, dest_dir)
+    }
+
+    fn restore_to_item(&self, item: TrashItem, dest_dir: &Path) -> io::Result<PathBuf> {
         if crate::ops::is_same_or_descendant(dest_dir, &item.trashed_path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1017,7 +1112,11 @@ impl Trash {
             ));
         }
         fs::create_dir_all(dest_dir)?;
-        let wanted = dest_dir.join(item.original_name());
+        // Original file name byte-exact, not the lossy display.
+        let wanted = match item.original_path.file_name() {
+            Some(file_name) => dest_dir.join(file_name),
+            None => dest_dir.join(item.original_name()),
+        };
         let dest = if Self::occupied(&wanted) {
             unique_destination(&wanted)
         } else {
@@ -1033,7 +1132,7 @@ impl Trash {
         )
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "restore skipped"))?;
-        let _ = fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
+        let _ = fs::remove_file(self.info_path_for_name(&item.name_os));
         Ok(dest)
     }
 
@@ -1082,15 +1181,16 @@ impl Trash {
         if policy.is_unbounded() {
             return Ok(plan);
         }
-        let mut chosen: HashSet<String> = HashSet::new();
+        let mut chosen: HashSet<OsString> = HashSet::new();
         let mut add = |plan: &mut PrunePlan, entry: &TrashEntry, reason: PruneReason| {
-            if chosen.insert(entry.item.name.clone()) {
+            if chosen.insert(entry.item.name_os.clone()) {
                 plan.bytes_to_reclaim = plan.bytes_to_reclaim.saturating_add(entry.size.bytes);
                 plan.kept_items = plan.kept_items.saturating_sub(1);
                 plan.kept_bytes = plan.kept_bytes.saturating_sub(entry.size.bytes);
                 plan.candidates.push(PruneCandidate {
                     root: self.root().to_path_buf(),
                     name: entry.item.name.clone(),
+                    name_os: entry.item.name_os.clone(),
                     original_path: entry.item.original_path.clone(),
                     deletion_date: entry.item.deletion_date.clone(),
                     bytes: entry.size.bytes,
@@ -1148,7 +1248,7 @@ impl Trash {
         let mut report = TrashBatchReport::default();
         for candidate in &plan.candidates {
             let matches = current.iter().any(|e| {
-                e.item.name == candidate.name
+                e.item.name_os == candidate.name_os
                     && e.item.original_path == candidate.original_path
                     && e.item.deletion_date == candidate.deletion_date
                     && e.size.bytes == candidate.bytes
@@ -1160,74 +1260,99 @@ impl Trash {
                 ));
                 continue;
             }
-            let one = self.delete_many(std::slice::from_ref(&candidate.name));
-            report.done.extend(one.done);
-            report.failed.extend(one.failed);
+            match self.delete_item_os(&candidate.name_os) {
+                Ok(()) => report.done.push((
+                    candidate.name.clone(),
+                    self.files_dir().join(&candidate.name_os),
+                )),
+                Err(e) => report.failed.push((candidate.name.clone(), e.to_string())),
+            }
         }
         Ok(report)
     }
 
     /// Structural health check (orphans / malformed info).
+    /// Names are compared byte-exactly (a non-UTF-8 payload and
+    /// its info file pair up); the reported lists are display
+    /// spellings, lossy for non-UTF-8 names.
     pub fn health(&self) -> io::Result<TrashHealth> {
+        let (health, _, _) = self.health_os()?;
+        Ok(health)
+    }
+
+    /// Health plus the byte-exact orphan name sets purge acts on.
+    fn health_os(&self) -> io::Result<(TrashHealth, Vec<OsString>, Vec<OsString>)> {
         let mut health = TrashHealth::default();
         // list() reads info files; an entry is only healthy
         // when its payload is actually present too.
-        let healthy: HashSet<String> = self
+        let healthy: HashSet<OsString> = self
             .list()?
             .into_iter()
             .filter(|i| fs::symlink_metadata(&i.trashed_path).is_ok())
-            .map(|i| i.name)
+            .map(|i| i.name_os)
             .collect();
         health.healthy_items = healthy.len();
-        let mut payloads: HashSet<String> = HashSet::new();
+        let mut payloads: HashSet<OsString> = HashSet::new();
         if let Ok(read) = fs::read_dir(self.files_dir()) {
             for entry in read.flatten() {
-                payloads.insert(entry.file_name().to_string_lossy().into_owned());
+                payloads.insert(entry.file_name());
             }
         }
-        let mut infos: HashSet<String> = HashSet::new();
+        let mut infos: HashSet<OsString> = HashSet::new();
+        let mut orphan_infos_os: Vec<OsString> = Vec::new();
         if let Ok(read) = fs::read_dir(self.info_dir()) {
             for entry in read.flatten() {
-                let file_name = entry.file_name().to_string_lossy().into_owned();
-                let Some(name) = file_name.strip_suffix(".trashinfo") else {
+                let Some(name_os) = strip_os_suffix(&entry.file_name(), ".trashinfo") else {
                     continue;
                 };
-                infos.insert(name.to_string());
-                if healthy.contains(name) {
+                infos.insert(name_os.clone());
+                if healthy.contains(&name_os) {
                     continue;
                 }
-                if payloads.contains(name) {
-                    health.malformed_infos.push(name.to_string());
+                if payloads.contains(&name_os) {
+                    health
+                        .malformed_infos
+                        .push(name_os.to_string_lossy().into_owned());
                 } else {
-                    health.orphan_infos.push(name.to_string());
+                    health
+                        .orphan_infos
+                        .push(name_os.to_string_lossy().into_owned());
+                    orphan_infos_os.push(name_os);
                 }
             }
         }
         // A payload paired with a malformed info file is
         // reported once (as malformed), not also as an orphan.
-        for name in &payloads {
-            if !healthy.contains(name) && !infos.contains(name) {
-                health.orphan_files.push(name.clone());
+        let mut orphan_files_os: Vec<OsString> = Vec::new();
+        for name_os in &payloads {
+            if !healthy.contains(name_os) && !infos.contains(name_os) {
+                health
+                    .orphan_files
+                    .push(name_os.to_string_lossy().into_owned());
+                orphan_files_os.push(name_os.clone());
             }
         }
         health.orphan_files.sort();
         health.orphan_infos.sort();
         health.malformed_infos.sort();
-        Ok(health)
+        orphan_files_os.sort_by(|a, b| os_str_bytes(a).cmp(&os_str_bytes(b)));
+        orphan_infos_os.sort_by(|a, b| os_str_bytes(a).cmp(&os_str_bytes(b)));
+        Ok((health, orphan_files_os, orphan_infos_os))
     }
 
     /// Remove orphaned payloads and info files. Healthy items
     /// and malformed-but-paired entries are left alone (the
     /// payload may still be recoverable by hand). Symlinks are
-    /// removed as links, never followed.
+    /// removed as links, never followed. Acts on the byte-exact
+    /// orphan names, so non-UTF-8 orphans purge too.
     pub fn purge_orphans(&self) -> io::Result<OrphanPurge> {
-        let health = self.health()?;
+        let (_, orphan_files, orphan_infos) = self.health_os()?;
         let mut purge = OrphanPurge::default();
-        for name in &health.orphan_files {
-            if Self::validate_name(name).is_err() {
+        for name_os in &orphan_files {
+            if Self::validate_name_os(name_os).is_err() {
                 continue;
             }
-            let path = self.files_dir().join(name);
+            let path = self.files_dir().join(name_os);
             let removed = match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
                     fs::remove_dir_all(&path).is_ok()
@@ -1239,11 +1364,11 @@ impl Trash {
                 purge.files_removed += 1;
             }
         }
-        for name in &health.orphan_infos {
-            if Self::validate_name(name).is_err() {
+        for name_os in &orphan_infos {
+            if Self::validate_name_os(name_os).is_err() {
                 continue;
             }
-            if fs::remove_file(self.info_dir().join(format!("{name}.trashinfo"))).is_ok() {
+            if fs::remove_file(self.info_path_for_name(name_os)).is_ok() {
                 purge.infos_removed += 1;
             }
         }
@@ -1280,6 +1405,7 @@ impl Trash {
             .filter(|e| e.item.is_dir)
             .map(|e| DirectorySize {
                 name: e.item.name,
+                name_os: e.item.name_os,
                 bytes: e.size.bytes,
                 stamp: stamp.clone(),
             })
@@ -1626,7 +1752,10 @@ impl TrashRootRef {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TrashEntryKey {
     pub root: PathBuf,
+    /// Display name (lossy for non-UTF-8); `name_os` is identity,
+    /// so lossy twins on one volume stay distinct keys.
     pub name: String,
+    pub name_os: OsString,
 }
 
 impl TrashEntryKey {
@@ -1647,6 +1776,7 @@ impl RootedTrashEntry {
         TrashEntryKey {
             root: self.root.root.clone(),
             name: self.entry.item.name.clone(),
+            name_os: self.entry.item.name_os.clone(),
         }
     }
 }
@@ -1870,19 +2000,19 @@ impl MultiTrash {
     pub fn restore_with(&self, key: &TrashEntryKey, policy: RestorePolicy) -> io::Result<PathBuf> {
         self.trash_for(&key.root)
             .ok_or_else(|| unknown_root(&key.root))?
-            .restore_with(&key.name, policy)
+            .restore_with_os(&key.name_os, policy)
     }
 
     pub fn restore_to(&self, key: &TrashEntryKey, dest_dir: &Path) -> io::Result<PathBuf> {
         self.trash_for(&key.root)
             .ok_or_else(|| unknown_root(&key.root))?
-            .restore_to(&key.name, dest_dir)
+            .restore_to_os(&key.name_os, dest_dir)
     }
 
     pub fn delete_item(&self, key: &TrashEntryKey) -> io::Result<()> {
         self.trash_for(&key.root)
             .ok_or_else(|| unknown_root(&key.root))?
-            .delete_item(&key.name)
+            .delete_item_os(&key.name_os)
     }
 
     /// Batch restore across roots; per-item report keyed by
@@ -1901,7 +2031,7 @@ impl MultiTrash {
     pub fn delete_many(&self, keys: &[TrashEntryKey]) -> TrashBatchReport {
         let mut report = TrashBatchReport::default();
         for key in keys {
-            let payload = key.root.join("files").join(&key.name);
+            let payload = key.root.join("files").join(&key.name_os);
             match self.delete_item(key) {
                 Ok(()) => report.done.push((key.label(), payload)),
                 Err(e) => report.failed.push((key.label(), e.to_string())),
@@ -1967,6 +2097,7 @@ impl MultiTrash {
                 plan.candidates.push(PruneCandidate {
                     root: entry.root.root.clone(),
                     name: entry.entry.item.name.clone(),
+                    name_os: entry.entry.item.name_os.clone(),
                     original_path: entry.entry.item.original_path.clone(),
                     deletion_date: entry.entry.item.deletion_date.clone(),
                     bytes: entry.entry.size.bytes,
@@ -2021,6 +2152,7 @@ impl MultiTrash {
             let key = TrashEntryKey {
                 root: candidate.root.clone(),
                 name: candidate.name.clone(),
+                name_os: candidate.name_os.clone(),
             };
             let Some(trash) = self.trash_for(&candidate.root) else {
                 report
@@ -2032,7 +2164,7 @@ impl MultiTrash {
                 .entries(TrashSort::DeletedOldest)
                 .map(|current| {
                     current.iter().any(|e| {
-                        e.item.name == candidate.name
+                        e.item.name_os == candidate.name_os
                             && e.item.original_path == candidate.original_path
                             && e.item.deletion_date == candidate.deletion_date
                             && e.size.bytes == candidate.bytes
@@ -2046,10 +2178,10 @@ impl MultiTrash {
                 ));
                 continue;
             }
-            match trash.delete_item(&candidate.name) {
+            match trash.delete_item_os(&candidate.name_os) {
                 Ok(()) => report.done.push((
                     key.label(),
-                    candidate.root.join("files").join(&candidate.name),
+                    candidate.root.join("files").join(&candidate.name_os),
                 )),
                 Err(e) => report.failed.push((key.label(), e.to_string())),
             }
@@ -2196,9 +2328,25 @@ mod tests {
 
     #[test]
     fn parse_deletion_dates() {
-        assert_eq!(parse_deletion_date("1970-01-01T00:00:00"), Some(0));
+        // Naive = local wall clock: at offset 0 it reads as UTC,
+        // at UTC-5 the same wall clock is 5h later in epoch, at
+        // UTC+5:30 it is 5.5h earlier. Explicit Z/offset ignore
+        // the naive offset entirely.
+        assert_eq!(parse_deletion_date_at("1970-01-01T00:00:00", 0), Some(0));
         assert_eq!(
-            parse_deletion_date("2023-11-14T22:13:20"),
+            parse_deletion_date_at("2023-11-14T22:13:20", 0),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            parse_deletion_date_at("2023-11-14T17:13:20", -300),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            parse_deletion_date_at("2023-11-15T03:43:20", 330),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            parse_deletion_date_at("2023-11-14T22:13:20Z", -300),
             Some(1_700_000_000)
         );
         assert_eq!(
@@ -2214,7 +2362,7 @@ mod tests {
             Some(1_700_000_000)
         );
         assert_eq!(
-            parse_deletion_date("2023-11-14 22:13:20.987"),
+            parse_deletion_date_at("2023-11-14 22:13:20.987", 0),
             Some(1_700_000_000)
         );
         // Leap day valid in 2024, invalid in 2023 / 2100.
@@ -2443,11 +2591,13 @@ mod tests {
         let entries = vec![
             DirectorySize {
                 name: "my folder".to_string(),
+                name_os: OsString::from("my folder"),
                 bytes: 4096,
                 stamp: "20261218T184159".to_string(),
             },
             DirectorySize {
                 name: "plain".to_string(),
+                name_os: OsString::from("plain"),
                 bytes: 0,
                 stamp: "20261218T184159".to_string(),
             },
@@ -2755,6 +2905,7 @@ mod tests {
         assert_eq!(parsed[0].name, "good");
         let out = format_directorysizes(&[DirectorySize {
             name: "x".into(),
+            name_os: OsString::from("x"),
             bytes: 1,
             stamp: "a\n999 20260101T000000 evil".into(),
         }]);
@@ -2766,6 +2917,7 @@ mod tests {
         a.candidates.push(PruneCandidate {
             root: PathBuf::from("/trash"),
             name: "x".into(),
+            name_os: OsString::from("x"),
             original_path: PathBuf::from("/a/x"),
             deletion_date: "d".into(),
             bytes: 1,
@@ -2952,6 +3104,7 @@ mod tests {
         let bogus = TrashEntryKey {
             root: base.join("elsewhere"),
             name: "report.txt".into(),
+            name_os: OsString::from("report.txt"),
         };
         assert!(multi.delete_item(&bogus).is_err());
         let _ = fs::remove_dir_all(&base);
@@ -3106,7 +3259,8 @@ mod tests {
                     parse_deletion_date(&date).unwrap(),
                     TrashEntryKey {
                         root: root.clone(),
-                        name: item.name,
+                        name: item.name.clone(),
+                        name_os: item.name_os.clone(),
                     },
                 ));
             }
@@ -3132,5 +3286,85 @@ mod tests {
             assert!(!left.contains(key));
         }
         let _ = fs::remove_dir_all(&base);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn directorysizes_non_utf8_round_trip() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(b"dir-\xff".to_vec());
+        let entries = vec![DirectorySize {
+            name: raw.to_string_lossy().into_owned(),
+            name_os: raw,
+            bytes: 42,
+            stamp: "20261218T184159".to_string(),
+        }];
+        let text = format_directorysizes(&entries);
+        assert!(text.contains("dir-%FF"), "text: {text}");
+        assert_eq!(parse_directorysizes(&text), entries);
+        // Control-byte and separator names never parse back in.
+        assert!(parse_directorysizes("1 20260101T000000 a%00b\n").is_empty());
+        assert!(parse_directorysizes("1 20260101T000000 a%2Fb\n").is_empty());
+        assert!(parse_directorysizes("1 20260101T000000 a%0Ab\n").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_and_purge_non_utf8_orphans() {
+        use std::os::unix::ffi::OsStringExt;
+        let base = temp_dir("health-nonutf8");
+        let trash = Trash::at(base.join("Trash"));
+        seed(&trash, &base, "ok.txt", b"ok", "2026-12-01T00:00:00");
+        let raw = OsString::from_vec(b"orphan-\xff.bin".to_vec());
+        fs::write(base.join("Trash/files").join(&raw), b"lost").unwrap();
+        let raw_info = OsString::from_vec(b"gone-\xfe.trashinfo".to_vec());
+        fs::write(
+            base.join("Trash/info").join(&raw_info),
+            "[Trash Info]\nPath=/tmp/gone.txt\nDeletionDate=2026-12-01T00:00:00\n",
+        )
+        .unwrap();
+        let health = trash.health().unwrap();
+        assert_eq!(health.healthy_items, 1);
+        assert_eq!(health.orphan_files.len(), 1);
+        assert_eq!(health.orphan_infos.len(), 1);
+        let purge = trash.purge_orphans().unwrap();
+        assert_eq!(purge.files_removed, 1);
+        assert_eq!(purge.infos_removed, 1);
+        assert!(trash.health().unwrap().is_clean());
+        assert_eq!(trash.list().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_fingerprint_distinguishes_lossy_twins() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mk = |raw: &[u8]| {
+                let mut plan = PrunePlan::default();
+                plan.candidates.push(PruneCandidate {
+                    root: PathBuf::from("/trash"),
+                    name: "a-\u{fffd}".into(),
+                    name_os: OsString::from_vec(raw.to_vec()),
+                    original_path: PathBuf::from("/a/x"),
+                    deletion_date: "d".into(),
+                    bytes: 1,
+                    reason: PruneReason::OverSizeCap,
+                });
+                plan
+            };
+            assert_ne!(mk(b"a-\xff").fingerprint(), mk(b"a-\xfe").fingerprint());
+        }
+    }
+
+    #[test]
+    fn local_deletion_date_round_trips_through_parse() {
+        // Writer spelling (local wall clock) parsed back at the
+        // same offset is the original instant, both hemispheres.
+        for offset in [-720, -300, 0, 330, 840] {
+            for unix in [0, 1_700_000_000, 1_800_000_000] {
+                let written = crate::trash::format_local_datetime(unix, offset);
+                assert_eq!(parse_deletion_date_at(&written, offset), Some(unix));
+            }
+        }
     }
 }

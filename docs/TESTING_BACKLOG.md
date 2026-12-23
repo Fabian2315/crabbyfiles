@@ -30,6 +30,19 @@ app, the testing still owed before the app can be called done.
 
 
 
+## Explorer JPEG EXIF editing owed (2026-12-22, chief lane 1)
+- [ ] Real camera-file corpus (Canon/Nikon/Sony/Apple/Google
+      JPEGs incl. MakerNote files, which currently refuse):
+      edit Title/Artist/Year/Comment, verify in Windows
+      Explorer Details, macOS Finder/Preview, exiftool and
+      Lightroom that values round-trip and GPS/thumbnail/
+      MakerNote handling is as documented; confirm
+      MakerNote refusal is acceptable or add offset-safe
+      MakerNote preservation.
+- [ ] Live Properties dialog proof (Light/Dark/Glass) editing
+      a JPEG's Details fields and comments-only strip, on
+      Linux VM and real Windows/macOS hardware.
+
 ## Notifications per-app sound owed (2026-12-22, chief lane 5)
 - [ ] Real sound engine / OS bridge honouring the recorded
       `SoundDecision` (theme sound-name lookup, volume,
@@ -41,6 +54,29 @@ app, the testing still owed before the app can be called done.
       lane-5 tests cover the decision matrix, hint
       consumption/refusal, persistence/merge, CLI/agent/GUI
       toggles, and headless Light/Dark/Glass Apps renders.
+## Notifications sound engine owed (2026-12-22, chief lane 5)
+- [x] Sound engine honouring the recorded `SoundDecision`
+      landed (`src/sound.rs`): theme `sound-name` lookup
+      (strict grammar, root containment, size cap), pure-Rust
+      synthesised chime fallback, one allowlisted OS player
+      (Linux paplay/pw-cat/aplay, macOS afplay, Windows
+      fixed-script SoundPlayer), burst coalescing, GUI +
+      `--serve-dbus` + `--post` wiring, `--sound-test`
+      audition, `--no-sound`/env kill switch, D-Bus `sound`
+      capability only when a player exists. Offline tests
+      cover chime bounds, hostile names/theme escapes, plan
+      matrix per OS, silent/disabled/coalesce/no-player/
+      failure outcomes, D-Bus capability gating + Notify
+      playback, and CLI parsing.
+- [ ] Real-hardware playback proof: audible chime + theme
+      sound on a PipeWire/ALSA Linux desktop, macOS
+      (`afplay`), and Windows (SoundPlayer temp wav);
+      confirm sound-off apps, focus/quiet silencing, and
+      `suppress-sound` senders stay silent while allowed
+      banners sound once, and a flooding sender coalesces.
+- [ ] Volume / output-device selection for notification
+      sound (engine currently uses the player default sink
+      at a fixed amplitude cap).
 - [ ] Screen-reader announcement of the Apps Sound toggle
       and the details-dialog sound row (Orca/UIA/VoiceOver).
 ## Browser extension context-menu/command model owed (2026-12-22, chief lane 2)
@@ -92,6 +128,25 @@ app, the testing still owed before the app can be called done.
       design (no byte form); verify on real Windows that the
       scan reports partial and mirror deletes stay refused,
       and macOS/APFS behaviour for byte names it normalizes.
+
+## Search saved searches owed (2026-12-23 00:41 EST, chief/0041-1223-lane5)
+- [ ] Real-host proof: drive the overlay with
+      `--saved-searches` on Linux, Windows, and macOS;
+      Ctrl+S name-entry save, Enter-apply recording the
+      run, Delete confirm + Ctrl+Z restore, external store
+      edits appearing without restart, and a foreign file
+      at the store path refusing mutation. Offline
+      chief0041 tests cover the handle/provider/agent
+      transitions against fixture store files plus headless
+      Light/Dark/Glass renders; live keyboard and
+      screen-reader announcement of name-entry mode are
+      unproven. Windows/macOS stamp identity and
+      concurrent-writer races (no lock file) are unproven
+      on hardware.
+- [ ] Canonical default saved-searches store location
+      shared by Search/shell (still opt-in via
+      `--saved-searches` only), and suite agent-bus
+      exposure of the saved-search verbs.
 
 ## Search overlay query-understanding chips owed (2026-12-22 11:11 EST, chief/1111-lane5)
 - [ ] Real-host proof: drive the overlay on Linux, Windows,
@@ -193,6 +248,17 @@ app, the testing still owed before the app can be called done.
       folder showing its localized name in the listing, and
       escaping/UNC/env-var icon references staying
       badge-only (never loaded) for untrusted folders.
+- [ ] Custom-icon rendering proof (2026-12-23, chief lane 1):
+      real Explorer/Dolphin-written folders with relative
+      .ico/.png icons rendering in list/grid/columns/gallery
+      and the Customize preview on real Windows/macOS/Linux
+      (Light/Dark/Glass screenshots), a camera/vendor .ico
+      corpus (multi-size, PNG-entry, palette, legacy mask),
+      and absolute/UNC/env-var/resource references staying
+      badge-only on a real untrusted folder. Offline
+      chief0111 core/app tests cover decode, selection,
+      refusals, symlink escape, and truncation/mutation on
+      Linux only.
 ## Task Manager LaunchDaemons owed (2026-12-22 15:11 EST, chief/1511-lane5b)
 - [ ] Real-Mac proof: LaunchDaemon scan against real
       `/Library/LaunchDaemons` + `/System/Library/LaunchDaemons`
@@ -385,6 +451,17 @@ app, the testing still owed before the app can be called done.
       real-Windows/Mac proof; agent `files.properties` on a real
       profile
 
+## Explorer Trash non-UTF-8 + local DeletionDate (2026-12-23, chief lane1)
+- [ ] GNOME/KDE interop: a non-UTF-8-named file trashed in
+      Files/Dolphin lists/restores in CrabbyFiles byte-exactly
+      and vice versa; lossy-twin names checked/restored
+      independently in the Trash browser (Light/Dark/Glass)
+- [ ] Real-zone proof: DeletionDate written/read in a DST
+      zone (spring-forward/fall-back days) matches GNOME's
+      stamp and age/retention; Windows current-rule bias skew
+      for historical stamps assessed on real Windows
+      (VM fixture tests only)
+
 ## Explorer per-volume delete routing (2026-12-22, chief lane1)
 - [ ] Real removable-volume proof: Explorer Del, cleanup
       execution, and duplicate execution on a USB/SD volume
@@ -572,6 +649,35 @@ app, the testing still owed before the app can be called done.
       file download still allowed by design
 
 ### Mail (chief)
+
+- [ ] Mail IMAP PARTIAL/FUZZY owed proof (2026-12-22,
+      chief lane 3): offline mock-server tests cover
+      RFC 9394 PARTIAL SEARCH/ESORT pages (from-start and
+      from-end ranges, NIL/short/full pages, ALL+PARTIAL
+      local refusal, CONTEXT=SEARCH/SORT gate spellings),
+      `UID FETCH (PARTIAL ...)` header pages (CHANGEDSINCE
+      combination refused without CONDSTORE), and RFC 6203
+      FUZZY criteria wrapping with RELEVANCY return scores
+      and sort key (RELEVANCY without FUZZY refused
+      locally, unadvertised PARTIAL/SEARCH=FUZZY sending
+      nothing), plus a hostile prefix/mutation sweep.
+      Still owed real-server proof (Cyrus/Dovecot/Gmail
+      PARTIAL advertisement and page stability under
+      concurrent expunge, FUZZY matching/relevancy
+      behaviour per server), sync/GUI wiring for paged
+      and fuzzy search with Light/Dark/Glass screenshots,
+      and the Mail real-Windows launch retest.
+- [ ] Mail IMAP4rev2/REPLACE/limits owed proof (2026-12-23,
+      folded-in capability interpretation, post-login
+      `ENABLE IMAP4rev2`, STATUS DELETED (no RECENT), atomic
+      `UID REPLACE` draft upload (untagged APPENDUID form,
+      no APPEND/STORE/EXPUNGE), local refusal when REPLACE
+      is unadvertised/unselected, and SAVELIMIT MULTIAPPEND
+      pre-flight. Still owed real-server proof
+      (Cyrus/Dovecot/Stalwart/Gmail rev2 + REPLACE
+      advertisement variants, ENABLE refusal behaviour,
+      ESEARCH-answer SEARCH under rev2) and the Mail
+      real-Windows launch retest.
 
 - [ ] Mail IMAP access extensions owed proof (2026-12-22,
       chief lane 3): offline mock-server tests cover BINARY
@@ -6285,6 +6391,16 @@ app, the testing still owed before the app can be called done.
       dispatch into the model, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
 
+## Office engineering functions (2026-12-23, chief lane 4)
+- [ ] Excel/LibreOffice recalculation check for the
+      BESSELI/BESSELJ/BESSELK/BESSELY and BITAND/BITOR/
+      BITXOR/BITLSHIFT/BITRSHIFT family, especially
+      negative-order truncation corners, BESSELY(0,0) /
+      BESSELK(0,0), J/I of negative x, shift counts
+      beyond the 48-bit width, and extreme orders.
+- [ ] Real Windows/macOS proof and GUI function-picker
+      entry for the family.
+
 ## Office securities/bond family (2026-12-22, chief lane 4)
 - [ ] Excel/LibreOffice recalculation check for the new
       DAYS360/YEARFRAC/COUP*/ACCRINT/PRICE/YIELD/DURATION/
@@ -6488,3 +6604,47 @@ app, the testing still owed before the app can be called done.
       real job directory (reparse-point snapshots refusal,
       lock contention with a live backup), catalog check on
       a pruned-prefix catalog. VM unit tests only so far.
+## Browser extension bookmarks backing model (2026-12-22, chief/2311-1222-lane2)
+      --offline -j2 --lib -- extension_bookmarks
+      extension_api extension_background` -- 33 passed,
+      0 failed (9 new bookmark-tree tests: permanent
+      folders/create defaults, hostile URL/parent/index/
+      title/depth refusals, update/move/remove/reorder
+      events, search + recent, managed unmodifiable,
+      import-bracket suppression, library bridge +
+      import dedupe, persistence round-trip + tamper/
+      truncation/mutation refusal, seeded operation sweep;
+      1 new dispatch test: permission/context gating,
+      event broadcast to both listening extensions,
+      hostile argument shapes, API state v3 round-trip,
+      forget-extension keeps profile bookmarks).
+- [x] Full `crabby-browser --lib` suite offline `-j2`:
+      953 passed, 0 failed (943 base + 10 new); `rustfmt`
+      clean on touched modules, no new warnings in touched
+      files (pre-existing warnings elsewhere untouched).
+- [ ] Shell proof owed: bookmarks page adopting the tree
+      model (Light/Dark/Glass), user reorder/import/managed
+      policy feeding `deliver_bookmark_events`, and a real
+      extension runtime executing handlers on
+      Windows/macOS/Linux; offline model + dispatch only.
+- [ ] Real-Windows Browser proof incl. TLS ROOT-store
+      retest (still owed by Roshan; not claimed here).
+## Office probability-distribution family (2026-12-22, chief lane 4 23:11 EST)
+- [ ] Excel/LibreOffice recalculation owed: open a
+      workbook exercising NORM.DIST/NORM.S.INV,
+      LOGNORM.DIST, BINOM.DIST.RANGE, GAMMA.INV,
+      BETA.DIST/INV with A/B bounds, CHISQ/F/T
+      right-tail and inverse forms, CONFIDENCE.T and
+      ERF.PRECISE in real Excel and LibreOffice and
+      compare against Crabby values, including the
+      `_xlfn.` XLSX and `COM.MICROSOFT.*` ODS spellings
+      round-tripping both ways. VM unit tests against
+      Microsoft documented examples only so far.
+- [ ] Edge semantics unverified against Excel:
+      endpoint densities (WEIBULL/GAMMA/BETA/CHISQ/F
+      pdf at 0 with shape < 1), CONFIDENCE.T with
+      size 1, extreme-tail underflow (NORMSINV near
+      0/1), and HYPGEOM.DIST cumulative past the
+      2,000,000-term bound (Crabby refuses `#NUM!`).
+- [ ] GUI function-picker entry + Light/Dark/Glass
+      screenshots owed; no real Windows/macOS proof.

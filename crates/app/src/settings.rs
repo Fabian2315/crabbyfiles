@@ -299,72 +299,10 @@ pub(crate) fn folder_views_path() -> PathBuf {
 
 /// Local UTC offset in minutes at `now_unix`, for Modified group
 /// buckets and structured-filter dates (local day, not UTC day).
-/// Unix: `TZ` fixed-offset form first, then `/etc/localtime` TZif
-/// (zone names in `TZ` resolve through the zoneinfo file when it
-/// exists). Windows: `GetTimeZoneInformation` bias + DST bias.
-/// Falls back to 0 (UTC) when no source answers — never guesses.
+/// Delegates to the core resolver so Explorer grouping and trash
+/// `DeletionDate` agree on what "local" means.
 pub(crate) fn local_utc_offset_minutes(now_unix: i64) -> i32 {
-    #[cfg(windows)]
-    {
-        if let Some(offset) = windows_utc_offset_minutes() {
-            return offset;
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(tz) = std::env::var("TZ") {
-            if let Some(offset) = crabby_core::posix_tz_utc_offset_minutes(&tz) {
-                return offset;
-            }
-            // Zone name: read its TZif file (reject path escapes).
-            let name = tz.trim().trim_start_matches(':');
-            if !name.is_empty()
-                && !name.contains("..")
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
-            {
-                for base in ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"] {
-                    if let Ok(bytes) = std::fs::read(format!("{base}/{name}")) {
-                        if let Some(offset) = crabby_core::tzif_utc_offset_minutes(&bytes, now_unix)
-                        {
-                            return offset;
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(bytes) = std::fs::read("/etc/localtime") {
-            if let Some(offset) = crabby_core::tzif_utc_offset_minutes(&bytes, now_unix) {
-                return offset;
-            }
-        }
-    }
-    let _ = now_unix;
-    0
-}
-
-#[cfg(windows)]
-fn windows_utc_offset_minutes() -> Option<i32> {
-    // TIME_ZONE_INFORMATION: LONG bias, WCHAR[32] standard name,
-    // SYSTEMTIME (8 x WORD) standard date, LONG standard bias,
-    // WCHAR[32] daylight name, SYSTEMTIME daylight date, LONG
-    // daylight bias = 172 bytes. Returns 1 = standard, 2 =
-    // daylight, 0xFFFF_FFFF = failure. UTC = local + bias, so the
-    // UTC offset is the negated effective bias.
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetTimeZoneInformation(info: *mut u8) -> u32;
-    }
-    let mut info = [0u8; 172];
-    let rc = unsafe { GetTimeZoneInformation(info.as_mut_ptr()) };
-    if rc == 0xFFFF_FFFF {
-        return None;
-    }
-    let long_at = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().unwrap());
-    let bias = long_at(0);
-    let extra = if rc == 2 { long_at(168) } else { long_at(84) };
-    Some(-(bias + extra))
+    crabby_core::local_utc_offset_minutes(now_unix)
 }
 
 pub(crate) fn plugins_dir() -> PathBuf {

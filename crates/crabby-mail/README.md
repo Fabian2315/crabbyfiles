@@ -152,7 +152,7 @@ client (implicit TLS and STARTTLS; no downgrade path):
   logged or persisted. All command/header interpolation is
   injection-checked; response sizes are capped.
 
-## IMAP search extensions: ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
+## IMAP search extensions: ESEARCH/ESORT/SEARCHRES/SORT/THREAD/PARTIAL/FUZZY (2026-12-22)
 
 `src/imap_esearch.rs` + `ImapClient` methods in
 `src/protocol.rs`: ESEARCH `RETURN (MIN MAX ALL COUNT)`
@@ -165,12 +165,46 @@ DISPLAYFROM/DISPLAYTO from RFC 5957, REVERSE per key),
 THREAD REFERENCES/ORDEREDSUBJECT (RFC 5256; bounded
 nested-tree parsing, dummy roots for missing parents),
 and SEARCHRES (RFC 5182) `SAVE` with `UID FETCH/STORE/
-COPY/MOVE $` on the saved result. Every command is
-capability-gated by name — an unadvertised extension is
-refused locally, nothing sent. Honest limits: protocol
-layer only, sync/GUI still use plain `UID SEARCH` and
-local sort/thread; no PARTIAL (RFC 9394) / FUZZY
-(RFC 6203); no real-server proof yet.
+COPY/MOVE $` on the saved result. PARTIAL (RFC 9394)
+pages SEARCH/ESORT results (`RETURN (PARTIAL 1:500)` /
+`PARTIAL -1:-100` for the newest page, NIL for a range
+past the end, ALL+PARTIAL refused locally, page
+next/prev arithmetic) and UID FETCH
+(`fetch_headers_partial`, optional CHANGEDSINCE in the
+same modifier list); the RFC 5267 `CONTEXT=SEARCH` /
+`CONTEXT=SORT` spellings also satisfy the PARTIAL gate.
+FUZZY (RFC 6203) wraps criteria in one `FUZZY (...)`
+search key (`ImapSearch.fuzzy`) with RELEVANCY return
+scores (1..=100, paired with ALL or the PARTIAL page)
+and the RELEVANCY sort key; RELEVANCY without FUZZY is
+refused locally, and matching itself stays
+server-defined — never approximated locally. Every
+command is capability-gated by name — an unadvertised
+extension is refused locally, nothing sent. Honest
+limits: protocol layer only, sync/GUI still use plain
+`UID SEARCH` and local sort/thread (no paged/fuzzy GUI
+surface yet); no real-server proof yet.
+
+## IMAP4rev2 / REPLACE / message limits (2026-12-23)
+
+`src/imap_rev2.rs` + `ImapClient` methods: RFC 9051 folded-in
+extensions (ENABLE, NAMESPACE, UNSELECT, UIDPLUS, ESEARCH,
+SEARCHRES, IDLE, SASL-IR, LIST-EXTENDED, LIST-STATUS, MOVE,
+BINARY, SPECIAL-USE, STATUS=SIZE, LITERAL-) count as offered
+when `IMAP4rev2` is advertised; `ENABLE IMAP4rev2` is
+attempted best-effort after sign-in (refusal keeps the rev1
+session and the session profile says so); rev2 sessions ask
+STATUS `DELETED` instead of removed `RECENT` and treat UTF-8
+mailbox names as session-legal. RFC 8508 `REPLACE`/`UID
+REPLACE` is capability-gated and used by draft upload for
+atomic draft replacement (APPEND fallback). RFC 9738
+`MESSAGELIMIT`/`SAVELIMIT` are parsed, pre-flighted
+(MULTIAPPEND) and batch-planned; `UIDAFTER`/`UIDBEFORE`
+criteria builders included. Session profile shows in the
+cycle summary and diagnostics dialog; agent verb
+`mail.plan_imap_session` interprets supplied capability text
+statelessly. Honest limits: mock-server tests only, no
+real-server proof yet.
 
 ## Live wiring (account setup -> sync -> outbox)
 
@@ -666,10 +700,17 @@ reads the advertised limits (`FUTURERELEASE <max>`,
 `DELIVERBY [<min>]`); garbled/hostile limit values read as
 unknown rather than guessed. Every option is gated on its
 EHLO advertisement before `MAIL FROM` and reported on
-`SmtpReceipt`. Honest limits: protocol-layer only (no compose
-UI or outbox persistence for these options, same as DSN), the
-REQUIRETLS delivery guarantee belongs to the relay chain, and
-no real-provider proof yet.
+`SmtpReceipt`. Since 2026-12-23 these options (and DSN)
+are end to end: compose delivery chips (DSN / Require TLS /
+Priority / Hold / Deadline; `src/send_options.rs`), strict
+bounded persistence on drafts and queued messages (corrupt
+records park as Failed, never silently plain), the SMTP
+drain sends exactly the queued options, MT-PRIORITY adds
+the message header at queue time, and JMAP submission
+refuses non-default options by name. Honest limits: the
+REQUIRETLS delivery guarantee belongs to the relay chain,
+ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI field,
+chip screenshots are owed, and no real-provider proof yet.
 
 ## Sieve date extension (2026-12-22)
 

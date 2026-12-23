@@ -566,7 +566,7 @@ mod tests {
             scored(Category::File, "a.pdf"),
         ];
         let labels = facet_chip_labels(&results, true);
-        assert_eq!(labels.len(), 7);
+        assert_eq!(labels.len(), 8);
         assert_eq!(labels[0], (None, "All 2+".to_string(), true));
         assert_eq!(
             labels[1],
@@ -575,6 +575,10 @@ mod tests {
         assert_eq!(
             labels[3],
             (Some(Category::Setting), "Settings 0+".to_string(), false)
+        );
+        assert_eq!(
+            labels[7],
+            (Some(Category::SavedSearch), "Saved 0+".to_string(), false)
         );
         let uncapped = facet_chip_labels(&[], false);
         assert_eq!(uncapped[0], (None, "All 0".to_string(), false));

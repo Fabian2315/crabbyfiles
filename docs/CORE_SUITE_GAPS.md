@@ -8,6 +8,22 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets engineering functions (2026-12-23, chief lane 4)
+
+- Closed: `BESSELI`/`BESSELJ`/`BESSELK`/`BESSELY` and
+  `BITAND`/`BITOR`/`BITXOR`/`BITLSHIFT`/`BITRSHIFT`
+  were absent (zero occurrences), completing Excel's
+  engineering category beside COMPLEX/IM*, base
+  conversions, CONVERT, DELTA and GESTEP. Now real
+  evaluated functions (`eng_funcs.rs`): Miller
+  recurrence / log-space series / Hankel asymptotics,
+  Excel domain refusals, elementwise broadcast,
+  BESSEL* bare and BIT* `_xlfn.`/`COM.MICROSOFT.`
+  spellings. VM tests only.
+- Still open: Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry,
+  no real Windows/macOS proof.
+
 ## Office/Sheets securities/bond family (2026-12-22, chief lane 4)
 
 - Closed: `DAYS360`/`YEARFRAC`, `COUP*`, `ACCRINT`/
@@ -28,6 +44,25 @@ nothing here claims real-Windows/Mac proof.
 - Still open: Excel/LibreOffice recalculation of edge
   semantics unverified, no GUI function-picker entry, no
   real Windows/macOS proof.
+
+## Office/Sheets probability-distribution family (2026-12-22, chief lane 4)
+
+- Closed: the whole distribution family (modern dotted
+  `NORM.*`/`LOGNORM.*`/`EXPON.DIST`/`WEIBULL.DIST`/
+  `BINOM.*`/`POISSON.DIST`/`HYPGEOM.DIST`/
+  `NEGBINOM.DIST`/`GAMMA.*`/`BETA.*`/`CHISQ.*`/`F.*`/
+  `T.*`/`CONFIDENCE.*`/`ERF.PRECISE`/`ERFC.PRECISE` plus
+  legacy `NORMSDIST`/`CHIDIST`/`TDIST`/`CRITBINOM`/
+  `ERF`-style names) was absent (zero occurrences).
+  Now real evaluated functions (`dist_funcs.rs`,
+  pure-Rust incomplete gamma/beta numerics), elementwise
+  broadcast, `_xlfn.`/`COM.MICROSOFT.*` spelling for the
+  dotted names, bare legacy names. VM tests only.
+- Still open: hypothesis tests (`T.TEST`/`F.TEST`/
+  `CHISQ.TEST`/`Z.TEST`) and Bessel functions absent;
+  bounded `HYPGEOM.DIST` cumulative; Excel/LibreOffice
+  recalculation unverified, no GUI function-picker
+  entry, no real Windows/macOS proof.
 
 ## Notes reminders fire while closed (2026-12-22, chief lane 5)
 
@@ -173,6 +208,30 @@ nothing here claims real-Windows/Mac proof.
   `window=WxH` / `list-scroll=N`, debounced geometry saves,
   scroll resolved against the live list, `--window` override).
   Window position remains open: no platform position API.
+## Files/JPEG EXIF Details editing (2026-12-22, chief lane 1)
+
+- Closed: JPEG fields beyond Comment were read-only in
+  Properties (documented honest gap in
+  `docs/EXPLORER_PROPERTIES.md`). Core `properties` now reads
+  and edits Title/Artist/Year/Comment in EXIF (XPTitle/
+  XPAuthor/XPComment with legacy ImageDescription/Artist
+  synced or dropped when non-ASCII, DateTimeOriginal with
+  CreateDate fallback, UserComment read fallback, COM kept in
+  sync; EXIF segment created when absent) through the existing
+  `read_tags`/`edit_tags`/`batch_edit_tags` dispatch, so the
+  Properties dialog and agent `files.properties` gain it with
+  no catalog change. The TIFF graph (IFD chain, Exif/GPS/
+  Interop/SubIFDs, thumbnail/strip/tile blobs) is rebuilt
+  with recomputed offsets and unmanaged values byte-exact;
+  XMP and scan data verbatim. Comments-only strip also
+  removes XPComment/UserComment. VM tests only.
+- Still open: Album/Track/Genre/Composer have no EXIF
+  equivalent and refuse (Genre not mapped to XPKeywords);
+  MakerNote/BigTIFF/unknown TIFF types/duplicate EXIF refuse
+  rather than risk corruption; no real camera-file corpus,
+  Windows Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
+
 ## Files/PDF info dictionary (2026-12-22, chief lane 1)
 
 - Closed: PDF metadata was read-only in Properties (documented
@@ -304,12 +363,32 @@ nothing here claims real-Windows/Mac proof.
   resource references shown verbatim and preserved unless
   edited, a11y nodes/actions, `properties-customize` scene).
   VM tests only.
+- Closed (2026-12-23, chief lane 1): custom icons decoded
+  and rendered. Core `folder_icon` loads only relative
+  references that stay inside the folder (lexical +
+  canonical containment, so a symlinked icon cannot escape;
+  absolute/UNC/env-var/escaping/resource/theme-name and
+  negative resource ids refuse by name, never read), capped
+  at 4 MiB. ICO/CUR entry nearest the draw size (PNG entries
+  pass through to the render decoder, DIB entries decode in
+  core at 1/4/8/16/24/32 bpp with palette, bitfields, and
+  AND-mask transparency; 32-bpp alpha wins over the mask,
+  legacy zero-alpha uses it), standalone BMP decoded, and
+  PNG/GIF/JPEG/WebP/SVG targets pass through encoded.
+  Explorer list/grid/columns/gallery draw the decoded icon
+  (async worker decode, bounded cache with negative entries,
+  invalidated on listing rescan) and Properties > Customize
+  previews it; unloadable references keep the badge. VM
+  tests only.
 - Still open: `@module,-id` resource strings reported, not
-  resolved; icons classified, not decoded/rendered (badge
-  only); Windows hidden/system attributes + folder
-  read-only bit not set on non-Windows hosts; listing scan
-  caps mean customized children past 8192 examined show
-  real names; no real-Windows/Dolphin proof yet.
+  resolved; PE/DLL/EXE icon resources and KDE theme names
+  not extracted/resolved; absolute-path icons deliberately
+  not read (untrusted-folder rule), so a desktop.ini naming
+  `C:\Icons\x.ico` stays badge-only; Windows hidden/system
+  attributes + folder read-only bit not set on non-Windows
+  hosts; listing scan caps mean customized children past
+  8192 examined show real names; no real-Windows/Dolphin
+  proof yet.
 ## Files/Name audit normalization collisions (2026-12-22, chief lane 1)
 - Closed: the filename portability audit compared siblings
   only under Windows equivalence, so NFC/NFD pairs (one name
@@ -428,9 +507,29 @@ nothing here claims real-Windows/Mac proof.
   trash-itself/ancestor refused; `empty()` sweeps orphans
   and reports failures honestly. VM tests only.
 - Still open: Windows/macOS use the OS bin (read-only
-  `$I`/`.Trash` scans only); non-UTF-8 names lossy in
-  `.trashinfo`; `DeletionDate` written in UTC, not local
-  time. No real-hardware (removable volume) proof yet.
+  `$I`/`.Trash` scans only). No real-hardware (removable
+  volume) proof yet.
+- Closed (2026-12-23, chief lane 1): non-UTF-8 names are
+  byte-exact end to end and `DeletionDate` is local time.
+  `Path=` percent-encoding/decoding runs over raw Unix path
+  bytes (strict decode still refuses control/`..`/relative
+  injection byte-wise; percent-encoded non-UTF-8 is a real
+  name, not hostile); payload/info names keep their real
+  bytes on trash, and foreign GNOME/KDE items list, restore
+  (incl. restore-to keeping the exact original name),
+  delete, empty, health/purge, prune (fingerprint binds raw
+  name bytes, lossy twins distinct), multi-root keys, and
+  the `directorysizes` cache all key on `name_os` — the
+  `String` name is display-only. Backslash names list/
+  restore on Unix (legal byte; still refused for unlisted
+  string-API names). `DeletionDate` writes local wall clock
+  via the core TZif/POSIX-TZ resolver (lifted from the app,
+  which now delegates; Windows uses current-rule bias, so a
+  historical DST-crossing stamp can skew there), and naive
+  timestamps parse as local (age/retention match foreign
+  writers; `parse_deletion_date_at` takes an explicit
+  offset). VM tests only; GNOME/KDE + real-zone proof owed
+  (TESTING_BACKLOG).
 - Closed (2026-12-22, chief lane 1, same day): app delete
   paths route per-volume. `Trash::for_path_current` had zero
   production callers — op-queue trash went to the flat

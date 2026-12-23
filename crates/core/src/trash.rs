@@ -6,8 +6,18 @@
 //! path and deletion date. This interoperates with GNOME/KDE file managers:
 //! items trashed here appear in their trash and vice versa.
 //!
+//! Names and original paths are byte-exact on Unix: a non-UTF-8
+//! file name trashes, lists, restores, and deletes under its real
+//! bytes (the payload/info names keep them, `Path=` percent-encodes
+//! them), including items trashed by other file managers. The
+//! `String` name on [`TrashItem`] is display-only (lossy);
+//! `name_os` is the identity filesystem operations use.
+//! `DeletionDate` is local time, as the spec requires (see
+//! [`crate::grouping::local_utc_offset_minutes`]).
+//!
 //! Augments the plain fallback in [`crate::ops`]; new code should use this.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,8 +28,13 @@ use crate::ops::{move_path, unique_destination, ConflictPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashItem {
-    /// Name inside the trash (unique; may differ from the original name).
+    /// Display name inside the trash (unique; may differ from the
+    /// original name). Lossy when the real name is not UTF-8 —
+    /// use `name_os` for identity and filesystem operations.
     pub name: String,
+    /// Byte-exact name inside the trash (`files/<name_os>`, info
+    /// at `info/<name_os>.trashinfo`).
+    pub name_os: OsString,
     /// Where the item lives now (`<trash>/files/<name>`).
     pub trashed_path: PathBuf,
     /// Original absolute path it was deleted from.
@@ -97,6 +112,29 @@ impl Trash {
         }
     }
 
+    /// Byte-exact form of [`Self::validate_name`] for names read
+    /// from disk (foreign trash items): a single bare component,
+    /// never `.`/`..`, no separator or NUL. A backslash is only a
+    /// separator on Windows; on Unix it is a legal name byte and
+    /// foreign items carrying one must still list/restore.
+    pub(crate) fn validate_name_os(name: &OsStr) -> io::Result<()> {
+        let bytes = os_str_bytes(name);
+        let ok = !bytes.is_empty()
+            && bytes.as_ref() != b"."
+            && bytes.as_ref() != b".."
+            && !bytes.contains(&b'/')
+            && !bytes.contains(&0)
+            && (!cfg!(windows) || !bytes.contains(&b'\\'));
+        if ok {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid trash item name: {:?}", name.to_string_lossy()),
+            ))
+        }
+    }
+
     pub(crate) fn occupied(path: &Path) -> bool {
         // symlink_metadata, not exists(): a broken symlink occupies
         // its name, and writing/moving through it would follow it.
@@ -155,10 +193,10 @@ impl Trash {
             ));
         }
         self.ensure_dirs()?;
-        let base = original
+        let base: OsString = original
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".to_string());
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| OsString::from("item"));
         let deletion_date = deletion_date_now();
         // Pick a name free in both files/ and info/, writing the
         // info file first (spec order). The exclusive create is
@@ -167,12 +205,11 @@ impl Trash {
         // next counter instead of failing the delete. Bounded so
         // a hostile pre-planted forest of names cannot spin here.
         let mut counter = 1u64;
-        let (name, info_path) = loop {
-            let name = if counter == 1 {
-                base.clone()
-            } else {
-                format!("{base}.{counter}")
-            };
+        let (name_os, info_path) = loop {
+            let mut name_os = base.clone();
+            if counter > 1 {
+                name_os.push(format!(".{counter}"));
+            }
             counter += 1;
             if counter > 100_000 {
                 return Err(io::Error::new(
@@ -180,12 +217,14 @@ impl Trash {
                     "no free trash name for this item",
                 ));
             }
-            if Self::occupied(&self.files_dir().join(&name))
-                || Self::occupied(&self.info_dir().join(format!("{name}.trashinfo")))
+            let mut info_name = name_os.clone();
+            info_name.push(".trashinfo");
+            if Self::occupied(&self.files_dir().join(&name_os))
+                || Self::occupied(&self.info_dir().join(&info_name))
             {
                 continue;
             }
-            let info_path = self.info_dir().join(format!("{name}.trashinfo"));
+            let info_path = self.info_dir().join(&info_name);
             // Exclusive create, owner-only on Unix: a pre-planted
             // file or symlink at the info path must never be
             // truncated or written through (it records where
@@ -214,13 +253,13 @@ impl Trash {
                         let _ = fs::remove_file(&info_path);
                         return Err(e);
                     }
-                    break (name, info_path);
+                    break (name_os, info_path);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         };
-        let dest = self.files_dir().join(&name);
+        let dest = self.files_dir().join(&name_os);
         match move_path(&original, &dest, ConflictPolicy::Fail, cancel, progress) {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -241,7 +280,8 @@ impl Trash {
         let is_dir =
             fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
         Ok(TrashItem {
-            name,
+            name: name_os.to_string_lossy().into_owned(),
+            name_os,
             trashed_path: dest,
             original_path: original,
             deletion_date,
@@ -256,14 +296,23 @@ impl Trash {
     /// Undo/redo use this to keep info files consistent without
     /// ever touching files outside a trash root.
     pub(crate) fn info_path_for_payload(payload: &Path) -> Option<PathBuf> {
-        let name = payload.file_name()?.to_str()?;
-        Self::validate_name(name).ok()?;
+        let name = payload.file_name()?;
+        Self::validate_name_os(name).ok()?;
         let files = payload.parent()?;
-        if files.file_name()?.to_str()? != "files" {
+        if files.file_name()? != OsStr::new("files") {
             return None;
         }
         let root = files.parent()?;
-        Some(root.join("info").join(format!("{name}.trashinfo")))
+        let mut info_name = name.to_os_string();
+        info_name.push(".trashinfo");
+        Some(root.join("info").join(info_name))
+    }
+
+    /// Info path for a trash name in this root (byte-exact).
+    pub(crate) fn info_path_for_name(&self, name_os: &OsStr) -> PathBuf {
+        let mut info_name = name_os.to_os_string();
+        info_name.push(".trashinfo");
+        self.info_dir().join(info_name)
     }
 
     /// Remove the `.trashinfo` belonging to `payload` (undo of a
@@ -392,11 +441,11 @@ impl Trash {
             Err(e) => return Err(e),
         };
         for entry in entries.flatten() {
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let Some(name) = file_name.strip_suffix(".trashinfo") else {
+            let file_name = entry.file_name();
+            let Some(name_os) = strip_os_suffix(&file_name, ".trashinfo") else {
                 continue;
             };
-            if Self::validate_name(name).is_err() {
+            if Self::validate_name_os(&name_os).is_err() {
                 continue;
             }
             // The info file itself must be a plain file: a
@@ -424,33 +473,52 @@ impl Trash {
             let Some((original_path, date)) = parse_trashinfo(&bytes) else {
                 continue;
             };
-            let trashed_path = self.files_dir().join(name);
+            let trashed_path = self.files_dir().join(&name_os);
             let Ok(payload) = fs::symlink_metadata(&trashed_path) else {
                 continue; // orphaned info: health() reports it
             };
             items.push(TrashItem {
-                name: name.to_string(),
+                name: name_os.to_string_lossy().into_owned(),
+                name_os,
                 is_dir: payload.is_dir() && !payload.file_type().is_symlink(),
                 trashed_path,
                 original_path,
                 deletion_date: date,
             });
         }
-        items.sort_by(|a, b| a.name.cmp(&b.name));
+        items.sort_by(|a, b| os_str_bytes(&a.name_os).cmp(&os_str_bytes(&b.name_os)));
         Ok(items)
     }
 
     /// Restore an item (by trash name) to its original location.
     /// If something already exists there, restores to a unique sibling name.
     pub fn restore(&self, name: &str) -> io::Result<PathBuf> {
-        Self::validate_name(name)?;
-        let item = self
+        // A listed item is already name-validated byte-wise, so a
+        // foreign name the strict string validator would refuse
+        // (backslash on Unix, non-UTF-8 shown lossy) still
+        // restores; an unlisted name must pass validation before
+        // it is reported missing. Ambiguous lossy display names
+        // restore the first match — `restore_os` / entry keys
+        // disambiguate byte-exactly.
+        let item = match self
             .list()?
             .into_iter()
-            .find(|i| i.name == name)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("{name} not in trash"))
-            })?;
+            .find(|i| i.name == name || i.name_os == OsStr::new(name))
+        {
+            Some(item) => item,
+            None => {
+                Self::validate_name(name)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{name} not in trash"),
+                ));
+            }
+        };
+        self.restore_item(item)
+    }
+
+    fn restore_item(&self, item: TrashItem) -> io::Result<PathBuf> {
+        let name = item.name.clone();
         // Payload vanished between listing and restore: say so
         // plainly and keep the info file for health reporting,
         // instead of recreating the original parent for nothing.
@@ -478,14 +546,49 @@ impl Trash {
         )
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "restore skipped"))?;
-        let _ = fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
+        let _ = fs::remove_file(self.info_path_for_name(&item.name_os));
         Ok(dest)
+    }
+
+    /// [`Self::restore`] by byte-exact trash name: lossy display
+    /// twins (names differing only in non-UTF-8 bytes) restore
+    /// the exact item, never the first twin.
+    pub fn restore_os(&self, name_os: &OsStr) -> io::Result<PathBuf> {
+        Self::validate_name_os(name_os)?;
+        let item = self
+            .list()?
+            .into_iter()
+            .find(|i| i.name_os == name_os)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} not in trash", name_os.to_string_lossy()),
+                )
+            })?;
+        self.restore_item(item)
     }
 
     /// Permanently delete one item from the trash.
     pub fn delete_item(&self, name: &str) -> io::Result<()> {
+        // Listed foreign names (backslash/non-UTF-8) delete by
+        // their exact bytes; unlisted names keep the strict
+        // string validation (orphan payload cleanup by name).
+        if let Ok(items) = self.list() {
+            if let Some(item) = items
+                .iter()
+                .find(|i| i.name == name || i.name_os == OsStr::new(name))
+            {
+                return self.delete_item_os(&item.name_os.clone());
+            }
+        }
         Self::validate_name(name)?;
-        let path = self.files_dir().join(name);
+        self.delete_item_os(OsStr::new(name))
+    }
+
+    /// [`Self::delete_item`] by byte-exact trash name.
+    pub fn delete_item_os(&self, name_os: &OsStr) -> io::Result<()> {
+        Self::validate_name_os(name_os)?;
+        let path = self.files_dir().join(name_os);
         // symlink_metadata: a symlink to a directory is removed
         // as a link, never recursed into its target.
         match fs::symlink_metadata(&path) {
@@ -496,7 +599,7 @@ impl Trash {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let _ = fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
+        let _ = fs::remove_file(self.info_path_for_name(name_os));
         Ok(())
     }
 
@@ -512,7 +615,7 @@ impl Trash {
         let mut removed = 0usize;
         let mut failures: Vec<String> = Vec::new();
         for item in &items {
-            match self.delete_item(&item.name) {
+            match self.delete_item_os(&item.name_os) {
                 Ok(()) => removed += 1,
                 Err(e) => failures.push(format!("{}: {e}", item.name)),
             }
@@ -540,15 +643,15 @@ impl Trash {
         // file managers and keep health() dirty after "empty".
         if let Ok(entries) = fs::read_dir(self.info_dir()) {
             for entry in entries.flatten() {
-                let file_name = entry.file_name().to_string_lossy().into_owned();
-                if !file_name.ends_with(".trashinfo") {
+                let file_name = entry.file_name();
+                if strip_os_suffix(&file_name, ".trashinfo").is_none() {
                     continue;
                 }
                 // remove_file on a symlink removes the link,
                 // never its target.
                 if let Err(e) = fs::remove_file(entry.path()) {
                     if e.kind() != io::ErrorKind::NotFound {
-                        failures.push(format!("{file_name}: {e}"));
+                        failures.push(format!("{}: {e}", file_name.to_string_lossy()));
                     }
                 }
             }
@@ -572,6 +675,52 @@ impl Trash {
                 ),
             ))
         }
+    }
+}
+
+/// Raw bytes of an OS string: exact on Unix, the lossy UTF-8
+/// spelling elsewhere (Windows names are UTF-16; unpaired
+/// surrogates have no byte form and stay lossy there).
+pub(crate) fn os_str_bytes(name: &OsStr) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(name.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::borrow::Cow::Owned(name.to_string_lossy().into_owned().into_bytes())
+    }
+}
+
+/// Path from raw bytes: exact on Unix; elsewhere the bytes must
+/// be UTF-8 or the lossy spelling is used (callers that must
+/// refuse instead validate first — see
+/// `strict_percent_decode_path`).
+pub(crate) fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Strip an ASCII suffix from an OS string byte-exactly.
+pub(crate) fn strip_os_suffix(name: &OsStr, suffix: &str) -> Option<OsString> {
+    let bytes = os_str_bytes(name);
+    let stem = bytes.strip_suffix(suffix.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(OsString::from_vec(stem.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(OsString::from(String::from_utf8_lossy(stem).into_owned()))
     }
 }
 
@@ -634,10 +783,13 @@ fn parse_trashinfo(bytes: &[u8]) -> Option<(PathBuf, String)> {
 }
 
 /// Percent-decode that refuses instead of mangling: every `%`
-/// must carry two hex digits, the decoded bytes must be valid
-/// UTF-8, and neither the raw value (literal space/control —
-/// a real writer encodes those) nor the decoded path (control
-/// characters) may smuggle line breaks or NULs into restore.
+/// must carry two hex digits, and neither the raw value (literal
+/// space/control — a real writer encodes those) nor the decoded
+/// path (control bytes) may smuggle line breaks or NULs into
+/// restore. Decoded bytes are the path's real bytes: a non-UTF-8
+/// original path (percent-encoded by GNOME/KDE or by us) decodes
+/// byte-exactly on Unix instead of being refused or lossied.
+/// Off Unix there is no byte form, so non-UTF-8 decodings refuse.
 fn strict_percent_decode_path(s: &str) -> Option<PathBuf> {
     if s.is_empty() || s.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return None;
@@ -658,17 +810,22 @@ fn strict_percent_decode_path(s: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    let decoded = String::from_utf8(out).ok()?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if out.iter().any(|b| *b < 0x20 || *b == 0x7f) {
         return None;
     }
-    Some(PathBuf::from(decoded))
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(out.clone()).ok()?;
+    }
+    Some(path_from_bytes(out))
 }
 
-/// Percent-encode a path per the trash spec (keep `/` and unreserved chars).
+/// Percent-encode a path per the trash spec (keep `/` and
+/// unreserved chars) over the path's raw bytes, so non-UTF-8
+/// names encode byte-exactly instead of as U+FFFD.
 pub fn percent_encode_path(path: &Path) -> String {
     let mut out = String::new();
-    for &b in path.to_string_lossy().as_bytes() {
+    for &b in os_str_bytes(path.as_os_str()).iter() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(b as char)
@@ -694,25 +851,32 @@ pub fn percent_decode_path(s: &str) -> PathBuf {
         out.push(bytes[i]);
         i += 1;
     }
-    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    path_from_bytes(out)
 }
 
-/// `YYYY-MM-DDTHH:MM:SS` in UTC (spec wants local time; UTC is a valid
-/// ISO timestamp and avoids a tz database dependency for now).
+/// `YYYY-MM-DDTHH:MM:SS` in local time, as the freedesktop spec
+/// requires for `DeletionDate` (GNOME/KDE write local naive
+/// timestamps; a UTC stamp read as local by them — and by our own
+/// age/retention parsing — skews by the zone offset).
 fn deletion_date_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    format_datetime(secs)
+    format_local_datetime(secs, crate::grouping::local_utc_offset_minutes(secs))
 }
 
+/// `YYYY-MM-DDTHH:MM:SS` for `unix` shifted by a UTC offset in
+/// minutes (the local wall-clock spelling of that instant).
+pub fn format_local_datetime(unix: i64, offset_minutes: i32) -> String {
+    format_datetime(unix + i64::from(offset_minutes) * 60)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` in UTC.
 pub fn format_datetime(unix: i64) -> String {
-    let days = unix.div_euclid(86_400);
     let tod = unix.rem_euclid(86_400);
     let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
     let date = crate::entry::format_date_utc(unix);
-    let _ = days;
     format!("{date}T{h:02}:{m:02}:{s:02}")
 }
 
@@ -927,10 +1091,8 @@ mod tests {
                 "badutf8",
                 b"[Trash Info]\nPath=/tmp/\xff\xfe.txt\n".to_vec(),
             ),
-            (
-                "encoded-badutf8",
-                format!("[Trash Info]\nPath={abs}/%ff%fe.txt\n").into_bytes(),
-            ),
+            // Percent-encoded non-UTF-8 (%ff%fe) is NOT hostile:
+            // it is a real Unix name, covered positively below.
             ("nopath", b"[Trash Info]\nDeletionDate=2026-01-01T00:00:00\n".to_vec()),
             ("empty", Vec::new()),
         ];
@@ -1018,6 +1180,160 @@ mod tests {
         assert!(target.exists());
         assert!(fs::symlink_metadata(base.join("Trash/info/item.trashinfo")).is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_name_trashes_lists_restores_byte_exact() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let base = temp_dir("nonutf8");
+        let trash = Trash::at(base.join("Trash"));
+        let work = base.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let raw = OsString::from_vec(b"bad-\xff\xfe.txt".to_vec());
+        let file = work.join(&raw);
+        fs::write(&file, b"bytes").unwrap();
+
+        let item = trash.trash(&file).unwrap();
+        assert_eq!(item.name_os.as_bytes(), b"bad-\xff\xfe.txt");
+        assert!(item.trashed_path.exists());
+        // Info file keeps the real name bytes and percent-encodes
+        // the original path byte-exactly (no U+FFFD anywhere).
+        let info_path = trash.info_path_for_name(&item.name_os);
+        let info = fs::read_to_string(&info_path).unwrap();
+        assert!(info.contains("bad-%FF%FE.txt"), "info: {info}");
+        assert!(!info.contains('\u{fffd}'), "info: {info}");
+
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name_os.as_bytes(), b"bad-\xff\xfe.txt");
+        assert_eq!(listed[0].original_path, file);
+
+        let restored = trash.restore_os(&item.name_os).unwrap();
+        assert_eq!(restored, file);
+        assert_eq!(fs::read(&file).unwrap(), b"bytes");
+        assert!(trash.list().unwrap().is_empty());
+        assert!(!info_path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_non_utf8_twins_restore_and_delete_exactly() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        // Items trashed by another manager: payload/info names
+        // carry raw bytes, Path= is percent-encoded. Two names
+        // differing only in invalid bytes share one lossy display
+        // spelling; byte-exact operations must not cross them.
+        let base = temp_dir("foreign-twins");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(base.join("Trash/info")).unwrap();
+        fs::create_dir_all(base.join("Trash/files")).unwrap();
+        let origin = base.join("origin");
+        fs::create_dir_all(&origin).unwrap();
+        for (raw, tag) in [(b"a-\xff".as_slice(), "one"), (b"a-\xfe".as_slice(), "two")] {
+            let name = OsString::from_vec(raw.to_vec());
+            fs::write(base.join("Trash/files").join(&name), tag).unwrap();
+            let mut info_name = name.clone();
+            info_name.push(".trashinfo");
+            let original = origin.join(&name);
+            fs::write(
+                base.join("Trash/info").join(&info_name),
+                format!(
+                    "[Trash Info]\nPath={}\nDeletionDate=2026-01-01T00:00:00\n",
+                    percent_encode_path(&original)
+                ),
+            )
+            .unwrap();
+        }
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, listed[1].name, "lossy twins");
+        assert_ne!(listed[0].name_os, listed[1].name_os);
+
+        // Restore the second twin byte-exactly; first stays.
+        let second = OsString::from_vec(b"a-\xfe".to_vec());
+        let restored = trash.restore_os(&second).unwrap();
+        assert_eq!(restored.file_name().unwrap().as_bytes(), b"a-\xfe");
+        assert_eq!(fs::read(&restored).unwrap(), b"two");
+        let left = trash.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].name_os.as_bytes(), b"a-\xff");
+
+        // Delete the remaining twin byte-exactly (payload + info).
+        trash.delete_item_os(&left[0].name_os).unwrap();
+        assert!(trash.list().unwrap().is_empty());
+        assert_eq!(fs::read_dir(base.join("Trash/files")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(base.join("Trash/info")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_backslash_name_lists_and_restores() {
+        // Backslash is a legal Unix name byte; a foreign item
+        // carrying one must not be stranded by the string
+        // validator (which still refuses it for unlisted names).
+        let base = temp_dir("backslash");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(base.join("Trash/info")).unwrap();
+        fs::create_dir_all(base.join("Trash/files")).unwrap();
+        fs::write(base.join("Trash/files/a\\b.txt"), b"x").unwrap();
+        let original = base.join("origin").join("a\\b.txt");
+        fs::write(
+            base.join("Trash/info/a\\b.txt.trashinfo"),
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-01-01T00:00:00\n",
+                percent_encode_path(&original)
+            ),
+        )
+        .unwrap();
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, original);
+        let restored = trash.restore("a\\b.txt").unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(fs::read(&restored).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_sweeps_non_utf8_orphans() {
+        use std::os::unix::ffi::OsStringExt;
+        let base = temp_dir("empty-nonutf8");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(base.join("Trash/info")).unwrap();
+        fs::create_dir_all(base.join("Trash/files")).unwrap();
+        let raw = OsString::from_vec(b"orphan-\xff".to_vec());
+        fs::write(base.join("Trash/files").join(&raw), b"x").unwrap();
+        let mut info_name = raw.clone();
+        info_name.push(".trashinfo");
+        fs::write(base.join("Trash/info").join(&info_name), b"garbage").unwrap();
+        trash.empty().unwrap();
+        assert_eq!(fs::read_dir(base.join("Trash/files")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(base.join("Trash/info")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_datetime_offsets() {
+        // 2023-11-14T22:13:20Z at UTC-5 / UTC+5:30 wall clocks.
+        assert_eq!(
+            format_local_datetime(1_700_000_000, -300),
+            "2023-11-14T17:13:20"
+        );
+        assert_eq!(
+            format_local_datetime(1_700_000_000, 330),
+            "2023-11-15T03:43:20"
+        );
+        assert_eq!(
+            format_local_datetime(1_700_000_000, 0),
+            "2023-11-14T22:13:20"
+        );
+        // Day/month/year rollovers in both directions.
+        assert_eq!(format_local_datetime(0, -60), "1969-12-31T23:00:00");
+        assert_eq!(format_local_datetime(0, 60), "1970-01-01T01:00:00");
     }
 
     #[test]

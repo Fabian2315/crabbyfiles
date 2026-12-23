@@ -1061,6 +1061,7 @@ mod tests {
             entry: crabby_core::TrashEntry {
                 item: crabby_core::TrashItem {
                     name: name.to_string(),
+                    name_os: std::ffi::OsString::from(name),
                     trashed_path: PathBuf::from("/trash/files").join(name),
                     original_path: PathBuf::from("/home/user").join(name),
                     deletion_date: "2026-12-18T09:15:00".to_string(),

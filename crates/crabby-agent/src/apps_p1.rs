@@ -342,6 +342,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // message/account ids and hold reasons: queue
                 // metadata like list_deferrals.
                 | "plan_outbox_drain"
+                // Capability text can fingerprint the provider.
+                | "plan_imap_session"
                 // Safety report carries link URLs/hosts, sender
                 // signals and attachment names/reasons.
                 | "assess_message_safety"
@@ -4152,6 +4154,19 @@ impl SemanticApp for MailApp {
                         ("batch_cap", "integer", false),
                     ],
                 ),
+                // IMAP session profile: stateless read over
+                // caller-supplied capability text; sensitive
+                // (provider fingerprint), nothing contacted.
+                verb(
+                    "plan_imap_session",
+                    false,
+                    &[
+                        ("capabilities", "string", true),
+                        ("enabled", "string", false),
+                        ("batch_total", "integer", false),
+                        ("chunk", "integer", false),
+                    ],
+                ),
                 verb(
                     "schedule_deferral",
                     true,
@@ -5532,6 +5547,60 @@ impl SemanticApp for MailApp {
                     (
                         "note",
                         Json::s("read-only safety assessment; nothing opened, fetched or moved"),
+                    ),
+                ]))
+            }
+            "plan_imap_session" => {
+                let batch_total = opt_u64(args, "batch_total")?.unwrap_or(0) as usize;
+                let chunk = opt_u64(args, "chunk")?.unwrap_or(200) as usize;
+                let profile = self
+                    .api
+                    .plan_imap_session(
+                        arg_str(args, "capabilities")?,
+                        opt_str(args, "enabled")?.unwrap_or(""),
+                        batch_total,
+                        chunk,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let batches = profile.limits.plan_batches(
+                    crabby_mail::LimitKind::Save,
+                    batch_total,
+                    chunk.max(1),
+                );
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(profile.summary())),
+                    ("detail_lines", strs_json(&profile.detail_lines())),
+                    ("rev2_advertised", Json::Bool(profile.rev2_advertised)),
+                    ("rev2_enabled", Json::Bool(profile.rev2_enabled)),
+                    ("utf8_session", Json::Bool(profile.utf8_session)),
+                    ("replace_advertised", Json::Bool(profile.replace_advertised)),
+                    (
+                        "message_limit",
+                        profile
+                            .limits
+                            .message_limit
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "save_limit",
+                        profile
+                            .limits
+                            .save_limit
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("implied_only", strs_json(&profile.implied_only)),
+                    (
+                        "save_batches",
+                        Json::Arr(batches.iter().map(|n| Json::Num(*n as f64)).collect()),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "stateless session-profile plan; no server contacted and no credentials held",
+                        ),
                     ),
                 ]))
             }

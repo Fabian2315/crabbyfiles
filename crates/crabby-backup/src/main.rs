@@ -5013,7 +5013,7 @@ impl App {
             match load_hooks(&job.job_dir()) {
                 Ok(Some(book)) => lines.push(book.summary()),
                 Ok(None) => lines.push(format!(
-                    "No job hooks recorded for job {} yet; recording stores a plan only and executes nothing.",
+                    "No job hooks recorded for job {} yet; recording stores the hook and executes nothing (run a phase explicitly with --hook-run).",
                     job.id
                 )),
                 Err(e) => lines.push(format!("Job-hooks file refused ({e}); not overwriting it.")),
@@ -5056,7 +5056,7 @@ impl App {
         if !self.hooks_pending {
             self.hooks_pending = true;
             self.hooks_note = format!(
-                "Review: record pre-job hook {:?} ({}) for job {:?} (plan only, executes nothing). Then confirm.",
+                "Review: record pre-job hook {:?} ({}) for job {:?} (recording executes nothing; --hook-run runs a phase). Then confirm.",
                 hook.id, hook.program, job.name
             );
             self.status = self.hooks_note.clone();
@@ -5068,7 +5068,8 @@ impl App {
             .and_then(|line| save_hooks(&job.job_dir(), &book).map(|_| line))
         {
             Ok(line) => {
-                self.hooks_note = format!("Recorded {line} (plan only; nothing executes)");
+                self.hooks_note =
+                    format!("Recorded {line} (nothing executed; --hook-run runs a phase)");
                 self.status = self.hooks_note.clone();
             }
             Err(e) => {
@@ -11972,7 +11973,7 @@ fn main() {
 
     if let Some(dir) = &args.job_hooks {
         // Leap-40: recorded job hooks list / add / run-order
-        // plan / enable flip (executes nothing).
+        // plan / enable flip / explicit phase execution.
         let dir = std::path::Path::new(dir);
         let mut book = match load_hooks(dir) {
             Ok(book) => book.unwrap_or_default(),
@@ -12019,6 +12020,25 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        if let Some(phase) = &args.hook_run {
+            // Leap-40 execution: run this phase's enabled
+            // hooks for real (no shell; see hooks.rs).
+            match book.execute_phase(phase, Some(dir), &|name| std::env::var(name).ok()) {
+                Ok(report) => {
+                    for line in report.lines() {
+                        println!("{line}");
+                    }
+                    if !report.success() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
         }
         if let Some(phase) = &args.hook_plan {
             match book.run_plan(phase) {

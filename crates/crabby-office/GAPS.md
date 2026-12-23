@@ -1241,3 +1241,75 @@ Excel/LibreOffice recalculation of quasi-period
 month-end corners and AMORDEGRC salvage interaction in
 the final periods unverified (testing backlog); no GUI
 function-picker entry; no real Windows/macOS proof.
+
+Probability-distribution family closed (chief lane 4,
+2026-12-22 23:11 EST): the modern dotted names
+(`NORM.DIST`/`NORM.S.DIST`/`NORM.INV`/`NORM.S.INV`,
+`LOGNORM.DIST`/`LOGNORM.INV`, `EXPON.DIST`,
+`WEIBULL.DIST`, `BINOM.DIST`/`BINOM.INV`/
+`BINOM.DIST.RANGE`, `POISSON.DIST`, `HYPGEOM.DIST`,
+`NEGBINOM.DIST`, `GAMMA.DIST`/`GAMMA.INV`/
+`GAMMALN.PRECISE`, `BETA.DIST`/`BETA.INV`,
+`CHISQ.DIST`/`CHISQ.DIST.RT`/`CHISQ.INV`/
+`CHISQ.INV.RT`, `F.DIST`/`F.DIST.RT`/`F.INV`/
+`F.INV.RT`, `T.DIST`/`T.DIST.2T`/`T.DIST.RT`/`T.INV`/
+`T.INV.2T`, `CONFIDENCE.NORM`/`CONFIDENCE.T`,
+`ERF.PRECISE`/`ERFC.PRECISE`) and every legacy
+compatibility name (`NORMDIST`, `NORMSDIST`, `NORMINV`,
+`NORMSINV`, `LOGNORMDIST`, `EXPONDIST`, `WEIBULL`,
+`BINOMDIST`, `CRITBINOM`, `POISSON`, `HYPGEOMDIST`,
+`NEGBINOMDIST`, `GAMMADIST`, `GAMMAINV`, `GAMMALN`,
+`BETADIST`, `BETAINV`, `CHIDIST`, `CHIINV`, `FDIST`,
+`FINV`, `TDIST`, `TINV`, `CONFIDENCE`, `ERF`, `ERFC`)
+as real evaluated functions (previously absent: zero
+occurrences, so statistical workbooks imported them as
+dead names). Pure-Rust numerics in `src/dist_funcs.rs`:
+Lanczos log-gamma, regularized incomplete gamma/beta
+via series + continued fractions computed on the
+tail-accurate side, erf/erfc through the incomplete
+gamma, normal inverse by rational approximation +
+Halley refinement, gamma/beta/chi-square/F/t inverses
+by bisection on the monotone CDF. Count and
+degrees-of-freedom arguments truncate, out-of-domain
+arguments refuse `#NUM!`, elementwise broadcast/spill.
+Dotted names carry `_xlfn.` in .xlsx and
+`COM.MICROSOFT.*` in .ods and strip back on import;
+legacy names are bare in both. Still open:
+`HYPGEOM.DIST` cumulative sums a bounded pmf
+recurrence and refuses `#NUM!` past 2,000,000 terms
+instead of running unbounded on a hostile population;
+hypothesis-test functions (`T.TEST`, `F.TEST`,
+`CHISQ.TEST`, `Z.TEST`) and Bessel functions remain
+absent; Excel/LibreOffice recalculation of edge
+semantics (endpoint densities, `CONFIDENCE.T` size 1,
+extreme-tail underflow) unverified (testing backlog);
+no GUI function-picker entry; no real Windows/macOS
+proof.
+- Engineering completion (chief lane 4, 2026-12-23):
+  `BESSELI`/`BESSELJ`/`BESSELK`/`BESSELY` and
+  `BITAND`/`BITOR`/`BITXOR`/`BITLSHIFT`/`BITRSHIFT`
+  as real evaluated functions (previously absent;
+  with COMPLEX/IM*, base conversions, CONVERT, DELTA
+  and GESTEP this completes Excel's engineering
+  category). `src/eng_funcs.rs`: J by Miller backward
+  recurrence normalised by J0+2*sum J2k=1 (Hankel
+  asymptotics for very large x at small order), I by
+  positive series summed in log space, Y/K from
+  logarithmic Y0/Y1/K0/K1 series at small x and
+  Hankel asymptotics at large x plus stable forward
+  recurrence. Order truncates, negative order and
+  K/Y of non-positive x refuse `#NUM!`, J/I of
+  negative x take parity sign, overflow `#NUM!`,
+  underflow 0; order and x both beyond 2,000,000 in
+  the transition region refuse `#NUM!` rather than
+  guess. Bitwise operands truncate into 0..=2^48-1
+  (`#NUM!` outside), negative shift reverses, left
+  shift past the ceiling `#NUM!`, right shift past
+  the width 0. Elementwise broadcast; BESSEL* bare
+  .xlsx/.ods, BIT* `_xlfn.`/`COM.MICROSOFT.` stripped
+  back on import. Still open: Excel/LibreOffice
+  recalculation of edge semantics (negative-order
+  truncation corner, BESSELY(0,0), oversize shifts,
+  extreme orders) unverified (testing backlog); no
+  GUI function-picker entry; no real Windows/macOS
+  proof.

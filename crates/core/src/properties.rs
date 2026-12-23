@@ -23,7 +23,11 @@
 //!   Vorbis comments (unknown keys and every other metadata block
 //!   preserved, audio frames untouched), PNG `tEXt`/`iTXt`/`zTXt`
 //!   text chunks (CRC-validated walk, writes as uncompressed
-//!   `iTXt`), and JPEG `COM` comment editing plus privacy
+//!   `iTXt`), JPEG EXIF Details editing (Title/Artist/Year/
+//!   Comment via the XP tags + legacy fallbacks, TIFF graph
+//!   rebuilt with unmanaged entries, GPS and thumbnails
+//!   preserved; Album/Track/Genre/Composer have no EXIF
+//!   equivalent and refuse) plus privacy
 //!   stripping of EXIF/XMP (`APP1`), Photoshop (`APP13`) and ICC
 //!   (`APP2`) segments, and PDF document-information dictionaries
 //!   (incremental-update append: original bytes are never touched,
@@ -31,7 +35,8 @@
 //!   Rewrites are atomic (temp file in the same folder + rename),
 //!   preserve permissions, and can preserve the modification time.
 //!   Unsupported shapes (ID3v2.2, ID3 extended
-//!   header/footer/unsynchronisation, corrupt PNG CRCs) are
+//!   header/footer/unsynchronisation, corrupt PNG CRCs,
+//!   BigTIFF/MakerNote/duplicate-EXIF JPEGs) are
 //!   refused with a typed error, never guessed.
 //!
 //! Pure `std`, no new dependencies, no telemetry.
@@ -831,9 +836,10 @@ pub fn undo_attribute_edits(undo: &[AttributeUndo]) -> AttributeReport {
 // ---------------------------------------------------------------------------
 
 /// A Details-tab field editable across formats. Each format maps
-/// it to its native key (ID3 frame / Vorbis key / PNG keyword);
-/// JPEG supports only `Comment` (its `COM` segment) — other fields
-/// are refused per-file rather than silently dropped.
+/// it to its native key (ID3 frame / Vorbis key / PNG keyword /
+/// EXIF tag); fields a format cannot represent (JPEG
+/// Album/Track/Genre/Composer, PDF Album/Track/Composer) are
+/// refused per-file rather than silently dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TagField {
     Title,
@@ -1857,25 +1863,943 @@ fn write_jpeg(segments: &[JpegSegment]) -> Vec<u8> {
     out
 }
 
+// --- JPEG EXIF (APP1 TIFF) -------------------------------------------------
+//
+// Details-tab fields with a real EXIF home: Title (`XPTitle`
+// 0x9C9B, legacy `ImageDescription` 0x010E), Artist (`XPAuthor`
+// 0x9C9D, legacy `Artist` 0x013B), Year (`DateTimeOriginal`
+// 0x9003 in the Exif IFD; `CreateDate` 0x9004 is read as a
+// fallback and removed with it — IFD0 `DateTime` is a
+// modification stamp, not a capture year, so it is neither read
+// nor written as Year), and Comment (`XPComment` 0x9C9C,
+// `UserComment` 0x9286 read fallback, COM segment kept in sync).
+// Album/Track/Genre/Composer have no EXIF equivalent and are
+// refused per-file, never mapped onto keywords or other tags.
+//
+// Editing rebuilds the TIFF directory graph (IFD0 chain, Exif /
+// GPS / Interop sub-IFDs, `SubIFDs`, thumbnail and strip/tile
+// blobs) with recomputed offsets; every unmanaged entry value is
+// copied byte-exact. Shapes that cannot be preserved honestly —
+// BigTIFF, MakerNote (internal offsets), unknown field types,
+// pointer/blob tags without their counts, cycles or shared IFDs,
+// duplicate EXIF APP1 segments, a rebuilt segment past the JPEG
+// APP1 size limit — are refused before anything is written. A
+// corrupt EXIF segment does not block a Comment-only edit (COM
+// still updates, the segment is left untouched) and reads fall
+// back to COM, matching the pre-EXIF behaviour.
+
+const EXIF_TAG_IMAGE_DESCRIPTION: u16 = 0x010E;
+const EXIF_TAG_ARTIST: u16 = 0x013B;
+const EXIF_TAG_XP_TITLE: u16 = 0x9C9B;
+const EXIF_TAG_XP_COMMENT: u16 = 0x9C9C;
+const EXIF_TAG_XP_AUTHOR: u16 = 0x9C9D;
+const EXIF_TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
+const EXIF_TAG_CREATE_DATE: u16 = 0x9004;
+const EXIF_TAG_USER_COMMENT: u16 = 0x9286;
+const EXIF_TAG_EXIF_IFD: u16 = 0x8769;
+/// Largest EXIF TIFF payload that fits a JPEG APP1 segment
+/// (64 KiB length field minus length bytes and `Exif\0\0`).
+const MAX_EXIF_TIFF_BYTES: usize = 65_533 - 6;
+
+fn tiff_type_size(ty: u16) -> Option<usize> {
+    match ty {
+        1 | 2 | 6 | 7 => Some(1), // BYTE ASCII SBYTE UNDEFINED
+        3 | 8 => Some(2),         // SHORT SSHORT
+        4 | 9 | 11 => Some(4),    // LONG SLONG FLOAT
+        5 | 10 | 12 => Some(8),   // RATIONAL SRATIONAL DOUBLE
+        13 => Some(4),            // IFD
+        _ => None,
+    }
+}
+
+fn tiff_u16(data: &[u8], off: usize, little: bool) -> Option<u16> {
+    let b = data.get(off..off + 2)?;
+    Some(if little {
+        u16::from_le_bytes([b[0], b[1]])
+    } else {
+        u16::from_be_bytes([b[0], b[1]])
+    })
+}
+
+fn tiff_u32(data: &[u8], off: usize, little: bool) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(if little {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    })
+}
+
+fn tiff_put_u16(out: &mut [u8], off: usize, v: u16, little: bool) {
+    let b = if little {
+        v.to_le_bytes()
+    } else {
+        v.to_be_bytes()
+    };
+    out[off..off + 2].copy_from_slice(&b);
+}
+
+fn tiff_put_u32(out: &mut [u8], off: usize, v: u32, little: bool) {
+    let b = if little {
+        v.to_le_bytes()
+    } else {
+        v.to_be_bytes()
+    };
+    out[off..off + 4].copy_from_slice(&b);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TiffData {
+    /// Raw value bytes (`count * type_size` long), copied verbatim.
+    Value(Vec<u8>),
+    /// Sub-IFD pointer(s): indices into `TiffDoc::ifds`.
+    Pointers(Vec<usize>),
+    /// Offset-to-blob entry (thumbnail / strips / tiles): the
+    /// blob bytes, relocated on write. The paired byte-count
+    /// entry stays a plain `Value`.
+    Blobs(Vec<Vec<u8>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TiffEntry {
+    tag: u16,
+    ty: u16,
+    count: u32,
+    data: TiffData,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TiffIfd {
+    entries: Vec<TiffEntry>,
+    next: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TiffDoc {
+    little: bool,
+    /// `ifds[0]` is IFD0; sub-IFDs and chain IFDs follow.
+    ifds: Vec<TiffIfd>,
+}
+
+impl TiffDoc {
+    fn exif_ifd_index(&self) -> Option<usize> {
+        self.ifds.first()?.entries.iter().find_map(|e| {
+            if e.tag == EXIF_TAG_EXIF_IFD {
+                if let TiffData::Pointers(targets) = &e.data {
+                    return targets.first().copied();
+                }
+            }
+            None
+        })
+    }
+
+    fn ensure_exif_ifd(&mut self) -> usize {
+        if let Some(idx) = self.exif_ifd_index() {
+            return idx;
+        }
+        self.ifds.push(TiffIfd::default());
+        let idx = self.ifds.len() - 1;
+        tiff_set_entry(
+            &mut self.ifds[0],
+            TiffEntry {
+                tag: EXIF_TAG_EXIF_IFD,
+                ty: 4,
+                count: 1,
+                data: TiffData::Pointers(vec![idx]),
+            },
+        );
+        idx
+    }
+}
+
+fn tiff_entry<'a>(ifd: &'a TiffIfd, tag: u16) -> Option<&'a TiffEntry> {
+    ifd.entries.iter().find(|e| e.tag == tag)
+}
+
+fn tiff_set_entry(ifd: &mut TiffIfd, entry: TiffEntry) {
+    ifd.entries.retain(|e| e.tag != entry.tag);
+    ifd.entries.push(entry);
+}
+
+fn tiff_remove_entry(ifd: &mut TiffIfd, tag: u16) {
+    ifd.entries.retain(|e| e.tag != tag);
+}
+
+struct TiffParser<'a> {
+    data: &'a [u8],
+    little: bool,
+    visited: Vec<usize>,
+    ifds: Vec<TiffIfd>,
+}
+
+impl TiffParser<'_> {
+    fn invalid(&self, what: &str) -> PropertiesError {
+        PropertiesError::Invalid(format!("corrupt EXIF: {what}"))
+    }
+
+    /// Decode a SHORT/LONG entry's raw bytes into integers.
+    fn decode_ints(&self, ty: u16, bytes: &[u8]) -> PropertiesResult<Vec<u64>> {
+        let mut out = Vec::new();
+        match ty {
+            3 => {
+                for pair in bytes.chunks_exact(2) {
+                    out.push(if self.little {
+                        u16::from_le_bytes([pair[0], pair[1]]) as u64
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]]) as u64
+                    });
+                }
+            }
+            4 => {
+                for quad in bytes.chunks_exact(4) {
+                    out.push(if self.little {
+                        u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]) as u64
+                    } else {
+                        u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]) as u64
+                    });
+                }
+            }
+            _ => {
+                return Err(self.invalid("offset entry is not SHORT/LONG"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parse one IFD plus its sub-IFDs; returns (index, next offset).
+    fn parse_ifd(&mut self, offset: usize, depth: usize) -> PropertiesResult<(usize, usize)> {
+        if depth > 8 {
+            return Err(self.invalid("sub-IFD nesting too deep"));
+        }
+        if offset < 8 || offset >= self.data.len() {
+            return Err(self.invalid("IFD offset out of bounds"));
+        }
+        if self.visited.contains(&offset) {
+            return Err(self.invalid("IFD cycle or shared IFD"));
+        }
+        if self.ifds.len() >= 32 {
+            return Err(self.invalid("too many IFDs"));
+        }
+        self.visited.push(offset);
+        let count = tiff_u16(self.data, offset, self.little)
+            .ok_or_else(|| self.invalid("truncated IFD"))? as usize;
+        if count > 1024 {
+            return Err(self.invalid("implausible IFD entry count"));
+        }
+        let entries_at = offset + 2;
+        let next_at = entries_at + count * 12;
+        let next_offset = tiff_u32(self.data, next_at, self.little)
+            .ok_or_else(|| self.invalid("truncated IFD"))? as usize;
+
+        // Raw entries with resolved value bytes first, so blob
+        // pairs can find their byte-count entry in any order.
+        struct Raw {
+            tag: u16,
+            ty: u16,
+            count: u32,
+            bytes: Vec<u8>,
+        }
+        let mut raw: Vec<Raw> = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = entries_at + i * 12;
+            let tag = tiff_u16(self.data, at, self.little).unwrap();
+            let ty = tiff_u16(self.data, at + 2, self.little).unwrap();
+            let n = tiff_u32(self.data, at + 4, self.little).unwrap();
+            if tag == 0x927C {
+                return Err(PropertiesError::Unsupported(
+                    "JPEG EXIF MakerNote (internal offsets cannot be preserved); \
+                     refusing to rewrite EXIF"
+                        .to_string(),
+                ));
+            }
+            let unit = tiff_type_size(ty).ok_or_else(|| {
+                PropertiesError::Unsupported(format!(
+                    "JPEG EXIF field type {ty} (tag 0x{tag:04X}); refusing to rewrite EXIF"
+                ))
+            })?;
+            let total = (n as usize)
+                .checked_mul(unit)
+                .filter(|t| *t <= self.data.len())
+                .ok_or_else(|| self.invalid("entry value size out of bounds"))?;
+            let bytes = if total <= 4 {
+                self.data[at + 8..at + 8 + total].to_vec()
+            } else {
+                let value_at = tiff_u32(self.data, at + 8, self.little).unwrap() as usize;
+                if value_at < 8 {
+                    return Err(self.invalid("entry value offset inside TIFF header"));
+                }
+                self.data
+                    .get(value_at..value_at + total)
+                    .ok_or_else(|| self.invalid("entry value out of bounds"))?
+                    .to_vec()
+            };
+            raw.push(Raw {
+                tag,
+                ty,
+                count: n,
+                bytes,
+            });
+        }
+
+        // Reserve this IFD's slot before recursing into sub-IFDs.
+        self.ifds.push(TiffIfd::default());
+        let index = self.ifds.len() - 1;
+
+        const POINTER_TAGS: [u16; 4] = [0x8769, 0x8825, 0xA005, 0x014A];
+        const BLOB_PAIRS: [(u16, u16); 3] = [(0x0201, 0x0202), (0x0111, 0x0117), (0x0144, 0x0145)];
+        let mut entries: Vec<TiffEntry> = Vec::with_capacity(count);
+        let mut seen_structural: Vec<u16> = Vec::new();
+        for entry in &raw {
+            if POINTER_TAGS.contains(&entry.tag)
+                || BLOB_PAIRS.iter().any(|(off_tag, _)| *off_tag == entry.tag)
+            {
+                if seen_structural.contains(&entry.tag) {
+                    return Err(self.invalid("duplicate pointer/blob entry"));
+                }
+                seen_structural.push(entry.tag);
+            }
+            if POINTER_TAGS.contains(&entry.tag) {
+                if entry.ty != 4 {
+                    return Err(self.invalid("sub-IFD pointer is not LONG"));
+                }
+                let offsets = self.decode_ints(entry.ty, &entry.bytes)?;
+                if entry.tag != 0x014A && offsets.len() != 1 {
+                    return Err(self.invalid("sub-IFD pointer count is not 1"));
+                }
+                let mut targets = Vec::new();
+                for off in offsets {
+                    if off == 0 {
+                        continue; // zero pointer: no sub-IFD
+                    }
+                    let (target, chain_next) = self.parse_ifd(off as usize, depth + 1)?;
+                    targets.push(target);
+                    // A sub-IFD with a chain: keep following it.
+                    let mut prev = target;
+                    let mut next = chain_next;
+                    while next != 0 {
+                        let (chained, following) = self.parse_ifd(next, depth + 1)?;
+                        self.ifds[prev].next = Some(chained);
+                        prev = chained;
+                        next = following;
+                    }
+                }
+                if !targets.is_empty() {
+                    entries.push(TiffEntry {
+                        tag: entry.tag,
+                        ty: 4,
+                        count: targets.len() as u32,
+                        data: TiffData::Pointers(targets),
+                    });
+                }
+            } else if let Some((_, counts_tag)) =
+                BLOB_PAIRS.iter().find(|(off_tag, _)| *off_tag == entry.tag)
+            {
+                let counts_entry = raw
+                    .iter()
+                    .find(|r| r.tag == *counts_tag)
+                    .ok_or_else(|| self.invalid("blob offsets without byte counts"))?;
+                let offsets = self.decode_ints(entry.ty, &entry.bytes)?;
+                let sizes = self.decode_ints(counts_entry.ty, &counts_entry.bytes)?;
+                if offsets.len() != sizes.len() || offsets.is_empty() {
+                    return Err(self.invalid("blob offset/count mismatch"));
+                }
+                let mut blobs = Vec::with_capacity(offsets.len());
+                for (off, size) in offsets.iter().zip(&sizes) {
+                    let (off, size) = (*off as usize, *size as usize);
+                    if off < 8 {
+                        return Err(self.invalid("blob offset inside TIFF header"));
+                    }
+                    let blob = self
+                        .data
+                        .get(off..off + size)
+                        .ok_or_else(|| self.invalid("blob out of bounds"))?;
+                    blobs.push(blob.to_vec());
+                }
+                entries.push(TiffEntry {
+                    tag: entry.tag,
+                    ty: entry.ty,
+                    count: blobs.len() as u32,
+                    data: TiffData::Blobs(blobs),
+                });
+            } else {
+                entries.push(TiffEntry {
+                    tag: entry.tag,
+                    ty: entry.ty,
+                    count: entry.count,
+                    data: TiffData::Value(entry.bytes.clone()),
+                });
+            }
+        }
+        self.ifds[index].entries = entries;
+        Ok((index, next_offset))
+    }
+
+    fn parse_chain(&mut self, mut offset: usize) -> PropertiesResult<usize> {
+        let (first, mut next) = self.parse_ifd(offset, 0)?;
+        let mut prev = first;
+        while next != 0 {
+            offset = next;
+            let (chained, following) = self.parse_ifd(offset, 0)?;
+            self.ifds[prev].next = Some(chained);
+            prev = chained;
+            next = following;
+        }
+        Ok(first)
+    }
+}
+
+fn parse_tiff(data: &[u8]) -> PropertiesResult<TiffDoc> {
+    if data.len() < 8 {
+        return Err(PropertiesError::Invalid(
+            "corrupt EXIF: truncated TIFF header".to_string(),
+        ));
+    }
+    let little = match &data[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => {
+            return Err(PropertiesError::Invalid(
+                "corrupt EXIF: bad TIFF byte order".to_string(),
+            ))
+        }
+    };
+    match tiff_u16(data, 2, little) {
+        Some(42) => {}
+        Some(43) => {
+            return Err(PropertiesError::Unsupported(
+                "BigTIFF EXIF; refusing to rewrite EXIF".to_string(),
+            ))
+        }
+        _ => {
+            return Err(PropertiesError::Invalid(
+                "corrupt EXIF: bad TIFF magic".to_string(),
+            ))
+        }
+    }
+    let ifd0_at = tiff_u32(data, 4, little).unwrap() as usize;
+    if ifd0_at == 0 {
+        return Ok(TiffDoc {
+            little,
+            ifds: vec![TiffIfd::default()],
+        });
+    }
+    let mut parser = TiffParser {
+        data,
+        little,
+        visited: Vec::new(),
+        ifds: Vec::new(),
+    };
+    parser.parse_chain(ifd0_at)?;
+    Ok(TiffDoc {
+        little,
+        ifds: parser.ifds,
+    })
+}
+
+fn serialize_tiff(doc: &TiffDoc) -> PropertiesResult<Vec<u8>> {
+    let little = doc.little;
+    // Entries sorted by tag (TIFF order), stable for duplicates.
+    let mut ifds: Vec<TiffIfd> = doc.ifds.clone();
+    for ifd in &mut ifds {
+        ifd.entries.sort_by_key(|e| e.tag);
+    }
+    let align = |off: usize| off + (off % 2);
+    let encoded_len = |entry: &TiffEntry| -> usize {
+        match &entry.data {
+            TiffData::Value(bytes) => bytes.len(),
+            TiffData::Pointers(targets) => targets.len() * 4,
+            TiffData::Blobs(blobs) => blobs.len() * tiff_type_size(entry.ty).unwrap_or(4),
+        }
+    };
+    // Layout: header, then each IFD followed by its external
+    // value data and blobs, all word-aligned.
+    let mut ifd_offsets: Vec<usize> = Vec::with_capacity(ifds.len());
+    let mut data_offsets: Vec<Vec<Option<usize>>> = Vec::with_capacity(ifds.len());
+    let mut blob_offsets: Vec<Vec<Vec<usize>>> = Vec::with_capacity(ifds.len());
+    let mut offset = 8usize;
+    for ifd in &ifds {
+        offset = align(offset);
+        ifd_offsets.push(offset);
+        offset += 2 + ifd.entries.len() * 12 + 4;
+        let mut entry_data = Vec::with_capacity(ifd.entries.len());
+        let mut entry_blobs = Vec::with_capacity(ifd.entries.len());
+        for entry in &ifd.entries {
+            if encoded_len(entry) > 4 {
+                offset = align(offset);
+                entry_data.push(Some(offset));
+                offset += encoded_len(entry);
+            } else {
+                entry_data.push(None);
+            }
+            let mut blobs_at = Vec::new();
+            if let TiffData::Blobs(blobs) = &entry.data {
+                for blob in blobs {
+                    offset = align(offset);
+                    blobs_at.push(offset);
+                    offset += blob.len();
+                }
+            }
+            entry_blobs.push(blobs_at);
+        }
+        data_offsets.push(entry_data);
+        blob_offsets.push(entry_blobs);
+    }
+    if offset > MAX_EXIF_TIFF_BYTES {
+        return Err(PropertiesError::Unsupported(format!(
+            "JPEG EXIF would grow to {offset} bytes, past the APP1 segment limit"
+        )));
+    }
+    let mut out = vec![0u8; offset];
+    out[0..2].copy_from_slice(if little { b"II" } else { b"MM" });
+    tiff_put_u16(&mut out, 2, 42, little);
+    tiff_put_u32(&mut out, 4, ifd_offsets[0] as u32, little);
+    for (i, ifd) in ifds.iter().enumerate() {
+        let at = ifd_offsets[i];
+        tiff_put_u16(&mut out, at, ifd.entries.len() as u16, little);
+        for (j, entry) in ifd.entries.iter().enumerate() {
+            let entry_at = at + 2 + j * 12;
+            let count = match &entry.data {
+                TiffData::Value(bytes) => {
+                    (bytes.len() / tiff_type_size(entry.ty).unwrap_or(1)) as u32
+                }
+                TiffData::Pointers(targets) => targets.len() as u32,
+                TiffData::Blobs(blobs) => blobs.len() as u32,
+            };
+            tiff_put_u16(&mut out, entry_at, entry.tag, little);
+            tiff_put_u16(&mut out, entry_at + 2, entry.ty, little);
+            tiff_put_u32(&mut out, entry_at + 4, count, little);
+            // Encoded value bytes (offsets resolved).
+            let mut encoded: Vec<u8> = Vec::with_capacity(encoded_len(entry));
+            match &entry.data {
+                TiffData::Value(bytes) => encoded.extend_from_slice(bytes),
+                TiffData::Pointers(targets) => {
+                    for target in targets {
+                        let v = ifd_offsets[*target] as u32;
+                        encoded.extend_from_slice(&if little {
+                            v.to_le_bytes()
+                        } else {
+                            v.to_be_bytes()
+                        });
+                    }
+                }
+                TiffData::Blobs(_) => {
+                    for blob_at in &blob_offsets[i][j] {
+                        if entry.ty == 3 {
+                            let v = *blob_at as u16;
+                            encoded.extend_from_slice(&if little {
+                                v.to_le_bytes()
+                            } else {
+                                v.to_be_bytes()
+                            });
+                        } else {
+                            let v = *blob_at as u32;
+                            encoded.extend_from_slice(&if little {
+                                v.to_le_bytes()
+                            } else {
+                                v.to_be_bytes()
+                            });
+                        }
+                    }
+                }
+            }
+            match data_offsets[i][j] {
+                None => {
+                    out[entry_at + 8..entry_at + 8 + encoded.len()].copy_from_slice(&encoded);
+                }
+                Some(data_at) => {
+                    tiff_put_u32(&mut out, entry_at + 8, data_at as u32, little);
+                    out[data_at..data_at + encoded.len()].copy_from_slice(&encoded);
+                }
+            }
+            if let TiffData::Blobs(blobs) = &entry.data {
+                for (blob, blob_at) in blobs.iter().zip(&blob_offsets[i][j]) {
+                    out[*blob_at..*blob_at + blob.len()].copy_from_slice(blob);
+                }
+            }
+        }
+        let next = ifd.next.map(|n| ifd_offsets[n] as u32).unwrap_or(0);
+        tiff_put_u32(&mut out, at + 2 + ifd.entries.len() * 12, next, little);
+    }
+    Ok(out)
+}
+
+fn tiff_ascii_value(entry: &TiffEntry) -> Option<String> {
+    if entry.ty != 2 {
+        return None;
+    }
+    if let TiffData::Value(bytes) = &entry.data {
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        let text: String = bytes[..end].iter().map(|b| *b as char).collect();
+        let text = text.trim().to_string();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn tiff_xp_value(entry: &TiffEntry) -> Option<String> {
+    if entry.ty != 1 && entry.ty != 7 {
+        return None;
+    }
+    if let TiffData::Value(bytes) = &entry.data {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|u| *u != 0)
+            .collect();
+        let text = String::from_utf16_lossy(&units).trim().to_string();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn tiff_user_comment_value(entry: &TiffEntry) -> Option<String> {
+    if entry.ty != 7 {
+        return None;
+    }
+    if let TiffData::Value(bytes) = &entry.data {
+        if bytes.len() < 8 {
+            return None;
+        }
+        let (charset, rest) = bytes.split_at(8);
+        let text = if charset == b"ASCII\0\0\0" {
+            rest.iter()
+                .take_while(|b| **b != 0)
+                .map(|b| *b as char)
+                .collect::<String>()
+        } else if charset == b"UNICODE\0" {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .take_while(|u| *u != 0)
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            return None; // JIS / undefined charset: not guessed
+        };
+        let text = text.trim().to_string();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn tiff_ascii_entry(tag: u16, value: &str) -> TiffEntry {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+    TiffEntry {
+        tag,
+        ty: 2,
+        count: bytes.len() as u32,
+        data: TiffData::Value(bytes),
+    }
+}
+
+fn tiff_xp_entry(tag: u16, value: &str) -> TiffEntry {
+    let mut bytes = Vec::with_capacity(value.len() * 2 + 2);
+    for unit in value.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    TiffEntry {
+        tag,
+        ty: 1,
+        count: bytes.len() as u32,
+        data: TiffData::Value(bytes),
+    }
+}
+
+fn exif_days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parse an EXIF `YYYY:MM:DD HH:MM:SS` stamp. Returns
+/// (year, month, day, hour, minute, second) with invalid
+/// month/day/time components zeroed rather than guessed.
+fn parse_exif_stamp(text: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let b = text.as_bytes();
+    if b.len() < 10 || b[4] != b':' || b[7] != b':' {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<u32> {
+        let slice = text.get(from..to)?;
+        if slice.bytes().all(|c| c.is_ascii_digit()) {
+            slice.parse().ok()
+        } else {
+            None
+        }
+    };
+    let year = num(0, 4)?;
+    if year == 0 {
+        return None; // 0000:... placeholder stamp
+    }
+    let month = num(5, 7).unwrap_or(0);
+    let day = num(8, 10).unwrap_or(0);
+    let (month, day) =
+        if (1..=12).contains(&month) && day >= 1 && day <= exif_days_in_month(year, month) {
+            (month, day)
+        } else {
+            (0, 0)
+        };
+    let (hour, minute, second) = if b.len() >= 19 && b[13] == b':' && b[16] == b':' {
+        let h = num(11, 13).unwrap_or(0);
+        let m = num(14, 16).unwrap_or(0);
+        let s = num(17, 19).unwrap_or(0);
+        if h < 24 && m < 60 && s < 60 {
+            (h, m, s)
+        } else {
+            (0, 0, 0)
+        }
+    } else {
+        (0, 0, 0)
+    };
+    Some((year, month, day, hour, minute, second))
+}
+
+fn exif_year_value(doc: &TiffDoc) -> Option<String> {
+    let exif = &doc.ifds[doc.exif_ifd_index()?];
+    for tag in [EXIF_TAG_DATE_TIME_ORIGINAL, EXIF_TAG_CREATE_DATE] {
+        if let Some(stamp) = tiff_entry(exif, tag).and_then(tiff_ascii_value) {
+            if let Some((year, month, day, ..)) = parse_exif_stamp(&stamp) {
+                return Some(if month == 0 {
+                    format!("{year:04}")
+                } else {
+                    format!("{year:04}-{month:02}-{day:02}")
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Apply Title/Artist/Year/Comment edits to a parsed EXIF doc.
+fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit]) -> PropertiesResult<()> {
+    for edit in edits {
+        match (edit.field, &edit.value) {
+            (TagField::Title, Some(value)) => {
+                let ifd0 = &mut doc.ifds[0];
+                tiff_set_entry(ifd0, tiff_xp_entry(EXIF_TAG_XP_TITLE, value));
+                if value.is_ascii() {
+                    tiff_set_entry(ifd0, tiff_ascii_entry(EXIF_TAG_IMAGE_DESCRIPTION, value));
+                } else {
+                    // No ASCII legacy form: drop the stale one
+                    // rather than leave a conflicting title.
+                    tiff_remove_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION);
+                }
+            }
+            (TagField::Title, None) => {
+                let ifd0 = &mut doc.ifds[0];
+                tiff_remove_entry(ifd0, EXIF_TAG_XP_TITLE);
+                tiff_remove_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION);
+            }
+            (TagField::Artist, Some(value)) => {
+                let ifd0 = &mut doc.ifds[0];
+                tiff_set_entry(ifd0, tiff_xp_entry(EXIF_TAG_XP_AUTHOR, value));
+                if value.is_ascii() {
+                    tiff_set_entry(ifd0, tiff_ascii_entry(EXIF_TAG_ARTIST, value));
+                } else {
+                    tiff_remove_entry(ifd0, EXIF_TAG_ARTIST);
+                }
+            }
+            (TagField::Artist, None) => {
+                let ifd0 = &mut doc.ifds[0];
+                tiff_remove_entry(ifd0, EXIF_TAG_XP_AUTHOR);
+                tiff_remove_entry(ifd0, EXIF_TAG_ARTIST);
+            }
+            (TagField::Comment, Some(value)) => {
+                tiff_set_entry(&mut doc.ifds[0], tiff_xp_entry(EXIF_TAG_XP_COMMENT, value));
+                if let Some(exif) = doc.exif_ifd_index() {
+                    // Drop the stale fallback so it cannot shadow
+                    // or resurrect the comment.
+                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_USER_COMMENT);
+                }
+            }
+            (TagField::Comment, None) => {
+                tiff_remove_entry(&mut doc.ifds[0], EXIF_TAG_XP_COMMENT);
+                if let Some(exif) = doc.exif_ifd_index() {
+                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_USER_COMMENT);
+                }
+            }
+            (TagField::Year, Some(value)) => {
+                // YYYY[-MM[-DD]], strictly calendar-validated.
+                // Missing month/day and the time of day are
+                // preserved from the existing stamp (day clamped
+                // into a shorter month); a fresh stamp starts
+                // Jan 1, 00:00:00.
+                let parts: Vec<&str> = value.split('-').collect();
+                let parse_part = |s: &str, digits: usize| -> Option<u32> {
+                    if s.len() == digits && s.bytes().all(|c| c.is_ascii_digit()) {
+                        s.parse().ok()
+                    } else {
+                        None
+                    }
+                };
+                let invalid = || {
+                    PropertiesError::Invalid(format!(
+                        "Year for JPEG EXIF must be YYYY[-MM[-DD]] with a real date, got {value:?}"
+                    ))
+                };
+                if parts.len() > 3 {
+                    return Err(invalid());
+                }
+                let year = parse_part(parts[0], 4)
+                    .filter(|y| *y >= 1)
+                    .ok_or_else(invalid)?;
+                let existing = doc.exif_ifd_index().and_then(|exif| {
+                    [EXIF_TAG_DATE_TIME_ORIGINAL, EXIF_TAG_CREATE_DATE]
+                        .iter()
+                        .find_map(|tag| {
+                            tiff_entry(&doc.ifds[exif], *tag)
+                                .and_then(tiff_ascii_value)
+                                .and_then(|s| parse_exif_stamp(&s))
+                        })
+                });
+                let month = match parts.get(1) {
+                    Some(s) => parse_part(s, 2)
+                        .filter(|m| (1..=12).contains(m))
+                        .ok_or_else(invalid)?,
+                    None => existing.map(|e| e.1).filter(|m| *m != 0).unwrap_or(1),
+                };
+                let max_day = exif_days_in_month(year, month);
+                let day = match parts.get(2) {
+                    Some(s) => parse_part(s, 2)
+                        .filter(|d| *d >= 1 && *d <= max_day)
+                        .ok_or_else(invalid)?,
+                    None => existing
+                        .map(|e| e.2)
+                        .filter(|d| *d != 0)
+                        .unwrap_or(1)
+                        .min(max_day),
+                };
+                let (hour, minute, second) = existing.map(|e| (e.3, e.4, e.5)).unwrap_or((0, 0, 0));
+                let stamp =
+                    format!("{year:04}:{month:02}:{day:02} {hour:02}:{minute:02}:{second:02}");
+                let exif = doc.ensure_exif_ifd();
+                tiff_set_entry(
+                    &mut doc.ifds[exif],
+                    tiff_ascii_entry(EXIF_TAG_DATE_TIME_ORIGINAL, &stamp),
+                );
+            }
+            (TagField::Year, None) => {
+                if let Some(exif) = doc.exif_ifd_index() {
+                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_DATE_TIME_ORIGINAL);
+                    tiff_remove_entry(&mut doc.ifds[exif], EXIF_TAG_CREATE_DATE);
+                }
+            }
+            _ => unreachable!("unsupported JPEG fields refused before EXIF edit"),
+        }
+    }
+    Ok(())
+}
+
+fn jpeg_exif_segment_indices(segments: &[JpegSegment]) -> Vec<usize> {
+    segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.marker == 0xE1
+                && s.body
+                    .as_ref()
+                    .map(|b| b.starts_with(b"Exif\0\0"))
+                    .unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn edit_jpeg(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     for edit in edits {
-        if edit.field != TagField::Comment {
+        if matches!(
+            edit.field,
+            TagField::Album | TagField::Track | TagField::Genre | TagField::Composer
+        ) {
             return Err(PropertiesError::Unsupported(format!(
-                "JPEG {} editing (only Comment/COM is writable; use strip_metadata for EXIF)",
+                "JPEG {} editing (no EXIF equivalent; Title/Artist/Year/Comment are writable)",
                 edit.field.label()
             )));
         }
     }
     let mut segments = parse_jpeg_segments(data)?;
-    segments.retain(|s| s.marker != 0xFE); // drop existing COM
-    for edit in edits {
+    let exif_at = jpeg_exif_segment_indices(&segments);
+    if exif_at.len() > 1 {
+        return Err(PropertiesError::Unsupported(
+            "JPEG with duplicate EXIF APP1 segments; refusing to guess which is authoritative"
+                .to_string(),
+        ));
+    }
+    let comment_only = edits.iter().all(|e| e.field == TagField::Comment);
+    // Resolve the EXIF doc to rewrite, if any. Removal-only edits
+    // on a file with no EXIF create nothing; a corrupt EXIF does
+    // not block a Comment-only edit (COM path, segment untouched).
+    let mut doc: Option<TiffDoc> = None;
+    let mut create_segment = false;
+    match exif_at.first() {
+        Some(&i) => {
+            let body = segments[i].body.as_ref().unwrap();
+            match parse_tiff(&body[6..]) {
+                Ok(parsed) => doc = Some(parsed),
+                Err(e) => {
+                    if !comment_only {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        None => {
+            if edits.iter().any(|e| e.value.is_some()) {
+                doc = Some(TiffDoc {
+                    little: true,
+                    ifds: vec![TiffIfd::default()],
+                });
+                create_segment = true;
+            }
+        }
+    }
+    if let Some(doc) = &mut doc {
+        apply_exif_edits(doc, edits)?;
+        let tiff = serialize_tiff(doc)?;
+        let mut body = b"Exif\0\0".to_vec();
+        body.extend_from_slice(&tiff);
+        if create_segment {
+            let insert_at = segments
+                .iter()
+                .position(|s| s.marker != 0xE0)
+                .unwrap_or(segments.len());
+            segments.insert(
+                insert_at,
+                JpegSegment {
+                    marker: 0xE1,
+                    body: Some(body),
+                },
+            );
+        } else {
+            segments[exif_at[0]].body = Some(body);
+        }
+    }
+    // COM stays in sync with Comment edits.
+    if let Some(edit) = edits.iter().find(|e| e.field == TagField::Comment) {
+        segments.retain(|s| s.marker != 0xFE);
         if let Some(value) = &edit.value {
             if value.len() + 2 > u16::MAX as usize {
                 return Err(PropertiesError::Invalid(
                     "JPEG comment exceeds segment size".to_string(),
                 ));
             }
-            // Insert after APP0/JFIF if present, else first.
             let insert_at = segments
                 .iter()
                 .position(|s| s.marker != 0xE0)
@@ -1894,16 +2818,55 @@ fn edit_jpeg(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
 
 fn read_jpeg_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     let segments = parse_jpeg_segments(data)?;
-    let mut fields = Vec::new();
-    for seg in &segments {
-        if seg.marker == 0xFE {
-            if let Some(body) = &seg.body {
-                let value = String::from_utf8_lossy(body).trim().to_string();
-                if !value.is_empty() {
-                    fields.push((TagField::Comment, value));
-                    break;
+    let mut title = None;
+    let mut artist = None;
+    let mut year = None;
+    let mut comment = None;
+    // First EXIF segment wins on read; a corrupt one falls back
+    // to COM exactly as before EXIF editing existed.
+    if let Some(&i) = jpeg_exif_segment_indices(&segments).first() {
+        if let Ok(doc) = parse_tiff(&segments[i].body.as_ref().unwrap()[6..]) {
+            let ifd0 = &doc.ifds[0];
+            title = tiff_entry(ifd0, EXIF_TAG_XP_TITLE)
+                .and_then(tiff_xp_value)
+                .or_else(|| {
+                    tiff_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION).and_then(tiff_ascii_value)
+                });
+            artist = tiff_entry(ifd0, EXIF_TAG_XP_AUTHOR)
+                .and_then(tiff_xp_value)
+                .or_else(|| tiff_entry(ifd0, EXIF_TAG_ARTIST).and_then(tiff_ascii_value));
+            year = exif_year_value(&doc);
+            comment = tiff_entry(ifd0, EXIF_TAG_XP_COMMENT).and_then(tiff_xp_value);
+            if comment.is_none() {
+                if let Some(exif) = doc.exif_ifd_index() {
+                    comment = tiff_entry(&doc.ifds[exif], EXIF_TAG_USER_COMMENT)
+                        .and_then(tiff_user_comment_value);
                 }
             }
+        }
+    }
+    if comment.is_none() {
+        for seg in &segments {
+            if seg.marker == 0xFE {
+                if let Some(body) = &seg.body {
+                    let value = String::from_utf8_lossy(body).trim().to_string();
+                    if !value.is_empty() {
+                        comment = Some(value);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut fields = Vec::new();
+    for (field, value) in [
+        (TagField::Title, title),
+        (TagField::Artist, artist),
+        (TagField::Year, year),
+        (TagField::Comment, comment),
+    ] {
+        if let Some(value) = value {
+            fields.push((field, value));
         }
     }
     Ok(TagSet {
@@ -4297,7 +5260,8 @@ pub fn batch_edit_tags(
 pub struct StripOptions {
     /// JPEG APP1 (EXIF incl. GPS, XMP), PNG eXIf.
     pub exif: bool,
-    /// JPEG COM, PNG text chunks, ID3 COMM, Vorbis COMMENT.
+    /// JPEG COM/XPComment/UserComment, PNG text chunks, ID3 COMM,
+    /// Vorbis COMMENT.
     pub comments: bool,
     /// All embedded tags: ID3 tag, Vorbis comment block, PNG text
     /// chunks, JPEG APP1/APP2/APP13/COM.
@@ -4425,6 +5389,33 @@ pub fn strip_metadata(
                 !drop
             });
             write_png(&chunks)
+        }
+        TagFormat::Jpeg if options.comments && !options.exif && !options.all_tags => {
+            // Comments-only: COM plus the EXIF comment spellings
+            // (XPComment/UserComment), so the comment cannot
+            // resurrect on the next read. If the EXIF cannot be
+            // rewritten (duplicate segments), fall back to COM
+            // removal alone rather than failing the strip.
+            match edit_jpeg(&data, &[TagEdit::remove(TagField::Comment)]) {
+                Ok(out) => {
+                    if out != data {
+                        removed.push("JPEG comment (COM/XPComment/UserComment)".to_string());
+                    }
+                    out
+                }
+                Err(_) => {
+                    let mut segments = parse_jpeg_segments(&data)?;
+                    segments.retain(|seg| {
+                        if seg.marker == 0xFE {
+                            removed.push("JPEG COM comment".to_string());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    write_jpeg(&segments)
+                }
+            }
         }
         TagFormat::Jpeg => {
             let mut segments = parse_jpeg_segments(&data)?;
@@ -4882,11 +5873,20 @@ mod tests {
             read_tags(&file).unwrap().get(TagField::Comment),
             Some("new comment")
         );
-        // Non-comment fields refused honestly.
+        // This fixture's EXIF payload is not a TIFF at all: a
+        // Title edit refuses rather than discarding it, while the
+        // Comment edit above still landed via COM. Fields with no
+        // EXIF equivalent refuse as Unsupported.
+        assert!(edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "X")],
+            TagEditOptions::default()
+        )
+        .is_err());
         assert!(matches!(
             edit_tags(
                 &file,
-                &[TagEdit::set(TagField::Title, "X")],
+                &[TagEdit::set(TagField::Album, "X")],
                 TagEditOptions::default()
             ),
             Err(PropertiesError::Unsupported(_))
@@ -4909,6 +5909,509 @@ mod tests {
             read_tags(&file).unwrap().get(TagField::Comment),
             Some("new comment")
         );
+    }
+
+    fn jpeg_with_exif(doc: &TiffDoc) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+        out.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend_from_slice(&serialize_tiff(doc).unwrap());
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        // XMP APP1 must survive EXIF edits untouched.
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(xmp);
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0]);
+        out.extend_from_slice(&[0x12, 0x34, 0xFF, 0x00, 0x56]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    fn rich_exif_doc(little: bool) -> TiffDoc {
+        // IFD0 (make + unknown + Exif/GPS pointers) -> IFD1 with a
+        // JPEG thumbnail blob; Exif IFD with capture stamp +
+        // UserComment; GPS IFD with rationals.
+        let rational = |num: u32, den: u32| -> Vec<u8> {
+            let mut v = Vec::new();
+            for n in [num, den] {
+                v.extend_from_slice(&if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                });
+            }
+            v
+        };
+        TiffDoc {
+            little,
+            ifds: vec![
+                TiffIfd {
+                    entries: vec![
+                        tiff_ascii_entry(0x010F, "CrabbyCam"),
+                        TiffEntry {
+                            tag: 0xC001,
+                            ty: 7,
+                            count: 5,
+                            data: TiffData::Value(vec![9, 8, 7, 6, 5]),
+                        },
+                        TiffEntry {
+                            tag: EXIF_TAG_EXIF_IFD,
+                            ty: 4,
+                            count: 1,
+                            data: TiffData::Pointers(vec![2]),
+                        },
+                        TiffEntry {
+                            tag: 0x8825,
+                            ty: 4,
+                            count: 1,
+                            data: TiffData::Pointers(vec![3]),
+                        },
+                    ],
+                    next: Some(1),
+                },
+                TiffIfd {
+                    entries: vec![
+                        TiffEntry {
+                            tag: 0x0201,
+                            ty: 4,
+                            count: 1,
+                            data: TiffData::Blobs(vec![vec![0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]]),
+                        },
+                        TiffEntry {
+                            tag: 0x0202,
+                            ty: 4,
+                            count: 1,
+                            data: TiffData::Value(if little {
+                                7u32.to_le_bytes().to_vec()
+                            } else {
+                                7u32.to_be_bytes().to_vec()
+                            }),
+                        },
+                    ],
+                    next: None,
+                },
+                TiffIfd {
+                    entries: vec![
+                        tiff_ascii_entry(EXIF_TAG_DATE_TIME_ORIGINAL, "2019:06:15 10:30:00"),
+                        TiffEntry {
+                            tag: EXIF_TAG_USER_COMMENT,
+                            ty: 7,
+                            count: 16,
+                            data: TiffData::Value(b"ASCII\0\0\0old note".to_vec()),
+                        },
+                    ],
+                    next: None,
+                },
+                TiffIfd {
+                    entries: vec![
+                        TiffEntry {
+                            tag: 0x0002,
+                            ty: 5,
+                            count: 3,
+                            data: TiffData::Value(
+                                [rational(37, 1), rational(46, 1), rational(3000, 100)].concat(),
+                            ),
+                        },
+                        tiff_ascii_entry(0x0001, "N"),
+                    ],
+                    next: None,
+                },
+            ],
+        }
+    }
+
+    fn parsed_exif_of(jpeg: &[u8]) -> TiffDoc {
+        let segments = parse_jpeg_segments(jpeg).unwrap();
+        let at = jpeg_exif_segment_indices(&segments);
+        assert_eq!(at.len(), 1);
+        parse_tiff(&segments[at[0]].body.as_ref().unwrap()[6..]).unwrap()
+    }
+
+    #[test]
+    fn chief2311_jpeg_exif_edit_preserves_graph() {
+        for little in [true, false] {
+            let dir = TempDir::new(if little {
+                "props-exif-le"
+            } else {
+                "props-exif-be"
+            });
+            let file = dir.write("photo.jpg", &jpeg_with_exif(&rich_exif_doc(little)));
+            let before = read_tags(&file).unwrap();
+            assert_eq!(before.get(TagField::Year), Some("2019-06-15"));
+            assert_eq!(before.get(TagField::Comment), Some("old note"));
+            assert_eq!(before.get(TagField::Title), None);
+
+            edit_tags(
+                &file,
+                &[
+                    TagEdit::set(TagField::Title, "Sunset — café"),
+                    TagEdit::set(TagField::Artist, "Ada"),
+                    TagEdit::set(TagField::Year, "2021"),
+                    TagEdit::set(TagField::Comment, "new note"),
+                ],
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            let tags = read_tags(&file).unwrap();
+            assert_eq!(tags.get(TagField::Title), Some("Sunset — café"));
+            assert_eq!(tags.get(TagField::Artist), Some("Ada"));
+            // Year-only edit preserves month/day and time of day.
+            assert_eq!(tags.get(TagField::Year), Some("2021-06-15"));
+            assert_eq!(tags.get(TagField::Comment), Some("new note"));
+
+            let data = fs::read(&file).unwrap();
+            assert!(data.windows(12).any(|w| w == b"<x:xmpmeta/>"), "XMP kept");
+            assert!(data.ends_with(&[0xFF, 0xD9]), "scan tail kept");
+            let doc = parsed_exif_of(&data);
+            assert_eq!(doc.little, little);
+            // Unmanaged entries byte-exact: make, unknown, GPS, thumbnail.
+            assert_eq!(
+                tiff_entry(&doc.ifds[0], 0x010F).and_then(tiff_ascii_value),
+                Some("CrabbyCam".to_string())
+            );
+            assert_eq!(
+                tiff_entry(&doc.ifds[0], 0xC001).map(|e| &e.data),
+                Some(&TiffData::Value(vec![9, 8, 7, 6, 5]))
+            );
+            // Non-ASCII title: XP only, no stale legacy description.
+            assert!(tiff_entry(&doc.ifds[0], EXIF_TAG_IMAGE_DESCRIPTION).is_none());
+            assert_eq!(
+                tiff_entry(&doc.ifds[0], EXIF_TAG_ARTIST).and_then(tiff_ascii_value),
+                Some("Ada".to_string())
+            );
+            let gps = doc.ifds[0]
+                .entries
+                .iter()
+                .find(|e| e.tag == 0x8825)
+                .and_then(|e| match &e.data {
+                    TiffData::Pointers(t) => t.first().copied(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                tiff_entry(&doc.ifds[gps], 0x0001).and_then(tiff_ascii_value),
+                Some("N".to_string())
+            );
+            assert!(matches!(
+                tiff_entry(&doc.ifds[gps], 0x0002).map(|e| &e.data),
+                Some(TiffData::Value(v)) if v.len() == 24
+            ));
+            let ifd1 = doc.ifds[0].next.unwrap();
+            assert_eq!(
+                tiff_entry(&doc.ifds[ifd1], 0x0201).map(|e| &e.data),
+                Some(&TiffData::Blobs(vec![vec![
+                    0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9
+                ]]))
+            );
+            let exif = doc.exif_ifd_index().unwrap();
+            assert_eq!(
+                tiff_entry(&doc.ifds[exif], EXIF_TAG_DATE_TIME_ORIGINAL).and_then(tiff_ascii_value),
+                Some("2021:06:15 10:30:00".to_string())
+            );
+            assert!(tiff_entry(&doc.ifds[exif], EXIF_TAG_USER_COMMENT).is_none());
+
+            // Removal removes every managed spelling; nothing resurrects.
+            edit_tags(
+                &file,
+                &[
+                    TagEdit::remove(TagField::Title),
+                    TagEdit::remove(TagField::Artist),
+                    TagEdit::remove(TagField::Year),
+                    TagEdit::remove(TagField::Comment),
+                ],
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            let tags = read_tags(&file).unwrap();
+            for field in [
+                TagField::Title,
+                TagField::Artist,
+                TagField::Year,
+                TagField::Comment,
+            ] {
+                assert_eq!(tags.get(field), None, "{field:?} removed");
+            }
+            // GPS/thumbnail still there after removal rewrite.
+            let doc = parsed_exif_of(&fs::read(&file).unwrap());
+            assert!(doc.ifds.iter().any(|ifd| tiff_entry(ifd, 0x0201).is_some()));
+        }
+    }
+
+    #[test]
+    fn chief2311_jpeg_exif_created_and_refusals() {
+        let dir = TempDir::new("props-exif-new");
+        // No EXIF at all: Title/Year create the segment, COM syncs.
+        let mut plain = vec![
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0, 0x42,
+        ];
+        plain.extend_from_slice(&[0xFF, 0xD9]);
+        let file = dir.write("plain.jpg", &plain);
+        edit_tags(
+            &file,
+            &[
+                TagEdit::set(TagField::Title, "Created"),
+                TagEdit::set(TagField::Year, "2024-02-29"),
+                TagEdit::set(TagField::Comment, "hello"),
+            ],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Title), Some("Created"));
+        assert_eq!(tags.get(TagField::Year), Some("2024-02-29"));
+        assert_eq!(tags.get(TagField::Comment), Some("hello"));
+        // Feb 29 -> year-only edit clamps to Feb 28 in a non-leap year.
+        edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Year, "2025")],
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_tags(&file).unwrap().get(TagField::Year),
+            Some("2025-02-28")
+        );
+        // Invalid calendar dates refuse and write nothing.
+        let snapshot = fs::read(&file).unwrap();
+        for bad in [
+            "2023-02-29",
+            "2024-13-01",
+            "2024-00-10",
+            "0000",
+            "2024-1-01",
+        ] {
+            assert!(
+                edit_tags(
+                    &file,
+                    &[TagEdit::set(TagField::Year, bad)],
+                    TagEditOptions::default()
+                )
+                .is_err(),
+                "{bad} refused"
+            );
+            assert_eq!(fs::read(&file).unwrap(), snapshot, "{bad} wrote nothing");
+        }
+        // Fields with no EXIF equivalent refuse by name, no write.
+        for (field, value) in [
+            (TagField::Album, "X"),
+            (TagField::Track, "1"),
+            (TagField::Genre, "X"),
+            (TagField::Composer, "X"),
+        ] {
+            assert!(matches!(
+                edit_tags(
+                    &file,
+                    &[TagEdit::set(field, value)],
+                    TagEditOptions::default()
+                ),
+                Err(PropertiesError::Unsupported(_))
+            ));
+            assert_eq!(fs::read(&file).unwrap(), snapshot);
+        }
+        // Comments-only strip removes XPComment/UserComment/COM,
+        // keeps the rest of EXIF.
+        let strip = strip_metadata(
+            &file,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            TagEditOptions::default(),
+        )
+        .unwrap();
+        assert!(!strip.removed.is_empty());
+        let tags = read_tags(&file).unwrap();
+        assert_eq!(tags.get(TagField::Comment), None);
+        assert_eq!(tags.get(TagField::Title), Some("Created"));
+    }
+
+    #[test]
+    fn chief2311_jpeg_exif_hostile_refused() {
+        let dir = TempDir::new("props-exif-hostile");
+        let wrap = |tiff: &[u8]| -> Vec<u8> {
+            let mut out = vec![0xFF, 0xD8];
+            let mut exif = b"Exif\0\0".to_vec();
+            exif.extend_from_slice(tiff);
+            out.extend_from_slice(&[0xFF, 0xE1]);
+            out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(&exif);
+            out.extend_from_slice(&[0xFF, 0xD9]);
+            out
+        };
+        // (name, tiff bytes) — every one must refuse a Title edit
+        // and leave the file byte-identical.
+        let mut cycle = b"II*\0\x08\0\0\0".to_vec();
+        cycle.extend_from_slice(&[0, 0]); // 0 entries
+        cycle.extend_from_slice(&8u32.to_le_bytes()); // next -> itself
+        let mut unknown_type = b"II*\0\x08\0\0\0".to_vec();
+        unknown_type.extend_from_slice(&1u16.to_le_bytes());
+        unknown_type.extend_from_slice(&0x010Fu16.to_le_bytes());
+        unknown_type.extend_from_slice(&99u16.to_le_bytes()); // bogus type
+        unknown_type.extend_from_slice(&1u32.to_le_bytes());
+        unknown_type.extend_from_slice(&[0, 0, 0, 0]);
+        unknown_type.extend_from_slice(&0u32.to_le_bytes());
+        let mut overflow_count = b"II*\0\x08\0\0\0".to_vec();
+        overflow_count.extend_from_slice(&1u16.to_le_bytes());
+        overflow_count.extend_from_slice(&0x010Fu16.to_le_bytes());
+        overflow_count.extend_from_slice(&5u16.to_le_bytes()); // RATIONAL
+        overflow_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_count.extend_from_slice(&100u32.to_le_bytes());
+        overflow_count.extend_from_slice(&0u32.to_le_bytes());
+        let mut blob_no_counts = b"II*\0\x08\0\0\0".to_vec();
+        blob_no_counts.extend_from_slice(&1u16.to_le_bytes());
+        blob_no_counts.extend_from_slice(&0x0201u16.to_le_bytes());
+        blob_no_counts.extend_from_slice(&4u16.to_le_bytes());
+        blob_no_counts.extend_from_slice(&1u32.to_le_bytes());
+        blob_no_counts.extend_from_slice(&30u32.to_le_bytes());
+        blob_no_counts.extend_from_slice(&0u32.to_le_bytes());
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("cycle", cycle),
+            ("unknown-type", unknown_type),
+            ("overflow-count", overflow_count),
+            ("blob-no-counts", blob_no_counts),
+            ("bigtiff", b"II+\0\x08\0\0\0\0\0\0\0".to_vec()),
+            ("truncated", b"II*\0\x08\0".to_vec()),
+            ("bad-order", b"ZZ*\0\x08\0\0\0".to_vec()),
+            ("ifd-oob", b"II*\0\xFF\xFF\0\0".to_vec()),
+        ];
+        for (name, tiff) in &cases {
+            let file = dir.write(&format!("{name}.jpg"), &wrap(tiff));
+            let snapshot = fs::read(&file).unwrap();
+            assert!(
+                edit_tags(
+                    &file,
+                    &[TagEdit::set(TagField::Title, "X")],
+                    TagEditOptions::default()
+                )
+                .is_err(),
+                "{name} refused"
+            );
+            assert_eq!(fs::read(&file).unwrap(), snapshot, "{name} untouched");
+            // Reads stay tolerant (COM fallback), never panic.
+            let _ = read_tags(&file).unwrap();
+        }
+        // MakerNote refuses (internal offsets), by name.
+        let mut doc = rich_exif_doc(true);
+        let exif = doc.exif_ifd_index().unwrap();
+        doc.ifds[exif].entries.push(TiffEntry {
+            tag: 0x927C,
+            ty: 7,
+            count: 4,
+            data: TiffData::Value(vec![1, 2, 3, 4]),
+        });
+        let file = dir.write("makernote.jpg", &jpeg_with_exif(&doc));
+        let snapshot = fs::read(&file).unwrap();
+        assert!(matches!(
+            edit_tags(
+                &file,
+                &[TagEdit::set(TagField::Title, "X")],
+                TagEditOptions::default()
+            ),
+            Err(PropertiesError::Unsupported(_))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), snapshot);
+        // Duplicate EXIF segments refuse any edit.
+        let mut dup = jpeg_with_exif(&rich_exif_doc(true));
+        let second = {
+            let segments = parse_jpeg_segments(&dup).unwrap();
+            let at = jpeg_exif_segment_indices(&segments)[0];
+            segments[at].body.clone().unwrap()
+        };
+        let mut with_dup = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        with_dup.extend_from_slice(&((second.len() + 2) as u16).to_be_bytes());
+        with_dup.extend_from_slice(&second);
+        with_dup.extend_from_slice(&dup[2..]);
+        dup = with_dup;
+        let file = dir.write("dup.jpg", &dup);
+        assert!(edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Comment, "X")],
+            TagEditOptions::default()
+        )
+        .is_err());
+        // Oversize rebuilt EXIF refuses instead of truncating.
+        let mut doc = rich_exif_doc(true);
+        doc.ifds[0].entries.push(TiffEntry {
+            tag: 0xC002,
+            ty: 7,
+            count: 65_000,
+            data: TiffData::Value(vec![7u8; 65_000]),
+        });
+        // Fixture itself fits APP1; adding a long title pushes past.
+        let file = dir.write("huge.jpg", &jpeg_with_exif(&doc));
+        let snapshot = fs::read(&file).unwrap();
+        assert!(edit_tags(
+            &file,
+            &[TagEdit::set(TagField::Title, "x".repeat(500))],
+            TagEditOptions::default()
+        )
+        .is_err());
+        assert_eq!(fs::read(&file).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn chief2311_jpeg_exif_seeded_preservation_model() {
+        // Seeded random unmanaged entries across IFD0/Exif/GPS
+        // must survive a Title edit byte-exact (multiset compare).
+        let dir = TempDir::new("props-exif-model");
+        let mut state: u64 = 0x2311_1222;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..12 {
+            let little = round % 2 == 0;
+            let mut doc = rich_exif_doc(little);
+            let mut expected: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            for ifd_idx in [0usize, 2, 3] {
+                for _ in 0..(next() % 6) {
+                    let tag = 0xC100 + (next() % 0x100) as u16;
+                    if doc.ifds[ifd_idx].entries.iter().any(|e| e.tag == tag) {
+                        continue;
+                    }
+                    let len = (next() % 40) as usize;
+                    let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                    expected.push((tag, 7, bytes.clone()));
+                    doc.ifds[ifd_idx].entries.push(TiffEntry {
+                        tag,
+                        ty: 7,
+                        count: len as u32,
+                        data: TiffData::Value(bytes),
+                    });
+                }
+            }
+            let file = dir.write(&format!("m{round}.jpg"), &jpeg_with_exif(&doc));
+            edit_tags(
+                &file,
+                &[TagEdit::set(TagField::Title, format!("Round {round}"))],
+                TagEditOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                read_tags(&file).unwrap().get(TagField::Title),
+                Some(format!("Round {round}").as_str())
+            );
+            let parsed = parsed_exif_of(&fs::read(&file).unwrap());
+            let mut found: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            for ifd in &parsed.ifds {
+                for entry in &ifd.entries {
+                    if (0xC100..0xC200).contains(&entry.tag) {
+                        if let TiffData::Value(bytes) = &entry.data {
+                            found.push((entry.tag, entry.ty, bytes.clone()));
+                        }
+                    }
+                }
+            }
+            expected.sort();
+            found.sort();
+            assert_eq!(found, expected, "round {round} unmanaged entries preserved");
+        }
     }
 
     #[test]

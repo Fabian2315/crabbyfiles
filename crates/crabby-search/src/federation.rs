@@ -1011,9 +1011,10 @@ pub fn plan_forget(scope: &ForgetScope) -> ForgetPlan {
 
 // ---------------------------------------------------------------- engine adapter
 
-/// Map engine items to federation candidates. Clipboard and
-/// calculator items have no federation source (clipboard is
-/// private by default and never federated); sensitive items
+/// Map engine items to federation candidates. Clipboard,
+/// calculator and saved-search items have no federation
+/// source (clipboard and saved queries are private by
+/// default and never federated); sensitive items
 /// map to `private` so the planner excludes them by count
 /// only. History signals attach by item id.
 pub fn candidates_from_search_items(
@@ -1029,7 +1030,7 @@ pub fn candidates_from_search_items(
                 Category::File => Source::Files,
                 Category::Setting => Source::Settings,
                 Category::Action => Source::Commands,
-                Category::Calculator | Category::Clipboard => return None,
+                Category::Calculator | Category::Clipboard | Category::SavedSearch => return None,
             };
             let entry = history.get(&item.id);
             Some(Candidate {

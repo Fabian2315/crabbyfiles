@@ -17,6 +17,11 @@
 //!   not wired. Demo/injected entries are labelled as
 //!   such. Sensitive-looking entries are excluded at the
 //!   provider boundary and never become search items.
+//! - Saved searches (`crate::saved_searches`) read the
+//!   saved-searches store when one is supplied
+//!   (`--saved-searches`), refreshing when it changes;
+//!   without a path they are honestly not wired, and demo
+//!   mode uses a labelled fixture.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -1467,6 +1472,19 @@ impl Provider for FilesProvider {
 /// labelled everywhere. Catalogs and calculator are the same
 /// as live (they are catalogs by nature).
 pub fn demo_providers(now_unix: i64) -> Vec<Box<dyn Provider>> {
+    demo_providers_with_saved(
+        now_unix,
+        crate::saved_searches::SavedSearches::demo(now_unix),
+    )
+}
+
+/// Demo providers sharing `saved` with the host/agent facade,
+/// so Ctrl+S / Delete / agent verbs mutate the same fixture
+/// the provider renders (in memory only, never persisted).
+pub fn demo_providers_with_saved(
+    now_unix: i64,
+    saved: crate::saved_searches::SavedSearches,
+) -> Vec<Box<dyn Provider>> {
     vec![
         Box::new(AppsProvider),
         Box::new(FilesProvider::demo(now_unix)),
@@ -1475,6 +1493,7 @@ pub fn demo_providers(now_unix: i64) -> Vec<Box<dyn Provider>> {
         Box::new(CalculatorProvider),
         Box::new(UnitConversionProvider),
         Box::new(ClipboardProvider::demo()),
+        Box::new(crate::saved_searches::SavedSearchesProvider::new(saved)),
     ]
 }
 
@@ -1523,6 +1542,25 @@ pub fn live_providers_with_clipboard(
     scan_root: Option<PathBuf>,
     clipboard_store: Option<PathBuf>,
 ) -> Vec<Box<dyn Provider>> {
+    live_providers_with_clipboard_and_saved(
+        now_unix,
+        scan_root,
+        clipboard_store,
+        crate::saved_searches::SavedSearches::not_wired(now_unix),
+    )
+}
+
+/// Live providers with clipboard and saved searches wired to
+/// their store files. `saved` is the shared handle the host
+/// also gives the agent facade, so provider, overlay keys
+/// and agent verbs mutate one store. A not-wired handle
+/// keeps saved searches honestly empty.
+pub fn live_providers_with_clipboard_and_saved(
+    now_unix: i64,
+    scan_root: Option<PathBuf>,
+    clipboard_store: Option<PathBuf>,
+    saved: crate::saved_searches::SavedSearches,
+) -> Vec<Box<dyn Provider>> {
     let files = match scan_root {
         Some(root) => FilesProvider::scan(&[root], 3, 4000, now_unix),
         None => FilesProvider::scan_home(now_unix),
@@ -1536,6 +1574,7 @@ pub fn live_providers_with_clipboard(
         Box::new(CalculatorProvider),
         Box::new(UnitConversionProvider),
         Box::new(clipboard_provider(clipboard_store, now_unix)),
+        Box::new(crate::saved_searches::SavedSearchesProvider::new(saved)),
     ]
 }
 
@@ -1560,6 +1599,24 @@ pub fn live_providers_indexed_with_clipboard(
     cache_path: Option<PathBuf>,
     clipboard_store: Option<PathBuf>,
 ) -> Result<Vec<Box<dyn Provider>>, crabby_core::IndexError> {
+    live_providers_indexed_with_clipboard_and_saved(
+        now_unix,
+        scan_root,
+        cache_path,
+        clipboard_store,
+        crate::saved_searches::SavedSearches::not_wired(now_unix),
+    )
+}
+
+/// Indexed live providers with clipboard and saved searches
+/// wired (see `live_providers_with_clipboard_and_saved`).
+pub fn live_providers_indexed_with_clipboard_and_saved(
+    now_unix: i64,
+    scan_root: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+    clipboard_store: Option<PathBuf>,
+    saved: crate::saved_searches::SavedSearches,
+) -> Result<Vec<Box<dyn Provider>>, crabby_core::IndexError> {
     let roots = match scan_root {
         Some(root) => vec![root],
         None => home_document_roots(),
@@ -1580,6 +1637,7 @@ pub fn live_providers_indexed_with_clipboard(
         Box::new(CalculatorProvider),
         Box::new(UnitConversionProvider),
         Box::new(clipboard_provider(clipboard_store, now_unix)),
+        Box::new(crate::saved_searches::SavedSearchesProvider::new(saved)),
     ])
 }
 

@@ -201,6 +201,26 @@ Mouse wheel scrolls lists.
   and a merge conflict resolves to sound off. Toggling
   applies to future posts only; live items keep the
   decision they posted with.
+- The sound engine (`src/sound.rs`) plays that decision at
+  every post site (GUI test post, `--serve-dbus` Notify,
+  one-shot `--post`): a freedesktop theme sound when the
+  sender named a resolvable one (strict name grammar,
+  theme-root containment, size cap; unresolvable names fall
+  back to the chime, never to an arbitrary path), else a
+  pure-Rust synthesised chime (one/two/three tones by
+  urgency, amplitude-capped). Playback spawns one
+  allowlisted OS player with fixed argv and no shell —
+  Linux `paplay`/`pw-cat`/`aplay` (raw PCM pipe or theme
+  file), macOS `afplay`, Windows fixed-script SoundPlayer
+  with the path via environment — coalesces bursts (one
+  sound per 900ms, 300ms for critical), and reports honest
+  outcomes (played via X / coalesced / no player / failed).
+  `--sound-test low|normal|critical [--sound-name NAME]`
+  auditions it; `--no-sound` or
+  `CRABBY_NOTIFICATIONS_SOUND=off` disables it per process;
+  demo/render never play. The D-Bus `sound` capability is
+  advertised only when the engine is enabled and a player
+  exists on the host.
 
 ## Semantic agent API
 
@@ -245,11 +265,18 @@ library facade, not a network endpoint.
   freedesktop spec has no app authentication; this stops
   casual impersonation and privilege inheritance, it does
   not prove provenance.
-- No sound engine yet: per-app sound settings and the
-  recorded decision exist (above), but nothing is actually
-  played, the D-Bus `sound` capability is not advertised,
-  and the UI says so wherever the decision is shown. A
-  future engine / OS bridge honours the recorded decision.
+- Sound playback depends on an allowlisted OS player being
+  installed (`paplay`/`pw-cat`/`aplay`, `afplay`, or Windows
+  PowerShell); without one the outcome is an honest
+  "no allowlisted player" and nothing is heard. Theme
+  sounds are oga/ogg/wav files handed to the player as-is
+  (no decoding here); the built-in chime is the fallback.
+  Playback is fire-and-forget from the GUI/D-Bus loop (the
+  player is reaped on a helper thread and stopped past
+  15s), so a player that fails after spawn is logged by
+  exit status, not surfaced in the banner. Not yet verified
+  on real Windows/macOS hardware or a real PipeWire/ALSA
+  desktop.
 - The digest delivers on the GUI tick, on an explicit flush
   (`--digest flush`, agent `flush_digest`), or headlessly:
   `--digest-daemon` (single-instance per store, bounded

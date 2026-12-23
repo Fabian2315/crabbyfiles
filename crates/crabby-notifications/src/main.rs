@@ -79,6 +79,10 @@ struct App {
     /// Shared-store reload failed; retry next tick and never
     /// persist over a store we could not read.
     store_reload_failed: bool,
+    /// Sound engine honouring recorded decisions for posts
+    /// made in this window. Disabled in demo/render and by
+    /// `--no-sound` / `CRABBY_NOTIFICATIONS_SOUND=off`.
+    sound: crabby_notifications::SoundEngine,
 }
 
 fn store_stat_of(path: &std::path::Path) -> Option<(Option<std::time::SystemTime>, u64, bool)> {
@@ -94,6 +98,7 @@ impl App {
         store_path: Option<PathBuf>,
         focus: Option<FocusMode>,
         clock: LocalClock,
+        no_sound: bool,
     ) -> Self {
         let mut center = Center::default();
         let mut status: String;
@@ -185,6 +190,7 @@ impl App {
             last_store_check: Instant::now() - Duration::from_secs(60),
             clock,
             store_reload_failed: false,
+            sound: crabby_notifications::SoundEngine::new(no_sound || demo),
         }
     }
 
@@ -377,10 +383,15 @@ impl App {
             Ok(outcome) => {
                 self.selected = outcome.id.or(self.selected);
                 self.scroll = 0.0;
+                let sound = self.sound.play_decision(
+                    &outcome.sound,
+                    urgency,
+                    crabby_notifications::sound::now_ms(),
+                );
                 match &outcome.delivery {
                     Delivery::Banner => {
                         self.toast = outcome.id;
-                        self.status = format!("{app_name}: {title}");
+                        self.status = format!("{app_name}: {title} ({})", sound.label());
                     }
                     Delivery::Silent(why) => {
                         self.toast = None;
@@ -1544,8 +1555,16 @@ fn draw_apps(
     glass: bool,
 ) {
     chrome::heading(text, p, "Per-app permissions", x, y + 16.0, pal);
-    let note = "Unknown apps are allowed on first post and appear here. Blocked apps \
-                are recorded in History. Sound off banners silently; no engine plays yet.";
+    // Demo/render never plays, but its Apps note shows the
+    // product copy, not the demo kill switch.
+    let note = if app.demo || app.sound.enabled() {
+        "Unknown apps are allowed on first post and appear here. Blocked apps \
+         are recorded in History. Sound on plays a chime (or the sender's theme \
+         sound); sound off banners silently."
+    } else {
+        "Unknown apps are allowed on first post and appear here. Blocked apps \
+         are recorded in History. Sound is disabled (--no-sound or environment)."
+    };
     text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
     let list_y = y + 54.0;
     let list_h = h - 54.0;
@@ -2145,6 +2164,9 @@ struct Args {
     digest_max_age: Option<i64>,
     digest_opt: Option<(String, bool)>,
     sound_opt: Option<(String, bool)>,
+    no_sound: bool,
+    sound_test: Option<Urgency>,
+    sound_test_name: Option<String>,
     digest_daemon: bool,
     digest_once: bool,
     digest_poll_secs: Option<u64>,
@@ -2185,6 +2207,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         digest_max_age: None,
         digest_opt: None,
         sound_opt: None,
+        no_sound: false,
+        sound_test: None,
+        sound_test_name: None,
         digest_daemon: false,
         digest_once: false,
         digest_poll_secs: None,
@@ -2356,6 +2381,38 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.sound_opt.is_some(), "--sound-off/--sound-on")?;
                 let v = value(&mut it, &key, false)?;
                 a.sound_opt = Some((v, key == "--sound-on"));
+            }
+            "--no-sound" => {
+                flag(&inline, "--no-sound")?;
+                dup(a.no_sound, "--no-sound")?;
+                a.no_sound = true;
+            }
+            "--sound-test" => {
+                dup(a.sound_test.is_some(), "--sound-test")?;
+                let v = value(&mut it, "--sound-test", false)?;
+                a.sound_test = Some(match v.to_ascii_lowercase().as_str() {
+                    "low" => Urgency::Low,
+                    "normal" => Urgency::Normal,
+                    "critical" => Urgency::Critical,
+                    _ => {
+                        return Err(format!(
+                            "--sound-test needs low|normal|critical, got {}",
+                            echo(&v)
+                        ))
+                    }
+                });
+            }
+            "--sound-name" => {
+                dup(a.sound_test_name.is_some(), "--sound-name")?;
+                let v = value(&mut it, "--sound-name", false)?;
+                if !crabby_notifications::valid_sound_name(&v) {
+                    return Err(format!(
+                        "--sound-name needs a theme sound name like bell or \
+                         message-new-instant, got {}",
+                        echo(&v)
+                    ));
+                }
+                a.sound_test_name = Some(v);
             }
             "--digest-daemon" => {
                 flag(&inline, "--digest-daemon")?;
@@ -2558,10 +2615,30 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             || a.serve_dbus
             || a.demo
             || a.render.is_some()
+            || a.dump_a11y
+            || a.sound_test.is_some())
+    {
+        return Err(
+            "--sound-off/--sound-on cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y/--sound-test"
+                .into(),
+        );
+    }
+    if a.sound_test_name.is_some() && a.sound_test.is_none() {
+        return Err("--sound-name needs --sound-test".into());
+    }
+    if a.sound_test.is_some()
+        && (digest_mode
+            || a.digest_daemon
+            || a.digest_once
+            || a.post.is_some()
+            || a.summary
+            || a.serve_dbus
+            || a.demo
+            || a.render.is_some()
             || a.dump_a11y)
     {
         return Err(
-            "--sound-off/--sound-on cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
+            "--sound-test cannot be combined with --digest/--post/--summary/--serve-dbus/--demo/--render/--dump-a11y"
                 .into(),
         );
     }
@@ -2683,8 +2760,16 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    Record sound off for an app (future posts
                    banner silently, critical included)
   --sound-on <app-id>
-                   Allow sound for an app again (decision is
-                   recorded; no sound engine plays yet)
+                   Allow sound for an app again (future posts
+                   play a chime or the sender's theme sound)
+  --no-sound       Never play notification sound in this
+                   process (GUI, --serve-dbus, --post);
+                   env CRABBY_NOTIFICATIONS_SOUND=off too
+  --sound-test <low|normal|critical>
+                   Play the notification chime once and exit
+                   (audition; combine with --sound-name NAME
+                   to try a freedesktop theme sound instead,
+                   falling back to the chime if unresolvable)
   --digest-once    One headless digest tick (expire/wake, then
                    deliver if due; never force-flushes) and
                    exit; for cron/systemd timers. A missing
@@ -2719,7 +2804,7 @@ stubs with tested payload conversion; see the Platform tab.
 
 /// `--serve-dbus`: headless freedesktop notification server.
 #[cfg(unix)]
-fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock) -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock, no_sound: bool) -> i32 {
     use crabby_notifications::dbus_server::transport;
     let mut conn = match transport::connect_and_own() {
         Ok(conn) => conn,
@@ -2787,7 +2872,8 @@ fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock) -> i32 {
         }
     };
     center.set_clock(crabby_notifications::now_unix(), &clock);
-    let mut server = crabby_notifications::NotificationServer::new(center);
+    let mut server = crabby_notifications::NotificationServer::new(center)
+        .with_sound(crabby_notifications::SoundEngine::new(no_sound));
     loop {
         // Reload-before-serve: pick up external writes (new
         // posts, permission/focus changes, dismissals) before
@@ -2889,8 +2975,8 @@ fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock) -> i32 {
-    let _ = clock;
+fn run_serve_dbus(store: Option<PathBuf>, clock: LocalClock, no_sound: bool) -> i32 {
+    let _ = (clock, no_sound);
     eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
     1
 }
@@ -2926,7 +3012,7 @@ fn main() {
         }
     };
     if args.serve_dbus {
-        std::process::exit(run_serve_dbus(args.store.clone(), clock));
+        std::process::exit(run_serve_dbus(args.store.clone(), clock, args.no_sound));
     }
     // Explicit --store/env wins; otherwise the absolute-XDG
     // default, or None (session-only GUI; --post/--summary
@@ -2951,6 +3037,20 @@ fn main() {
             }
         }
     };
+    if let Some(urgency) = args.sound_test {
+        let mut engine = crabby_notifications::SoundEngine::new(args.no_sound);
+        let outcome = engine.play_test(
+            args.sound_test_name.as_deref(),
+            urgency,
+            crabby_notifications::sound::now_ms(),
+            true,
+        );
+        println!("{}", outcome.label());
+        if matches!(outcome, crabby_notifications::SoundOutcome::Played { .. }) {
+            return;
+        }
+        std::process::exit(1);
+    }
     if let Some(post) = &args.post {
         if post.app_id.is_empty() || post.title.is_empty() {
             eprintln!("crabby-notifications: --post needs --app-id and --title");
@@ -2978,13 +3078,29 @@ fn main() {
             &clock,
         ) {
             Ok(out) => {
+                // A one-shot poster plays its own sound
+                // decision before exiting (blocking, bounded);
+                // silent decisions and --no-sound stay silent.
+                let mut engine = crabby_notifications::SoundEngine::new(args.no_sound);
+                let sound = match &out.sound {
+                    crabby_notifications::SoundDecision::Play(name) => engine.play_test(
+                        name.as_deref(),
+                        post.urgency.unwrap_or(Urgency::Normal),
+                        crabby_notifications::sound::now_ms(),
+                        true,
+                    ),
+                    crabby_notifications::SoundDecision::Silent(why) => {
+                        crabby_notifications::SoundOutcome::Silent(why.clone())
+                    }
+                };
                 println!(
-                    "id={} delivery={} replaced={}",
+                    "id={} delivery={} replaced={} sound={}",
                     out.id
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "none".into()),
                     out.delivery.label(),
-                    out.replaced
+                    out.replaced,
+                    sound.label()
                 );
                 return;
             }
@@ -3021,7 +3137,7 @@ fn main() {
         ) {
             Ok(()) => {
                 println!(
-                    "sound_{}={} (recorded for future posts; no sound engine yet)",
+                    "sound_{}={} (applies to future posts)",
                     if *enabled { "on" } else { "off" },
                     app_id
                 );
@@ -3189,7 +3305,7 @@ fn main() {
     } else {
         clock
     };
-    let mut app = App::new(kind, demo, store, args.focus, app_clock);
+    let mut app = App::new(kind, demo, store, args.focus, app_clock, args.no_sound);
     if let Some(locale) = args.locale {
         app.locale = locale;
     }
@@ -3337,6 +3453,7 @@ mod tests {
             None,
             None,
             LocalClock::FixedOffsetMin(-300),
+            true,
         )
     }
 
@@ -3450,6 +3567,41 @@ mod tests {
     }
 
     #[test]
+    fn sound_cli_parse() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--no-sound"]).unwrap().no_sound);
+        assert!(p(&["--no-sound", "--serve-dbus"]).is_ok());
+        assert_eq!(
+            p(&["--sound-test", "critical"]).unwrap().sound_test,
+            Some(Urgency::Critical)
+        );
+        assert_eq!(
+            p(&["--sound-test=low", "--sound-name", "bell"])
+                .unwrap()
+                .sound_test_name
+                .as_deref(),
+            Some("bell")
+        );
+        for bad in [
+            vec!["--no-sound", "--no-sound"],
+            vec!["--no-sound=x"],
+            vec!["--sound-test"],
+            vec!["--sound-test", "loud"],
+            vec!["--sound-test", "normal", "--sound-test", "low"],
+            vec!["--sound-name", "bell"],
+            vec!["--sound-test", "normal", "--sound-name", "../etc/passwd"],
+            vec!["--sound-test", "normal", "--sound-name", "Bell"],
+            vec!["--sound-test", "normal", "--demo"],
+            vec!["--sound-test", "normal", "--serve-dbus"],
+            vec!["--sound-test", "normal", "--sound-off", "mail"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        // Demo apps never play, whatever the flags say.
+        assert!(!demo().sound.enabled());
+    }
+
+    #[test]
     fn digest_cli_parse_and_gui_flush_and_optout_toggle() {
         let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
         assert_eq!(
@@ -3542,6 +3694,7 @@ mod tests {
             Some(store.clone()),
             None,
             LocalClock::FixedOffsetMin(-300),
+            true,
         );
         // External writer corrupts the store; reload fails
         // closed and the sync fingerprint must NOT advance, so
@@ -3588,6 +3741,7 @@ mod tests {
             Some(store.clone()),
             Some(FocusMode::Focus),
             LocalClock::FixedOffsetMin(-300),
+            true,
         );
         // Unsaved local edit (card click marks read, no persist).
         assert!(app.center.mark_read(1));

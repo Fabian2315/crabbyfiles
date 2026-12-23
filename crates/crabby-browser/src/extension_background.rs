@@ -377,7 +377,10 @@ pub fn event_permission(event: &str) -> Option<Option<&'static str>> {
         "bookmarks.onCreated"
         | "bookmarks.onChanged"
         | "bookmarks.onRemoved"
-        | "bookmarks.onMoved" => Some("bookmarks"),
+        | "bookmarks.onMoved"
+        | "bookmarks.onChildrenReordered"
+        | "bookmarks.onImportBegan"
+        | "bookmarks.onImportEnded" => Some("bookmarks"),
         "history.onVisited" | "history.onVisitRemoved" => Some("history"),
         "sessions.onChanged" => Some("sessions"),
         "scripting.onRegisteredContentScripts" => Some("scripting"),

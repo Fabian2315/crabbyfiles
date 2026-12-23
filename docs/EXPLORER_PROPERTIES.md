@@ -45,6 +45,8 @@ dispatched by magic bytes:
 | PNG | iTXt Title/Author/Album/Creation Time/Track/Genre/Composer/Comment (reads tEXt/zTXt too) | CRC-validated chunk walk; IDAT untouched; bad CRC refuses the rewrite |
 | JPEG | COM comment only | Scan data verbatim; other fields refused honestly |
 | PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year) + XMP `xmpDM:album`/`trackNumber`/`composer` (Album/Track/Composer) | Incremental update appended — original bytes untouched, unknown info keys and unknown RDF preserved, `/ID` carried, `/ModDate` stamped; info object and XMP packet created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
+| JPEG | EXIF Title/Artist/Year/Comment (XP tags + legacy `ImageDescription`/`Artist`, `DateTimeOriginal`, `UserComment` read fallback, COM synced); Album/Track/Genre/Composer refused (no EXIF equivalent) | TIFF graph rebuilt with recomputed offsets: unmanaged entries, Exif/GPS/Interop/SubIFDs, IFD1 thumbnail and strip/tile blobs preserved byte-exact, XMP/scan data verbatim; BigTIFF/MakerNote/unknown types/cycles/duplicate EXIF refused |
+| PDF | Info-dict Title/Author/Subject/Keywords/CreationDate (Title/Artist/Comment/Genre/Year; Album/Track/Composer refused) | Incremental update appended — original bytes untouched, unknown info keys preserved, `/ID` carried, `/ModDate` stamped; info object created when absent; classic-xref and xref-stream trailers; PDFDocEncoding + UTF-16BE strings |
 
 Rewrites are atomic (temp file in the same folder, same
 permissions, fsync, rename), can preserve the modification time
@@ -110,14 +112,36 @@ for operations, sort, search, and rename.
   corpus is still owed;
   GUI/agent surfaces gain PDF through the existing
   `read_tags`/`edit_tags`/`strip_metadata` dispatch.
-- JPEG fields beyond Comment are read-only (EXIF writing is a
-  separate surface); stripping is supported.
+- JPEG EXIF: Title/Artist/Year/Comment are writable (above);
+  Album/Track/Genre/Composer have no EXIF equivalent and refuse
+  per-file (Genre is not mapped onto XPKeywords). Year is
+  `DateTimeOriginal` (CreateDate read fallback, removed with it);
+  IFD0 `DateTime` is a modification stamp and is not read/written
+  as Year. Year-only edits preserve month/day/time (day clamped
+  into shorter months). Non-ASCII Title/Artist drop the stale
+  ASCII legacy tag instead of leaving a conflicting value.
+  MakerNote, BigTIFF, unknown TIFF field types, pointer/blob
+  tags without byte counts, IFD cycles/shared IFDs, duplicate
+  EXIF APP1 segments, and rebuilds past the APP1 size limit
+  refuse before writing; a corrupt EXIF segment does not block
+  a Comment-only edit (COM updates, segment untouched) and reads
+  fall back to COM. Comments-only strip removes COM +
+  XPComment + UserComment. Verified on synthetic little/big-
+  endian fixtures with GPS/thumbnail/XMP preservation and a
+  seeded unmanaged-entry model; no real camera-file corpus or
+  Windows Explorer / macOS Finder proof yet.
 - ID3v2.2 and tags using unsynchronisation/extended
   header/footer are refused rather than rewritten.
 - Properties dialog and agent `files.properties` call these APIs;
   real-Windows/Mac proof is still owed (VM tests only).
-- Folder customization: resource strings unresolved, icons
-  badge-only (classified, never decoded/rendered), Windows
+- Folder customization: resource strings unresolved; custom
+  icons are decoded and rendered in list/grid/columns/gallery
+  and previewed on the Customize tab, but only for relative
+  references staying inside the folder (core `folder_icon`:
+  ICO/CUR nearest-size entry, DIB/BMP decode with AND mask,
+  PNG/GIF/JPEG/WebP/SVG passthrough; absolute/UNC/env-var/
+  escaping/resource/theme-name references and PE/DLL icon
+  resources refuse by name and keep the badge). Windows
   hidden/system attributes + folder read-only bit not set on
   non-Windows hosts, listing scan capped (512 reads / 8192
   examined children); real-Windows Explorer / Dolphin proof
