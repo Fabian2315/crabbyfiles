@@ -1291,7 +1291,7 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// states no next IFD. Known tags state their stated
 /// form in their stated IFD (type, count, and value
 /// range: dimensions positive, Compression 1/6,
-/// DateTime a stated date, versions digits, GPS
+/// DateTime a stated date, defined version values, GPS
 /// references and coordinates in range). Thumbnail
 /// data is a pair: JPEGInterchangeFormat with its
 /// length in IFD1 under Compression 6 naming a JPEG
@@ -1379,6 +1379,8 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut bps_count, mut spp_value) = (None::<u64>, None::<u16>);
         let (mut photometric, mut extra_count, mut transfer_count) =
             (None::<u16>, None::<u64>, None::<u64>);
+        let (mut composite_state, mut source_number, mut source_times) =
+            (None::<u16>, false, false);
         for i in 0..count {
             let entry = at + 2 + 12 * i;
             let tag = u16_at(entry);
@@ -1833,7 +1835,24 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     ty == 3 && (2..=4).contains(&n) && v[2..].iter().all(|e| *e > 0)
                 }
-                0x9000 => ty == 7 && n == 4 && value.iter().all(|b| b.is_ascii_digit()),
+                // ExifVersion: a defined Exif version
+                // (2.0, 2.1, 2.2, 2.21, 2.3, 2.31, 2.32,
+                // or 3.0), not any four digits.
+                0x9000 => {
+                    ty == 7
+                        && n == 4
+                        && matches!(
+                            value,
+                            b"0200"
+                                | b"0210"
+                                | b"0220"
+                                | b"0221"
+                                | b"0230"
+                                | b"0231"
+                                | b"0232"
+                                | b"0300"
+                        )
+                }
                 // FlashPixVersion: 0100 is the only
                 // defined version.
                 0xA000 => ty == 7 && n == 4 && value == b"0100",
@@ -1977,12 +1996,26 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // CompositeImage: 1 unknown, 2 not a
                 // composite, 3 composite capture;
                 // SourceImageNumberOfCompositeImage two
-                // SHORTs; SourceExposureTimes UNDEFINED
-                // (its internal layout is not stated
-                // here).
-                0xA460 => ty == 3 && n == 1 && (1..=3).contains(&short1(value)),
-                0xA461 => ty == 3 && n == 2,
-                0xA462 => ty == 7,
+                // nonzero SHORT counts;
+                // SourceExposureTimes UNDEFINED (its
+                // internal layout is not stated here).
+                // Source tags contradict an explicit
+                // not-a-composite state, checked below;
+                // whether a composite requires them and
+                // the order of the two counts are not
+                // stated here.
+                0xA460 => {
+                    composite_state = Some(short1(value));
+                    ty == 3 && n == 1 && (1..=3).contains(&short1(value))
+                }
+                0xA461 => {
+                    source_number = true;
+                    ty == 3 && n == 2 && shorts(value).iter().all(|v| *v > 0)
+                }
+                0xA462 => {
+                    source_times = true;
+                    ty == 7
+                }
                 0xA500 => ty == 5 && n == 1 && rats(value)[0].0 > 0,
                 0x9C9B..=0x9C9F => {
                     // XP tags: a NUL-terminated UCS-2
@@ -2145,6 +2178,12 @@ fn png_exif_exact(data: &[u8]) -> bool {
             || bear_ref != bear
             || dist_ref != dist
         {
+            return false;
+        }
+        // Source-image tags state a composite capture;
+        // they contradict CompositeImage 2 (explicitly
+        // not a composite).
+        if composite_state == Some(2) && (source_number || source_times) {
             return false;
         }
         // BitsPerSample states one value per sample.
@@ -3585,7 +3624,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// records inside the
 /// element, one non-negative XYZ triple for the
 /// primaries/white/black/luminance tags (white Y
-/// positive), exact `curv`/`para` TRCs, a 3x3 `sf32`
+/// positive), exact `curv`/`para` TRCs (para types
+/// 1..=4 with positive exponent/scale, and for the
+/// piecewise types a positive slope and a breakpoint
+/// in (0, 1]), the Apple `vcgt` formula/table forms, a 3x3 `sf32`
 /// chromatic adaptation matrix, and LUT transform
 /// tags whose tables fit the element exactly and
 /// whose channel counts agree with the profile
@@ -3601,8 +3643,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
 /// flag, prefix/suffix, 32-byte names, PCS and device
 /// coordinates for the profile's `channels`) are
 /// exact and consumed whole. Tags without a fixed
-/// form here need only a printable element type
-/// signature.
+/// form here (private tags, and `resp`/`rcs2`, whose
+/// measurement signatures are not confirmable here)
+/// are opaque and need only a printable element
+/// type signature; no form is claimed for them.
 fn icc_tag_element_exact(
     sig: &[u8; 4],
     element: &[u8],
@@ -3873,6 +3917,40 @@ fn icc_tag_element_exact(
                     | b"dcpj"
             )
     };
+    // A para curve's stated size, when its parameters
+    // state a TRC: function types 0..=4 with their
+    // parameter counts, a positive exponent g, a
+    // positive scale a (types 1..=4), and for the
+    // piecewise types 3/4 a positive linear slope c
+    // and a breakpoint d in (0, 1]. The offsets b,
+    // type-2 c, and type-4 e/f keep either sign, and
+    // continuity at d is not stated.
+    let para_size = |e: &[u8]| -> Option<usize> {
+        if e.len() < 12 || e[10..12] != [0, 0] {
+            return None;
+        }
+        let func = u16::from_be_bytes(e[8..10].try_into().unwrap());
+        let params = match func {
+            0 => 1,
+            1 => 3,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => return None,
+        };
+        let size = 12 + 4 * params;
+        if e.len() < size {
+            return None;
+        }
+        let param = |i: usize| i32::from_be_bytes(e[12 + 4 * i..16 + 4 * i].try_into().unwrap());
+        if param(0) <= 0
+            || (func >= 1 && param(1) <= 0)
+            || (func >= 3 && (param(3) <= 0 || !(1..=0x1_0000).contains(&param(4))))
+        {
+            return None;
+        }
+        Some(size)
+    };
     match sig {
         b"desc" => match kind {
             b"mluc" => mluc_exact(element),
@@ -4008,21 +4086,7 @@ fn icc_tag_element_exact(
                     && (element.len() - 12) % 2 == 0
                     && (u32_at(8) != 1 || element[12..14] != [0, 0])
             }
-            b"para" => {
-                if element.len() < 12 || element[10..12] != [0, 0] {
-                    return false;
-                }
-                let params = match u16::from_be_bytes(element[8..10].try_into().unwrap()) {
-                    0 => 1,
-                    1 => 3,
-                    2 => 4,
-                    3 => 5,
-                    4 => 7,
-                    _ => return false,
-                };
-                element.len() == 12 + 4 * params
-                    && (params != 1 || i32::from_be_bytes(element[12..16].try_into().unwrap()) > 0)
-            }
+            b"para" => para_size(element) == Some(element.len()),
             _ => false,
         },
         b"chad" => {
@@ -4150,21 +4214,10 @@ fn icc_tag_element_exact(
                                     None => return false,
                                 }
                             }
-                            b"para" => {
-                                if head[10..12] != [0, 0] {
-                                    return false;
-                                }
-                                let params =
-                                    match u16::from_be_bytes(head[8..10].try_into().unwrap()) {
-                                        0 => 1,
-                                        1 => 3,
-                                        2 => 4,
-                                        3 => 5,
-                                        4 => 7,
-                                        _ => return false,
-                                    };
-                                12 + 4 * params
-                            }
+                            b"para" => match para_size(&stage[at..]) {
+                                Some(size) => size,
+                                None => return false,
+                            },
                             _ => return false,
                         };
                         let aligned = (size + 3) & !3;
@@ -4173,21 +4226,13 @@ fn icc_tag_element_exact(
                         {
                             return false;
                         }
-                        // A gamma form (curv count 1, para
-                        // type 0) states a positive gamma,
-                        // as in a TRC.
-                        let gamma_ok = match &head[..4] {
-                            b"curv" => {
-                                u32::from_be_bytes(head[8..12].try_into().unwrap()) != 1
-                                    || stage[at + 12..at + 14] != [0, 0]
-                            }
-                            _ => {
-                                u16::from_be_bytes(head[8..10].try_into().unwrap()) != 0
-                                    || i32::from_be_bytes(
-                                        stage[at + 12..at + 16].try_into().unwrap(),
-                                    ) > 0
-                            }
-                        };
+                        // A curv gamma form (count 1)
+                        // states a positive gamma, as in a
+                        // TRC; a para curve is already
+                        // exact by para_size above.
+                        let gamma_ok = &head[..4] != b"curv"
+                            || u32::from_be_bytes(head[8..12].try_into().unwrap()) != 1
+                            || stage[at + 12..at + 14] != [0, 0];
                         if !gamma_ok {
                             return false;
                         }
@@ -4358,6 +4403,44 @@ fn icc_tag_element_exact(
             }
             true
         }
+        b"vcgt" => {
+            // The Apple video-card gamma tag states its
+            // own element: gammaType 0 a formula
+            // (u16Fixed16 gamma, min, max with gamma
+            // positive and 0 <= min < max <= 1), 1 a
+            // table (one channel or the profile's
+            // channel count, nonzero entries of one or
+            // two bytes, consumed whole).
+            if kind != b"vcgt" || element.len() < 12 {
+                return false;
+            }
+            match u32_at(8) {
+                0 => {
+                    element.len() == 24
+                        && u32_at(12) > 0
+                        && u32_at(16) < u32_at(20)
+                        && u32_at(20) <= 0x1_0000
+                }
+                1 => {
+                    if element.len() < 18 {
+                        return false;
+                    }
+                    let count = u16::from_be_bytes(element[12..14].try_into().unwrap());
+                    let entries = u16::from_be_bytes(element[14..16].try_into().unwrap());
+                    let size = u16::from_be_bytes(element[16..18].try_into().unwrap());
+                    (count == 1 || count == u16::from(channels))
+                        && entries > 0
+                        && matches!(size, 1 | 2)
+                        && element.len() == 18 + count as usize * entries as usize * size as usize
+                }
+                _ => false,
+            }
+        }
+        // Any other tag (private tags included, and
+        // resp, whose rcs2 measurement signatures are
+        // not confirmable here) is opaque beyond a
+        // printable element type signature; no fixed
+        // form is claimed for it.
         _ => kind.iter().all(|b| (0x20..=0x7E).contains(b)),
     }
 }
@@ -23959,5 +24042,474 @@ mod proof223b_tests {
             .map(|(_, _, label)| *label)
             .collect();
         assert!(bad.is_empty(), "ICC tech/ciis/header cases wrong: {bad:?}");
+    }
+    #[test]
+    fn proof245_png_exif_version_composite_pairing() {
+        // ExifVersion states a defined Exif version
+        // (2.0, 2.1, 2.2, 2.21, 2.3, 2.31, 2.32, or 3.0),
+        // not any four digits. CompositeImage source
+        // tags (A461/A462) contradict an explicit
+        // not-a-composite A460=2, and a stated source
+        // count is never zero; A460=1 (unknown) or an
+        // absent A460 leaves them stated, as pinned in
+        // proof244. Whether A460=3 requires A461/A462,
+        // the order of the two A461 counts, and the
+        // A462 internal layout are not confirmable
+        // here and stay unpinned.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |value: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from(
+                    "image/heic",
+                    &p226_heic(&p232_keys_ilst(&[], &p232_data(14, 0, 0, value)), ok),
+                )
+                .is_some(),
+                want,
+                label,
+            ));
+        };
+        let rgb_idat = (b"IDAT" as &[u8; 4], zlib(&[0, 1, 2, 3]));
+        let rgb = |exif_data: Vec<u8>| {
+            p234_png(&[
+                (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+                (b"eXIf", exif_data),
+                rgb_idat.clone(),
+                (b"IEND", Vec::new()),
+            ])
+        };
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let exif = |ifd0: Vec<u8>, extra: &[u8]| {
+            let mut d = b"II*\0".to_vec();
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&ifd0);
+            d.extend_from_slice(extra);
+            d
+        };
+        let lg = |v: u32| v.to_le_bytes();
+        let unit = |ty: u16| match ty {
+            3 => 2,
+            4 => 4,
+            5 | 10 => 8,
+            _ => 1,
+        };
+        let shorts = |values: &[u16]| {
+            let mut d = Vec::new();
+            for v in values {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            d
+        };
+        let main_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 8 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let count = value.len() as u32 / unit(*ty);
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            rgb(exif(ifd(&built, 0), &extra))
+        };
+        let sub_entries = |entries: &[(u16, u16, Vec<u8>)]| {
+            let mut at = 26 + 2 + 12 * entries.len() + 4;
+            let mut built = Vec::new();
+            let mut extra = Vec::new();
+            for (tag, ty, value) in entries {
+                let count = value.len() as u32 / unit(*ty);
+                if value.len() <= 4 {
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    built.push(entry(*tag, *ty, count, field));
+                } else {
+                    built.push(entry(*tag, *ty, count, lg(at as u32)));
+                    extra.extend_from_slice(value);
+                    at += value.len();
+                    if at % 2 != 0 {
+                        extra.push(0);
+                        at += 1;
+                    }
+                }
+            }
+            let mut d = ifd(&built, 0);
+            d.extend_from_slice(&extra);
+            rgb(exif(ifd(&[entry(0x8769, 4, 1, lg(26))], 0), &d))
+        };
+        let one = |tag: u16, ty: u16, value: &[u8]| sub_entries(&[(tag, ty, value.to_vec())]);
+        for version in [
+            b"0200" as &[u8; 4],
+            b"0210",
+            b"0220",
+            b"0221",
+            b"0230",
+            b"0231",
+            b"0232",
+            b"0300",
+        ] {
+            add(&one(0x9000, 7, version), true, "pin: ExifVersion defined");
+        }
+        for (version, label) in [
+            (b"0201" as &[u8; 4], "ExifVersion 0201 undefined"),
+            (b"0211", "ExifVersion 0211 undefined"),
+            (b"0222", "ExifVersion 0222 undefined"),
+            (b"0233", "ExifVersion 0233 undefined"),
+            (b"0240", "ExifVersion 0240 undefined"),
+            (b"0301", "ExifVersion 0301 undefined"),
+            (b"0400", "ExifVersion 0400 undefined"),
+            (b"0000", "ExifVersion zero"),
+            (b"9999", "ExifVersion 9999"),
+        ] {
+            add(&one(0x9000, 7, version), false, label);
+        }
+        // Composite pairing: source tags with A460.
+        let composite = |state: Option<u16>, number: Option<&[u16]>, times: bool| {
+            let mut entries: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            if let Some(state) = state {
+                entries.push((0xA460, 3, shorts(&[state])));
+            }
+            if let Some(number) = number {
+                entries.push((0xA461, 3, shorts(number)));
+            }
+            if times {
+                entries.push((0xA462, 7, vec![0, 0, 0, 1, 0, 0, 0, 2]));
+            }
+            sub_entries(&entries)
+        };
+        add(
+            &composite(Some(3), Some(&[1, 4]), true),
+            true,
+            "pin: composite with source tags",
+        );
+        add(
+            &composite(Some(3), Some(&[2, 2]), false),
+            true,
+            "pin: composite source count 2 2",
+        );
+        add(
+            &composite(Some(1), Some(&[1, 4]), false),
+            true,
+            "pin: unknown composite with source number",
+        );
+        add(
+            &composite(Some(2), Some(&[1, 4]), false),
+            false,
+            "not composite with source number",
+        );
+        add(
+            &composite(Some(2), None, true),
+            false,
+            "not composite with source times",
+        );
+        add(
+            &composite(Some(2), Some(&[1, 4]), true),
+            false,
+            "not composite with both source tags",
+        );
+        for (number, label) in [
+            (&[0u16, 4][..], "source count first zero"),
+            (&[1, 0][..], "source count second zero"),
+            (&[0, 0][..], "source count both zero"),
+        ] {
+            add(&composite(None, Some(number), false), false, label);
+        }
+        add(
+            &composite(Some(3), Some(&[0, 4]), false),
+            false,
+            "composite source count zero",
+        );
+        add(
+            &main_entries(&[(0xA462, 7, vec![0, 0, 0, 1])]),
+            false,
+            "SourceExposureTimes in IFD0",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "PNG eXIf version/composite cases wrong: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn proof245_heif_icc_para_vcgt_private() {
+        // para function types 1..=4 state a TRC curve:
+        // the exponent g and the scale a are positive,
+        // the linear slope c of types 3/4 is positive,
+        // and the breakpoint d of types 3/4 lies in
+        // (0, 1]. The offsets b (types 1..=4), c of
+        // type 2, and e/f of type 4 keep either sign,
+        // and continuity at d is not stated. The same
+        // form binds an embedded mAB/mBA curve. vcgt
+        // (the Apple video-card gamma tag) states its
+        // own element form: gammaType 0 a formula
+        // (positive gamma, 0 <= min < max <= 1), 1 a
+        // table (1 or profile-many channels, nonzero
+        // entries of 1 or 2 bytes, consumed whole).
+        // Other private tags stay opaque beyond a
+        // printable element type, and resp stays
+        // unpinned: its rcs2 measurement signatures
+        // are not confirmable from constants or
+        // comments in this tree (proof244).
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        let build = |profile: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&p233_colr(b"prof", profile));
+            p_heic(&items, None, None, &[], &props, &[], Some(ok), b"hevc-data")
+        };
+        let mut cases: Vec<(bool, bool, &str)> = Vec::new();
+        let mut add = |profile: &[u8], want: bool, label: &'static str| {
+            cases.push((
+                cover_from("image/heic", &build(profile)).is_some(),
+                want,
+                label,
+            ));
+        };
+        let extra = |sig: &'static [u8; 4], element: Vec<u8>| {
+            let mut tags = p236_joined(&[p236_base(), p236_matrix()]);
+            tags.retain(|(s, _)| *s != sig);
+            tags.push((sig, element));
+            p236_profile(b"mntr", b"RGB ", &tags)
+        };
+        let para = |func: u16, params: &[i32]| {
+            let mut e = b"para".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&func.to_be_bytes());
+            e.extend_from_slice(&[0; 2]);
+            for v in params {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        // s15Fixed16 values: gamma 2.2 / 2.4, a 1 or
+        // the sRGB 0.9479, b 0 / 0.0521, c 0.0774,
+        // d 0.04045.
+        let (g22, g24, one) = (0x2_3333i32, 0x2_6666, 0x1_0000);
+        let srgb3 = [g24, 0xF2A7, 0x0D5C, 0x13D9, 0x0A5C];
+        for (element, label) in [
+            (para(1, &[g22, one, 0]), "pin: para type 1"),
+            (para(1, &[g22, one, -0x199A]), "pin: para type 1 negative b"),
+            (para(2, &[g22, one, 0, 0]), "pin: para type 2"),
+            (
+                para(2, &[g22, one, 0, -0x0CCC]),
+                "pin: para type 2 negative c",
+            ),
+            (para(3, &srgb3), "pin: para type 3 sRGB"),
+            (
+                para(4, &[g24, 0xF2A7, 0x0D5C, 0x13D9, 0x0A5C, -0x1000, 0x1000]),
+                "pin: para type 4 signed e f",
+            ),
+        ] {
+            add(&extra(b"rTRC", element), true, label);
+        }
+        for (element, label) in [
+            (para(1, &[0, one, 0]), "para type 1 gamma zero"),
+            (para(1, &[-g22, one, 0]), "para type 1 gamma negative"),
+            (para(1, &[g22, 0, 0]), "para type 1 scale zero"),
+            (para(1, &[g22, -one, 0]), "para type 1 scale negative"),
+            (para(2, &[0, one, 0, 0]), "para type 2 gamma zero"),
+            (para(2, &[g22, 0, 0, 0]), "para type 2 scale zero"),
+            (
+                para(3, &[0, 0xF2A7, 0x0D5C, 0x13D9, 0x0A5C]),
+                "para type 3 gamma zero",
+            ),
+            (
+                para(3, &[g24, 0, 0x0D5C, 0x13D9, 0x0A5C]),
+                "para type 3 scale zero",
+            ),
+            (
+                para(3, &[g24, 0xF2A7, 0x0D5C, 0, 0x0A5C]),
+                "para type 3 slope zero",
+            ),
+            (
+                para(3, &[g24, 0xF2A7, 0x0D5C, -0x13D9, 0x0A5C]),
+                "para type 3 slope negative",
+            ),
+            (
+                para(3, &[g24, 0xF2A7, 0x0D5C, 0x13D9, 0]),
+                "para type 3 breakpoint zero",
+            ),
+            (
+                para(3, &[g24, 0xF2A7, 0x0D5C, 0x13D9, -0x0A5C]),
+                "para type 3 breakpoint negative",
+            ),
+            (
+                para(3, &[g24, 0xF2A7, 0x0D5C, 0x13D9, 0x1_0001]),
+                "para type 3 breakpoint past one",
+            ),
+            (
+                para(4, &[0, 0xF2A7, 0x0D5C, 0x13D9, 0x0A5C, 0, 0]),
+                "para type 4 gamma zero",
+            ),
+            (
+                para(4, &[g24, -0xF2A7, 0x0D5C, 0x13D9, 0x0A5C, 0, 0]),
+                "para type 4 scale negative",
+            ),
+            (
+                para(4, &[g24, 0xF2A7, 0x0D5C, 0, 0x0A5C, 0, 0]),
+                "para type 4 slope zero",
+            ),
+            (
+                para(4, &[g24, 0xF2A7, 0x0D5C, 0x13D9, 0, 0, 0]),
+                "para type 4 breakpoint zero",
+            ),
+            (
+                para(4, &[g24, 0xF2A7, 0x0D5C, 0x13D9, 0x2_0000, 0, 0]),
+                "para type 4 breakpoint past one",
+            ),
+        ] {
+            add(&extra(b"rTRC", element), false, label);
+        }
+        // The same para form inside an mAB B curve.
+        let curves3 = |first: Vec<u8>| {
+            let mut e = first;
+            e.extend_from_slice(&p235_curves(2));
+            e
+        };
+        let mab_b = |curves: Vec<u8>| extra(b"A2B0", p235_lut(b"mAB ", 3, 3, &[(0, curves)]));
+        add(
+            &mab_b(curves3(para(3, &srgb3))),
+            true,
+            "pin: mAB para type 3 sRGB",
+        );
+        add(
+            &mab_b(curves3(para(3, &[0, 0xF2A7, 0x0D5C, 0x13D9, 0x0A5C]))),
+            false,
+            "mAB para type 3 gamma zero",
+        );
+        add(
+            &mab_b(curves3(para(1, &[g22, 0, 0]))),
+            false,
+            "mAB para type 1 scale zero",
+        );
+        // vcgt formula and table forms.
+        let vcgt_formula = |gamma: u32, min: u32, max: u32| {
+            let mut e = b"vcgt".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&0u32.to_be_bytes());
+            for v in [gamma, min, max] {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e
+        };
+        let vcgt_table = |channels: u16, entries: u16, size: u16, data: usize| {
+            let mut e = b"vcgt".to_vec();
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&1u32.to_be_bytes());
+            for v in [channels, entries, size] {
+                e.extend_from_slice(&v.to_be_bytes());
+            }
+            e.resize(18 + data, 0);
+            e
+        };
+        add(
+            &extra(b"vcgt", vcgt_formula(0x2_3333, 0, 0x1_0000)),
+            true,
+            "pin: vcgt formula gamma 2.2",
+        );
+        add(
+            &extra(b"vcgt", vcgt_table(3, 256, 2, 3 * 256 * 2)),
+            true,
+            "pin: vcgt table 3x256x2",
+        );
+        add(
+            &extra(b"vcgt", vcgt_table(1, 4, 1, 4)),
+            true,
+            "pin: vcgt table one channel",
+        );
+        let mut vcgt_text = b"text".to_vec();
+        vcgt_text.extend_from_slice(&[0; 4]);
+        vcgt_text.extend_from_slice(b"gamma\0\0\0");
+        let mut vcgt_type2 = vcgt_formula(0x2_3333, 0, 0x1_0000);
+        vcgt_type2[11] = 2;
+        let mut vcgt_truncated = vcgt_formula(0x2_3333, 0, 0x1_0000);
+        vcgt_truncated.truncate(20);
+        let mut vcgt_trailing = vcgt_formula(0x2_3333, 0, 0x1_0000);
+        vcgt_trailing.extend_from_slice(&[0; 4]);
+        for (element, label) in [
+            (vcgt_text, "vcgt text element"),
+            (vcgt_formula(0, 0, 0x1_0000), "vcgt formula gamma zero"),
+            (
+                vcgt_formula(0x2_3333, 0x8000, 0x8000),
+                "vcgt formula min equals max",
+            ),
+            (
+                vcgt_formula(0x2_3333, 0x1_0000, 0),
+                "vcgt formula min past max",
+            ),
+            (
+                vcgt_formula(0x2_3333, 0, 0x1_0001),
+                "vcgt formula max past one",
+            ),
+            (vcgt_truncated, "vcgt formula truncated"),
+            (vcgt_trailing, "vcgt formula trailing bytes"),
+            (vcgt_type2, "vcgt gammaType 2"),
+            (
+                vcgt_table(3, 256, 2, 3 * 256 * 2 - 2),
+                "vcgt table truncated",
+            ),
+            (
+                vcgt_table(3, 256, 2, 3 * 256 * 2 + 2),
+                "vcgt table trailing bytes",
+            ),
+            (vcgt_table(3, 4, 3, 36), "vcgt table entry size 3"),
+            (vcgt_table(3, 0, 2, 0), "vcgt table zero entries"),
+            (vcgt_table(0, 4, 2, 0), "vcgt table zero channels"),
+            (vcgt_table(2, 4, 2, 16), "vcgt table two channels in RGB"),
+            (vcgt_table(4, 4, 2, 32), "vcgt table four channels in RGB"),
+        ] {
+            add(&extra(b"vcgt", element), false, label);
+        }
+        // An unknown private tag stays opaque; a
+        // non-printable element type states nothing.
+        let mut private = b"zzzz".to_vec();
+        private.extend_from_slice(&[0; 4]);
+        private.extend_from_slice(&[1, 2, 3, 4]);
+        add(&extra(b"zzzz", private), true, "pin: private tag opaque");
+        let mut private_bad = vec![0u8; 12];
+        private_bad[8] = 1;
+        add(
+            &extra(b"zzzz", private_bad),
+            false,
+            "private tag non-printable element type",
+        );
+        let bad: Vec<&str> = cases
+            .iter()
+            .filter(|(got, want, _)| got != want)
+            .map(|(_, _, label)| *label)
+            .collect();
+        assert!(bad.is_empty(), "ICC para/vcgt cases wrong: {bad:?}");
     }
 }
