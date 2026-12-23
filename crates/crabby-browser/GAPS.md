@@ -499,7 +499,33 @@ what is real today; this file is the owed list.
   a backing model (bookmarks, downloads,
   notifications, webNavigation, webRequest,
   management, identity, scripting, tabs/windows inventory,
+  with incognito never persisted. Namespaces still without
+  a backing model (history, bookmarks, downloads,
+  notifications, contextMenus, webNavigation, webRequest,
+  management, identity, scripting,
   and the rest of the catalog) refuse by name after gating.
+  The `chrome.tabs`/`chrome.windows`/`chrome.tabGroups`
+  backing model landed (2026-12-23,
+  `src/extension_tabs.rs`): window/tab/group inventory
+  with pinned/active/highlighted invariants, incognito
+  separation (tabs cannot move across it, incognito is
+  hidden from extensions without incognito access and
+  never persisted), create/update/move/duplicate/reload/
+  discard/highlight/group/ungroup/query (url/title filters
+  need the `tabs` permission; sensitive Tab fields shape
+  only with `tabs` or granted host access), zoom +
+  zoom settings, per-tab back/forward stacks, windows
+  get/getCurrent/getLastFocused/getAll/create/update/
+  remove with focus/last-focused/bounds tracking, every
+  tabs/windows/tabGroups event planned per listener, shell
+  seeding/feed methods, print/save-as-PDF/reader-mode as
+  shell plans, and bounded persistence re-validated whole
+  on load. Still owed there: shell adoption of real
+  windows/tabs into the inventory (dispatch/model layer
+  only), `tabs.captureVisibleTab` pixels,
+  `tabs.detectLanguage`, MV2 `tabs.executeScript`/
+  `insertCSS`/`removeCSS` (superseded by scripting), and
+  executing extension code.
   Still owed there: a runtime that executes extension code
   and injects the JS facade into contexts (dispatch is a
   model; plans for reload/options/permission-prompt/update

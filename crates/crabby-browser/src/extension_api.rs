@@ -55,6 +55,13 @@
 //!   `history.onVisited` / `onVisitRemoved` deliveries gated
 //!   per listener extension; the host owns the store and
 //!   exposes it for the shell to adopt), and `i18n` predefined
+//!   [`crate::extension_menus`], `tabs.*`/`windows.*`/
+//!   `tabGroups.*` into [`crate::extension_tabs`] (the
+//!   window/tab inventory; sensitive Tab fields are shaped
+//!   only with the `tabs` permission or granted host access,
+//!   incognito inventory is hidden from extensions without
+//!   incognito access, and print/save-as-PDF/reader-mode
+//!   return shell plans), and `i18n` predefined
 //!   messages plus UI language.
 //! - Event listeners are registered per context and gated by
 //!   the same catalog; deliveries are planned values the
@@ -91,6 +98,11 @@ use crate::extension_registry::ExtensionRegistry;
 use crate::extension_storage::{
     ExtensionStorage, GetKeys, SessionAccessLevel, StorageArea, StorageChange, StorageContext,
     StoragePermissions, StorageValue,
+};
+use crate::extension_tabs::{
+    CreateTabProps, CreateWindowProps, ExtTab, ExtTabGroup, ExtWindow, ExtensionTabs, GroupColor,
+    GroupQuery, TabChangeInfo, TabQuery, TabStatus, TabWindowEvent, UpdateTabProps,
+    UpdateWindowProps, WindowState, WindowType, ZoomSettings, TAB_GROUP_ID_NONE, WINDOW_ID_NONE,
 };
 use crate::url::parse_absolute;
 
@@ -640,17 +652,39 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
     api("i18n", "getUILanguage", None, Both, CTX_EXTENSION, true),
     api("i18n", "getAcceptLanguages", None, Both, CTX_TRUSTED, true),
     api("i18n", "detectLanguage", None, Both, CTX_TRUSTED, false),
-    // tabs: messaging into content scripts is real; the tab
-    // inventory itself has no backing model yet.
+    // tabs/windows/tabGroups (backing model in
+    // extension_tabs). Chrome needs no permission to call
+    // most of these; the "tabs" permission (or granted host
+    // access) gates the sensitive Tab fields url/title/
+    // favIconUrl/pendingUrl in shaping and url/title query
+    // filters. captureVisibleTab (pixels), detectLanguage
+    // (language model), and the MV2 injection trio stay
+    // honest refusals.
     api("tabs", "sendMessage", None, Both, CTX_MAIN, true),
     api("tabs", "connect", None, Both, CTX_MAIN, true),
     api("tabs", "getCurrent", None, Both, CTX_EXTENSION, true),
-    api("tabs", "query", Some("tabs"), Both, CTX_MAIN, false),
-    api("tabs", "get", Some("tabs"), Both, CTX_MAIN, false),
-    api("tabs", "create", None, Both, CTX_MAIN, false),
-    api("tabs", "update", Some("tabs"), Both, CTX_MAIN, false),
-    api("tabs", "remove", None, Both, CTX_MAIN, false),
-    api("tabs", "reload", None, Both, CTX_MAIN, false),
+    api("tabs", "query", None, Both, CTX_MAIN, true),
+    api("tabs", "get", None, Both, CTX_MAIN, true),
+    api("tabs", "getAllInWindow", None, Both, CTX_MAIN, true),
+    api("tabs", "create", None, Both, CTX_MAIN, true),
+    api("tabs", "duplicate", None, Both, CTX_MAIN, true),
+    api("tabs", "update", None, Both, CTX_MAIN, true),
+    api("tabs", "move", None, Both, CTX_MAIN, true),
+    api("tabs", "highlight", None, Both, CTX_MAIN, true),
+    api("tabs", "remove", None, Both, CTX_MAIN, true),
+    api("tabs", "reload", None, Both, CTX_MAIN, true),
+    api("tabs", "discard", None, Both, CTX_MAIN, true),
+    api("tabs", "group", None, Both, CTX_MAIN, true),
+    api("tabs", "ungroup", None, Both, CTX_MAIN, true),
+    api("tabs", "goBack", None, Both, CTX_MAIN, true),
+    api("tabs", "goForward", None, Both, CTX_MAIN, true),
+    api("tabs", "getZoom", None, Both, CTX_MAIN, true),
+    api("tabs", "setZoom", None, Both, CTX_MAIN, true),
+    api("tabs", "getZoomSettings", None, Both, CTX_MAIN, true),
+    api("tabs", "setZoomSettings", None, Both, CTX_MAIN, true),
+    api("tabs", "print", None, Both, CTX_MAIN, true),
+    api("tabs", "saveAsPDF", None, Both, CTX_MAIN, true),
+    api("tabs", "toggleReaderMode", None, Both, CTX_MAIN, true),
     api(
         "tabs",
         "captureVisibleTab",
@@ -659,10 +693,81 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         false,
     ),
-    evt("tabs", "onCreated", Some("tabs"), Both, CTX_MAIN, false),
-    evt("tabs", "onUpdated", Some("tabs"), Both, CTX_MAIN, false),
-    evt("tabs", "onRemoved", Some("tabs"), Both, CTX_MAIN, false),
-    evt("tabs", "onActivated", None, Both, CTX_MAIN, false),
+    api("tabs", "detectLanguage", None, Both, CTX_MAIN, false),
+    api("tabs", "executeScript", None, Mv2Only, CTX_MAIN, false),
+    api("tabs", "insertCSS", None, Mv2Only, CTX_MAIN, false),
+    api("tabs", "removeCSS", None, Mv2Only, CTX_MAIN, false),
+    evt("tabs", "onCreated", None, Both, CTX_MAIN, true),
+    evt("tabs", "onUpdated", None, Both, CTX_MAIN, true),
+    evt("tabs", "onMoved", None, Both, CTX_MAIN, true),
+    evt("tabs", "onActivated", None, Both, CTX_MAIN, true),
+    evt("tabs", "onHighlighted", None, Both, CTX_MAIN, true),
+    evt("tabs", "onDetached", None, Both, CTX_MAIN, true),
+    evt("tabs", "onAttached", None, Both, CTX_MAIN, true),
+    evt("tabs", "onRemoved", None, Both, CTX_MAIN, true),
+    evt("tabs", "onReplaced", None, Both, CTX_MAIN, true),
+    evt("tabs", "onZoomChange", None, Both, CTX_MAIN, true),
+    api("windows", "get", None, Both, CTX_MAIN, true),
+    api("windows", "getCurrent", None, Both, CTX_MAIN, true),
+    api("windows", "getLastFocused", None, Both, CTX_MAIN, true),
+    api("windows", "getAll", None, Both, CTX_MAIN, true),
+    api("windows", "create", None, Both, CTX_MAIN, true),
+    api("windows", "update", None, Both, CTX_MAIN, true),
+    api("windows", "remove", None, Both, CTX_MAIN, true),
+    evt("windows", "onCreated", None, Both, CTX_MAIN, true),
+    evt("windows", "onRemoved", None, Both, CTX_MAIN, true),
+    evt("windows", "onFocusChanged", None, Both, CTX_MAIN, true),
+    evt("windows", "onBoundsChanged", None, Both, CTX_MAIN, true),
+    api("tabGroups", "get", Some("tabGroups"), Both, CTX_MAIN, true),
+    api(
+        "tabGroups",
+        "query",
+        Some("tabGroups"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "tabGroups",
+        "update",
+        Some("tabGroups"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api("tabGroups", "move", Some("tabGroups"), Both, CTX_MAIN, true),
+    evt(
+        "tabGroups",
+        "onCreated",
+        Some("tabGroups"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "tabGroups",
+        "onUpdated",
+        Some("tabGroups"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "tabGroups",
+        "onRemoved",
+        Some("tabGroups"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "tabGroups",
+        "onMoved",
+        Some("tabGroups"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
     // scripting: the injection planner is a separate bundle;
     // dispatch refuses honestly until it lands and is wired.
     api(
@@ -1073,14 +1178,6 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         false,
     ),
-    api(
-        "tabGroups",
-        "query",
-        Some("tabGroups"),
-        Both,
-        CTX_MAIN,
-        false,
-    ),
     api("topSites", "get", Some("topSites"), Both, CTX_MAIN, false),
     api(
         "browsingData",
@@ -1200,8 +1297,6 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_BACKGROUND,
         false,
     ),
-    api("windows", "getAll", None, Both, CTX_MAIN, false),
-    api("windows", "create", None, Both, CTX_MAIN, false),
     api(
         "extension",
         "isAllowedIncognitoAccess",
@@ -1357,6 +1452,13 @@ pub enum ApiPlan {
     /// A port was opened; deliveries ride
     /// [`ExtensionApiHost::post_port_message`].
     PortOpened { port_id: u64, name: String },
+    /// `tabs.print`: the shell prints this tab.
+    PrintTab { tab_id: i64 },
+    /// `tabs.saveAsPDF`: the shell saves this tab as PDF.
+    SaveTabAsPdf { tab_id: i64 },
+    /// `tabs.toggleReaderMode`: the shell toggles reader
+    /// mode on this tab.
+    ToggleReaderMode { tab_id: i64 },
 }
 
 /// The result of one dispatch. Exactly one of `value` /
@@ -1480,6 +1582,7 @@ pub struct ExtensionApiHost {
     last_error: BTreeMap<String, String>,
     cookies: ExtensionCookies,
     history: ExtensionHistory,
+    tabs: ExtensionTabs,
     next_port_id: u64,
     next_message_id: u64,
     next_request_id: u64,
@@ -1511,6 +1614,7 @@ impl ExtensionApiHost {
             last_error: BTreeMap::new(),
             cookies: ExtensionCookies::new(),
             history: ExtensionHistory::new(),
+            tabs: ExtensionTabs::new(),
             next_port_id: 1,
             next_message_id: 1,
             next_request_id: 1,
@@ -1613,6 +1717,16 @@ impl ExtensionApiHost {
     /// content-script listeners, close ports into it.
     pub fn clear_tab(&mut self, tab_id: i64) -> Vec<ApiEventDelivery> {
         self.cookies.unregister_tab(tab_id);
+        // Keep the tabs/windows inventory in sync when the
+        // shell closes a tab outside dispatch.
+        let inventory_events = if self.tabs.get_tab(tab_id).is_some() {
+            self.tabs
+                .remove_tabs(&[tab_id])
+                .map(|mutation| mutation.events)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         for state in self.action.values_mut() {
             state.tabs.remove(&tab_id);
         }
@@ -1639,6 +1753,11 @@ impl ExtensionApiHost {
             }
         }
         self.ports.retain(|_, p| p.open);
+        // Registry-free delivery planning: listeners were
+        // gated at registration; sensitive-field shaping for
+        // shell-closed tabs uses the conservative no-tabs-
+        // permission shape (see tab_window_deliveries).
+        deliveries.extend(self.tab_window_deliveries_no_registry(&inventory_events));
         deliveries
     }
 
@@ -1647,6 +1766,7 @@ impl ExtensionApiHost {
     /// action state survive.
     pub fn browser_restart(&mut self) {
         self.cookies.browser_restart();
+        self.tabs.browser_restart();
         self.listeners.clear();
         self.ports.clear();
         self.pending_messages.clear();
@@ -1978,8 +2098,11 @@ impl ExtensionApiHost {
             self.dispatch_bookmarks(call, now_ms)
         } else if path.starts_with("i18n.") {
             self.dispatch_i18n(ext, call)
-        } else if path.starts_with("tabs.") {
-            self.dispatch_tabs(registry, caller, ext, call)
+        } else if path.starts_with("tabs.")
+            || path.starts_with("windows.")
+            || path.starts_with("tabGroups.")
+        {
+            self.dispatch_tabs(registry, caller, ext, call, now_ms)
         } else if path.starts_with("cookies.") {
             self.dispatch_cookies(registry, ext, call, now_ms)
         } else if path.starts_with("history.") {
@@ -3662,35 +3785,473 @@ impl ExtensionApiHost {
         Ok(outcome)
     }
 
+    /// The tabs/windows inventory this host owns. The shell
+    /// seeds/adopts real windows through it
+    /// ([`ExtensionTabs::seed`]) and feeds navigation back
+    /// through its shell-feed methods, planning deliveries
+    /// with [`ExtensionApiHost::tab_window_events`].
+    pub fn tabs(&self) -> &ExtensionTabs {
+        &self.tabs
+    }
+    pub fn tabs_mut(&mut self) -> &mut ExtensionTabs {
+        &mut self.tabs
+    }
+
+    /// Plan deliveries for inventory events the shell caused
+    /// outside dispatch (real navigation, focus, bounds):
+    /// gated per listener extension on incognito access and
+    /// sensitive-field visibility, exactly as dispatch does.
+    pub fn tab_window_events(
+        &self,
+        registry: &ExtensionRegistry,
+        events: &[TabWindowEvent],
+    ) -> Vec<ApiEventDelivery> {
+        let snapshot = IncognitoSnapshot::capture(&self.tabs);
+        self.tab_window_deliveries(Some(registry), events, &snapshot)
+    }
+
+    fn tab_window_deliveries_no_registry(
+        &self,
+        events: &[TabWindowEvent],
+    ) -> Vec<ApiEventDelivery> {
+        // The tab is already gone from the inventory, so
+        // incognito-ness of bare-ID removals is unknown here;
+        // payloads carry no sensitive fields and listeners
+        // were gated at registration. Shells that need exact
+        // incognito gating use tab_window_events with the
+        // registry before removal.
+        let snapshot = IncognitoSnapshot::capture(&self.tabs);
+        self.tab_window_deliveries(None, events, &snapshot)
+    }
+
+    fn tab_window_deliveries(
+        &self,
+        registry: Option<&ExtensionRegistry>,
+        events: &[TabWindowEvent],
+        snapshot: &IncognitoSnapshot,
+    ) -> Vec<ApiEventDelivery> {
+        let mut deliveries = Vec::new();
+        for event in events {
+            let incognito = snapshot.event_incognito(&self.tabs, event);
+            for listener in self.listeners.iter().filter(|l| l.event == event.label()) {
+                let (incognito_allowed, tabs_permission) = match registry {
+                    Some(registry) => {
+                        let Some(ext) = registry.get(&listener.extension_id) else {
+                            continue;
+                        };
+                        if !ext.enabled {
+                            continue;
+                        }
+                        (
+                            ext.manifest.incognito.as_deref() != Some("not_allowed"),
+                            ext.has_permission("tabs"),
+                        )
+                    }
+                    None => (true, false),
+                };
+                if incognito && !incognito_allowed {
+                    continue;
+                }
+                // tabGroups events additionally need the
+                // tabGroups permission (also gated at
+                // registration; re-checked for shell events).
+                if event.label().starts_with("tabGroups.") {
+                    if let Some(registry) = registry {
+                        let allowed = registry
+                            .get(&listener.extension_id)
+                            .is_some_and(|ext| ext.has_permission("tabGroups"));
+                        if !allowed {
+                            continue;
+                        }
+                    }
+                }
+                let sensitive = |tab: &ExtTab| -> bool {
+                    tabs_permission
+                        || registry.is_some_and(|registry| {
+                            registry.get(&listener.extension_id).is_some_and(|ext| {
+                                parse_absolute(&tab.url)
+                                    .is_some_and(|parsed| ext.has_granted_host_access(&parsed))
+                            })
+                        })
+                };
+                deliveries.push(ApiEventDelivery {
+                    extension_id: listener.extension_id.clone(),
+                    context: listener.kind,
+                    tab_id: listener.tab_id,
+                    event: event.label().to_string(),
+                    payload: tab_window_event_payload(event, &sensitive),
+                });
+            }
+        }
+        deliveries
+    }
+
     fn dispatch_tabs(
         &mut self,
         registry: &mut ExtensionRegistry,
         caller: &ApiCaller,
         ext: &(String, u8, BTreeSet<String>),
         call: &ApiCall,
+        now_ms: u64,
     ) -> Result<ApiOutcome, String> {
-        let method = call.path.strip_prefix("tabs.").unwrap_or_default();
+        let snapshot = IncognitoSnapshot::capture(&self.tabs);
+        let incognito_allowed = registry.get(&ext.0).is_some_and(|installed| {
+            installed.manifest.incognito.as_deref() != Some("not_allowed")
+        });
+        let tabs_permission = ext.2.contains("tabs");
+        let sensitive = |host: &ExtensionApiHost, tab: &ExtTab| -> bool {
+            let _ = host;
+            tabs_permission
+                || registry.get(&ext.0).is_some_and(|installed| {
+                    parse_absolute(&tab.url)
+                        .is_some_and(|parsed| installed.has_granted_host_access(&parsed))
+                })
+        };
+        let current_window_id = caller
+            .tab_id
+            .and_then(|tab_id| self.tabs.get_tab(tab_id).map(|tab| tab.window_id))
+            .or_else(|| self.tabs.focused_window_id())
+            .or_else(|| self.tabs.last_focused_window_id());
+        let args = &call.args;
+        let mut outcome = ApiOutcome::ok(None);
+
+        // Visibility helpers as plain checks (incognito
+        // inventory is indistinguishable from absent for an
+        // extension without incognito access).
+        macro_rules! visible_tab {
+            ($tab_id:expr) => {{
+                let tab_id = $tab_id;
+                match self.tabs.get_tab(tab_id) {
+                    Some(tab) if incognito_allowed || !tab.incognito => tab.clone(),
+                    _ => return Err(format!("No tab with id: {tab_id}.")),
+                }
+            }};
+        }
+        macro_rules! visible_window {
+            ($window_id:expr) => {{
+                let window_id = $window_id;
+                match self.tabs.get_window(window_id) {
+                    Some(window) if incognito_allowed || !window.incognito => window.clone(),
+                    _ => return Err(format!("No window with id: {window_id}.")),
+                }
+            }};
+        }
+        macro_rules! finish {
+            ($mutation:expr) => {{
+                let mutation = $mutation;
+                outcome.events =
+                    self.tab_window_deliveries(Some(registry), &mutation.events, &snapshot);
+                mutation.value
+            }};
+        }
+
+        let (namespace, method) = call
+            .path
+            .rsplit_once('.')
+            .ok_or_else(|| format!("no such API: {}", call.path))?;
+
+        if namespace == "windows" {
+            match method {
+                "get" | "getCurrent" | "getLastFocused" | "getAll" => {
+                    let (window_id, info) = match method {
+                        "get" => {
+                            arg_count(args, 1, 2, &call.path)?;
+                            (Some(int_value(&args[0], "windowId")?), args.get(1))
+                        }
+                        "getAll" => {
+                            arg_count(args, 0, 1, &call.path)?;
+                            (None, args.first())
+                        }
+                        _ => {
+                            arg_count(args, 0, 1, &call.path)?;
+                            (None, args.first())
+                        }
+                    };
+                    let (populate, window_types) = parse_get_info(info)?;
+                    let shape = |host: &ExtensionApiHost, window: &ExtWindow| {
+                        let tabs = populate.then(|| {
+                            host.tabs
+                                .tabs_in_window(window.id)
+                                .iter()
+                                .map(|tab| tab_value(tab, sensitive(host, tab)))
+                                .collect()
+                        });
+                        window_value(window, tabs)
+                    };
+                    outcome.value = Some(match method {
+                        "getAll" => arr(self
+                            .tabs
+                            .windows()
+                            .iter()
+                            .filter(|w| incognito_allowed || !w.incognito)
+                            .filter(|w| {
+                                window_types.is_empty() || window_types.contains(&w.window_type)
+                            })
+                            .map(|w| shape(self, w))
+                            .collect()),
+                        "get" => {
+                            let window = visible_window!(window_id.expect("get"));
+                            shape(self, &window)
+                        }
+                        "getCurrent" => {
+                            let id = current_window_id
+                                .ok_or_else(|| "No current window.".to_string())?;
+                            let window = visible_window!(id);
+                            shape(self, &window)
+                        }
+                        _ => {
+                            let id = self
+                                .tabs
+                                .last_focused_window_id()
+                                .ok_or_else(|| "No last focused window.".to_string())?;
+                            let window = visible_window!(id);
+                            shape(self, &window)
+                        }
+                    });
+                }
+                "create" => {
+                    arg_count(args, 0, 1, &call.path)?;
+                    let empty = BTreeMap::new();
+                    let map = match args.first() {
+                        None => &empty,
+                        Some(value) => as_obj(value, "create data")?,
+                    };
+                    check_keys(
+                        map,
+                        &[
+                            "url",
+                            "tabId",
+                            "incognito",
+                            "type",
+                            "focused",
+                            "top",
+                            "left",
+                            "width",
+                            "height",
+                            "state",
+                            "setSelfAsOpener",
+                        ],
+                        "create data",
+                    )?;
+                    let urls = match map.get("url") {
+                        None => Vec::new(),
+                        Some(StorageValue::Str(url)) => vec![url.clone()],
+                        Some(value) => as_str_list(value, "url")?,
+                    };
+                    let props = CreateWindowProps {
+                        urls,
+                        tab_id: opt_int(map, "tabId")?,
+                        incognito: opt_bool(map, "incognito")?.unwrap_or(false),
+                        window_type: match opt_str(map, "type")? {
+                            None => None,
+                            Some(label) => Some(
+                                WindowType::parse(label)
+                                    .ok_or_else(|| format!("unknown window type \"{label}\""))?,
+                            ),
+                        },
+                        focused: opt_bool(map, "focused")?,
+                        top: opt_int(map, "top")?,
+                        left: opt_int(map, "left")?,
+                        width: opt_int(map, "width")?,
+                        height: opt_int(map, "height")?,
+                        state: match opt_str(map, "state")? {
+                            None => None,
+                            Some(label) => Some(
+                                WindowState::parse(label)
+                                    .ok_or_else(|| format!("unknown window state \"{label}\""))?,
+                            ),
+                        },
+                        set_self_as_opener: opt_bool(map, "setSelfAsOpener")?.unwrap_or(false),
+                    };
+                    if props.incognito && !incognito_allowed {
+                        return Err(
+                            "windows.create incognito requires incognito access, which this extension does not have"
+                                .into(),
+                        );
+                    }
+                    if let Some(tab_id) = props.tab_id {
+                        visible_tab!(tab_id);
+                    }
+                    let window = finish!(self.tabs.create_window(&props, now_ms)?);
+                    let tabs = self
+                        .tabs
+                        .tabs_in_window(window.id)
+                        .iter()
+                        .map(|tab| tab_value(tab, sensitive(self, tab)))
+                        .collect();
+                    outcome.value = Some(window_value(&window, Some(tabs)));
+                }
+                "update" => {
+                    arg_count(args, 2, 2, &call.path)?;
+                    let window_id = int_value(&args[0], "windowId")?;
+                    visible_window!(window_id);
+                    let map = as_obj(&args[1], "update info")?;
+                    check_keys(
+                        map,
+                        &[
+                            "focused",
+                            "drawAttention",
+                            "state",
+                            "top",
+                            "left",
+                            "width",
+                            "height",
+                        ],
+                        "update info",
+                    )?;
+                    let props = UpdateWindowProps {
+                        focused: opt_bool(map, "focused")?,
+                        draw_attention: opt_bool(map, "drawAttention")?,
+                        state: match opt_str(map, "state")? {
+                            None => None,
+                            Some(label) => Some(
+                                WindowState::parse(label)
+                                    .ok_or_else(|| format!("unknown window state \"{label}\""))?,
+                            ),
+                        },
+                        top: opt_int(map, "top")?,
+                        left: opt_int(map, "left")?,
+                        width: opt_int(map, "width")?,
+                        height: opt_int(map, "height")?,
+                    };
+                    let window = finish!(self.tabs.update_window(window_id, &props)?);
+                    outcome.value = Some(window_value(&window, None));
+                }
+                "remove" => {
+                    arg_count(args, 1, 1, &call.path)?;
+                    let window_id = int_value(&args[0], "windowId")?;
+                    visible_window!(window_id);
+                    finish!(self.tabs.remove_window(window_id)?);
+                }
+                _ => return Err(format!("no such API: {}", call.path)),
+            }
+            return Ok(outcome);
+        }
+
+        if namespace == "tabGroups" {
+            macro_rules! visible_group {
+                ($group_id:expr) => {{
+                    let group_id = $group_id;
+                    match self.tabs.get_group(group_id) {
+                        Some(group)
+                            if incognito_allowed
+                                || !self
+                                    .tabs
+                                    .get_window(group.window_id)
+                                    .is_some_and(|w| w.incognito) =>
+                        {
+                            group.clone()
+                        }
+                        _ => return Err(format!("No group with id: {group_id}.")),
+                    }
+                }};
+            }
+            match method {
+                "get" => {
+                    arg_count(args, 1, 1, &call.path)?;
+                    let group = visible_group!(int_value(&args[0], "groupId")?);
+                    outcome.value = Some(group_value(&group));
+                }
+                "query" => {
+                    arg_count(args, 0, 1, &call.path)?;
+                    let empty = BTreeMap::new();
+                    let map = match args.first() {
+                        None => &empty,
+                        Some(value) => as_obj(value, "query info")?,
+                    };
+                    check_keys(
+                        map,
+                        &["windowId", "title", "color", "collapsed"],
+                        "query info",
+                    )?;
+                    let query = GroupQuery {
+                        window_id: opt_int(map, "windowId")?,
+                        title: opt_str(map, "title")?.map(str::to_string),
+                        color: match opt_str(map, "color")? {
+                            None => None,
+                            Some(label) => Some(
+                                GroupColor::parse(label)
+                                    .ok_or_else(|| format!("unknown group color \"{label}\""))?,
+                            ),
+                        },
+                        collapsed: opt_bool(map, "collapsed")?,
+                    };
+                    outcome.value = Some(arr(self
+                        .tabs
+                        .query_groups(&query)
+                        .iter()
+                        .filter(|group| {
+                            incognito_allowed
+                                || !self
+                                    .tabs
+                                    .get_window(group.window_id)
+                                    .is_some_and(|w| w.incognito)
+                        })
+                        .map(group_value)
+                        .collect()));
+                }
+                "update" => {
+                    arg_count(args, 2, 2, &call.path)?;
+                    let group_id = int_value(&args[0], "groupId")?;
+                    visible_group!(group_id);
+                    let map = as_obj(&args[1], "update properties")?;
+                    check_keys(map, &["title", "color", "collapsed"], "update properties")?;
+                    let color = match opt_str(map, "color")? {
+                        None => None,
+                        Some(label) => Some(
+                            GroupColor::parse(label)
+                                .ok_or_else(|| format!("unknown group color \"{label}\""))?,
+                        ),
+                    };
+                    let group = finish!(self.tabs.update_group(
+                        group_id,
+                        opt_str(map, "title")?,
+                        color,
+                        opt_bool(map, "collapsed")?,
+                    )?);
+                    outcome.value = Some(group_value(&group));
+                }
+                "move" => {
+                    arg_count(args, 2, 2, &call.path)?;
+                    let group_id = int_value(&args[0], "groupId")?;
+                    visible_group!(group_id);
+                    let map = as_obj(&args[1], "move properties")?;
+                    check_keys(map, &["windowId", "index"], "move properties")?;
+                    let window_id = opt_int(map, "windowId")?;
+                    if let Some(id) = window_id {
+                        visible_window!(id);
+                    }
+                    let index = opt_int(map, "index")?
+                        .ok_or_else(|| "move properties index is required".to_string())?;
+                    let group = finish!(self.tabs.move_group(group_id, window_id, index)?);
+                    outcome.value = Some(group_value(&group));
+                }
+                _ => return Err(format!("no such API: {}", call.path)),
+            }
+            return Ok(outcome);
+        }
+
+        // tabs.*
         match method {
             "getCurrent" => {
-                arg_count(&call.args, 0, 0, &call.path)?;
-                let mut outcome = ApiOutcome::ok(None);
+                arg_count(args, 0, 0, &call.path)?;
                 outcome.value = Some(match caller.tab_id {
-                    Some(tab_id) => {
-                        let mut tab = BTreeMap::new();
-                        tab.insert("id".into(), StorageValue::Num(tab_id as f64));
-                        StorageValue::Obj(tab)
-                    }
+                    Some(tab_id) => match self.tabs.get_tab(tab_id) {
+                        Some(tab) if incognito_allowed || !tab.incognito => {
+                            tab_value(tab, sensitive(self, tab))
+                        }
+                        _ => obj(vec![("id", StorageValue::Num(tab_id as f64))]),
+                    },
                     None => StorageValue::Null,
                 });
-                Ok(outcome)
             }
             "sendMessage" => {
-                arg_count(&call.args, 2, 3, &call.path)?;
-                let tab_id = as_num(&call.args[0], "tabId")? as i64;
-                let message = call.args[1].clone();
+                arg_count(args, 2, 3, &call.path)?;
+                let tab_id = as_num(&args[0], "tabId")? as i64;
+                let message = args[1].clone();
                 check_message_size(&message)?;
                 let mut frame_id = None;
-                if let Some(options) = call.args.get(2) {
+                if let Some(options) = args.get(2) {
                     let map = as_obj(options, "sendMessage options")?;
                     check_keys(map, &["frameId", "documentId"], "sendMessage options")?;
                     if let Some(value) = map.get("frameId") {
@@ -3743,22 +4304,882 @@ impl ExtensionApiHost {
                         receiver_id: ext.0.clone(),
                     },
                 );
-                let mut outcome = ApiOutcome::ok(None);
                 outcome.events = events;
                 outcome.plan = Some(ApiPlan::MessageDelivered {
                     message_id,
                     recipients: count,
                 });
-                Ok(outcome)
             }
             "connect" => {
-                arg_count(&call.args, 1, 2, &call.path)?;
-                let tab_id = as_num(&call.args[0], "tabId")? as i64;
-                let rest: Vec<StorageValue> = call.args[1..].to_vec();
-                self.connect(registry, caller, Some(ext), &rest, Some(tab_id))
+                arg_count(args, 1, 2, &call.path)?;
+                let tab_id = as_num(&args[0], "tabId")? as i64;
+                let rest: Vec<StorageValue> = args[1..].to_vec();
+                return self.connect(registry, caller, Some(ext), &rest, Some(tab_id));
             }
-            _ => Err(format!("no such API: {}", call.path)),
+            "get" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let tab = visible_tab!(int_value(&args[0], "tabId")?);
+                outcome.value = Some(tab_value(&tab, sensitive(self, &tab)));
+            }
+            "getAllInWindow" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let window_id = match args.first() {
+                    None | Some(StorageValue::Null) => {
+                        current_window_id.ok_or_else(|| "No current window.".to_string())?
+                    }
+                    Some(value) => {
+                        let id = int_value(value, "windowId")?;
+                        self.tabs
+                            .resolve_window_id(id, current_window_id)
+                            .ok_or_else(|| format!("No window with id: {id}."))?
+                    }
+                };
+                visible_window!(window_id);
+                outcome.value = Some(arr(self
+                    .tabs
+                    .tabs_in_window(window_id)
+                    .iter()
+                    .map(|tab| tab_value(tab, sensitive(self, tab)))
+                    .collect()));
+            }
+            "query" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let empty = BTreeMap::new();
+                let map = match args.first() {
+                    None => &empty,
+                    Some(value) => as_obj(value, "query info")?,
+                };
+                check_keys(
+                    map,
+                    &[
+                        "active",
+                        "pinned",
+                        "highlighted",
+                        "discarded",
+                        "autoDiscardable",
+                        "muted",
+                        "audible",
+                        "status",
+                        "title",
+                        "url",
+                        "windowId",
+                        "windowType",
+                        "index",
+                        "groupId",
+                        "currentWindow",
+                        "lastFocusedWindow",
+                    ],
+                    "query info",
+                )?;
+                let urls = match map.get("url") {
+                    None => Vec::new(),
+                    Some(StorageValue::Str(url)) => vec![url.clone()],
+                    Some(value) => as_str_list(value, "url")?,
+                };
+                if (!urls.is_empty() || map.contains_key("title")) && !tabs_permission {
+                    return Err(
+                        "tabs.query url/title filters require the \"tabs\" permission".into(),
+                    );
+                }
+                let query = TabQuery {
+                    active: opt_bool(map, "active")?,
+                    pinned: opt_bool(map, "pinned")?,
+                    highlighted: opt_bool(map, "highlighted")?,
+                    discarded: opt_bool(map, "discarded")?,
+                    auto_discardable: opt_bool(map, "autoDiscardable")?,
+                    muted: opt_bool(map, "muted")?,
+                    audible: opt_bool(map, "audible")?,
+                    status: match opt_str(map, "status")? {
+                        None => None,
+                        Some(label) => Some(
+                            TabStatus::parse(label)
+                                .ok_or_else(|| format!("unknown tab status \"{label}\""))?,
+                        ),
+                    },
+                    title: opt_str(map, "title")?.map(str::to_string),
+                    urls,
+                    window_id: opt_int(map, "windowId")?,
+                    window_type: match opt_str(map, "windowType")? {
+                        None => None,
+                        Some(label) => Some(
+                            WindowType::parse(label)
+                                .ok_or_else(|| format!("unknown window type \"{label}\""))?,
+                        ),
+                    },
+                    index: opt_int(map, "index")?,
+                    group_id: opt_int(map, "groupId")?,
+                    current_window: opt_bool(map, "currentWindow")?.unwrap_or(false),
+                    last_focused_window: opt_bool(map, "lastFocusedWindow")?.unwrap_or(false),
+                };
+                outcome.value = Some(arr(self
+                    .tabs
+                    .query_tabs(&query, current_window_id)
+                    .iter()
+                    .filter(|tab| incognito_allowed || !tab.incognito)
+                    .map(|tab| tab_value(tab, sensitive(self, tab)))
+                    .collect()));
+            }
+            "create" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let empty = BTreeMap::new();
+                let map = match args.first() {
+                    None => &empty,
+                    Some(value) => as_obj(value, "create properties")?,
+                };
+                check_keys(
+                    map,
+                    &[
+                        "windowId",
+                        "index",
+                        "url",
+                        "active",
+                        "pinned",
+                        "openerTabId",
+                    ],
+                    "create properties",
+                )?;
+                let props = CreateTabProps {
+                    window_id: opt_int(map, "windowId")?,
+                    index: opt_int(map, "index")?,
+                    url: opt_str(map, "url")?.map(str::to_string),
+                    active: opt_bool(map, "active")?,
+                    pinned: opt_bool(map, "pinned")?.unwrap_or(false),
+                    opener_tab_id: opt_int(map, "openerTabId")?,
+                };
+                if let Some(window_id) = props.window_id {
+                    visible_window!(window_id);
+                }
+                if let Some(opener) = props.opener_tab_id {
+                    visible_tab!(opener);
+                }
+                let tab = finish!(self.tabs.create_tab(&props, now_ms)?);
+                outcome.value = Some(tab_value(&tab, sensitive(self, &tab)));
+            }
+            "duplicate" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let tab_id = match args.first() {
+                    None | Some(StorageValue::Null) => self
+                        .tabs
+                        .query_tabs(
+                            &TabQuery {
+                                active: Some(true),
+                                current_window: true,
+                                ..TabQuery::default()
+                            },
+                            current_window_id,
+                        )
+                        .first()
+                        .map(|tab| tab.id)
+                        .ok_or_else(|| "No active tab to duplicate.".to_string())?,
+                    Some(value) => int_value(value, "tabId")?,
+                };
+                visible_tab!(tab_id);
+                let tab = finish!(self.tabs.duplicate_tab(tab_id, now_ms)?);
+                outcome.value = Some(tab_value(&tab, sensitive(self, &tab)));
+            }
+            "update" => {
+                arg_count(args, 1, 2, &call.path)?;
+                let (tab_id, map) = match args.len() {
+                    1 => {
+                        let tab_id = caller
+                            .tab_id
+                            .filter(|id| self.tabs.get_tab(*id).is_some())
+                            .or_else(|| {
+                                self.tabs
+                                    .query_tabs(
+                                        &TabQuery {
+                                            active: Some(true),
+                                            current_window: true,
+                                            ..TabQuery::default()
+                                        },
+                                        current_window_id,
+                                    )
+                                    .first()
+                                    .map(|tab| tab.id)
+                            })
+                            .ok_or_else(|| "No tab to update.".to_string())?;
+                        (tab_id, as_obj(&args[0], "update properties")?)
+                    }
+                    _ => (
+                        int_value(&args[0], "tabId")?,
+                        as_obj(&args[1], "update properties")?,
+                    ),
+                };
+                visible_tab!(tab_id);
+                check_keys(
+                    map,
+                    &[
+                        "url",
+                        "active",
+                        "highlighted",
+                        "pinned",
+                        "muted",
+                        "openerTabId",
+                        "autoDiscardable",
+                    ],
+                    "update properties",
+                )?;
+                let props = UpdateTabProps {
+                    url: opt_str(map, "url")?.map(str::to_string),
+                    active: opt_bool(map, "active")?,
+                    highlighted: opt_bool(map, "highlighted")?,
+                    pinned: opt_bool(map, "pinned")?,
+                    muted: opt_bool(map, "muted")?,
+                    opener_tab_id: match map.get("openerTabId") {
+                        None => None,
+                        Some(StorageValue::Null) => Some(None),
+                        Some(value) => Some(Some(int_value(value, "openerTabId")?)),
+                    },
+                    auto_discardable: opt_bool(map, "autoDiscardable")?,
+                };
+                if let Some(Some(opener)) = props.opener_tab_id {
+                    visible_tab!(opener);
+                }
+                let tab = finish!(self.tabs.update_tab(tab_id, &props, now_ms)?);
+                outcome.value = Some(tab_value(&tab, sensitive(self, &tab)));
+            }
+            "move" => {
+                arg_count(args, 2, 2, &call.path)?;
+                let tab_ids = id_list(&args[0], "tabId")?;
+                for tab_id in &tab_ids {
+                    visible_tab!(*tab_id);
+                }
+                let map = as_obj(&args[1], "move properties")?;
+                check_keys(map, &["windowId", "index"], "move properties")?;
+                let window_id = opt_int(map, "windowId")?;
+                if let Some(id) = window_id {
+                    visible_window!(id);
+                }
+                let index = opt_int(map, "index")?
+                    .ok_or_else(|| "move properties index is required".to_string())?;
+                let moved = finish!(self.tabs.move_tabs(&tab_ids, window_id, index)?);
+                outcome.value = Some(
+                    if moved.len() == 1 && matches!(args[0], StorageValue::Num(_)) {
+                        tab_value(&moved[0], sensitive(self, &moved[0]))
+                    } else {
+                        arr(moved
+                            .iter()
+                            .map(|tab| tab_value(tab, sensitive(self, tab)))
+                            .collect())
+                    },
+                );
+            }
+            "highlight" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let map = as_obj(&args[0], "highlight info")?;
+                check_keys(map, &["windowId", "tabs"], "highlight info")?;
+                let window_id = match opt_int(map, "windowId")? {
+                    Some(id) => id,
+                    None => current_window_id.ok_or_else(|| "No current window.".to_string())?,
+                };
+                visible_window!(window_id);
+                let tabs_value = map
+                    .get("tabs")
+                    .ok_or_else(|| "highlight info tabs is required".to_string())?;
+                let tab_ids = id_list(tabs_value, "tabs")?;
+                for tab_id in &tab_ids {
+                    visible_tab!(*tab_id);
+                }
+                let window = finish!(self.tabs.highlight_tabs(window_id, &tab_ids)?);
+                let tabs = self
+                    .tabs
+                    .tabs_in_window(window.id)
+                    .iter()
+                    .map(|tab| tab_value(tab, sensitive(self, tab)))
+                    .collect();
+                outcome.value = Some(window_value(&window, Some(tabs)));
+            }
+            "remove" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let tab_ids = id_list(&args[0], "tabId")?;
+                for tab_id in &tab_ids {
+                    visible_tab!(*tab_id);
+                }
+                finish!(self.tabs.remove_tabs(&tab_ids)?);
+            }
+            "reload" => {
+                arg_count(args, 0, 2, &call.path)?;
+                let mut tab_id = None;
+                let mut bypass_cache = false;
+                for arg in args {
+                    match arg {
+                        StorageValue::Num(_) => tab_id = Some(int_value(arg, "tabId")?),
+                        StorageValue::Obj(map) => {
+                            check_keys(map, &["bypassCache"], "reload properties")?;
+                            bypass_cache = opt_bool(map, "bypassCache")?.unwrap_or(false);
+                        }
+                        _ => return Err("tabs.reload takes a tabId and/or properties".into()),
+                    }
+                }
+                let tab_id = match tab_id.or(caller.tab_id) {
+                    Some(id) => id,
+                    None => self
+                        .tabs
+                        .query_tabs(
+                            &TabQuery {
+                                active: Some(true),
+                                current_window: true,
+                                ..TabQuery::default()
+                            },
+                            current_window_id,
+                        )
+                        .first()
+                        .map(|tab| tab.id)
+                        .ok_or_else(|| "No tab to reload.".to_string())?,
+                };
+                visible_tab!(tab_id);
+                finish!(self.tabs.reload_tab(tab_id, bypass_cache)?);
+            }
+            "discard" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let tab_id = match args.first() {
+                    None | Some(StorageValue::Null) => None,
+                    Some(value) => Some(int_value(value, "tabId")?),
+                };
+                if let Some(id) = tab_id {
+                    visible_tab!(id);
+                }
+                let discarded = finish!(self.tabs.discard_tab(tab_id)?);
+                outcome.value = Some(match discarded {
+                    Some(tab) if incognito_allowed || !tab.incognito => {
+                        tab_value(&tab, sensitive(self, &tab))
+                    }
+                    _ => StorageValue::Null,
+                });
+            }
+            "group" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let map = as_obj(&args[0], "group options")?;
+                check_keys(
+                    map,
+                    &["tabIds", "groupId", "createProperties"],
+                    "group options",
+                )?;
+                let tab_ids = id_list(
+                    map.get("tabIds")
+                        .ok_or_else(|| "group options tabIds is required".to_string())?,
+                    "tabIds",
+                )?;
+                for tab_id in &tab_ids {
+                    visible_tab!(*tab_id);
+                }
+                let group_id = opt_int(map, "groupId")?;
+                let create_window_id = match map.get("createProperties") {
+                    None => None,
+                    Some(value) => {
+                        let create = as_obj(value, "createProperties")?;
+                        check_keys(create, &["windowId"], "createProperties")?;
+                        opt_int(create, "windowId")?
+                    }
+                };
+                if let Some(id) = create_window_id {
+                    visible_window!(id);
+                }
+                let group = finish!(self.tabs.group_tabs(&tab_ids, group_id, create_window_id)?);
+                outcome.value = Some(StorageValue::Num(group.id as f64));
+            }
+            "ungroup" => {
+                arg_count(args, 1, 1, &call.path)?;
+                let tab_ids = id_list(&args[0], "tabId")?;
+                for tab_id in &tab_ids {
+                    visible_tab!(*tab_id);
+                }
+                finish!(self.tabs.ungroup_tabs(&tab_ids)?);
+            }
+            "goBack" | "goForward" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let tab_id = match args.first() {
+                    None | Some(StorageValue::Null) => caller
+                        .tab_id
+                        .filter(|id| self.tabs.get_tab(*id).is_some())
+                        .ok_or_else(|| format!("tabs.{method} needs a tabId"))?,
+                    Some(value) => int_value(value, "tabId")?,
+                };
+                visible_tab!(tab_id);
+                if method == "goBack" {
+                    finish!(self.tabs.go_back(tab_id)?);
+                } else {
+                    finish!(self.tabs.go_forward(tab_id)?);
+                }
+            }
+            "getZoom" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let tab_id = zoom_tab_id(self, caller, args)?;
+                visible_tab!(tab_id);
+                outcome.value = Some(StorageValue::Num(self.tabs.get_zoom(tab_id)?));
+            }
+            "setZoom" => {
+                arg_count(args, 1, 2, &call.path)?;
+                let (tab_id, factor) = match args.len() {
+                    1 => (
+                        zoom_tab_id(self, caller, &[])?,
+                        as_num(&args[0], "zoomFactor")?,
+                    ),
+                    _ => (
+                        int_value(&args[0], "tabId")?,
+                        as_num(&args[1], "zoomFactor")?,
+                    ),
+                };
+                visible_tab!(tab_id);
+                finish!(self.tabs.set_zoom(tab_id, factor)?);
+            }
+            "getZoomSettings" => {
+                arg_count(args, 0, 1, &call.path)?;
+                let tab_id = zoom_tab_id(self, caller, args)?;
+                visible_tab!(tab_id);
+                outcome.value = Some(zoom_settings_value(&self.tabs.get_zoom_settings(tab_id)?));
+            }
+            "setZoomSettings" => {
+                arg_count(args, 1, 2, &call.path)?;
+                let (tab_id, map) = match args.len() {
+                    1 => (
+                        zoom_tab_id(self, caller, &[])?,
+                        as_obj(&args[0], "zoom settings")?,
+                    ),
+                    _ => (
+                        int_value(&args[0], "tabId")?,
+                        as_obj(&args[1], "zoom settings")?,
+                    ),
+                };
+                visible_tab!(tab_id);
+                check_keys(
+                    map,
+                    &["mode", "scope", "defaultZoomFactor"],
+                    "zoom settings",
+                )?;
+                let current = self.tabs.get_zoom_settings(tab_id)?;
+                let settings = ZoomSettings {
+                    mode: opt_str(map, "mode")?
+                        .map(str::to_string)
+                        .unwrap_or(current.mode),
+                    scope: opt_str(map, "scope")?
+                        .map(str::to_string)
+                        .unwrap_or(current.scope),
+                    default_zoom_factor: match map.get("defaultZoomFactor") {
+                        None => current.default_zoom_factor,
+                        Some(value) => as_num(value, "defaultZoomFactor")?,
+                    },
+                };
+                finish!(self.tabs.set_zoom_settings(tab_id, settings)?);
+            }
+            "print" | "saveAsPDF" | "toggleReaderMode" => {
+                arg_count(args, 0, 2, &call.path)?;
+                let mut tab_id = caller.tab_id.filter(|id| self.tabs.get_tab(*id).is_some());
+                for arg in args {
+                    match arg {
+                        StorageValue::Num(_) => tab_id = Some(int_value(arg, "tabId")?),
+                        StorageValue::Obj(map) => {
+                            check_keys(
+                                map,
+                                &[
+                                    "pageSize",
+                                    "landscape",
+                                    "scale",
+                                    "margins",
+                                    "headerFooterEnabled",
+                                    "shouldPrintBackgrounds",
+                                    "shouldPrintSelectionOnly",
+                                ],
+                                "print options",
+                            )?;
+                        }
+                        _ => return Err(format!("tabs.{method} takes an optional tabId")),
+                    }
+                }
+                let tab_id = tab_id.ok_or_else(|| format!("tabs.{method} needs a tabId"))?;
+                visible_tab!(tab_id);
+                outcome.plan = Some(match method {
+                    "print" => ApiPlan::PrintTab { tab_id },
+                    "saveAsPDF" => ApiPlan::SaveTabAsPdf { tab_id },
+                    _ => ApiPlan::ToggleReaderMode { tab_id },
+                });
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
         }
+        let _ = TAB_GROUP_ID_NONE;
+        let _ = WINDOW_ID_NONE;
+        Ok(outcome)
+    }
+}
+
+// ---------------------------------------------------------------- tabs shaping
+
+/// Pre-mutation incognito membership, so bare-ID removal/
+/// focus events can be gated after the record is gone.
+struct IncognitoSnapshot {
+    tabs: BTreeSet<i64>,
+    windows: BTreeSet<i64>,
+}
+
+impl IncognitoSnapshot {
+    fn capture(tabs: &ExtensionTabs) -> IncognitoSnapshot {
+        IncognitoSnapshot {
+            tabs: tabs
+                .tabs()
+                .iter()
+                .filter(|tab| tab.incognito)
+                .map(|tab| tab.id)
+                .collect(),
+            windows: tabs
+                .windows()
+                .iter()
+                .filter(|window| window.incognito)
+                .map(|window| window.id)
+                .collect(),
+        }
+    }
+
+    fn event_incognito(&self, tabs: &ExtensionTabs, event: &TabWindowEvent) -> bool {
+        let tab_incognito = |tab_id: i64| {
+            self.tabs.contains(&tab_id) || tabs.get_tab(tab_id).is_some_and(|tab| tab.incognito)
+        };
+        let window_incognito = |window_id: i64| {
+            self.windows.contains(&window_id)
+                || tabs
+                    .get_window(window_id)
+                    .is_some_and(|window| window.incognito)
+        };
+        match event {
+            TabWindowEvent::TabCreated(tab) => tab.incognito,
+            TabWindowEvent::TabUpdated { tab, .. } => tab.incognito,
+            TabWindowEvent::TabMoved { tab_id, .. }
+            | TabWindowEvent::TabActivated { tab_id, .. }
+            | TabWindowEvent::TabDetached { tab_id, .. }
+            | TabWindowEvent::TabAttached { tab_id, .. }
+            | TabWindowEvent::TabRemoved { tab_id, .. }
+            | TabWindowEvent::TabZoomChange { tab_id, .. } => tab_incognito(*tab_id),
+            TabWindowEvent::TabHighlighted { window_id, .. } => window_incognito(*window_id),
+            TabWindowEvent::TabReplaced { removed_tab_id, .. } => tab_incognito(*removed_tab_id),
+            TabWindowEvent::WindowCreated(window) | TabWindowEvent::WindowBoundsChanged(window) => {
+                window.incognito
+            }
+            TabWindowEvent::WindowRemoved { window_id }
+            | TabWindowEvent::WindowFocusChanged { window_id } => {
+                *window_id != WINDOW_ID_NONE && window_incognito(*window_id)
+            }
+            TabWindowEvent::GroupCreated(group)
+            | TabWindowEvent::GroupUpdated(group)
+            | TabWindowEvent::GroupRemoved(group)
+            | TabWindowEvent::GroupMoved(group) => window_incognito(group.window_id),
+        }
+    }
+}
+
+fn int_value(value: &StorageValue, what: &str) -> Result<i64, String> {
+    let number = as_num(value, what)?;
+    if number.fract() != 0.0 || number.abs() > 9_007_199_254_740_992.0 {
+        return Err(format!("{what} must be an integer"));
+    }
+    Ok(number as i64)
+}
+
+fn opt_int(map: &BTreeMap<String, StorageValue>, key: &str) -> Result<Option<i64>, String> {
+    match map.get(key) {
+        None | Some(StorageValue::Null) => Ok(None),
+        Some(value) => Ok(Some(int_value(value, key)?)),
+    }
+}
+
+fn id_list(value: &StorageValue, what: &str) -> Result<Vec<i64>, String> {
+    match value {
+        StorageValue::Num(_) => Ok(vec![int_value(value, what)?]),
+        StorageValue::Arr(items) => {
+            if items.is_empty() {
+                return Err(format!("{what} must not be empty"));
+            }
+            items.iter().map(|item| int_value(item, what)).collect()
+        }
+        _ => Err(format!("{what} must be a number or array of numbers")),
+    }
+}
+
+fn zoom_tab_id(
+    host: &ExtensionApiHost,
+    caller: &ApiCaller,
+    args: &[StorageValue],
+) -> Result<i64, String> {
+    match args.first() {
+        Some(value) => int_value(value, "tabId"),
+        None => caller
+            .tab_id
+            .filter(|id| host.tabs.get_tab(*id).is_some())
+            .ok_or_else(|| "zoom calls need a tabId outside a tab context".to_string()),
+    }
+}
+
+fn parse_get_info(info: Option<&StorageValue>) -> Result<(bool, Vec<WindowType>), String> {
+    let Some(info) = info else {
+        return Ok((false, Vec::new()));
+    };
+    let map = as_obj(info, "get info")?;
+    check_keys(map, &["populate", "windowTypes"], "get info")?;
+    let populate = opt_bool(map, "populate")?.unwrap_or(false);
+    let mut window_types = Vec::new();
+    if let Some(value) = map.get("windowTypes") {
+        for label in as_str_list(value, "windowTypes")? {
+            window_types.push(
+                WindowType::parse(&label)
+                    .ok_or_else(|| format!("unknown window type \"{label}\""))?,
+            );
+        }
+    }
+    Ok((populate, window_types))
+}
+
+fn muted_value(muted: &crate::extension_tabs::MutedInfo) -> StorageValue {
+    let mut pairs = vec![("muted", StorageValue::Bool(muted.muted))];
+    if let Some(reason) = &muted.reason {
+        pairs.push(("reason", s(reason)));
+    }
+    if let Some(extension_id) = &muted.extension_id {
+        pairs.push(("extensionId", s(extension_id)));
+    }
+    obj(pairs)
+}
+
+fn zoom_settings_value(settings: &ZoomSettings) -> StorageValue {
+    obj(vec![
+        ("mode", s(&settings.mode)),
+        ("scope", s(&settings.scope)),
+        (
+            "defaultZoomFactor",
+            StorageValue::Num(settings.default_zoom_factor),
+        ),
+    ])
+}
+
+/// Shape a `chrome.tabs.Tab`; sensitive fields (url,
+/// pendingUrl, title, favIconUrl) appear only when
+/// `sensitive` (tabs permission or granted host access).
+fn tab_value(tab: &ExtTab, sensitive: bool) -> StorageValue {
+    let mut pairs: Vec<(&str, StorageValue)> = vec![
+        ("id", StorageValue::Num(tab.id as f64)),
+        ("windowId", StorageValue::Num(tab.window_id as f64)),
+        ("index", StorageValue::Num(tab.index as f64)),
+        ("status", s(tab.status.label())),
+        ("active", StorageValue::Bool(tab.active)),
+        ("highlighted", StorageValue::Bool(tab.highlighted)),
+        ("pinned", StorageValue::Bool(tab.pinned)),
+        ("audible", StorageValue::Bool(tab.audible)),
+        ("mutedInfo", muted_value(&tab.muted_info)),
+        ("discarded", StorageValue::Bool(tab.discarded)),
+        ("autoDiscardable", StorageValue::Bool(tab.auto_discardable)),
+        ("groupId", StorageValue::Num(tab.group_id as f64)),
+        ("incognito", StorageValue::Bool(tab.incognito)),
+        ("width", StorageValue::Num(tab.width as f64)),
+        ("height", StorageValue::Num(tab.height as f64)),
+        (
+            "lastAccessed",
+            StorageValue::Num(tab.last_accessed_ms as f64),
+        ),
+    ];
+    if let Some(opener) = tab.opener_tab_id {
+        pairs.push(("openerTabId", StorageValue::Num(opener as f64)));
+    }
+    if sensitive {
+        pairs.push(("url", s(&tab.url)));
+        if let Some(pending) = &tab.pending_url {
+            pairs.push(("pendingUrl", s(pending)));
+        }
+        pairs.push(("title", s(&tab.title)));
+        if let Some(favicon) = &tab.fav_icon_url {
+            pairs.push(("favIconUrl", s(favicon)));
+        }
+    }
+    obj(pairs)
+}
+
+fn window_value(window: &ExtWindow, tabs: Option<Vec<StorageValue>>) -> StorageValue {
+    let mut pairs: Vec<(&str, StorageValue)> = vec![
+        ("id", StorageValue::Num(window.id as f64)),
+        ("focused", StorageValue::Bool(window.focused)),
+        ("top", StorageValue::Num(window.top as f64)),
+        ("left", StorageValue::Num(window.left as f64)),
+        ("width", StorageValue::Num(window.width as f64)),
+        ("height", StorageValue::Num(window.height as f64)),
+        ("incognito", StorageValue::Bool(window.incognito)),
+        ("type", s(window.window_type.label())),
+        ("state", s(window.state.label())),
+        ("alwaysOnTop", StorageValue::Bool(window.always_on_top)),
+    ];
+    if let Some(tabs) = tabs {
+        pairs.push(("tabs", arr(tabs)));
+    }
+    obj(pairs)
+}
+
+fn group_value(group: &ExtTabGroup) -> StorageValue {
+    obj(vec![
+        ("id", StorageValue::Num(group.id as f64)),
+        ("windowId", StorageValue::Num(group.window_id as f64)),
+        ("title", s(&group.title)),
+        ("color", s(group.color.label())),
+        ("collapsed", StorageValue::Bool(group.collapsed)),
+    ])
+}
+
+fn change_value(change: &TabChangeInfo, sensitive: bool) -> StorageValue {
+    let mut pairs: Vec<(&str, StorageValue)> = Vec::new();
+    if let Some(status) = change.status {
+        pairs.push(("status", s(status.label())));
+    }
+    if sensitive {
+        if let Some(url) = &change.url {
+            pairs.push(("url", s(url)));
+        }
+        if let Some(title) = &change.title {
+            pairs.push(("title", s(title)));
+        }
+        if let Some(favicon) = &change.fav_icon_url {
+            pairs.push(("favIconUrl", s(favicon)));
+        }
+    }
+    if let Some(pinned) = change.pinned {
+        pairs.push(("pinned", StorageValue::Bool(pinned)));
+    }
+    if let Some(audible) = change.audible {
+        pairs.push(("audible", StorageValue::Bool(audible)));
+    }
+    if let Some(muted) = &change.muted_info {
+        pairs.push(("mutedInfo", muted_value(muted)));
+    }
+    if let Some(discarded) = change.discarded {
+        pairs.push(("discarded", StorageValue::Bool(discarded)));
+    }
+    if let Some(auto) = change.auto_discardable {
+        pairs.push(("autoDiscardable", StorageValue::Bool(auto)));
+    }
+    if let Some(group_id) = change.group_id {
+        pairs.push(("groupId", StorageValue::Num(group_id as f64)));
+    }
+    obj(pairs)
+}
+
+fn tab_window_event_payload(
+    event: &TabWindowEvent,
+    sensitive: &dyn Fn(&ExtTab) -> bool,
+) -> StorageValue {
+    match event {
+        TabWindowEvent::TabCreated(tab) => tab_value(tab, sensitive(tab)),
+        TabWindowEvent::TabUpdated {
+            tab_id,
+            change,
+            tab,
+        } => obj(vec![
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            ("changeInfo", change_value(change, sensitive(tab))),
+            ("tab", tab_value(tab, sensitive(tab))),
+        ]),
+        TabWindowEvent::TabMoved {
+            tab_id,
+            window_id,
+            from_index,
+            to_index,
+        } => obj(vec![
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            (
+                "moveInfo",
+                obj(vec![
+                    ("windowId", StorageValue::Num(*window_id as f64)),
+                    ("fromIndex", StorageValue::Num(*from_index as f64)),
+                    ("toIndex", StorageValue::Num(*to_index as f64)),
+                ]),
+            ),
+        ]),
+        TabWindowEvent::TabActivated { tab_id, window_id } => obj(vec![(
+            "activeInfo",
+            obj(vec![
+                ("tabId", StorageValue::Num(*tab_id as f64)),
+                ("windowId", StorageValue::Num(*window_id as f64)),
+            ]),
+        )]),
+        TabWindowEvent::TabHighlighted { window_id, tab_ids } => obj(vec![(
+            "highlightInfo",
+            obj(vec![
+                ("windowId", StorageValue::Num(*window_id as f64)),
+                (
+                    "tabIds",
+                    arr(tab_ids
+                        .iter()
+                        .map(|id| StorageValue::Num(*id as f64))
+                        .collect()),
+                ),
+            ]),
+        )]),
+        TabWindowEvent::TabDetached {
+            tab_id,
+            old_window_id,
+            old_position,
+        } => obj(vec![
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            (
+                "detachInfo",
+                obj(vec![
+                    ("oldWindowId", StorageValue::Num(*old_window_id as f64)),
+                    ("oldPosition", StorageValue::Num(*old_position as f64)),
+                ]),
+            ),
+        ]),
+        TabWindowEvent::TabAttached {
+            tab_id,
+            new_window_id,
+            new_position,
+        } => obj(vec![
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            (
+                "attachInfo",
+                obj(vec![
+                    ("newWindowId", StorageValue::Num(*new_window_id as f64)),
+                    ("newPosition", StorageValue::Num(*new_position as f64)),
+                ]),
+            ),
+        ]),
+        TabWindowEvent::TabRemoved {
+            tab_id,
+            window_id,
+            is_window_closing,
+        } => obj(vec![
+            ("tabId", StorageValue::Num(*tab_id as f64)),
+            (
+                "removeInfo",
+                obj(vec![
+                    ("windowId", StorageValue::Num(*window_id as f64)),
+                    ("isWindowClosing", StorageValue::Bool(*is_window_closing)),
+                ]),
+            ),
+        ]),
+        TabWindowEvent::TabReplaced {
+            added_tab_id,
+            removed_tab_id,
+        } => obj(vec![
+            ("addedTabId", StorageValue::Num(*added_tab_id as f64)),
+            ("removedTabId", StorageValue::Num(*removed_tab_id as f64)),
+        ]),
+        TabWindowEvent::TabZoomChange {
+            tab_id,
+            old_zoom_factor,
+            new_zoom_factor,
+            zoom_settings,
+        } => obj(vec![(
+            "zoomChangeInfo",
+            obj(vec![
+                ("tabId", StorageValue::Num(*tab_id as f64)),
+                ("oldZoomFactor", StorageValue::Num(*old_zoom_factor)),
+                ("newZoomFactor", StorageValue::Num(*new_zoom_factor)),
+                ("zoomSettings", zoom_settings_value(zoom_settings)),
+            ]),
+        )]),
+        TabWindowEvent::WindowCreated(window) | TabWindowEvent::WindowBoundsChanged(window) => {
+            window_value(window, None)
+        }
+        TabWindowEvent::WindowRemoved { window_id }
+        | TabWindowEvent::WindowFocusChanged { window_id } => {
+            obj(vec![("windowId", StorageValue::Num(*window_id as f64))])
+        }
+        TabWindowEvent::GroupCreated(group)
+        | TabWindowEvent::GroupUpdated(group)
+        | TabWindowEvent::GroupRemoved(group)
+        | TabWindowEvent::GroupMoved(group) => group_value(group),
     }
 }
 
@@ -6681,5 +8102,162 @@ mod tests {
         let mut host = host;
         host.forget_extension(&id);
         assert_eq!(host.bookmarks().len(), loaded.bookmarks().len());
+    fn tabs_windows_dispatch_with_redaction_and_incognito_hiding() {
+        let mut fx = fixture();
+        let bg = fx.bg();
+        for event in ["tabs.onCreated", "windows.onCreated", "tabs.onRemoved"] {
+            fx.host.register_listener(&fx.registry, &bg, event).unwrap();
+        }
+        // Create a window with two tabs. The fixture has host
+        // access to example.com but no "tabs" permission, so
+        // only the example.com tab's URL is shaped.
+        let created = fx.call(
+            &bg,
+            "windows.create",
+            vec![v(
+                r#"{"url":["https://example.com/a","https://other.example.org/b"],"width":900}"#,
+            )],
+        );
+        assert!(created.is_ok(), "{:?}", created.error);
+        assert!(created
+            .events
+            .iter()
+            .any(|e| e.event == "windows.onCreated"));
+        assert_eq!(
+            created
+                .events
+                .iter()
+                .filter(|e| e.event == "tabs.onCreated")
+                .count(),
+            2
+        );
+        let text = created.value.clone().unwrap().to_canonical_json();
+        assert!(text.contains("https://example.com/a"), "{text}");
+        assert!(!text.contains("other.example.org"), "{text}");
+        let window_id = fx.host.tabs().windows()[0].id;
+        let tab_ids: Vec<i64> = fx
+            .host
+            .tabs()
+            .tabs_in_window(window_id)
+            .iter()
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(tab_ids.len(), 2);
+
+        // Query without the tabs permission works, but url /
+        // title filters refuse by name.
+        let queried = fx.call(&bg, "tabs.query", vec![v(r#"{"active":true}"#)]);
+        assert!(queried.is_ok(), "{:?}", queried.error);
+        assert!(fx
+            .call(
+                &bg,
+                "tabs.query",
+                vec![v(r#"{"url":"https://example.com/*"}"#)]
+            )
+            .error
+            .unwrap()
+            .contains("\"tabs\" permission"));
+
+        // Create/update/get/move/zoom/group-permission/print.
+        let tab = fx.call(
+            &bg,
+            "tabs.create",
+            vec![v(r#"{"url":"https://example.com/c","pinned":false}"#)],
+        );
+        assert!(tab.is_ok(), "{:?}", tab.error);
+        let new_tab_id = fx.host.tabs().tabs_in_window(window_id).last().unwrap().id;
+        let updated = fx.call(
+            &bg,
+            "tabs.update",
+            vec![v(&new_tab_id.to_string()), v(r#"{"muted":true}"#)],
+        );
+        assert!(updated.is_ok(), "{:?}", updated.error);
+        assert!(updated
+            .value
+            .unwrap()
+            .to_canonical_json()
+            .contains("\"muted\":true"));
+        assert!(fx
+            .call(
+                &bg,
+                "tabs.setZoom",
+                vec![v(&new_tab_id.to_string()), v("1.25")]
+            )
+            .is_ok());
+        assert_eq!(
+            fx.call(&bg, "tabs.getZoom", vec![v(&new_tab_id.to_string())])
+                .value,
+            Some(StorageValue::Num(1.25))
+        );
+        assert!(fx
+            .call(&bg, "tabGroups.query", vec![v("{}")])
+            .error
+            .unwrap()
+            .contains("\"tabGroups\" permission"));
+        let printed = fx.call(&bg, "tabs.print", vec![v(&new_tab_id.to_string())]);
+        assert_eq!(printed.plan, Some(ApiPlan::PrintTab { tab_id: new_tab_id }));
+        // Honest refusals stay refusals.
+        assert!(fx
+            .call(&bg, "tabs.detectLanguage", vec![v(&new_tab_id.to_string())])
+            .error
+            .unwrap()
+            .contains("not implemented"));
+        assert!(fx
+            .call(&bg, "tabs.captureVisibleTab", vec![])
+            .error
+            .unwrap()
+            .contains("activeTab"));
+
+        // Incognito inventory is hidden from an extension
+        // whose manifest says not_allowed.
+        let incognito_window = fx
+            .host
+            .tabs_mut()
+            .create_window(
+                &CreateWindowProps {
+                    incognito: true,
+                    urls: vec!["https://example.com/secret".into()],
+                    focused: Some(false),
+                    ..CreateWindowProps::default()
+                },
+                20_000,
+            )
+            .unwrap()
+            .value;
+        let secret_tab_id = fx.host.tabs().tabs_in_window(incognito_window.id)[0].id;
+        let manifest = manifest_mv3("NoIncognito", r#""storage""#).replacen(
+            "\"manifest_version\":3,",
+            "\"manifest_version\":3,\"incognito\":\"not_allowed\",",
+            1,
+        );
+        let no_incognito = install(&mut fx.registry, &manifest, "/ext/no-incognito");
+        let bg2 = ApiCaller::background(&no_incognito);
+        let all = fx.call(&bg2, "windows.getAll", vec![v(r#"{"populate":true}"#)]);
+        let text = all.value.unwrap().to_canonical_json();
+        assert!(!text.contains("secret"), "{text}");
+        assert!(fx
+            .call(&bg2, "tabs.get", vec![v(&secret_tab_id.to_string())])
+            .error
+            .unwrap()
+            .contains("No tab with id"));
+        assert!(fx
+            .call(&bg2, "windows.create", vec![v(r#"{"incognito":true}"#)])
+            .error
+            .unwrap()
+            .contains("incognito access"));
+
+        // Remove tab then window; onRemoved deliveries fire.
+        let removed = fx.call(&bg, "tabs.remove", vec![v(&new_tab_id.to_string())]);
+        assert!(removed.is_ok(), "{:?}", removed.error);
+        assert!(removed.events.iter().any(|e| e.event == "tabs.onRemoved"));
+        assert!(fx
+            .call(&bg, "windows.remove", vec![v(&window_id.to_string())])
+            .is_ok());
+        assert!(fx.host.tabs().get_window(window_id).is_none());
+        assert!(fx
+            .call(&bg, "tabs.get", vec![v("99999")])
+            .error
+            .unwrap()
+            .contains("No tab with id"));
     }
 }

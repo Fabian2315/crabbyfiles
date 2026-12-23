@@ -582,8 +582,11 @@ Real today:
   `browserAction.*` / `pageAction.*` per-tab badge/title/
   popup/enable state with click planning (popup suppresses
   `onClicked`, tab URL only with `tabs`/host access),
-  `i18n` predefined messages + UI language, and
-  `tabs.sendMessage`/`connect`/`getCurrent`, and
+  `i18n` predefined messages + UI language,
+  `tabs.*`/`windows.*`/`tabGroups.*` into the tabs/windows
+  backing model below (sensitive Tab fields only with the
+  `tabs` permission or granted host access, incognito
+  inventory hidden without incognito access), and
   `cookies.get`/`getAll`/`set`/`remove`/
   `getAllCookieStores` into the cookies backing model below
   (with `cookies.onChanged` deliveries gated per listener
@@ -594,6 +597,9 @@ Real today:
   extension). Namespaces without a backing model (
   bookmarks, downloads, notifications, scripting, tabs
   inventory, ...) are catalogued and refuse by name after
+  extension). Namespaces without a backing model (history,
+  bookmarks, downloads, notifications, scripting, ...)
+  are catalogued and refuse by name after
   gating, never fake success. Alarms + global action state
   persist bounded and re-validated; listeners/ports/pending/
   per-tab state are session-only. Dispatch/planning only: no
@@ -646,6 +652,19 @@ Real today:
   layer: live navigation recording into the store, shell
   seeding/persistence adoption, and executing extension
   code remain owed (see GAPS.md).
+- **Extension tabs/windows backing model**
+  (`src/extension_tabs.rs`): `chrome.tabs` +
+  `chrome.windows` + `chrome.tabGroups` over a
+  window/tab/group inventory -- pinned/active/highlighted
+  invariants, incognito separation, query filters, zoom
+  and per-tab navigation stacks, focus/last-focused/
+  bounds tracking, every tabs/windows/tabGroups event
+  planned per listener, shell seeding/feed methods,
+  print/save-as-PDF/reader-mode shell plans, and bounded
+  persistence re-validated on load with incognito never
+  written. Decision/model layer: shell adoption of real
+  windows, pixel capture, language detection, and
+  executing extension code remain owed (see GAPS.md).
 - **Extension action/popup/options/side-panel UI model**
   (`src/extension_action.rs`): per-extension toolbar state
   over the manifest -- global vs per-tab overrides for
@@ -860,6 +879,11 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/extension_history.rs` -- `chrome.history` backing
   model: items/visits, transitions, search, deletions,
   onVisited/onVisitRemoved planning, persistence.
+  runtime-messaging/alarms/action/tabs/windows dispatch,
+  event delivery planning, persistence.
+- `src/extension_tabs.rs` -- `chrome.tabs`/`windows`/
+  `tabGroups` backing model: window/tab/group inventory,
+  event change planning, persistence.
 - `src/extension_update.rs` -- extension update-check
   model: `update_url` planning, `gupdate` XML parsing,
   offer decisions, check scheduling/backoff, persistence.

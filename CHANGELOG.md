@@ -291,6 +291,31 @@ version (currently 0.2.0, pre-release; packaging prep on
   back on import. Honest limits: Excel/LibreOffice
   recalculation of edge semantics unverified (testing
   backlog); no GUI function-picker entry.
+### Browser: chrome.tabs + chrome.windows + chrome.tabGroups backing model (2026-12-23)
+- **Full tabs/windows extension API family** (AI-assisted,
+  Roshan-directed; chief lane 2), previously catalogued
+  refusals with no backing model. New
+  `crates/crabby-browser/src/extension_tabs.rs`:
+  window/tab/group inventory with pinned/active/
+  highlighted invariants, incognito separation (no
+  cross-incognito moves, incognito hidden from extensions
+  without incognito access and never persisted),
+  create/update/move/duplicate/reload/discard/highlight/
+  group/ungroup/query, zoom + zoom settings, per-tab
+  back/forward stacks, windows get/getCurrent/
+  getLastFocused/getAll/create/update/remove with focus
+  and bounds tracking, every tabs/windows/tabGroups event
+  planned per listener (sensitive Tab fields shaped only
+  with the `tabs` permission or granted host access),
+  shell seeding/feed methods, print/save-as-PDF/
+  reader-mode shell plans, and bounded persistence
+  re-validated whole on load. Dispatch wiring in
+  `extension_api.rs` with strict argument validation.
+  Honest limits: dispatch/model layer only -- shell
+  adoption of real windows/tabs, `captureVisibleTab`
+  pixels, `detectLanguage`, MV2 script/CSS injection, and
+  executing extension code remain owed; real-Windows
+  Browser proof still owed.
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —

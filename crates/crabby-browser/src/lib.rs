@@ -120,6 +120,16 @@
 //! host owns the store and exposes it for the shell to
 //! adopt, while live navigation recording into it remains
 //! owed.
+//! [`extension_tabs`] is the `chrome.tabs`/`chrome.windows`/
+//! `chrome.tabGroups` backing model (window/tab/group
+//! inventory with pinned/active/highlighted invariants,
+//! incognito separation, zoom and per-tab navigation stacks,
+//! event change planning, bounded persistence with incognito
+//! never written); the API host owns it, shapes sensitive Tab
+//! fields only with the `tabs` permission or granted host
+//! access, and exposes it for the shell to seed/adopt, while
+//! live adoption, pixel capture, and language detection
+//! remain owed.
 //! [`extension_registry`] is
 //! the installed-extension registry above those layers
 //! (consent-gated install/update/uninstall, permission/host
@@ -247,6 +257,7 @@ pub mod extension_install;
 pub mod extension_package;
 pub mod extension_registry;
 pub mod extension_storage;
+pub mod extension_tabs;
 pub mod extension_update;
 pub mod extensions;
 pub mod favicon;
@@ -376,6 +387,15 @@ pub use extension_api::{
     ApiEventDelivery, ApiOutcome, ApiPlan, ExtensionApiHost, MvSupport, API_CATALOG,
     MAX_ALARMS_PER_EXTENSION, MAX_API_LISTENERS, MAX_API_PORTS, MAX_API_STATE_BYTES,
     MAX_BADGE_TEXT_CHARS, MAX_MESSAGE_BYTES, MAX_PENDING_MESSAGES, MIN_ALARM_PERIOD_MS,
+};
+pub use extension_tabs::{
+    glob_match as tab_glob_match, tab_url_matches, validate_tab_url, CreateTabProps,
+    CreateWindowProps, ExtTab, ExtTabGroup, ExtWindow, ExtensionTabs, GroupColor as TabGroupColor, GroupQuery,
+    MutedInfo as TabMutedInfo, TabChangeInfo, TabQuery, TabStatus, TabWindowEvent, TabsMutation,
+    UpdateTabProps, UpdateWindowProps, WindowState, WindowType, ZoomSettings,
+    DEFAULT_ZOOM_FACTOR, MAX_INVENTORY_TABS, MAX_TAB_GROUPS, MAX_TAB_NAV_STACK,
+    MAX_TAB_TITLE_CHARS, MAX_TAB_URL_CHARS, MAX_TAB_WINDOWS, MAX_TABS_STATE_BYTES,
+    TAB_GROUP_ID_NONE, TAB_ID_NONE, WINDOW_ID_CURRENT, WINDOW_ID_NONE,
 };
 pub use extension_cookies::{
     ChangeCause as CookieChangeCause, CookieCaller, CookieChange, CookieStoreId, CookieStoreInfo,
