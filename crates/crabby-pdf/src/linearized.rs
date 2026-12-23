@@ -269,6 +269,15 @@ impl Linearization {
     }
 }
 
+/// True when two `[offset length]` byte ranges share a byte
+/// (empty ranges overlap nothing).
+fn ranges_overlap(a_offset: usize, a_length: usize, b_offset: usize, b_length: usize) -> bool {
+    a_length > 0
+        && b_length > 0
+        && a_offset < b_offset.saturating_add(b_length)
+        && b_offset < a_offset.saturating_add(a_length)
+}
+
 /// Validate the linearization dictionary of `data`, when the
 /// file claims to be linearized (its first indirect object
 /// carries `/Linearized`). A `/Linearized` key in any later
@@ -367,6 +376,24 @@ pub fn validate_linearized(data: &[u8]) -> Option<Linearization> {
                      {offset}, which is not an indirect object"
                 ));
             }
+        }
+    }
+
+    // The overflow pair must name a distinct stream: one
+    // overlapping the primary would append the primary hint
+    // stream to itself and decode as if nothing were wrong.
+    if let (Some(offset), Some(length), Some(overflow_offset), Some(overflow_length)) = (
+        lin.hint_offset,
+        lin.hint_length,
+        lin.overflow_hint_offset,
+        lin.overflow_hint_length,
+    ) {
+        if ranges_overlap(offset, length, overflow_offset, overflow_length) {
+            warn(format!(
+                "linearization /H overflow hint stream [{overflow_offset} \
+                 {overflow_length}] overlaps the primary hint stream \
+                 [{offset} {length}]"
+            ));
         }
     }
 
@@ -1022,6 +1049,7 @@ fn decode_and_validate_hints(data: &[u8], lin: &mut Linearization) {
         (lin.overflow_hint_offset, lin.overflow_hint_length)
     {
         if (overflow_offset > 0 || overflow_length > 0)
+            && !ranges_overlap(hint_offset, hint_length, overflow_offset, overflow_length)
             && overflow_offset < data.len()
             && overflow_offset.saturating_add(overflow_length) <= data.len()
         {
@@ -2081,5 +2109,87 @@ mod tests {
         let err = decode_page_offset_table(&[0u8; 64], Some(MAX_HINT_PAGES + 1), Some(9), 0, 0)
             .unwrap_err();
         assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn proof11_overflow_pair_overlapping_primary_warns() {
+        // Splice an overflow pair into /H that names the
+        // primary hint stream itself (every later offset
+        // shifted by the splice and patched, as in the
+        // overflow test). Appending the primary stream to
+        // itself decoded "clean" before: the tables fit in
+        // the first copy and the duplicate was invisible.
+        let pdf = crate::sample::linearized_sample_pdf();
+        let lin = validate_linearized(&pdf).unwrap();
+        let (start, _end) = hint_payload_range(&pdf);
+        let pair = b" 0000000000 0000000000";
+        let delta = pair.len();
+        let hint_at = lin.hint_offset.unwrap();
+        let hint_len = lin.hint_length.unwrap();
+        let first_xref_at = lin.first_xref_offset.unwrap();
+        let main_at = lin.main_section_offset.unwrap();
+        let h_at = find_bytes(&pdf, b"/H [").unwrap();
+        let h_close = find_bytes(&pdf[h_at..], b"]").unwrap() + h_at;
+        let mut pdf = pdf.clone();
+        pdf.splice(h_close..h_close, pair.iter().copied());
+        let patch10 = |pdf: &mut [u8], at: usize, value: usize| {
+            pdf[at..at + 10].copy_from_slice(format!("{value:010}").as_bytes());
+        };
+        let mut numbers = Vec::new();
+        let mut i = h_at;
+        while numbers.len() < 4 {
+            if pdf[i].is_ascii_digit() {
+                let digit_start = i;
+                while pdf[i].is_ascii_digit() {
+                    i += 1;
+                }
+                numbers.push(digit_start);
+            } else {
+                i += 1;
+            }
+        }
+        patch10(&mut pdf, numbers[0], hint_at + delta);
+        patch10(&mut pdf, numbers[2], hint_at + delta);
+        patch10(&mut pdf, numbers[3], hint_len);
+        let payload_at = start + delta;
+        let stored = u32::from_be_bytes(pdf[payload_at + 4..payload_at + 8].try_into().unwrap());
+        pdf[payload_at + 4..payload_at + 8].copy_from_slice(&(stored + delta as u32).to_be_bytes());
+        let first_entries = first_xref_at + delta + "xref\n6 7\n".len();
+        for entry in 0..7 {
+            let at = first_entries + entry * 20;
+            let value: usize = latin1(&pdf[at..at + 10]).parse().unwrap();
+            patch10(&mut pdf, at, value + delta);
+        }
+        let main_entries = main_at + delta + "xref\n0 6\n".len() + 20;
+        for entry in 0..5 {
+            let at = main_entries + entry * 20;
+            let value: usize = latin1(&pdf[at..at + 10]).parse().unwrap();
+            patch10(&mut pdf, at, value + delta);
+        }
+        let total = pdf.len();
+        patch_lin_number(&mut pdf, "/L ", total);
+        patch_lin_number(&mut pdf, "/E ", lin.first_page_end.unwrap() + delta);
+        patch_lin_number(&mut pdf, "/T ", lin.main_xref_offset.unwrap() + delta);
+        let prev_at = find_bytes(&pdf, b"/Prev ").unwrap();
+        patch10(&mut pdf, prev_at + 6, main_at + delta);
+        let startxref_at = pdf.windows(10).rposition(|w| w == b"startxref\n").unwrap() + 10;
+        let digits = pdf[startxref_at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let patched = format!("{}", first_xref_at + delta);
+        assert_eq!(patched.len(), digits);
+        pdf[startxref_at..startxref_at + digits].copy_from_slice(patched.as_bytes());
+
+        let lin = validate_linearized(&pdf).unwrap();
+        assert!(
+            lin.warnings
+                .iter()
+                .any(|w| w.contains("overflow") && w.contains("overlap")),
+            "{:?}",
+            lin.warnings
+        );
+        let hints = lin.hints.as_ref().expect("decoded hints");
+        assert!(!hints.overflow, "duplicate primary not appended");
     }
 }

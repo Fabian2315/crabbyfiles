@@ -31,7 +31,7 @@
 /// selection spanning `0..=usize::MAX` lines or columns would
 /// loop/allocate without bound building the copy text.
 pub const MAX_EXTRACT_LINES: usize = 100_000;
-/// Widest block row [`Selection::extract`] will materialise.
+/// Widest row [`Selection::extract`] will materialise.
 pub const MAX_EXTRACT_COLS: usize = 16_384;
 /// Largest copy text [`Selection::extract`] will build.
 pub const MAX_EXTRACT_BYTES: usize = 16 * 1024 * 1024;
@@ -362,10 +362,15 @@ impl Selection {
         } else {
             char_len
         };
+        // The column cap binds linear rows too, not just
+        // block rows (proof round 10).
+        if to.saturating_sub(from) > MAX_EXTRACT_COLS {
+            *truncated = true;
+        }
         let row: String = line
             .chars()
             .skip(from)
-            .take(to.saturating_sub(from))
+            .take(to.saturating_sub(from).min(MAX_EXTRACT_COLS))
             .collect();
         row.trim_end().to_string()
     }
@@ -384,7 +389,17 @@ impl Selection {
 /// capped at [`MAX_WORD_CHARS`]. Returns `None` on whitespace
 /// or past the line's end. `col` is a char/cell column.
 pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
-    let chars: Vec<char> = line.chars().collect();
+    // Collect only the window expansion can reach: the whole
+    // line was allocated before the cap applied, so a click
+    // at column 0 of a 64 MiB line cost ~256 MiB (proof 12).
+    let half = MAX_WORD_CHARS / 2;
+    let win_start = col.saturating_sub(half);
+    let chars: Vec<char> = line
+        .chars()
+        .skip(win_start)
+        .take(half.saturating_mul(2).saturating_add(1))
+        .collect();
+    let col = col - win_start;
     let ch = *chars.get(col)?;
     if !is_word_char(ch) {
         return None;
@@ -402,7 +417,7 @@ pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
     }
     // Clicking the trimmed punctuation itself still selects
     // the token before it.
-    Some((start, end))
+    Some((start + win_start, end + win_start))
 }
 
 fn is_word_char(c: char) -> bool {
@@ -451,13 +466,23 @@ pub fn prepare_paste(text: &str, bracketed: bool) -> String {
 pub fn paste_submits(text: &str) -> bool {
     // A newline submits whatever non-blank text precedes it
     // on its line; text after the last newline is only typed.
-    let mut line_start = 0;
-    for (i, c) in text.char_indices() {
+    // Blank is defined the way the paste path + shell see
+    // it: sanitize_paste strips controls (except tab), and
+    // only ASCII space/tab are shell whitespace. NBSP-family
+    // chars survive paste and are not IFS whitespace, so a
+    // line containing only NBSP still submits a command
+    // (proof14 late audit).
+    let mut line_has_content = false;
+    for c in text.chars() {
         if c == '\r' || c == '\n' {
-            if !text[line_start..i].trim().is_empty() {
+            if line_has_content {
                 return true;
             }
-            line_start = i + c.len_utf8();
+            line_has_content = false;
+        } else if c == ' ' || c == '\t' || c.is_control() {
+            // Blank or stripped by sanitize_paste.
+        } else {
+            line_has_content = true;
         }
     }
     false

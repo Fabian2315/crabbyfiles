@@ -154,14 +154,19 @@ impl Explicit {
 }
 
 /// Zero-width / invisible format characters that can hide
-/// inside an identifier (ZWSP, ZWNJ, ZWJ, word joiner, BOM,
-/// soft hyphen, variation selectors are *not* included: they
-/// are legitimate in emoji sequences).
+/// inside an identifier: the shared spoof-format set (ALM,
+/// tag characters, Egyptian format controls, noncharacters,
+/// …) plus ZWNJ/ZWJ, which are legitimate in prose but hide
+/// inside an identifier. Variation selectors are *not*
+/// included: they are legitimate in emoji sequences. (Proof
+/// round 9: this was a six-character private copy, so the
+/// analyzer called ALM/tag/Egyptian text display-safe.)
 pub fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
-    )
+    // Explicit embedding/isolate controls are tracked by
+    // `explicit_of`/`analyze` separately: a balanced isolate
+    // is not an invisible-character finding.
+    (crate::proof3::is_spoof_format(c) && explicit_of(c).is_none())
+        || matches!(c, '\u{200C}' | '\u{200D}')
 }
 
 pub fn script_of(c: char) -> Script {
@@ -546,6 +551,15 @@ pub fn skeleton(text: &str) -> String {
 /// not byte-identical — the impersonation shape. Identical
 /// strings are trivially equal and not a finding.
 pub fn looks_like(a: &str, b: &str) -> bool {
+    // Skeletons are computed over a capped prefix: two
+    // strings past the cap whose tails differ completely
+    // must not compare alike on the shared prefix (proof
+    // 14). Fail closed: unjudged is not alike.
+    if a.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+        || b.chars().take(MAX_ANALYZE_CHARS + 1).count() > MAX_ANALYZE_CHARS
+    {
+        return false;
+    }
     a != b && skeleton(a) == skeleton(b)
 }
 
@@ -688,14 +702,16 @@ pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
 /// closing PDI mismatched). The result therefore contains
 /// exactly the two controls we added.
 pub fn wrap_isolate(text: &str) -> String {
-    let inner = sanitize(
-        text,
-        SanitizePolicy {
-            strip_overrides: true,
-            strip_all_explicit: true,
-            strip_invisibles: false,
-        },
-    );
+    // Strip the whole spoof-format set (explicit controls
+    // included), not merely the explicit ones: an inner ALM
+    // or Egyptian format control is still a direction/format
+    // control inside the isolate. ZWNJ/ZWJ and variation
+    // selectors are legitimate text and stay.
+    let inner: String = text
+        .chars()
+        .take(MAX_ANALYZE_CHARS)
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
+        .collect();
     format!("\u{2068}{inner}\u{2069}")
 }
 

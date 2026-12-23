@@ -295,7 +295,9 @@ fn is_psd(m: &[Vec<f64>]) -> bool {
             scale = scale.max(x.abs());
         }
     }
-    let tol = 1e-10 * scale.max(1.0);
+    // Relative to the matrix scale only: an absolute floor
+    // waved through a -1e-11 variance as PSD.
+    let tol = 1e-10 * scale;
     let mut a: Vec<Vec<f64>> = m.to_vec();
     for i in 0..n {
         let pivot = a[i][i];
@@ -948,7 +950,12 @@ pub fn mdp_policy_iteration(mdp: &Mdp, max_iterations: usize) -> Option<MdpSolut
             let best = q[s].iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x));
             // Switch only on a strict improvement over the
             // incumbent's value; ties keep the incumbent.
-            if best > values[s] + 1e-12 * (1.0 + values[s].abs()) {
+            // The threshold is relative to the Q-value
+            // scale: an absolute 1e-12 floor kept the worse
+            // action (and claimed convergence) when every
+            // reward was ~1e-13.
+            let q_scale = q[s].iter().fold(values[s].abs(), |a, &x| a.max(x.abs()));
+            if best > values[s] + 1e-12 * q_scale {
                 policy[s] = greedy_from_q(&q[s..=s])[0];
                 changed = true;
             }
@@ -2033,15 +2040,24 @@ impl Counter<'_> {
             // Every completion of the free variables is a
             // model: add 2^free, saturating at the cap.
             let free = assignment.iter().filter(|v| v.is_none()).count();
-            let add = if free >= 64 { u64::MAX } else { 1u64 << free };
             let room = self.cap.saturating_sub(self.count);
-            if add >= room {
+            if free >= 64 {
+                // True addend 2^free exceeds u64::MAX >= room:
+                // saturating it at u64::MAX made it equal the
+                // room exactly and reported a false exact
+                // count.
                 self.count = self.cap;
-                if add > room {
-                    self.stopped = true;
-                }
+                self.stopped = true;
             } else {
-                self.count += add;
+                let add = 1u64 << free;
+                if add >= room {
+                    self.count = self.cap;
+                    if add > room {
+                        self.stopped = true;
+                    }
+                } else {
+                    self.count += add;
+                }
             }
             return;
         }
@@ -2390,13 +2406,22 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
     let mut current: Vec<i32> = Vec::new();
     let mut ended = false;
     for line in text.lines() {
-        let line = line.trim();
-        if ended || line.is_empty() {
+        // ASCII whitespace only: Unicode spaces (NBSP,
+        // ideographic space, ...) are not DIMACS separators
+        // and must not be trimmed/split away as if they were.
+        let line = line.trim_ascii();
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with('c') && (line.len() == 1 || line[1..].starts_with(char::is_whitespace))
+        if line.starts_with('c')
+            && (line.len() == 1 || line[1..].starts_with(|c: char| c.is_ascii_whitespace()))
         {
             continue;
+        }
+        // Strict: anything but blanks/comments after the `%`
+        // end marker is garbage, not silently skipped.
+        if ended {
+            return None;
         }
         if line == "%" {
             ended = true;
@@ -2406,8 +2431,14 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             if header.is_some() || !clauses.is_empty() || !current.is_empty() {
                 return None;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
             if parts.len() != 4 || parts[0] != "p" || parts[1] != "cnf" {
+                return None;
+            }
+            // Digits only: usize parsing accepts a leading '+'.
+            if !parts[2].bytes().all(|b| b.is_ascii_digit())
+                || !parts[3].bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let vars: usize = parts[2].parse().ok()?;
@@ -2419,10 +2450,21 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             continue;
         }
         let (vars, _) = header?;
-        for token in line.split_whitespace() {
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        for (idx, token) in tokens.iter().enumerate() {
+            let token = *token;
             if token == "%" {
+                if idx + 1 != tokens.len() {
+                    return None; // trailing garbage after %
+                }
                 ended = true;
                 break;
+            }
+            if token.starts_with('+') || token == "-0" {
+                // "-0" is not a clause terminator in canonical
+                // DIMACS; it parsed as 0 and silently ended
+                // the clause.
+                return None;
             }
             // Parse as i64 so -2147483648 is a range refusal,
             // not a parse wrap.
@@ -2831,14 +2873,27 @@ pub fn persistence_entropy(bars: &[PersistenceBar], dimension: usize) -> Option<
         .filter(|b| b.dimension == dimension)
         .filter_map(|b| b.persistence())
         .collect();
-    let total: f64 = lengths.iter().sum();
-    if lengths.is_empty() || !(total > 0.0) || !total.is_finite() {
+    if lengths.is_empty() {
+        return None;
+    }
+    // Scale by the longest bar: the raw total overflowed to
+    // inf for two 1e308 bars, refusing an entropy of ln 2.
+    // Shares are scale-invariant.
+    let max_length = lengths.iter().copied().fold(0.0f64, f64::max);
+    if !(max_length > 0.0) || !max_length.is_finite() {
+        return None;
+    }
+    let scaled: Vec<f64> = lengths.iter().map(|l| l / max_length).collect();
+    let total: f64 = scaled.iter().sum();
+    if !(total > 0.0) || !total.is_finite() {
         return None;
     }
     let mut entropy = 0.0;
-    for length in lengths {
+    for length in scaled {
         let p = length / total;
-        entropy -= p * p.ln();
+        if p > 0.0 {
+            entropy -= p * p.ln();
+        }
     }
     entropy.is_finite().then_some(entropy)
 }

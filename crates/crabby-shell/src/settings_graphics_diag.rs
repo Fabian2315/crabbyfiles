@@ -181,6 +181,34 @@ fn check_field(field: &'static str, value: &str, max_len: usize) -> Result<(), G
     Ok(())
 }
 
+/// True only for a real calendar date in `YYYY-MM-DD` form
+/// (the documented driver-date format), years 1900..=2100.
+fn valid_driver_date(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        b[range].iter().try_fold(0u32, |acc, d| {
+            d.is_ascii_digit().then(|| acc * 10 + u32::from(d - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day)) = (num(0..4), num(5..7), num(8..10)) else {
+        return false;
+    };
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day <= days
+}
+
 /// True when a driver version was not really reported.
 fn driver_missing(version: &str) -> bool {
     let v = version.trim();
@@ -366,6 +394,11 @@ impl GraphicsDiagReport {
             }
             if adapter.driver_date.trim().is_empty() {
                 out.push(format!("{name}: driver date was not reported"));
+            } else if !valid_driver_date(&adapter.driver_date) {
+                out.push(format!(
+                    "{name}: driver date {:?} is not a valid YYYY-MM-DD date",
+                    adapter.driver_date.trim()
+                ));
             }
             if adapter.vram_mb == 0 {
                 out.push(format!("{name}: video memory was not reported"));
@@ -827,5 +860,32 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_garbage_driver_date_is_a_problem_not_a_clean_report() {
+        let report = GraphicsDiagReport {
+            adapters: vec![DisplayAdapter {
+                name: "GPU".into(),
+                vendor: "Vendor".into(),
+                driver_version: "1.0".into(),
+                driver_date: "banana".into(),
+                vram_mb: 8192,
+                feature_level: FeatureLevel::D3d12,
+                outputs: 1,
+            }],
+            os_build: "26100".into(),
+            directx_equivalent: "DirectX 12".into(),
+            ..GraphicsDiagReport::default()
+        };
+        assert!(
+            report.problems().iter().any(|p| p.contains("driver date")),
+            "unparseable driver date counted as reported: {:?}",
+            report.problems()
+        );
     }
 }

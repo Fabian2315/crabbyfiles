@@ -354,6 +354,172 @@ fn header(page: &Page) -> Row {
     }
 }
 
+// ---------- stepper specs (shell-next10) ----------
+//
+// Steppers were percent-only in the registry: non-percent rows
+// (hover delay ms, snap gap px, repeat rate /s, retention days)
+// refused every write, percent rows outside 0..=100 (speaking
+// rate 50..=200%, master ratio 20..=80%) were clamped to the
+// wrong range, and host-apply replay divided every delta by 5
+// regardless of the native step size. The table below is sourced
+// from the native `apply` functions in settings_multitasking and
+// settings_time_language (step, min, max per native id); unknown
+// percent steppers keep the historic 5%/0..=100 behaviour and
+// unknown unit steppers step by unit with wide bounds. One spec
+// drives the GUI write, the stored-override overlay, and replay,
+// so the three cannot drift.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepperSpec {
+    pub step: i64,
+    pub min: i64,
+    pub max: i64,
+    pub unit: &'static str,
+}
+
+/// (native id suffix, step, min, max, unit) from native apply().
+const STEPPER_SPECS: &[(&str, i64, i64, i64, &str)] = &[
+    // settings_multitasking::apply
+    ("snap.hover_delay_ms", 100, 0, 2000, "ms"),
+    ("snap.gap_px", 2, 0, 32, "px"),
+    ("alt_tab.thumbnail_width_px", 20, 96, 480, "px"),
+    ("alt_tab.delay_ms", 50, 0, 1000, "ms"),
+    ("workspaces.count", 1, 1, 16, ""),
+    ("tiling.inner_gap_px", 2, 0, 64, "px"),
+    ("tiling.outer_gap_px", 2, 0, 64, "px"),
+    ("tiling.master_ratio_pct", 5, 20, 80, "%"),
+    ("tiling.master_count", 1, 1, 4, ""),
+    ("tiling.border_width_px", 1, 0, 8, "px"),
+    ("tiling.focus_delay_ms", 100, 0, 2000, "ms"),
+    ("shake.threshold_px", 5, 8, 200, "px"),
+    ("shake.required_reversals", 1, 2, 8, ""),
+    ("shake.window_ms", 100, 300, 3000, "ms"),
+    ("backgrounds.slideshow_interval_min", 5, 1, 1440, "min"),
+    ("agent.session_grant_minutes", 5, 0, 480, "min"),
+    ("audit.retention_days", 5, 1, 365, "days"),
+    ("audit.max_entries", 1000, 100, 100_000, ""),
+    // settings_time_language::apply
+    ("keyboard.repeat_delay_ms", 50, 100, 1000, "ms"),
+    ("keyboard.repeat_rate_per_sec", 5, 1, 50, "/s"),
+    ("speech.tts_rate_pct", 10, 50, 200, "%"),
+    ("agent.audit.retention_days", 30, 7, 3650, "days"),
+    // settings_gaming model bound (replay buffer <= 3600 s)
+    ("gaming.captures.replay_buffer", 5, 0, 3600, "s"),
+];
+
+/// Spec for a stepper row id + current value label. `None` only
+/// when the label carries no number at all (not a real stepper).
+pub fn stepper_spec(row_id: &str, label: &str) -> Option<StepperSpec> {
+    for (suffix, step, min, max, unit) in STEPPER_SPECS {
+        if row_id == *suffix || row_id.ends_with(&format!(".{suffix}")) {
+            return Some(StepperSpec {
+                step: *step,
+                min: *min,
+                max: *max,
+                unit,
+            });
+        }
+    }
+    parse_stepper_number(label)?;
+    let unit = stepper_unit(label);
+    Some(match unit {
+        "%" => StepperSpec {
+            step: 5,
+            min: 0,
+            max: 100,
+            unit: "%",
+        },
+        "ms" => StepperSpec {
+            step: 50,
+            min: 0,
+            max: 10_000,
+            unit: "ms",
+        },
+        "px" => StepperSpec {
+            step: 2,
+            min: 0,
+            max: 512,
+            unit: "px",
+        },
+        "min" => StepperSpec {
+            step: 5,
+            min: 0,
+            max: 1440,
+            unit: "min",
+        },
+        "s" => StepperSpec {
+            step: 5,
+            min: 0,
+            max: 3600,
+            unit: "s",
+        },
+        "days" => StepperSpec {
+            step: 5,
+            min: 0,
+            max: 3650,
+            unit: "days",
+        },
+        "/s" => StepperSpec {
+            step: 1,
+            min: 0,
+            max: 240,
+            unit: "/s",
+        },
+        _ => StepperSpec {
+            step: 1,
+            min: 0,
+            max: 1000,
+            unit: "",
+        },
+    })
+}
+
+/// Leading integer of a stepper label/value ("600 ms" -> 600,
+/// "110%" -> 110, "30/s" -> 30). None when there is no number.
+pub fn parse_stepper_number(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let end = t
+        .char_indices()
+        .find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && *c == '-')))
+        .map(|(i, _)| i)
+        .unwrap_or(t.len());
+    if end == 0 || (end == 1 && t.starts_with('-')) {
+        return None;
+    }
+    t[..end].parse().ok()
+}
+
+fn stepper_unit(label: &str) -> &'static str {
+    let t = label.trim();
+    for unit in ["%", "/s", "ms", "px", "min", "days", "s"] {
+        if t.ends_with(unit) {
+            return unit;
+        }
+    }
+    ""
+}
+
+pub fn format_stepper_value(spec: &StepperSpec, n: i64) -> String {
+    match spec.unit {
+        "" => format!("{n}"),
+        "%" | "/s" => format!("{n}{}", spec.unit),
+        unit => format!("{n} {unit}"),
+    }
+}
+
+/// One stepper write: current label + delta steps -> stored
+/// value, clamped to the spec range. Shared by GUI/agent/batch.
+pub fn stepper_write_value(row_id: &str, label: &str, delta: i32) -> Option<String> {
+    let spec = stepper_spec(row_id, label)?;
+    let cur = parse_stepper_number(label)?;
+    // Saturating: a forged label at i64::MAX must clamp to the
+    // spec range, not panic on add-overflow before the clamp.
+    let next = cur
+        .saturating_add((delta as i64).saturating_mul(spec.step))
+        .clamp(spec.min, spec.max);
+    Some(format_stepper_value(&spec, next))
+}
+
 /// Apply a persisted override (if any) to a converted row so the
 /// panel shows the confirmed stored value, not the model default.
 fn apply_override(cfg: &Config, r: &mut Row) {
@@ -374,6 +540,7 @@ fn apply_value(r: &mut Row, v: &str, source: &str) {
     // the row kind is ignored (model default shows), never
     // coerced — "yes"/"1"/"150%" must not silently flip a toggle
     // or peg a stepper.
+    let row_id = r.id.clone();
     let applied = match &mut r.kind {
         RowKind::Toggle { on, .. } => match v {
             "on" | "true" => {
@@ -394,10 +561,17 @@ fn apply_value(r: &mut Row, v: &str, source: &str) {
             None => false,
         },
         RowKind::Stepper { label, frac } => {
-            match v.strip_suffix('%').and_then(|n| n.parse::<i64>().ok()) {
-                Some(n) if (0..=100).contains(&n) => {
-                    *label = format!("{n}%");
-                    *frac = n as f32 / 100.0;
+            // Spec-driven: non-percent units and ranges outside
+            // 0..=100 are real values, not corruption. A stored
+            // value outside the spec range is still ignored.
+            match (stepper_spec(&row_id, label), parse_stepper_number(v)) {
+                (Some(spec), Some(n)) if (spec.min..=spec.max).contains(&n) => {
+                    *label = format_stepper_value(&spec, n);
+                    *frac = if spec.max > spec.min {
+                        (n - spec.min) as f32 / (spec.max - spec.min) as f32
+                    } else {
+                        0.0
+                    };
                     true
                 }
                 _ => false,
@@ -1081,20 +1255,36 @@ fn apps_rows(module: &str) -> Vec<Row> {
     let s = settings_apps::AppsSettings::default();
     let cfg = settings::load_config_file();
     let lang = Lang::from_id(cfg.get_string("time.language").unwrap_or("en-us"));
-    // Uninstall picker: installed Flatpak apps discovered from
-    // the filesystem (no spawn while rendering). The choice is
+    // Uninstall picker: installed apps discovered from the
+    // filesystem (Flatpak roots on Linux, WinGet Packages on
+    // Windows; no spawn while rendering) through the same entry
+    // point the confirmed executor re-checks. The choice is
     // stored as an override; the danger button below is the
-    // confirmation gate and the executor re-checks protection.
-    let flatpaks = settings_apps::discover_flatpak_apps(&settings_apps::flatpak_app_roots(
-        &settings::home_dir(),
-    ));
-    let uninstall_choice = if flatpaks.is_empty() {
+    // confirmation gate and system packages stay protected.
+    let os = settings_personalization::OsKind::current();
+    let home = settings::home_dir();
+    let discovered = settings_apps::discover_uninstallable_apps(
+        os,
+        &home,
+        &settings_apps::local_app_data_dir(&home),
+    );
+    let uninstall_choice = if discovered.is_empty() {
         row(
             module,
             "uninstall.target",
             "Uninstall an app".into(),
-            "No Flatpak apps found on this host; system packages are never uninstalled by Crabby"
-                .into(),
+            match os {
+                settings_personalization::OsKind::Windows => {
+                    "No winget packages found on this host; system packages are never uninstalled by Crabby"
+                }
+                settings_personalization::OsKind::MacOs => {
+                    "Unavailable on macOS: bundle removal is not an operation Crabby fakes"
+                }
+                _ => {
+                    "No Flatpak apps found on this host; system packages are never uninstalled by Crabby"
+                }
+            }
+            .into(),
             RowKind::Info("None found".into()),
         )
     } else {
@@ -1102,9 +1292,17 @@ fn apps_rows(module: &str) -> Vec<Row> {
             module,
             "uninstall.target",
             "Uninstall an app".into(),
-            "Pick an installed Flatpak app, then confirm below. User data is kept.".into(),
+            match os {
+                settings_personalization::OsKind::Windows => {
+                    "Pick an installed winget package, then confirm below. Protected system packages refuse; user data is kept."
+                }
+                _ => {
+                    "Pick an installed Flatpak app, then confirm below. User data is kept."
+                }
+            }
+            .into(),
             RowKind::Choice {
-                options: flatpaks.iter().map(|a| a.id.clone()).collect(),
+                options: discovered.iter().map(|a| a.id.clone()).collect(),
                 selected: 0,
             },
         )
@@ -1493,19 +1691,14 @@ fn apply_core_overlay(cfg: &Config, snap: &settings::Snapshot, r: &mut Row) {
                 None => false,
             }
         }
-        RowKind::Stepper { label, frac } => {
-            match value
-                .strip_suffix('%')
-                .and_then(|n| n.trim().parse::<i64>().ok())
-            {
-                Some(n) if (0..=100).contains(&n) => {
-                    *label = format!("{n}%");
-                    *frac = n as f32 / 100.0;
-                    true
-                }
-                _ => false,
+        RowKind::Stepper { label, frac } => match parse_stepper_number(&value) {
+            Some(n) if (0..=100).contains(&n) => {
+                *label = format!("{n}%");
+                *frac = n as f32 / 100.0;
+                true
             }
-        }
+            _ => false,
+        },
         _ => false,
     };
     if applied && !r.desc.contains("core backend") {
@@ -1748,9 +1941,8 @@ fn apply_dispatched_write(
             settings::apply(&mut s, core_id, Action::Choice(index))
         }
         (RowKind::Stepper { label, .. }, Action::Step(d)) => {
-            let n: i64 = label
-                .strip_suffix('%')
-                .and_then(|v| v.trim().parse().ok())
+            let n: i64 = parse_stepper_number(label)
+                .filter(|_| label.trim().ends_with('%'))
                 .ok_or_else(|| format!("{} is not a percent stepper", row.label))?;
             let pct = (n + d as i64 * 5).clamp(0, 100) as u8;
             let effect = settings::set_stepper_value(&mut s, core_id, pct)
@@ -1961,7 +2153,7 @@ fn override_bool(overrides: &[(String, String)], native: &str) -> Option<bool> {
 /// Replay stored overrides through a module's native `apply`
 /// (toggle flips only when the stored value differs from the
 /// model default; choices replay by option index; percent
-/// steppers replay in 5% steps, matching the registry stepper).
+/// steppers replay in native step sizes via `stepper_spec`).
 fn replay_overrides<F>(rows: &[Row], overrides: &[(String, String)], mut apply: F)
 where
     F: FnMut(&str, Action),
@@ -1990,14 +2182,17 @@ where
                 }
             }
             RowKind::Stepper { label, .. } => {
-                let cur = label
-                    .strip_suffix('%')
-                    .and_then(|n| n.trim().parse::<i64>().ok());
-                let want = value
-                    .strip_suffix('%')
-                    .and_then(|n| n.trim().parse::<i64>().ok());
-                if let (Some(cur), Some(want)) = (cur, want) {
-                    let steps = ((want - cur) as f64 / 5.0).round() as i32;
+                // Native step size from the spec table: replaying
+                // a 600 ms hover delay in 5-unit steps (the old
+                // percent assumption) landed nowhere near it, and
+                // non-percent values never replayed at all.
+                if let (Some(spec), Some(cur), Some(want)) = (
+                    stepper_spec(native, label),
+                    parse_stepper_number(label),
+                    parse_stepper_number(value),
+                ) {
+                    let want = want.clamp(spec.min, spec.max);
+                    let steps = ((want - cur) as f64 / spec.step as f64).round() as i32;
                     if steps != 0 {
                         apply(native, Action::Step(steps));
                     }
@@ -2238,6 +2433,12 @@ fn build_privacy(cfg: &Config) -> settings_privacy_security::PrivacySecuritySett
     s
 }
 
+/// Live Search settings (ext.search overrides over defaults),
+/// for hosts that must honour history/private-mode policy.
+pub fn search_settings(cfg: &Config) -> settings_search::SearchSettings {
+    build_search(cfg)
+}
+
 fn build_search(cfg: &Config) -> settings_search::SearchSettings {
     let text = text_overlay(
         &settings_search::SearchSettings::default().to_text(),
@@ -2445,10 +2646,14 @@ fn apply_host_button(row: &Row) -> Option<Result<String, String>> {
             if target.is_empty() {
                 "Uninstall not run: pick an app in the uninstall list first".into()
             } else {
-                let roots = settings_apps::flatpak_app_roots(&settings::home_dir());
-                match settings_apps::discover_flatpak_apps(&roots)
-                    .into_iter()
-                    .find(|a| a.id == target)
+                let home = settings::home_dir();
+                match settings_apps::discover_uninstallable_apps(
+                    os,
+                    &home,
+                    &settings_apps::local_app_data_dir(&home),
+                )
+                .into_iter()
+                .find(|a| a.id == target)
                 {
                     Some(app) => {
                         let plan = settings_apps::UninstallPlan {
@@ -2467,7 +2672,7 @@ fn apply_host_button(row: &Row) -> Option<Result<String, String>> {
                         settings_apps::execute_uninstall_with(&runner, os, &plan, &app).message
                     }
                     None => format!(
-                        "Uninstall not run: {target} is not an installed Flatpak app on this host"
+                        "Uninstall not run: {target} is not an installed app Crabby can uninstall on this host"
                     ),
                 }
             }
@@ -3253,13 +3458,11 @@ pub fn apply_write(
             }
         }
         (RowKind::Stepper { label, .. }, Action::Step(d)) => {
-            // Non-percent steppers refuse instead of silently
-            // resetting to 50% (the old unwrap_or(50) data loss).
-            let n: i64 = label
-                .strip_suffix('%')
-                .and_then(|v| v.trim().parse().ok())
-                .ok_or_else(|| format!("{} is not a percent stepper", row.label))?;
-            format!("{}%", (n + d as i64 * 5).clamp(0, 100))
+            // Spec-driven step/range/unit: ms/px/min/days rows
+            // write real values instead of refusing, and percent
+            // rows outside 0..=100 clamp to their native range.
+            stepper_write_value(&row.id, label, d)
+                .ok_or_else(|| format!("{} is not a stepper", row.label))?
         }
         (RowKind::Button { .. }, Action::Press) => "requested".into(),
         _ => return Err(format!("{} is read-only", row.label)),
@@ -4721,6 +4924,92 @@ mod tests {
         assert_eq!(
             deep_link(Category::TimeLanguage, "time.language"),
             "settings://time-language/time.language"
+        );
+    }
+
+    #[test]
+    fn stepper_specs_cover_native_units_and_ranges() {
+        // Non-percent native steppers write real values.
+        assert_eq!(
+            stepper_write_value("ext.multitasking.snap.hover_delay_ms", "500 ms", 1).as_deref(),
+            Some("600 ms")
+        );
+        assert_eq!(
+            stepper_write_value("ext.multitasking.snap.gap_px", "8 px", -1).as_deref(),
+            Some("6 px")
+        );
+        assert_eq!(
+            stepper_write_value("ext.time_language.keyboard.repeat_rate_per_sec", "30/s", 1)
+                .as_deref(),
+            Some("35/s")
+        );
+        // Percent ranges outside 0..=100 clamp natively, not to 100.
+        assert_eq!(
+            stepper_write_value("ext.time_language.speech.tts_rate_pct", "100%", 1).as_deref(),
+            Some("110%")
+        );
+        assert_eq!(
+            stepper_write_value("ext.time_language.speech.tts_rate_pct", "200%", 1).as_deref(),
+            Some("200%")
+        );
+        assert_eq!(
+            stepper_write_value("ext.multitasking.tiling.master_ratio_pct", "80%", 1).as_deref(),
+            Some("80%")
+        );
+        // Unknown percent stepper keeps historic behaviour;
+        // numberless label refuses.
+        assert_eq!(
+            stepper_write_value("ext.gaming.level", "50%", 1).as_deref(),
+            Some("55%")
+        );
+        assert_eq!(stepper_write_value("ext.gaming.level", "High", 1), None);
+        // Overlay shows stored non-percent values; out-of-range
+        // stored values are ignored, never pegged.
+        let mut r = Row {
+            id: "ext.multitasking.snap.hover_delay_ms".into(),
+            label: "Hover delay".into(),
+            desc: String::new(),
+            kind: RowKind::Stepper {
+                label: "500 ms".into(),
+                frac: 0.25,
+            },
+        };
+        apply_value(&mut r, "600 ms", "stored override");
+        assert!(matches!(&r.kind, RowKind::Stepper { label, .. } if label == "600 ms"));
+        apply_value(&mut r, "99999 ms", "stored override");
+        assert!(
+            matches!(&r.kind, RowKind::Stepper { label, .. } if label == "600 ms"),
+            "out-of-range override must not peg the stepper"
+        );
+        // Replay uses native step size: 500 -> 800 ms is 3 steps
+        // of 100, not 60 steps of 5.
+        let rows = vec![Row {
+            id: "snap.hover_delay_ms".into(),
+            label: "Hover delay".into(),
+            desc: String::new(),
+            kind: RowKind::Stepper {
+                label: "500 ms".into(),
+                frac: 0.25,
+            },
+        }];
+        let mut steps = Vec::new();
+        replay_overrides(
+            &rows,
+            &[("snap.hover_delay_ms".into(), "800 ms".into())],
+            |id, action| steps.push((id.to_string(), action)),
+        );
+        assert_eq!(steps, vec![("snap.hover_delay_ms".into(), Action::Step(3))]);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_stepper_write_forged_label_does_not_overflow() {
+        assert_eq!(
+            stepper_write_value("ext.test.level", "9223372036854775807%", 1).as_deref(),
+            Some("100%")
         );
     }
 }
