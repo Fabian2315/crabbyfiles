@@ -9573,6 +9573,23 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         (&str, Option<&str>, Option<&str>),
         std::rc::Rc<Vec<(usize, usize, String, Vec<String>)>>,
     )> = Vec::new();
+    // Short-segment skip verdicts by segment text
+    // (proof223 perf: the skip below continued
+    // without caching, so a name repeating a short
+    // custom segment thousands of times beside one
+    // short segment re-ran its buried-source and
+    // sole-remainder scans at every occurrence).
+    // The verdict depends on the occurrence only
+    // through excluding itself as the sole
+    // remainder, and a repeated text's other
+    // occurrence is already in the shortish list
+    // the scan consults, so a repeat settles
+    // exactly as its first occurrence did.
+    let mut short_skip_cache: std::collections::HashMap<
+        &str,
+        bool,
+        std::hash::BuildHasherDefault<FastHasher>,
+    > = std::collections::HashMap::default();
     for (index, segment) in segments.iter().enumerate() {
         if segment.len() <= 4 {
             continue;
@@ -9624,94 +9641,103 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         }
         let short_segment = segment.len() <= 12;
         if short_segment && short_segments.len() < 2 {
-            // No remaining short pieces for the
-            // short-segment gate to spell, unless the
-            // segment buries a whole source name: a
-            // substring lookup, not candidate
-            // generation over every short segment of a
-            // many-distinct-segment custom name.
-            let buries_source = (0..segment.len()).any(|start| {
-                (start + 5..=segment.len()).any(|end| {
-                    segment.len() - (end - start) >= 3
-                        && source_names.contains(&segment[start..end])
-                })
-            });
-            // Or the segment buries a piece leaving
-            // a sole shortish segment as the
-            // remaining source material (proof209:
-            // `roma` buried with only `n` following
-            // was skipped whole, there being fewer
-            // than two short segments to gate on;
-            // proof210: the remainder spelled only
-            // confusably or edited, `9osj`/`90sjx`
-            // for `90sj`, a two-character
-            // non-crossing piece leaving its
-            // remainder whole in the sole segment,
-            // `eu` leaving `ch`, or the buried piece
-            // itself spelled confusably or as a
-            // five-character edited spelling,
-            // `r0ma`/`romxa`, likewise escaped).
-            let leaves_sole_short = shortish_distinct <= 144
-                && (0..segment.len().saturating_sub(1)).any(|start| {
-                    (start + 2..=(start + 5).min(segment.len())).any(|end| {
-                        let window = &segment[start..end];
-                        let Some(readings) = confusable_segment_readings(window) else {
-                            return false;
-                        };
-                        let mut candidate_pieces: Vec<String> = Vec::new();
-                        for reading in &readings {
-                            if pieces.contains_key(reading.as_str())
-                                && !candidate_pieces.contains(reading)
-                            {
-                                candidate_pieces.push(reading.clone());
-                            }
-                            let mut keys = vec![reading.clone()];
-                            for position in 0..reading.len() {
-                                let mut deletion = String::with_capacity(reading.len() - 1);
-                                deletion.push_str(&reading[..position]);
-                                deletion.push_str(&reading[position + 1..]);
-                                if pieces.contains_key(&deletion)
-                                    && !candidate_pieces.contains(&deletion)
+            if let Some(skip) = short_skip_cache.get(segment) {
+                if *skip {
+                    continue;
+                }
+            } else {
+                // No remaining short pieces for the
+                // short-segment gate to spell, unless the
+                // segment buries a whole source name: a
+                // substring lookup, not candidate
+                // generation over every short segment of a
+                // many-distinct-segment custom name.
+                let buries_source = (0..segment.len()).any(|start| {
+                    (start + 5..=segment.len()).any(|end| {
+                        segment.len() - (end - start) >= 3
+                            && source_names.contains(&segment[start..end])
+                    })
+                });
+                // Or the segment buries a piece leaving
+                // a sole shortish segment as the
+                // remaining source material (proof209:
+                // `roma` buried with only `n` following
+                // was skipped whole, there being fewer
+                // than two short segments to gate on;
+                // proof210: the remainder spelled only
+                // confusably or edited, `9osj`/`90sjx`
+                // for `90sj`, a two-character
+                // non-crossing piece leaving its
+                // remainder whole in the sole segment,
+                // `eu` leaving `ch`, or the buried piece
+                // itself spelled confusably or as a
+                // five-character edited spelling,
+                // `r0ma`/`romxa`, likewise escaped).
+                let leaves_sole_short = shortish_distinct <= 144
+                    && (0..segment.len().saturating_sub(1)).any(|start| {
+                        (start + 2..=(start + 5).min(segment.len())).any(|end| {
+                            let window = &segment[start..end];
+                            let Some(readings) = confusable_segment_readings(window) else {
+                                return false;
+                            };
+                            let mut candidate_pieces: Vec<String> = Vec::new();
+                            for reading in &readings {
+                                if pieces.contains_key(reading.as_str())
+                                    && !candidate_pieces.contains(reading)
                                 {
-                                    candidate_pieces.push(deletion.clone());
+                                    candidate_pieces.push(reading.clone());
                                 }
-                                keys.push(deletion);
-                            }
-                            for key in &keys {
-                                if let Some(candidates) = pieces_by_deletion.get(key) {
-                                    for piece in candidates {
-                                        if edit_distance_one(reading, piece)
-                                            && !candidate_pieces.contains(piece)
-                                        {
-                                            candidate_pieces.push(piece.clone());
+                                let mut keys = vec![reading.clone()];
+                                for position in 0..reading.len() {
+                                    let mut deletion = String::with_capacity(reading.len() - 1);
+                                    deletion.push_str(&reading[..position]);
+                                    deletion.push_str(&reading[position + 1..]);
+                                    if pieces.contains_key(&deletion)
+                                        && !candidate_pieces.contains(&deletion)
+                                    {
+                                        candidate_pieces.push(deletion.clone());
+                                    }
+                                    keys.push(deletion);
+                                }
+                                for key in &keys {
+                                    if let Some(candidates) = pieces_by_deletion.get(key) {
+                                        for piece in candidates {
+                                            if edit_distance_one(reading, piece)
+                                                && !candidate_pieces.contains(piece)
+                                            {
+                                                candidate_pieces.push(piece.clone());
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        candidate_pieces.iter().any(|piece| {
-                            pieces.get(piece).is_some_and(|sources| {
-                                sources.iter().any(|source| {
-                                    source.match_indices(piece.as_str()).any(|(offset, _)| {
-                                        let remaining = format!(
-                                            "{}{}",
-                                            &source[..offset],
-                                            &source[offset + piece.len()..]
-                                        );
-                                        !remaining.is_empty()
-                                            && shortish_segments.iter().any(|(position, sole)| {
-                                                *position != index
-                                                    && sole_near(&remaining, sole)
-                                                    && remainder_matches(&remaining, sole)
-                                            })
+                            candidate_pieces.iter().any(|piece| {
+                                pieces.get(piece).is_some_and(|sources| {
+                                    sources.iter().any(|source| {
+                                        source.match_indices(piece.as_str()).any(|(offset, _)| {
+                                            let remaining = format!(
+                                                "{}{}",
+                                                &source[..offset],
+                                                &source[offset + piece.len()..]
+                                            );
+                                            !remaining.is_empty()
+                                                && shortish_segments.iter().any(
+                                                    |(position, sole)| {
+                                                        *position != index
+                                                            && sole_near(&remaining, sole)
+                                                            && remainder_matches(&remaining, sole)
+                                                    },
+                                                )
+                                        })
                                     })
                                 })
                             })
                         })
-                    })
-                });
-            if !buries_source && !leaves_sole_short {
-                continue;
+                    });
+                short_skip_cache.insert(segment, !buries_source && !leaves_sole_short);
+                if !buries_source && !leaves_sole_short {
+                    continue;
+                }
             }
         }
         let (found, edited, whole_sources) = candidate_cache.entry(segment).or_insert_with(|| {
@@ -11625,9 +11651,6 @@ fn permuted_segment_predefined_name(
         // settles each entering segment in O(1)).
         let mut body_counts: Vec<u32> = Vec::new();
         let mut body_distinct: Vec<u32> = Vec::new();
-        let mut skip_letters_buf: Vec<u32> = Vec::new();
-        let mut skip_digits_buf: Vec<u32> = Vec::new();
-        let mut combo_buf: Vec<usize> = Vec::new();
         let mut segment_id_map: std::collections::HashMap<
             &str,
             u32,
@@ -12372,127 +12395,356 @@ fn permuted_segment_predefined_name(
                                     != 0;
                         }
                     }
-                    skip_letters_buf.clear();
-                    skip_letters_buf.extend(
-                        (skip_start..skip_end)
-                            .map(|position| segment_facts[letter_positions[position]].letters),
-                    );
-                    skip_digits_buf.clear();
-                    skip_digits_buf.extend(
-                        (skip_start..skip_end)
-                            .map(|position| segment_facts[letter_positions[position]].digits),
-                    );
-                    let skip_letters = &skip_letters_buf;
-                    let skip_digits = &skip_digits_buf;
-                    for skips in 1..=28usize {
-                        if !skip_gates[skips] || window_segments < skips + 2 {
-                            continue;
-                        }
-                        let span = skip_end.saturating_sub(skip_start);
-                        if span < skips {
-                            continue;
-                        }
-                        combo_buf.clear();
-                        combo_buf.extend(0..skips);
-                        let combo = &mut combo_buf;
-                        // The skipped letters, maintained
-                        // as the combination advances
-                        // (proof219 perf: re-summing the
-                        // combination at every one of
-                        // millions of combinations).
-                        let mut combo_letters: u32 = skip_letters[..skips].iter().sum();
-                        'combos: loop {
-                            let remaining_letters = run_letters - combo_letters;
-                            // The remaining letters must be
-                            // a count some base the window
-                            // mask covers can spell, not
-                            // merely inside the gate's range
-                            // (proof214 perf: most skip
-                            // combinations of a decoy window
-                            // leave a count no base spells,
-                            // and each was charged the
-                            // remaining-counts copy and
-                            // bounds scan).
-                            let letter_gate = (3..=letter_cap).contains(&remaining_letters)
-                                && possible_remaining & (1u64 << remaining_letters) != 0;
-                            let remaining_digits = if letter_gate {
-                                eval_digits
-                                    - combo.iter().map(|offset| skip_digits[*offset]).sum::<u32>()
-                            } else {
-                                0
-                            };
-                            if letter_gate
-                                && !(window_segments - skips < 5
-                                    && remaining_letters + remaining_digits < 6)
-                            {
-                                let mut remaining_counts = *eval_counts;
-                                for offset in combo.iter() {
-                                    for (count_index, count) in &distinct_count_pairs[segment_ids
+                    // Skip combinations by branch and
+                    // bound over the skippable positions,
+                    // largest segment first (proof223
+                    // perf: enumerating every combination
+                    // of a window and only then settling
+                    // its remaining letters and counts
+                    // charged millions of combinations
+                    // whose remaining run no base spells
+                    // -- a window of custom segments and
+                    // edited pieces keeps at most the
+                    // few segments its letter cap and
+                    // per-letter bounds allow, and every
+                    // other combination was settled
+                    // dead one by one). A branch is
+                    // pruned only on a condition every
+                    // combination under it fails: the
+                    // remaining letter count it can
+                    // still reach spells no candidate,
+                    // a kept segment takes a letter past
+                    // the bound either count branch
+                    // allows, or skipping took the last
+                    // spelling of a character every
+                    // candidate of a reachable letter
+                    // count misses by two or more. The
+                    // combinations evaluated, and the
+                    // budget each is charged, are
+                    // exactly those the enumeration
+                    // evaluated: a pruned combination
+                    // failed its letter, count or mask
+                    // gate before any charge.
+                    let span = skip_end.saturating_sub(skip_start);
+                    // Set up the branch and bound only
+                    // when some skip count can run
+                    // (proof223 perf: the setup sorted
+                    // and allocated per window even when
+                    // every gate failed, which millions
+                    // of decoy windows pay for no
+                    // combination at all).
+                    if (1..=28usize).any(|skips| {
+                        skip_gates[skips] && window_segments >= skips + 2 && span >= skips
+                    }) {
+                        let mut order: Vec<usize> = (0..span).collect();
+                        order.sort_by_key(|&offset| {
+                            std::cmp::Reverse(
+                                segment_facts[letter_positions[skip_start + offset]].letters,
+                            )
+                        });
+                        let ordered_pairs: Vec<&[(usize, u32)]> =
+                            order
+                                .iter()
+                                .map(|&offset| {
+                                    &distinct_count_pairs[segment_ids
                                         [letter_positions[skip_start + offset]]
-                                        as usize]
-                                    {
-                                        remaining_counts[*count_index] -= *count;
-                                    }
-                                }
-                                if counts_possible(&remaining_counts, window_mask)
-                                    && remaining_possible(
-                                        &remaining_counts,
-                                        remaining_letters,
-                                        window_mask,
-                                    )
-                                {
-                                    if budget == 0 {
-                                        return true;
-                                    }
-                                    budget -= 1;
-                                    let skipped: Vec<usize> = combo
-                                        .iter()
-                                        .map(|offset| letter_positions[skip_start + offset])
-                                        .collect();
-                                    let run: Vec<&str> = segments[start_seg..=end_seg]
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(offset, _)| {
-                                            !skipped.contains(&(start_seg + offset))
-                                        })
-                                        .map(|(_, segment)| *segment)
-                                        .collect();
-                                    if evaluate_split_run(
-                                        &run,
-                                        &remaining_counts,
-                                        remaining_letters,
-                                        remaining_digits,
-                                        &mut targets,
-                                        &mut families,
-                                        &mut dead_runs,
-                                        &mut budget,
-                                    ) {
-                                        return true;
-                                    }
-                                }
+                                        as usize][..]
+                                })
+                                .collect();
+                        let ordered_letters: Vec<u32> = order
+                            .iter()
+                            .map(|&offset| {
+                                segment_facts[letter_positions[skip_start + offset]].letters
+                            })
+                            .collect();
+                        let ordered_digits: Vec<u32> = order
+                            .iter()
+                            .map(|&offset| {
+                                segment_facts[letter_positions[skip_start + offset]].digits
+                            })
+                            .collect();
+                        let mut letter_prefix = vec![0u32; span + 1];
+                        for index in 0..span {
+                            letter_prefix[index + 1] =
+                                letter_prefix[index] + ordered_letters[index];
+                        }
+                        let base_letters = run_letters - letter_prefix[span];
+                        let base_digits = eval_digits - ordered_digits.iter().sum::<u32>();
+                        let mut base_counts = *eval_counts;
+                        for pairs in &ordered_pairs {
+                            for (count_index, count) in *pairs {
+                                base_counts[*count_index] -= *count;
                             }
-                            let mut position = skips;
-                            loop {
-                                if position == 0 {
-                                    break 'combos;
-                                }
-                                position -= 1;
-                                if combo[position] < span - skips + position {
-                                    for offset in &combo[position..skips] {
-                                        combo_letters -= skip_letters[*offset];
-                                    }
-                                    combo[position] += 1;
-                                    for next in position + 1..skips {
-                                        combo[next] = combo[next - 1] + 1;
-                                    }
-                                    for offset in &combo[position..skips] {
-                                        combo_letters += skip_letters[*offset];
-                                    }
+                        }
+                        // The most segments any remaining run
+                        // of this window can keep: bounded by
+                        // the letter cap over its smallest
+                        // segments, and by each letter's
+                        // bound over the segments spelling
+                        // it least (proof223 perf, as above:
+                        // most skip counts of a hostile
+                        // window keep more segments than
+                        // either bound allows, and their
+                        // combinations were enumerated whole
+                        // to settle that).
+                        let mut max_keep = span;
+                        {
+                            let (mut sum, mut count) = (0u32, 0usize);
+                            for letters in ordered_letters.iter().rev() {
+                                sum += letters;
+                                if base_letters + sum > letter_cap {
                                     break;
                                 }
-                                if position == 0 {
-                                    break 'combos;
+                                count += 1;
+                            }
+                            max_keep = max_keep.min(count);
+                        }
+                        // Keeping fewer than span - 28
+                        // segments needs more skips than
+                        // any count allows, so no further
+                        // bound can change the outcome.
+                        let mut present = if max_keep + 28 < span {
+                            0
+                        } else {
+                            window_mask & !0x3ff
+                        };
+                        while present != 0 {
+                            let index = present.trailing_zeros() as usize;
+                            present &= present - 1;
+                            if base_counts[index] > bound_max[index] {
+                                max_keep = 0;
+                                break;
+                            }
+                            let allowance = bound_max[index] - base_counts[index];
+                            let mut counts: Vec<u32> = ordered_pairs
+                                .iter()
+                                .filter_map(|pairs| {
+                                    pairs
+                                        .iter()
+                                        .find(|(count_index, _)| *count_index == index)
+                                        .map(|(_, count)| *count)
+                                })
+                                .collect();
+                            let spelling = counts.len();
+                            counts.sort_unstable();
+                            let (mut sum, mut take) = (0u32, 0usize);
+                            for count in counts {
+                                sum += count;
+                                if sum > allowance {
+                                    break;
                                 }
+                                take += 1;
+                            }
+                            max_keep = max_keep.min(span - spelling + take);
+                            if max_keep + 28 < span {
+                                break;
+                            }
+                        }
+                        for skips in 1..=28usize {
+                            if !skip_gates[skips]
+                                || window_segments < skips + 2
+                                || span < skips
+                                || span - skips > max_keep
+                            {
+                                continue;
+                            }
+                            let need_keep_total = span - skips;
+                            let mut kept_counts = [0u32; 36];
+                            let mut possible_counts = *eval_counts;
+                            let mut possible_mask = 0u64;
+                            for index in 0..36 {
+                                if possible_counts[index] > 0 {
+                                    possible_mask |= 1u64 << index;
+                                }
+                            }
+                            let mut skipped_offsets: Vec<usize> = Vec::with_capacity(skips);
+                            // (position, stage, kept, skipped,
+                            // kept letters, kept digits, the
+                            // possible mask lost a character)
+                            type Frame = (usize, u8, usize, usize, u32, u32, bool);
+                            let mut stack: Vec<Frame> = vec![(0, 0, 0, 0, 0, 0, false)];
+                            while let Some(frame) = stack.pop() {
+                                let (index, stage, kept, skipped, kept_letters, kept_digits, lost) =
+                                    frame;
+                                if stage == 1 {
+                                    // Undo the skip of this
+                                    // position, then try keeping
+                                    // it.
+                                    for (count_index, count) in ordered_pairs[index] {
+                                        possible_counts[*count_index] += *count;
+                                        possible_mask |= 1u64 << count_index;
+                                    }
+                                    skipped_offsets.pop();
+                                    let keep_possible = kept < need_keep_total
+                                        && base_letters + kept_letters + ordered_letters[index]
+                                            <= letter_cap
+                                        && ordered_pairs[index].iter().all(
+                                            |(count_index, count)| {
+                                                *count_index < 10
+                                                    || base_counts[*count_index]
+                                                        + kept_counts[*count_index]
+                                                        + *count
+                                                        <= bound_max[*count_index]
+                                            },
+                                        );
+                                    if keep_possible {
+                                        for (count_index, count) in ordered_pairs[index] {
+                                            kept_counts[*count_index] += *count;
+                                        }
+                                        stack.push((
+                                            index,
+                                            2,
+                                            kept,
+                                            skipped,
+                                            kept_letters,
+                                            kept_digits,
+                                            false,
+                                        ));
+                                        stack.push((
+                                            index + 1,
+                                            0,
+                                            kept + 1,
+                                            skipped,
+                                            kept_letters + ordered_letters[index],
+                                            kept_digits + ordered_digits[index],
+                                            false,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                if stage == 2 {
+                                    for (count_index, count) in ordered_pairs[index] {
+                                        kept_counts[*count_index] -= *count;
+                                    }
+                                    continue;
+                                }
+                                if kept > need_keep_total || skipped > skips {
+                                    continue;
+                                }
+                                let remaining_positions = span - index;
+                                let need_keep = need_keep_total - kept;
+                                let need_skip = skips - skipped;
+                                if need_keep > remaining_positions
+                                    || need_skip > remaining_positions
+                                {
+                                    continue;
+                                }
+                                // The remaining letter counts
+                                // this branch can still spell:
+                                // keeping the smallest or the
+                                // largest of the positions left
+                                // (the order is largest first).
+                                let min_additional =
+                                    letter_prefix[span] - letter_prefix[span - need_keep];
+                                let max_additional =
+                                    letter_prefix[index + need_keep] - letter_prefix[index];
+                                let low = (base_letters + kept_letters + min_additional).max(3);
+                                let high =
+                                    (base_letters + kept_letters + max_additional).min(letter_cap);
+                                if low > high
+                                    || possible_remaining
+                                        & (((1u64 << (high + 1)) - 1) ^ ((1u64 << low) - 1))
+                                        == 0
+                                {
+                                    continue;
+                                }
+                                if lost
+                                    && !(low..=high).any(|remaining| {
+                                        possible_remaining & (1u64 << remaining) != 0
+                                            && candidate_masks_by_remaining[remaining as usize]
+                                                .iter()
+                                                .any(|candidate| {
+                                                    (candidate & !possible_mask).count_ones() <= 1
+                                                })
+                                    })
+                                {
+                                    continue;
+                                }
+                                if need_keep == remaining_positions
+                                    && (10..36).any(|count_index| {
+                                        possible_counts[count_index] > bound_max[count_index]
+                                    })
+                                {
+                                    continue;
+                                }
+                                if index == span {
+                                    let remaining_letters = base_letters + kept_letters;
+                                    let remaining_digits = base_digits + kept_digits;
+                                    if !(window_segments - skips < 5
+                                        && remaining_letters + remaining_digits < 6)
+                                    {
+                                        let mut remaining_counts = base_counts;
+                                        for count_index in 0..36 {
+                                            remaining_counts[count_index] +=
+                                                kept_counts[count_index];
+                                        }
+                                        if counts_possible(&remaining_counts, window_mask)
+                                            && remaining_possible(
+                                                &remaining_counts,
+                                                remaining_letters,
+                                                window_mask,
+                                            )
+                                        {
+                                            if budget == 0 {
+                                                return true;
+                                            }
+                                            budget -= 1;
+                                            let skipped: Vec<usize> = skipped_offsets
+                                                .iter()
+                                                .map(|offset| letter_positions[skip_start + offset])
+                                                .collect();
+                                            let run: Vec<&str> = segments[start_seg..=end_seg]
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(offset, _)| {
+                                                    !skipped.contains(&(start_seg + offset))
+                                                })
+                                                .map(|(_, segment)| *segment)
+                                                .collect();
+                                            if evaluate_split_run(
+                                                &run,
+                                                &remaining_counts,
+                                                remaining_letters,
+                                                remaining_digits,
+                                                &mut targets,
+                                                &mut families,
+                                                &mut dead_runs,
+                                                &mut budget,
+                                            ) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // Skip this position first.
+                                stack.push((
+                                    index,
+                                    1,
+                                    kept,
+                                    skipped,
+                                    kept_letters,
+                                    kept_digits,
+                                    false,
+                                ));
+                                let mut lost = false;
+                                for (count_index, count) in ordered_pairs[index] {
+                                    possible_counts[*count_index] -= *count;
+                                    if possible_counts[*count_index] == 0 {
+                                        possible_mask &= !(1u64 << count_index);
+                                        lost = true;
+                                    }
+                                }
+                                skipped_offsets.push(order[index]);
+                                stack.push((
+                                    index + 1,
+                                    0,
+                                    kept,
+                                    skipped + 1,
+                                    kept_letters,
+                                    kept_digits,
+                                    lost,
+                                ));
                             }
                         }
                     }
