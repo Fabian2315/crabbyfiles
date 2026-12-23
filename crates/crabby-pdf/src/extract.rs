@@ -455,6 +455,13 @@ pub(crate) const MAX_ARRAY_ITEMS: usize = 262_144;
 /// materialising millions of runs first is the allocation
 /// the budget exists to prevent.
 const MAX_RUNS: usize = 1_000_000;
+/// Aggregate decoded-text bytes retained per extraction,
+/// across all runs/forms and both decode paths. The CMap
+/// path caps each decode call, but the plain-string path
+/// had no cap at all and neither bounded the total: many
+/// large `Tj` strings accumulated unbounded retained text
+/// with `truncated == false`.
+const MAX_EXTRACTED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Balanced `<< … >>` at `start` as latin-1 text plus bytes
 /// consumed; literal/hex strings inside are skipped as units
@@ -583,6 +590,7 @@ pub fn extract_runs_with_optional_content_capped(
 ) -> (Vec<TextRun>, bool) {
     let mut runs = Vec::new();
     let mut budget = MAX_FORM_EXPANSION_BYTES;
+    let mut text_budget = MAX_EXTRACTED_TEXT_BYTES;
     let mut truncated = false;
     extract_into(
         content,
@@ -593,6 +601,7 @@ pub fn extract_runs_with_optional_content_capped(
         0,
         &mut Vec::new(),
         &mut budget,
+        &mut text_budget,
         resolve,
         resolve_property_dict,
         &mut runs,
@@ -611,6 +620,7 @@ fn extract_into(
     depth: usize,
     stack: &mut Vec<u32>,
     budget: &mut usize,
+    text_budget: &mut usize,
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
@@ -623,10 +633,11 @@ fn extract_into(
         }
     };
     let show = |runs: &mut Vec<TextRun>,
-                text: String,
+                mut text: String,
                 state: &mut State,
                 visible: bool,
-                truncated: &mut bool| {
+                truncated: &mut bool,
+                text_budget: &mut usize| {
         if text.is_empty() {
             return;
         }
@@ -643,8 +654,24 @@ fn extract_into(
         // from a 12pt Tf).
         let x_scale = (state.ctm[0] * state.ctm[0] + state.ctm[1] * state.ctm[1]).sqrt();
         let y_scale = (state.ctm[2] * state.ctm[2] + state.ctm[3] * state.ctm[3]).sqrt();
-        if visible && runs.len() >= MAX_RUNS {
-            *truncated = true;
+        if visible {
+            // Aggregate retained-text budget (width above
+            // used the full text, so position advance stays
+            // true even when retention is capped).
+            if text.len() > *text_budget {
+                *truncated = true;
+                let mut end = *text_budget;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            *text_budget = text_budget.saturating_sub(text.len());
+        }
+        if visible && (runs.len() >= MAX_RUNS || text.is_empty()) {
+            if runs.len() >= MAX_RUNS {
+                *truncated = true;
+            }
         } else if visible {
             runs.push(TextRun {
                 text,
@@ -757,6 +784,7 @@ fn extract_into(
                                     depth,
                                     stack,
                                     budget,
+                                    text_budget,
                                     resolve,
                                     resolve_property_dict,
                                     runs,
@@ -816,16 +844,36 @@ fn extract_into(
                         state.line_x = 0.0;
                         state.line_y = 0.0;
                     }
+                    // Missing operands are malformed, not a
+                    // reset to defaults: fabricating leading
+                    // 0 / spacing 0 / scale 100 / no font
+                    // silently moves every following run.
                     "Tf" => {
-                        state.current_font = names.last().cloned();
-                        if let Some(size) = nums.last() {
+                        if let (Some(name), Some(size)) = (names.last(), nums.last()) {
+                            state.current_font = Some(name.clone());
                             state.font_size = *size;
                         }
                     }
-                    "TL" => state.leading = nums.last().copied().unwrap_or(0.0),
-                    "Tc" => state.char_spacing = nums.last().copied().unwrap_or(0.0),
-                    "Tw" => state.word_spacing = nums.last().copied().unwrap_or(0.0),
-                    "Tz" => state.h_scale = nums.last().copied().unwrap_or(100.0),
+                    "TL" => {
+                        if let Some(v) = nums.last() {
+                            state.leading = *v;
+                        }
+                    }
+                    "Tc" => {
+                        if let Some(v) = nums.last() {
+                            state.char_spacing = *v;
+                        }
+                    }
+                    "Tw" => {
+                        if let Some(v) = nums.last() {
+                            state.word_spacing = *v;
+                        }
+                    }
+                    "Tz" => {
+                        if let Some(v) = nums.last() {
+                            state.h_scale = *v;
+                        }
+                    }
                     "Td" | "TD" => {
                         if nums.len() >= 2 {
                             let (tx, ty) = (nums[nums.len() - 2], nums[nums.len() - 1]);
@@ -864,7 +912,7 @@ fn extract_into(
                             if visible && capped {
                                 *truncated = true;
                             }
-                            show(runs, text, &mut state, visible, truncated);
+                            show(runs, text, &mut state, visible, truncated, text_budget);
                         }
                     }
                     "TJ" => {
@@ -877,7 +925,7 @@ fn extract_into(
                                     if visible && capped {
                                         *truncated = true;
                                     }
-                                    show(runs, text, &mut state, visible, truncated);
+                                    show(runs, text, &mut state, visible, truncated, text_budget);
                                 }
                                 // Kern adjustment in thousandths of em;
                                 // negative moves right.
@@ -889,6 +937,13 @@ fn extract_into(
                         }
                     }
                     "'" | "\"" => {
+                        // `aw ac (string) "` also sets word
+                        // and char spacing; ignoring them
+                        // fabricated the advance width.
+                        if w == "\"" && nums.len() >= 2 {
+                            state.word_spacing = nums[nums.len() - 2];
+                            state.char_spacing = nums[nums.len() - 1];
+                        }
                         state.line_y -= if state.leading > 0.0 {
                             state.leading
                         } else {
@@ -903,7 +958,7 @@ fn extract_into(
                             if visible && capped {
                                 *truncated = true;
                             }
-                            show(runs, text, &mut state, visible, truncated);
+                            show(runs, text, &mut state, visible, truncated, text_budget);
                         }
                     }
                     _ => {}
@@ -939,6 +994,7 @@ fn enter_form(
     depth: usize,
     stack: &mut Vec<u32>,
     budget: &mut usize,
+    text_budget: &mut usize,
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
@@ -975,6 +1031,7 @@ fn enter_form(
         depth + 1,
         stack,
         budget,
+        text_budget,
         resolve,
         resolve_property_dict,
         runs,
@@ -1460,5 +1517,54 @@ mod proof19_tests {
         ];
         let text = layout_text(&runs);
         assert_eq!(text, "real", "non-finite runs leaked into layout: {text:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_missing_operands_do_not_reset_text_state() {
+        // A bare TL/Tc/Tw/Tz/Tf is malformed; fabricating the
+        // default (leading 0, spacing 0, scale 100, no font)
+        // silently moves/resizes every following run.
+        let content = b"BT /F1 20 Tf 30 TL 5 Tc 7 Tw 50 Tz \
+                        TL Tc Tw Tz Tf \
+                        100 700 Td (Hi) Tj T* (Yo) Tj ET";
+        let runs = extract_runs(content, &HashMap::new());
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[0].font_size, 20.0, "{runs:?}");
+        // Width: (2 glyphs*0.5*20 + 2*5 + 0 spaces*7) * 50/100.
+        assert_eq!(runs[0].width, 15.0, "{runs:?}");
+        // T* uses the surviving 30pt leading, not 20*1.2.
+        assert_eq!(runs[1].y, 670.0, "{runs:?}");
+    }
+
+    #[test]
+    fn proof27_quote_operator_applies_word_and_char_spacing() {
+        // `aw ac (string) "` sets Tw=aw and Tc=ac before
+        // showing on the next line; ignoring them fabricated
+        // the advance width (and following positions).
+        let content = b"BT /F1 10 Tf 100 700 Td (A B) Tj 4 3 (C D) \" ET";
+        let runs = extract_runs(content, &HashMap::new());
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        // (3 glyphs*0.5*10 + 3*3 + 1 space*4) * 100/100 = 28.
+        assert_eq!(runs[1].width, 28.0, "{runs:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_non_cmap_text_capped_and_signalled() {
+        let mut content = b"BT (".to_vec();
+        content.extend(std::iter::repeat(b'A').take(20 * 1024 * 1024));
+        content.extend_from_slice(b") Tj ET");
+        let (runs, truncated) = extract_runs_capped(&content, &HashMap::new());
+        assert!(truncated, "20MiB run reported complete");
+        let total: usize = runs.iter().map(|r| r.text.len()).sum();
+        assert!(total <= 16 * 1024 * 1024, "retained {total}");
     }
 }

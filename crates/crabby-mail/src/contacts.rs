@@ -62,6 +62,12 @@ pub fn normalize_email(email: &str) -> String {
 /// deliverability claim.
 pub fn plausible_email(email: &str) -> bool {
     let e = normalize_email(email);
+    // Quoted-string local parts and domain literals are real
+    // mailboxes (see `mailbox`); the shape check below stays
+    // as the typo guard for everything else.
+    if crate::mailbox::is_valid_mailbox(&e) {
+        return true;
+    }
     if e.is_empty() || e.len() > 254 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }

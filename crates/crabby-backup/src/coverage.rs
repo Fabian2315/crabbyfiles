@@ -218,15 +218,24 @@ impl CoveragePolicy {
         }
         let mut p = Self::default();
         let mut seen: HashSet<&str> = HashSet::new();
-        for raw in text.lines() {
-            let line = raw.trim();
+        for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
+            }
+            // Exact `key=value` only (proof130): writers emit
+            // no padding, and trim-repair would let a spliced
+            // line carry a second spelling past a reader that
+            // compares text. A single CRLF is line ending, not
+            // padding; doubled CR stays in the line and fails.
+            if line.trim() != line {
+                return Err(format!("padded coverage policy line {line:?}"));
             }
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| format!("bad coverage policy line {line:?}"))?;
-            let (key, value) = (key.trim(), value.trim());
+            if key.trim() != key || value.trim() != value {
+                return Err(format!("padded coverage policy line {line:?}"));
+            }
             if !seen.insert(key) {
                 return Err(format!("duplicate coverage policy key {key:?}"));
             }
@@ -977,5 +986,25 @@ mod tests {
         assert!(CoveragePolicy::from_text("rpo_secs=+3600\n").is_err());
         assert!(CoveragePolicy::from_text("rpo_secs=03600\n").is_err());
         assert!(CoveragePolicy::from_text("rpo_secs=3600\n").is_ok());
+    }
+    #[test]
+    fn proof130_policy_text_exact_no_trim_repair() {
+        // Writers emit exact `key=value`; padding is a second
+        // spelling a text-comparing reader would miss.
+        for bad in [
+            " rpo_secs=3600\n",
+            "rpo_secs=3600 \n",
+            "rpo_secs =3600\n",
+            "rpo_secs= 3600\n",
+            "\trpo_secs=3600\n",
+            "rpo_secs=3600\r\r\n",
+            " # comment\nrpo_secs=3600\n",
+            "\u{feff}rpo_secs=3600\n",
+            "rpo_secs\u{200b}=3600\n",
+            " \nrpo_secs=3600\n",
+        ] {
+            assert!(CoveragePolicy::from_text(bad).is_err(), "{bad:?}");
+        }
+        assert!(CoveragePolicy::from_text("# comment\n\nrpo_secs=3600\n").is_ok());
     }
 }

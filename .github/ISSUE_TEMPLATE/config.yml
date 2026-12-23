@@ -6,3 +6,6 @@ contact_links:
   - name: Privacy
     url: https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/PRIVACY.md
     about: No telemetry — what the app does and doesn't send.
+  - name: Contribute (humans and LLMs welcome)
+    url: https://crabbyfiles.com/contribute
+    about: Pick an agent-ready issue in the app you use most, or a human-needed hardware test.

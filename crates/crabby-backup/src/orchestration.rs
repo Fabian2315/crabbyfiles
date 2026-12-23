@@ -545,9 +545,18 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
         return plan;
     }
     let mut by_id: BTreeMap<&str, &JobNode> = BTreeMap::new();
+    let mut folded_ids: BTreeSet<String> = BTreeSet::new();
     for node in nodes {
         if !id_ok(&node.job_id) {
             plan.blockers.push(format!("bad job id {:?}", node.job_id));
+        }
+        // Case-fold duplicates: job folders collide on
+        // case-insensitive filesystems (proof100).
+        if !folded_ids.insert(node.job_id.to_ascii_lowercase())
+            && !by_id.contains_key(node.job_id.as_str())
+        {
+            plan.blockers
+                .push(format!("duplicate job id {}", node.job_id));
         }
         if by_id.insert(node.job_id.as_str(), node).is_some() {
             plan.blockers
@@ -666,7 +675,7 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
             index: plan.waves.len(),
             ..Wave::default()
         };
-        let mut groups_in_wave: BTreeSet<&str> = BTreeSet::new();
+        let mut groups_in_wave: BTreeSet<String> = BTreeSet::new();
         let mut window_full = false;
         for node in ready {
             if wave.jobs.len() >= policy.max_parallel {
@@ -677,8 +686,10 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
             if wave.cpu_units + cpu > policy.cpu_budget || wave.io_units + io > policy.io_budget {
                 continue; // a smaller job later may still fit
             }
+            // Case-fold: "Disk1"/"disk1" is one disk spelled
+            // twice and must never share a wave (proof100).
             if let Some(group) = node.exclusive_group.as_deref() {
-                if groups_in_wave.contains(group) {
+                if groups_in_wave.contains(&group.to_ascii_lowercase()) {
                     continue;
                 }
             }
@@ -720,7 +731,7 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
                 }
             }
             if let Some(group) = node.exclusive_group.as_deref() {
-                groups_in_wave.insert(group);
+                groups_in_wave.insert(group.to_ascii_lowercase());
             }
             let bonus = aging_bonus(node, policy);
             let reason = if node.depends_on.is_empty() {
