@@ -324,3 +324,17 @@ notifications arriving during other commands are not
 routed out of the command loop, and real
 Cyrus/Dovecot/Gmail proof (incl. overflow behaviour and
 `selected-delayed` timing) is still owed.
+IMAP Gmail/WITHIN/ID notes (2026-12-23): Gmail
+`X-GM-EXT-1` (labels FETCH/STORE/SEARCH, `X-GM-MSGID`/
+`X-GM-THRID` FETCH/SEARCH, `X-GM-RAW` search), RFC 5032
+WITHIN (`OLDER`/`YOUNGER`), and RFC 2971 ID are
+implemented at the protocol layer in `src/imap_gmail.rs`
++ `src/protocol.rs` (capability-gated by name, strict
+modified-UTF-7 label codec, bounded parsers, mock-server
+tests; ID announces product name/version/vendor only).
+Still owed/honest: sync/GUI wiring (Gmail labels still
+sync as folders, threading is still local, no label or
+raw-search GUI surface, ID is not sent automatically on
+connect), and real-Gmail proof (label encoding variants,
+system-label set, `X-GM-RAW` refusal codes) plus
+Cyrus/Dovecot WITHIN/ID proof.

@@ -185,6 +185,27 @@ limits: protocol layer only, sync/GUI still use plain
 `UID SEARCH` and local sort/thread (no paged/fuzzy GUI
 surface yet); no real-server proof yet.
 
+## Gmail X-GM-EXT-1 / WITHIN / IMAP ID (2026-12-23)
+
+`src/imap_gmail.rs` + `ImapClient` methods in
+`src/protocol.rs`: Gmail labels/IDs/search
+(`fetch_gmail_meta` for `X-GM-MSGID`/`X-GM-THRID`/
+`X-GM-LABELS`, `store_gmail_labels` add/remove/replace
+with optional `.SILENT`, and `ImapSearch` keys
+`gmail_raw`/`gmail_msgid`/`gmail_thrid`/`gmail_label`),
+RFC 5032 WITHIN age keys (`older_secs`/`younger_secs`),
+and RFC 2971 `identify` (product name/version/vendor
+only, never account or host data). Labels ride modified
+UTF-7 (RFC 3501 section 5.1.3) with a strict codec both
+ways; system labels (`\Inbox`, `\Sent`, ...) stay atoms.
+Every command is capability-gated by name (`X-GM-EXT-1`,
+`WITHIN`, `ID`) — an unadvertised extension is refused
+locally, nothing sent; `X-GM-RAW` is passed through as
+the server's own syntax, never interpreted locally.
+Honest limits: protocol layer only, sync/GUI still treat
+Gmail labels as folders and thread locally (no label
+surface yet); no real-Gmail proof yet.
+
 ## IMAP4rev2 / REPLACE / message limits (2026-12-23)
 
 `src/imap_rev2.rs` + `ImapClient` methods: RFC 9051 folded-in

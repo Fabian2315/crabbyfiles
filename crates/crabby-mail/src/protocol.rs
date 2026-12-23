@@ -179,6 +179,10 @@ use crate::imap_esearch::{
     sort_keys_wire, validate_search_charset, EsearchResult, EsearchReturn, PartialRange,
     SortCriterion, SortKey, ThreadAlgorithm, ThreadTreeNode,
 };
+use crate::imap_gmail::{
+    gmail_label_wire, gmail_labels_wire, imap_id_wire, parse_gmail_fetch_line, parse_imap_id_line,
+    validate_gmail_raw, within_wire, GmailFetch, WithinAge,
+};
 use crate::quota::{
     capabilities_offer_quota, parse_quota_responses, quota_resources_from_capabilities,
     validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
@@ -1049,6 +1053,21 @@ pub struct ImapSearch {
     /// criterion and the `SEARCH=FUZZY` capability, both
     /// enforced before anything is sent.
     pub fuzzy: bool,
+    /// RFC 5032 WITHIN: internal-date age keys in seconds
+    /// (`OLDER n` / `YOUNGER n`); needs the `WITHIN`
+    /// capability, enforced before anything is sent.
+    pub older_secs: Option<u64>,
+    pub younger_secs: Option<u64>,
+    /// Gmail `X-GM-RAW` query (Gmail search syntax, passed
+    /// through uninterpreted); needs `X-GM-EXT-1`.
+    pub gmail_raw: Option<String>,
+    /// Gmail `X-GM-MSGID` / `X-GM-THRID` 64-bit IDs; needs
+    /// `X-GM-EXT-1`.
+    pub gmail_msgid: Option<u64>,
+    pub gmail_thrid: Option<u64>,
+    /// Gmail `X-GM-LABELS` single-label key; needs
+    /// `X-GM-EXT-1`.
+    pub gmail_label: Option<String>,
 }
 
 impl ImapSearch {
@@ -1106,6 +1125,33 @@ impl ImapSearch {
         }
         if let Some(v) = &self.header_message_id {
             parts.push(format!("HEADER Message-ID {}", needle("HEADER", v)?));
+        }
+        if let Some(secs) = self.older_secs {
+            parts.push(within_wire(WithinAge::Older(secs))?);
+        }
+        if let Some(secs) = self.younger_secs {
+            parts.push(within_wire(WithinAge::Younger(secs))?);
+        }
+        if let Some(v) = &self.gmail_raw {
+            if self.fuzzy {
+                return invalid("X-GM-RAW cannot ride inside a FUZZY search key");
+            }
+            parts.push(format!("X-GM-RAW {}", validate_gmail_raw(v)?));
+        }
+        if let Some(id) = self.gmail_msgid {
+            if id == 0 {
+                return invalid("X-GM-MSGID must be non-zero");
+            }
+            parts.push(format!("X-GM-MSGID {id}"));
+        }
+        if let Some(id) = self.gmail_thrid {
+            if id == 0 {
+                return invalid("X-GM-THRID must be non-zero");
+            }
+            parts.push(format!("X-GM-THRID {id}"));
+        }
+        if let Some(v) = &self.gmail_label {
+            parts.push(format!("X-GM-LABELS {}", gmail_label_wire(v)?));
         }
         if let Some(v) = &self.uid_range {
             validate_uid_set(v)?;
@@ -2000,9 +2046,7 @@ impl<T: Transport> ImapClient<T> {
     /// advertises `SEARCH=FUZZY`.
     pub fn search(&mut self, criteria: &ImapSearch) -> MailResult<Vec<u64>> {
         let wire = criteria.to_criteria()?;
-        if criteria.fuzzy {
-            self.require_search_cap("SEARCH=FUZZY")?;
-        }
+        self.require_criteria_caps(criteria)?;
         let lines = self.command(&format!("UID SEARCH {wire}"), None)?;
         let mut out = Vec::new();
         for line in &lines {
@@ -2050,6 +2094,40 @@ impl<T: Transport> ImapClient<T> {
     /// RFC 6203 FUZZY search (`SEARCH=FUZZY`).
     pub fn supports_fuzzy(&self) -> bool {
         capabilities_offer_search(&self.capabilities, "SEARCH=FUZZY")
+    }
+    /// Gmail extensions (`X-GM-EXT-1`): labels, stable
+    /// message/thread IDs, raw Gmail search.
+    pub fn supports_gmail_ext(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "X-GM-EXT-1")
+    }
+    /// RFC 5032 WITHIN (`OLDER`/`YOUNGER` age keys).
+    pub fn supports_within(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "WITHIN")
+    }
+    /// RFC 2971 ID (client/server identification).
+    pub fn supports_imap_id(&self) -> bool {
+        capabilities_offer_search(&self.capabilities, "ID")
+    }
+
+    /// Capability gates for the criteria themselves, shared
+    /// by SEARCH/ESEARCH/SORT/ESORT/THREAD: FUZZY needs
+    /// `SEARCH=FUZZY`, age keys need `WITHIN`, Gmail keys
+    /// need `X-GM-EXT-1`. Refused locally, nothing sent.
+    fn require_criteria_caps(&mut self, criteria: &ImapSearch) -> MailResult<()> {
+        if criteria.fuzzy {
+            self.require_search_cap("SEARCH=FUZZY")?;
+        }
+        if criteria.older_secs.is_some() || criteria.younger_secs.is_some() {
+            self.require_search_cap("WITHIN")?;
+        }
+        if criteria.gmail_raw.is_some()
+            || criteria.gmail_msgid.is_some()
+            || criteria.gmail_thrid.is_some()
+            || criteria.gmail_label.is_some()
+        {
+            self.require_search_cap("X-GM-EXT-1")?;
+        }
+        Ok(())
     }
 
     fn require_search_cap(&mut self, capability: &str) -> MailResult<()> {
@@ -2107,9 +2185,7 @@ impl<T: Transport> ImapClient<T> {
         if options.relevancy && !criteria.fuzzy {
             return invalid("RELEVANCY return option needs a FUZZY search key (RFC 6203)");
         }
-        if criteria.fuzzy {
-            self.require_search_cap("SEARCH=FUZZY")?;
-        }
+        self.require_criteria_caps(criteria)?;
         Ok(())
     }
 
@@ -2166,9 +2242,7 @@ impl<T: Transport> ImapClient<T> {
         }
         let keys = sort_keys_wire(keys)?;
         self.require_search_cap("SORT")?;
-        if criteria.fuzzy {
-            self.require_search_cap("SEARCH=FUZZY")?;
-        }
+        self.require_criteria_caps(criteria)?;
         let lines = self.command(
             &format!("UID SORT {keys} {charset} {}", criteria.to_criteria()?),
             None,
@@ -2231,9 +2305,7 @@ impl<T: Transport> ImapClient<T> {
         self.require_selected("UID THREAD")?;
         validate_search_charset(charset)?;
         self.require_search_cap(algorithm.capability())?;
-        if criteria.fuzzy {
-            self.require_search_cap("SEARCH=FUZZY")?;
-        }
+        self.require_criteria_caps(criteria)?;
         let lines = self.command(
             &format!(
                 "UID THREAD {} {charset} {}",
@@ -2342,6 +2414,89 @@ impl<T: Transport> ImapClient<T> {
     /// contents this client has not enumerated.
     pub fn move_saved(&mut self, dest_folder: &str) -> MailResult<MoveResult> {
         self.saved_move_or_copy("MOVE", dest_folder)
+    }
+
+    /// `UID FETCH set (UID X-GM-MSGID X-GM-THRID
+    /// X-GM-LABELS)` (Gmail `X-GM-EXT-1`): stable cross-label
+    /// message ID, Gmail thread ID, and decoded label list
+    /// per message. Capability-gated; a malformed Gmail item
+    /// in any reply refuses the whole fetch by name rather
+    /// than returning half-trusted metadata.
+    pub fn fetch_gmail_meta(&mut self, uid_set: &str) -> MailResult<Vec<GmailFetch>> {
+        self.require_selected("UID FETCH X-GM")?;
+        validate_uid_set(uid_set)?;
+        self.require_search_cap("X-GM-EXT-1")?;
+        let lines = self.command(
+            &format!("UID FETCH {uid_set} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS)"),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if let Some(meta) = parse_gmail_fetch_line(&line.text)? {
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `UID STORE set [+|-]X-GM-LABELS[.SILENT] (labels)`
+    /// (Gmail `X-GM-EXT-1`): add, remove, or replace labels
+    /// without folder COPY/MOVE pretence. Replace with an
+    /// empty list clears all user/system labels the server
+    /// allows clearing; add/remove need at least one label.
+    /// Returns the FETCH records the server sent back (empty
+    /// under `.SILENT` on a conforming server).
+    pub fn store_gmail_labels(
+        &mut self,
+        uid_set: &str,
+        mode: FlagStoreMode,
+        labels: &[String],
+        silent: bool,
+    ) -> MailResult<Vec<GmailFetch>> {
+        self.require_selected("UID STORE X-GM-LABELS")?;
+        validate_uid_set(uid_set)?;
+        if labels.is_empty() && mode != FlagStoreMode::Replace {
+            return invalid("X-GM-LABELS add/remove needs at least one label");
+        }
+        let list = gmail_labels_wire(labels)?;
+        self.require_search_cap("X-GM-EXT-1")?;
+        let sign = match mode {
+            FlagStoreMode::Add => "+",
+            FlagStoreMode::Remove => "-",
+            FlagStoreMode::Replace => "",
+        };
+        let suffix = if silent { ".SILENT" } else { "" };
+        let lines = self.command(
+            &format!("UID STORE {uid_set} {sign}X-GM-LABELS{suffix} {list}"),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if let Some(meta) = parse_gmail_fetch_line(&line.text)? {
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// RFC 2971 `ID`: announce the given fields (empty list
+    /// announces `ID NIL`) and return the server's fields.
+    /// Capability-gated on `ID`; field validation lives in
+    /// [`crate::imap_gmail::imap_id_wire`]. Callers announce
+    /// product fields only — never account or host data.
+    pub fn identify(
+        &mut self,
+        fields: &[(String, Option<String>)],
+    ) -> MailResult<Vec<(String, Option<String>)>> {
+        let wire = imap_id_wire(fields)?;
+        self.require_search_cap("ID")?;
+        let lines = self.command(&wire, None)?;
+        for line in &lines {
+            if let Some(server) = parse_imap_id_line(&line.text)? {
+                return Ok(server);
+            }
+        }
+        proto("server sent no ID reply")
     }
 
     fn fetch(&mut self, uid_set: &str, items: &str) -> MailResult<Vec<RemoteMessage>> {
@@ -17377,6 +17532,210 @@ mod tests {
     }
 
     #[test]
+    fn gmail_within_id_over_mock_server() {
+        let caps = "IMAP4rev1 ID WITHIN X-GM-EXT-1";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 2 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" ID (") || upper.contains(" ID NIL") {
+                    send(
+                        w,
+                        "* ID (\"name\" \"GImap\" \"vendor\" \"Google, Inc.\" \"remote-host\" NIL)\r\n",
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("X-GM-MSGID") {
+                    send(
+                        w,
+                        "* 1 FETCH (UID 41 X-GM-MSGID 1278455344230334865 \
+                         X-GM-THRID 1266894439832287888 \
+                         X-GM-LABELS (\\Inbox Important \"Muy Importante\"))\r\n",
+                    );
+                    send(
+                        w,
+                        "* 2 FETCH (UID 42 X-GM-MSGID 1278455344230334866 \
+                         X-GM-THRID 1266894439832287888 X-GM-LABELS ())\r\n",
+                    );
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID STORE") && upper.contains("X-GM-LABELS") {
+                    if !upper.contains(".SILENT") {
+                        send(w, "* 1 FETCH (UID 41 X-GM-LABELS (\\Inbox Work))\r\n");
+                    }
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    send(w, "* SEARCH 41 42\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_gmail_ext() && client.supports_within());
+        assert!(client.supports_imap_id());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let server_id = client
+            .identify(&crate::imap_gmail::crabby_id_fields())
+            .unwrap();
+        assert_eq!(
+            server_id[0],
+            ("name".to_string(), Some("GImap".to_string()))
+        );
+        assert_eq!(server_id[2], ("remote-host".to_string(), None));
+        client.select("INBOX").unwrap();
+        let meta = client.fetch_gmail_meta("41:42").unwrap();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0].msgid, Some(1278455344230334865));
+        assert_eq!(meta[0].thrid, meta[1].thrid);
+        assert_eq!(
+            meta[0]
+                .labels
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|l| l.name())
+                .collect::<Vec<_>>(),
+            vec!["\\Inbox", "Important", "Muy Importante"]
+        );
+        assert_eq!(meta[1].labels, Some(vec![]));
+        let stored = client
+            .store_gmail_labels("41", FlagStoreMode::Add, &["Work".to_string()], false)
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        let silent = client
+            .store_gmail_labels("41", FlagStoreMode::Remove, &["Work".to_string()], true)
+            .unwrap();
+        assert!(silent.is_empty());
+        // Empty add is refused locally, nothing sent.
+        let before = transcript.lock().unwrap().len();
+        assert!(client
+            .store_gmail_labels("41", FlagStoreMode::Add, &[], false)
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let raw = ImapSearch {
+            gmail_raw: Some("has:attachment in:unread".to_string()),
+            younger_secs: Some(86_400),
+            ..Default::default()
+        };
+        assert_eq!(client.search(&raw).unwrap(), vec![41, 42]);
+        let by_thread = ImapSearch {
+            gmail_thrid: Some(1266894439832287888),
+            gmail_label: Some("Muy Importante".to_string()),
+            older_secs: Some(3600),
+            ..Default::default()
+        };
+        assert_eq!(client.search(&by_thread).unwrap(), vec![41, 42]);
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("ID (\"name\" \"CrabbyFiles Mail\""), "{sent}");
+        assert!(
+            sent.contains("UID FETCH 41:42 (UID X-GM-MSGID X-GM-THRID X-GM-LABELS)"),
+            "{sent}"
+        );
+        assert!(sent.contains("UID STORE 41 +X-GM-LABELS (Work)"), "{sent}");
+        assert!(
+            sent.contains("UID STORE 41 -X-GM-LABELS.SILENT (Work)"),
+            "{sent}"
+        );
+        assert!(
+            sent.contains("UID SEARCH YOUNGER 86400 X-GM-RAW \"has:attachment in:unread\""),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(
+                "UID SEARCH OLDER 3600 X-GM-THRID 1266894439832287888 \
+                 X-GM-LABELS \"Muy Importante\""
+            ),
+            "{sent}"
+        );
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gmail_within_id_refused_without_capability() {
+        // No X-GM-EXT-1 / WITHIN / ID advertised: every entry
+        // point refuses locally and sends nothing.
+        let caps = "IMAP4rev1 IDLE";
+        let (port, transcript, server) = mock_server(move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_gmail_ext() && !client.supports_within());
+        assert!(!client.supports_imap_id());
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let before = transcript.lock().unwrap().len();
+        assert!(client.fetch_gmail_meta("41").is_err());
+        assert!(client
+            .store_gmail_labels("41", FlagStoreMode::Add, &["Work".to_string()], false)
+            .is_err());
+        assert!(client.identify(&[]).is_err());
+        assert!(client
+            .search(&ImapSearch {
+                gmail_raw: Some("in:unread".to_string()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(client
+            .search(&ImapSearch {
+                older_secs: Some(3600),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn imap4rev2_enable_replace_and_limits_mock() {
         // Rev2 server that omits folded-in tokens by name:
         // implied caps must still gate open, ENABLE IMAP4rev2
@@ -17547,7 +17906,6 @@ mod tests {
         let sent = transcript.lock().unwrap().join("\n");
         assert!(!sent.contains("REPLACE"), "{sent}");
     }
-
 }
 
 #[cfg(test)]

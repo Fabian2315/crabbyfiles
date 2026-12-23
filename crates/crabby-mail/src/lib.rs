@@ -449,6 +449,14 @@ pub use imap_esearch::{
     MAX_IMAP_NUMBER, MAX_IMAP_THREAD_DEPTH, MAX_PARTIAL_PAGE, MAX_RELEVANCY_SCORES, MAX_SORT_KEYS,
     MAX_SORT_RESULTS, MAX_THREAD_NODES,
 };
+pub mod imap_gmail;
+pub use imap_gmail::{
+    crabby_id_fields, decode_modified_utf7, encode_modified_utf7, gmail_label_wire,
+    gmail_labels_wire, imap_id_wire, parse_gmail_fetch_line, parse_imap_id_line,
+    validate_gmail_label, validate_gmail_raw, within_wire, GmailFetch, GmailLabel, WithinAge,
+    MAX_GMAIL_LABELS, MAX_GMAIL_LABEL_BYTES, MAX_GMAIL_RAW_BYTES, MAX_ID_FIELDS, MAX_ID_NAME_BYTES,
+    MAX_ID_VALUE_BYTES, MAX_WITHIN_SECS,
+};
 pub mod search_index;
 pub mod threading;
 pub use conversation::{

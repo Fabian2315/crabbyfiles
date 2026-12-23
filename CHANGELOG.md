@@ -101,6 +101,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   only; OS notification-center rendering and shell
   click/button/close feeds remain owed, and no extension
   code executes.
+### Mail: Gmail X-GM-EXT-1, WITHIN, and IMAP ID (2026-12-23)
+
+- **Gmail labels/IDs/raw search, RFC 5032 age keys, and
+  RFC 2971 identification at the protocol layer**
+  (AI-assisted, Roshan-directed; chief lane 3):
+  `crates/crabby-mail/src/imap_gmail.rs` (strict
+  modified-UTF-7 label codec, bounded FETCH/ID parsers)
+  plus `ImapClient::fetch_gmail_meta`,
+  `store_gmail_labels`, `identify`, and `ImapSearch`
+  Gmail/WITHIN keys, all capability-gated by name with
+  local refusal when unadvertised. Honest limits:
+  protocol layer only (sync/GUI still treat Gmail labels
+  as folders, no label surface yet, ID not sent
+  automatically on connect); mock-server tests only, no
+  real-Gmail proof yet.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 
