@@ -87,7 +87,18 @@ pub struct CompletionItem {
     pub replace_start: usize,
     pub replace_end: usize,
     pub insert_text: String,
+    /// The partial word this item was computed for: the
+    /// exact text `replace_start..replace_end` held then.
+    /// `apply_completion` refuses when the slice no longer
+    /// equals it (proof24: bounds-only validation applied
+    /// a stale item over unrelated text).
+    pub expected_prefix: String,
 }
+
+/// Cap on one candidate's insert text (bytes). A candidate
+/// over it is skipped whole in [`complete`], never
+/// truncated into different code (proof24).
+pub const MAX_INSERT_TEXT_BYTES: usize = 4096;
 
 /// Counts-only summary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -360,8 +371,16 @@ pub fn complete(
     }
     for cand in extra.iter().take(MAX_CANDIDATES) {
         if !cand.label.is_empty() {
-            // Caller-supplied fields are hostile-sized until
-            // capped: label/insert/detail bounds match what
+            // An oversized insert text skips the candidate
+            // whole (proof24): truncating it silently
+            // inserted different code than the candidate
+            // promised. (A harvested candidate with the
+            // same label, if any, still stands.)
+            if cand.insert_text.len() > MAX_INSERT_TEXT_BYTES {
+                continue;
+            }
+            // Caller-supplied display fields are hostile-sized
+            // until capped: label/detail bounds match what
             // Candidate::new and the UI can display.
             let cap_bytes = |text: &str, cap: usize| -> String {
                 if text.len() <= cap {
@@ -376,7 +395,7 @@ pub fn complete(
             let capped = Candidate {
                 label: cand.label.chars().take(MAX_LABEL_CHARS).collect(),
                 kind: cand.kind,
-                insert_text: cap_bytes(&cand.insert_text, 4096),
+                insert_text: cand.insert_text.clone(),
                 detail: cap_bytes(&cand.detail, 512),
             };
             by_label.insert(capped.label.clone(), capped);
@@ -428,6 +447,7 @@ pub fn complete(
             score,
             replace_start,
             replace_end: caret,
+            expected_prefix: prefix.to_string(),
         });
     }
     items.sort_by(|a, b| {
@@ -449,6 +469,9 @@ pub fn apply_completion(text: &str, item: &CompletionItem) -> Option<(String, us
         || item.replace_end > text.len()
         || !text.is_char_boundary(item.replace_start)
         || !text.is_char_boundary(item.replace_end)
+        // The replaced slice must still be the partial word
+        // the item was computed for (proof24).
+        || text[item.replace_start..item.replace_end] != item.expected_prefix
     {
         return None;
     }
@@ -950,7 +973,9 @@ mod tests {
         let (items, report) = complete(&text, text.len(), &[], 10);
         assert!(items.is_empty());
         assert_eq!(report.prefix_len, 100_000);
-        // Caller-supplied candidate with unbounded fields is capped.
+        // Caller-supplied candidate with an unbounded insert
+        // text is skipped whole (proof24), never truncated;
+        // an unbounded detail (display only) is still capped.
         let hostile = Candidate {
             label: "zebra".into(),
             kind: CandidateKind::Word,
@@ -958,8 +983,15 @@ mod tests {
             detail: "y".repeat(1_000_000),
         };
         let (items, _) = complete("zeb", 3, &[hostile], 10);
+        assert!(items.is_empty(), "oversized insert kept: {items:?}");
+        let hostile_detail = Candidate {
+            label: "zebra".into(),
+            kind: CandidateKind::Word,
+            insert_text: String::new(),
+            detail: "y".repeat(1_000_000),
+        };
+        let (items, _) = complete("zeb", 3, &[hostile_detail], 10);
         assert_eq!(items.len(), 1);
-        assert!(items[0].insert_text.len() <= 4096);
         assert!(items[0].detail.len() <= 512);
     }
 

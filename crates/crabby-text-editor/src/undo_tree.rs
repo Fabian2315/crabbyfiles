@@ -641,6 +641,26 @@ impl UndoTree {
             let p = new_nodes[i].parent.unwrap_or(0);
             new_nodes[i].depth = new_nodes[p].depth + 1;
         }
+        // Refuse before committing if the squashed tree
+        // would no longer round-trip (proof24): recomputed
+        // single-range deltas can each approach whole-text
+        // size, so squash returned Ok with a serialised
+        // form past MAX_SERIALIZED_BYTES that deserialize
+        // then rejected. Accounting matches
+        // `recompute_stored` (64 + escaped root + per-node
+        // node_cost), which upper-bounds the actual
+        // serialised length: header/root/current lines fit
+        // in the top-level 64, and a node line's fixed
+        // fields (ids, timestamp, pos, tabs) fit in
+        // node_cost's 64. So stored <= cap guarantees
+        // serialize() <= cap and deserialize accepts it.
+        let new_stored = new_nodes.iter().fold(
+            64usize.saturating_add(escaped_len(&self.root_text)),
+            |acc, n| acc.saturating_add(node_cost(&n.label, &n.removed, &n.inserted)),
+        );
+        if new_stored > MAX_SERIALIZED_BYTES {
+            return Err("squash would exceed the serialised-size cap; prune first".to_string());
+        }
         let removed_count = self.nodes.len() - new_nodes.len();
         self.current = remap[self.current];
         self.nodes = new_nodes;

@@ -303,6 +303,17 @@ impl MarkovChain {
     pub fn generate(&self, seed: u64, max: usize) -> Result<Vec<String>> {
         ensure(max <= MAX_SEQ_LEN, "max_tokens cap")?;
         ensure(self.trained_tokens > 0, "untrained chain")?;
+        // Product budget (proof24): each generated token
+        // scans the whole vocabulary (with a hash lookup
+        // per entry), so vocab and max caps independently
+        // allowed ~10M+ lookups in one call.
+        ensure(
+            self.vocab
+                .len()
+                .checked_mul(max)
+                .is_some_and(|work| work <= 8_000_000),
+            "generate work budget",
+        )?;
         let mut rng = SeededRng::new(seed);
         let mut ctx = self.context_ids(&[]);
         let mut out = Vec::new();
@@ -913,6 +924,17 @@ impl MinHash {
         ensure(capped(k, 1024), "k")?;
         ensure(!shingles.is_empty(), "empty shingles")?;
         ensure(shingles.len() <= MAX_ITEMS, "shingles cap")?;
+        // Product budget (proof24): every shingle is hashed
+        // once per signature slot, so shingles x k is the
+        // real work; the independent caps allowed 1M x 1024.
+        // 16M hash ops keeps e.g. 50k shingles x k=128 legal.
+        ensure(
+            shingles
+                .len()
+                .checked_mul(k)
+                .is_some_and(|work| work <= 16_000_000),
+            "minhash work budget",
+        )?;
         let mut signature = vec![u64::MAX; k];
         for shingle in shingles {
             ensure(shingle.len() <= MAX_INPUT_BYTES, "byte cap")?;
@@ -968,9 +990,18 @@ pub fn lsh_candidate_pairs(sigs: &[MinHash], bands: usize, rows: usize) -> Resul
         ensure(ok, "incompatible")?;
     }
     let mut buckets: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
+    // Cumulative bucket-pair work budget (proof24): charge
+    // each bucket insertion the pairs it creates (current
+    // bucket size), so bands x identical-bucket pairs is
+    // refused before the quadratic pair-insertion loop,
+    // while sparse inputs (small buckets) stay legal.
+    let mut pair_work = 0usize;
     for (idx, sig) in sigs.iter().enumerate() {
         for (band, hash) in sig.band_hashes(bands, rows)?.into_iter().enumerate() {
-            buckets.entry((band, hash)).or_default().push(idx);
+            let bucket = buckets.entry((band, hash)).or_default();
+            pair_work = pair_work.saturating_add(bucket.len());
+            ensure(pair_work <= 4_000_000, "lsh pair work budget")?;
+            bucket.push(idx);
         }
     }
     let mut pairs: HashSet<Pair> = HashSet::new();
