@@ -974,6 +974,19 @@ pub fn plan_conflict_resolutions(
         if l.sensitive || r.sensitive || dups.contains(step.key.as_str()) {
             continue;
         }
+        // Re-derive the classification from the manifests:
+        // a forged plan step must not manufacture a
+        // conflict (and a winner) for entries that are
+        // identical or merely dominating (proof19).
+        let (actual, _, _) = classify_pair(
+            Some(l),
+            Some(r),
+            l.updated_unix.max(r.updated_unix),
+            i64::MAX,
+        );
+        if actual != step.action {
+            continue;
+        }
         let resolution = match strategy {
             ConflictStrategy::Manual => ConflictResolution {
                 key: step.key.clone(),

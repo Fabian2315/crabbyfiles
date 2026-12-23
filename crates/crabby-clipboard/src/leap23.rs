@@ -1148,6 +1148,11 @@ struct K8sDocDraft {
     has_tls: bool,
     is_ingress: bool,
     saw_content: bool,
+    /// Pod-level `securityContext.runAsNonRoot`, which
+    /// containers inherit (proof19).
+    pod_run_as_non_root: Option<bool>,
+    containers_run_as_unset: usize,
+    containers_run_as_false: usize,
     /// Non-placeholder literal under data/stringData,
     /// recorded regardless of key order; the Secret
     /// refusal is applied at document finish, once
@@ -1251,8 +1256,13 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
                 if draft.allow_escalation == Some(true) {
                     bump_finding(&mut findings, F::AllowPrivilegeEscalation);
                 }
-                if draft.run_as_non_root != Some(true) {
-                    bump_finding(&mut findings, F::RunAsNonRootUnset);
+                // Deferred to document finish: a pod-level
+                // securityContext may set this for every
+                // container, before or after the list.
+                match draft.run_as_non_root {
+                    Some(true) => {}
+                    Some(false) => doc.containers_run_as_false += 1,
+                    None => doc.containers_run_as_unset += 1,
                 }
                 if draft.pull_always {
                     bump_finding(&mut findings, F::ImagePullAlways);
@@ -1286,6 +1296,15 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
                 return Err("Secret manifest with literal data is refused".into());
             }
             finish_container!();
+            {
+                let mut missing = doc.containers_run_as_false;
+                if doc.pod_run_as_non_root != Some(true) {
+                    missing += doc.containers_run_as_unset;
+                }
+                for _ in 0..missing {
+                    bump_finding(&mut findings, F::RunAsNonRootUnset);
+                }
+            }
             if doc.saw_content {
                 if documents.len() >= MAX_K8S_DOCUMENTS {
                     truncated = true;
@@ -1600,6 +1619,9 @@ fn parse_k8s(text: &str) -> Result<K8sReport, String> {
             }
         }
 
+        if key == "runAsNonRoot" && parent == "securityContext" && !in_container_list {
+            doc.pod_run_as_non_root = yaml_bool(value);
+        }
         if in_container_list {
             if let Some(draft) = container.as_mut() {
                 match key.as_str() {
@@ -2663,6 +2685,7 @@ struct NginxServerDraft {
     listen_ports: Vec<u16>,
     listen_tls: bool,
     default_server: bool,
+    default_ports: Vec<u16>,
     server_name_count: usize,
     wildcard_name: bool,
     location_count: usize,
@@ -2690,7 +2713,7 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
     let mut servers: Vec<NginxServer> = Vec::new();
     let mut upstreams: Vec<NginxUpstream> = Vec::new();
     let mut server_count = 0usize;
-    let mut default_servers = 0usize;
+    let mut default_by_port: HashMap<u16, usize> = HashMap::new();
     let mut server_identities: HashSet<u64> = HashSet::new();
     let mut http_has_certificate = false;
     let mut saw_security_header = false;
@@ -2789,8 +2812,8 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
                         if draft.listen_tls && !draft.has_certificate && !http_has_certificate {
                             bump_finding(&mut findings, F::TlsWithoutCertificate);
                         }
-                        if draft.default_server {
-                            default_servers += 1;
+                        for port in &draft.default_ports {
+                            *default_by_port.entry(*port).or_insert(0) += 1;
                         }
                         if draft.identity_hash != 0
                             && !server_identities.insert(draft.identity_hash)
@@ -2854,7 +2877,8 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
                             // colon (or the whole argument);
                             // the address is never stored.
                             let port_part = arg0.rsplit(':').next().unwrap_or(arg0);
-                            if let Ok(port) = port_part.parse::<u16>() {
+                            let port = port_part.parse::<u16>().ok();
+                            if let Some(port) = port {
                                 if draft.listen_ports.len() < 32 {
                                     draft.listen_ports.push(port);
                                 }
@@ -2864,6 +2888,13 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
                             }
                             if args.iter().any(|a| a == "default_server") {
                                 draft.default_server = true;
+                                // One default per listen
+                                // socket is legitimate; only
+                                // same-port defaults collide
+                                // (proof19).
+                                if draft.default_ports.len() < 32 {
+                                    draft.default_ports.push(port.unwrap_or(0));
+                                }
                             }
                             draft.identity_hash ^= fnv1a(arg0);
                         }
@@ -2996,8 +3027,8 @@ fn parse_nginx(text: &str) -> Result<NginxReport, String> {
     if server_count == 0 && directives.is_empty() {
         return Err("not an nginx configuration".into());
     }
-    if default_servers > 1 {
-        for _ in 1..default_servers {
+    for count in default_by_port.values() {
+        for _ in 1..*count {
             bump_finding(&mut findings, F::MultipleDefaultServer);
         }
     }

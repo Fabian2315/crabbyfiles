@@ -787,7 +787,9 @@ pub fn convert_entry_grid(entry: &Entry, format: GridFormat) -> Result<GridConve
     if table.rows.is_empty() {
         warnings.push("no data rows; header only".into());
     }
-    if unique_keys(&table.header).len() != table.header.len() {
+    // unique_keys always yields one key per header, so a
+    // length comparison can never fire; compare content.
+    if unique_keys(&table.header) != table.header {
         warnings.push("duplicate or empty headers were made unique".into());
     }
     let empty_columns = profile_grid(&table)

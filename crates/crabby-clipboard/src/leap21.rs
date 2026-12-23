@@ -1109,13 +1109,20 @@ fn systemd_unchecked(text: &str, limit: usize) -> Result<SystemdReport, String> 
         }
         bump(&mut counts, key);
         if HARDENING_DIRECTIVES.contains(&key) {
-            hardening.insert(
-                HARDENING_DIRECTIVES
-                    .iter()
-                    .find(|d| **d == key)
-                    .copied()
-                    .unwrap_or(""),
-            );
+            // A hardening directive set to a disabling
+            // value is not hardening (proof19); a later
+            // assignment overrides an earlier one.
+            let name = HARDENING_DIRECTIVES
+                .iter()
+                .find(|d| **d == key)
+                .copied()
+                .unwrap_or("");
+            let lowered = value.to_ascii_lowercase();
+            if matches!(lowered.as_str(), "" | "false" | "no" | "off" | "0") {
+                hardening.remove(name);
+            } else {
+                hardening.insert(name);
+            }
         }
         if SINGLETON_DIRECTIVES.contains(&key) {
             if value.is_empty() {
@@ -1432,12 +1439,27 @@ const CRON_SPECIALS: &[&str] = &[
 ];
 
 fn looks_like_cron_field(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 64
-        && token.chars().all(|c| {
+    if token.is_empty()
+        || token.len() > 64
+        || !token.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '*' | '/' | '-' | ',' | 'L' | 'W' | '#')
         })
-        && token.chars().any(|c| c.is_ascii_digit() || c == '*')
+    {
+        return false;
+    }
+    if token.chars().any(|c| c.is_ascii_digit() || c == '*') {
+        return true;
+    }
+    // Named month/weekday fields (JAN, MON-FRI, ...) are
+    // valid cron fields the cron parser itself accepts;
+    // requiring a digit dropped those jobs (proof19).
+    const NAMES: &[&str] = &[
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC", "SUN",
+        "MON", "TUE", "WED", "THU", "FRI", "SAT",
+    ];
+    token
+        .split(|c| matches!(c, '-' | ',' | '/'))
+        .all(|part| NAMES.contains(&part.to_ascii_uppercase().as_str()))
 }
 
 fn looks_like_username(token: &str) -> bool {
@@ -2453,6 +2475,10 @@ fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
         Any,
         Class(Vec<(char, char)>, bool),
         Group(Vec<Vec<(Atom, usize, usize)>>),
+        // Zero-width anchors, scoped to the alternative
+        // they appear in (proof19).
+        Start,
+        End,
     }
     fn parse_class(chars: &[char], at: &mut usize) -> Option<Atom> {
         // chars[*at] == '['
@@ -2536,9 +2562,13 @@ fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
                     }
                 }
                 '^' | '$' => {
-                    // Anchors handled by caller via flags on
-                    // the whole pattern; skip here.
+                    // Anchor atoms in this alternative only:
+                    // `^a|b$` anchors `a` at the start and
+                    // `b` at the end, not the whole pattern.
                     *at += 1;
+                    if let Some(current) = alternatives.last_mut() {
+                        current.push((if c == '^' { Atom::Start } else { Atom::End }, 1, 1));
+                    }
                 }
                 _ => {
                     let atom = match c {
@@ -2670,7 +2700,7 @@ fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
             Atom::Class(ranges, negated) => {
                 ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != *negated
             }
-            Atom::Group(_) => false,
+            Atom::Group(_) | Atom::Start | Atom::End => false,
         }
     }
 
@@ -2713,6 +2743,16 @@ fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
             let mut next = Vec::new();
             for &p in &frontier {
                 match atom {
+                    Atom::Start => {
+                        if p == 0 && !next.contains(&p) {
+                            next.push(p);
+                        }
+                    }
+                    Atom::End => {
+                        if p == text.len() && !next.contains(&p) {
+                            next.push(p);
+                        }
+                    }
                     Atom::Group(alternatives) => {
                         for alt in alternatives {
                             match match_seq(alt, text, p, steps) {
@@ -2751,8 +2791,6 @@ fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
     if pattern.len() > 1_024 || text.len() > 16_384 {
         return None;
     }
-    let anchored_start = pattern.starts_with('^');
-    let anchored_end = pattern.ends_with('$') && !pattern.ends_with("\\$");
     let pattern_chars: Vec<char> = pattern.chars().collect();
     let mut at = 0usize;
     let alternatives = parse_alt(&pattern_chars, &mut at, 0)?;
@@ -2760,19 +2798,13 @@ fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
         return None;
     }
     let text_chars: Vec<char> = text.chars().collect();
-    let starts: Vec<usize> = if anchored_start {
-        vec![0]
-    } else {
-        (0..=text_chars.len()).collect()
-    };
+    // Unanchored search; ^/$ atoms constrain their own
+    // alternative (proof19).
     let mut steps = 0usize;
-    for start in starts {
+    for start in 0..=text_chars.len() {
         for alt in &alternatives {
             let ends = match_seq(alt, &text_chars, start, &mut steps)?;
-            if ends
-                .iter()
-                .any(|&end| !anchored_end || end == text_chars.len())
-            {
+            if !ends.is_empty() {
                 return Some(true);
             }
         }

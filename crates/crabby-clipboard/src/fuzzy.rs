@@ -102,6 +102,12 @@ pub fn damerau_levenshtein(a: &str, b: &str, budget: usize) -> Option<usize> {
 /// Non-ASCII letters yield an empty code (no phonetic
 /// match) rather than a wrong one.
 pub fn soundex(word: &str) -> String {
+    // The code is defined by the word's first letter:
+    // leading digits/non-ASCII must not be skipped to
+    // invent a code for a different word (proof19).
+    if !word.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return String::new();
+    }
     let mut letters = word.chars().filter(|c| c.is_ascii_alphabetic());
     let Some(first) = letters.next() else {
         return String::new();

@@ -564,6 +564,7 @@ pub fn looks_sensitive(text: &str) -> bool {
             || has_secret_name_value_pair(t, t_ctx)
             || has_credential_combo_line(t)
             || has_secret_setter_call(t)
+            || has_secret_named_material(t)
     };
     // The context describes `text`; it applies to the
     // normalized form only when normalisation was a
@@ -1295,6 +1296,11 @@ fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
             | "decryptionkey"
             | "accountkey"
             | "authenticationkey"
+            // WordPress wp-config key constants.
+            | "loggedinkey"
+            | "noncekey"
+            | "secureauthkey"
+            | "authkey"
             // OpenLDAP / snmpd credential directives.
             | "rootpw"
             | "bindpw"
@@ -2439,9 +2445,16 @@ fn has_secret_key_assignment(text: &str, ctx: Option<&ScanContext>) -> bool {
                     continue;
                 }
             }
-            let strength = *strength_cache
-                .entry(label)
-                .or_insert_with(|| secret_key_strength(label));
+            let strength = match strength_cache.get(label) {
+                Some(cached) => *cached,
+                None => {
+                    let computed = secret_key_strength(label);
+                    if strength_cache.len() < 4_096 {
+                        strength_cache.insert(label, computed);
+                    }
+                    computed
+                }
+            };
             if let Some(strength) = strength {
                 let spaced_label = label.contains([' ', '\t']);
                 if assignment_value_counts(
@@ -2904,6 +2917,15 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         "pre-shared",
         "git",
         "sin",
+        // Round-19 CLI shapes / labels.
+        "fly",
+        "heroku",
+        "infisical",
+        "railway",
+        "aadhaar",
+        "pan:",
+        "nhs",
+        "tax id",
     ];
     let gated = match ctx {
         Some(ctx) => ctx.contains_any(GATE),
@@ -2917,7 +2939,16 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         .map(|t| t.trim_matches(['"', '\'', '`', ',', ';']))
         .filter(|t| !t.is_empty())
         .collect();
-    let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let lower: Vec<std::borrow::Cow<'_, str>> = tokens
+        .iter()
+        .map(|t| {
+            if t.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(t.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(*t)
+            }
+        })
+        .collect();
     let word = |i: usize| -> &str { lower.get(i).map(|t| t.trim_end_matches(':')).unwrap_or("") };
     let real_value =
         |v: &str| -> bool { !v.is_empty() && !v.starts_with('$') && !is_placeholder_value(v) };
@@ -2997,7 +3028,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         }
     }
     for i in 0..tokens.len() {
-        let tok = lower[i].as_str();
+        let tok = &*lower[i];
         // netrc: `machine host login user password secret`
         // (space-separated, no assignment punctuation).
         if tok == "machine" || tok == "default" {
@@ -3573,8 +3604,12 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
         // (`routing guide`, `passport office`) stays visible.
         {
             let label_len = match (word(i), word(i + 1)) {
-                ("routing", "number") | ("account", "number") | ("passport", "number") => Some(2),
-                _ if matches!(word(i), "ein" | "sin") => Some(1),
+                ("routing", "number")
+                | ("account", "number")
+                | ("passport", "number")
+                | ("nhs", "number")
+                | ("tax", "id") => Some(2),
+                _ if matches!(word(i), "ein" | "sin" | "aadhaar" | "pan") => Some(1),
                 _ => None,
             };
             if let Some(len) = label_len {
@@ -3596,6 +3631,31 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                 && value.bytes().all(|b| b.is_ascii_alphanumeric())
                                 && value.bytes().any(|b| b.is_ascii_digit())
                                 && value.bytes().any(|b| b.is_ascii_alphabetic())
+                        }
+                        // Indian PAN: ABCDE1234F shape.
+                        "pan" => {
+                            value.len() == 10
+                                && value.as_bytes()[..5].iter().all(|b| b.is_ascii_uppercase())
+                                && value.as_bytes()[5..9].iter().all(|b| b.is_ascii_digit())
+                                && value.as_bytes()[9].is_ascii_uppercase()
+                        }
+                        // Tax ID in EIN shape.
+                        "tax" => value.len() == 10 && value.as_bytes()[2] == b'-' && digits == 9,
+                        // Aadhaar (12 digits) and NHS number
+                        // (10 digits), grouped or compact:
+                        // sum the following digit groups.
+                        "aadhaar" | "nhs" => {
+                            let want = if word(i) == "aadhaar" { 12 } else { 10 };
+                            let mut total = 0usize;
+                            for next in &tokens[i + len..(i + len + 4).min(tokens.len())] {
+                                let next = next.trim_end_matches(['.', ',', ';']);
+                                if !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()) {
+                                    total += next.len();
+                                } else {
+                                    break;
+                                }
+                            }
+                            total == want
                         }
                         _ => false,
                     };
@@ -4124,7 +4184,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 }
                 let mut j = i + 2;
                 while j < (i + 16).min(tokens.len()) {
-                    let flag = lower[j].as_str();
+                    let flag = &*lower[j];
                     if flag == "-p" || flag == "--password" {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
@@ -4167,7 +4227,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             // `$VAR` reference is not the secret.
             "redis-cli" => {
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "-a" | "--pass") {
+                    if matches!(&*lower[j], "-a" | "--pass") {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
                         }
@@ -4289,7 +4349,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             "curl" | "wget" => {
                 let mut j = i + 1;
                 while j < (i + 16).min(tokens.len()) {
-                    let flag = lower[j].as_str();
+                    let flag = &*lower[j];
                     if flag == "--oauth2-bearer"
                         && tokens
                             .get(j + 1)
@@ -4375,7 +4435,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     }
                 }
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    let candidate = if matches!(lower[j].as_str(), "-u" | "--user") {
+                    let candidate = if matches!(&*lower[j], "-u" | "--user") {
                         tokens.get(j + 1).copied()
                     } else if let Some(v) = lower[j].strip_prefix("--user=") {
                         Some(&tokens[j][tokens[j].len() - v.len()..])
@@ -4412,7 +4472,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     }
                     let candidate = if word(j) == "user" && word(j + 1) == "add" {
                         tokens.get(j + 2).copied()
-                    } else if matches!(lower[j].as_str(), "--user" | "-u") {
+                    } else if matches!(&*lower[j], "--user" | "-u") {
                         tokens.get(j + 1).copied()
                     } else if let Some(v) = lower[j].strip_prefix("--user=") {
                         Some(&tokens[j][tokens[j].len() - v.len()..])
@@ -4489,7 +4549,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     .any(|t| t.eq_ignore_ascii_case("login"))
                 {
                     for j in i + 1..(i + 16).min(tokens.len()) {
-                        if matches!(lower[j].as_str(), "-p" | "--password") {
+                        if matches!(&*lower[j], "-p" | "--password") {
                             if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                                 return true;
                             }
@@ -4562,7 +4622,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             }
             "nuget" | "dotnet" => {
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "-apikey" | "--api-key") {
+                    if matches!(&*lower[j], "-apikey" | "--api-key") {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
                         }
@@ -4608,7 +4668,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             }
             "valkey-cli" => {
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "-a" | "--pass") {
+                    if matches!(&*lower[j], "-a" | "--pass") {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
                         }
@@ -4689,7 +4749,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 if word(i + 1) == "passwd" {
                     let mut j = i + 2;
                     while j < (i + 10).min(tokens.len()) {
-                        if matches!(lower[j].as_str(), "-salt" | "-in") {
+                        if matches!(&*lower[j], "-salt" | "-in") {
                             j += 2;
                             continue;
                         }
@@ -4708,7 +4768,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                             if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                                 return true;
                             }
-                        } else if matches!(lower[j].as_str(), "-pass" | "-passin" | "-passout") {
+                        } else if matches!(&*lower[j], "-pass" | "-passin" | "-passout") {
                             // `-pass pass:<pw>` carries the
                             // password inline; `env:`/`file:`
                             // references do not.
@@ -4737,7 +4797,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         .any(|t| t.eq_ignore_ascii_case("login"))
                 {
                     for j in i + 1..(i + 16).min(tokens.len()) {
-                        if matches!(lower[j].as_str(), "-p" | "--password") {
+                        if matches!(&*lower[j], "-p" | "--password") {
                             if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                                 return true;
                             }
@@ -4758,7 +4818,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 {
                     let window: Vec<&str> = lower[i + 1..(i + 20).min(tokens.len())]
                         .iter()
-                        .map(|t| t.as_str())
+                        .map(|t| &**t)
                         .collect();
                     if (window.contains(&"keyvault")
                         && window.contains(&"secret")
@@ -4781,7 +4841,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     secret_named = true;
                 }
                 for j in i + 1..(i + 20).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "--name" | "--secret-id") {
+                    if matches!(&*lower[j], "--name" | "--secret-id") {
                         if let Some(name) = tokens.get(j + 1) {
                             secret_named = secret_named
                                 || secret_key_strength(name).is_some()
@@ -4791,10 +4851,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                                 || name.to_ascii_lowercase().contains("key");
                         }
                     }
-                    if matches!(
-                        lower[j].as_str(),
-                        "--value" | "--secret-string" | "--secret-value"
-                    ) {
+                    if matches!(&*lower[j], "--value" | "--secret-string" | "--secret-value") {
                         carried = tokens.get(j + 1).copied();
                     } else if let Some((flag, _)) = lower[j].split_once('=') {
                         if matches!(flag, "--value" | "--secret-string" | "--secret-value") {
@@ -5035,7 +5092,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 // `surreal start --user root --pass <pw>`,
                 // `nats-server --user bob --pass <pw>`.
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "--pass" | "--password") {
+                    if matches!(&*lower[j], "--pass" | "--password") {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
                         }
@@ -5128,7 +5185,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 let mut j = i + 1;
                 while j < (i + 12).min(tokens.len()) {
                     if matches!(
-                        lower[j].as_str(),
+                        &*lower[j],
                         "-m" | "--method" | "-s" | "--salt" | "-r" | "--rounds" | "-p"
                     ) {
                         j += 2;
@@ -5145,7 +5202,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 // `pdftk in.pdf output out.pdf user_pw <pw>
                 // owner_pw <pw>` sets PDF passwords inline.
                 for j in i + 1..(i + 20).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "user_pw" | "owner_pw" | "input_pw") {
+                    if matches!(&*lower[j], "user_pw" | "owner_pw" | "input_pw") {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
                         }
@@ -5155,7 +5212,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             "twine" => {
                 // `twine upload -u bob -p <pw> dist/*`.
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "-p" | "--password") {
+                    if matches!(&*lower[j], "-p" | "--password") {
                         if tokens.get(j + 1).is_some_and(|v| real_value(v)) {
                             return true;
                         }
@@ -5183,7 +5240,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             }
             "poetry" => {
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    if matches!(lower[j].as_str(), "-p" | "--password")
+                    if matches!(&*lower[j], "-p" | "--password")
                         && tokens.get(j + 1).is_some_and(|v| real_value(v))
                     {
                         return true;
@@ -5329,6 +5386,56 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     return true;
                 }
             }
+            // More secret-manager setters declaring the
+            // secret by subcommand (proof19): fly/heroku/
+            // infisical/railway `NAME=<v>` forms. List/get
+            // forms carry no assignment and stay visible.
+            "fly" | "flyctl" => {
+                if word(i + 1) == "secrets" && word(i + 2) == "set" {
+                    for j in i + 3..(i + 10).min(tokens.len()) {
+                        if let Some((_, v)) = tokens[j].split_once('=') {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "heroku" => {
+                if word(i + 1) == "config:set" {
+                    for j in i + 2..(i + 9).min(tokens.len()) {
+                        if let Some((_, v)) = tokens[j].split_once('=') {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "infisical" => {
+                if word(i + 1) == "secrets" && word(i + 2) == "set" {
+                    for j in i + 3..(i + 10).min(tokens.len()) {
+                        if let Some((_, v)) = tokens[j].split_once('=') {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            "railway" => {
+                if (word(i + 1) == "variables" || word(i + 1) == "variable")
+                    && (word(i + 2) == "set" || word(i + 2) == "--set")
+                {
+                    for j in i + 3..(i + 10).min(tokens.len()) {
+                        if let Some((_, v)) = tokens[j].split_once('=') {
+                            if real_value(v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
             "vercel" => {
                 if word(i + 1) == "env" && word(i + 2) == "add" {
                     if let (Some(name), Some(_env), Some(value)) =
@@ -5352,7 +5459,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             "npm" | "yarn" => {
                 if word(i + 1) == "config" && word(i + 2) == "set" {
                     for j in i + 3..(i + 8).min(tokens.len()) {
-                        let key = lower[j].as_str();
+                        let key = &*lower[j];
                         if (key.contains("authtoken")
                             || key.contains("npm_auth_token")
                             || key.ends_with("_auth"))
@@ -5390,7 +5497,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             "gh" => {
                 if word(i + 1) == "secret" && word(i + 2) == "set" {
                     for j in i + 3..(i + 12).min(tokens.len()) {
-                        if matches!(lower[j].as_str(), "--body" | "-b") {
+                        if matches!(&*lower[j], "--body" | "-b") {
                             if tokens
                                 .get(j + 1)
                                 .is_some_and(|v| !v.starts_with('-') && real_value(v))
@@ -5435,7 +5542,7 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             // does not see.
             "aria2c" => {
                 for j in i + 1..(i + 16).min(tokens.len()) {
-                    let flag = lower[j].as_str();
+                    let flag = &*lower[j];
                     if matches!(flag, "--http-passwd" | "--ftp-passwd" | "--passwd") {
                         if tokens
                             .get(j + 1)
@@ -5623,6 +5730,192 @@ fn is_spaced_secret_label(name: &str) -> bool {
 /// secret column and whose data row fills that column:
 /// `user,password` / `alice,hunter2` is a credential dump
 /// even though neither line alone is an assignment.
+/// Key-material names the strength table does not carry
+/// (`*_SALT`, `*_SEED`, `iv`, remember-me cookies), a
+/// Kubernetes `kind: Secret` manifest (every data value is
+/// a secret whatever its key), and Solana byte-array
+/// keypairs. Values must be token-shaped so prose
+/// (`seed: tomato`, `SALT_ROUNDS=12`,
+/// `remember_me=true`) and the same manifest as a
+/// ConfigMap stay visible (proof19).
+fn has_secret_named_material(text: &str) -> bool {
+    if !contains_any_ci(
+        text,
+        &[
+            "salt",
+            "seed",
+            "remember",
+            "persistent_login",
+            "trusted_device",
+            "device_trust",
+            "kind:",
+            "keypair",
+            "\"iv\"",
+            " iv",
+            "<iv>",
+        ],
+    ) {
+        return false;
+    }
+    let token_like = |value: &str| -> bool {
+        let value = value.trim().trim_matches(['"', '\'', '`', ',']);
+        value.len() >= 8
+            && !is_placeholder_value(value)
+            && value.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=' | b'.')
+            })
+            && value.bytes().any(|b| b.is_ascii_digit())
+            && value.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    // Assignments: identifier, optional quote, `=`/`:`/`,`
+    // (define() argument), token-like value.
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+        {
+            i += 1;
+        }
+        let ident = &text[start..i];
+        let parts = secret_key_parts(ident);
+        let joined = parts.concat();
+        let material = (parts.iter().any(|p| p == "salt" || p == "seed")
+            && !matches!(
+                parts.last().map(|p| p.as_str()),
+                Some("rounds" | "length" | "count" | "type" | "algorithm" | "size")
+            ))
+            || joined == "iv"
+            || matches!(
+                joined.as_str(),
+                "rememberme" | "persistentlogin" | "trusteddevice" | "devicetrust"
+            );
+        if !material {
+            continue;
+        }
+        let rest = text[i..].trim_start_matches(['"', '\'', ' ', '\t']);
+        let Some(value) = rest
+            .strip_prefix('=')
+            .or_else(|| rest.strip_prefix(':'))
+            .or_else(|| rest.strip_prefix(','))
+        else {
+            continue;
+        };
+        let value = value.trim_start_matches([' ', '\t', '"', '\'']);
+        let token: String = value
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '}' | ']' | ')' | '<'))
+            .collect();
+        if token_like(&token) {
+            return true;
+        }
+    }
+    // XML elements naming key material.
+    {
+        let lower = text.to_ascii_lowercase();
+        for name in ["seed", "salt", "iv"] {
+            let open = format!("<{name}>");
+            let close = format!("</{name}>");
+            if let Some(at) = lower.find(&open) {
+                let content_start = at + open.len();
+                if let Some(end) = lower[content_start..].find(&close) {
+                    if token_like(&text[content_start..content_start + end]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Kubernetes Secret manifest: the kind declares every
+    // data/stringData value a secret. The identical
+    // ConfigMap stays visible.
+    {
+        let mut is_secret = false;
+        let mut in_data = false;
+        let mut data_indent = 0usize;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let indent = line.len() - line.trim_start().len();
+            if let Some(value) = trimmed.strip_prefix("kind:") {
+                if value.trim() == "Secret" {
+                    is_secret = true;
+                }
+            }
+            if trimmed == "data:" || trimmed == "stringData:" {
+                in_data = true;
+                data_indent = indent;
+                continue;
+            }
+            if in_data && !trimmed.is_empty() && indent <= data_indent {
+                in_data = false;
+            }
+            if in_data && is_secret {
+                if let Some((_, value)) = trimmed.split_once(':') {
+                    let value = value.trim();
+                    if !value.is_empty() && !is_placeholder_value(value) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // kind: may follow the data block in YAML order;
+        // second pass with the kind known.
+        if is_secret {
+            let mut in_data = false;
+            let mut data_indent = 0usize;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let indent = line.len() - line.trim_start().len();
+                if trimmed == "data:" || trimmed == "stringData:" {
+                    in_data = true;
+                    data_indent = indent;
+                    continue;
+                }
+                if in_data && !trimmed.is_empty() && indent <= data_indent {
+                    in_data = false;
+                }
+                if in_data {
+                    if let Some((_, value)) = trimmed.split_once(':') {
+                        let value = value.trim();
+                        if !value.is_empty() && !is_placeholder_value(value) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Solana keypair: a labelled (or whole-text) array of
+    // 64 byte values is the full secret key. Short arrays
+    // stay visible.
+    {
+        let lower = text.to_ascii_lowercase();
+        let labelled = lower.contains("keypair");
+        if let (Some(open), Some(close)) = (text.find('['), text.rfind(']')) {
+            if close > open {
+                let inner = &text[open + 1..close];
+                let values: Vec<&str> = inner.split(',').map(|v| v.trim()).collect();
+                if values.len() >= 32
+                    && values.iter().all(|v| {
+                        !v.is_empty()
+                            && v.bytes().all(|b| b.is_ascii_digit())
+                            && v.parse::<u32>().is_ok_and(|n| n <= 255)
+                    })
+                    && (labelled || values.len() == 64)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_secret_table_column(text: &str, ctx: Option<&ScanContext>) -> bool {
     let marker = match ctx {
         Some(ctx) => ctx.has_byte(b'\n') && ctx.contains_any(SECRET_MARKERS),
@@ -5698,6 +5991,10 @@ fn has_secret_xml_element(text: &str, ctx: Option<&ScanContext>) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
+    // Names already proven to have no close tag after an
+    // earlier position: re-searching per occurrence was
+    // quadratic on unclosed-tag repeats (proof19).
+    let mut no_close: Vec<String> = Vec::new();
     let mut search = 0;
     while let Some(open) = lower[search..].find('<') {
         let at = search + open + 1;
@@ -5711,7 +6008,7 @@ fn has_secret_xml_element(text: &str, ctx: Option<&ScanContext>) -> bool {
         }
         let name = &lower[at..at + name_len];
         search = at + name_len;
-        if secret_key_strength(name).is_none() {
+        if secret_key_strength(name).is_none() || no_close.iter().any(|n| n == name) {
             continue;
         }
         let Some(close_bracket) = lower[search..].find('>') else {
@@ -5719,11 +6016,14 @@ fn has_secret_xml_element(text: &str, ctx: Option<&ScanContext>) -> bool {
         };
         let content_start = search + close_bracket + 1;
         let close_tag = format!("</{name}");
-        if let Some(end) = lower[content_start..].find(&close_tag) {
-            let content = text[content_start..content_start + end].trim();
-            if !content.is_empty() && !is_placeholder_value(content) {
-                return true;
+        match lower[content_start..].find(&close_tag) {
+            Some(end) => {
+                let content = text[content_start..content_start + end].trim();
+                if !content.is_empty() && !is_placeholder_value(content) {
+                    return true;
+                }
             }
+            None => no_close.push(name.to_string()),
         }
     }
     false
@@ -5740,6 +6040,11 @@ fn has_password_form_field(text: &str, ctx: Option<&ScanContext>) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
+    // Precomputed bracket positions: per-hit rfind/find
+    // scans were quadratic on bracket-free repeats
+    // (proof19).
+    let open_positions: Vec<usize> = lower.match_indices('<').map(|(p, _)| p).collect();
+    let close_positions: Vec<usize> = lower.match_indices('>').map(|(p, _)| p).collect();
     let mut search = 0;
     while let Some(pos) = lower[search..].find("type") {
         let at = search + pos;
@@ -5753,8 +6058,14 @@ fn has_password_form_field(text: &str, ctx: Option<&ScanContext>) -> bool {
             continue;
         }
         // The same tag must carry a non-empty value=.
-        let tag_start = lower[..at].rfind('<').unwrap_or(0);
-        let tag_end = lower[at..].find('>').map(|e| at + e).unwrap_or(lower.len());
+        let tag_start = match open_positions.partition_point(|&p| p < at) {
+            0 => 0,
+            n => open_positions[n - 1],
+        };
+        let tag_end = close_positions
+            .get(close_positions.partition_point(|&p| p < at))
+            .copied()
+            .unwrap_or(lower.len());
         let tag = &text[tag_start..tag_end];
         let tag_lower = tag.to_ascii_lowercase();
         if let Some(vpos) = tag_lower.find("value") {
@@ -6600,6 +6911,11 @@ fn caesar_or_atbash_looks_sensitive(t: &str) -> bool {
         }
     };
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Each shift/atbash transform of the whole text is
+    // tried at most once: repeated trigger tokens made
+    // this quadratic (proof19).
+    let mut tried_shifts = [false; 26];
+    let mut tried_atbash = false;
     for token in t.split(|c: char| !c.is_ascii_alphabetic()) {
         if token.len() < 3 || token.len() > 13 || !seen.insert(token) {
             continue;
@@ -6613,21 +6929,25 @@ fn caesar_or_atbash_looks_sensitive(t: &str) -> bool {
             // the secret word, if one exists.
             let shift = (word.as_bytes()[0] + 26 - lower.as_bytes()[0]) % 26;
             if shift != 0
+                && !tried_shifts[shift as usize]
                 && lower
                     .chars()
                     .zip(word.chars())
                     .all(|(c, w)| shift_char(c, shift) == w)
             {
+                tried_shifts[shift as usize] = true;
                 let transformed: String = t.chars().map(|c| shift_char(c, shift)).collect();
                 if has_secret_key_assignment(&transformed, None) {
                     return true;
                 }
             }
-            if lower
-                .chars()
-                .zip(word.chars())
-                .all(|(c, w)| atbash_char(c) == w)
+            if !tried_atbash
+                && lower
+                    .chars()
+                    .zip(word.chars())
+                    .all(|(c, w)| atbash_char(c) == w)
             {
+                tried_atbash = true;
                 let transformed: String = t.chars().map(atbash_char).collect();
                 if has_secret_key_assignment(&transformed, None) {
                     return true;
@@ -6914,7 +7234,11 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
         for (pos, _) in t.match_indices("dapi") {
             let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
             let rest = &t[pos + 4..];
-            let hex = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            let hex = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .take(32)
+                .count();
             if boundary && hex >= 32 {
                 return true;
             }
@@ -6929,7 +7253,11 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             for (pos, _) in t.match_indices(prefix) {
                 let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
                 let rest = &t[pos + 2..];
-                let hex = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+                let hex = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_hexdigit())
+                    .take(65)
+                    .count();
                 if boundary && hex == 64 {
                     return true;
                 }
@@ -6964,7 +7292,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
         return true;
     }
     // Bare BIP39-style mnemonic as the whole text: exactly
-    // 12/15/18/21/24 plain lowercase words of 3-8 letters
+    // 12/15/18/21/24 (or 25, Monero/Electrum) plain words
     // and no prose function words (the wordlist contains
     // none of the stopwords below, so a sentence of the
     // same length stays visible). Labelled and numbered
@@ -7022,7 +7350,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                         .iter()
                         .enumerate()
                         .all(|(idx, w)| plain_word(w, start == 0 && idx == 0))
-                    && (matches!(cleaned.len(), 12 | 15 | 18 | 21 | 24) || cleaned.len() == 13)
+                    && (matches!(cleaned.len(), 12 | 15 | 18 | 21 | 24 | 25) || cleaned.len() == 13)
                 {
                     return true;
                 }
@@ -7104,6 +7432,8 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
         "NRAK-",
         "shpss_",
         "shpca_",
+        // Nostr private key (bech32); `npub1` is public.
+        "nsec1",
     ] {
         if !may(prefix) {
             continue;
@@ -7112,9 +7442,13 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
         // shield a real token later in the same text.
         for (pos, _) in t.match_indices(prefix) {
             let rest = &t[pos + prefix.len()..];
+            // Capped count: only >8 matters, and counting
+            // a hostile run to its end per occurrence was
+            // quadratic (proof19).
             let token_chars = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(9)
                 .count();
             if token_chars > 8 {
                 return true;
@@ -7132,6 +7466,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             let token_chars = t[pos + prefix.len()..]
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(9)
                 .count();
             if boundary && token_chars > 8 {
                 return true;
@@ -7170,13 +7505,18 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             return true;
         }
     }
-    // Bare TOTP seed: whole-text base32 (A-Z2-7) of seed
-    // length with a digit present.
-    if t.len() >= 24
+    // Bare TOTP seed: whole-text base32 of seed length
+    // (16 = 80-bit, 24, 32, ...) in either case, with at
+    // least two digits so a plain uppercase serial stays
+    // visible (proof19).
+    if t.len() >= 16
         && t.len() % 8 == 0
-        && t.bytes()
+        && (t
+            .bytes()
             .all(|b| b.is_ascii_uppercase() || matches!(b, b'2'..=b'7'))
-        && t.bytes().any(|b| b.is_ascii_digit())
+            || t.bytes()
+                .all(|b| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7')))
+        && t.bytes().filter(|b| b.is_ascii_digit()).count() >= 2
     {
         return true;
     }
@@ -7189,6 +7529,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             let token: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(64)
                 .collect();
             if token.len() > 8 && token.bytes().any(|b| b.is_ascii_digit()) {
                 return true;
@@ -7213,6 +7554,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             let token: String = t[pos..]
                 .chars()
                 .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                .take(21)
                 .collect();
             if boundary && token.len() == 20 && token.bytes().any(|b| b.is_ascii_digit()) {
                 return true;
@@ -7230,6 +7572,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             let token: String = t[pos + prefix.len()..]
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(128)
                 .collect();
             let shaped = match prefix {
                 // Long specific prefix: body length is enough.
@@ -7254,6 +7597,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
             let token_chars = t[pos + 4..]
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(20)
                 .count();
             if boundary && token_chars >= 20 {
                 return true;
@@ -7265,7 +7609,7 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
     // (`Bearer\t…` in a copied header block). Require an
     // actual credential token after the scheme: prose like
     // "the bearer of this note" is not a secret.
-    for scheme in ["bearer", "basic"] {
+    for scheme in ["bearer", "basic", "negotiate", "ntlm"] {
         if !may(scheme) {
             continue;
         }
@@ -7305,6 +7649,44 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                         && !is_placeholder_value(token)))
             {
                 return true;
+            }
+        }
+    }
+    // PASETO local tokens (`v4.local.<base64url>`): the
+    // version string alone (`v4.local build`) has no
+    // token body and stays visible.
+    for prefix in ["v1.local.", "v2.local.", "v3.local.", "v4.local."] {
+        for (pos, _) in t.match_indices(prefix) {
+            let token_chars = t[pos + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(20)
+                .count();
+            if token_chars >= 20 {
+                return true;
+            }
+        }
+    }
+    // Oracle-thin JDBC carries credentials before the
+    // `//` authority (`jdbc:oracle:thin:user/pass@//host`),
+    // where the userinfo scan below cannot see them. The
+    // wallet form (`thin:@//host`) has no password.
+    {
+        let lower = lower_early.as_str();
+        for (pos, _) in lower.match_indices("jdbc:oracle:thin:") {
+            let rest = &t[pos + "jdbc:oracle:thin:".len()..];
+            let head = rest
+                .split([' ', '\t', '\n', '"', '\''])
+                .next()
+                .unwrap_or(rest);
+            if let Some((user, after)) = head.split_once('/') {
+                if !user.is_empty() {
+                    if let Some((password, _)) = after.split_once('@') {
+                        if password.len() >= 3 && !is_placeholder_value(password) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -7371,7 +7753,26 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
         };
         let path = rest.split(['?', '#']).next().unwrap_or(rest);
         let segments: Vec<&str> = path.split('/').collect();
+        // Webhook URLs are credentials in themselves:
+        // Slack `hooks.slack.com/services/T…/B…/<token>`
+        // and Discord `/api/webhooks/<id>/<token>`, in
+        // prose as much as whole-text (proof19).
+        let lower_token = token.to_ascii_lowercase();
+        if lower_token.contains("hooks.slack.com/services/")
+            && segments
+                .last()
+                .is_some_and(|last| last.len() >= 16 && last.bytes().any(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        if (lower_token.contains("discord.com/api/webhooks/")
+            || lower_token.contains("discordapp.com/api/webhooks/"))
+            && segments.last().is_some_and(|last| last.len() >= 20)
+        {
+            return true;
+        }
         for pair in segments.windows(2) {
+            let value = pair[1].trim_end_matches(['.', ',', ';']);
             if matches!(
                 pair[0].to_ascii_lowercase().as_str(),
                 "reset"
@@ -7387,7 +7788,31 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                     | "unsubscribe"
                     | "activate"
                     | "claim"
-            ) && credential_shaped_url_value(pair[1])
+            ) && credential_shaped_url_value(value)
+                || (matches!(
+                    pair[0].to_ascii_lowercase().as_str(),
+                    // Hyphenated magic-link segments are
+                    // the same bearer credential (proof19);
+                    // dictionary slugs after them carry
+                    // no digit and stay visible.
+                    "password-reset"
+                        | "reset-password"
+                        | "verify-email"
+                        | "confirm-email"
+                        | "activate-account"
+                        | "magic-link"
+                        | "login"
+                        | "join"
+                ) && value.len() >= 8
+                    && value.bytes().any(|b| b.is_ascii_digit())
+                    && value.bytes().any(|b| b.is_ascii_alphabetic())
+                    // Dictionary slugs (`help-article-2024`)
+                    // are articles, not bearer credentials.
+                    && !value.split('-').all(|seg| {
+                        !seg.is_empty()
+                            && (seg.bytes().all(|b| b.is_ascii_alphabetic())
+                                || seg.bytes().all(|b| b.is_ascii_digit()))
+                    }))
             {
                 return true;
             }
@@ -7430,6 +7855,27 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
                             | "api_key"
                             | "access_token"
                     ) && pure_alpha_long_url_value(value)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Presigned/OAuth query secrets embedded in prose
+        // (`?sig=<long>`, `?code=<long>`): the path scan
+        // above never sees the query (proof19). Short
+        // values (`sig=2`, `code=home`) stay visible.
+        if let Some((_, query)) = token.split_once('?') {
+            let query = query.split('#').next().unwrap_or(query);
+            for param in query.split('&') {
+                if let Some((name, value)) = param.split_once('=') {
+                    let value = value.trim_end_matches(['.', ',', ';']);
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "sig" | "code" | "signature"
+                    ) && value.len() >= 16
+                        && value.bytes().any(|b| b.is_ascii_digit())
+                        && value.bytes().any(|b| b.is_ascii_alphabetic())
                     {
                         return true;
                     }
@@ -7599,17 +8045,37 @@ fn looks_sensitive_core(text: &str, ctx: Option<&ScanContext>) -> bool {
     // JWT anywhere in the text: three base64url segments,
     // header starts with eyJ, each segment non-trivial.
     if may("eyj") {
+        let mut jwt_skip_until = 0usize;
         for (pos, _) in t.match_indices("eyJ") {
-            let token: String = t[pos..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .collect();
-            let segments: Vec<&str> = token.split('.').collect();
-            if segments.len() == 3
-                && segments[0].len() >= 8
-                && segments[1].len() >= 8
-                && segments[2].len() >= 8
-            {
+            if pos < jwt_skip_until {
+                continue;
+            }
+            // Bounded byte scan, no allocation: collecting the
+            // token to end-of-run per occurrence was quadratic
+            // on `eyJ` repeats (proof19). Occurrences inside
+            // an already-scanned run are skipped entirely.
+            let bytes = t.as_bytes();
+            let mut segment_lens = [0usize; 4];
+            let mut segments = 1usize;
+            let mut at = pos;
+            while at < bytes.len() && at - pos <= 8_192 {
+                let b = bytes[at];
+                if b == b'.' {
+                    segments += 1;
+                    if segments > 3 {
+                        break;
+                    }
+                } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+                    if segments <= 3 {
+                        segment_lens[segments - 1] += 1;
+                    }
+                } else {
+                    break;
+                }
+                at += 1;
+            }
+            jwt_skip_until = at;
+            if segments == 3 && segment_lens[..3].iter().all(|len| *len >= 8) {
                 return true;
             }
         }

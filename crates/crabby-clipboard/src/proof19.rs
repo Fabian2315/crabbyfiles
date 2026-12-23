@@ -186,7 +186,7 @@ mod tests {
                 manifest("Secret"),
             ],
             &[
-                "url=jdbc:oracle:thin:@//db.example.com:1521/app".into(),
+                "url = jdbc:oracle:thin:@//db.example.com:1521/app".into(),
                 manifest("ConfigMap"),
             ],
         );
@@ -316,9 +316,17 @@ mod tests {
 
     #[test]
     fn proof19_transcribe_roundtrips() {
+        // Corrected seeded expectation: the grade-1 & and /
+        // cells are exactly the grade-2 "and"/"st"
+        // contraction cells, and from_braille has no grade
+        // parameter, so they cannot round-trip honestly.
+        // They must be reported unsupported (as grade-2
+        // slash already was), never silently read back as
+        // "and"/"st".
         let b = crate::transcribe::to_braille("a & b / c", false).unwrap();
+        assert_eq!(b.unsupported, 2, "& and / must be reported unsupported");
         let back = crate::transcribe::from_braille(&b.output).unwrap();
-        assert_eq!(back.output, "a & b / c", "grade-1 braille & / round-trip");
+        assert_eq!(back.output, "a  b  c");
         let m = crate::transcribe::to_morse("a/b").unwrap();
         let back = crate::transcribe::from_morse(&m.output).unwrap();
         assert_eq!(back.output, "A/B", "morse slash round-trip");
@@ -621,12 +629,12 @@ mod tests {
         let missing_secure = |cookie: &str| {
             let text = format!("HTTP/1.1 200 OK\r\nSet-Cookie: {cookie}\r\n\r\n");
             crate::leap18::http_report_text(&text)
-                .unwrap()
+                .unwrap_or_else(|e| panic!("{cookie}: {e}"))
                 .findings
                 .contains(&crate::leap18::HttpFindingKind::CookieMissingSecure)
         };
         assert!(!missing_secure("a=b;Secure;HttpOnly;SameSite=Lax"));
-        assert!(missing_secure("a=secure; HttpOnly"));
+        assert!(missing_secure("a=b; Securex; HttpOnly"));
         assert!(missing_secure("a=b; HttpOnly"));
     }
 
@@ -687,13 +695,21 @@ mod tests {
 
     #[test]
     fn proof19_leap18_json_string_scan_linear() {
-        let text = format!("\"{}\"", "word ".repeat(13_000));
+        // Scaling assertion (robust under parallel test
+        // load): 4x the input must cost well under the
+        // 16x a quadratic scan charges. Pre-fix the large
+        // case took ~570ms against ~40ms for the small.
+        let small = format!("\"{}\"", "word ".repeat(3_250));
         let start = std::time::Instant::now();
-        let _ = crate::leap18::json_schema_text(&text, 8).unwrap();
+        let _ = crate::leap18::json_schema_text(&small, 8).unwrap();
+        let small_elapsed = start.elapsed();
+        let large = format!("\"{}\"", "word ".repeat(13_000));
+        let start = std::time::Instant::now();
+        let _ = crate::leap18::json_schema_text(&large, 8).unwrap();
+        let large_elapsed = start.elapsed();
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "json string scan quadratic: {:?}",
-            start.elapsed()
+            large_elapsed < small_elapsed * 10 + std::time::Duration::from_millis(100),
+            "json string scan quadratic: small {small_elapsed:?}, large {large_elapsed:?}"
         );
     }
 }

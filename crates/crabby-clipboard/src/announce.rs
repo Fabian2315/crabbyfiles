@@ -573,20 +573,22 @@ pub fn plan_announcements(events: &[TimedEvent], config: AnnounceConfig) -> Anno
     // the cap is by priority first, so a safety event
     // after 512 polite ones still plans. Polite events
     // fill the remaining slots in input order.
-    let mut sorted: Vec<&TimedEvent> = Vec::with_capacity(events.len().min(MAX_ANNOUNCE_EVENTS));
-    for timed in events {
-        if timed.event.priority() == Priority::Assertive && sorted.len() < MAX_ANNOUNCE_EVENTS {
-            sorted.push(timed);
-        }
-    }
-    for timed in events {
-        if sorted.len() >= MAX_ANNOUNCE_EVENTS {
-            break;
-        }
-        if timed.event.priority() != Priority::Assertive {
-            sorted.push(timed);
-        }
-    }
+    // Selection is by priority, then time (stable for
+    // ties): input order must not decide which assertive
+    // event the cap discards (proof19).
+    let mut indexed: Vec<(usize, &TimedEvent)> = events.iter().enumerate().collect();
+    indexed.sort_by(|a, b| {
+        let rank = |e: &TimedEvent| match e.event.priority() {
+            Priority::Assertive => 0,
+            Priority::Polite => 1,
+        };
+        rank(a.1)
+            .cmp(&rank(b.1))
+            .then(a.1.at_ms.cmp(&b.1.at_ms))
+            .then(a.0.cmp(&b.0))
+    });
+    indexed.truncate(MAX_ANNOUNCE_EVENTS);
+    let mut sorted: Vec<&TimedEvent> = indexed.into_iter().map(|(_, e)| e).collect();
     sorted.sort_by_key(|e| e.at_ms);
 
     // Coalesce consecutive polite events sharing a key.

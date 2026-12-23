@@ -764,9 +764,13 @@ mod tests {
             plan_conflict_resolutions, ConflictStrategy, DeltaAction, DeltaPlan, DeltaStep,
             Manifest, ManifestEntry,
         };
-        let entry = |key: &str, updated: i64| ManifestEntry {
+        // proof19: resolutions re-derive the conflict
+        // from the manifests, so the fixture carries a
+        // genuine content divergence (hash differs);
+        // identical entries no longer resolve.
+        let entry = |key: &str, updated: i64, hash: u64| ManifestEntry {
             key: key.into(),
-            hash: 1,
+            hash,
             bytes: 1,
             version: Default::default(),
             updated_unix: updated,
@@ -776,12 +780,12 @@ mod tests {
         let local = Manifest {
             device: "local".into(),
             generated_unix: 0,
-            entries: vec![entry("a", 1), entry("a-from-local", 1)],
+            entries: vec![entry("a", 1, 1), entry("a-from-local", 1, 1)],
         };
         let remote = Manifest {
             device: "remote".into(),
             generated_unix: 0,
-            entries: vec![entry("a", 2)],
+            entries: vec![entry("a", 2, 2)],
         };
         let plan = DeltaPlan {
             steps: vec![DeltaStep {
