@@ -44,7 +44,11 @@
 //!   `pageAction.*` (MV2) per-tab badge/title/popup/enable
 //!   state, `contextMenus.create/update/remove/removeAll`
 //!   and `commands.getAll` into
-//!   [`crate::extension_menus`], `bookmarks.*` into the
+//!   [`crate::extension_menus`], `notifications.*` into
+//!   [`crate::extension_notifications`] (four template
+//!   types, per-extension isolation, permission-level
+//!   suppression, owner-only event planning), `bookmarks.*`
+//!   into the
 //!   profile-global tree in [`crate::extension_bookmarks`]
 //!   (with `bookmarks.on*` deliveries broadcast to every
 //!   listening extension, since the tree is shared), and
@@ -79,19 +83,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::extension_cookies::{
-    CookieCaller, CookieChange, ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails,
-    GetDetails, PartitionFilter, PartitionKeyInput, RemoveDetails, SetDetails,
-};
 use crate::extension_bookmarks::{
     BookmarkCreate, BookmarkDestination, BookmarkEvent, BookmarkNode, BookmarkSearch, BookmarkTree,
     BookmarkUnmodifiable, BookmarkUpdate,
+};
+use crate::extension_cookies::{
+    CookieCaller, CookieChange, ExtCookie, ExtSameSite, ExtensionCookies, GetAllDetails,
+    GetDetails, PartitionFilter, PartitionKeyInput, RemoveDetails, SetDetails,
 };
 use crate::extension_history::{
     ExtensionHistory, HistoryItem, HistoryRemoved, HistorySearchQuery, TransitionType, VisitItem,
 };
 use crate::extension_menus::{
     ExtensionMenus, MenuContext, MenuCreate, MenuItemType, MenuUpdate, ShortcutPlatform,
+};
+use crate::extension_notifications::{
+    ExtNotification, ExtensionNotifications, NotificationButton, NotificationEvent,
+    NotificationItem, NotificationOptions, NotificationPermissionLevel, NotificationTemplate,
 };
 use crate::extension_package::is_valid_extension_id;
 use crate::extension_registry::ExtensionRegistry;
@@ -1049,13 +1057,22 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         CTX_MAIN,
         false,
     ),
+    // notifications (backing model in extension_notifications)
     api(
         "notifications",
         "create",
         Some("notifications"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "notifications",
+        "update",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "notifications",
@@ -1063,7 +1080,63 @@ pub static API_CATALOG: &[ApiDescriptor] = &[
         Some("notifications"),
         Both,
         CTX_MAIN,
-        false,
+        true,
+    ),
+    api(
+        "notifications",
+        "getAll",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    api(
+        "notifications",
+        "getPermissionLevel",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "notifications",
+        "onClosed",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "notifications",
+        "onClicked",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "notifications",
+        "onButtonClicked",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "notifications",
+        "onPermissionLevelChanged",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
+    ),
+    evt(
+        "notifications",
+        "onShowSettings",
+        Some("notifications"),
+        Both,
+        CTX_MAIN,
+        true,
     ),
     api(
         "contextMenus",
@@ -1583,6 +1656,7 @@ pub struct ExtensionApiHost {
     cookies: ExtensionCookies,
     history: ExtensionHistory,
     tabs: ExtensionTabs,
+    notifications: ExtensionNotifications,
     next_port_id: u64,
     next_message_id: u64,
     next_request_id: u64,
@@ -1615,6 +1689,7 @@ impl ExtensionApiHost {
             cookies: ExtensionCookies::new(),
             history: ExtensionHistory::new(),
             tabs: ExtensionTabs::new(),
+            notifications: ExtensionNotifications::new(),
             next_port_id: 1,
             next_message_id: 1,
             next_request_id: 1,
@@ -1669,6 +1744,7 @@ impl ExtensionApiHost {
         self.alarms.retain(|(id, _), _| id != extension_id);
         self.action.remove(extension_id);
         self.menus.forget_extension(extension_id);
+        self.notifications.forget_extension(extension_id);
         // The bookmark tree is profile data, not extension
         // state: uninstalling an extension never deletes the
         // user's bookmarks.
@@ -2105,6 +2181,8 @@ impl ExtensionApiHost {
             self.dispatch_tabs(registry, caller, ext, call, now_ms)
         } else if path.starts_with("cookies.") {
             self.dispatch_cookies(registry, ext, call, now_ms)
+        } else if path.starts_with("notifications.") {
+            self.dispatch_notifications(registry, ext, call, now_ms)
         } else if path.starts_with("history.") {
             self.dispatch_history(registry, call, now_ms)
         } else {
@@ -6245,18 +6323,379 @@ impl ExtensionApiHost {
     }
 }
 
+// ---------------------------------------------------------------- notifications dispatch
+
+fn notification_options(
+    map: &BTreeMap<String, StorageValue>,
+) -> Result<NotificationOptions, String> {
+    check_keys(
+        map,
+        &[
+            "type",
+            "iconUrl",
+            "appIconMaskUrl",
+            "title",
+            "message",
+            "contextMessage",
+            "priority",
+            "eventTime",
+            "buttons",
+            "imageUrl",
+            "items",
+            "progress",
+            "requireInteraction",
+            "silent",
+        ],
+        "notification options",
+    )?;
+    let template = match opt_str(map, "type")? {
+        None => None,
+        Some(label) => Some(
+            NotificationTemplate::parse(label)
+                .ok_or_else(|| format!("type \"{label}\" is not a notification template type"))?,
+        ),
+    };
+    let priority = match map.get("priority") {
+        None | Some(StorageValue::Null) => None,
+        Some(value) => {
+            let n = as_num(value, "priority")?;
+            if n.fract() != 0.0 || !(-2.0..=2.0).contains(&n) {
+                return Err("priority must be an integer between -2 and 2".into());
+            }
+            Some(n as i8)
+        }
+    };
+    let progress = match map.get("progress") {
+        None | Some(StorageValue::Null) => None,
+        Some(value) => {
+            let n = as_num(value, "progress")?;
+            if n.fract() != 0.0 || !(0.0..=100.0).contains(&n) {
+                return Err("progress must be an integer between 0 and 100".into());
+            }
+            Some(n as u8)
+        }
+    };
+    let buttons = match map.get("buttons") {
+        None | Some(StorageValue::Null) => None,
+        Some(StorageValue::Arr(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let button = as_obj(item, "button")?;
+                check_keys(button, &["title", "iconUrl"], "button")?;
+                out.push(NotificationButton {
+                    title: req_str(button, "title")?.to_string(),
+                    icon_url: opt_str(button, "iconUrl")?.map(str::to_string),
+                });
+            }
+            Some(out)
+        }
+        Some(_) => return Err("buttons must be an array".into()),
+    };
+    let items = match map.get("items") {
+        None | Some(StorageValue::Null) => None,
+        Some(StorageValue::Arr(entries)) => {
+            let mut out = Vec::new();
+            for entry in entries {
+                let item = as_obj(entry, "item")?;
+                check_keys(item, &["title", "message"], "item")?;
+                out.push(NotificationItem {
+                    title: req_str(item, "title")?.to_string(),
+                    message: req_str(item, "message")?.to_string(),
+                });
+            }
+            Some(out)
+        }
+        Some(_) => return Err("items must be an array".into()),
+    };
+    Ok(NotificationOptions {
+        template,
+        icon_url: opt_str(map, "iconUrl")?.map(str::to_string),
+        app_icon_mask_url: opt_str(map, "appIconMaskUrl")?.map(str::to_string),
+        title: opt_str(map, "title")?.map(str::to_string),
+        message: opt_str(map, "message")?.map(str::to_string),
+        context_message: opt_str(map, "contextMessage")?.map(str::to_string),
+        priority,
+        event_time_ms: opt_time_ms(map, "eventTime")?,
+        buttons,
+        image_url: opt_str(map, "imageUrl")?.map(str::to_string),
+        items,
+        progress,
+        require_interaction: opt_bool(map, "requireInteraction")?,
+        silent: opt_bool(map, "silent")?,
+    })
+}
+
+/// Chrome's `getAll` value for one notification: the options
+/// object keyed by ID in the enclosing map.
+fn notification_value(n: &ExtNotification) -> StorageValue {
+    let mut pairs: Vec<(&str, StorageValue)> = vec![
+        ("type", s(n.template.label())),
+        ("iconUrl", s(&n.icon_url)),
+        ("title", s(&n.title)),
+        ("message", s(&n.message)),
+        ("priority", StorageValue::Num(f64::from(n.priority))),
+        (
+            "requireInteraction",
+            StorageValue::Bool(n.require_interaction),
+        ),
+        ("silent", StorageValue::Bool(n.silent)),
+    ];
+    if let Some(mask) = &n.app_icon_mask_url {
+        pairs.push(("appIconMaskUrl", s(mask)));
+    }
+    if let Some(context) = &n.context_message {
+        pairs.push(("contextMessage", s(context)));
+    }
+    if let Some(event_time) = n.event_time_ms {
+        pairs.push(("eventTime", StorageValue::Num(event_time as f64)));
+    }
+    if !n.buttons.is_empty() {
+        pairs.push((
+            "buttons",
+            arr(n
+                .buttons
+                .iter()
+                .map(|button| {
+                    let mut button_pairs = vec![("title", s(&button.title))];
+                    if let Some(icon) = &button.icon_url {
+                        button_pairs.push(("iconUrl", s(icon)));
+                    }
+                    obj(button_pairs)
+                })
+                .collect()),
+        ));
+    }
+    if let Some(image) = &n.image_url {
+        pairs.push(("imageUrl", s(image)));
+    }
+    if !n.items.is_empty() {
+        pairs.push((
+            "items",
+            arr(n
+                .items
+                .iter()
+                .map(|item| {
+                    obj(vec![
+                        ("title", s(&item.title)),
+                        ("message", s(&item.message)),
+                    ])
+                })
+                .collect()),
+        ));
+    }
+    if let Some(progress) = n.progress {
+        pairs.push(("progress", StorageValue::Num(f64::from(progress))));
+    }
+    obj(pairs)
+}
+
+fn notification_event_payload(event: &NotificationEvent) -> StorageValue {
+    match event {
+        NotificationEvent::Closed { id, by_user } => obj(vec![
+            ("notificationId", s(id)),
+            ("byUser", StorageValue::Bool(*by_user)),
+        ]),
+        NotificationEvent::Clicked { id } => obj(vec![("notificationId", s(id))]),
+        NotificationEvent::ButtonClicked { id, button_index } => obj(vec![
+            ("notificationId", s(id)),
+            ("buttonIndex", StorageValue::Num(*button_index as f64)),
+        ]),
+        NotificationEvent::PermissionLevelChanged { level } => {
+            obj(vec![("level", s(level.label()))])
+        }
+        NotificationEvent::ShowSettings => obj(vec![]),
+    }
+}
+
+impl ExtensionApiHost {
+    /// The notification store this host owns; the shell
+    /// renders it in the OS notification center and feeds
+    /// clicks/closes/permission decisions back through the
+    /// `notification_*` methods below. That adoption is not
+    /// wired yet.
+    pub fn notifications(&self) -> &ExtensionNotifications {
+        &self.notifications
+    }
+    pub fn notifications_mut(&mut self) -> &mut ExtensionNotifications {
+        &mut self.notifications
+    }
+
+    /// Deliveries for notification events: the owning
+    /// extension's listeners only, gated on the
+    /// `notifications` permission still being granted.
+    fn notification_deliveries(
+        &self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+        events: &[NotificationEvent],
+    ) -> Vec<ApiEventDelivery> {
+        let permitted = registry
+            .get(extension_id)
+            .is_some_and(|ext| ext.enabled && ext.has_permission("notifications"));
+        if !permitted {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for event in events {
+            out.extend(self.deliveries(
+                extension_id,
+                event.event_name(),
+                notification_event_payload(event),
+            ));
+        }
+        out
+    }
+
+    /// Shell feed: user clicked the notification body.
+    pub fn notification_clicked(
+        &self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+        id: &str,
+    ) -> Vec<ApiEventDelivery> {
+        match self.notifications.click(extension_id, id) {
+            Some(event) => self.notification_deliveries(registry, extension_id, &[event]),
+            None => Vec::new(),
+        }
+    }
+
+    /// Shell feed: user clicked a button; a button index
+    /// the notification does not have refuses.
+    pub fn notification_button_clicked(
+        &self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+        id: &str,
+        button_index: usize,
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        match self
+            .notifications
+            .button_click(extension_id, id, button_index)?
+        {
+            Some(event) => Ok(self.notification_deliveries(registry, extension_id, &[event])),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Shell feed: user closed the notification.
+    pub fn notification_closed_by_user(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+        id: &str,
+    ) -> Vec<ApiEventDelivery> {
+        match self.notifications.close(extension_id, id, true) {
+            Some(event) => self.notification_deliveries(registry, extension_id, &[event]),
+            None => Vec::new(),
+        }
+    }
+
+    /// Shell feed: user asked for notification settings
+    /// from the notification center.
+    pub fn notification_show_settings(
+        &self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+    ) -> Vec<ApiEventDelivery> {
+        self.notification_deliveries(registry, extension_id, &[NotificationEvent::ShowSettings])
+    }
+
+    /// Shell decision: set the permission level, planning
+    /// `onClosed` for cleared notifications and
+    /// `onPermissionLevelChanged` for the owner.
+    pub fn set_notification_permission_level(
+        &mut self,
+        registry: &ExtensionRegistry,
+        extension_id: &str,
+        level: NotificationPermissionLevel,
+    ) -> Vec<ApiEventDelivery> {
+        let events = self.notifications.set_permission_level(extension_id, level);
+        self.notification_deliveries(registry, extension_id, &events)
+    }
+
+    fn dispatch_notifications(
+        &mut self,
+        registry: &ExtensionRegistry,
+        ext: &(String, u8, BTreeSet<String>),
+        call: &ApiCall,
+        now_ms: u64,
+    ) -> Result<ApiOutcome, String> {
+        let method = call.path.strip_prefix("notifications.").unwrap_or_default();
+        let mut outcome = ApiOutcome::ok(None);
+        match method {
+            "create" => {
+                // Chrome: create(options) or create(id, options).
+                arg_count(&call.args, 1, 2, &call.path)?;
+                let (id, options_arg) = if call.args.len() == 2 {
+                    (
+                        Some(as_str(&call.args[0], "notificationId")?.to_string()),
+                        &call.args[1],
+                    )
+                } else {
+                    (None, &call.args[0])
+                };
+                let options = notification_options(as_obj(options_arg, "notification options")?)?;
+                let created = self
+                    .notifications
+                    .create(&ext.0, id.as_deref(), &options, now_ms)?;
+                if created.replaced {
+                    outcome.events = self.notification_deliveries(
+                        registry,
+                        &ext.0,
+                        &[NotificationEvent::Closed {
+                            id: created.id.clone(),
+                            by_user: false,
+                        }],
+                    );
+                }
+                outcome.value = Some(s(&created.id));
+            }
+            "update" => {
+                arg_count(&call.args, 2, 2, &call.path)?;
+                let id = as_str(&call.args[0], "notificationId")?.to_string();
+                let options = notification_options(as_obj(&call.args[1], "notification options")?)?;
+                let updated = self.notifications.update(&ext.0, &id, &options, now_ms)?;
+                outcome.value = Some(StorageValue::Bool(updated));
+            }
+            "clear" => {
+                arg_count(&call.args, 1, 1, &call.path)?;
+                let id = as_str(&call.args[0], "notificationId")?;
+                let cleared = self.notifications.clear(&ext.0, id)?;
+                outcome.value = Some(StorageValue::Bool(cleared));
+            }
+            "getAll" => {
+                arg_count(&call.args, 0, 0, &call.path)?;
+                let map: BTreeMap<String, StorageValue> = self
+                    .notifications
+                    .get_all(&ext.0)
+                    .into_iter()
+                    .map(|n| (n.id.clone(), notification_value(n)))
+                    .collect();
+                outcome.value = Some(StorageValue::Obj(map));
+            }
+            "getPermissionLevel" => {
+                arg_count(&call.args, 0, 0, &call.path)?;
+                outcome.value = Some(s(self.notifications.permission_level(&ext.0).label()));
+            }
+            _ => return Err(format!("no such API: {}", call.path)),
+        }
+        Ok(outcome)
+    }
+}
+
 // ---------------------------------------------------------------- persistence
 
 impl ExtensionApiHost {
     /// Serialize alarms, global action state, menus/
-    /// commands, and the profile bookmark tree. Listeners,
+    /// commands, the profile bookmark tree, and extension
+    /// notifications. Listeners,
     /// ports, pending messages/requests, per-tab action
     /// state, and lastError are session-only by design.
     /// Length-prefixed fields; [`Self::from_state`]
     /// re-validates everything, so a tampered file cannot
     /// smuggle in state dispatch would refuse.
     pub fn save_state(&self) -> String {
-        let mut out = String::from("CRABBY-EXTENSION-API 3\n");
+        let mut out = String::from("CRABBY-EXTENSION-API 4\n");
         let field = |out: &mut String, value: &str| {
             out.push_str(&value.len().to_string());
             out.push('\n');
@@ -6291,6 +6730,7 @@ impl ExtensionApiHost {
         }
         field(&mut out, &self.menus.save_state());
         field(&mut out, &self.bookmarks.save_state());
+        field(&mut out, &self.notifications.save_state());
         out
     }
 
@@ -6305,15 +6745,18 @@ impl ExtensionApiHost {
         if header != "CRABBY-EXTENSION-API 1"
             && header != "CRABBY-EXTENSION-API 2"
             && header != "CRABBY-EXTENSION-API 3"
+            && header != "CRABBY-EXTENSION-API 4"
         {
             return Err(format!("unknown extension API state header \"{header}\""));
         }
         // v1: alarms + action. v2: + menus/commands.
         // v3: + the profile bookmark tree.
+        // v4: + extension notifications.
         let version = match header {
             "CRABBY-EXTENSION-API 1" => 1,
             "CRABBY-EXTENSION-API 2" => 2,
-            _ => 3,
+            "CRABBY-EXTENSION-API 3" => 3,
+            _ => 4,
         };
         let ui_locale = reader.field()?;
         if ui_locale.is_empty() || ui_locale.len() > 64 {
@@ -6449,6 +6892,10 @@ impl ExtensionApiHost {
         if version >= 3 {
             let bookmarks_state = reader.field()?;
             host.bookmarks = BookmarkTree::from_state(&bookmarks_state)?;
+        }
+        if version >= 4 {
+            let notifications_state = reader.field()?;
+            host.notifications = ExtensionNotifications::from_state(&notifications_state)?;
         }
         if !reader.rest.is_empty() {
             return Err("trailing data in extension API state".into());
@@ -7921,7 +8368,7 @@ mod tests {
         )
         .is_ok());
         let state = host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 3"));
+        assert!(state.starts_with("CRABBY-EXTENSION-API 4"));
         let loaded = ExtensionApiHost::from_state(&state).unwrap();
         assert!(loaded.menus().menus.get(&id, "keep").is_some());
         assert_eq!(
@@ -8096,7 +8543,7 @@ mod tests {
             vec![v(r#"{"title":"Kept","url":"https://kept.example/"}"#)],
         );
         let state = host.save_state();
-        assert!(state.starts_with("CRABBY-EXTENSION-API 3"));
+        assert!(state.starts_with("CRABBY-EXTENSION-API 4"));
         let loaded = ExtensionApiHost::from_state(&state).unwrap();
         assert_eq!(loaded.bookmarks().len(), host.bookmarks().len());
         assert!(
@@ -8273,4 +8720,288 @@ mod tests {
             .contains("No tab with id"));
     }
 
+    #[test]
+    fn notifications_dispatch_model_and_hostile_cases() {
+        let mut fx = fixture();
+        let nid = install(
+            &mut fx.registry,
+            &manifest_mv3("Notifier", r#""notifications""#),
+            "/ext/notifier",
+        );
+        let other = install(
+            &mut fx.registry,
+            &manifest_mv3("OtherNotifier", r#""notifications""#),
+            "/ext/other-notifier",
+        );
+        let bg = ApiCaller::background(&nid);
+        let bg_other = ApiCaller::background(&other);
+        for event in [
+            "notifications.onClosed",
+            "notifications.onClicked",
+            "notifications.onButtonClicked",
+            "notifications.onPermissionLevelChanged",
+        ] {
+            fx.host.register_listener(&fx.registry, &bg, event).unwrap();
+            fx.host
+                .register_listener(&fx.registry, &bg_other, event)
+                .unwrap();
+        }
+        // Permission gate: fixture extension lacks it.
+        let denied = fx.call(
+            &fx.bg(),
+            "notifications.create",
+            vec![v(
+                r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M"}"#,
+            )],
+        );
+        assert!(denied
+            .error
+            .unwrap()
+            .contains("requires the \"notifications\" permission"));
+
+        // Create with explicit id, buttons, priority.
+        let created = fx.call(
+            &bg,
+            "notifications.create",
+            vec![
+                s("n1"),
+                v(r#"{"type":"basic","iconUrl":"icon.png","title":"Hello","message":"World","contextMessage":"ctx","priority":2,"requireInteraction":true,"buttons":[{"title":"Open"},{"title":"Later","iconUrl":"later.png"}]}"#),
+            ],
+        );
+        assert!(created.is_ok(), "{:?}", created.error);
+        assert_eq!(created.value, Some(s("n1")));
+        // Generated id when omitted / empty.
+        let generated = fx.call(
+            &bg,
+            "notifications.create",
+            vec![v(
+                r#"{"type":"progress","iconUrl":"icon.png","title":"Up","message":"50%","progress":50}"#,
+            )],
+        );
+        assert!(generated.is_ok(), "{:?}", generated.error);
+        let generated_id = match generated.value.unwrap() {
+            StorageValue::Str(id) => id,
+            other => panic!("generated id not a string: {other:?}"),
+        };
+        assert!(!generated_id.is_empty() && generated_id != "n1");
+
+        // getAll is per-extension isolated and shaped.
+        let all = fx.call(&bg, "notifications.getAll", vec![]);
+        let text = all.value.unwrap().to_canonical_json();
+        assert!(text.contains("\"n1\"") && text.contains("Hello"), "{text}");
+        assert!(text.contains(&generated_id), "{text}");
+        let all_other = fx.call(&bg_other, "notifications.getAll", vec![]);
+        assert_eq!(all_other.value.unwrap().to_canonical_json(), "{}");
+        // Other extension cannot update/clear ours.
+        assert_eq!(
+            fx.call(
+                &bg_other,
+                "notifications.update",
+                vec![s("n1"), v(r#"{"message":"hijack"}"#)]
+            )
+            .value,
+            Some(StorageValue::Bool(false))
+        );
+        assert_eq!(
+            fx.call(&bg_other, "notifications.clear", vec![s("n1")])
+                .value,
+            Some(StorageValue::Bool(false))
+        );
+
+        // Update merges, validates the merged whole.
+        assert_eq!(
+            fx.call(
+                &bg,
+                "notifications.update",
+                vec![s("n1"), v(r#"{"message":"Updated","priority":-2}"#)]
+            )
+            .value,
+            Some(StorageValue::Bool(true))
+        );
+        assert_eq!(
+            fx.call(
+                &bg,
+                "notifications.update",
+                vec![s("missing"), v(r#"{"message":"x"}"#)]
+            )
+            .value,
+            Some(StorageValue::Bool(false))
+        );
+        // Progress update on a basic notification refuses.
+        assert!(fx
+            .call(
+                &bg,
+                "notifications.update",
+                vec![s("n1"), v(r#"{"progress":10}"#)]
+            )
+            .error
+            .is_some());
+        // Type change refuses.
+        assert!(fx
+            .call(
+                &bg,
+                "notifications.update",
+                vec![
+                    s("n1"),
+                    v(r#"{"type":"list","items":[{"title":"a","message":"b"}]}"#)
+                ]
+            )
+            .error
+            .is_some());
+
+        // Hostile creates: each refuses whole, nothing stored.
+        for bad in [
+            r#"{"type":"basic","title":"T","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","title":"T"}"#,
+            r#"{"iconUrl":"icon.png","title":"T","message":"M"}"#,
+            r#"{"type":"bogus","iconUrl":"icon.png","title":"T","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"javascript:alert(1)","title":"T","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"https://evil.example/i.png","title":"T","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"../escape.png","title":"T","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M","priority":3}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M","priority":1.5}"#,
+            r#"{"type":"progress","iconUrl":"icon.png","title":"T","message":"M","progress":101}"#,
+            r#"{"type":"progress","iconUrl":"icon.png","title":"T","message":"M"}"#,
+            r#"{"type":"list","iconUrl":"icon.png","title":"T","message":"M"}"#,
+            r#"{"type":"image","iconUrl":"icon.png","title":"T","message":"M"}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M","imageUrl":"x.png"}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M","buttons":[{"title":"a"},{"title":"b"},{"title":"c"}]}"#,
+            r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M","unknownKey":1}"#,
+            "{\"type\":\"basic\",\"iconUrl\":\"icon.png\",\"title\":\"spoof\\u202etitle\",\"message\":\"M\"}",
+        ] {
+            let out = fx.call(&bg, "notifications.create", vec![s("bad"), v(bad)]);
+            assert!(out.error.is_some(), "accepted hostile {bad}: {:?}", out.value);
+        }
+        let after = fx
+            .call(&bg, "notifications.getAll", vec![])
+            .value
+            .unwrap()
+            .to_canonical_json();
+        assert!(!after.contains("\"bad\""), "{after}");
+
+        // Replace on create with same id: onClosed byUser=false
+        // planned for the owner only.
+        let replaced = fx.call(
+            &bg,
+            "notifications.create",
+            vec![
+                s("n1"),
+                v(r#"{"type":"basic","iconUrl":"icon.png","title":"New","message":"Again"}"#),
+            ],
+        );
+        assert!(replaced.is_ok(), "{:?}", replaced.error);
+        assert!(replaced.events.iter().any(|e| {
+            e.event == "notifications.onClosed"
+                && e.extension_id == nid
+                && e.payload.to_canonical_json().contains("\"byUser\":false")
+        }));
+        assert!(replaced.events.iter().all(|e| e.extension_id == nid));
+
+        // Shell click / button / close planning, owner only.
+        let clicked = fx.host.notification_clicked(&fx.registry, &nid, "n1");
+        assert_eq!(clicked.len(), 1);
+        assert_eq!(clicked[0].event, "notifications.onClicked");
+        // New notification has no buttons: button click refuses.
+        assert!(fx
+            .host
+            .notification_button_clicked(&fx.registry, &nid, "n1", 0)
+            .is_err());
+        let closed = fx
+            .host
+            .notification_closed_by_user(&fx.registry, &nid, "n1");
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0]
+            .payload
+            .to_canonical_json()
+            .contains("\"byUser\":true"));
+        assert!(fx
+            .host
+            .notification_closed_by_user(&fx.registry, &nid, "n1")
+            .is_empty());
+
+        // Permission level: granted default, denied suppresses
+        // create (id returned, nothing stored) and clears
+        // existing with onClosed + onPermissionLevelChanged.
+        assert_eq!(
+            fx.call(&bg, "notifications.getPermissionLevel", vec![])
+                .value,
+            Some(s("granted"))
+        );
+        let level_events = fx.host.set_notification_permission_level(
+            &fx.registry,
+            &nid,
+            crate::extension_notifications::NotificationPermissionLevel::Denied,
+        );
+        assert!(level_events
+            .iter()
+            .any(|e| e.event == "notifications.onPermissionLevelChanged"));
+        assert!(level_events
+            .iter()
+            .any(|e| e.event == "notifications.onClosed"));
+        assert_eq!(
+            fx.call(&bg, "notifications.getPermissionLevel", vec![])
+                .value,
+            Some(s("denied"))
+        );
+        let suppressed = fx.call(
+            &bg,
+            "notifications.create",
+            vec![
+                s("quiet"),
+                v(r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M"}"#),
+            ],
+        );
+        assert_eq!(suppressed.value, Some(s("quiet")));
+        assert_eq!(
+            fx.call(&bg, "notifications.getAll", vec![])
+                .value
+                .unwrap()
+                .to_canonical_json(),
+            "{}"
+        );
+        fx.host.set_notification_permission_level(
+            &fx.registry,
+            &nid,
+            crate::extension_notifications::NotificationPermissionLevel::Granted,
+        );
+
+        // Clear returns was-present; persistence round-trips
+        // through host state and rejects tampering whole.
+        assert!(fx
+            .call(
+                &bg,
+                "notifications.create",
+                vec![
+                    s("keep"),
+                    v(r#"{"type":"list","iconUrl":"icon.png","title":"L","message":"M","items":[{"title":"a","message":"b"}]}"#),
+                ],
+            )
+            .is_ok());
+        let state = fx.host.save_state();
+        let restored = ExtensionApiHost::from_state(&state).unwrap();
+        assert_eq!(restored.notifications().count_for(&nid), 1);
+        assert!(ExtensionApiHost::from_state(&format!("{state}junk")).is_err());
+        assert_eq!(
+            fx.call(&bg, "notifications.clear", vec![s("keep")]).value,
+            Some(StorageValue::Bool(true))
+        );
+        assert_eq!(
+            fx.call(&bg, "notifications.clear", vec![s("keep")]).value,
+            Some(StorageValue::Bool(false))
+        );
+        // forget_extension drops notifications + permission.
+        assert!(fx
+            .call(
+                &bg,
+                "notifications.create",
+                vec![
+                    s("gone"),
+                    v(r#"{"type":"basic","iconUrl":"icon.png","title":"T","message":"M"}"#),
+                ],
+            )
+            .is_ok());
+        fx.host.forget_extension(&nid);
+        assert_eq!(fx.host.notifications().count_for(&nid), 0);
+    }
 }

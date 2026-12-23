@@ -84,6 +84,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   v2.3 equivalent (CRM) refuse rewrites by name; synthetic
   fixtures + seeded mutations only, no real-world corpus
   or Windows/Finder proof yet.
+### Browser: extension notifications backing model (2026-12-23)
+
+- **`chrome.notifications` now has a backing model**
+  (AI-assisted, Roshan-directed; chief lane 2), closing
+  the documented owed-namespace gap in
+  `crates/crabby-browser` (`src/extension_notifications.rs`,
+  dispatch wiring in `src/extension_api.rs`).
+  create/update/clear/getAll/getPermissionLevel over the
+  four template types with Chrome's required/template
+  field rules, per-extension isolation, replace-on-create,
+  merged-update validation, Chrome image-URL rules,
+  permission-level suppression, owner-only event planning,
+  and bounded persistence re-validated whole on load
+  (API host state v4). Honest limits: dispatch/model layer
+  only; OS notification-center rendering and shell
+  click/button/close feeds remain owed, and no extension
+  code executes.
 
 ### Clock: NOAA solar-time verification (2026-12-23)
 

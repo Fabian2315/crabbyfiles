@@ -526,6 +526,28 @@ what is real today; this file is the owed list.
   `tabs.detectLanguage`, MV2 `tabs.executeScript`/
   `insertCSS`/`removeCSS` (superseded by scripting), and
   executing extension code.
+  The `chrome.notifications` backing model landed
+  (2026-12-23, `src/extension_notifications.rs`):
+  create/update/clear/getAll/getPermissionLevel over the
+  four template types (basic/image/list/progress) with
+  Chrome's required-field and template-field rules,
+  per-extension isolation, replace-on-create planning
+  `onClosed` (`byUser: false`), generated IDs that cannot
+  collide with live user IDs, merged-update validation
+  with no template-type change, Chrome image-URL rules
+  (extension-relative, `data:image`, own
+  `chrome-extension://` only; remote/file/javascript/
+  escaping refuse), buttons (max two), priority -2..=2,
+  permission-level denial clearing live notifications and
+  suppressing later creates, owner-only
+  onClosed/onClicked/onButtonClicked/
+  onPermissionLevelChanged/onShowSettings planning gated
+  per listener extension, and bounded persistence
+  re-validated whole on load (API host state v4; v1-v3
+  still load). Still owed there: OS notification-center
+  rendering and click/button/close/permission feeds in
+  the running shell (dispatch/model layer only), and
+  executing extension code.
   Still owed there: a runtime that executes extension code
   and injects the JS facade into contexts (dispatch is a
   model; plans for reload/options/permission-prompt/update

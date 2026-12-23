@@ -120,6 +120,14 @@
 //! host owns the store and exposes it for the shell to
 //! adopt, while live navigation recording into it remains
 //! owed.
+//! [`extension_notifications`] is the `chrome.notifications`
+//! backing model (four template types, per-extension
+//! isolation, replace-on-create, merged-update validation,
+//! Chrome image-URL rules, permission-level suppression,
+//! click/button/close planning, bounded persistence
+//! re-validated whole on load); the API host owns it for
+//! the shell to render, while OS notification-center
+//! wiring remains owed.
 //! [`extension_tabs`] is the `chrome.tabs`/`chrome.windows`/
 //! `chrome.tabGroups` backing model (window/tab/group
 //! inventory with pinned/active/highlighted invariants,
@@ -249,6 +257,7 @@ pub mod engine;
 pub mod extension_background;
 pub mod extension_bookmarks;
 pub mod extension_menus;
+pub mod extension_notifications;
 pub mod extension_api;
 pub mod extension_cookies;
 pub mod extension_history;
@@ -404,6 +413,14 @@ pub use extension_cookies::{
     PartitionKeyInput, RemoveDetails as CookieRemoveDetails, RemoveOutcome as CookieRemoveOutcome,
     SetDetails as CookieSetDetails, SetOutcome as CookieSetOutcome, INCOGNITO_STORE_ID,
     MAX_COOKIE_STATE_BYTES, MAX_COOKIE_TABS, NORMAL_STORE_ID,
+};
+pub use extension_notifications::{
+    ExtNotification, ExtensionNotifications, NotificationButton, NotificationCreateOutcome,
+    NotificationEvent, NotificationItem, NotificationOptions, NotificationPermissionLevel,
+    NotificationTemplate, MAX_NOTIFICATIONS_PER_EXTENSION, MAX_NOTIFICATIONS_TOTAL,
+    MAX_NOTIFICATION_BUTTONS, MAX_NOTIFICATION_ID_CHARS, MAX_NOTIFICATION_ITEMS,
+    MAX_NOTIFICATION_MESSAGE_CHARS, MAX_NOTIFICATION_STATE_BYTES,
+    MAX_NOTIFICATION_TITLE_CHARS, MAX_NOTIFICATION_URL_CHARS,
 };
 pub use extension_history::{
     DeleteRangeOutcome as HistoryDeleteRangeOutcome, ExtensionHistory, HistoryItem,
