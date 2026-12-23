@@ -187,6 +187,10 @@ impl Cea608Decoder {
             self.write_char(basic_char(c1), time_secs);
             if c2 >= 0x20 {
                 self.write_char(basic_char(c2), time_secs);
+            } else if c2 != 0 {
+                // A control byte in the second slot is not
+                // padding: count it, never silently drop it.
+                self.skipped_other += 1;
             }
             return;
         }
@@ -758,5 +762,18 @@ mod proof14_tests {
         let result = d.finish();
         assert_eq!(result.cues.len(), MAX_CAPTION_CUES);
         assert_eq!(result.dropped_cues, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_basic_pair_control_second_byte_is_counted() {
+        let mut d = Cea608Decoder::new();
+        d.feed_pair(b'A', 0x14, 0.0);
+        d.feed_pair(b'B', 0x00, 1.0);
+        let r = d.finish();
+        assert_eq!(r.skipped_other, 1, "control byte silently dropped");
     }
 }

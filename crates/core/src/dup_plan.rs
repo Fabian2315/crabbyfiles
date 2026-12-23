@@ -29,9 +29,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::dup_detect::escape_display_text;
 use crate::duplicates::DuplicateGroup;
 use crate::sha256::{hash_file_capped, sha256, to_hex};
 use crate::trash::Trash;
+use crate::trash_service::TrashRouter;
 
 /// Which copy of each duplicate group a plan keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,8 +192,76 @@ fn keeper_rank(rule: KeepRule, path: &Path, modified: Option<i64>) -> (i64, usiz
     }
 }
 
+/// Lexically normalized path (`.` dropped, `..` resolved
+/// against earlier components where possible), so
+/// `x/../safe/file` is judged as the `safe/file` it names.
+fn normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `..` at an absolute root stays at the root; a
+                // relative leading `..` is kept as spelled.
+                let at_root = out.parent().is_none() && out.has_root();
+                let last_is_parent =
+                    matches!(out.components().next_back(), Some(Component::ParentDir));
+                if !at_root && (last_is_parent || !out.pop()) {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// True when `path` is `prefix` or under it, judged on both the
+/// normalized spelling and the resolved (canonical) location,
+/// so neither `..` spellings nor symlinked parents can smuggle
+/// a protected copy out of its prefix (chief1541).
+fn under_prefix(path: &Path, prefix: &Path) -> bool {
+    if normalized(path).starts_with(normalized(prefix)) {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(prefix)) {
+        (Ok(p), Ok(root)) => p.starts_with(&root),
+        _ => false,
+    }
+}
+
 fn is_protected(path: &Path, prefixes: &[PathBuf]) -> bool {
-    prefixes.iter().any(|p| path.starts_with(p))
+    prefixes.iter().any(|p| under_prefix(path, p))
+}
+
+/// Identity of the stored copy a path names: `(device, inode)`
+/// on Unix (hard-link aliases and `..`/symlink spellings of one
+/// file share it), else the canonical path, else the
+/// normalized spelling for paths that no longer resolve.
+fn copy_identity(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // symlink_metadata, not metadata: a candidate swapped
+        // for a symlink *to* the keeper is a changed candidate
+        // (skipped per-file by `verifies`), not the keeper
+        // itself; intermediate `..`/link components still
+        // resolve, so alias spellings share the file's inode.
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            return format!("inode:{}:{}", meta.dev(), meta.ino());
+        }
+    }
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return format!("link:{}", normalized(path).display());
+    }
+    match fs::canonicalize(path) {
+        Ok(canon) => format!("canon:{}", canon.display()),
+        Err(_) => format!("path:{}", normalized(path).display()),
+    }
 }
 
 /// Build a plan from duplicate groups. Groups with fewer than two
@@ -200,12 +270,17 @@ fn is_protected(path: &Path, prefixes: &[PathBuf]) -> bool {
 /// appearing in two groups is removed at most once (first group
 /// wins; later groups keep it as protected-by-plan).
 pub fn build_plan(groups: &[DuplicateGroup], options: &PlanOptions) -> DuplicatePlan {
-    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    let mut claimed: HashSet<String> = HashSet::new();
     let mut plan_groups = Vec::new();
     for group in groups {
+        // Collapse spellings/aliases of one stored copy
+        // (chief1541): `sub/../a.txt`, a symlinked-parent
+        // spelling, and a hard link to `a.txt` are not extra
+        // copies a plan may trash while keeping `a.txt`.
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut identities: HashSet<String> = HashSet::new();
         for path in &group.paths {
-            if !paths.contains(path) {
+            if identities.insert(copy_identity(path)) {
                 paths.push(path.clone());
             }
         }
@@ -218,7 +293,7 @@ pub fn build_plan(groups: &[DuplicateGroup], options: &PlanOptions) -> Duplicate
             let preferred = options
                 .prefer_prefix
                 .as_ref()
-                .is_some_and(|p| path.starts_with(p));
+                .is_some_and(|p| under_prefix(path, p));
             let protected = is_protected(path, &options.protected_prefixes);
             (
                 !preferred,
@@ -233,10 +308,12 @@ pub fn build_plan(groups: &[DuplicateGroup], options: &PlanOptions) -> Duplicate
             if *path == keep {
                 continue;
             }
-            if is_protected(path, &options.protected_prefixes) || claimed.contains(path) {
+            if is_protected(path, &options.protected_prefixes)
+                || claimed.contains(&copy_identity(path))
+            {
                 protected.push(path.clone());
             } else {
-                claimed.insert(path.clone());
+                claimed.insert(copy_identity(path));
                 remove.push(path.clone());
             }
         }
@@ -335,14 +412,20 @@ pub fn format_plan_text(plan: &DuplicatePlan) -> String {
         out.push_str(&format!(
             "\n{} bytes, sha256 {}\n  keep    {}\n",
             group.size,
-            group.sha256_hex,
-            group.keep.display()
+            escape_display_text(&group.sha256_hex),
+            escape_display_text(&group.keep.to_string_lossy())
         ));
         for path in &group.remove {
-            out.push_str(&format!("  trash   {}\n", path.display()));
+            out.push_str(&format!(
+                "  trash   {}\n",
+                escape_display_text(&path.to_string_lossy())
+            ));
         }
         for path in &group.protected {
-            out.push_str(&format!("  protect {}\n", path.display()));
+            out.push_str(&format!(
+                "  protect {}\n",
+                escape_display_text(&path.to_string_lossy())
+            ));
         }
     }
     out
@@ -380,22 +463,36 @@ fn verifies(path: &Path, size: u64, sha256_hex: &str) -> bool {
 /// Dry-run validation: every problem execution would hit, without
 /// touching anything. An empty result means the plan is currently
 /// executable as written.
-pub fn validate_plan(plan: &DuplicatePlan) -> Vec<PlanProblem> {
+/// Structural defects that make a plan unsafe as a whole
+/// (chief1541), judged by stored-copy identity across *all*
+/// groups: a keeper slated for removal by any group (including
+/// via an alias spelling of the keeper), or one stored copy
+/// slated twice. Executing around these could trash the last
+/// verified copy, so [`execute_plan`] refuses wholesale.
+fn structural_problems(plan: &DuplicatePlan) -> Vec<PlanProblem> {
     let mut problems = Vec::new();
-    let mut seen_remove: HashSet<&Path> = HashSet::new();
+    let keeper_ids: HashSet<String> = plan.groups.iter().map(|g| copy_identity(&g.keep)).collect();
+    let mut seen_remove: HashSet<String> = HashSet::new();
     for group in &plan.groups {
-        if group.remove.contains(&group.keep) {
-            problems.push(PlanProblem::Structural {
-                detail: format!("keeper also slated for removal: {}", group.keep.display()),
-            });
-        }
         for path in &group.remove {
-            if !seen_remove.insert(path.as_path()) {
+            let id = copy_identity(path);
+            if keeper_ids.contains(&id) {
+                problems.push(PlanProblem::Structural {
+                    detail: format!("keeper also slated for removal: {}", path.display()),
+                });
+            } else if !seen_remove.insert(id) {
                 problems.push(PlanProblem::Structural {
                     detail: format!("path slated twice: {}", path.display()),
                 });
             }
         }
+    }
+    problems
+}
+
+pub fn validate_plan(plan: &DuplicatePlan) -> Vec<PlanProblem> {
+    let mut problems = structural_problems(plan);
+    for group in &plan.groups {
         if !group.remove.is_empty() && !verifies(&group.keep, group.size, &group.sha256_hex) {
             problems.push(PlanProblem::KeeperUnverified {
                 keep: group.keep.clone(),
@@ -443,19 +540,48 @@ impl ExecutionReport {
     }
 }
 
-/// Execute a plan into `trash`. Refuses (removing nothing) unless
-/// `confirmation` equals the plan fingerprint — the caller must
-/// have shown this exact plan and received explicit confirmation.
-/// Each group re-verifies its keeper first; each candidate
-/// re-verifies immediately before its trash move. Failures are
-/// per-file and never abort the rest of the plan.
+/// Execute a plan into one explicit trash root. Kept for
+/// callers that pin a root (tests, hosts); the app uses
+/// [`execute_plan_per_volume`] so copies on other volumes land
+/// in that volume's trash, not the home trash.
 pub fn execute_plan(
     plan: &DuplicatePlan,
     confirmation: &str,
     trash: &Trash,
 ) -> Result<ExecutionReport, String> {
+    execute_plan_routed(plan, confirmation, &mut TrashRouter::fixed(trash.clone()))
+}
+
+/// Execute a plan routing each copy to its own volume's trash
+/// (home trash on the home volume). This is the app path; all
+/// guards of [`execute_plan_routed`] apply unchanged.
+pub fn execute_plan_per_volume(
+    plan: &DuplicatePlan,
+    confirmation: &str,
+) -> Result<ExecutionReport, String> {
+    execute_plan_routed(plan, confirmation, &mut TrashRouter::per_volume())
+}
+
+/// Execute a plan, routing each copy through `router`. Refuses (removing nothing) unless
+/// `confirmation` equals the plan fingerprint — the caller must
+/// have shown this exact plan and received explicit confirmation.
+/// Each group re-verifies its keeper first; each candidate
+/// re-verifies immediately before its trash move. Failures are
+/// per-file and never abort the rest of the plan.
+pub fn execute_plan_routed(
+    plan: &DuplicatePlan,
+    confirmation: &str,
+    router: &mut TrashRouter,
+) -> Result<ExecutionReport, String> {
     if confirmation != plan.fingerprint() {
         return Err("confirmation does not match this plan; nothing was removed".to_string());
+    }
+    let structural = structural_problems(plan);
+    if !structural.is_empty() {
+        return Err(format!(
+            "plan is structurally unsafe ({} problem(s)); nothing was removed",
+            structural.len()
+        ));
     }
     let mut outcomes = Vec::new();
     let mut reclaimed_bytes = 0u64;
@@ -477,7 +603,7 @@ pub fn execute_plan(
                 outcomes.push(RemovalOutcome::SkippedChanged { path: path.clone() });
                 continue;
             }
-            match trash.trash(path) {
+            match router.route(path).trash(path) {
                 Ok(item) => {
                     reclaimed_bytes = reclaimed_bytes.saturating_add(group.size);
                     outcomes.push(RemovalOutcome::Trashed {
@@ -627,6 +753,56 @@ mod tests {
     }
 
     #[test]
+    fn chief1341_dup_routed_per_volume() {
+        let dir = TempDir::new("chief1341-dup-route");
+        let keep = dir.write("keep/copy.txt", b"routed duplicate body");
+        let a = dir.write("volA/copy.txt", b"routed duplicate body");
+        let b = dir.write("volB/copy.txt", b"routed duplicate body");
+        let plan = build_plan(
+            &scanned(&dir),
+            &PlanOptions {
+                prefer_prefix: Some(dir.path().join("keep")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.groups[0].keep, keep);
+        assert_eq!(plan.files_to_remove(), 2);
+        let trash_a = dir.path().join("trashA");
+        let trash_b = dir.path().join("trashB");
+        let vol_b = dir.path().join("volB");
+        let (ta, tb) = (trash_a.clone(), trash_b.clone());
+        let mut router = TrashRouter::with_resolver(move |path| {
+            if path.starts_with(&vol_b) {
+                Trash::at(tb.clone())
+            } else {
+                Trash::at(ta.clone())
+            }
+        });
+        // Confirmation guard still applies to the routed path.
+        assert!(execute_plan_routed(&plan, "yes", &mut router).is_err());
+        assert!(a.exists() && b.exists());
+        let report = execute_plan_routed(&plan, &plan.fingerprint(), &mut router).unwrap();
+        assert_eq!(report.trashed_count(), 2);
+        assert!(keep.exists() && !a.exists() && !b.exists());
+        assert_eq!(Trash::at(&trash_a).list().unwrap().len(), 1);
+        assert_eq!(Trash::at(&trash_b).list().unwrap().len(), 1);
+        for outcome in &report.outcomes {
+            let RemovalOutcome::Trashed { path, trashed_to } = outcome else {
+                panic!("expected trashed, got {outcome:?}");
+            };
+            let expected = if path.starts_with(dir.path().join("volB")) {
+                &trash_b
+            } else {
+                &trash_a
+            };
+            assert!(
+                trashed_to.starts_with(expected.join("files")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn execution_requires_exact_confirmation() {
         let dir = TempDir::new("dupplan-confirm");
         let a = dir.write("a.txt", b"duplicate body!");
@@ -730,5 +906,165 @@ mod tests {
         assert!(plan.groups.is_empty());
         assert!(plan.is_empty());
         assert!(validate_plan(&plan).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_plan_text_sanitizes_format_spoof_paths() {
+        let plan = DuplicatePlan {
+            rule: KeepRule::default(),
+            groups: vec![PlanGroup {
+                size: 1,
+                sha256_hex: "ab".into(),
+                keep: PathBuf::from("/tmp/keep\u{13430}.txt"),
+                remove: vec![PathBuf::from("/tmp/gone\u{202e}txt")],
+                protected: vec![PathBuf::from("/tmp/safe\u{fdd0}.txt")],
+            }],
+        };
+        let text = format_plan_text(&plan);
+        for c in ['\u{13430}', '\u{202e}', '\u{fdd0}'] {
+            assert!(!text.contains(c), "{c:?} in {text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1541_tests {
+    use super::*;
+    use crate::duplicates::DuplicateGroup;
+    use crate::sha256::sha256_hex;
+
+    fn base(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-dupplan-1541-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn chief1541_build_plan_collapses_alias_spellings_of_one_file() {
+        let dir = base("alias");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        write(&a, b"same-content");
+        write(&b, b"same-content");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let alias = dir.join("sub/../a.txt");
+        let group = DuplicateGroup {
+            size: 12,
+            sha256_hex: sha256_hex(b"same-content"),
+            paths: vec![a.clone(), alias, b.clone()],
+        };
+        let plan = build_plan(&[group], &PlanOptions::default());
+        // Only two stored copies exist, so exactly one removal,
+        // and it must not be a second spelling of the keeper.
+        assert_eq!(plan.files_to_remove(), 1, "{plan:?}");
+        let g = &plan.groups[0];
+        let canon = |p: &Path| fs::canonicalize(p).unwrap();
+        assert_ne!(canon(&g.keep), canon(&g.remove[0]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1541_protected_prefix_matches_through_dotdot() {
+        let dir = base("protected");
+        let safe_copy = dir.join("x/../safe/keep.txt");
+        let other = dir.join("other.txt");
+        write(&dir.join("safe/keep.txt"), b"same-content");
+        write(&other, b"same-content");
+        fs::create_dir_all(dir.join("x")).unwrap();
+        let group = DuplicateGroup {
+            size: 12,
+            sha256_hex: sha256_hex(b"same-content"),
+            paths: vec![safe_copy, other],
+        };
+        let options = PlanOptions {
+            protected_prefixes: vec![dir.join("safe")],
+            ..PlanOptions::default()
+        };
+        let plan = build_plan(&[group], &options);
+        for g in &plan.groups {
+            for removed in &g.remove {
+                assert_ne!(
+                    fs::canonicalize(removed).unwrap(),
+                    fs::canonicalize(dir.join("safe/keep.txt")).unwrap(),
+                    "protected copy slated for removal via .. spelling"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1541_execute_refuses_cross_group_keeper_removal() {
+        let dir = base("crossgroup");
+        let (a, b, c) = (dir.join("a.txt"), dir.join("b.txt"), dir.join("c.txt"));
+        for p in [&a, &b, &c] {
+            write(p, b"same-content");
+        }
+        let hash = sha256_hex(b"same-content");
+        let plan = DuplicatePlan {
+            rule: KeepRule::Newest,
+            groups: vec![
+                PlanGroup {
+                    size: 12,
+                    sha256_hex: hash.clone(),
+                    keep: a.clone(),
+                    remove: vec![b.clone()],
+                    protected: Vec::new(),
+                },
+                PlanGroup {
+                    size: 12,
+                    sha256_hex: hash,
+                    keep: b.clone(),
+                    remove: vec![c.clone()],
+                    protected: Vec::new(),
+                },
+            ],
+        };
+        assert!(
+            validate_plan(&plan)
+                .iter()
+                .any(|p| matches!(p, PlanProblem::Structural { .. })),
+            "validate must flag keeper slated by another group: {:?}",
+            validate_plan(&plan)
+        );
+        let trash = Trash::at(&dir.join("trash"));
+        let result = execute_plan(&plan, &plan.fingerprint(), &trash);
+        assert!(result.is_err(), "structural plan must refuse wholesale");
+        assert!(a.exists() && b.exists() && c.exists(), "nothing removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1541_execute_refuses_alias_of_keeper() {
+        let dir = base("keeperalias");
+        let a = dir.join("a.txt");
+        write(&a, b"same-content");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let plan = DuplicatePlan {
+            rule: KeepRule::Newest,
+            groups: vec![PlanGroup {
+                size: 12,
+                sha256_hex: sha256_hex(b"same-content"),
+                keep: a.clone(),
+                remove: vec![dir.join("sub/../a.txt")],
+                protected: Vec::new(),
+            }],
+        };
+        let trash = Trash::at(&dir.join("trash"));
+        let result = execute_plan(&plan, &plan.fingerprint(), &trash);
+        assert!(result.is_err(), "keeper alias must refuse wholesale");
+        assert!(a.exists(), "keeper must survive");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

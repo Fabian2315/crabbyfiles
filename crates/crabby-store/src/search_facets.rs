@@ -25,7 +25,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("{what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -39,9 +42,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
 }
 pub const SEARCH_FACETS_FILE: &str = "search-facets.txt";
 
@@ -122,13 +124,13 @@ impl FacetEntry {
             return Err(format!("search facet spec {spec:?} wants app-id|category|rating-x10|price-cents|size-mb|age|platforms"));
         }
         let entry = FacetEntry {
-            app_id: p[0].trim().into(),
-            category: p[1].trim().into(),
+            app_id: p[0].into(),
+            category: p[1].into(),
             rating_x10: num(p[2], "facet rating")?,
             price_cents: num(p[3], "facet price")?,
             size_mb: num(p[4], "facet size")?,
-            age_rating: p[5].trim().into(),
-            platforms: p[6].split(',').map(|x| x.trim().to_string()).collect(),
+            age_rating: p[5].into(),
+            platforms: p[6].split(',').map(str::to_string).collect(),
         };
         entry.validate()?;
         Ok(entry)
@@ -173,21 +175,17 @@ impl Default for FacetFilter {
 }
 impl FacetFilter {
     pub fn parse_spec(spec: &str) -> Result<FacetFilter, String> {
-        if spec.trim().is_empty() || spec.trim() == "-" {
+        if spec.is_empty() || spec == "-" {
             return Ok(FacetFilter::default());
         }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 6 {
             return Err(format!("search filter spec {spec:?} wants category|free|paid|any|max-price|min-rating-x10|platform|max-age"));
         }
-        let unset = |s: &str| s.trim() == "-" || s.trim().is_empty();
+        let unset = |s: &str| s == "-" || s.is_empty();
         let filter = FacetFilter {
-            category: if unset(p[0]) {
-                None
-            } else {
-                Some(p[0].trim().into())
-            },
-            price: p[1].trim().into(),
+            category: if unset(p[0]) { None } else { Some(p[0].into()) },
+            price: p[1].into(),
             max_price_cents: if unset(p[2]) {
                 None
             } else {
@@ -198,16 +196,8 @@ impl FacetFilter {
             } else {
                 Some(num(p[3], "filter min rating")?)
             },
-            platform: if unset(p[4]) {
-                None
-            } else {
-                Some(p[4].trim().into())
-            },
-            max_age: if unset(p[5]) {
-                None
-            } else {
-                Some(p[5].trim().into())
-            },
+            platform: if unset(p[4]) { None } else { Some(p[4].into()) },
+            max_age: if unset(p[5]) { None } else { Some(p[5].into()) },
         };
         if !matches!(filter.price.as_str(), "free" | "paid" | "any") {
             return Err(format!(
@@ -312,8 +302,10 @@ impl SearchFacetsBook {
     }
     pub fn parse_spec(entries: &str) -> Result<SearchFacetsBook, String> {
         let mut book = SearchFacetsBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(FacetEntry::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(FacetEntry::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -334,7 +326,7 @@ impl SearchFacetsBook {
         Ok(line)
     }
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let line = self.record(FacetEntry::parse_spec(spec.trim())?)?;
+        let line = self.record(FacetEntry::parse_spec(spec)?)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line}."),
@@ -471,15 +463,12 @@ impl SearchFacetsBook {
             book.record(FacetEntry {
                 app_id: unesc(p[0])?,
                 category: unesc(p[1])?,
-                rating_x10: p[2]
-                    .parse()
-                    .map_err(|_| "facet rating is malformed".to_string())?,
-                price_cents: p[3]
-                    .parse()
-                    .map_err(|_| "facet price is malformed".to_string())?,
-                size_mb: p[4]
-                    .parse()
-                    .map_err(|_| "facet size is malformed".to_string())?,
+                rating_x10: crate::parse_canonical_u64(p[2])
+                    .ok_or_else(|| "facet rating is malformed".to_string())?,
+                price_cents: crate::parse_canonical_u64(p[3])
+                    .ok_or_else(|| "facet price is malformed".to_string())?,
+                size_mb: crate::parse_canonical_u64(p[4])
+                    .ok_or_else(|| "facet size is malformed".to_string())?,
                 age_rating: p[5].into(),
                 platforms: p[6].split(',').map(str::to_string).collect(),
             })?;
@@ -497,27 +486,7 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of search-facets file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in search-facets file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in search-facets file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "search-facets file is not UTF-8".to_string())
+    crate::unesc_canonical(text, true)
 }
 pub fn search_facets_path(dir: &Path) -> PathBuf {
     dir.join(SEARCH_FACETS_FILE)

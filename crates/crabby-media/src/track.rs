@@ -13,6 +13,7 @@
 //! past the head window). Truncated or hostile input yields
 //! `None`, never a panic.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::subtitles::SubtitleTrack;
@@ -181,7 +182,7 @@ impl Track {
         }
         if crate::matroska::looks_like_ebml(head) {
             if let Ok(info) = crate::matroska::parse_matroska(head) {
-                if let Some(title) = info.title.filter(|t| !t.is_empty()) {
+                if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
                     self.title = cap_tag_field(&title);
                 }
             }
@@ -192,7 +193,7 @@ impl Track {
                 let set = |slot: &mut String, keys: &[&str]| {
                     for key in keys {
                         if let Some(v) = info.tag(key) {
-                            if !v.is_empty() {
+                            if !v.trim().is_empty() {
                                 *slot = cap_tag_field(v);
                                 return;
                             }
@@ -217,24 +218,24 @@ impl Track {
             return;
         }
         let meta = if head.starts_with(b"ID3") {
-            crabby_core::preview::parse_id3v2(head)
+            id3_core_metadata(head)
         } else if head.starts_with(b"fLaC") {
             crabby_core::preview::parse_flac(head)
         } else {
             None
         };
         let Some(meta) = meta else { return };
-        if let Some(v) = meta.get("Title") {
-            self.title = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Artist") {
-            self.artist = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Album") {
-            self.album = cap_tag_field(v);
-        }
-        if let Some(v) = meta.get("Genre") {
-            self.genre = cap_tag_field(v);
+        // Empty/whitespace tag fields never clobber a
+        // filename value (the documented contract).
+        for (slot, key) in [
+            (&mut self.title, "Title"),
+            (&mut self.artist, "Artist"),
+            (&mut self.album, "Album"),
+            (&mut self.genre, "Genre"),
+        ] {
+            if let Some(v) = meta.get(key).filter(|v| !v.trim().is_empty()) {
+                *slot = cap_tag_field(v);
+            }
         }
         if let Some(v) = meta.get("Year") {
             self.year = v.get(..4).and_then(|y| y.parse().ok()).or(self.year);
@@ -253,21 +254,26 @@ impl Track {
     /// defaults. Empty fields never clobber a filename value.
     pub fn apply_mp4_info(&mut self, info: &crate::mp4::Mp4Info) {
         let meta = &info.metadata;
-        if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) {
             self.title = cap_tag_field(title);
         }
+        // A blank artist falls through to album artist.
         if let Some(artist) = meta
             .artist
             .as_deref()
-            .or(meta.album_artist.as_deref())
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| {
+                meta.album_artist
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty())
+            })
         {
             self.artist = cap_tag_field(artist);
         }
-        if let Some(album) = meta.album.as_deref().filter(|a| !a.is_empty()) {
+        if let Some(album) = meta.album.as_deref().filter(|a| !a.trim().is_empty()) {
             self.album = cap_tag_field(album);
         }
-        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.is_empty()) {
+        if let Some(genre) = meta.genre.as_deref().filter(|g| !g.trim().is_empty()) {
             self.genre = cap_tag_field(genre);
         }
         if let Some(year) = meta.year() {
@@ -311,7 +317,7 @@ const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TAG_FIELD_CHARS: usize = 512;
 
 fn cap_tag_field(value: &str) -> String {
-    value.chars().take(MAX_TAG_FIELD_CHARS).collect()
+    value.trim().chars().take(MAX_TAG_FIELD_CHARS).collect()
 }
 
 /// Durations past a week from container claims are forged.
@@ -321,8 +327,1121 @@ fn plausible_duration(secs: f64) -> Option<f64> {
     (secs.is_finite() && secs > 0.0 && secs <= MAX_PLAUSIBLE_DURATION_SECS).then_some(secs)
 }
 
-/// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP),
-/// or `None` for anything else.
+/// One ISOBMFF box at `at`, bounded by `end`: its type,
+/// payload start, and end offset. Sizes are the 32-bit
+/// form, the 64-bit largesize form (`size == 1`), or
+/// to-the-end (`size == 0`); a box that overruns its
+/// parent or is smaller than its own header is refused,
+/// not clamped.
+fn isobmff_box(data: &[u8], at: usize, end: usize) -> Option<(&[u8], usize, usize)> {
+    let size32 = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+    let kind = data.get(at + 4..at + 8)?;
+    let (header, box_end) = if size32 == 1 {
+        let large = u64::from_be_bytes(data.get(at + 8..at + 16)?.try_into().ok()?);
+        (16usize, at.checked_add(usize::try_from(large).ok()?)?)
+    } else if size32 == 0 {
+        (8usize, end)
+    } else {
+        (8usize, at.checked_add(size32)?)
+    };
+    if box_end > end || box_end < at + header {
+        return None;
+    }
+    Some((kind, at + header, box_end))
+}
+
+/// Image type of an ISOBMFF still-image `ftyp`, or
+/// `None`: AVIF (`avif`/`avis` major, or a HEIF image
+/// brand carrying them as compatible), HEIC (a HEVC
+/// image brand, or a generic HEIF brand carrying one as
+/// compatible), or generic HEIF (`mif1`/`mif2`/`msf1`
+/// with neither). The major brand decides first: a HEIC
+/// claiming AVIF compatibility is still HEIC. A video
+/// brand (`isom`, ...) claiming image compatibility is
+/// not a still image. The brand list must be whole
+/// 4-byte brands.
+fn isobmff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    let (kind, payload, box_end) = isobmff_box(bytes, 0, bytes.len())?;
+    if kind != b"ftyp" || box_end - payload < 8 || (box_end - payload - 8) % 4 != 0 {
+        return None;
+    }
+    let major = &bytes[payload..payload + 4];
+    let compat = &bytes[payload + 8..box_end];
+    let has = |brands: &[&[u8; 4]]| {
+        compat
+            .chunks_exact(4)
+            .any(|brand| brands.iter().any(|b| brand == *b))
+    };
+    const HEIC_BRANDS: &[&[u8; 4]] = &[
+        b"heic", b"heix", b"hevc", b"heim", b"heis", b"hevm", b"hevs",
+    ];
+    if major == b"avif" || major == b"avis" {
+        Some("image/avif")
+    } else if HEIC_BRANDS.iter().any(|b| major == *b) {
+        Some("image/heic")
+    } else if major == b"mif1" || major == b"mif2" || major == b"msf1" {
+        if has(&[b"avif", b"avis"]) {
+            Some("image/avif")
+        } else if has(HEIC_BRANDS) {
+            Some("image/heic")
+        } else {
+            Some("image/heif")
+        }
+    } else {
+        None
+    }
+}
+
+/// One `iloc` item location: construction method,
+/// data-reference index, and its extents as
+/// (offset, length) pairs.
+type IlocItem = (u32, u16, u16, Vec<(u64, u64)>);
+
+/// Parse a `meta` > `iloc` box (versions 0-2) exactly:
+/// field sizes are 0/4/8, counts are bounded, and the box
+/// must be consumed whole — a location table read
+/// differently by a decoder is where a derived item's
+/// real payload hides.
+fn parse_iloc(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<IlocItem>> {
+    let version = *bytes.get(payload)?;
+    if version > 2 || end - payload < 6 {
+        return None;
+    }
+    let mut at = payload + 4; // version/flags
+    let read = |bytes: &[u8], at: &mut usize, n: usize| -> Option<u64> {
+        if n > 8 || *at + n > end {
+            return None;
+        }
+        let mut value = 0u64;
+        for i in 0..n {
+            value = (value << 8) | bytes[*at + i] as u64;
+        }
+        *at += n;
+        Some(value)
+    };
+    let sizes = *bytes.get(at)?;
+    at += 1;
+    let (offset_size, length_size) = ((sizes >> 4) as usize, (sizes & 0xF) as usize);
+    let sizes2 = *bytes.get(at)?;
+    at += 1;
+    let base_offset_size = (sizes2 >> 4) as usize;
+    let index_size = if version == 0 {
+        if sizes2 & 0xF != 0 {
+            return None; // reserved in version 0
+        }
+        0
+    } else {
+        (sizes2 & 0xF) as usize
+    };
+    if [offset_size, length_size, base_offset_size, index_size]
+        .iter()
+        .any(|n| !matches!(n, 0 | 4 | 8))
+    {
+        return None;
+    }
+    let item_count = if version == 2 {
+        read(bytes, &mut at, 4)?
+    } else {
+        read(bytes, &mut at, 2)?
+    };
+    if item_count > 4096 {
+        return None;
+    }
+    let mut items: Vec<IlocItem> = Vec::new();
+    for _ in 0..item_count {
+        let item_id = if version == 2 {
+            read(bytes, &mut at, 4)? as u32
+        } else {
+            read(bytes, &mut at, 2)? as u32
+        };
+        if items.iter().any(|(id, ..)| *id == item_id) {
+            return None; // duplicate location for one item
+        }
+        let construction = if version == 0 {
+            0
+        } else {
+            read(bytes, &mut at, 2)? as u16
+        };
+        let data_reference = read(bytes, &mut at, 2)? as u16;
+        let base_offset = read(bytes, &mut at, base_offset_size)?;
+        let extent_count = read(bytes, &mut at, 2)?;
+        if extent_count > 256 {
+            return None;
+        }
+        let mut extents = Vec::new();
+        for _ in 0..extent_count {
+            if index_size > 0 {
+                read(bytes, &mut at, index_size)?; // extent_index
+            }
+            let offset = base_offset.checked_add(read(bytes, &mut at, offset_size)?)?;
+            let length = read(bytes, &mut at, length_size)?;
+            extents.push((offset, length));
+        }
+        items.push((item_id, construction, data_reference, extents));
+    }
+    if at != end {
+        return None; // trailing bytes are not locations
+    }
+    Some(items)
+}
+
+/// Derived-item (`grid`/`iovl`) output geometry from its
+/// payload header, located through `iloc` (file offsets,
+/// or `idat`-relative). The output canvas — not the tile
+/// `ispe`s — is what a decoder allocates, so a derived
+/// item whose payload cannot be read exactly, or whose
+/// canvas breaks the cover caps, fails closed.
+fn derived_output_dimensions(
+    bytes: &[u8],
+    item_type: &[u8; 4],
+    item: &IlocItem,
+    idat: Option<(usize, usize)>,
+) -> Option<(u32, u32, u64)> {
+    let (_, construction, data_reference, extents) = item;
+    if *data_reference != 0 || extents.is_empty() {
+        return None; // external file / no payload
+    }
+    // Gather the payload header across extents (bounded:
+    // the header is at most 18 bytes; extents past it are
+    // still bounds-checked).
+    let mut header = Vec::new();
+    let mut total = 0u64;
+    for &(offset, length) in extents {
+        total = total.checked_add(length)?;
+        let start = match construction {
+            0 => {
+                if offset == 0 {
+                    return None; // offset 0 is the ftyp, not a payload
+                }
+                usize::try_from(offset).ok()?
+            }
+            1 => {
+                let (idat_start, idat_end) = idat?;
+                let start = idat_start.checked_add(usize::try_from(offset).ok()?)?;
+                if start.checked_add(usize::try_from(length).ok()?)? > idat_end {
+                    return None;
+                }
+                start
+            }
+            _ => return None, // item-offset construction: unverifiable here
+        };
+        let end = start.checked_add(usize::try_from(length).ok()?)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if header.len() < 18 {
+            let take = (18 - header.len()).min(length as usize);
+            header.extend_from_slice(&bytes[start..start + take]);
+        }
+    }
+    let be16 = |at: usize| -> Option<u32> {
+        Some(u16::from_be_bytes(header.get(at..at + 2)?.try_into().ok()?) as u32)
+    };
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
+    };
+    // version(1) flags(1); flag bit 0 selects 32-bit
+    // output dimensions, the rest are reserved.
+    if header.first() != Some(&0) || header.get(1).is_none_or(|f| f & !1 != 0) {
+        return None;
+    }
+    let wide = header[1] & 1 != 0;
+    let (dims_at, needed) = if item_type == b"grid" {
+        // rows_minus_one(1) columns_minus_one(1) follow.
+        (4usize, if wide { 12 } else { 8 })
+    } else {
+        // iovl: overlay fill RGBA as four u16s follow.
+        (10usize, if wide { 18 } else { 14 })
+    };
+    if total < needed as u64 || header.len() < needed {
+        return None;
+    }
+    let (w, h) = if wide {
+        (be32(dims_at)?, be32(dims_at + 4)?)
+    } else {
+        (be16(dims_at)?, be16(dims_at + 2)?)
+    };
+    if w == 0
+        || h == 0
+        || w > MAX_COVER_DIMENSION
+        || h > MAX_COVER_DIMENSION
+        || w as u64 * h as u64 > MAX_COVER_PIXELS
+    {
+        return None;
+    }
+    // Grid tile count from rows/columns-minus-one; an
+    // overlay states no tile grid (0).
+    let tiles = if item_type == b"grid" {
+        (*header.get(2)? as u64 + 1) * (*header.get(3)? as u64 + 1)
+    } else {
+        0
+    };
+    Some((w, h, tiles))
+}
+
+/// One `ipco` property, in box order (its 1-based position
+/// is what `ipma` associations name). Only the geometry
+/// properties carry data here; the rest are placeholders so
+/// indices stay aligned with the file.
+enum IpcoProp {
+    Ispe(u32, u32),
+    /// Crop width/height fractions, then signed horizontal
+    /// and vertical centre-offset fractions.
+    Clap(u32, u32, u32, u32, i32, u32, i32, u32),
+    Other,
+}
+
+/// Parse a `meta` > `iprp` > `ipma` box exactly: version
+/// 0 (u16 item_IDs) or 1 (u32), flag bit 0 selects 15-bit
+/// property indices over 7-bit, reserved flag bits zero,
+/// counts bounded, box consumed whole. Returns
+/// (item_ID, 1-based property_index, essential) triples.
+/// Index 0 names no property and an entry with no
+/// associations names nothing; both fail closed. The
+/// essential flag is parsed (it shares the index byte)
+/// but not acted on: codec-config properties such as
+/// `hvcC` are legitimately essential, and this walk only
+/// bounds geometry, it does not decode the item.
+fn parse_ipma(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<(u32, usize, bool)>> {
+    if end - payload < 8 {
+        return None;
+    }
+    let version = bytes[payload];
+    let flags = bytes[payload + 3];
+    if version > 1 || flags & !1 != 0 || bytes[payload + 1..payload + 3] != [0, 0] {
+        return None;
+    }
+    let entry_count = u32::from_be_bytes(bytes[payload + 4..payload + 8].try_into().ok()?);
+    if entry_count > 4096 {
+        return None;
+    }
+    let wide_index = flags & 1 != 0;
+    let mut at = payload + 8;
+    let mut associations = Vec::new();
+    let mut seen_items: Vec<u32> = Vec::new();
+    for _ in 0..entry_count {
+        let item_id = if version == 0 {
+            let id = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32;
+            at += 2;
+            id
+        } else {
+            let id = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+            id
+        };
+        if seen_items.contains(&item_id) {
+            return None; // one entry per item per box
+        }
+        seen_items.push(item_id);
+        let association_count = *bytes.get(at)? as usize;
+        at += 1;
+        if association_count == 0 {
+            return None;
+        }
+        for _ in 0..association_count {
+            let (essential, index) = if wide_index {
+                let v = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+                at += 2;
+                (v & 0x8000 != 0, (v & 0x7FFF) as usize)
+            } else {
+                let v = *bytes.get(at)?;
+                at += 1;
+                (v & 0x80 != 0, (v & 0x7F) as usize)
+            };
+            if index == 0 {
+                return None;
+            }
+            associations.push((item_id, index, essential));
+        }
+    }
+    if at != end {
+        return None; // trailing bytes are not associations
+    }
+    Some(associations)
+}
+
+/// Parse a `meta` > `iref` box exactly: version 0 (u16
+/// item_IDs) or 1 (u32), flags zero, each child a
+/// single-item-type reference (from_item_ID,
+/// reference_count, to_item_IDs) consumed whole. Returns
+/// (reference type, from_item_ID, to_item_IDs). An empty
+/// reference and a count past the item cap fail closed;
+/// target existence is checked by the caller, which owns
+/// the `iinf` item set.
+fn parse_iref(bytes: &[u8], payload: usize, end: usize) -> Option<Vec<([u8; 4], u32, Vec<u32>)>> {
+    if end - payload < 4 || bytes[payload] > 1 || bytes[payload + 1..payload + 4] != [0, 0, 0] {
+        return None;
+    }
+    let id_size = if bytes[payload] == 0 { 2 } else { 4 };
+    let read_id = |at: usize| -> Option<u32> {
+        if id_size == 2 {
+            Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32)
+        } else {
+            Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+        }
+    };
+    let mut references = Vec::new();
+    let mut at = payload + 4;
+    while at < end {
+        let (kind, ref_payload, ref_end) = isobmff_box(bytes, at, end)?;
+        let from_item = read_id(ref_payload)?;
+        let count_at = ref_payload + id_size;
+        let count =
+            u16::from_be_bytes(bytes.get(count_at..count_at + 2)?.try_into().ok()?) as usize;
+        if count == 0 || count > 4096 {
+            return None;
+        }
+        if count_at + 2 + count * id_size != ref_end {
+            return None; // truncated or trailing reference IDs
+        }
+        let mut to_items = Vec::with_capacity(count);
+        for i in 0..count {
+            to_items.push(read_id(count_at + 2 + i * id_size)?);
+        }
+        references.push((kind.try_into().ok()?, from_item, to_items));
+        at = ref_end;
+    }
+    Some(references)
+}
+
+/// Whether a `clap` crop, offset from the canvas centre
+/// by its signed offset fractions, stays inside a
+/// `canvas`: `2*|offset| + crop <= canvas` per axis,
+/// compared as exact rationals in `u128`, never rounded.
+/// The swapped orientation counts only when `rotated` —
+/// an `irot` actually applies to the item — since without
+/// one a crop hanging off the short axis is outside the
+/// canvas however well it would fit turned sideways.
+#[allow(clippy::too_many_arguments)]
+fn clap_fits_canvas(
+    wn: u32,
+    wd: u32,
+    hn: u32,
+    hd: u32,
+    hon: i32,
+    hod: u32,
+    von: i32,
+    vod: u32,
+    canvas: (u32, u32),
+    rotated: bool,
+) -> bool {
+    let axis = |crop_n: u32, crop_d: u32, off_n: i32, off_d: u32, extent: u32| -> bool {
+        let lhs = 2 * (off_n as i64).unsigned_abs() as u128 * crop_d as u128
+            + crop_n as u128 * off_d as u128;
+        let rhs = extent as u128 * crop_d as u128 * off_d as u128;
+        lhs <= rhs
+    };
+    (axis(wn, wd, hon, hod, canvas.0) && axis(hn, hd, von, vod, canvas.1))
+        || (rotated && axis(wn, wd, hon, hod, canvas.1) && axis(hn, hd, von, vod, canvas.0))
+}
+
+/// ISOBMFF image (AVIF/HEIC/HEIF) dimensions from the
+/// `meta` > `iprp` > `ipco` > `ispe` property path (the
+/// only place the format puts them; an `ispe` planted in
+/// a `free` box counts for nothing). Several `ispe`
+/// properties can exist (thumbnail + main, grid tiles):
+/// the largest geometry is returned, and EVERY `ispe`
+/// must fit the cover caps — a skinny over-cap or
+/// zero-dimension `ispe` must not hide behind a larger
+/// area one, since a decoder may allocate for any of
+/// them. Transformative properties are bounded too:
+/// `irot`/`imir` must be their exact one-byte forms, and
+/// every `clap` crop (ceiling of its fractions) must fit
+/// the caps and the largest `ispe` envelope — a crop
+/// claiming a canvas past every `ispe` is a bomb the
+/// `ispe` alone does not bound. Derived `grid`/`iovl`
+/// items (named in `iinf`/`infe`, located via `iloc`)
+/// must state an output canvas inside the caps, however
+/// small their tile `ispe`s are. When present, `ipma`
+/// associations and `iref` references are exact: indices
+/// inside the `ipco` property count, no duplicates, every
+/// named item declared in `iinf`, no self-references, a
+/// grid's `dimg` count equal to its rows x columns, and
+/// a `clap`'s signed centre offsets keeping its crop
+/// inside its own item's canvas (the largest `ispe` when
+/// no association ties it to an item). A malformed box
+/// anywhere on the walk fails closed.
+fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    isobmff_image_mime(bytes)?;
+    let mut largest: Option<(u32, u32)> = None;
+    let mut claps: Vec<(u64, u64)> = Vec::new();
+    let mut derived: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut props: Vec<([u8; 4], IpcoProp)> = Vec::new();
+    let mut associations: Vec<(u32, usize, bool)> = Vec::new();
+    let mut references: Vec<([u8; 4], u32, Vec<u32>)> = Vec::new();
+    let mut items: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut saw_iprp = false;
+    let mut saw_ipco = false;
+    let mut saw_iref = false;
+    let mut iloc_items: Vec<IlocItem> = Vec::new();
+    let mut saw_iloc = false;
+    let mut idat: Option<(usize, usize)> = None;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
+        if kind == b"meta" {
+            // Full box: version/flags precede the children.
+            if bytes.get(payload) != Some(&0) {
+                return None;
+            }
+            let mut child = payload + 4;
+            while child < box_end {
+                let (kind, payload, child_end) = isobmff_box(bytes, child, box_end)?;
+                match kind {
+                    b"iprp" => {
+                        if saw_iprp {
+                            return None; // one property set per meta
+                        }
+                        saw_iprp = true;
+                        let mut grandchild = payload;
+                        while grandchild < child_end {
+                            let (kind, payload, gc_end) =
+                                isobmff_box(bytes, grandchild, child_end)?;
+                            if kind == b"ipma" {
+                                associations.extend(parse_ipma(bytes, payload, gc_end)?);
+                                if associations.len() > 16384 {
+                                    return None;
+                                }
+                            } else if kind == b"ipco" {
+                                if saw_ipco {
+                                    return None; // indices would be ambiguous
+                                }
+                                saw_ipco = true;
+                                let mut prop = payload;
+                                while prop < gc_end {
+                                    let (kind, payload, prop_end) =
+                                        isobmff_box(bytes, prop, gc_end)?;
+                                    let prop_bytes = &bytes[payload..prop_end];
+                                    match kind {
+                                        b"ispe" => {
+                                            if prop_bytes.len() != 12
+                                                || prop_bytes[..4] != [0, 0, 0, 0]
+                                            {
+                                                return None;
+                                            }
+                                            let w = u32::from_be_bytes(
+                                                prop_bytes[4..8].try_into().ok()?,
+                                            );
+                                            let h = u32::from_be_bytes(
+                                                prop_bytes[8..12].try_into().ok()?,
+                                            );
+                                            if w == 0
+                                                || h == 0
+                                                || w > MAX_COVER_DIMENSION
+                                                || h > MAX_COVER_DIMENSION
+                                                || w as u64 * h as u64 > MAX_COVER_PIXELS
+                                            {
+                                                return None;
+                                            }
+                                            if largest.is_none_or(|(lw, lh)| {
+                                                w as u64 * h as u64 > lw as u64 * lh as u64
+                                            }) {
+                                                largest = Some((w, h));
+                                            }
+                                            props.push((*b"ispe", IpcoProp::Ispe(w, h)));
+                                        }
+                                        // Rotation/mirror: one byte,
+                                        // reserved bits zero. They
+                                        // only swap/flip axes, so
+                                        // the ispe caps still bound
+                                        // the result; a malformed
+                                        // form is not that transform.
+                                        b"irot" => {
+                                            if prop_bytes.len() != 1 || prop_bytes[0] & 0xFC != 0 {
+                                                return None;
+                                            }
+                                            props.push((*b"irot", IpcoProp::Other));
+                                        }
+                                        b"imir" => {
+                                            if prop_bytes.len() != 1 || prop_bytes[0] & 0xFE != 0 {
+                                                return None;
+                                            }
+                                            props.push((*b"imir", IpcoProp::Other));
+                                        }
+                                        b"clap" => {
+                                            if prop_bytes.len() != 32 {
+                                                return None;
+                                            }
+                                            let field = |i: usize| -> u32 {
+                                                u32::from_be_bytes(
+                                                    prop_bytes[i * 4..i * 4 + 4]
+                                                        .try_into()
+                                                        .unwrap(),
+                                                )
+                                            };
+                                            // Width/height fractions,
+                                            // then offset fractions
+                                            // whose denominators must
+                                            // also be non-zero.
+                                            let (wn, wd, hn, hd) =
+                                                (field(0), field(1), field(2), field(3));
+                                            if wn == 0
+                                                || hn == 0
+                                                || wd == 0
+                                                || hd == 0
+                                                || field(5) == 0
+                                                || field(7) == 0
+                                            {
+                                                return None;
+                                            }
+                                            claps.push((
+                                                (wn as u64).div_ceil(wd as u64),
+                                                (hn as u64).div_ceil(hd as u64),
+                                            ));
+                                            props.push((
+                                                *b"clap",
+                                                IpcoProp::Clap(
+                                                    wn,
+                                                    wd,
+                                                    hn,
+                                                    hd,
+                                                    field(4) as i32,
+                                                    field(5),
+                                                    field(6) as i32,
+                                                    field(7),
+                                                ),
+                                            ));
+                                        }
+                                        _ => props.push((kind.try_into().ok()?, IpcoProp::Other)),
+                                    }
+                                    if props.len() > 4096 {
+                                        return None;
+                                    }
+                                    prop = prop_end;
+                                }
+                            }
+                            grandchild = gc_end;
+                        }
+                    }
+                    b"iinf" => {
+                        let version = *bytes.get(payload)?;
+                        let (count, mut entry) = match version {
+                            0 => (
+                                u16::from_be_bytes(
+                                    bytes.get(payload + 4..payload + 6)?.try_into().ok()?,
+                                ) as u32,
+                                payload + 6,
+                            ),
+                            1 => (
+                                u32::from_be_bytes(
+                                    bytes.get(payload + 4..payload + 8)?.try_into().ok()?,
+                                ),
+                                payload + 8,
+                            ),
+                            _ => return None,
+                        };
+                        if count > 4096 {
+                            return None;
+                        }
+                        for _ in 0..count {
+                            let (kind, payload, entry_end) = isobmff_box(bytes, entry, child_end)?;
+                            if kind == b"infe" {
+                                let body = &bytes[payload..entry_end];
+                                // v2: item_ID u16, protection
+                                // u16, item_type; v3: item_ID
+                                // u32. Older versions carry an
+                                // item_ID but no item type, so
+                                // no derived item can hide in
+                                // one, yet ipma/iref can still
+                                // name the item.
+                                let (item_id, item_type) = match body.first() {
+                                    Some(2) if body.len() >= 12 => (
+                                        u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
+                                        &body[8..12],
+                                    ),
+                                    Some(3) if body.len() >= 14 => (
+                                        u32::from_be_bytes(body[4..8].try_into().ok()?),
+                                        &body[10..14],
+                                    ),
+                                    Some(0..=1) if body.len() >= 6 => (
+                                        u16::from_be_bytes(body[4..6].try_into().ok()?) as u32,
+                                        &[][..],
+                                    ),
+                                    _ => return None,
+                                };
+                                if items.iter().any(|(id, _)| *id == item_id) || items.len() >= 4096
+                                {
+                                    return None; // duplicate item_ID
+                                }
+                                let item_type: [u8; 4] = item_type.try_into().unwrap_or([0; 4]);
+                                items.push((item_id, item_type));
+                                if &item_type == b"grid" || &item_type == b"iovl" {
+                                    derived.push((item_id, item_type));
+                                }
+                            }
+                            entry = entry_end;
+                        }
+                        if entry != child_end {
+                            return None;
+                        }
+                    }
+                    b"iref" => {
+                        if saw_iref {
+                            return None;
+                        }
+                        saw_iref = true;
+                        references = parse_iref(bytes, payload, child_end)?;
+                        let total: usize = references.iter().map(|(_, _, to)| to.len()).sum();
+                        if references.len() > 4096 || total > 16384 {
+                            return None;
+                        }
+                    }
+                    b"iloc" => {
+                        if saw_iloc {
+                            return None;
+                        }
+                        saw_iloc = true;
+                        iloc_items = parse_iloc(bytes, payload, child_end)?;
+                    }
+                    b"idat" => {
+                        if idat.is_some() {
+                            return None;
+                        }
+                        idat = Some((payload, child_end));
+                    }
+                    _ => {}
+                }
+                child = child_end;
+            }
+        }
+        at = box_end;
+    }
+    let mut largest = largest?;
+    // Every clap crop fits the caps and the largest-ispe
+    // envelope (either axis: a rotation may precede it).
+    let envelope = largest.0.max(largest.1) as u64;
+    for (w, h) in claps {
+        if w > MAX_COVER_DIMENSION as u64
+            || h > MAX_COVER_DIMENSION as u64
+            || w * h > MAX_COVER_PIXELS
+            || w > envelope
+            || h > envelope
+        {
+            return None;
+        }
+    }
+    // Every derived item's output canvas is bounded, and
+    // counts toward the reported geometry.
+    let mut derived_dims: Vec<(u32, [u8; 4], (u32, u32), u64)> = Vec::new();
+    for (item_id, item_type) in &derived {
+        let item = iloc_items.iter().find(|(id, ..)| id == item_id)?;
+        let (w, h, tiles) = derived_output_dimensions(bytes, item_type, item, idat)?;
+        if w as u64 * h as u64 > largest.0 as u64 * largest.1 as u64 {
+            largest = (w, h);
+        }
+        derived_dims.push((*item_id, *item_type, (w, h), tiles));
+    }
+    // Item lookup by ID (sorted positions; IDs are unique
+    // by the iinf walk above).
+    let mut item_positions: Vec<(u32, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(at, (id, _))| (*id, at))
+        .collect();
+    item_positions.sort_unstable();
+    let item_at = |item_id: u32| -> Option<usize> {
+        item_positions
+            .binary_search_by_key(&item_id, |(id, _)| *id)
+            .ok()
+            .map(|at| item_positions[at].1)
+    };
+    // ipma associations are exact: the item is declared,
+    // the index names a real ipco property, no association
+    // repeats (across ipma boxes either), and an item
+    // carries at most one of each singleton geometry
+    // property. Per-item canvas (associated ispe, or a
+    // derived item's output) and per-clap item lists are
+    // gathered in the same pass.
+    let mut sorted_associations: Vec<(u32, usize)> = associations
+        .iter()
+        .map(|(item, index, _)| (*item, *index))
+        .collect();
+    sorted_associations.sort_unstable();
+    if sorted_associations
+        .windows(2)
+        .any(|pair| pair[0] == pair[1])
+    {
+        return None;
+    }
+    let mut singletons: Vec<(u32, [u8; 4])> = Vec::new();
+    let mut item_canvas: Vec<Option<(u32, u32)>> = vec![None; items.len()];
+    for (item_id, _, dims, _) in &derived_dims {
+        item_canvas[item_at(*item_id)?] = Some(*dims);
+    }
+    let mut clap_items: Vec<Vec<usize>> = vec![Vec::new(); props.len()];
+    let mut item_rotated: Vec<bool> = vec![false; items.len()];
+    for (item_id, index, _) in &associations {
+        let at = item_at(*item_id)?;
+        let (kind, prop) = props.get(index - 1)?;
+        if matches!(kind, b"ispe" | b"clap" | b"irot" | b"imir") {
+            singletons.push((*item_id, *kind));
+        }
+        if kind == b"irot" {
+            item_rotated[at] = true;
+        }
+        match prop {
+            IpcoProp::Ispe(w, h) => item_canvas[at] = Some((*w, *h)),
+            IpcoProp::Clap(..) => clap_items[index - 1].push(at),
+            IpcoProp::Other => {}
+        }
+    }
+    singletons.sort_unstable();
+    if singletons.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    // iref references are exact: both ends declared, no
+    // self or duplicate targets, one reference box per
+    // (item, type), a thumbnail names one master, and a
+    // grid's dimg list is exactly its tile grid.
+    let mut reference_keys: Vec<(u32, [u8; 4])> = references
+        .iter()
+        .map(|(kind, from, _)| (*from, *kind))
+        .collect();
+    reference_keys.sort_unstable();
+    if reference_keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    for (kind, from_item, to_items) in &references {
+        item_at(*from_item)?;
+        let mut targets = to_items.clone();
+        targets.sort_unstable();
+        if targets.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        for to_item in to_items {
+            if to_item == from_item {
+                return None;
+            }
+            item_at(*to_item)?;
+        }
+        if kind == b"thmb" && to_items.len() != 1 {
+            return None;
+        }
+        if kind == b"dimg" {
+            if let Some((_, _, _, tiles)) = derived_dims
+                .iter()
+                .find(|(id, ty, _, _)| id == from_item && ty == b"grid")
+            {
+                if to_items.len() as u64 != *tiles {
+                    return None;
+                }
+            }
+        }
+    }
+    // Every clap's signed centre offsets keep the crop
+    // inside its canvas: its own item's canvas when ipma
+    // ties it to item(s) — an associated clap whose item
+    // states no canvas is unverifiable — else the largest
+    // ispe, matching the crop-size envelope above.
+    for (at, (_, prop)) in props.iter().enumerate() {
+        if let IpcoProp::Clap(wn, wd, hn, hd, hon, hod, von, vod) = prop {
+            let fits = |canvas: (u32, u32), rotated: bool| {
+                clap_fits_canvas(*wn, *wd, *hn, *hd, *hon, *hod, *von, *vod, canvas, rotated)
+            };
+            if clap_items[at].is_empty() {
+                let any_irot = props.iter().any(|(kind, _)| kind == b"irot");
+                if !fits(largest, any_irot) {
+                    return None;
+                }
+            } else {
+                for item in &clap_items[at] {
+                    if !fits(item_canvas[*item]?, item_rotated[*item]) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(largest)
+}
+
+/// JPEG XL dimensions from the codestream SizeHeader
+/// (the only place the format puts them). Accepts a bare
+/// codestream (`FF 0A` signature) or the container form
+/// (signature box, then the first `jxlc` box, or a
+/// `jxlp` partial box with index 0 — later partials do
+/// not carry the header). A codestream planted in any
+/// other box counts for nothing, and a malformed box on
+/// the walk fails closed. Widths past `u32` (a maximal
+/// height at ratio 2:1) report as `u32::MAX` so the
+/// cover caps refuse them.
+fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE_BOX: [u8; 12] = [
+        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    let codestream: &[u8] = if bytes.starts_with(&[0xFF, 0x0A]) {
+        bytes
+    } else if bytes.starts_with(&SIGNATURE_BOX) {
+        let mut at = SIGNATURE_BOX.len();
+        loop {
+            let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
+            if kind == b"jxlc" {
+                break &bytes[payload..box_end];
+            }
+            if kind == b"jxlp" {
+                // 4-byte index; the top bit marks the last
+                // partial, so index 0 may carry it.
+                let index = u32::from_be_bytes(bytes.get(payload..payload + 4)?.try_into().ok()?);
+                if index & 0x7FFF_FFFF != 0 {
+                    return None;
+                }
+                break &bytes[payload + 4..box_end];
+            }
+            at = box_end;
+        }
+    } else {
+        return None;
+    };
+    if !codestream.starts_with(&[0xFF, 0x0A]) {
+        return None;
+    }
+    // LSB-first bit reader over the SizeHeader fields.
+    let mut bit_at = 16usize; // past the FF 0A signature
+    let mut read = |bits: u32| -> Option<u32> {
+        let mut value = 0u64;
+        for i in 0..bits {
+            let byte = *codestream.get((bit_at + i as usize) / 8)?;
+            value |= (((byte >> ((bit_at + i as usize) % 8)) & 1) as u64) << i;
+        }
+        bit_at += bits as usize;
+        Some(value as u32)
+    };
+    // Height/width minus one, in 9/13/18/30 bits by the
+    // 2-bit selector.
+    fn selected(read: &mut impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        let bits = [9, 13, 18, 30][read(2)? as usize];
+        Some(read(bits)? + 1)
+    }
+    let small = read(1)? == 1;
+    let height = if small {
+        (read(5)? + 1) * 8
+    } else {
+        selected(&mut read)?
+    };
+    let ratio = read(3)?;
+    let width: u64 = if ratio == 0 {
+        if small {
+            ((read(5)? + 1) * 8) as u64
+        } else {
+            selected(&mut read)? as u64
+        }
+    } else {
+        // Width = ceil(height * ratio); ratios 1..=7 are
+        // 1:1, 12:10, 4:3, 3:2, 16:9, 5:4, 2:1.
+        let (num, den) = [
+            (1u64, 1u64),
+            (12, 10),
+            (4, 3),
+            (3, 2),
+            (16, 9),
+            (5, 4),
+            (2, 1),
+        ][(ratio - 1) as usize];
+        (height as u64 * num).div_ceil(den)
+    };
+    Some((width.min(u32::MAX as u64) as u32, height))
+}
+
+/// TIFF dimensions from the IFD chain (classic TIFF and
+/// BigTIFF, both byte orders), including SubIFDs (tag
+/// 330): a reduced-resolution or main image page can live
+/// only in a SubIFD, and a bomb page can hide in one
+/// behind a small main page. Every image IFD reached —
+/// chain or SubIFD — must state exactly one width (tag
+/// 256) and one height (tag 257), each a single
+/// BYTE/SHORT/LONG (LONG8 in BigTIFF) value fitting the
+/// cover caps, and the largest page geometry is returned.
+/// An IFD stating neither dimension is a container only
+/// when it points at SubIFDs; exactly one dimension is a
+/// partial page. Duplicate dimension/SubIFD tags, a
+/// SubIFD entry that is not LONG/IFD (LONG8/IFD8 in
+/// BigTIFF) with a bounded count and in-bounds array, a
+/// cyclic or out-of-bounds or odd-aligned IFD offset, and
+/// a table that overruns the file all fail closed:
+/// another decoder reading any of those differently is
+/// exactly what the caps must bound. EXIF/GPS/interop
+/// IFDs are not image pages and are not traversed.
+fn tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le = match bytes.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        let b: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
+        Some(if le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        })
+    };
+    // (header length, first IFD offset, count field bytes,
+    // entry bytes, next-offset field bytes)
+    let (header, first_ifd, count_len, entry_len, next_len, big) = match u16_at(2)? {
+        42 => (8usize, u32_at(4)? as u64, 2usize, 12usize, 4usize, false),
+        43 => {
+            if u16_at(4)? != 8 || u16_at(6)? != 0 {
+                return None; // not the BigTIFF layout
+            }
+            (16usize, u64_at(8)?, 8usize, 20usize, 8usize, true)
+        }
+        _ => return None,
+    };
+    let mut largest: Option<(u32, u32)> = None;
+    let mut visited: Vec<u64> = Vec::new();
+    // Worklist of IFD offsets: the next-IFD chain plus
+    // every SubIFD, sharing one visited set so a cycle
+    // through either path fails closed.
+    let mut pending: Vec<u64> = vec![first_ifd];
+    while let Some(ifd) = pending.pop() {
+        if ifd == 0 {
+            // Only the chain terminator may be zero, and it
+            // is never queued; a queued zero is a SubIFD
+            // pointing nowhere (or a missing first IFD).
+            return None;
+        }
+        if visited.len() >= 64 || visited.contains(&ifd) || ifd % 2 != 0 {
+            return None;
+        }
+        visited.push(ifd);
+        let at = usize::try_from(ifd).ok()?;
+        if at < header {
+            return None;
+        }
+        let count = if big { u64_at(at)? } else { u16_at(at)? as u64 };
+        let entries_at = at.checked_add(count_len)?;
+        let table_len = usize::try_from(count).ok()?.checked_mul(entry_len)?;
+        let next_at = entries_at.checked_add(table_len)?;
+        if next_at.checked_add(next_len)? > bytes.len() {
+            return None;
+        }
+        let (mut width, mut height) = (None, None);
+        let mut subifds: Option<Vec<u64>> = None;
+        for i in 0..count as usize {
+            let entry = entries_at + i * entry_len;
+            let tag = u16_at(entry)?;
+            if tag != 256 && tag != 257 && tag != 330 {
+                continue;
+            }
+            let ty = u16_at(entry + 2)?;
+            let values = if big {
+                u64_at(entry + 4)?
+            } else {
+                u32_at(entry + 4)? as u64
+            };
+            // The value field (4 bytes classic, 8 BigTIFF):
+            // small values are inline, left-justified.
+            let field = entry + if big { 12 } else { 8 };
+            if tag == 330 {
+                if subifds.is_some() {
+                    return None; // duplicate SubIFD tag
+                }
+                // LONG/IFD offsets, LONG8/IFD8 in BigTIFF.
+                let value_len = match ty {
+                    4 | 13 => 4usize,
+                    16 | 18 if big => 8usize,
+                    _ => return None,
+                };
+                if values == 0 || values > 64 {
+                    return None;
+                }
+                let count = values as usize;
+                let array_len = count.checked_mul(value_len)?;
+                let array_at = if array_len <= if big { 8 } else { 4 } {
+                    field
+                } else {
+                    let offset = if big {
+                        u64_at(field)?
+                    } else {
+                        u32_at(field)? as u64
+                    };
+                    if offset % 2 != 0 {
+                        return None;
+                    }
+                    usize::try_from(offset).ok()?
+                };
+                if array_at.checked_add(array_len)? > bytes.len() {
+                    return None;
+                }
+                let mut offsets = Vec::new();
+                for j in 0..count {
+                    let at = array_at + j * value_len;
+                    offsets.push(if value_len == 8 {
+                        u64_at(at)?
+                    } else {
+                        u32_at(at)? as u64
+                    });
+                }
+                subifds = Some(offsets);
+                continue;
+            }
+            let slot = if tag == 256 { &mut width } else { &mut height };
+            if slot.is_some() {
+                return None; // duplicate dimension tag
+            }
+            if values != 1 {
+                return None;
+            }
+            let value: u64 = match ty {
+                1 => *bytes.get(field)? as u64, // BYTE
+                3 => u16_at(field)? as u64,     // SHORT
+                4 => u32_at(field)? as u64,     // LONG
+                16 if big => u64_at(field)?,    // LONG8
+                _ => return None,
+            };
+            *slot = Some(u32::try_from(value).unwrap_or(u32::MAX));
+        }
+        match (width, height) {
+            (Some(w), Some(h)) => {
+                if w == 0
+                    || h == 0
+                    || w > MAX_COVER_DIMENSION
+                    || h > MAX_COVER_DIMENSION
+                    || w as u64 * h as u64 > MAX_COVER_PIXELS
+                {
+                    return None;
+                }
+                if largest.is_none_or(|(lw, lh)| w as u64 * h as u64 > lw as u64 * lh as u64) {
+                    largest = Some((w, h));
+                }
+            }
+            (None, None) if subifds.is_some() => {} // container IFD
+            _ => return None,                       // partial / dimension-less page
+        }
+        if let Some(offsets) = subifds {
+            pending.extend(offsets);
+        }
+        let next = if big {
+            u64_at(next_at)?
+        } else {
+            u32_at(next_at)? as u64
+        };
+        if next != 0 {
+            pending.push(next);
+        }
+    }
+    largest
+}
+
+/// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP/
+/// AVIF/HEIC/HEIF/JPEG XL/TIFF), or `None` for anything
+/// else.
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some("image/jpeg")
@@ -334,6 +1453,20 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.starts_with(b"BM") {
         Some("image/bmp")
+    } else if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[
+            0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ])
+    {
+        Some("image/jxl")
+    } else if bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+        || bytes.starts_with(b"II+\0")
+        || bytes.starts_with(b"MM\0+")
+    {
+        Some("image/tiff")
+    } else if let Some(mime) = isobmff_image_mime(bytes) {
+        Some(mime)
     } else {
         None
     }
@@ -355,11 +1488,23 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
     };
     match mime {
         "image/png" => {
-            // IHDR is the first chunk: width/height BE.
-            if bytes.get(12..16) != Some(b"IHDR".as_slice()) {
-                return None;
+            // Walk chunks to IHDR: the render decoder does,
+            // so an ancillary chunk first must not hide a
+            // dimension bomb behind a non-IHDR first chunk.
+            let mut at = 8usize;
+            loop {
+                let len = be32(at)? as usize;
+                if bytes.get(at + 4..at + 8) == Some(b"IHDR".as_slice()) {
+                    if len < 13 {
+                        return None;
+                    }
+                    return Some((be32(at + 8)?, be32(at + 12)?));
+                }
+                at = at.checked_add(12usize.checked_add(len)?)?;
+                if at >= bytes.len() {
+                    return None;
+                }
             }
-            Some((be32(16)?, be32(20)?))
         }
         "image/gif" => Some((le16(6)?, le16(8)?)),
         "image/bmp" => {
@@ -369,11 +1514,21 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 let h = le32(22)? as i32;
                 Some((w.unsigned_abs(), h.unsigned_abs()))
             } else {
-                Some((le16(18)?, le16(20)?))
+                // Not the DIB layout the decoder reads i32
+                // geometry from: its u16 fields can look
+                // small while the i32 fields are huge.
+                // Fail closed rather than guess geometry.
+                Some((u32::MAX, u32::MAX))
             }
         }
         "image/webp" => match bytes.get(12..16)? {
             b"VP8X" => {
+                // Canvas dimensions live inside the 10-byte
+                // VP8X chunk; a shorter chunk does not hold
+                // the bytes after it.
+                if le32(16)? < 10 {
+                    return None;
+                }
                 let w = 1
                     + (bytes.get(24).copied()? as u32
                         | (bytes.get(25).copied()? as u32) << 8
@@ -385,10 +1540,20 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 Some((w, h))
             }
             b"VP8L" => {
+                if le32(16)? < 5 || bytes.get(20) != Some(&0x2F) {
+                    return None; // chunk too short / bad signature
+                }
                 let bits = le32(21)?;
                 Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
             }
-            b"VP8 " => Some((le16(26)? & 0x3FFF, le16(28)? & 0x3FFF)),
+            b"VP8 " => {
+                // Lossy keyframe: 3-byte frame tag, then the
+                // 9D 01 2A start code before the dimensions.
+                if le32(16)? < 10 || bytes.get(23..26) != Some([0x9D, 0x01, 0x2A].as_slice()) {
+                    return None;
+                }
+                Some((le16(26)? & 0x3FFF, le16(28)? & 0x3FFF))
+            }
             _ => None,
         },
         "image/jpeg" => {
@@ -398,13 +1563,34 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 if bytes.get(at) != Some(&0xFF) {
                     return None;
                 }
+                // Fill bytes: repeated 0xFF before a marker
+                // are padding, not a segment; skipping them
+                // keeps a fill-hidden SOF inside the cap.
+                while bytes.get(at + 1) == Some(&0xFF) {
+                    at += 1;
+                }
                 let marker = *bytes.get(at + 1)?;
+                if marker == 0 {
+                    return None; // stuffed byte: scan data, no SOF seen
+                }
                 if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
                     at += 2;
                     continue;
                 }
                 let len = u16::from_be_bytes(bytes.get(at + 2..at + 4)?.try_into().ok()?) as usize;
                 if len < 2 {
+                    return None;
+                }
+                // A SOF segment holds precision, height,
+                // width and a component count: at least 8
+                // bytes including the length field itself.
+                // Shorter, the "dimensions" would be read
+                // from whatever segment follows.
+                if matches!(
+                    marker,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                ) && len < 8
+                {
                     return None;
                 }
                 if matches!(
@@ -421,6 +1607,9 @@ fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
                 at = at.checked_add(2 + len)?;
             }
         }
+        "image/avif" | "image/heic" | "image/heif" => isobmff_image_dimensions(bytes),
+        "image/jxl" => jxl_dimensions(bytes),
+        "image/tiff" => tiff_dimensions(bytes),
         _ => None,
     }
 }
@@ -441,26 +1630,38 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     let mime = mime.trim().to_ascii_lowercase();
     // ID3 sometimes stores "-->" (linked image) or a bare
     // format name; only real embedded image data counts.
-    let mime = match mime.as_str() {
-        "jpg" | "jpeg" => "image/jpeg".to_string(),
-        "png" => "image/png".to_string(),
-        m if m.starts_with("image/") => m.to_string(),
+    match mime.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "avif" | "heic" | "heif" | "jxl"
+        | "tif" | "tiff" => {}
+        m if m.starts_with("image/") => {}
         _ => return None,
-    };
-    // The declared mime/extension is attacker-controlled
-    // (embedded tag, planted folder file): only accept bytes
-    // whose magic matches a real image format, and report
-    // the sniffed type, never the claimed one.
+    }
+    validated_cover_art(bytes)
+}
+
+/// Cover art from bytes alone, with no claimed type: the
+/// sniffed format and its bounded dimensions decide. The
+/// declared mime/extension/indicator is attacker-controlled
+/// (embedded tag, planted folder file): only accept bytes
+/// whose magic matches a real image format, and report
+/// the sniffed type, never the claimed one.
+pub(crate) fn validated_cover_art(bytes: &[u8]) -> Option<CoverArt> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return None;
+    }
     let sniffed = sniff_image_mime(bytes)?;
-    if let Some((w, h)) = image_dimensions(sniffed, bytes) {
-        if w == 0
-            || h == 0
-            || w > MAX_COVER_DIMENSION
-            || h > MAX_COVER_DIMENSION
-            || w as u64 * h as u64 > MAX_COVER_PIXELS
-        {
-            return None;
-        }
+    // Dimensions must parse exactly and fit the caps: an
+    // unparseable header is not a small image, it is a
+    // header some other decoder may read differently, so
+    // it is refused rather than waved through uncapped.
+    let (w, h) = image_dimensions(sniffed, bytes)?;
+    if w == 0
+        || h == 0
+        || w > MAX_COVER_DIMENSION
+        || h > MAX_COVER_DIMENSION
+        || w as u64 * h as u64 > MAX_COVER_PIXELS
+    {
+        return None;
     }
     let mime = sniffed.to_string();
     Some(CoverArt {
@@ -490,18 +1691,702 @@ fn parse_flac_picture(data: &[u8]) -> Option<(u32, CoverArt)> {
     Some((pic_type, cover_from(mime, bytes)?))
 }
 
+/// Remove ID3 unsynchronisation escapes: a 0x00 inserted
+/// between 0xFF and a byte with the top three bits set (a
+/// would-be MPEG frame sync). A pre-existing FF 00 not
+/// followed by such a byte is data and is kept. Returns
+/// the decoded bytes and the escape count.
+fn id3_deunsync(data: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(data.len());
+    let mut escapes = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i] == 0xFF
+            && data.get(i + 1) == Some(&0)
+            && (i + 2 == data.len() || data.get(i + 2).is_some_and(|b| b & 0xE0 == 0xE0))
+        {
+            // FF 00 at the very end is the escape for a
+            // trailing FF: no following byte exists inside
+            // the encoded area.
+            out.push(0xFF);
+            i += 2;
+            escapes += 1;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    (out, escapes)
+}
+
+/// v2.3 extended header: u32 size (6, or 10 with CRC)
+/// excluding the size field, 2 flag bytes, u32 padding
+/// size, optional CRC. Returns the frame area past it;
+/// inconsistent sizes/flags are refused, not guessed.
+fn id3_strip_extended_v3(tag: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_be_bytes(tag.get(0..4)?.try_into().ok()?) as usize;
+    if size != 6 && size != 10 {
+        return None;
+    }
+    let flags = tag.get(4..6)?;
+    if flags[0] & !0x80 != 0 || flags[1] != 0 {
+        return None; // reserved extended-flag bits
+    }
+    if (size == 10) != (flags[0] & 0x80 != 0) {
+        return None; // CRC flag and CRC field disagree
+    }
+    let total = 4 + size;
+    let padding = u32::from_be_bytes(tag.get(6..10)?.try_into().ok()?) as usize;
+    if padding > tag.len().saturating_sub(total) {
+        return None;
+    }
+    tag.get(total..)
+}
+
+/// v2.4 extended header: syncsafe size including itself
+/// (minimum 6), flag-byte count (1), flag byte (update /
+/// CRC / restrictions), then the flagged fields. Returns
+/// the frame area past it.
+fn id3_strip_extended_v4(tag: &[u8]) -> Option<&[u8]> {
+    let size = id3_frame_size(4, tag.get(0..4)?)?;
+    if size < 6 || size > tag.len() || tag.get(4) != Some(&1) {
+        return None;
+    }
+    let flags = *tag.get(5)?;
+    if flags & !0x70 != 0 {
+        return None; // reserved extended-flag bits
+    }
+    let expected =
+        6 + if flags & 0x20 != 0 { 5 } else { 0 } + if flags & 0x10 != 0 { 1 } else { 0 };
+    if size != expected {
+        return None;
+    }
+    tag.get(size..)
+}
+
+/// Decompressed frame bodies are bounded well past the
+/// largest consumer (cover art caps at 4 MiB): a stated
+/// length past this is a decompression bomb claim, refused
+/// before any allocation.
+const MAX_ID3_DECOMPRESSED_FRAME: usize = 16 * 1024 * 1024;
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// Decode a zlib stream (RFC 1950) whose plain length is
+/// stated by the frame prefix, exactly: header check bits,
+/// DEFLATE method, window size, and no preset dictionary
+/// (we hold none, so an FDICT stream is refused, not
+/// decoded against a guessed dictionary); the tree's
+/// capped pure-Rust inflate bounds output at the stated
+/// length while decoding; the stream must end exactly at
+/// its Adler-32, which must match. Anything else is not
+/// the compressed body the flags claim.
+fn id3_zlib_decompress(stream: &[u8], stated: usize) -> Option<Vec<u8>> {
+    if stated > MAX_ID3_DECOMPRESSED_FRAME || stream.len() < 7 {
+        return None;
+    }
+    let (cmf, flg) = (stream[0], stream[1]);
+    if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0
+        || cmf & 0x0F != 8
+        || cmf >> 4 > 7
+        || flg & 0x20 != 0
+    {
+        return None;
+    }
+    let (plain, consumed) =
+        crabby_core::archive::inflate_consumed_capped(&stream[2..], stated as u64).ok()?;
+    if plain.len() != stated || stream.len() != 2 + consumed + 4 {
+        return None;
+    }
+    let stated_adler = u32::from_be_bytes(stream[stream.len() - 4..].try_into().ok()?);
+    if adler32(&plain) != stated_adler {
+        return None;
+    }
+    Some(plain)
+}
+
+/// Reduce a frame body to the plain layout when its format
+/// flags describe prefixes/transforms we can undo exactly,
+/// returning format 0 and the plain body. Additional
+/// fields precede the body in flag order: v2.3 decompressed
+/// size (compression), encryption method, group byte;
+/// v2.4 group byte, encryption method, syncsafe
+/// data-length indicator. Grouping and a lone DLI strip
+/// when they validate; compression decodes as zlib against
+/// the stated length (v2.4 compression without the
+/// mandatory DLI has no stated length and is refused).
+/// Encryption is never decoded (no key, no method registry
+/// here), reserved bits are undefined layout, and any
+/// prefix that does not validate leaves the frame flagged
+/// with its original body, so the plain-body walks skip it
+/// without losing later frames.
+fn id3_normalize_frame_body<'a>(version: u8, format: u8, body: &'a [u8]) -> (u8, Cow<'a, [u8]>) {
+    let unchanged = (format, Cow::Borrowed(body));
+    if version >= 4 {
+        // Defined bits: grouping, compression, encryption,
+        // unsynchronisation (cleared by the caller when it
+        // decoded that layer), data-length indicator.
+        if format & !0x4F != 0 || format & 0x06 != 0 {
+            return unchanged; // reserved, encryption, or leftover unsync
+        }
+        if format & 0x08 != 0 && format & 0x01 == 0 {
+            return unchanged; // compression must carry a DLI
+        }
+        let mut rest = body;
+        if format & 0x40 != 0 {
+            let Some((_, after_group)) = rest.split_first() else {
+                return unchanged;
+            };
+            rest = after_group;
+        }
+        if format & 0x01 != 0 {
+            let Some(stated) = rest.get(0..4).and_then(|b| id3_frame_size(4, b)) else {
+                return unchanged;
+            };
+            rest = &rest[4..];
+            if format & 0x08 != 0 {
+                return match id3_zlib_decompress(rest, stated) {
+                    Some(plain) => (0, Cow::Owned(plain)),
+                    None => unchanged,
+                };
+            }
+            if stated != rest.len() {
+                return unchanged;
+            }
+        }
+        (0, Cow::Borrowed(rest))
+    } else {
+        // Defined bits: compression, encryption, grouping.
+        if format & !0xE0 != 0 || format & 0x40 != 0 {
+            return unchanged; // reserved bits or encryption
+        }
+        if format & 0x80 != 0 {
+            let Some(stated) = body
+                .get(0..4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
+            else {
+                return unchanged;
+            };
+            let mut rest = &body[4..];
+            if format & 0x20 != 0 {
+                let Some((_, after_group)) = rest.split_first() else {
+                    return unchanged;
+                };
+                rest = after_group;
+            }
+            return match id3_zlib_decompress(rest, stated) {
+                Some(plain) => (0, Cow::Owned(plain)),
+                None => unchanged,
+            };
+        }
+        if format & 0x20 != 0 {
+            return match body.split_first() {
+                Some((_, rest)) => (0, Cow::Borrowed(rest)),
+                None => unchanged,
+            };
+        }
+        (0, Cow::Borrowed(body))
+    }
+}
+
+fn id3_push_frame(out: &mut Vec<u8>, version: u8, id: &[u8], status: u8, format: u8, body: &[u8]) {
+    out.extend_from_slice(id);
+    if version >= 4 {
+        let size = body.len();
+        out.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+    } else {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    }
+    out.extend_from_slice(&[status, format]);
+    out.extend_from_slice(body);
+}
+
+/// Rebuild a v2.3 frame area with grouping prefixes
+/// stripped and compressed bodies decoded. Other flagged
+/// frames (encrypted, reserved bits, prefixes that do not
+/// validate) are copied still-flagged so the walks skip
+/// them without losing later frames.
+fn id3_normalize_v3_frames(tag: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tag.len());
+    let mut at = 0usize;
+    while at + 10 <= tag.len() {
+        let id = &tag[at..at + 4];
+        if id[0] == 0 {
+            out.extend_from_slice(&tag[at..]); // padding
+            break;
+        }
+        let Some(size) = id3_frame_size(3, &tag[at + 4..at + 8]) else {
+            break;
+        };
+        let Some(body) = tag.get(at + 10..at + 10 + size) else {
+            break;
+        };
+        let (format, body) = id3_normalize_frame_body(3, tag[at + 9], body);
+        id3_push_frame(&mut out, 3, id, tag[at + 8], format, &body);
+        at += 10 + size;
+    }
+    out
+}
+
+/// Rebuild a v2.4 frame area with unsynchronised frame
+/// bodies decoded. Frame sizes state the decoded size,
+/// so an encoded body is scanned until that many decoded
+/// bytes are produced; the rebuilt frame clears the
+/// unsync bit, and grouping/DLI prefixes strip and
+/// compressed bodies decode on the decoded bytes. A frame
+/// combining unsync with encryption or reserved bits is
+/// still step-over-able this way: the unsync layer is
+/// decoded, the other bits stay set, and the plain-body
+/// walks skip the body instead of the whole tag truncating
+/// at that frame.
+fn id3_normalize_v4_frames(tag: &[u8], tag_unsync: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(tag.len());
+    let mut escapes = 0usize;
+    let mut at = 0usize;
+    while at + 10 <= tag.len() {
+        let id = &tag[at..at + 4];
+        if id[0] == 0 {
+            out.extend_from_slice(&tag[at..]); // padding
+            break;
+        }
+        let Some(size) = id3_frame_size(4, &tag[at + 4..at + 8]) else {
+            break;
+        };
+        let format = tag[at + 9];
+        if tag_unsync || format & 0x02 != 0 {
+            // Decoded bytes cannot outnumber encoded bytes.
+            if size > tag.len() - (at + 10) {
+                break;
+            }
+            let mut body = Vec::with_capacity(size);
+            let mut frame_escapes = 0usize;
+            let mut i = at + 10;
+            while body.len() < size {
+                let Some(&b) = tag.get(i) else { break };
+                if b == 0xFF
+                    && tag.get(i + 1) == Some(&0)
+                    && (body.len() + 1 == size || tag.get(i + 2).is_some_and(|n| n & 0xE0 == 0xE0))
+                {
+                    // FF 00 as the last decoded byte is the
+                    // escape for a trailing FF; consuming
+                    // only the FF would land the walk on
+                    // the 00 and lose every later frame.
+                    body.push(0xFF);
+                    i += 2;
+                    frame_escapes += 1;
+                } else {
+                    body.push(b);
+                    i += 1;
+                }
+            }
+            if body.len() < size {
+                break;
+            }
+            if !tag_unsync && frame_escapes == 0 {
+                // Flag claims an encoding the bytes do not
+                // evidence: leave the frame flagged so the
+                // plain-body walks skip it (proof218b pin),
+                // without poisoning later frames.
+                out.extend_from_slice(&tag[at..at + 10 + size]);
+                at += 10 + size;
+                continue;
+            }
+            escapes += frame_escapes;
+            let (format, plain) = id3_normalize_frame_body(4, format & !0x02, &body);
+            id3_push_frame(&mut out, 4, id, tag[at + 8], format, &plain);
+            at = i;
+        } else {
+            let Some(body) = tag.get(at + 10..at + 10 + size) else {
+                break;
+            };
+            let (format, body) = id3_normalize_frame_body(4, format, body);
+            id3_push_frame(&mut out, 4, id, tag[at + 8], format, &body);
+            at += 10 + size;
+        }
+    }
+    if tag_unsync && escapes == 0 {
+        // Same fail-closed pin as v2.3: an unsync claim
+        // with no escape anywhere is not decoded on trust.
+        return None;
+    }
+    Some(out)
+}
+
+/// Translate a v2.2 frame area (3-char IDs, 3-byte sizes,
+/// no frame flags) into the v2.3 layout every consumer
+/// here walks. Only frames with a defined v2.3 equivalent
+/// whose body layout is unchanged are carried over; the
+/// rest (CRM encrypted meta with no equivalent, LNK whose
+/// linked-frame identifier changes width, nonstandard TCP,
+/// unknown frames) are stepped over by size, never
+/// guessed. PIC becomes APIC (3-char format named as a
+/// mime type; linked "-->" and unknown formats are
+/// dropped). v2.2 text encodings are only 0 (Latin-1) and
+/// 1 (UTF-16 with BOM); a text-bearing frame claiming
+/// another is dropped rather than reinterpreted. URL and
+/// binary frames have no encoding byte, so their first
+/// byte is data and is not checked as one.
+fn id3_translate_v22_frames(tag: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tag.len());
+    let mut at = 0usize;
+    while at + 6 <= tag.len() {
+        let id = &tag[at..at + 3];
+        if id[0] == 0 {
+            break; // padding
+        }
+        let size =
+            ((tag[at + 3] as usize) << 16) | ((tag[at + 4] as usize) << 8) | tag[at + 5] as usize;
+        let Some(body) = tag.get(at + 6..at + 6 + size) else {
+            break;
+        };
+        at += 6 + size;
+        if !id
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            continue;
+        }
+        // (v2.3 equivalent, body starts with a text
+        // encoding byte)
+        let (mapped, encoding_checked): (&[u8; 4], bool) = match id {
+            b"TT1" => (b"TIT1", true),
+            b"TT2" => (b"TIT2", true),
+            b"TT3" => (b"TIT3", true),
+            b"TAL" => (b"TALB", true),
+            b"TOT" => (b"TOAL", true),
+            b"TP1" => (b"TPE1", true),
+            b"TP2" => (b"TPE2", true),
+            b"TP3" => (b"TPE3", true),
+            b"TP4" => (b"TPE4", true),
+            b"TPA" => (b"TPOS", true),
+            b"TRK" => (b"TRCK", true),
+            b"TYE" => (b"TYER", true),
+            b"TDA" => (b"TDAT", true),
+            b"TIM" => (b"TIME", true),
+            b"TRD" => (b"TRDA", true),
+            b"TOR" => (b"TORY", true),
+            b"TCO" => (b"TCON", true),
+            b"TCM" => (b"TCOM", true),
+            b"TBP" => (b"TBPM", true),
+            b"TCR" => (b"TCOP", true),
+            b"TDY" => (b"TDLY", true),
+            b"TEN" => (b"TENC", true),
+            b"TFT" => (b"TFLT", true),
+            b"TKE" => (b"TKEY", true),
+            b"TLA" => (b"TLAN", true),
+            b"TLE" => (b"TLEN", true),
+            b"TMT" => (b"TMED", true),
+            b"TOA" => (b"TOPE", true),
+            b"TOF" => (b"TOFN", true),
+            b"TOL" => (b"TOLY", true),
+            b"TPB" => (b"TPUB", true),
+            b"TRC" => (b"TSRC", true),
+            b"TSI" => (b"TSIZ", true),
+            b"TSS" => (b"TSSE", true),
+            b"TXT" => (b"TEXT", true),
+            b"TXX" => (b"TXXX", true),
+            b"WXX" => (b"WXXX", true),
+            b"COM" => (b"COMM", true),
+            b"IPL" => (b"IPLS", true),
+            b"GEO" => (b"GEOB", true),
+            b"ULT" => (b"USLT", true),
+            b"SLT" => (b"SYLT", true),
+            b"WAF" => (b"WOAF", false),
+            b"WAR" => (b"WOAR", false),
+            b"WAS" => (b"WOAS", false),
+            b"WCM" => (b"WCOM", false),
+            b"WCP" => (b"WCOP", false),
+            b"WPB" => (b"WPUB", false),
+            b"UFI" => (b"UFID", false),
+            b"MCI" => (b"MCDI", false),
+            b"CNT" => (b"PCNT", false),
+            b"POP" => (b"POPM", false),
+            b"BUF" => (b"RBUF", false),
+            b"ETC" => (b"ETCO", false),
+            b"MLL" => (b"MLLT", false),
+            b"STC" => (b"SYTC", false),
+            b"RVA" => (b"RVAD", false),
+            b"EQU" => (b"EQUA", false),
+            b"REV" => (b"RVRB", false),
+            b"CRA" => (b"AENC", false),
+            b"PIC" => {
+                if body.len() < 5 || body[0] > 1 {
+                    continue;
+                }
+                let mime: &[u8] = match &body[1..4] {
+                    b"JPG" => b"image/jpeg",
+                    b"PNG" => b"image/png",
+                    b"GIF" => b"image/gif",
+                    b"BMP" => b"image/bmp",
+                    _ => continue,
+                };
+                // Description terminator, aligned for
+                // UTF-16; no terminator, no image offset.
+                let desc = &body[5..];
+                let image_at = if body[0] == 1 {
+                    desc.chunks_exact(2)
+                        .position(|w| w == [0, 0])
+                        .map(|i| 5 + i * 2 + 2)
+                } else {
+                    desc.iter().position(|b| *b == 0).map(|i| 5 + i + 1)
+                };
+                let Some(image_at) = image_at else { continue };
+                let mut apic = vec![body[0]];
+                apic.extend_from_slice(mime);
+                apic.push(0);
+                apic.push(body[4]); // picture type
+                apic.extend_from_slice(&body[5..image_at]);
+                apic.extend_from_slice(&body[image_at..]);
+                id3_push_frame(&mut out, 3, b"APIC", 0, 0, &apic);
+                continue;
+            }
+            _ => continue,
+        };
+        if body.is_empty() || (encoding_checked && body[0] > 1) {
+            continue;
+        }
+        id3_push_frame(&mut out, 3, mapped, 0, 0, body);
+    }
+    out
+}
+
+/// ID3v2 tag frame area in plain layout, or `None` when
+/// the tag layout cannot be read exactly: unknown majors
+/// have no defined layout, reserved header flags are
+/// undefined, v2.2 whole-tag compression was never
+/// defined and is not decoded on a guessed layout,
+/// and a tag size with a high bit set is not the syncsafe
+/// integer the format states (masking it repaired a size
+/// the file does not claim). Unsynchronisation and
+/// extended headers are decoded/stripped (v2.3: whole-tag
+/// de-unsync, then extended header; v2.4: extended header,
+/// then per-frame de-unsync); a malformed extended header
+/// or an unsync claim with no escape present stays
+/// refused (proof218b pins). The experimental flag (and
+/// v2.4 footer, which sits past the tag size) do not
+/// change the frame layout. Tag size is the stored byte
+/// count, as `mp3::audio_start` also treats it.
+pub(crate) fn id3_tag_frames(head: &[u8]) -> Option<(u8, Cow<'_, [u8]>)> {
+    if !head.starts_with(b"ID3") || head.len() < 10 {
+        return None;
+    }
+    let version = head[3];
+    if !(2..=4).contains(&version) {
+        return None;
+    }
+    let flags = head[5];
+    // v2.2: unsynchronisation only (0x40 is whole-tag
+    // compression, refused); v2.3: unsync/extended/
+    // experimental; v2.4 adds the footer bit.
+    let allowed_flags = match version {
+        2 => 0x80,
+        3 => 0xE0,
+        _ => 0xF0,
+    };
+    if flags & !allowed_flags != 0 {
+        return None;
+    }
+    let size_bytes = &head[6..10];
+    if size_bytes.iter().any(|b| b & 0x80 != 0) {
+        return None;
+    }
+    let tag_size = ((size_bytes[0] as usize) << 21)
+        | ((size_bytes[1] as usize) << 14)
+        | ((size_bytes[2] as usize) << 7)
+        | (size_bytes[3] as usize);
+    let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+    if version == 2 {
+        let mut owned: Option<Vec<u8>> = None;
+        if flags & 0x80 != 0 {
+            let (decoded, escapes) = id3_deunsync(tag);
+            if escapes == 0 {
+                return None;
+            }
+            owned = Some(decoded);
+        }
+        let frames = id3_translate_v22_frames(owned.as_deref().unwrap_or(tag));
+        return Some((3, Cow::Owned(frames)));
+    }
+    if version == 3 {
+        let mut owned: Option<Vec<u8>> = None;
+        if flags & 0x80 != 0 {
+            let (decoded, escapes) = id3_deunsync(tag);
+            if escapes == 0 {
+                return None;
+            }
+            owned = Some(decoded);
+        }
+        let frames = if flags & 0x40 != 0 {
+            id3_strip_extended_v3(owned.as_deref().unwrap_or(tag))?
+        } else {
+            owned.as_deref().unwrap_or(tag)
+        };
+        return Some((version, Cow::Owned(id3_normalize_v3_frames(frames))));
+    }
+    let frames = if flags & 0x40 != 0 {
+        id3_strip_extended_v4(tag)?
+    } else {
+        tag
+    };
+    Some((
+        version,
+        Cow::Owned(id3_normalize_v4_frames(frames, flags & 0x80 != 0)?),
+    ))
+}
+
+/// Core-parser metadata for an ID3 head, fed a rebuilt
+/// plain tag (normalized frame area, plain-body frames
+/// only) so title/artist/etc. obey the same layout rules
+/// as cover/TLEN/lyrics instead of the core parser's
+/// masking, flag-blind walk.
+fn id3_core_metadata(head: &[u8]) -> Option<crabby_core::preview::Metadata> {
+    let (version, tag) = id3_tag_frames(head)?;
+    let mut frames = Vec::new();
+    let mut at = 0usize;
+    while at + 10 <= tag.len() {
+        let id = &tag[at..at + 4];
+        if id[0] == 0 {
+            break;
+        }
+        let Some(size) = id3_frame_size(version, &tag[at + 4..at + 8]) else {
+            break;
+        };
+        let Some(body) = tag.get(at + 10..at + 10 + size) else {
+            break;
+        };
+        // The core parser decodes an unknown text encoding
+        // as Latin-1 and strips two bytes from a BOM-less
+        // UTF-16 frame: a core-labelled text frame whose
+        // encoding is not exactly readable here is left
+        // out of the rebuilt tag, not reinterpreted.
+        let core_text_readable = !matches!(
+            id,
+            b"TIT2" | b"TPE1" | b"TALB" | b"TYER" | b"TDRC" | b"TRCK" | b"TCON" | b"TCOM"
+        ) || matches!(body.first(), Some(0 | 2 | 3))
+            || (body.first() == Some(&1)
+                && (body.get(1..3) == Some([0xFE, 0xFF].as_slice())
+                    || body.get(1..3) == Some([0xFF, 0xFE].as_slice())));
+        if core_text_readable && id3_frame_body_plain(version, tag[at + 8], tag[at + 9]) {
+            frames.extend_from_slice(id);
+            if version >= 4 {
+                frames.extend_from_slice(&[
+                    ((size >> 21) & 0x7f) as u8,
+                    ((size >> 14) & 0x7f) as u8,
+                    ((size >> 7) & 0x7f) as u8,
+                    (size & 0x7f) as u8,
+                ]);
+            } else {
+                frames.extend_from_slice(&(size as u32).to_be_bytes());
+            }
+            frames.extend_from_slice(&[tag[at + 8], 0]);
+            frames.extend_from_slice(body);
+        }
+        at += 10 + size;
+    }
+    let mut rebuilt = b"ID3".to_vec();
+    rebuilt.extend_from_slice(&[version, 0, 0]);
+    let total = frames.len();
+    rebuilt.extend_from_slice(&[
+        ((total >> 21) & 0x7f) as u8,
+        ((total >> 14) & 0x7f) as u8,
+        ((total >> 7) & 0x7f) as u8,
+        (total & 0x7f) as u8,
+    ]);
+    rebuilt.extend_from_slice(&frames);
+    crabby_core::preview::parse_id3v2(&rebuilt)
+}
+
+/// ID3 frame body size: plain u32 in v2.3, syncsafe in
+/// v2.4 (a high bit there is refused, not masked).
+pub(crate) fn id3_frame_size(version: u8, bytes: &[u8]) -> Option<usize> {
+    let bytes: [u8; 4] = bytes.try_into().ok()?;
+    if version >= 4 {
+        if bytes.iter().any(|b| b & 0x80 != 0) {
+            return None;
+        }
+        Some(
+            ((bytes[0] as usize) << 21)
+                | ((bytes[1] as usize) << 14)
+                | ((bytes[2] as usize) << 7)
+                | (bytes[3] as usize),
+        )
+    } else {
+        Some(u32::from_be_bytes(bytes) as usize)
+    }
+}
+
+/// Whether a frame body is the plain layout the parsers
+/// here read. Any format flag left after normalization
+/// (compression, encryption, an unstripped grouping or
+/// data-length prefix, frame unsynchronisation that
+/// evidenced no escape, or a reserved bit) prefixes or
+/// transforms the body, and reserved status-flag bits
+/// are undefined layout: such a frame is skipped, never
+/// parsed as if it were plain. Defined status bits
+/// (discard-on-alter, read-only) do not change the body.
+pub(crate) fn id3_frame_body_plain(version: u8, status_flags: u8, format_flags: u8) -> bool {
+    let allowed_status = if version >= 4 { 0x70 } else { 0xE0 };
+    format_flags == 0 && status_flags & !allowed_status == 0
+}
+
+/// Whether the render crate can decode this cover format
+/// today. AVIF/HEIC/HEIF/JPEG XL/TIFF covers are accepted
+/// with bounded dimensions, but no decoder exists for
+/// them yet, so they must never shadow decodable art
+/// (the UI would show its generated tile instead of real
+/// art); alone, each is still the cover, for when
+/// decoding lands.
+pub(crate) fn cover_decodable(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/jpeg" | "image/png" | "image/gif" | "image/bmp" | "image/webp"
+    )
+}
+
+/// Fold one picture candidate into the running fallback,
+/// returning it immediately when it wins outright. Front
+/// cover (picture type 3) wins over other pictures, with
+/// one exception: a not-yet-decodable format (see
+/// [`cover_decodable`]) never shadows a decodable one.
+fn cover_candidate(
+    fallback: &mut Option<CoverArt>,
+    pic_type: u32,
+    art: CoverArt,
+) -> Option<CoverArt> {
+    if pic_type == 3 && cover_decodable(&art.mime) {
+        return Some(art);
+    }
+    match fallback {
+        None => *fallback = Some(art),
+        Some(prev) if !cover_decodable(&prev.mime) && cover_decodable(&art.mime) => {
+            *fallback = Some(art);
+        }
+        Some(_) => {}
+    }
+    None
+}
+
 /// Extract embedded cover art from a file head: ID3v2 APIC,
 /// FLAC PICTURE metadata block, Ogg METADATA_BLOCK_PICTURE,
 /// or MP4/M4A `covr`.
-/// Front cover (picture type 3) wins over other pictures.
+/// Front cover (picture type 3) wins over other pictures
+/// (see [`cover_candidate`] for the undecodable-format
+/// exception).
 pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
-    if head.starts_with(b"ID3") && head.len() >= 10 {
-        let version = head[3];
-        let tag_size = ((head[6] as usize & 0x7f) << 21)
-            | ((head[7] as usize & 0x7f) << 14)
-            | ((head[8] as usize & 0x7f) << 7)
-            | (head[9] as usize & 0x7f);
-        let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+    if head.starts_with(b"ID3") {
+        let (version, tag) = id3_tag_frames(head)?;
         let mut at = 0usize;
         let mut fallback: Option<CoverArt> = None;
         while at + 10 <= tag.len() {
@@ -509,18 +2394,17 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             if id[0] == 0 {
                 break;
             }
-            let size = if version >= 4 {
-                ((tag[at + 4] as usize & 0x7f) << 21)
-                    | ((tag[at + 5] as usize & 0x7f) << 14)
-                    | ((tag[at + 6] as usize & 0x7f) << 7)
-                    | (tag[at + 7] as usize & 0x7f)
-            } else {
-                u32::from_be_bytes(tag[at + 4..at + 8].try_into().ok()?) as usize
+            let Some(size) = id3_frame_size(version, &tag[at + 4..at + 8]) else {
+                break;
             };
             let Some(body) = tag.get(at + 10..at + 10 + size) else {
                 break;
             };
-            if id == b"APIC" && body.len() > 4 {
+            if id == b"APIC"
+                && body.len() > 4
+                && body[0] <= 3
+                && id3_frame_body_plain(version, tag[at + 8], tag[at + 9])
+            {
                 let encoding = body[0];
                 if let Some(mime_end) = body[1..].iter().position(|b| *b == 0) {
                     let mime = String::from_utf8_lossy(&body[1..1 + mime_end]).into_owned();
@@ -535,9 +2419,12 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
                         continue;
                     };
                     let data_start = if encoding == 1 || encoding == 2 {
-                        desc.windows(2)
+                        // Terminator aligned to the UTF-16
+                        // units: an unaligned 00 00 crossing
+                        // two units is text, not the end.
+                        desc.chunks_exact(2)
                             .position(|w| w == [0, 0])
-                            .map(|i| desc_start + i + 2)
+                            .map(|i| desc_start + i * 2 + 2)
                     } else {
                         desc.iter()
                             .position(|b| *b == 0)
@@ -545,10 +2432,11 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
                     };
                     if let Some(start) = data_start {
                         if let Some(art) = cover_from(&mime, &body[start..]) {
-                            if pic_type == 3 {
-                                return Some(art);
+                            if let Some(winner) =
+                                cover_candidate(&mut fallback, pic_type as u32, art)
+                            {
+                                return Some(winner);
                             }
-                            fallback.get_or_insert(art);
                         }
                     }
                 }
@@ -571,10 +2459,9 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             };
             if block_type == 6 {
                 if let Some((pic_type, art)) = parse_flac_picture(body) {
-                    if pic_type == 3 {
-                        return Some(art);
+                    if let Some(winner) = cover_candidate(&mut fallback, pic_type, art) {
+                        return Some(winner);
                     }
-                    fallback.get_or_insert(art);
                 }
             }
             at += 4 + len;
@@ -615,6 +2502,14 @@ fn folder_cover(path: &Path) -> Option<CoverArt> {
             ("webp", "image/webp"),
             ("gif", "image/gif"),
             ("bmp", "image/bmp"),
+            // Last: decodable formats win over the
+            // not-yet-decodable ones (see cover_candidate).
+            ("avif", "image/avif"),
+            ("heic", "image/heic"),
+            ("heif", "image/heif"),
+            ("jxl", "image/jxl"),
+            ("tif", "image/tiff"),
+            ("tiff", "image/tiff"),
         ] {
             for candidate in [
                 dir.join(format!("{stem}.{ext}")),
@@ -674,8 +2569,11 @@ pub fn title_from_filename(path: &Path) -> (String, String, Option<u32>) {
     // Leading "NN" followed by a separator.
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() && digits.len() <= 3 {
-        let after = rest[digits.len()..].trim_start_matches([' ', '-', '.', ')']);
-        if after.len() < rest.len() && !after.is_empty() {
+        // A separator must follow the digits: "123abc" is
+        // a title, not track 123 + "abc".
+        let tail = &rest[digits.len()..];
+        let after = tail.trim_start_matches([' ', '-', '.', ')']);
+        if tail.starts_with([' ', '-', '.', ')']) && !after.is_empty() {
             track_no = digits.parse().ok();
             rest = after.to_string();
         }
@@ -836,35 +2734,19 @@ fn decode_id3_text(body: &[u8]) -> Option<String> {
 
 /// ID3v2 `TLEN` frame: track length in milliseconds, as text.
 pub fn id3_tlen_duration(data: &[u8]) -> Option<f64> {
-    if !data.starts_with(b"ID3") || data.len() < 10 {
-        return None;
-    }
-    let major = data[3];
-    if major != 3 && major != 4 {
-        return None;
-    }
-    let tag_size = ((data[6] as usize & 0x7F) << 21)
-        | ((data[7] as usize & 0x7F) << 14)
-        | ((data[8] as usize & 0x7F) << 7)
-        | (data[9] as usize & 0x7F);
-    let end = (10 + tag_size).min(data.len());
-    let mut pos = 10usize;
-    while pos + 10 <= end {
-        let id = &data[pos..pos + 4];
+    let (version, tag) = id3_tag_frames(data)?;
+    let mut pos = 0usize;
+    while pos + 10 <= tag.len() {
+        let id = &tag[pos..pos + 4];
         if id[0] == 0 {
             break;
         }
-        let size = if major == 4 {
-            ((data[pos + 4] as usize & 0x7F) << 21)
-                | ((data[pos + 5] as usize & 0x7F) << 14)
-                | ((data[pos + 6] as usize & 0x7F) << 7)
-                | (data[pos + 7] as usize & 0x7F)
-        } else {
-            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                as usize
-        };
-        let body = data.get(pos + 10..pos + 10 + size)?;
-        if id == b"TLEN" && !body.is_empty() {
+        let size = id3_frame_size(version, &tag[pos + 4..pos + 8])?;
+        let body = tag.get(pos + 10..pos + 10 + size)?;
+        if id == b"TLEN"
+            && !body.is_empty()
+            && id3_frame_body_plain(version, tag[pos + 8], tag[pos + 9])
+        {
             // TLEN is a numeric string in the frame encoding.
             // Decode that encoding and require digits only:
             // filtering digit bytes out of junk fabricated a
@@ -1125,7 +3007,11 @@ mod tests {
         drop(f);
         assert!(folder_cover(&dir.join("song.mp3")).is_none());
         // A small cover at the same path is picked up.
-        std::fs::write(&cover, b"\xff\xd8\xff\xe0jpeg").unwrap();
+        std::fs::write(
+            &cover,
+            b"\xff\xd8\xff\xe0\0\x04JF\xff\xc0\0\x0b\x08\0\x08\0\x08\x01\x01\x11\0",
+        )
+        .unwrap();
         let art = folder_cover(&dir.join("song.mp3")).unwrap();
         assert_eq!(art.mime, "image/jpeg");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1136,7 +3022,11 @@ mod tests {
         // Claimed image/png with non-image bytes: rejected.
         assert!(cover_from("image/png", b"not an image").is_none());
         // Mismatched claim: sniffed type wins.
-        let art = cover_from("image/png", b"\xff\xd8\xff\xe0jpeg").unwrap();
+        let art = cover_from(
+            "image/png",
+            b"\xff\xd8\xff\xe0\0\x04JF\xff\xc0\0\x0b\x08\0\x08\0\x08\x01\x01\x11\0",
+        )
+        .unwrap();
         assert_eq!(art.mime, "image/jpeg");
     }
 
@@ -1148,7 +3038,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.jpg");
-        std::fs::write(&victim, b"\xff\xd8\xff\xe0jpeg").unwrap();
+        std::fs::write(
+            &victim,
+            b"\xff\xd8\xff\xe0\0\x04JF\xff\xc0\0\x0b\x08\0\x08\0\x08\x01\x01\x11\0",
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&victim, dir.join("cover.jpg")).unwrap();
         assert!(folder_cover(&dir.join("song.mp3")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1170,7 +3064,7 @@ mod tests {
     #[test]
     fn cover_art_id3_apic_and_flac_picture() {
         // ID3v2.3 with one APIC (front cover, PNG bytes).
-        let png: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-body";
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x08\0\0\0\x08\x08\x06\0\0\0";
         let mut apic = vec![0u8]; // latin1 encoding
         apic.extend_from_slice(b"image/png\0");
         apic.push(3); // front cover
@@ -1197,7 +3091,7 @@ mod tests {
         assert_eq!(art.bytes, png);
 
         // FLAC with a PICTURE block (type 3, JPEG).
-        let jpeg: &[u8] = b"\xff\xd8\xff\xe0fake-jpeg";
+        let jpeg: &[u8] = b"\xff\xd8\xff\xe0\0\x04JF\xff\xc0\0\x0b\x08\0\x08\0\x08\x01\x01\x11\0";
         let mut pic = Vec::new();
         pic.extend_from_slice(&3u32.to_be_bytes());
         pic.extend_from_slice(&10u32.to_be_bytes());
@@ -1556,5 +3450,2539 @@ mod proof15_tests {
         // Bare mvhd with no box structure is not a header.
         assert_eq!(mp4_duration(&mvhd), None);
         assert_eq!(format_duration(Some(1.0e30)), "--:--");
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_filename_digits_need_a_separator() {
+        // "123abc" is a title, not track 123 + "abc".
+        let (title, _, no) = title_from_filename(Path::new("/m/123abc.mp3"));
+        assert_eq!((title.as_str(), no), ("123abc", None));
+        let (title, _, no) = title_from_filename(Path::new("/m/03 - Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+        let (title, _, no) = title_from_filename(Path::new("/m/03.Song.mp3"));
+        assert_eq!((title.as_str(), no), ("Song", Some(3)));
+    }
+    #[test]
+    fn proof24_whitespace_tags_do_not_clobber_filename() {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Real Title.m4a"), 1).unwrap();
+        track.artist = "Real Artist".into();
+        let mut info = crate::mp4::parse_mp4(&crate::mp4::test_fixtures::sample_mp4()).unwrap();
+        info.metadata.title = Some("   ".into());
+        info.metadata.artist = Some("  ".into());
+        info.metadata.album_artist = Some("Album Artist".into());
+        track.apply_mp4_info(&info);
+        assert_eq!(track.title, "Real Title");
+        assert_eq!(track.artist, "Album Artist", "blank artist falls through");
+    }
+}
+
+#[cfg(test)]
+mod proof218b_tests {
+    use super::*;
+
+    /// One-frame ID3 tag with caller-chosen header/frame
+    /// mutations, for the refusal cases below.
+    fn id3_one_frame(
+        version: u8,
+        header_flags: u8,
+        tag_size_high_bit: bool,
+        frame_id: &[u8; 4],
+        frame_format_flags: u8,
+        frame_size_high_bit: bool,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(frame_id);
+        let size = body.len();
+        if version >= 4 {
+            tag.extend_from_slice(&[
+                ((size >> 21) & 0x7f) as u8,
+                ((size >> 14) & 0x7f) as u8,
+                ((size >> 7) & 0x7f) as u8,
+                (size & 0x7f) as u8,
+            ]);
+        } else {
+            tag.extend_from_slice(&(size as u32).to_be_bytes());
+        }
+        if frame_size_high_bit {
+            let last = tag.len() - 1;
+            tag[last] |= 0x80;
+        }
+        tag.extend_from_slice(&[0, frame_format_flags]);
+        tag.extend_from_slice(body);
+        let mut head = b"ID3".to_vec();
+        head.extend_from_slice(&[version, 0, header_flags]);
+        let total = tag.len();
+        let mut size_bytes = [
+            ((total >> 21) & 0x7f) as u8,
+            ((total >> 14) & 0x7f) as u8,
+            ((total >> 7) & 0x7f) as u8,
+            (total & 0x7f) as u8,
+        ];
+        if tag_size_high_bit {
+            size_bytes[3] |= 0x80;
+        }
+        head.extend_from_slice(&size_bytes);
+        head.extend_from_slice(&tag);
+        head
+    }
+
+    fn apic_body() -> Vec<u8> {
+        let mut apic = vec![0u8];
+        apic.extend_from_slice(b"image/png\0");
+        apic.push(3);
+        apic.extend_from_slice(b"cover\0");
+        apic.extend_from_slice(
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x08\0\0\0\x08\x08\x06\0\0\0",
+        );
+        apic
+    }
+
+    #[test]
+    fn proof218b_id3_cover_refuses_unreadable_layouts() {
+        let body = apic_body();
+        // Honest v2.3/v2.4 tags still extract.
+        for version in [3u8, 4] {
+            let head = id3_one_frame(version, 0, false, b"APIC", 0, false, &body);
+            assert!(extract_cover_art(&head).is_some(), "v2.{version}");
+        }
+        // v2.2 uses 6-byte frame headers (PIC, not APIC) and
+        // unknown majors have no defined layout here: parsing
+        // either with the v2.3 layout invents frames, the
+        // same refusal lyrics/TLEN already make.
+        for version in [0u8, 2, 5] {
+            let head = id3_one_frame(version, 0, false, b"APIC", 0, false, &body);
+            assert!(extract_cover_art(&head).is_none(), "version {version}");
+        }
+        // Unsynchronisation / extended-header / reserved
+        // header flags change the byte layout this walk does
+        // not implement: refuse, never extract shifted bytes.
+        for flags in [0x80u8, 0x40, 0x01] {
+            let head = id3_one_frame(3, flags, false, b"APIC", 0, false, &body);
+            assert!(extract_cover_art(&head).is_none(), "flags {flags:#04x}");
+        }
+        // Syncsafe sizes with a high bit set are not syncsafe:
+        // masking repaired them into a size the file does
+        // not state (tag size, and v2.4 frame size).
+        let head = id3_one_frame(3, 0, true, b"APIC", 0, false, &body);
+        assert!(extract_cover_art(&head).is_none(), "tag size high bit");
+        let head = id3_one_frame(4, 0, false, b"APIC", 0, true, &body);
+        assert!(extract_cover_art(&head).is_none(), "frame size high bit");
+        // A compressed/encrypted/grouped APIC body is not the
+        // plain layout parsed here.
+        for format in [0x80u8, 0x40, 0x20] {
+            let head = id3_one_frame(3, 0, false, b"APIC", format, false, &body);
+            assert!(extract_cover_art(&head).is_none(), "format {format:#04x}");
+        }
+        // v2.4 format flags: grouping/compression/encryption/
+        // frame-unsync/data-length-indicator all shift the body.
+        for format in [0x40u8, 0x08, 0x04, 0x02, 0x01] {
+            let head = id3_one_frame(4, 0, false, b"APIC", format, false, &body);
+            assert!(
+                extract_cover_art(&head).is_none(),
+                "v4 format {format:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof218b_id3_tlen_refuses_unreadable_layouts() {
+        let body = b"\x03187000";
+        let head = id3_one_frame(3, 0, false, b"TLEN", 0, false, body);
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        for (version, header_flags, tag_high, format, frame_high) in [
+            (3u8, 0x80u8, false, 0u8, false), // unsynchronisation
+            (3, 0x40, false, 0, false),       // extended header
+            (3, 0, true, 0, false),           // tag size not syncsafe
+            (4, 0, false, 0, true),           // frame size not syncsafe
+            (3, 0, false, 0x80, false),       // compressed frame
+            (4, 0, false, 0x08, false),       // compressed frame v2.4
+        ] {
+            let head = id3_one_frame(
+                version,
+                header_flags,
+                tag_high,
+                b"TLEN",
+                format,
+                frame_high,
+                body,
+            );
+            assert_eq!(
+                id3_tlen_duration(&head),
+                None,
+                "v{version} header {header_flags:#04x} format {format:#04x}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof221b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+    /// ID3 unsynchronisation encoding: insert 0x00 after a
+    /// 0xFF that precedes a byte with the top three bits set.
+    fn unsync_encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in data.iter().enumerate() {
+            out.push(b);
+            if b == 0xFF && data.get(i + 1).is_some_and(|n| n & 0xE0 == 0xE0) {
+                out.push(0);
+            }
+        }
+        out
+    }
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        // SOI, APP0, SOF0 with the given geometry.
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn apic(image: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(image);
+        body
+    }
+
+    #[test]
+    fn proof221b_id3_unsync_and_extended_cover_and_tlen() {
+        let image = jpeg(8, 8);
+        // v2.3 tag-level unsynchronisation: the whole frame
+        // area is encoded (JPEG FF E0 / FF C0 gain a 00);
+        // extraction must return the exact original bytes.
+        let plain = frame(3, b"APIC", 0, &apic(&image));
+        let head = tag(3, 0x80, &unsync_encode(&plain));
+        let art = extract_cover_art(&head).expect("unsync APIC");
+        assert_eq!(art.bytes, image);
+        // v2.3 extended header (size 6: flags + padding size)
+        // precedes the frames.
+        let mut body = vec![0, 0, 0, 6, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&plain);
+        let head = tag(3, 0x40, &body);
+        assert_eq!(extract_cover_art(&head).expect("ext APIC").bytes, image);
+        // v2.4 extended header (syncsafe size 6 incl. itself,
+        // one flag byte) precedes TLEN.
+        let mut body = vec![0, 0, 0, 6, 1, 0];
+        body.extend_from_slice(&frame(4, b"TLEN", 0, b"\x03187000"));
+        assert_eq!(id3_tlen_duration(&tag(4, 0x40, &body)), Some(187.0));
+        // v2.4 tag-level unsync: every frame body is encoded;
+        // frame sizes state the decoded size. TIT2 carries
+        // the escape, TLEN is identity-encoded.
+        let tit2 = frame(4, b"TIT2", 0, b"\x00A\xff\xe0B");
+        let tlen = frame(4, b"TLEN", 0, b"\x03187000");
+        let mut body = unsync_encode(&tit2[..10]);
+        body.extend_from_slice(&unsync_encode(&tit2[10..]));
+        body.extend_from_slice(&tlen);
+        assert_eq!(id3_tlen_duration(&tag(4, 0x80, &body)), Some(187.0));
+        // Malformed extended headers stay refused: v2.3 size
+        // other than 6/10, CRC flag without the CRC field,
+        // v2.4 size below the 6-byte minimum, reserved
+        // extended-flag bits.
+        for (version, ext) in [
+            (3u8, vec![0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]),
+            (3, vec![0, 0, 0, 6, 0x80, 0, 0, 0, 0, 0]),
+            (4, vec![0, 0, 0, 5, 1, 0]),
+            (4, vec![0, 0, 0, 6, 1, 0x01]),
+        ] {
+            let mut body = ext;
+            body.extend_from_slice(&frame(version, b"APIC", 0, &apic(&image)));
+            assert!(
+                extract_cover_art(&tag(version, 0x40, &body)).is_none(),
+                "v{version} malformed extended header accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn proof221b_id3_v4_frame_unsync_apic() {
+        // Frame-level unsynchronisation (v2.4 format flag
+        // 0x02) without the tag flag: body is encoded, the
+        // size field states the decoded size.
+        let image = jpeg(8, 8);
+        let body = apic(&image);
+        let mut raw = b"APIC".to_vec();
+        raw.extend_from_slice(&syncsafe(body.len()));
+        raw.extend_from_slice(&[0, 0x02]);
+        raw.extend_from_slice(&unsync_encode(&body));
+        let art = extract_cover_art(&tag(4, 0, &raw)).expect("frame-unsync APIC");
+        assert_eq!(art.bytes, image);
+    }
+
+    #[test]
+    fn proof221b_id3_core_overlay_consistent() {
+        let title_of = |head: &[u8]| {
+            let mut track = Track::from_path(0, PathBuf::from("/m/Filename Title.mp3"), 1).unwrap();
+            track.apply_tags(head);
+            track.title
+        };
+        // Unsynchronised TIT2 decodes exactly (no NUL-split
+        // truncation at the inserted escape byte).
+        let plain = frame(3, b"TIT2", 0, b"\x00A\xff\xe0B");
+        assert_eq!(
+            title_of(&tag(3, 0x80, &unsync_encode(&plain))),
+            "A\u{ff}\u{e0}B"
+        );
+        // Extended-header TIT2 is found past the header.
+        let mut body = vec![0, 0, 0, 6, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&frame(3, b"TIT2", 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(3, 0x40, &body)), "Real Title");
+        // Layouts the media walks refuse must not leak in
+        // through the core parser: reserved header flag,
+        // compressed frame body, non-syncsafe tag size.
+        let plain = frame(3, b"TIT2", 0, b"\x03Forged");
+        assert_eq!(title_of(&tag(3, 0x01, &plain)), "Filename Title");
+        let compressed = frame(3, b"TIT2", 0x80, b"\x03Forged");
+        assert_eq!(title_of(&tag(3, 0, &compressed)), "Filename Title");
+        let mut head = tag(3, 0, &plain);
+        head[9] |= 0x80;
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof221b_cover_dimensions_hidden_headers() {
+        // JPEG fill bytes (repeated 0xFF) before SOF0 must
+        // not hide a dimension bomb from the cap.
+        let mut bomb = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xC0, 0, 11, 8];
+        bomb.extend_from_slice(&60_000u16.to_be_bytes());
+        bomb.extend_from_slice(&60_000u16.to_be_bytes());
+        bomb.extend_from_slice(&[1, 1, 0x11, 0]);
+        assert!(cover_from("image/jpeg", &bomb).is_none(), "fill-hidden SOF");
+        let mut small = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xC0, 0, 11, 8];
+        small.extend_from_slice(&8u16.to_be_bytes());
+        small.extend_from_slice(&8u16.to_be_bytes());
+        small.extend_from_slice(&[1, 1, 0x11, 0]);
+        assert!(cover_from("image/jpeg", &small).is_some());
+        // PNG: an ancillary chunk before IHDR (the render
+        // decoder walks chunks to IHDR) must not hide it.
+        let png = |w: u32, h: u32| {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            out.extend_from_slice(&4u32.to_be_bytes());
+            out.extend_from_slice(b"tEXt");
+            out.extend_from_slice(b"k\0v\0");
+            out.extend_from_slice(&[0, 0, 0, 0]); // CRC (unchecked here)
+            out.extend_from_slice(&13u32.to_be_bytes());
+            out.extend_from_slice(b"IHDR");
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            out.extend_from_slice(&[8, 6, 0, 0, 0]);
+            out
+        };
+        assert!(cover_from("image/png", &png(100_000, 100_000)).is_none());
+        assert!(cover_from("image/png", &png(8, 8)).is_some());
+        // BMP whose DIB header is not the >=40-byte layout
+        // the decoder reads i32 geometry from: the u16
+        // fields look small while the i32 fields are huge.
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(14, 0);
+        bmp.extend_from_slice(&12u32.to_le_bytes()); // DIB size
+        bmp.extend_from_slice(&100_000u32.to_le_bytes());
+        bmp.extend_from_slice(&100_000u32.to_le_bytes());
+        assert!(cover_from("image/bmp", &bmp).is_none(), "core-BMP geometry");
+    }
+
+    #[test]
+    fn proof221b_apic_unknown_text_encoding_refused() {
+        // APIC description encoding is 0..=3; an unknown
+        // encoding has no defined terminator, so the image
+        // offset would be a guess.
+        let mut body = vec![9u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(&jpeg(8, 8));
+        let head = tag(3, 0, &frame(3, b"APIC", 0, &body));
+        assert!(extract_cover_art(&head).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof222b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], status: u8, format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[status, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    /// Frame whose size states the decoded body length while
+    /// the stored body is unsync-encoded (v2.4 frame/tag
+    /// unsynchronisation, v2.3 whole-tag).
+    fn frame_encoded(
+        version: u8,
+        id: &[u8; 4],
+        format: u8,
+        decoded: &[u8],
+        encoded: &[u8],
+    ) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(decoded.len()));
+        } else {
+            out.extend_from_slice(&(decoded.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(encoded);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+    fn unsync_encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in data.iter().enumerate() {
+            out.push(b);
+            if b == 0xFF && data.get(i + 1).is_some_and(|n| n & 0xE0 == 0xE0) {
+                out.push(0);
+            }
+        }
+        out
+    }
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn apic(image: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8];
+        body.extend_from_slice(b"image/jpeg\0");
+        body.push(3);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(image);
+        body
+    }
+    fn title_of(head: &[u8]) -> String {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Filename Title.mp3"), 1).unwrap();
+        track.apply_tags(head);
+        track.title
+    }
+    fn frame22(id: &[u8; 3], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn pic(format: &[u8; 3], image: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8];
+        body.extend_from_slice(format);
+        body.push(3);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(image);
+        body
+    }
+
+    #[test]
+    fn proof222b_id3_unsync_no_escape_pins_and_tail_escape() {
+        let image = jpeg(8, 8);
+        // Pins: an unsync claim with no escape anywhere is
+        // not decoded on trust (v2.3 tag, v2.4 tag), and a
+        // no-escape frame-unsync APIC is skipped without
+        // poisoning the plain frame after it.
+        let plain = frame(3, b"APIC", 0, 0, &apic(&image));
+        assert!(extract_cover_art(&tag(3, 0x80, &plain)).is_none());
+        let tlen = frame(4, b"TLEN", 0, 0, b"\x03187000");
+        assert_eq!(id3_tlen_duration(&tag(4, 0x80, &tlen)), None);
+        let mut body = frame(4, b"APIC", 0, 0x02, &apic(&image));
+        body.extend_from_slice(&tlen);
+        let head = tag(4, 0, &body);
+        assert!(extract_cover_art(&head).is_none());
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        // A body ending in 0xFF is stored FF 00 (the escape
+        // has no following byte inside the frame): the walk
+        // must consume it, not land on the 00 and lose every
+        // later frame.
+        let mut tail_image = image.clone();
+        tail_image.push(0xFF);
+        let decoded = apic(&tail_image);
+        let mut encoded = unsync_encode(&decoded);
+        encoded.push(0);
+        let mut body = frame_encoded(4, b"APIC", 0x02, &decoded, &encoded);
+        body.extend_from_slice(&tlen);
+        let head = tag(4, 0, &body);
+        assert_eq!(
+            extract_cover_art(&head).expect("tail APIC").bytes,
+            tail_image
+        );
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        // Same tail escape as the only escape in a v2.3
+        // whole-tag unsync area: it evidences the encoding.
+        let mut body = frame(3, b"TLEN", 0, 0, b"\x03187000");
+        body.extend_from_slice(&[0xFF, 0x00]);
+        assert_eq!(id3_tlen_duration(&tag(3, 0x80, &body)), Some(187.0));
+    }
+
+    #[test]
+    fn proof222b_id3_grouping_and_dli_prefixes_decoded() {
+        let image = jpeg(8, 8);
+        // Grouping identity is a one-byte prefix; the rest
+        // of the body is the plain frame layout.
+        let mut grouped = vec![7u8];
+        grouped.extend_from_slice(&apic(&image));
+        let head = tag(3, 0, &frame(3, b"APIC", 0, 0x20, &grouped));
+        assert_eq!(extract_cover_art(&head).expect("grouped APIC").bytes, image);
+        let mut grouped = vec![3u8];
+        grouped.extend_from_slice(b"\x03187000");
+        let head = tag(4, 0, &frame(4, b"TLEN", 0, 0x40, &grouped));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let mut grouped = vec![1u8];
+        grouped.extend_from_slice(b"\x03Grouped Title");
+        let head = tag(4, 0, &frame(4, b"TIT2", 0, 0x40, &grouped));
+        assert_eq!(title_of(&head), "Grouped Title");
+        // Data-length indicator alone (no compression): a
+        // syncsafe prefix stating the plain body length.
+        let plain = b"\x03187000";
+        let mut dli = syncsafe(plain.len()).to_vec();
+        dli.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TLEN", 0, 0x01, &dli));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        // A DLI that disagrees with the stored body, or is
+        // not syncsafe, is not a prefix we can strip.
+        let mut bad = syncsafe(999).to_vec();
+        bad.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TLEN", 0, 0x01, &bad));
+        assert_eq!(id3_tlen_duration(&head), None);
+        let mut bad = vec![0, 0, 0, 0x87];
+        bad.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TLEN", 0, 0x01, &bad));
+        assert_eq!(id3_tlen_duration(&head), None);
+        // Grouping with an empty body has no prefix to strip.
+        let head = tag(4, 0, &frame(4, b"TLEN", 0, 0x40, &[]));
+        assert_eq!(id3_tlen_duration(&head), None);
+    }
+
+    #[test]
+    fn proof222b_id3_compression_encryption_do_not_poison() {
+        let image = jpeg(8, 8);
+        // v2.4 tag unsync with a compressed frame first: its
+        // body is still unsync-encoded, so the walk can step
+        // over it (skipping the unreadable body) and reach
+        // the APIC after it instead of truncating the tag.
+        let compressed = b"\x03A\xff\xe0B";
+        let mut body = frame_encoded(4, b"TIT2", 0x08, compressed, &unsync_encode(compressed));
+        let apic_body = apic(&image);
+        body.extend_from_slice(&frame_encoded(
+            4,
+            b"APIC",
+            0,
+            &apic_body,
+            &unsync_encode(&apic_body),
+        ));
+        let head = tag(4, 0x80, &body);
+        assert_eq!(
+            extract_cover_art(&head)
+                .expect("APIC past compressed")
+                .bytes,
+            image
+        );
+        assert_eq!(title_of(&head), "Filename Title");
+        // Frame unsync combined with encryption: decode the
+        // unsync layer to step over it; the encrypted body
+        // itself is never parsed, later frames survive.
+        let encrypted = b"\x03A\xff\xe0B";
+        let mut body = frame_encoded(4, b"TIT2", 0x06, encrypted, &unsync_encode(encrypted));
+        body.extend_from_slice(&frame(4, b"TLEN", 0, 0, b"\x03187000"));
+        let head = tag(4, 0, &body);
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        assert_eq!(title_of(&head), "Filename Title");
+        // Pins: compressed/encrypted frames are skipped, a
+        // later plain frame of the same kind still wins.
+        let mut body = frame(3, b"TIT2", 0, 0x80, b"\x03Forged");
+        body.extend_from_slice(&frame(3, b"TIT2", 0, 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(3, 0, &body)), "Real Title");
+        let mut body = frame(4, b"APIC", 0, 0x09, &apic(&image));
+        body.extend_from_slice(&frame(4, b"TLEN", 0, 0, b"\x03187000"));
+        let head = tag(4, 0, &body);
+        assert!(extract_cover_art(&head).is_none());
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+    }
+
+    #[test]
+    fn proof222b_id3v22_pic_and_text() {
+        let image = jpeg(8, 8);
+        // v2.2 PIC: encoding, 3-char format, picture type,
+        // terminated description, image data; 6-byte frame
+        // headers (3-char ID, 3-byte size, no flags).
+        let head = tag(2, 0, &frame22(b"PIC", &pic(b"JPG", &image)));
+        let art = extract_cover_art(&head).expect("v2.2 PIC");
+        assert_eq!(art.mime, "image/jpeg");
+        assert_eq!(art.bytes, image);
+        // v2.2 text/duration frames reach the same consumers.
+        // v2.2 text encoding is Latin-1 (0) or UTF-16 (1).
+        let mut body = frame22(b"TT2", b"\x00Real Title");
+        body.extend_from_slice(&frame22(b"TP1", b"\x00An Artist"));
+        body.extend_from_slice(&frame22(b"TLE", b"\x00187000"));
+        let head = tag(2, 0, &body);
+        assert_eq!(title_of(&head), "Real Title");
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        // Linked PIC ("-->") and an unknown format claim are
+        // not embedded art we can name.
+        let head = tag(2, 0, &frame22(b"PIC", &pic(b"-->", &image)));
+        assert!(extract_cover_art(&head).is_none());
+        let head = tag(2, 0, &frame22(b"PIC", &pic(b"XYZ", &image)));
+        assert!(extract_cover_art(&head).is_none());
+        // Whole-tag compression (v2.2 header flag 0x40) is a
+        // layout we do not decode; reserved flags likewise.
+        let head = tag(2, 0x40, &frame22(b"PIC", &pic(b"JPG", &image)));
+        assert!(extract_cover_art(&head).is_none());
+        let head = tag(2, 0x01, &frame22(b"PIC", &pic(b"JPG", &image)));
+        assert!(extract_cover_art(&head).is_none());
+        // v2.2 unsynchronisation decodes exactly; with no
+        // escape present the claim stays refused.
+        let plain = frame22(b"PIC", &pic(b"JPG", &image));
+        let head = tag(2, 0x80, &unsync_encode(&plain));
+        assert_eq!(extract_cover_art(&head).expect("unsync PIC").bytes, image);
+        assert!(extract_cover_art(&tag(2, 0x80, &plain)).is_none());
+    }
+
+    #[test]
+    fn proof222b_cover_unparseable_dimensions_refused() {
+        // Magic bytes alone do not bound decode memory: a
+        // header whose dimensions cannot be parsed exactly
+        // is refused, never waved through uncapped.
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("image/png", b"\x89PNG\r\n\x1a\nfake-png-body".to_vec()),
+            ("image/jpeg", b"\xff\xd8\xff\xe0jpeg".to_vec()),
+            // Scan data before any SOF.
+            (
+                "image/jpeg",
+                vec![0xFF, 0xD8, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0],
+            ),
+            // SOF segment too short to hold the dimensions
+            // that follow it in the stream.
+            (
+                "image/jpeg",
+                vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 2, 8, 0, 8, 0, 8, 1, 1, 0x11, 0],
+            ),
+            ("image/gif", b"GIF89a".to_vec()),
+            ("image/bmp", b"BM".to_vec()),
+            // WebP with an unknown first chunk.
+            (
+                "image/webp",
+                b"RIFF\x10\0\0\0WEBPXXXX\x04\0\0\0abcd".to_vec(),
+            ),
+        ];
+        for (mime, bytes) in &cases {
+            assert!(cover_from(mime, bytes).is_none(), "{mime} {bytes:?}");
+        }
+        // PNG IHDR shorter than the 13-byte layout.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&5u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&8u32.to_be_bytes());
+        png.extend_from_slice(&8u32.to_be_bytes());
+        assert!(cover_from("image/png", &png).is_none(), "short IHDR");
+        // WebP VP8 with a bad frame magic but small claimed
+        // dimensions after it.
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&22u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8 ");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0, 0, 0, 0x9D, 0x01, 0x2B]); // wrong magic
+        webp.extend_from_slice(&8u16.to_le_bytes());
+        webp.extend_from_slice(&8u16.to_le_bytes());
+        assert!(cover_from("image/webp", &webp).is_none(), "VP8 bad magic");
+        // WebP VP8X whose chunk is too short to hold the
+        // canvas dimensions that follow it.
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&22u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8X");
+        webp.extend_from_slice(&4u32.to_le_bytes());
+        webp.extend_from_slice(&[0; 4]);
+        webp.extend_from_slice(&[7, 0, 0, 7, 0, 0]);
+        assert!(cover_from("image/webp", &webp).is_none(), "short VP8X");
+        // Honest small headers in each format still pass.
+        assert!(cover_from("image/jpeg", &jpeg(8, 8)).is_some());
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&8u16.to_le_bytes());
+        gif.extend_from_slice(&8u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        assert!(cover_from("image/gif", &gif).is_some());
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(14, 0);
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&8i32.to_le_bytes());
+        bmp.extend_from_slice(&8i32.to_le_bytes());
+        bmp.resize(54, 0);
+        assert!(cover_from("image/bmp", &bmp).is_some());
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&17u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8L");
+        webp.extend_from_slice(&5u32.to_le_bytes());
+        webp.push(0x2F);
+        webp.extend_from_slice(&(7u32 | (7u32 << 14)).to_le_bytes());
+        assert!(cover_from("image/webp", &webp).is_some());
+    }
+
+    #[test]
+    fn proof222b_id3_core_overlay_flag_blind_consumers() {
+        // The core preview parser decodes unknown text
+        // encodings as Latin-1 and strips two bytes from a
+        // BOM-less UTF-16 frame: neither may leak a title
+        // the media walks would refuse.
+        let head = tag(3, 0, &frame(3, b"TIT2", 0, 0, b"\x09Forged"));
+        assert_eq!(title_of(&head), "Filename Title");
+        let head = tag(3, 0, &frame(3, b"TIT2", 0, 0, b"\x01\0F\0o\0r\0g\0e\0d"));
+        assert_eq!(title_of(&head), "Filename Title");
+        // Reserved frame status-flag bits are undefined
+        // layout, in both versions.
+        let head = tag(3, 0, &frame(3, b"TIT2", 0x01, 0, b"\x03Forged"));
+        assert_eq!(title_of(&head), "Filename Title");
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x80, 0, b"\x03Forged"));
+        assert_eq!(title_of(&head), "Filename Title");
+        // Defined status bits (read-only etc.) do not change
+        // the body layout and still parse.
+        let head = tag(3, 0, &frame(3, b"TIT2", 0x20, 0, b"\x03Real Title"));
+        assert_eq!(title_of(&head), "Real Title");
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x20, 0, b"\x03Real Title"));
+        assert_eq!(title_of(&head), "Real Title");
+    }
+
+    #[test]
+    fn proof222b_id3_reserved_flags_skip_not_poison() {
+        let image = jpeg(8, 8);
+        // Reserved status bits on APIC: skipped, and the
+        // plain TLEN after it is still read.
+        let mut body = frame(3, b"APIC", 0x01, 0, &apic(&image));
+        body.extend_from_slice(&frame(3, b"TLEN", 0, 0, b"\x03187000"));
+        let head = tag(3, 0, &body);
+        assert!(extract_cover_art(&head).is_none());
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        // Reserved format bits on TLEN (v2.4 0x10): skipped,
+        // APIC after it still extracted.
+        let mut body = frame(4, b"TLEN", 0, 0x10, b"\x03187000");
+        body.extend_from_slice(&frame(4, b"APIC", 0, 0, &apic(&image)));
+        let head = tag(4, 0, &body);
+        assert_eq!(id3_tlen_duration(&head), None);
+        assert_eq!(extract_cover_art(&head).expect("APIC").bytes, image);
+    }
+}
+
+#[cfg(test)]
+mod proof223b_tests {
+    use super::*;
+
+    fn syncsafe(size: usize) -> [u8; 4] {
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+    fn frame(version: u8, id: &[u8; 4], format: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if version >= 4 {
+            out.extend_from_slice(&syncsafe(body.len()));
+        } else {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn frame_encoded(id: &[u8; 4], format: u8, decoded: &[u8], encoded: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&syncsafe(decoded.len()));
+        out.extend_from_slice(&[0, format]);
+        out.extend_from_slice(encoded);
+        out
+    }
+    fn tag(version: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.extend_from_slice(&[version, 0, flags]);
+        out.extend_from_slice(&syncsafe(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+    fn unsync_encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, &b) in data.iter().enumerate() {
+            out.push(b);
+            if b == 0xFF && data.get(i + 1).is_some_and(|n| n & 0xE0 == 0xE0) {
+                out.push(0);
+            }
+        }
+        out
+    }
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, b'J', b'F'];
+        out.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out
+    }
+    fn apic_mime(mime: &[u8], pic_type: u8, image: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8];
+        body.extend_from_slice(mime);
+        body.push(0);
+        body.push(pic_type);
+        body.extend_from_slice(b"cover\0");
+        body.extend_from_slice(image);
+        body
+    }
+    fn apic(image: &[u8]) -> Vec<u8> {
+        apic_mime(b"image/jpeg", 3, image)
+    }
+    fn title_of(head: &[u8]) -> String {
+        let mut track = Track::from_path(0, PathBuf::from("/m/Filename Title.mp3"), 1).unwrap();
+        track.apply_tags(head);
+        track.title
+    }
+    fn frame22(id: &[u8; 3], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    /// A real zlib stream (RFC 1950) around the tree's own
+    /// pure-Rust DEFLATE encoder.
+    fn zlib(plain: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x9C];
+        out.extend_from_slice(&crabby_core::archive::deflate(plain));
+        out.extend_from_slice(&adler32(plain).to_be_bytes());
+        out
+    }
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn ispe(w: u32, h: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0]; // version/flags
+        payload.extend_from_slice(&w.to_be_bytes());
+        payload.extend_from_slice(&h.to_be_bytes());
+        bx(b"ispe", &payload)
+    }
+    fn avif(major: &[u8; 4], compat: &[&[u8; 4]], ipco_children: &[u8]) -> Vec<u8> {
+        let mut ftyp = major.to_vec();
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        for brand in compat {
+            ftyp.extend_from_slice(*brand);
+        }
+        let mut out = bx(b"ftyp", &ftyp);
+        let iprp = bx(b"iprp", &bx(b"ipco", ipco_children));
+        let mut meta_payload = vec![0, 0, 0, 0]; // full-box header
+        meta_payload.extend_from_slice(&iprp);
+        out.extend_from_slice(&bx(b"meta", &meta_payload));
+        out.extend_from_slice(&bx(b"mdat", b"av1-data"));
+        out
+    }
+
+    #[test]
+    fn proof223b_id3_grouping_dli_combined() {
+        let image = jpeg(8, 8);
+        // v2.4 grouping + data-length indicator together:
+        // additional fields in flag order (group byte, then
+        // the syncsafe DLI stating the plain body length).
+        let plain = b"\x03187000";
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TLEN", 0x41, &body));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let plain = b"\x03Grouped DLI Title";
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x41, &body));
+        assert_eq!(title_of(&head), "Grouped DLI Title");
+        let plain = apic(&image);
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(&plain);
+        let head = tag(4, 0, &frame(4, b"APIC", 0x41, &body));
+        assert_eq!(
+            extract_cover_art(&head).expect("grouped DLI APIC").bytes,
+            image
+        );
+        // Grouping + DLI + frame unsynchronisation: the
+        // unsync layer decodes first, then both prefixes.
+        let plain = b"\x00A\xff\xe0B";
+        let mut decoded = vec![7u8];
+        decoded.extend_from_slice(&syncsafe(plain.len()));
+        decoded.extend_from_slice(plain);
+        let head = tag(
+            4,
+            0,
+            &frame_encoded(b"TIT2", 0x43, &decoded, &unsync_encode(&decoded)),
+        );
+        assert_eq!(title_of(&head), "A\u{ff}\u{e0}B");
+        // A DLI that also counts the group byte, a
+        // non-syncsafe DLI, and truncated prefixes do not
+        // validate: skipped, never guessed, later frames win.
+        let plain = b"\x03187000";
+        for bad in [
+            {
+                let mut b = vec![7u8];
+                b.extend_from_slice(&syncsafe(plain.len() + 1));
+                b.extend_from_slice(plain);
+                b
+            },
+            {
+                let mut b = vec![7u8, 0, 0, 0, 0x87];
+                b.extend_from_slice(plain);
+                b
+            },
+            vec![7u8],
+            vec![7u8, 0, 0],
+        ] {
+            let mut body = frame(4, b"TIT2", 0x41, &bad);
+            body.extend_from_slice(&frame(4, b"TLEN", 0, plain));
+            let head = tag(4, 0, &body);
+            assert_eq!(title_of(&head), "Filename Title", "{bad:?}");
+            assert_eq!(id3_tlen_duration(&head), Some(187.0), "{bad:?}");
+        }
+        // Encryption combined with grouping/DLI: the body is
+        // not plain however well-formed the prefixes look.
+        let plain = b"\x03Forged";
+        let mut body = vec![7u8, 1]; // group, encryption method
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x45, &body));
+        assert_eq!(title_of(&head), "Filename Title");
+        let mut body = vec![1u8]; // encryption method
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(plain);
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x05, &body));
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof223b_id3_compressed_frames_decoded() {
+        let image = jpeg(8, 8);
+        // v2.3 compression: 4-byte decompressed size, then a
+        // zlib stream of the plain body.
+        let plain = b"\x03Compressed Title";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(3, 0, &frame(3, b"TIT2", 0x80, &body));
+        assert_eq!(title_of(&head), "Compressed Title");
+        let plain = apic(&image);
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(&plain));
+        let head = tag(3, 0, &frame(3, b"APIC", 0x80, &body));
+        assert_eq!(
+            extract_cover_art(&head).expect("compressed APIC").bytes,
+            image
+        );
+        // v2.3 compression + grouping: size, then group byte
+        // (flag order), then the stream. The reversed prefix
+        // order is not the layout and must not decode.
+        let plain = b"\x03187000";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.push(7);
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(3, 0, &frame(3, b"TLEN", 0xA0, &body));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let mut body = vec![7u8];
+        body.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(3, 0, &frame(3, b"TLEN", 0xA0, &body));
+        assert_eq!(id3_tlen_duration(&head), None);
+        // v2.4 compression requires the DLI (syncsafe
+        // decompressed length); grouping precedes it.
+        let plain = b"\x03187000";
+        let mut body = syncsafe(plain.len()).to_vec();
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(4, 0, &frame(4, b"TLEN", 0x09, &body));
+        assert_eq!(id3_tlen_duration(&head), Some(187.0));
+        let plain = b"\x03Grouped Compressed";
+        let mut body = vec![7u8];
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x49, &body));
+        assert_eq!(title_of(&head), "Grouped Compressed");
+        // Compression without a DLI in v2.4 has no stated
+        // length to validate against: refused, not guessed.
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x08, &zlib(plain)));
+        assert_eq!(title_of(&head), "Filename Title");
+        // v2.4 compression + DLI + frame unsynchronisation.
+        // The compressed bytes must actually carry an escape
+        // (a no-escape unsync claim stays refused, proof222b
+        // pin), so pad the description until the zlib stream
+        // contains an FF sync pattern.
+        let mut plain = apic(&image);
+        let mut decoded = Vec::new();
+        for seed in 0..512u32 {
+            let mut body = vec![0u8];
+            body.extend_from_slice(b"image/jpeg\0");
+            body.push(3);
+            // Deterministic pseudo-random description (no
+            // NUL, so the terminator stays unambiguous).
+            let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+            for _ in 0..64 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                body.push((state >> 24) as u8 | 1);
+            }
+            body.push(0);
+            body.extend_from_slice(&image);
+            plain = body;
+            decoded = syncsafe(plain.len()).to_vec();
+            decoded.extend_from_slice(&zlib(&plain));
+            if unsync_encode(&decoded).len() > decoded.len() {
+                break;
+            }
+        }
+        assert!(
+            unsync_encode(&decoded).len() > decoded.len(),
+            "escape fixture"
+        );
+        let head = tag(
+            4,
+            0,
+            &frame_encoded(b"APIC", 0x0B, &decoded, &unsync_encode(&decoded)),
+        );
+        assert_eq!(
+            extract_cover_art(&head)
+                .expect("unsync compressed APIC")
+                .bytes,
+            image
+        );
+        // v2.3 whole-tag unsynchronisation over a compressed
+        // frame (the APIC after it evidences the escapes).
+        let plain = b"\x00A\xff\xe0B";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.extend_from_slice(&zlib(plain));
+        let mut frames = frame(3, b"TIT2", 0x80, &body);
+        frames.extend_from_slice(&frame(3, b"APIC", 0, &apic(&image)));
+        let head = tag(3, 0x80, &unsync_encode(&frames));
+        assert_eq!(title_of(&head), "A\u{ff}\u{e0}B");
+        assert_eq!(extract_cover_art(&head).expect("APIC").bytes, image);
+        // Encrypted + compressed is never decoded, however
+        // valid the zlib stream inside claims to be; a later
+        // plain frame still wins.
+        let plain = b"\x03Forged";
+        let mut body = (plain.len() as u32).to_be_bytes().to_vec();
+        body.push(1); // encryption method
+        body.extend_from_slice(&zlib(plain));
+        let mut frames = frame(3, b"TIT2", 0xC0, &body);
+        frames.extend_from_slice(&frame(3, b"TIT2", 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(3, 0, &frames)), "Real Title");
+        let mut body = vec![7u8, 1]; // group, encryption method
+        body.extend_from_slice(&syncsafe(plain.len()));
+        body.extend_from_slice(&zlib(plain));
+        let head = tag(4, 0, &frame(4, b"TIT2", 0x4D, &body));
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof223b_id3_compressed_hostile_refused() {
+        // Every malformed/hostile compressed shape is
+        // skipped without leaking a title and without
+        // poisoning the plain frame after it.
+        let plain = b"\x03Forged";
+        let good = zlib(plain);
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        let mut with_stated = |stated: u32, stream: &[u8]| {
+            let mut body = stated.to_be_bytes().to_vec();
+            body.extend_from_slice(stream);
+            cases.push(body);
+        };
+        with_stated(plain.len() as u32 + 1, &good); // stated too long
+        with_stated(plain.len() as u32 - 1, &good); // stated too short
+        with_stated(100_000_000, &good); // decompression-bomb claim
+        with_stated(4, &good); // stream expands past the stated cap
+        let mut bad_adler = good.clone();
+        *bad_adler.last_mut().unwrap() ^= 0xFF;
+        with_stated(plain.len() as u32, &bad_adler);
+        let mut bad_check = good.clone();
+        bad_check[1] = 0x9D; // zlib header check bits fail
+        with_stated(plain.len() as u32, &bad_check);
+        let mut fdict = vec![0x78, 0x20]; // preset dictionary claimed
+        fdict.extend_from_slice(&[0, 0, 0, 1]); // dictionary id
+        fdict.extend_from_slice(&good[2..]);
+        with_stated(plain.len() as u32, &fdict);
+        let mut big_window = vec![0x88, 0x1C]; // CINFO past the zlib maximum
+        big_window.extend_from_slice(&good[2..]);
+        with_stated(plain.len() as u32, &big_window);
+        let mut trailing = good.clone();
+        trailing.push(0x42); // garbage after the Adler-32
+        with_stated(plain.len() as u32, &trailing);
+        with_stated(plain.len() as u32, &good[..good.len() - 3]); // truncated
+        with_stated(plain.len() as u32, &good[2..]); // raw DEFLATE, no zlib wrapper
+        with_stated(plain.len() as u32, b"not a zlib stream at all");
+        for body in &cases {
+            let mut frames = frame(3, b"TIT2", 0x80, body);
+            frames.extend_from_slice(&frame(3, b"TIT2", 0, b"\x03Real Title"));
+            assert_eq!(title_of(&tag(3, 0, &frames)), "Real Title", "{body:?}");
+        }
+        // v2.4: a non-syncsafe DLI on a compressed frame.
+        let mut body = vec![0, 0, 0, 0x87];
+        body.extend_from_slice(&good);
+        let mut frames = frame(4, b"TIT2", 0x09, &body);
+        frames.extend_from_slice(&frame(4, b"TIT2", 0, b"\x03Real Title"));
+        assert_eq!(title_of(&tag(4, 0, &frames)), "Real Title");
+    }
+
+    #[test]
+    fn proof223b_id3v22_unmapped_frames_translated() {
+        let frames_of = |head: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
+            let (version, tag) = id3_tag_frames(head).expect("tag frames");
+            assert_eq!(version, 3);
+            let mut out = Vec::new();
+            let mut at = 0usize;
+            while at + 10 <= tag.len() {
+                let id: [u8; 4] = tag[at..at + 4].try_into().unwrap();
+                if id[0] == 0 {
+                    break;
+                }
+                let size = id3_frame_size(3, &tag[at + 4..at + 8]).unwrap();
+                out.push((id, tag[at + 10..at + 10 + size].to_vec()));
+                at += 10 + size;
+            }
+            out
+        };
+        // Every v2.2 text frame with a defined v2.3
+        // equivalent translates, body preserved.
+        let text_map: &[(&[u8; 3], &[u8; 4])] = &[
+            (b"TT1", b"TIT1"),
+            (b"TT3", b"TIT3"),
+            (b"TOT", b"TOAL"),
+            (b"TP2", b"TPE2"),
+            (b"TP3", b"TPE3"),
+            (b"TP4", b"TPE4"),
+            (b"TPA", b"TPOS"),
+            (b"TBP", b"TBPM"),
+            (b"TCR", b"TCOP"),
+            (b"TDA", b"TDAT"),
+            (b"TDY", b"TDLY"),
+            (b"TEN", b"TENC"),
+            (b"TFT", b"TFLT"),
+            (b"TIM", b"TIME"),
+            (b"TKE", b"TKEY"),
+            (b"TLA", b"TLAN"),
+            (b"TMT", b"TMED"),
+            (b"TOA", b"TOPE"),
+            (b"TOF", b"TOFN"),
+            (b"TOL", b"TOLY"),
+            (b"TOR", b"TORY"),
+            (b"TPB", b"TPUB"),
+            (b"TRC", b"TSRC"),
+            (b"TRD", b"TRDA"),
+            (b"TSI", b"TSIZ"),
+            (b"TSS", b"TSSE"),
+            (b"TXT", b"TEXT"),
+            (b"TXX", b"TXXX"),
+        ];
+        let mut body = Vec::new();
+        for (id22, _) in text_map {
+            body.extend_from_slice(&frame22(id22, b"\x00value"));
+        }
+        let frames = frames_of(&tag(2, 0, &body));
+        assert_eq!(frames.len(), text_map.len());
+        for ((_, want), (got, got_body)) in text_map.iter().zip(&frames) {
+            assert_eq!(&got, want);
+            assert_eq!(got_body, b"\x00value");
+        }
+        // URL frames (no encoding byte, except WXX) and the
+        // same-layout non-text frames.
+        let other_map: &[(&[u8; 3], &[u8; 4], &[u8])] = &[
+            (b"WAF", b"WOAF", b"http://example.invalid/"),
+            (b"WAR", b"WOAR", b"http://example.invalid/"),
+            (b"WAS", b"WOAS", b"http://example.invalid/"),
+            (b"WCM", b"WCOM", b"http://example.invalid/"),
+            (b"WCP", b"WCOP", b"http://example.invalid/"),
+            (b"WPB", b"WPUB", b"http://example.invalid/"),
+            (b"WXX", b"WXXX", b"\x00desc\0http://example.invalid/"),
+            (b"COM", b"COMM", b"\x00eng\0a comment"),
+            (b"IPL", b"IPLS", b"\x00Producer\0Name"),
+            (b"GEO", b"GEOB", b"\x00application/octet-stream\0f\0d\0data"),
+            // No encoding byte in these layouts: a first
+            // byte past 1 is data, not an encoding claim.
+            (b"UFI", b"UFID", b"owner\0\x09\x08id"),
+            (b"MCI", b"MCDI", b"\x09\x08toc"),
+            (b"CNT", b"PCNT", b"\x09\x08\x07\x06"),
+            (b"POP", b"POPM", b"a@b.invalid\0\x80\x09"),
+            (b"BUF", b"RBUF", b"\x09\x08\x07\x01"),
+            (b"ETC", b"ETCO", b"\x02\x09\x08"),
+            (b"MLL", b"MLLT", b"\x09\x08\x07\x06"),
+            (b"STC", b"SYTC", b"\x02\x09\x08"),
+            (b"RVA", b"RVAD", b"\x03\x10\x09\x08"),
+            (b"EQU", b"EQUA", b"\x10\x09\x08"),
+            (b"REV", b"RVRB", b"\x09\x08\x07\x06\x05"),
+            (b"CRA", b"AENC", b"owner\0\x09\x08"),
+        ];
+        let mut body = Vec::new();
+        for (id22, _, frame_body) in other_map {
+            body.extend_from_slice(&frame22(id22, frame_body));
+        }
+        let frames = frames_of(&tag(2, 0, &body));
+        assert_eq!(frames.len(), other_map.len());
+        for ((_, want, want_body), (got, got_body)) in other_map.iter().zip(&frames) {
+            assert_eq!(&got, want);
+            assert_eq!(got_body, want_body);
+        }
+        // No defined equivalent (CRM encrypted meta, LNK
+        // whose linked-frame identifier changes width, the
+        // nonstandard TCP) and unknown frames are stepped
+        // over, never guessed; later frames survive.
+        let mut body = Vec::new();
+        for id22 in [b"CRM", b"LNK", b"TCP", b"XYZ"] {
+            body.extend_from_slice(&frame22(id22, b"\x00junk"));
+        }
+        body.extend_from_slice(&frame22(b"TT2", b"\x00Real Title"));
+        assert_eq!(title_of(&tag(2, 0, &body)), "Real Title");
+        // v2.2 text encodings are only 0/1, in the newly
+        // mapped frames too.
+        let body = frame22(b"TT1", b"\x03utf8 claim");
+        assert!(frames_of(&tag(2, 0, &body)).is_empty());
+        let body = frame22(b"COM", b"\x03eng\0comment");
+        assert!(frames_of(&tag(2, 0, &body)).is_empty());
+        // Whole-tag compression (v2.2 header flag 0x40) was
+        // never defined: even a valid zlib payload is
+        // refused rather than decoded on a guessed layout.
+        let head = tag(2, 0x40, &zlib(&frame22(b"TT2", b"\x00Forged")));
+        assert_eq!(title_of(&head), "Filename Title");
+    }
+
+    #[test]
+    fn proof223b_avif_cover_dimensions() {
+        // AVIF cover art: ftyp brand plus meta>iprp>ipco>ispe
+        // dimensions under the same caps as every format.
+        let small = avif(b"avif", &[b"avif", b"mif1"], &ispe(8, 8));
+        let art = cover_from("image/avif", &small).expect("small AVIF");
+        assert_eq!(art.mime, "image/avif");
+        assert_eq!(art.bytes, small);
+        assert!(cover_from("image/avif", &avif(b"avis", &[b"avis"], &ispe(8, 8))).is_some());
+        // A HEIF image brand carrying avif as a compatible
+        // brand is an AVIF; a video brand is not, whatever
+        // its compatible list claims.
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"mif1", &[b"mif1", b"avif"], &ispe(8, 8))
+        )
+        .is_some());
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"isom", &[b"isom", b"avif"], &ispe(8, 8))
+        )
+        .is_none());
+        // Dimension bombs and zero geometry are refused.
+        for (w, h) in [
+            (100_000, 100_000),
+            (8193, 8),
+            (8, 8193),
+            (8000, 8000),
+            (0, 8),
+            (8, 0),
+        ] {
+            let bomb = avif(b"avif", &[b"avif"], &ispe(w, h));
+            assert!(cover_from("image/avif", &bomb).is_none(), "{w}x{h}");
+        }
+        // No ispe on the meta>iprp>ipco path: unparseable
+        // dimensions are refused, and a planted small ispe
+        // in a free box neither counts nor hides the real
+        // (huge) one.
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], b"")).is_none());
+        let mut planted = bx(b"ftyp", b"avif\0\0\0\0avif");
+        planted.extend_from_slice(&bx(b"free", &ispe(8, 8)));
+        assert!(cover_from("image/avif", &planted).is_none());
+        let mut planted = bx(b"ftyp", b"avif\0\0\0\0avif");
+        planted.extend_from_slice(&bx(b"free", &ispe(8, 8)));
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe(100_000, 100_000)));
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iprp);
+        planted.extend_from_slice(&bx(b"meta", &meta_payload));
+        assert!(cover_from("image/avif", &planted).is_none());
+        // Multiple ispe properties (thumbnail + main): the
+        // largest geometry is what the cap must bound.
+        let mut children = ispe(8, 8);
+        children.extend_from_slice(&ispe(100_000, 100_000));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        let mut children = ispe(8, 8);
+        children.extend_from_slice(&ispe(16, 16));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_some());
+        // Malformed ispe: too short to hold both dimensions,
+        // nonzero version, truncated by its parent.
+        let mut short = vec![0, 0, 0, 0];
+        short.extend_from_slice(&8u32.to_be_bytes());
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"avif", &[b"avif"], &bx(b"ispe", &short))
+        )
+        .is_none());
+        let mut versioned = vec![1, 0, 0, 0];
+        versioned.extend_from_slice(&8u32.to_be_bytes());
+        versioned.extend_from_slice(&8u32.to_be_bytes());
+        assert!(cover_from(
+            "image/avif",
+            &avif(b"avif", &[b"avif"], &bx(b"ispe", &versioned))
+        )
+        .is_none());
+        let mut truncated = ispe(8, 8);
+        truncated.truncate(14);
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &truncated)).is_none());
+        // A meta box without its full-box header shifts the
+        // children: not the layout, refused.
+        let mut no_full = bx(b"ftyp", b"avif\0\0\0\0avif");
+        no_full.extend_from_slice(&bx(b"meta", &bx(b"iprp", &bx(b"ipco", &ispe(8, 8)))));
+        assert!(cover_from("image/avif", &no_full).is_none());
+        // Largesize (64-bit) meta box is a defined layout.
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe(8, 8)));
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iprp);
+        let mut large = bx(b"ftyp", b"avif\0\0\0\0avif");
+        large.extend_from_slice(&1u32.to_be_bytes());
+        large.extend_from_slice(b"meta");
+        large.extend_from_slice(&((meta_payload.len() + 16) as u64).to_be_bytes());
+        large.extend_from_slice(&meta_payload);
+        assert!(cover_from("image/avif", &large).is_some());
+        // ftyp that is not the first box, or whose size does
+        // not hold whole brands, is not an AVIF claim.
+        let mut late = bx(b"free", b"junk");
+        late.extend_from_slice(&small);
+        assert!(cover_from("image/avif", &late).is_none());
+        let mut odd_brands = bx(b"ftyp", b"avif\0\0\0\0avi");
+        let iprp = bx(b"iprp", &bx(b"ipco", &ispe(8, 8)));
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iprp);
+        odd_brands.extend_from_slice(&bx(b"meta", &meta_payload));
+        assert!(cover_from("image/avif", &odd_brands).is_none());
+        // Through APIC: AVIF alone is the cover; a decodable
+        // JPEG is preferred over AVIF (the render crate has
+        // no AV1 decoder yet), whichever order they appear.
+        let head = tag(
+            3,
+            0,
+            &frame(3, b"APIC", 0, &apic_mime(b"image/avif", 3, &small)),
+        );
+        assert_eq!(
+            extract_cover_art(&head).expect("AVIF APIC").mime,
+            "image/avif"
+        );
+        let image = jpeg(8, 8);
+        let mut body = frame(3, b"APIC", 0, &apic_mime(b"image/avif", 3, &small));
+        body.extend_from_slice(&frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image)));
+        assert_eq!(
+            extract_cover_art(&tag(3, 0, &body))
+                .expect("JPEG preferred")
+                .bytes,
+            image
+        );
+        let mut body = frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image));
+        body.extend_from_slice(&frame(3, b"APIC", 0, &apic_mime(b"image/avif", 3, &small)));
+        assert_eq!(
+            extract_cover_art(&tag(3, 0, &body))
+                .expect("JPEG kept")
+                .bytes,
+            image
+        );
+    }
+    // ---- proof223c seeded helpers ----
+    fn tiff(le: bool, pages: &[Vec<(u16, u16, u32, u32)>]) -> Vec<u8> {
+        // Classic TIFF: header, then IFDs laid out back to
+        // back, chained in order. Entry = (tag, type, count,
+        // value); SHORT values are stored left-justified in
+        // the 4-byte value field, as the format requires.
+        let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut out = Vec::new();
+        out.extend_from_slice(if le { b"II" } else { b"MM" });
+        out.extend_from_slice(&u16b(42));
+        out.extend_from_slice(&u32b(8));
+        let mut offset = 8usize;
+        for (i, page) in pages.iter().enumerate() {
+            let ifd_len = 2 + page.len() * 12 + 4;
+            out.extend_from_slice(&u16b(page.len() as u16));
+            for &(tag, ty, count, value) in page {
+                out.extend_from_slice(&u16b(tag));
+                out.extend_from_slice(&u16b(ty));
+                out.extend_from_slice(&u32b(count));
+                let field = if ty == 3 && !le { value << 16 } else { value };
+                out.extend_from_slice(&u32b(field));
+            }
+            let next = if i + 1 < pages.len() {
+                (offset + ifd_len) as u32
+            } else {
+                0
+            };
+            out.extend_from_slice(&u32b(next));
+            offset += ifd_len;
+        }
+        out
+    }
+    fn jxl_bits(fields: &[(u32, u32)]) -> Vec<u8> {
+        // LSB-first bit packing, as the JXL codestream uses.
+        let mut out = vec![0xFF, 0x0A];
+        let (mut acc, mut nbits) = (0u64, 0u32);
+        for &(value, bits) in fields {
+            acc |= (value as u64) << nbits;
+            nbits += bits;
+            while nbits >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                nbits -= 8;
+            }
+        }
+        if nbits > 0 {
+            out.push(acc as u8);
+        }
+        out
+    }
+    fn jxl_small(height_div8_minus1: u32, ratio: u32) -> Vec<u8> {
+        jxl_bits(&[(1, 1), (height_div8_minus1, 5), (ratio, 3)])
+    }
+    fn jxl_explicit(height: u32, width: u32) -> Vec<u8> {
+        let sel = |v: u32| {
+            if v - 1 < 512 {
+                (0, 9)
+            } else if v - 1 < 8192 {
+                (1, 13)
+            } else if v - 1 < 262144 {
+                (2, 18)
+            } else {
+                (3, 30)
+            }
+        };
+        let (hs, hb) = sel(height);
+        let (ws, wb) = sel(width);
+        jxl_bits(&[
+            (0, 1),
+            (hs, 2),
+            (height - 1, hb),
+            (0, 3),
+            (ws, 2),
+            (width - 1, wb),
+        ])
+    }
+
+    #[test]
+    fn proof223c_heic_heif_cover_dimensions() {
+        // HEIC brands, and a generic HEIF brand carrying a
+        // HEIC compatible brand, are image/heic; a bare
+        // generic HEIF brand is image/heif. Dimensions come
+        // from the same meta>iprp>ipco>ispe path as AVIF.
+        for (major, compat) in [
+            (b"heic" as &[u8; 4], &[b"heic" as &[u8; 4], b"mif1"][..]),
+            (b"heix", &[b"heix", b"mif1"][..]),
+            (b"heim", &[b"heim"][..]),
+            (b"mif1", &[b"mif1", b"heic"][..]),
+        ] {
+            let art = cover_from("image/heic", &avif(major, compat, &ispe(64, 48)))
+                .unwrap_or_else(|| panic!("{major:?} HEIC refused"));
+            assert_eq!(art.mime, "image/heic", "{major:?}");
+        }
+        for major in [b"mif1" as &[u8; 4], b"mif2", b"msf1"] {
+            let art = cover_from("image/heif", &avif(major, &[major], &ispe(64, 48)))
+                .unwrap_or_else(|| panic!("{major:?} HEIF refused"));
+            assert_eq!(art.mime, "image/heif", "{major:?}");
+        }
+        // The major brand decides: a HEIC claiming AVIF
+        // compatibility is still HEIC, and the sniffed type
+        // wins over a lying claimed mime.
+        let heic = avif(b"heic", &[b"heic", b"avif"], &ispe(8, 8));
+        assert_eq!(
+            cover_from("image/jpeg", &heic).expect("HEIC").mime,
+            "image/heic"
+        );
+        // Dimension bombs and a missing/planted ispe fail
+        // closed, exactly as for AVIF.
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], &ispe(8193, 8))).is_none());
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], &ispe(6000, 6000))).is_none());
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], b"")).is_none());
+        let mut planted = bx(b"ftyp", b"heic\0\0\0\0heic");
+        planted.extend_from_slice(&bx(b"free", &ispe(8, 8)));
+        assert!(cover_from("image/heic", &planted).is_none());
+        // A video brand claiming HEIC compatibility is not
+        // a HEIC image.
+        assert!(cover_from(
+            "image/heic",
+            &avif(b"isom", &[b"isom", b"heic"], &ispe(8, 8))
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn proof223c_jxl_cover_dimensions() {
+        // Bare codestream, small size header: height
+        // (7+1)*8 = 64, ratio 4 (3:2) -> width 96.
+        let small = jxl_small(7, 4);
+        let art = cover_from("image/jxl", &small).expect("small JXL");
+        assert_eq!(art.mime, "image/jxl");
+        // Ratio width rounds up: 64 * 12/10 = 76.8 -> 77,
+        // still inside the caps; a ratio that pushes the
+        // width past the dimension cap is refused.
+        assert!(cover_from("image/jxl", &jxl_small(7, 2)).is_some());
+        // Explicit dimensions, both selector widths.
+        assert!(cover_from("image/jxl", &jxl_explicit(1000, 500)).is_some());
+        assert!(cover_from("image/jxl", &jxl_explicit(8192, 4096)).is_some());
+        // Dimension bombs: explicit, and via ratio on a
+        // tall explicit height (ratio 7 = 2:1).
+        assert!(cover_from("image/jxl", &jxl_explicit(100000, 100000)).is_none());
+        assert!(cover_from("image/jxl", &jxl_explicit(8193, 8)).is_none());
+        assert!(cover_from("image/jxl", &jxl_explicit(6000, 6000)).is_none());
+        let tall = jxl_bits(&[(0, 1), (1, 2), (4999, 13), (7, 3)]);
+        assert!(cover_from("image/jxl", &tall).is_none(), "5000x10000");
+        // Container form: signature box, then jxlc carrying
+        // the codestream; an ftyp box may intervene.
+        let sig = bx(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]);
+        let mut container = sig.clone();
+        container.extend_from_slice(&bx(b"jxlc", &small));
+        assert_eq!(
+            cover_from("image/jxl", &container)
+                .expect("JXL container")
+                .mime,
+            "image/jxl"
+        );
+        let mut container = sig.clone();
+        container.extend_from_slice(&bx(b"ftyp", b"jxl \0\0\0\0jxl "));
+        container.extend_from_slice(&bx(b"jxlc", &small));
+        assert!(cover_from("image/jxl", &container).is_some());
+        // Partial codestream boxes: only index 0 carries
+        // the size header.
+        let mut jxlp = 0u32.to_be_bytes().to_vec();
+        jxlp.extend_from_slice(&small);
+        let mut container = sig.clone();
+        container.extend_from_slice(&bx(b"jxlp", &jxlp));
+        assert!(cover_from("image/jxl", &container).is_some());
+        let mut jxlp = 1u32.to_be_bytes().to_vec();
+        jxlp.extend_from_slice(&small);
+        let mut container = sig;
+        container.extend_from_slice(&bx(b"jxlp", &jxlp));
+        assert!(cover_from("image/jxl", &container).is_none());
+    }
+
+    #[test]
+    fn proof223c_tiff_cover_dimensions() {
+        // Classic TIFF, both byte orders, LONG and SHORT
+        // dimension tags.
+        let le = tiff(true, &[vec![(256, 4, 1, 640), (257, 4, 1, 480)]]);
+        let art = cover_from("image/tiff", &le).expect("LE TIFF");
+        assert_eq!(art.mime, "image/tiff");
+        let be = tiff(false, &[vec![(256, 3, 1, 640), (257, 3, 1, 480)]]);
+        assert!(cover_from("image/tiff", &be).is_some(), "BE SHORT TIFF");
+        let le_short = tiff(true, &[vec![(256, 3, 1, 32), (257, 3, 1, 32)]]);
+        assert!(cover_from("image/tiff", &le_short).is_some());
+        // Multi-page: thumbnail IFD first, main IFD second;
+        // every page is bounded, the largest is the cover.
+        let multi = tiff(
+            true,
+            &[
+                vec![(254, 4, 1, 1), (256, 4, 1, 160), (257, 4, 1, 120)],
+                vec![(256, 4, 1, 800), (257, 4, 1, 600)],
+            ],
+        );
+        assert!(cover_from("image/tiff", &multi).is_some());
+        // A bomb on any page refuses the whole cover.
+        let bomb_page = tiff(
+            true,
+            &[
+                vec![(256, 4, 1, 160), (257, 4, 1, 120)],
+                vec![(256, 4, 1, 100000), (257, 4, 1, 100000)],
+            ],
+        );
+        assert!(cover_from("image/tiff", &bomb_page).is_none());
+        assert!(cover_from(
+            "image/tiff",
+            &tiff(true, &[vec![(256, 4, 1, 8193), (257, 4, 1, 8)]])
+        )
+        .is_none());
+        assert!(cover_from(
+            "image/tiff",
+            &tiff(true, &[vec![(256, 4, 1, 0), (257, 4, 1, 8)]])
+        )
+        .is_none());
+        // BigTIFF (magic 43, 8-byte offsets, LONG8 tags).
+        let mut big = Vec::new();
+        big.extend_from_slice(b"II");
+        big.extend_from_slice(&43u16.to_le_bytes());
+        big.extend_from_slice(&8u16.to_le_bytes()); // offset size
+        big.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        big.extend_from_slice(&16u64.to_le_bytes()); // IFD0 at 16
+        big.extend_from_slice(&2u64.to_le_bytes()); // entry count
+        for (tag, value) in [(256u16, 320u64), (257, 240)] {
+            big.extend_from_slice(&tag.to_le_bytes());
+            big.extend_from_slice(&16u16.to_le_bytes()); // LONG8
+            big.extend_from_slice(&1u64.to_le_bytes());
+            big.extend_from_slice(&value.to_le_bytes());
+        }
+        big.extend_from_slice(&0u64.to_le_bytes()); // no next IFD
+        assert_eq!(
+            cover_from("image/tiff", &big).expect("BigTIFF").mime,
+            "image/tiff"
+        );
+    }
+
+    #[test]
+    fn proof223c_ispe_skinny_and_zero_not_hidden() {
+        // The largest-area ispe must not hide a skinny
+        // over-cap ispe (8193x1 has less area than 100x100
+        // but breaks the dimension cap) or a zero-dimension
+        // ispe: every ispe is bounded, not just the largest.
+        let mut children = ispe(100, 100);
+        children.extend_from_slice(&ispe(8193, 1));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        let mut children = ispe(8193, 1);
+        children.extend_from_slice(&ispe(100, 100));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        let mut children = ispe(8, 8);
+        children.extend_from_slice(&ispe(0, 8));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_none());
+        // Same for HEIC, and a valid thumbnail+main pair
+        // still passes.
+        let mut children = ispe(100, 100);
+        children.extend_from_slice(&ispe(1, 8193));
+        assert!(cover_from("image/heic", &avif(b"heic", &[b"heic"], &children)).is_none());
+        let mut children = ispe(160, 120);
+        children.extend_from_slice(&ispe(800, 600));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &children)).is_some());
+    }
+
+    #[test]
+    fn proof223c_cover_hostile_formats_refused() {
+        // Honest pins: hostile/truncated variants of the new
+        // formats (and their neighbours) stay refused.
+        // TIFF: IFD cycle, duplicate conflicting width,
+        // count != 1, float-typed width, missing height,
+        // out-of-bounds / odd IFD offset, truncated table.
+        let mut cycle = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        let n = cycle.len();
+        cycle[n - 4..].copy_from_slice(&8u32.to_le_bytes());
+        assert!(cover_from("image/tiff", &cycle).is_none(), "IFD cycle");
+        assert!(
+            cover_from(
+                "image/tiff",
+                &tiff(
+                    true,
+                    &[vec![(256, 4, 1, 8), (256, 4, 1, 99999), (257, 4, 1, 8)]]
+                )
+            )
+            .is_none(),
+            "duplicate width"
+        );
+        assert!(
+            cover_from(
+                "image/tiff",
+                &tiff(true, &[vec![(256, 4, 2, 8), (257, 4, 1, 8)]])
+            )
+            .is_none(),
+            "width count 2"
+        );
+        assert!(
+            cover_from(
+                "image/tiff",
+                &tiff(true, &[vec![(256, 11, 1, 8), (257, 4, 1, 8)]])
+            )
+            .is_none(),
+            "float width"
+        );
+        assert!(cover_from("image/tiff", &tiff(true, &[vec![(256, 4, 1, 8)]])).is_none());
+        let mut oob = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        oob[4..8].copy_from_slice(&99999u32.to_le_bytes());
+        assert!(cover_from("image/tiff", &oob).is_none(), "IFD OOB");
+        let mut odd = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        odd[4..8].copy_from_slice(&9u32.to_le_bytes());
+        assert!(cover_from("image/tiff", &odd).is_none(), "odd IFD offset");
+        let full = tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]]);
+        for cut in 0..full.len() {
+            assert!(
+                cover_from("image/tiff", &full[..cut]).is_none(),
+                "TIFF truncated at {cut}"
+            );
+        }
+        // BigTIFF with a non-8 offset size is not BigTIFF.
+        let mut bad_big = b"II".to_vec();
+        bad_big.extend_from_slice(&43u16.to_le_bytes());
+        bad_big.extend_from_slice(&4u16.to_le_bytes());
+        bad_big.extend_from_slice(&0u16.to_le_bytes());
+        bad_big.extend_from_slice(&16u64.to_le_bytes());
+        assert!(cover_from("image/tiff", &bad_big).is_none());
+        // JXL: signature alone, planted codestream in a
+        // free box, container without jxlc, wrong signature
+        // box payload.
+        assert!(cover_from("image/jxl", &[0xFF, 0x0A]).is_none());
+        let sig = bx(b"JXL ", &[0x0D, 0x0A, 0x87, 0x0A]);
+        let mut planted = sig.clone();
+        planted.extend_from_slice(&bx(b"free", &jxl_small(7, 4)));
+        assert!(cover_from("image/jxl", &planted).is_none(), "planted JXL");
+        assert!(cover_from("image/jxl", &sig).is_none(), "no jxlc");
+        let mut wrong_sig = bx(b"JXL ", &[0, 0, 0, 0]);
+        wrong_sig.extend_from_slice(&bx(b"jxlc", &jxl_small(7, 4)));
+        assert!(cover_from("image/jxl", &wrong_sig).is_none());
+        // HEIC/HEIF neighbours that are not still images.
+        assert!(cover_from(
+            "image/heic",
+            &avif(b"mp42", &[b"mp42", b"heic"], &ispe(8, 8))
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn proof223c_undecodable_never_shadows_decodable() {
+        // HEIC/JXL/TIFF are accepted with bounded dimensions
+        // but render has no decoder for them yet (same as
+        // AVIF): alone each is the cover, but none shadows a
+        // decodable JPEG, whichever order APIC frames come.
+        let image = jpeg(8, 8);
+        for (mime, bytes) in [
+            ("image/heic", avif(b"heic", &[b"heic"], &ispe(64, 48))),
+            ("image/jxl", jxl_small(7, 4)),
+            (
+                "image/tiff",
+                tiff(true, &[vec![(256, 4, 1, 64), (257, 4, 1, 48)]]),
+            ),
+        ] {
+            let head = tag(
+                3,
+                0,
+                &frame(3, b"APIC", 0, &apic_mime(mime.as_bytes(), 3, &bytes)),
+            );
+            assert_eq!(
+                extract_cover_art(&head)
+                    .unwrap_or_else(|| panic!("{mime} alone refused"))
+                    .mime,
+                mime
+            );
+            let mut body = frame(3, b"APIC", 0, &apic_mime(mime.as_bytes(), 3, &bytes));
+            body.extend_from_slice(&frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image)));
+            assert_eq!(
+                extract_cover_art(&tag(3, 0, &body))
+                    .expect("JPEG preferred")
+                    .bytes,
+                image,
+                "{mime} front must not shadow JPEG"
+            );
+            let mut body = frame(3, b"APIC", 0, &apic_mime(b"image/jpeg", 0, &image));
+            body.extend_from_slice(&frame(
+                3,
+                b"APIC",
+                0,
+                &apic_mime(mime.as_bytes(), 3, &bytes),
+            ));
+            assert_eq!(
+                extract_cover_art(&tag(3, 0, &body))
+                    .expect("JPEG kept")
+                    .bytes,
+                image,
+                "{mime} must not replace JPEG"
+            );
+        }
+        // Bare format names (ID3 sometimes stores them) work
+        // for the new formats too.
+        assert!(cover_from("heic", &avif(b"heic", &[b"heic"], &ispe(8, 8))).is_some());
+        assert!(cover_from("jxl", &jxl_small(7, 4)).is_some());
+        assert!(cover_from("tif", &tiff(true, &[vec![(256, 4, 1, 8), (257, 4, 1, 8)]])).is_some());
+    }
+
+    // ---- proof223d seeded helpers ----
+    fn clap(wn: u32, wd: u32, hn: u32, hd: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for v in [wn, wd, hn, hd] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        // horizOffN/D, vertOffN/D: centred, denominators 1.
+        for v in [0u32, 1, 0, 1] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        bx(b"clap", &payload)
+    }
+    fn heic_props(props: &[u8]) -> Vec<u8> {
+        avif(b"heic", &[b"heic", b"mif1"], props)
+    }
+    fn grid_payload(flags: u8, rows: u8, cols: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0u8, flags, rows - 1, cols - 1];
+        if flags & 1 != 0 {
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+        } else {
+            out.extend_from_slice(&(w as u16).to_be_bytes());
+            out.extend_from_slice(&(h as u16).to_be_bytes());
+        }
+        out
+    }
+    /// HEIC whose primary item is a derived (`grid`/`iovl`)
+    /// item: iinf/infe v2 names it, iloc v0 points at its
+    /// payload in `mdat`, ipco carries only a small tile
+    /// `ispe`. `iloc_mode`: 0 = correct extent, 1 = no iloc,
+    /// 2 = extent past EOF, 3 = extent length truncated.
+    fn heic_derived(item_type: &[u8; 4], payload: &[u8], iloc_mode: u8) -> Vec<u8> {
+        let build = |extent_offset: u32, extent_len: u32| -> Vec<u8> {
+            let mut infe_body = vec![2u8, 0, 0, 0]; // version 2
+            infe_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID
+            infe_body.extend_from_slice(&0u16.to_be_bytes()); // protection
+            infe_body.extend_from_slice(item_type);
+            infe_body.push(0); // item_name
+            let mut iinf_body = vec![0u8, 0, 0, 0]; // full box
+            iinf_body.extend_from_slice(&1u16.to_be_bytes()); // entry_count
+            iinf_body.extend_from_slice(&bx(b"infe", &infe_body));
+            let mut meta_children = bx(b"iinf", &iinf_body);
+            if iloc_mode != 1 {
+                let mut iloc_body = vec![0u8, 0, 0, 0]; // version 0
+                iloc_body.push(0x44); // offset_size=4, length_size=4
+                iloc_body.push(0x00); // base_offset_size=0
+                iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_count
+                iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_ID
+                iloc_body.extend_from_slice(&0u16.to_be_bytes()); // data_ref
+                iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent_count
+                iloc_body.extend_from_slice(&extent_offset.to_be_bytes());
+                iloc_body.extend_from_slice(&extent_len.to_be_bytes());
+                meta_children.extend_from_slice(&bx(b"iloc", &iloc_body));
+            }
+            let iprp = bx(b"iprp", &bx(b"ipco", &ispe(512, 512)));
+            meta_children.extend_from_slice(&iprp);
+            let mut meta_payload = vec![0u8, 0, 0, 0];
+            meta_payload.extend_from_slice(&meta_children);
+            let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+            out.extend_from_slice(&bx(b"meta", &meta_payload));
+            out
+        };
+        let prefix_len = build(0, 0).len();
+        let extent_offset = (prefix_len + 8) as u32; // mdat header
+        let (off, len) = match iloc_mode {
+            2 => (extent_offset + 99999, payload.len() as u32),
+            3 => (extent_offset, 2),
+            _ => (extent_offset, payload.len() as u32),
+        };
+        let mut out = build(off, len);
+        out.extend_from_slice(&bx(b"mdat", payload));
+        out
+    }
+    /// Classic LE TIFF: IFD0 with optional dims plus a
+    /// SubIFD (330) entry pointing at `subs` (inline for
+    /// one, offset array for several).
+    fn tiff_subifds(main: Option<(u32, u32)>, subs: &[Vec<(u16, u16, u32, u32)>]) -> Vec<u8> {
+        let main_entries = if main.is_some() { 3 } else { 1 };
+        let ifd0_len = 2 + main_entries * 12 + 4;
+        let mut sub_offsets = Vec::new();
+        let mut at = 8 + ifd0_len;
+        for sub in subs {
+            sub_offsets.push(at as u32);
+            at += 2 + sub.len() * 12 + 4;
+        }
+        let array_at = at as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(main_entries as u16).to_le_bytes());
+        if let Some((w, h)) = main {
+            for (tag, value) in [(256u16, w), (257, h)] {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&4u16.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&330u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        out.extend_from_slice(&(subs.len() as u32).to_le_bytes());
+        let field = if subs.len() == 1 {
+            sub_offsets[0]
+        } else {
+            array_at
+        };
+        out.extend_from_slice(&field.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+        for sub in subs {
+            out.extend_from_slice(&(sub.len() as u16).to_le_bytes());
+            for &(tag, ty, count, value) in sub {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        if subs.len() > 1 {
+            for off in &sub_offsets {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn proof223d_heif_transform_properties_bounded() {
+        // Valid transforms on a bounded ispe still pass:
+        // irot 90 degrees (angle 1), imir either axis, and a
+        // clap crop inside the ispe (fractions included).
+        for extra in [
+            bx(b"irot", &[1]),
+            bx(b"irot", &[3]),
+            bx(b"imir", &[0]),
+            bx(b"imir", &[1]),
+            clap(400, 1, 300, 1),
+            clap(1281, 2, 961, 2), // ceil 641x481 > ispe? no: see below
+        ] {
+            let mut props = ispe(640, 480);
+            // The fractional clap above is 641x481 after
+            // ceil, one pixel past the ispe: it must refuse,
+            // so only the first five are accept cases.
+            let expect_some = extra != clap(1281, 2, 961, 2);
+            props.extend_from_slice(&extra);
+            assert_eq!(
+                cover_from("image/heic", &heic_props(&props)).is_some(),
+                expect_some,
+                "{extra:?}"
+            );
+        }
+        // A clap claiming a canvas far past every ispe is a
+        // dimension bomb the ispe alone does not bound: a
+        // decoder applying the crop allocates the clap size.
+        let mut props = ispe(100, 100);
+        props.extend_from_slice(&clap(8000, 1, 100, 1));
+        assert!(
+            cover_from("image/heic", &heic_props(&props)).is_none(),
+            "clap bomb"
+        );
+        let mut props = ispe(100, 100);
+        props.extend_from_slice(&clap(6000, 1, 6000, 1));
+        assert!(
+            cover_from("image/heic", &heic_props(&props)).is_none(),
+            "clap area"
+        );
+        // Zero denominators / zero crop / truncated clap:
+        // not a geometry any decoder reads the same way.
+        for bad in [
+            clap(100, 0, 100, 1),
+            clap(0, 1, 100, 1),
+            bx(b"clap", &[0; 16]),
+        ] {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&bad);
+            assert!(
+                cover_from("image/heic", &heic_props(&props)).is_none(),
+                "{bad:?}"
+            );
+        }
+        // irot/imir are exactly one byte with reserved bits
+        // zero; anything else is not the transform it claims.
+        for bad in [
+            bx(b"irot", &[0x40]), // reserved bits set
+            bx(b"irot", &[1, 0]), // two bytes
+            bx(b"irot", &[]),     // empty
+            bx(b"imir", &[0x02]), // reserved bits set
+            bx(b"imir", &[0, 1]), // two bytes
+        ] {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(&bad);
+            assert!(
+                cover_from("image/heic", &heic_props(&props)).is_none(),
+                "{bad:?}"
+            );
+        }
+        // Same rules on AVIF (shared ipco walk).
+        let mut props = ispe(100, 100);
+        props.extend_from_slice(&clap(8000, 1, 100, 1));
+        assert!(cover_from("image/avif", &avif(b"avif", &[b"avif"], &props)).is_none());
+    }
+
+    #[test]
+    fn proof223d_heif_grid_overlay_output_bounded() {
+        // A grid whose output canvas fits the caps passes
+        // even though the only ispe is a 512 tile.
+        let ok = heic_derived(b"grid", &grid_payload(1, 2, 2, 1024, 768), 0);
+        assert!(cover_from("image/heic", &ok).is_some(), "valid grid");
+        let ok16 = heic_derived(b"grid", &grid_payload(0, 1, 1, 512, 512), 0);
+        assert!(cover_from("image/heic", &ok16).is_some(), "16-bit grid");
+        // Grid output past the caps hiding behind small tile
+        // ispes: the canvas is the allocation, not the tile.
+        for (w, h) in [(20000, 20000), (6000, 6000), (8193, 8), (0, 512)] {
+            let bomb = heic_derived(b"grid", &grid_payload(1, 4, 4, w, h), 0);
+            assert!(
+                cover_from("image/heic", &bomb).is_none(),
+                "grid {w}x{h} behind tile ispe"
+            );
+        }
+        // A grid item whose payload cannot be located/read
+        // exactly (no iloc, extent past EOF, truncated
+        // extent, bad version) fails closed: its output
+        // geometry is unverifiable, not small.
+        for mode in [1u8, 2, 3] {
+            let bad = heic_derived(b"grid", &grid_payload(1, 2, 2, 1024, 768), mode);
+            assert!(cover_from("image/heic", &bad).is_none(), "iloc mode {mode}");
+        }
+        let mut bad_version = grid_payload(1, 2, 2, 1024, 768);
+        bad_version[0] = 1;
+        assert!(cover_from("image/heic", &heic_derived(b"grid", &bad_version, 0)).is_none());
+        // Overlay (iovl) derived items state an output canvas
+        // the same way, after the fill values.
+        let mut iovl = vec![0u8, 1]; // version, 32-bit dims
+        iovl.extend_from_slice(&[0; 8]); // fill RGBA u16s
+        iovl.extend_from_slice(&20000u32.to_be_bytes());
+        iovl.extend_from_slice(&20000u32.to_be_bytes());
+        assert!(
+            cover_from("image/heic", &heic_derived(b"iovl", &iovl, 0)).is_none(),
+            "iovl bomb behind tile ispe"
+        );
+        let mut iovl_ok = vec![0u8, 1];
+        iovl_ok.extend_from_slice(&[0; 8]);
+        iovl_ok.extend_from_slice(&800u32.to_be_bytes());
+        iovl_ok.extend_from_slice(&600u32.to_be_bytes());
+        assert!(cover_from("image/heic", &heic_derived(b"iovl", &iovl_ok, 0)).is_some());
+    }
+
+    #[test]
+    fn proof223d_tiff_subifd_dimensions_bounded() {
+        let dims = |w: u32, h: u32| vec![(256u16, 4u16, 1u32, w), (257, 4, 1, h)];
+        // Valid SubIFD thumbnail under a bounded main page.
+        let ok = tiff_subifds(Some((800, 600)), &[dims(160, 120)]);
+        assert!(cover_from("image/tiff", &ok).is_some(), "valid SubIFD");
+        // Main image only in a SubIFD (IFD0 is a container):
+        // the cover is the SubIFD geometry, not missing.
+        let only = tiff_subifds(None, &[dims(640, 480)]);
+        assert_eq!(
+            cover_from("image/tiff", &only)
+                .expect("SubIFD-only cover")
+                .mime,
+            "image/tiff"
+        );
+        // A bomb page in a SubIFD behind a small main page
+        // refuses the whole cover, single and array forms.
+        let bomb = tiff_subifds(Some((160, 120)), &[dims(100000, 100000)]);
+        assert!(cover_from("image/tiff", &bomb).is_none(), "SubIFD bomb");
+        let bomb_array = tiff_subifds(Some((160, 120)), &[dims(80, 60), dims(8193, 8)]);
+        assert!(
+            cover_from("image/tiff", &bomb_array).is_none(),
+            "SubIFD array bomb"
+        );
+        let ok_array = tiff_subifds(Some((160, 120)), &[dims(80, 60), dims(64, 48)]);
+        assert!(
+            cover_from("image/tiff", &ok_array).is_some(),
+            "SubIFD array ok"
+        );
+        // SubIFD cycle back to IFD0, and a SubIFD pointing at
+        // itself, fail closed instead of looping/ignoring.
+        let mut cycle = tiff_subifds(Some((160, 120)), &[dims(80, 60)]);
+        // IFD0: header 8 + count 2 + 2 dim entries; the 330
+        // value field is at 8+2+24+8 = 42.
+        cycle[42..46].copy_from_slice(&8u32.to_le_bytes());
+        assert!(
+            cover_from("image/tiff", &cycle).is_none(),
+            "SubIFD cycle to IFD0"
+        );
+        // Hostile 330 forms: SHORT type, count 0, duplicate
+        // tag, array offset past EOF.
+        let page2_at = 8 + (2 + 3 * 12 + 4);
+        let short_typed = tiff(
+            true,
+            &[
+                vec![
+                    (256, 4, 1, 160),
+                    (257, 4, 1, 120),
+                    (330, 3, 1, page2_at as u32),
+                ],
+                dims(80, 60),
+            ],
+        );
+        assert!(
+            cover_from("image/tiff", &short_typed).is_none(),
+            "SHORT SubIFD"
+        );
+        let zero_count = tiff(
+            true,
+            &[vec![(256, 4, 1, 160), (257, 4, 1, 120), (330, 4, 0, 0)]],
+        );
+        assert!(
+            cover_from("image/tiff", &zero_count).is_none(),
+            "SubIFD count 0"
+        );
+        let dup = tiff(
+            true,
+            &[
+                vec![
+                    (256, 4, 1, 160),
+                    (257, 4, 1, 120),
+                    (330, 4, 1, page2_at as u32 + 12),
+                    (330, 4, 1, page2_at as u32 + 12),
+                ],
+                dims(80, 60),
+            ],
+        );
+        assert!(cover_from("image/tiff", &dup).is_none(), "duplicate SubIFD");
+        let array_oob = tiff(
+            true,
+            &[vec![(256, 4, 1, 160), (257, 4, 1, 120), (330, 4, 2, 99999)]],
+        );
+        assert!(
+            cover_from("image/tiff", &array_oob).is_none(),
+            "SubIFD array OOB"
+        );
+        // A SubIFD with only one dimension is a partial page.
+        let partial = tiff_subifds(Some((160, 120)), &[vec![(256, 4, 1, 80)]]);
+        assert!(
+            cover_from("image/tiff", &partial).is_none(),
+            "partial SubIFD"
+        );
+    }
+
+    // ---- proof223e seeded helpers ----
+    fn e_clap(
+        wn: u32,
+        wd: u32,
+        hn: u32,
+        hd: u32,
+        hon: i32,
+        hod: u32,
+        von: i32,
+        vod: u32,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for v in [wn, wd, hn, hd] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        payload.extend_from_slice(&hon.to_be_bytes());
+        payload.extend_from_slice(&hod.to_be_bytes());
+        payload.extend_from_slice(&von.to_be_bytes());
+        payload.extend_from_slice(&vod.to_be_bytes());
+        bx(b"clap", &payload)
+    }
+    fn e_infe(id: u16, item_type: &[u8; 4]) -> Vec<u8> {
+        let mut body = vec![2u8, 0, 0, 0];
+        body.extend_from_slice(&id.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(item_type);
+        body.push(0);
+        bx(b"infe", &body)
+    }
+    fn e_iinf(items: &[(u16, &[u8; 4])]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, 0];
+        body.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        for (id, ty) in items {
+            body.extend_from_slice(&e_infe(*id, ty));
+        }
+        bx(b"iinf", &body)
+    }
+    /// ipma: version 0 = u16 item_IDs, 1 = u32; flags bit 0
+    /// = 15-bit property_index, else 7-bit. Associations are
+    /// (essential, 1-based property_index).
+    fn e_ipma(version: u8, flags: u8, entries: &[(u32, &[(bool, u16)])]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, flags];
+        body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (item, assocs) in entries {
+            if version == 0 {
+                body.extend_from_slice(&(*item as u16).to_be_bytes());
+            } else {
+                body.extend_from_slice(&item.to_be_bytes());
+            }
+            body.push(assocs.len() as u8);
+            for (essential, index) in *assocs {
+                if flags & 1 != 0 {
+                    let v = ((*essential as u16) << 15) | index;
+                    body.extend_from_slice(&v.to_be_bytes());
+                } else {
+                    body.push(((*essential as u8) << 7) | (*index as u8));
+                }
+            }
+        }
+        bx(b"ipma", &body)
+    }
+    fn e_iref(version: u8, refs: &[(&[u8; 4], u32, &[u32])]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, 0];
+        for (kind, from, to) in refs {
+            let mut payload = Vec::new();
+            if version == 0 {
+                payload.extend_from_slice(&(*from as u16).to_be_bytes());
+            } else {
+                payload.extend_from_slice(&from.to_be_bytes());
+            }
+            payload.extend_from_slice(&(to.len() as u16).to_be_bytes());
+            for id in *to {
+                if version == 0 {
+                    payload.extend_from_slice(&(*id as u16).to_be_bytes());
+                } else {
+                    payload.extend_from_slice(&id.to_be_bytes());
+                }
+            }
+            body.extend_from_slice(&bx(kind, &payload));
+        }
+        bx(b"iref", &body)
+    }
+    /// HEIC from raw meta children (full-box header added).
+    fn e_heic(meta_children: &[u8]) -> Vec<u8> {
+        let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+        let mut meta_payload = vec![0u8, 0, 0, 0];
+        meta_payload.extend_from_slice(meta_children);
+        out.extend_from_slice(&bx(b"meta", &meta_payload));
+        out.extend_from_slice(&bx(b"mdat", b"hevc-data"));
+        out
+    }
+    fn e_iprp(props: &[u8], ipmas: &[u8]) -> Vec<u8> {
+        let mut iprp = bx(b"ipco", props);
+        iprp.extend_from_slice(ipmas);
+        bx(b"iprp", &iprp)
+    }
+
+    #[test]
+    fn proof223e_heif_ipma_associations_exact() {
+        let items = [(1u16, b"hvc1" as &[u8; 4])];
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&clap(400, 1, 300, 1));
+        let build = |ipma: &[u8], with_iinf: bool| {
+            let mut meta = Vec::new();
+            if with_iinf {
+                meta.extend_from_slice(&e_iinf(&items));
+            }
+            meta.extend_from_slice(&e_iprp(&props, ipma));
+            e_heic(&meta)
+        };
+        // Valid: essential ispe (index 1) + clap (index 2),
+        // in both the 7-bit and 15-bit association forms.
+        let ok = e_ipma(0, 0, &[(1, &[(true, 1), (false, 2)])]);
+        assert!(
+            cover_from("image/heic", &build(&ok, true)).is_some(),
+            "valid ipma"
+        );
+        let ok15 = e_ipma(1, 1, &[(1, &[(true, 1), (true, 2)])]);
+        assert!(
+            cover_from("image/heic", &build(&ok15, true)).is_some(),
+            "15-bit ipma"
+        );
+        // Two ipma boxes with disjoint associations merge.
+        let mut two = e_ipma(0, 0, &[(1, &[(true, 1)])]);
+        two.extend_from_slice(&e_ipma(0, 0, &[(1, &[(false, 2)])]));
+        assert!(
+            cover_from("image/heic", &build(&two, true)).is_some(),
+            "two ipma"
+        );
+        // Index 0 names no property (1-based), essential or
+        // not; an index past the ipco property count names
+        // a property that does not exist.
+        for bad in [
+            e_ipma(0, 0, &[(1, &[(false, 0)])]),
+            e_ipma(0, 0, &[(1, &[(true, 0)])]),
+            e_ipma(0, 0, &[(1, &[(true, 3)])]),
+            e_ipma(1, 1, &[(1, &[(true, 0x7FFF)])]),
+            // Duplicate association, even with the essential
+            // flag flipped between the two copies.
+            e_ipma(0, 0, &[(1, &[(true, 1), (false, 1)])]),
+            // Duplicate item entry in one ipma.
+            e_ipma(0, 0, &[(1, &[(true, 1)]), (1, &[(false, 2)])]),
+            // Association for an item iinf never declares.
+            e_ipma(0, 0, &[(99, &[(true, 1)])]),
+            // Entry with no associations at all.
+            e_ipma(0, 0, &[(1, &[])]),
+            // Bad version / reserved flag bits.
+            e_ipma(2, 0, &[(1, &[(true, 1)])]),
+            e_ipma(0, 2, &[(1, &[(true, 1)])]),
+        ] {
+            assert!(
+                cover_from("image/heic", &build(&bad, true)).is_none(),
+                "bad ipma {bad:?}"
+            );
+        }
+        // Duplicate association split across two ipma boxes.
+        let mut dup = e_ipma(0, 0, &[(1, &[(true, 1)])]);
+        dup.extend_from_slice(&e_ipma(0, 0, &[(1, &[(false, 1)])]));
+        assert!(
+            cover_from("image/heic", &build(&dup, true)).is_none(),
+            "cross-box dup"
+        );
+        // ipma with no iinf: every association target is
+        // unverifiable, not implicitly item 1.
+        assert!(
+            cover_from("image/heic", &build(&ok, false)).is_none(),
+            "ipma w/o iinf"
+        );
+        // Entry-count bomb and truncated association list.
+        let mut bomb = vec![0u8, 0, 0, 0];
+        bomb.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        assert!(cover_from("image/heic", &build(&bx(b"ipma", &bomb), true)).is_none());
+        let mut trunc = vec![0u8, 0, 0, 0];
+        trunc.extend_from_slice(&1u32.to_be_bytes());
+        trunc.extend_from_slice(&1u16.to_be_bytes());
+        trunc.push(5); // claims 5 associations, carries 1
+        trunc.push(0x81);
+        assert!(cover_from("image/heic", &build(&bx(b"ipma", &trunc), true)).is_none());
+        // Trailing bytes after the last entry are not an
+        // association a decoder may read differently.
+        let mut trail = ok.clone();
+        let n = trail.len();
+        trail[3] += 1; // box size
+        trail.push(0x81);
+        assert_eq!(trail.len(), n + 1);
+        assert!(
+            cover_from("image/heic", &build(&trail, true)).is_none(),
+            "ipma trailing"
+        );
+        // One item, two ispe properties associated: the
+        // item's geometry is ambiguous, not the larger one.
+        let mut props2 = ispe(640, 480);
+        props2.extend_from_slice(&ispe(320, 240));
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props2,
+            &e_ipma(0, 0, &[(1, &[(true, 1), (true, 2)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_none(),
+            "two ispe one item"
+        );
+    }
+
+    #[test]
+    fn proof223e_heif_iref_references_exact() {
+        // Grid item 1 (1 row x 2 cols, 1024x512 canvas)
+        // over tiles 2,3; item 4 is its thumbnail.
+        let items = [
+            (1u16, b"grid" as &[u8; 4]),
+            (2, b"hvc1"),
+            (3, b"hvc1"),
+            (4, b"hvc1"),
+        ];
+        let payload = grid_payload(1, 1, 2, 1024, 512);
+        let build = |iref: Option<&[u8]>, with_iinf: bool| -> Vec<u8> {
+            let make = |extent_offset: u32| -> Vec<u8> {
+                let mut meta = Vec::new();
+                if with_iinf {
+                    meta.extend_from_slice(&e_iinf(&items));
+                }
+                let mut iloc_body = vec![0u8, 0, 0, 0];
+                iloc_body.push(0x44);
+                iloc_body.push(0x00);
+                iloc_body.extend_from_slice(&1u16.to_be_bytes());
+                iloc_body.extend_from_slice(&1u16.to_be_bytes());
+                iloc_body.extend_from_slice(&0u16.to_be_bytes());
+                iloc_body.extend_from_slice(&1u16.to_be_bytes());
+                iloc_body.extend_from_slice(&extent_offset.to_be_bytes());
+                iloc_body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                meta.extend_from_slice(&bx(b"iloc", &iloc_body));
+                if let Some(iref) = iref {
+                    meta.extend_from_slice(iref);
+                }
+                meta.extend_from_slice(&e_iprp(&ispe(512, 512), &[]));
+                let mut out = bx(b"ftyp", b"heic\0\0\0\0heicmif1");
+                let mut meta_payload = vec![0u8, 0, 0, 0];
+                meta_payload.extend_from_slice(&meta);
+                out.extend_from_slice(&bx(b"meta", &meta_payload));
+                out
+            };
+            let offset = (make(0).len() + 8) as u32;
+            let mut out = make(offset);
+            out.extend_from_slice(&bx(b"mdat", &payload));
+            out
+        };
+        let ok = e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"thmb", 4, &[1])]);
+        assert!(
+            cover_from("image/heic", &build(Some(&ok), true)).is_some(),
+            "valid iref"
+        );
+        let ok_v1 = e_iref(1, &[(b"dimg", 1, &[2, 3])]);
+        assert!(
+            cover_from("image/heic", &build(Some(&ok_v1), true)).is_some(),
+            "iref v1"
+        );
+        for bad in [
+            e_iref(0, &[(b"dimg", 1, &[2, 99])]),   // missing tile
+            e_iref(0, &[(b"dimg", 1, &[1, 2])]),    // self reference
+            e_iref(0, &[(b"dimg", 1, &[2, 2])]),    // duplicate tile
+            e_iref(0, &[(b"dimg", 1, &[2])]),       // fewer than rows*cols
+            e_iref(0, &[(b"dimg", 1, &[2, 3, 4])]), // more than rows*cols
+            e_iref(0, &[(b"dimg", 99, &[2, 3])]),   // unknown source
+            e_iref(0, &[(b"dimg", 1, &[])]),        // empty reference
+            e_iref(0, &[(b"thmb", 4, &[1, 2])]),    // thumbnail of two masters
+            e_iref(0, &[(b"thmb", 4, &[4])]),       // thumbnail of itself
+            e_iref(0, &[(b"dimg", 1, &[2, 3]), (b"dimg", 1, &[3, 2])]), // dup dimg
+            e_iref(2, &[(b"dimg", 1, &[2, 3])]),    // bad version
+        ] {
+            assert!(
+                cover_from("image/heic", &build(Some(&bad), true)).is_none(),
+                "bad iref {bad:?}"
+            );
+        }
+        // iref with no iinf: no reference target is known.
+        assert!(
+            cover_from("image/heic", &build(Some(&ok), false)).is_none(),
+            "iref w/o iinf"
+        );
+        // Reference-count bomb: claims 65535 tiles, carries 2.
+        let mut bomb_payload = Vec::new();
+        bomb_payload.extend_from_slice(&1u16.to_be_bytes());
+        bomb_payload.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        bomb_payload.extend_from_slice(&2u16.to_be_bytes());
+        bomb_payload.extend_from_slice(&3u16.to_be_bytes());
+        let bomb = bx(
+            b"iref",
+            &[&[0u8, 0, 0, 0][..], &bx(b"dimg", &bomb_payload)].concat(),
+        );
+        assert!(
+            cover_from("image/heic", &build(Some(&bomb), true)).is_none(),
+            "count bomb"
+        );
+        // Trailing bytes inside a reference box.
+        let mut trail_payload = Vec::new();
+        trail_payload.extend_from_slice(&1u16.to_be_bytes());
+        trail_payload.extend_from_slice(&2u16.to_be_bytes());
+        trail_payload.extend_from_slice(&2u16.to_be_bytes());
+        trail_payload.extend_from_slice(&3u16.to_be_bytes());
+        trail_payload.push(0);
+        let trail = bx(
+            b"iref",
+            &[&[0u8, 0, 0, 0][..], &bx(b"dimg", &trail_payload)].concat(),
+        );
+        assert!(
+            cover_from("image/heic", &build(Some(&trail), true)).is_none(),
+            "iref trailing"
+        );
+    }
+
+    #[test]
+    fn proof223e_heif_clap_offset_geometry() {
+        // 640x480 canvas, 400x300 crop: horizontal offset
+        // may reach (640-400)/2 = 120, vertical (480-300)/2
+        // = 90, exactly; one pixel further pushes the crop
+        // outside the canvas a decoder allocates from.
+        let build = |clap_box: &[u8]| {
+            let mut props = ispe(640, 480);
+            props.extend_from_slice(clap_box);
+            heic_props(&props)
+        };
+        for (hon, von) in [(0, 0), (120, 90), (-120, -90), (120, -90)] {
+            let ok = e_clap(400, 1, 300, 1, hon, 1, von, 1);
+            assert!(
+                cover_from("image/heic", &build(&ok)).is_some(),
+                "offset {hon},{von} at edge"
+            );
+        }
+        for (hon, von) in [
+            (121, 0),
+            (-121, 0),
+            (0, 91),
+            (0, -91),
+            (i32::MAX, 0),
+            (0, i32::MIN),
+        ] {
+            let bad = e_clap(400, 1, 300, 1, hon, 1, von, 1);
+            assert!(
+                cover_from("image/heic", &build(&bad)).is_none(),
+                "offset {hon},{von} outside"
+            );
+        }
+        // The vertical offset that hangs off the 480 axis
+        // fits once an irot turns the canvas sideways.
+        let mut props = ispe(640, 480);
+        props.extend_from_slice(&bx(b"irot", &[1]));
+        props.extend_from_slice(&e_clap(400, 1, 300, 1, 0, 1, 91, 1));
+        assert!(
+            cover_from("image/heic", &heic_props(&props)).is_some(),
+            "offset inside rotated canvas"
+        );
+        // Fractional offsets are exact rationals, not
+        // rounded toward the canvas: 241/2 = 120.5 is out,
+        // and a fractional crop plus offset landing exactly
+        // on the edge (399.5 + 2*120.25 = 640) is in.
+        let out = e_clap(400, 1, 300, 1, 241, 2, 0, 1);
+        assert!(
+            cover_from("image/heic", &build(&out)).is_none(),
+            "120.5 offset"
+        );
+        let edge = e_clap(799, 2, 300, 1, 481, 4, 0, 1);
+        assert!(
+            cover_from("image/heic", &build(&edge)).is_some(),
+            "fractional edge"
+        );
+        // clap vs its own item's ispe, via ipma: the crop
+        // fits the largest ispe (640x480, item 2) but is
+        // associated to item 1 whose ispe is 320x240, so
+        // the offset crop hangs off item 1's canvas.
+        let items = [(1u16, b"hvc1" as &[u8; 4]), (2, b"hvc1")];
+        let mut props = ispe(320, 240);
+        props.extend_from_slice(&ispe(640, 480));
+        props.extend_from_slice(&e_clap(300, 1, 200, 1, 100, 1, 0, 1));
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props,
+            &e_ipma(0, 0, &[(1, &[(true, 1), (false, 3)]), (2, &[(true, 2)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_none(),
+            "clap offset past own ispe"
+        );
+        // The same clap associated to the large item fits.
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props,
+            &e_ipma(0, 0, &[(1, &[(true, 1)]), (2, &[(true, 2), (false, 3)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_some(),
+            "clap offset inside own ispe"
+        );
+        // A clap associated to an item with no associated
+        // ispe has no verifiable canvas, however large an
+        // unassociated ispe elsewhere in ipco is.
+        let mut meta = e_iinf(&items);
+        meta.extend_from_slice(&e_iprp(
+            &props,
+            &e_ipma(0, 0, &[(1, &[(false, 3)]), (2, &[(true, 2)])]),
+        ));
+        assert!(
+            cover_from("image/heic", &e_heic(&meta)).is_none(),
+            "clap without own ispe"
+        );
     }
 }

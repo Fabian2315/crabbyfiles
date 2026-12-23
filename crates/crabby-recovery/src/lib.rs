@@ -526,6 +526,24 @@ pub fn now_unix() -> i64 {
 /// data (labels, root= values, provider details) must not be
 /// able to inject terminal escape sequences or fake lines into
 /// a report a human or agent reads.
+pub(crate) fn is_format_char(c: char) -> bool {
+    // Canonical extended identity-format set (proof161 parity
+    // with firewall/agent helpers): Mongolian separators,
+    // Egyptian format controls, noncharacters and specials
+    // spoof an identity here exactly as they do there.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{13430}'..='\u{1343f}'
+        | '\u{fdd0}'..='\u{fdef}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 pub fn sanitize_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -533,12 +551,7 @@ pub fn sanitize_text(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
-            {
+            c if c.is_control() || is_format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32))
             }
             c => out.push(c),
@@ -667,7 +680,36 @@ fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
 /// top-level string. A `"comments"` buried in a nested object, a
 /// string value, or a malformed document proves nothing about a
 /// snapshot, so it must not verify one.
+/// Presence-aware field state: a present-but-non-string field
+/// is not the same evidence as an absent one (a `created`
+/// number/null/object cannot agree with a directory date).
+enum JsonField {
+    Malformed,
+    Absent,
+    NonString,
+    Str(String),
+}
+
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
+    match json_field(json, key) {
+        JsonField::Str(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn json_field(json: &str, key: &str) -> JsonField {
+    match json_field_inner(json, key) {
+        None => JsonField::Malformed,
+        Some(None) => JsonField::Absent,
+        Some(Some(None)) => JsonField::NonString,
+        Some(Some(Some(v))) => JsonField::Str(v),
+    }
+}
+
+/// `None` = malformed document, `Some(None)` = key absent,
+/// `Some(Some(None))` = present but not a string,
+/// `Some(Some(Some(v)))` = present string value.
+fn json_field_inner(json: &str, key: &str) -> Option<Option<Option<String>>> {
     struct P<'a> {
         b: &'a [u8],
         i: usize,
@@ -891,7 +933,7 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
     };
     p.eat(b'{')?;
     let mut seen: Vec<String> = Vec::new();
-    let mut found: Option<String> = None;
+    let mut found: Option<Option<String>> = None;
     if p.eat(b'}').is_none() {
         loop {
             let k = p.string()?;
@@ -902,11 +944,9 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
             p.eat(b':')?;
             let v = p.value(0)?;
             if k == key {
-                found = v;
-                if found.is_none() {
-                    // Present but not a string: not a string field.
-                    // Still validate the rest of the document.
-                }
+                // Present (string or not): record which, and
+                // still validate the rest of the document.
+                found = Some(v);
             }
             if p.eat(b',').is_some() {
                 continue;
@@ -919,7 +959,7 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
     if p.i != p.b.len() {
         return None;
     }
-    found
+    Some(found)
 }
 
 /// Strict-enough XML field extraction for snapper `info.xml`:
@@ -927,7 +967,11 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
 /// inside a comment is not a field), duplicate fields are
 /// ambiguous and refuse, nested markup inside the field refuses,
 /// and entities are decoded (invalid entities refuse). Text is
-/// trimmed; empty is `None`.
+/// exact: snapper writes field values unpadded, so a value with
+/// leading/trailing whitespace (ASCII, NBSP/Unicode space, an
+/// entity spelling, or a whitespace format char) is refused
+/// instead of trim-repaired into the identity it names; empty
+/// is `None`.
 ///
 /// The scan is tag-aware, not substring search: a field spelled
 /// inside another element's attribute value
@@ -1069,10 +1113,9 @@ fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
         if bytes.get(j) != Some(&b'>') {
             return None;
         }
-        let text = decode_xml_entities(&xml[content..close_lt])?
-            .trim()
-            .to_string();
-        if text.chars().any(|c| c.is_control()) {
+        let text = decode_xml_entities(&xml[content..close_lt])?;
+        if text.trim() != text.as_str() || text.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             return None;
         }
         result = if text.is_empty() { None } else { Some(text) };
@@ -1111,7 +1154,7 @@ fn decode_xml_entities(raw: &str) -> Option<String> {
                 } else {
                     return None;
                 };
-                char::from_u32(cp).filter(|c| !c.is_control())?
+                char::from_u32(cp).filter(|c| !c.is_control() && !is_format_char(*c))?
             }
         };
         out.push(ch);
@@ -1186,7 +1229,10 @@ pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
 }
 
 pub fn parse_snapper_date(s: &str) -> Option<i64> {
-    let (date, time) = s.trim().split_once(' ')?;
+    // Exact writer spelling `YYYY-MM-DD HH:MM:SS`: no trim
+    // repair of padded text, one ASCII-space separator (the
+    // exact field widths below refuse any other spacing).
+    let (date, time) = s.split_once(' ')?;
     let d: Vec<&str> = date.split('-').collect();
     let t: Vec<&str> = time.split(':').collect();
     if d.len() != 3 || t.len() != 3 {
@@ -1299,8 +1345,19 @@ fn snapper_config_names(dir: &Path) -> Vec<String> {
                 // Regular files only: a directory or symlink in
                 // the configs dir is not a snapper config.
                 .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .take(MAX_SNAPPER_CONFIGS)
                 .map(|e| e.file_name().to_string_lossy().to_string())
+                // Config names are joined into the provider detail:
+                // a planted name carrying control/format chars (or
+                // path punctuation) must not spoof that detail.
+                // Snapper config names are plain identifiers.
+                .filter(|n| {
+                    !n.is_empty()
+                        && n.len() <= 64
+                        && n.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                        && !n.starts_with('.')
+                })
+                .take(MAX_SNAPPER_CONFIGS)
                 .collect()
         })
         .unwrap_or_default()
@@ -1310,11 +1367,40 @@ fn snapper_config_names(dir: &Path) -> Vec<String> {
 /// backup-device choice. A garbage or empty file is not a
 /// configuration, however it got there.
 pub fn timeshift_config_valid(text: &str) -> bool {
+    // Shape, not mere presence: a planted "x" uuid or a relative
+    // / traversing device path is not a backup-device choice,
+    // however valid the JSON around it. UUID spellings timeshift
+    // records: filesystem GUID, FAT XXXX-XXXX, NTFS 16-hex.
+    // No trim-repair: timeshift records the device choice
+    // unpadded; a padded string is not that evidence.
+    let uuid_ok = |v: &str| {
+        let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let parts: Vec<&str> = v.split('-').collect();
+        match parts.len() {
+            5 => [8, 4, 4, 4, 12]
+                .iter()
+                .zip(&parts)
+                .all(|(w, p)| p.len() == *w && hex(p)),
+            2 => parts.iter().all(|p| p.len() == 4 && hex(p)),
+            1 => v.len() == 16 && hex(v),
+            _ => false,
+        }
+    };
+    let path_ok = |v: &str| {
+        v.starts_with('/')
+            && v.len() <= 512
+            && !v
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
+            && v.split('/')
+                .skip(1)
+                .all(|p| !p.is_empty() && p != "." && p != "..")
+    };
     json_string_field(text, "backup_device_uuid")
-        .map(|v| !v.trim().is_empty())
+        .map(|v| uuid_ok(&v))
         .unwrap_or(false)
         || json_string_field(text, "backup_device_path")
-            .map(|v| !v.trim().is_empty())
+            .map(|v| path_ok(&v))
             .unwrap_or(false)
 }
 
@@ -1348,22 +1434,30 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
     // json_string_field validates the whole document; a present
     // `created` must also agree with the directory date, so
     // metadata copied from another snapshot verifies nothing.
-    let created_field = json_string_field(info, "created");
+    let created_field = json_field(info, "created");
     let created_agrees = match &created_field {
-        None => true,
-        Some(c) => {
-            let c = c.trim();
-            c == name.replace('_', " ")
+        // Absent is the only non-string state that can agree:
+        // a present number/null/object/array/bool (or a
+        // malformed document) proves nothing about this
+        // snapshot's date.
+        JsonField::Absent => true,
+        JsonField::Str(c) => {
+            // Exact agreement only: a padded created string
+            // is not the metadata timeshift writes.
+            c.as_str() == name.replace('_', " ")
                 || (c.len() <= 19
+                    && !c.is_empty()
+                    && !(c.len() > 1 && c.starts_with('0'))
                     && c.bytes().all(|b| b.is_ascii_digit())
                     && c.parse::<i64>().map(|t| t == created).unwrap_or(false))
         }
+        JsonField::NonString | JsonField::Malformed => false,
     };
     // Present-but-empty fields prove nothing: {"comments":""}
     // is a planted shell, not metadata.
     let nonempty = |k: &str| json_string_field(info, k).is_some_and(|v| !v.trim().is_empty());
-    let metadata_ok =
-        created_agrees && (nonempty("comments") || nonempty("tags") || created_field.is_some());
+    let metadata_ok = created_agrees
+        && (nonempty("comments") || nonempty("tags") || matches!(created_field, JsonField::Str(_)));
     let verified = metadata_ok && sane_point_time(created, now);
     Some(RestorePoint {
         id: format!("timeshift:{name}"),
@@ -1387,6 +1481,68 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
     })
 }
 
+/// The `<snapshot>` body of a snapper `info.xml`, or `None`
+/// when the document is not the shape snapper writes: XML
+/// whitespace (space/tab/CR/LF only -- NBSP/BOM padding is not
+/// trimmed into a document) around one `<snapshot>` element,
+/// optionally preceded by a real XML declaration
+/// (`version="1.0"`, optional UTF-8 encoding / standalone).
+/// A declaration lookalike (`<?xmlfoo?>`, `<?xml?>`, a foreign
+/// encoding the UTF-8 read would misdecode) verifies nothing.
+fn snapper_info_inner(info: &str) -> Option<&str> {
+    let xml_ws = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let t = info.trim_matches(xml_ws);
+    let t = if let Some(rest) = t.strip_prefix("<?xml") {
+        // Declaration grammar: whitespace, then version, then
+        // optional encoding, then optional standalone, in
+        // order, each `name="value"` (either quote).
+        fn attr<'a>(rest: &'a str, name: &str, values: &[&str]) -> Option<&'a str> {
+            let rest = rest.strip_prefix(name)?.strip_prefix('=')?;
+            let (quote, rest) = rest.split_at_checked(1)?;
+            if quote != "\"" && quote != "'" {
+                return None;
+            }
+            let (value, rest) = rest.split_once(quote)?;
+            values.contains(&value).then_some(rest)
+        }
+        let mut rest = rest;
+        let mut seen_ws = false;
+        while let Some(r) = rest.strip_prefix(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            seen_ws = true;
+            rest = r;
+        }
+        if !seen_ws {
+            return None;
+        }
+        rest = attr(rest, "version", &["1.0"])?;
+        for (name, values) in [
+            ("encoding", &["UTF-8"][..]),
+            ("standalone", &["yes", "no"][..]),
+        ] {
+            let mut r = rest;
+            let mut ws = false;
+            while let Some(x) = r.strip_prefix(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                ws = true;
+                r = x;
+            }
+            if ws {
+                if let Some(x) = attr(r, name, values) {
+                    rest = x;
+                }
+            }
+        }
+        let rest = rest.trim_start_matches(xml_ws);
+        rest.strip_prefix("?>")?.trim_start_matches(xml_ws)
+    } else {
+        t
+    };
+    let body = t.strip_prefix("<snapshot>")?.strip_suffix("</snapshot>")?;
+    if body.contains("<snapshot>") || body.contains("</snapshot>") {
+        return None;
+    }
+    Some(body)
+}
+
 /// Build a snapper point from a numeric store directory + its
 /// info.xml text. `verified` only when the metadata parses
 /// (snapshot element, known type, sane date).
@@ -1400,22 +1556,11 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
     {
         return None;
     }
-    // Fields count only inside the single <snapshot> element:
-    // a date/type after </snapshot> (or in a second element)
-    // verifies nothing.
-    let inner = (|| {
-        let t = info.trim();
-        let t = t
-            .strip_prefix("<?xml")
-            .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
-            .unwrap_or(t);
-        let body = t.strip_prefix("<snapshot>")?.strip_suffix("</snapshot>")?;
-        if body.contains("<snapshot>") || body.contains("</snapshot>") {
-            return None;
-        }
-        Some(body)
-    })()
-    .unwrap_or("");
+    // Fields count only inside the single <snapshot> element
+    // of an exact-shape document: a date/type after
+    // </snapshot> (or in a second element) verifies nothing.
+    let document = snapper_info_inner(info);
+    let inner = document.unwrap_or("");
     let date_label = xml_direct_child_field(inner, "date").unwrap_or_default();
     let desc: String = xml_direct_child_field(inner, "description")
         .unwrap_or_default()
@@ -1428,14 +1573,22 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
         "pre" | "post" => SnapshotKind::PreUpdate,
         _ => SnapshotKind::Unknown,
     };
+    // A present <num> must name this directory: metadata
+    // copied from another snapshot (or a duplicate/empty/
+    // non-canonical num) verifies nothing. Absent keeps the
+    // historical behaviour.
+    let num_agrees = match xml_direct_child_field(inner, "num") {
+        Some(v) => v == num,
+        None => !inner.match_indices("<num").any(|(i, _)| {
+            matches!(
+                inner.as_bytes().get(i + 4),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        }),
+    };
     let created = parse_snapper_date(&date_label);
-    let info_t = info.trim();
-    let info_t = info_t
-        .strip_prefix("<?xml")
-        .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
-        .unwrap_or(info_t);
-    let verified = info_t.starts_with("<snapshot>")
-        && info_t.ends_with("</snapshot>")
+    let verified = num_agrees
+        && document.is_some()
         && matches!(typ.as_str(), "single" | "pre" | "post")
         && created.map(|t| sane_point_time(t, now)).unwrap_or(false);
     Some(RestorePoint {
@@ -2014,6 +2167,14 @@ impl CreatePlan {
     }
 }
 
+/// Control or invisible format characters (bidi controls,
+/// zero-width, soft hyphen, word joiner, BOM, ...): the same
+/// set `sanitize_text` escapes. A label carrying them does not
+/// display as the identity it claims.
+fn has_format_or_control(c: char) -> bool {
+    c.is_control() || is_format_char(c)
+}
+
 pub fn validate_label(label: &str) -> Result<String, String> {
     let label = label.trim();
     if label.is_empty() {
@@ -2022,11 +2183,7 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     if label.chars().count() > 80 {
         return Err("Label must be 80 characters or fewer.".into());
     }
-    if label.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    }) {
+    if label.chars().any(has_format_or_control) {
         return Err("Label must not contain control characters.".into());
     }
     // The label lands in a command preview a user may paste into
@@ -2249,9 +2406,9 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
         blockers
             .push("Target has no label; refusing to plan against an unidentified device.".into());
     }
-    if candidate.label.chars().count() > 128 || candidate.label.chars().any(|c| c.is_control()) {
+    if candidate.label.chars().count() > 128 || candidate.label.chars().any(has_format_or_control) {
         blockers.push(
-            "Target label is oversized or contains control characters; refusing to plan against an unidentified device."
+            "Target label is oversized or contains control/format characters; refusing to plan against an unidentified device."
                 .into(),
         );
     }
@@ -3830,7 +3987,7 @@ mod tests {
         }
         assert!(super::snapper_point("x", xml, now).is_none());
         assert!(super::timeshift_config_valid(
-            "{\"backup_device_uuid\":\"abc\"}"
+            "{\"backup_device_uuid\":\"12345678-1234-1234-1234-1234567890ab\"}"
         ));
         assert!(!super::timeshift_config_valid("garbage"));
         assert!(!super::timeshift_config_valid("{}"));
@@ -4391,7 +4548,7 @@ mod hostile_audit_tests {
             "{\"x\":{\"backup_device_uuid\":\"u\"}}"
         ));
         assert!(timeshift_config_valid(
-            "{\"backup_device_uuid\":\"u\",\"n\":[1,true,null]}"
+            "{\"backup_device_uuid\":\"12345678-1234-1234-1234-1234567890ab\",\"n\":[1,true,null]}"
         ));
         // XML: comment-hidden, duplicate and nested fields refuse;
         // entities decode.
@@ -4503,5 +4660,318 @@ mod hostile_audit_tests {
         assert!(v.to_string().starts_with("[[["));
         // Avoid recursive drop of the deep value in the test.
         std::mem::forget(v);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_snapper_num_must_agree_with_directory() {
+        let now = 1_800_000_000;
+        let mk = |num_field: &str| {
+            format!(
+                "<snapshot>{num_field}<type>single</type><date>2026-12-14 09:30:00</date></snapshot>"
+            )
+        };
+        // Matching or absent <num> keeps existing behaviour.
+        assert!(
+            snapper_point("3", &mk("<num>3</num>"), now)
+                .unwrap()
+                .verified
+        );
+        assert!(snapper_point("3", &mk(""), now).unwrap().verified);
+        // Metadata copied from another snapshot, a duplicate or
+        // non-canonical/empty num: identity unproven.
+        for bad in [
+            "<num>4</num>",
+            "<num>3</num><num>3</num>",
+            "<num>03</num>",
+            "<num></num>",
+            "<num/>",
+            "<num>three</num>",
+        ] {
+            assert!(
+                !snapper_point("3", &mk(bad), now).unwrap().verified,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof49_timeshift_created_present_non_string_unverified() {
+        let now = 1_800_000_000;
+        let name = "2026-12-14_09-30-00";
+        let epoch = parse_timeshift_dir_name(name).unwrap();
+        // Agreeing string forms verify.
+        for good in [
+            format!("{{\"comments\":\"x\",\"created\":\"2026-12-14 09-30-00\"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\"{epoch}\"}}"),
+        ] {
+            assert!(
+                timeshift_point(name, &good, now).unwrap().verified,
+                "{good}"
+            );
+        }
+        // A present-but-non-string created is not "absent": it
+        // cannot agree with the directory date, so a comments
+        // field alone must not verify the point. A leading-zero
+        // epoch is non-canonical evidence too.
+        for bad in [
+            "{\"comments\":\"x\",\"created\":123}".to_string(),
+            "{\"comments\":\"x\",\"created\":null}".to_string(),
+            "{\"comments\":\"x\",\"created\":{}}".to_string(),
+            "{\"comments\":\"x\",\"created\":[]}".to_string(),
+            "{\"comments\":\"x\",\"created\":true}".to_string(),
+            format!("{{\"comments\":\"x\",\"created\":\"0{epoch}\"}}"),
+        ] {
+            assert!(!timeshift_point(name, &bad, now).unwrap().verified, "{bad}");
+        }
+    }
+
+    #[test]
+    fn proof49_label_and_drive_format_chars_refused() {
+        for bad in [
+            "a\u{ad}b",
+            "a\u{34f}b",
+            "a\u{61c}b",
+            "a\u{180e}b",
+            "a\u{2060}b",
+            "a\u{206a}b",
+        ] {
+            assert!(validate_label(bad).is_err(), "{bad:?}");
+            let plan = plan_recovery_drive(&DriveCandidate {
+                label: bad.to_string(),
+                size_bytes: RECOVERY_DRIVE_MIN_BYTES,
+                removable: true,
+                is_system_disk: false,
+                filesystem: "FAT32".into(),
+            });
+            assert!(!plan.ready, "{bad:?}");
+        }
+        // Bidi override in a drive label is not a plain identity.
+        let plan = plan_recovery_drive(&DriveCandidate {
+            label: "USB\u{202e}gpj".into(),
+            size_bytes: RECOVERY_DRIVE_MIN_BYTES,
+            removable: true,
+            is_system_disk: false,
+            filesystem: "FAT32".into(),
+        });
+        assert!(!plan.ready);
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_xml_format_chars_refused() {
+        for bad in [
+            "<snapshot><description>a\u{202e}b</description></snapshot>",
+            "<snapshot><description>a&#x202e;b</description></snapshot>",
+            "<snapshot><description>a\u{34f}b</description></snapshot>",
+            "<snapshot><description>a&#xe0020;b</description></snapshot>",
+        ] {
+            assert_eq!(xml_field(bad, "description"), None, "{bad:?}");
+        }
+        assert_eq!(
+            xml_field(
+                "<snapshot><description>ok</description></snapshot>",
+                "description"
+            ),
+            Some("ok".to_string())
+        );
+    }
+    #[test]
+    fn proof81_timeshift_config_shape() {
+        for bad in [
+            r#"{"backup_device_uuid":"x"}"#,
+            r#"{"backup_device_uuid":"not-a-uuid-at-all"}"#,
+            r#"{"backup_device_path":"relative/path"}"#,
+            r#"{"backup_device_path":"/dev/../etc/passwd"}"#,
+            "{\"backup_device_path\":\"/dev/sda1\\u202e\"}",
+        ] {
+            assert!(!timeshift_config_valid(bad), "{bad}");
+        }
+        for good in [
+            r#"{"backup_device_uuid":"12345678-1234-1234-1234-1234567890ab"}"#,
+            r#"{"backup_device_uuid":"ABCD-1234"}"#,
+            r#"{"backup_device_path":"/dev/sda1"}"#,
+        ] {
+            assert!(timeshift_config_valid(good), "{good}");
+        }
+    }
+    #[test]
+    fn proof81_snapper_config_names_sanitised() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof81-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("root"), b"x").unwrap();
+        std::fs::write(dir.join("evil\u{202e}name"), b"x").unwrap();
+        std::fs::write(dir.join("bad\nname"), b"x").unwrap();
+        let names = snapper_config_names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, vec!["root".to_string()], "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof158_tests {
+    use super::*;
+
+    #[test]
+    fn proof158_timeshift_config_padded_device_not_valid() {
+        // Timeshift records the device uuid/path unpadded;
+        // trim-repairing a padded JSON string into a valid
+        // backup-device choice is false-ready evidence.
+        for bad in [
+            r#"{"backup_device_uuid":" 12345678-1234-1234-1234-1234567890ab"}"#,
+            r#"{"backup_device_uuid":"12345678-1234-1234-1234-1234567890ab "}"#,
+            r#"{"backup_device_path":" /dev/sda1"}"#,
+            r#"{"backup_device_path":"/dev/sda1 "}"#,
+            r#"{"backup_device_path":"/dev/ sda1"}"#,
+        ] {
+            assert!(!timeshift_config_valid(bad), "{bad}");
+        }
+        assert!(timeshift_config_valid(
+            r#"{"backup_device_uuid":"12345678-1234-1234-1234-1234567890ab"}"#
+        ));
+        assert!(timeshift_config_valid(
+            r#"{"backup_device_path":"/dev/sda1"}"#
+        ));
+    }
+
+    #[test]
+    fn proof158_timeshift_created_padded_not_verified() {
+        // A present `created` must agree exactly with the
+        // directory date; padded spellings are not the
+        // metadata timeshift writes and verify nothing.
+        let now = 1_800_000_000;
+        let name = "2026-12-14_09-30-00";
+        let epoch = parse_timeshift_dir_name(name).unwrap();
+        for bad in [
+            format!("{{\"comments\":\"x\",\"created\":\" 2026-12-14 09-30-00\"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\"2026-12-14 09-30-00 \"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\" {epoch}\"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\"{epoch} \"}}"),
+        ] {
+            assert!(!timeshift_point(name, &bad, now).unwrap().verified, "{bad}");
+        }
+        let good = format!("{{\"comments\":\"x\",\"created\":\"{epoch}\"}}");
+        assert!(timeshift_point(name, &good, now).unwrap().verified);
+    }
+}
+
+#[cfg(test)]
+mod proof161_tests {
+    use super::*;
+
+    #[test]
+    fn proof161_snapper_xml_field_padding_not_trim_repaired() {
+        // Snapper writes field text unpadded. Trimming a padded
+        // <type>/<num>/<date> into the identity it names verifies
+        // a point on metadata snapper never wrote, whether the
+        // padding is ASCII, NBSP/Unicode space, an entity, or a
+        // format char that is also whitespace (U+2028).
+        let now = 1_800_000_000;
+        let good = "<snapshot><type>single</type><num>3</num>\
+                    <date>2026-12-14 09:30:00</date></snapshot>";
+        assert!(snapper_point("3", good, now).unwrap().verified);
+        for bad in [
+            "<snapshot><type> single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single </type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>\u{a0}single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>&#32;single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>&#xa0;single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>\u{2028}single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num> 3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num>3 </num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num>3</num><date> 2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num>3</num><date>2026-12-14 09:30:00\n</date></snapshot>",
+        ] {
+            assert!(!snapper_point("3", bad, now).unwrap().verified, "{bad:?}");
+        }
+        assert_eq!(xml_field("<type> single</type>", "type"), None);
+        assert_eq!(
+            xml_field("<type>single</type>", "type").as_deref(),
+            Some("single")
+        );
+        // Internal spaces in a description are writer text, kept.
+        assert_eq!(
+            xml_field("<description>dnf update</description>", "description").as_deref(),
+            Some("dnf update")
+        );
+    }
+
+    #[test]
+    fn proof161_snapper_date_and_document_exact_grammar() {
+        // parse_snapper_date is the exact writer spelling; outer
+        // padding (ASCII or Unicode) is not repaired, and the
+        // date/time separator is one ASCII space.
+        assert!(parse_snapper_date("2026-12-14 09:30:00").is_some());
+        for bad in [
+            " 2026-12-14 09:30:00",
+            "2026-12-14 09:30:00 ",
+            "\u{a0}2026-12-14 09:30:00",
+            "2026-12-14  09:30:00",
+            "2026-12-14\t09:30:00",
+            "2026-12-14\u{a0}09:30:00",
+        ] {
+            assert_eq!(parse_snapper_date(bad), None, "{bad:?}");
+        }
+        // Document level: XML whitespace around the root and a
+        // real XML declaration are writer shape; NBSP padding and
+        // a declaration lookalike (`<?xmlfoo?>`, no version, a
+        // foreign encoding) are not.
+        let now = 1_800_000_000;
+        let body = "<snapshot><type>single</type><num>3</num>\
+                    <date>2026-12-14 09:30:00</date></snapshot>";
+        for good in [
+            body.to_string(),
+            format!("{body}\n"),
+            format!("<?xml version=\"1.0\"?>\n{body}\n"),
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{body}"),
+        ] {
+            assert!(snapper_point("3", &good, now).unwrap().verified, "{good:?}");
+        }
+        for bad in [
+            format!("\u{a0}{body}"),
+            format!("{body}\u{a0}"),
+            format!("\u{feff}{body}"),
+            format!("<?xmlfoo?>{body}"),
+            format!("<?xml?>{body}"),
+            format!("<?xml evil?>{body}"),
+            format!("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>{body}"),
+            format!("<?xml version=\"2.0\"?>{body}"),
+        ] {
+            assert!(!snapper_point("3", &bad, now).unwrap().verified, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn proof161_recovery_format_char_parity() {
+        // The canonical identity-format set (firewall/agent
+        // parity): Mongolian vowel separators, Egyptian format
+        // controls, noncharacters and specials must not spoof a
+        // snapper description or a restore-point label here
+        // while being refused everywhere else.
+        for c in [
+            '\u{180b}',
+            '\u{180d}',
+            '\u{fffc}',
+            '\u{e0000}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+        ] {
+            let xml = format!("<description>a{c}b</description>");
+            assert_eq!(xml_field(&xml, "description"), None, "{c:?}");
+            assert!(validate_label(&format!("a{c}b")).is_err(), "{c:?}");
+        }
+        assert!(validate_label("before update").is_ok());
     }
 }

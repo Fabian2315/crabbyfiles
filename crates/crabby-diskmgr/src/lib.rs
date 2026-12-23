@@ -48,8 +48,9 @@ pub use opplan::{
     GPT_MAX_NAME_UTF16_UNITS, MBR_MAX_ADDRESSABLE_SECTORS, MBR_MAX_PRIMARY_PARTITIONS,
 };
 pub use table::{
-    guid_string, parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs,
-    FstabEntry, PartitionTable, TablePartition,
+    guid_string, label, label_filled, next_locale, normalize_locale, parse_fstab,
+    parse_partition_table, probe_partition_table, read_fstab, DiskPrefs, FstabEntry,
+    PartitionTable, TablePartition, LABEL_KEYS, LOCALES,
 };
 
 pub use analytics::{
@@ -179,12 +180,45 @@ impl HealthSignals {
 /// (reads completed, reads merged, sectors read, ms reading,
 /// writes completed, writes merged, sectors written, ms writing,
 /// I/Os in progress, ...). Returns (reads, writes, in_progress).
+/// Writer-canonical unsigned decimal: digits only, no sign, no
+/// leading zeros (kernel/sysfs never emit them; `+1`/`001` in a
+/// fixture is a different writer and must not be reinterpreted).
+pub(crate) fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+pub(crate) fn clean_device_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains(['/', '\\'])
+        && !s.chars().any(|c| c.is_whitespace())
+        && sanitize_untrusted(s, 129) == s
+}
+
 pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
+    // Kernel shape only (proof168, cf. diskstats proof143):
+    // one line, ASCII-space column padding, optional one
+    // trailing LF; tab/NBSP/CR/trailing space/second line
+    // mint nothing.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    if text.is_empty() || text.ends_with(' ') || text.chars().any(|c| c != ' ' && c.is_whitespace())
+    {
+        return None;
+    }
     let f: Vec<u64> = text
-        .split_whitespace()
-        .map(|v| v.parse().ok())
+        .split(' ')
+        .filter(|x| !x.is_empty())
+        .map(canonical_u64)
         .collect::<Option<Vec<u64>>>()?;
-    if f.len() < 9 {
+    if !(9..=17).contains(&f.len()) {
         return None;
     }
     Some((f[0], f[4], f[8]))
@@ -505,20 +539,32 @@ pub fn parent_disk_name(partition: &str) -> Option<String> {
     if partition.starts_with("dm-") {
         return None;
     }
-    // Names whose disk part ends in a digit use a `p` separator.
+    // Kernel partition numbers start at 1 and never carry leading
+    // zeros; "sda0"/"sda01" are not partitions of sda.
+    fn canonical_part_num(num: &str) -> bool {
+        !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && !num.starts_with('0')
+    }
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    // Names whose disk part ends in a digit use a `p` separator,
+    // with a per-family disk grammar: nvme<ctl>n<ns>, the rest
+    // <prefix><digits>. "nvmen1p1"/"mmcblk0n1p1" name no disk.
     for prefix in ["nvme", "mmcblk", "pmem", "loop", "nbd", "ram"] {
-        if partition.starts_with(prefix) {
-            if let Some(idx) = partition.rfind('p') {
-                let (disk, num) = partition.split_at(idx);
+        if let Some(rest) = partition.strip_prefix(prefix) {
+            if let Some(idx) = rest.rfind('p') {
+                let (disk_rest, num) = rest.split_at(idx);
                 let num = &num[1..];
-                if disk.len() > prefix.len()
-                    && disk[prefix.len()..]
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == 'n')
-                    && !num.is_empty()
-                    && num.chars().all(|c| c.is_ascii_digit())
-                {
-                    return Some(disk.to_string());
+                let disk_ok = if prefix == "nvme" {
+                    match disk_rest.split_once('n') {
+                        Some((ctl, ns)) => digits(ctl) && digits(ns),
+                        None => false,
+                    }
+                } else {
+                    digits(disk_rest)
+                };
+                if disk_ok && canonical_part_num(num) {
+                    return Some(format!("{prefix}{disk_rest}"));
                 }
             }
             return None;
@@ -529,6 +575,7 @@ pub fn parent_disk_name(partition: &str) -> Option<String> {
     if trimmed.len() < partition.len()
         && trimmed.chars().all(|c| c.is_ascii_alphabetic())
         && !trimmed.is_empty()
+        && canonical_part_num(&partition[trimmed.len()..])
     {
         return Some(trimmed.to_string());
     }
@@ -636,23 +683,39 @@ pub struct ProcPartition {
 
 /// Parse `/proc/partitions`. `#blocks` is in 1 KiB units.
 pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
+    let mut out: Vec<ProcPartition> = Vec::new();
+    for line in text.split('\n').take(8192) {
+        // Kernel shape only (proof168): ASCII spaces (leading
+        // padding is the kernel's column alignment), no tab/
+        // NBSP/CR/trailing padding.
+        if line.ends_with(' ') || line.chars().any(|c| c != ' ' && c.is_whitespace()) {
+            continue;
+        }
+        let f: Vec<&str> = line.split(' ').filter(|x| !x.is_empty()).collect();
         if f.len() != 4 {
             continue;
         }
-        let (Ok(major), Ok(minor), Ok(blocks)) = (
-            f[0].parse::<u32>(),
-            f[1].parse::<u32>(),
-            f[2].parse::<u64>(),
+        let (Some(major), Some(minor), Some(blocks)) = (
+            canonical_u64(f[0]).and_then(|v| u32::try_from(v).ok()),
+            canonical_u64(f[1]).and_then(|v| u32::try_from(v).ok()),
+            canonical_u64(f[2]),
         ) else {
-            continue; // header line
+            continue; // header line / non-canonical
         };
+        let Some(size_bytes) = blocks.checked_mul(1024) else {
+            continue;
+        };
+        if !clean_device_name(f[3])
+            || out
+                .iter()
+                .any(|p| p.name == f[3] || (p.major, p.minor) == (major, minor))
+        {
+            continue;
+        }
         out.push(ProcPartition {
             major,
             minor,
-            size_bytes: blocks.saturating_mul(1024),
+            size_bytes,
             name: f[3].to_string(),
         });
     }
@@ -674,7 +737,15 @@ pub fn unescape_mount_field(s: &str) -> String {
             let v = (bytes[i + 1] - b'0') as u32 * 64
                 + (bytes[i + 2] - b'0') as u32 * 8
                 + (bytes[i + 3] - b'0') as u32;
-            out.push(v as u8);
+            // Kernel escapes only space/tab/newline/backslash.
+            // Any other octal (\057 slash, \000 NUL, ...) stays
+            // literal: decoding it would mint a path the record
+            // never named.
+            if matches!(v, 0o040 | 0o011 | 0o012 | 0o134) {
+                out.push(v as u8);
+            } else {
+                out.extend_from_slice(&bytes[i..i + 4]);
+            }
             i += 4;
         } else {
             out.push(bytes[i]);
@@ -687,16 +758,57 @@ pub fn unescape_mount_field(s: &str) -> String {
 /// Parse `/proc/mounts` (source target fstype options dump pass).
 pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 {
+    for line in text.split('\n').take(8192) {
+        // Kernel shape only (proof168): single ASCII spaces, no
+        // leading/trailing padding, tab/NBSP/CR mint no record.
+        if line.starts_with(' ')
+            || line.ends_with(' ')
+            || line.contains("  ")
+            || line.chars().any(|c| c != ' ' && c.is_whitespace())
+        {
+            continue;
+        }
+        let f: Vec<&str> = line.split(' ').collect();
+        if f.len() != 6
+            || canonical_u64(f[4]).is_none_or(|v| v > 1)
+            || canonical_u64(f[5]).is_none_or(|v| v > 2)
+            || f[2].is_empty()
+            || !f[2]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || f[3].split(',').any(|o| o.is_empty())
+        {
+            continue;
+        }
+        let source = unescape_mount_field(f[0]);
+        let mount_point = unescape_mount_field(f[1]);
+        if source.is_empty()
+            || source.len() > 4096
+            || mount_point.len() > 4096
+            || !mount_point.starts_with('/')
+            || mount_point.contains("//")
+            || (mount_point.len() > 1 && mount_point.ends_with('/'))
+            || mount_point.split('/').any(|c| c == "." || c == "..")
+            || sanitize_untrusted(&source, 4097) != source
+            || sanitize_untrusted(&mount_point, 4097) != mount_point
+        {
             continue;
         }
         let options = f[3].to_string();
-        let read_only = options.split(',').any(|o| o == "ro");
+        // Last ro/rw wins, as the kernel applies options in order;
+        // an earlier `ro` must not mask a later `rw` (or vice versa).
+        let read_only = options
+            .split(',')
+            .filter(|o| matches!(*o, "ro" | "rw"))
+            .last()
+            == Some("ro");
+        // Stacked mounts: the last mount on a point is the visible
+        // one; an earlier shadowed mount must not be reported as
+        // the live volume.
+        out.retain(|v: &Volume| v.mount_point != mount_point);
         out.push(Volume {
-            source: unescape_mount_field(f[0]),
-            mount_point: unescape_mount_field(f[1]),
+            source,
+            mount_point,
             filesystem: f[2].to_string(),
             options,
             read_only,
@@ -709,16 +821,15 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
 /// sysfs `size` files count 512-byte sectors regardless of the
 /// device's logical block size.
 pub fn parse_sysfs_sectors(text: &str) -> Option<u64> {
-    text.trim()
-        .parse::<u64>()
-        .ok()
-        .map(|s| s.saturating_mul(512))
+    canonical_u64(text.trim_end_matches(['\n', '\r']))?.checked_mul(512)
 }
 
 pub fn parse_sysfs_bool(text: &str) -> Option<bool> {
-    match text.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
+    // sysfs writes exactly "1\n"/"0\n"; Unicode padding, spaces
+    // or signs are a different writer, not a boolean.
+    match text {
+        "1" | "1\n" | "1\r\n" => Some(true),
+        "0" | "0\n" | "0\r\n" => Some(false),
         _ => None,
     }
 }
@@ -1673,9 +1784,9 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
     }
     if label
         .chars()
-        .any(|c| c.is_control() || c == '/' || c == '\\')
+        .any(|c| c.is_control() || c == '/' || c == '\\' || is_format_spoof(c))
     {
-        return Err("label contains control or path characters".into());
+        return Err("label contains control, format, or path characters".into());
     }
     let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
         Some("vfat" | "fat" | "fat32" | "exfat") => 11,
@@ -2428,6 +2539,22 @@ pub const AUDIT_CAP: usize = 512;
 /// Per-field audit string cap (chars).
 pub const AUDIT_FIELD_CAP: usize = 512;
 
+/// Canonical extended invisible/format set (proof103): labels and
+/// partition names are identities a human reads back, so a
+/// format-spoof spelling must refuse, not ride through an
+/// is_control-only check.
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
 /// Strip control/bidi-override chars and cap length for untrusted
 /// strings (device names, audit fields, partition names, ...).
 #[allow(dead_code)]
@@ -2435,10 +2562,17 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|c| {
             !c.is_control()
+                && (*c as u32 & 0xffff) < 0xfffe
                 && !matches!(
                     c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 )
         })
         .take(max_chars)
@@ -2506,7 +2640,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2874,7 +3015,8 @@ Usage: crabby-diskmgr [--theme light|dark|glass] [--render out.png]
   --json           Print the semantic snapshot as JSON and exit
   --actions <id>   Print actions + permissions for a disk, partition
                    or mount point as JSON and exit
-  --locale <code>  en/fr/de/es label locale (persisted; GUI chrome wiring owed)
+  --locale <code>  en/fr/de/es GUI chrome locale (persisted; the header
+                   language button cycles it live)
   --table <path>   Read-only GPT/MBR partition-table probe, exit
   --fstab          Print parsed /etc/fstab entries, exit
   --help           This text
@@ -3223,6 +3365,32 @@ mod tests {
         assert_eq!(classify_disk("vdc"), DiskKind::Virtual);
         assert_eq!(classify_disk("dm-0"), DiskKind::DeviceMapper);
         assert_eq!(classify_disk("loop0"), DiskKind::Loop);
+    }
+
+    #[test]
+    fn proof116_partition_names_canonical() {
+        // Kernel partition numbers start at 1 and never carry
+        // leading zeros; disk-part grammar is per-family.
+        for bad in [
+            "sda0",
+            "sda01",
+            "nvme0n1p0",
+            "nvme0n1p01",
+            "nvmen1p1",
+            "nvme0np1",
+            "nvme0n1n2p1",
+            "nvme0p1",
+            "mmcblk0n1p1",
+            "mmcblkp1",
+            "loop0p0",
+            "pmem0p01",
+        ] {
+            assert_eq!(parent_disk_name(bad), None, "{bad}");
+            assert_eq!(partition_number(bad), None, "{bad}");
+        }
+        assert_eq!(partition_number("nvme10n2p3"), Some(3));
+        assert_eq!(partition_number("mmcblk1p12"), Some(12));
+        assert_eq!(partition_number("sdaa10"), Some(10));
     }
 
     #[test]
@@ -3638,5 +3806,151 @@ mod chunk3_defect_tests {
         };
         assert_eq!(snap.total_capacity_bytes(), u64::MAX);
         assert!(snap.freshness_label(105, 30).contains("5s"));
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_canonical_numbers_and_octal_identity() {
+        assert_eq!(parse_block_stat("+1 0 0 0 2 0 0 0 3"), None);
+        assert_eq!(parse_block_stat("001 0 0 0 2 0 0 0 3"), None);
+        assert_eq!(parse_sysfs_sectors("+001\n"), None);
+        assert_eq!(parse_sysfs_sectors("18446744073709551615"), None);
+        // Only kernel escapes decode; \057 must not mint a slash.
+        assert_eq!(unescape_mount_field(r"/mnt/\057etc"), r"/mnt/\057etc");
+        assert_eq!(unescape_mount_field(r"a\000b"), r"a\000b");
+        assert_eq!(unescape_mount_field(r"a\040b"), "a b");
+    }
+    #[test]
+    fn proof39_mounts_and_partitions_strict() {
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 ro,rw 0 1\n")
+            .first()
+            .is_some_and(|v| !v.read_only));
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 rw,ro 0 1\n")
+            .first()
+            .is_some_and(|v| v.read_only));
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 rw\n").is_empty());
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 rw 0 1 extra\n").is_empty());
+        assert!(parse_proc_mounts("/dev/sda1 relative ext4 rw 0 1\n").is_empty());
+        let p = parse_proc_partitions("8 0 100 sda\n8 0 100 sda\n8 1 99999999999999999999 sda1\n8 2 100 ../evil\n+8 3 100 sda3\n");
+        assert_eq!(p.len(), 1);
+        assert_eq!(
+            sanitize_untrusted("a\u{200b}b\u{2060}c\u{00ad}d\u{061c}e", 99),
+            "abcde"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof90_tests {
+    use super::*;
+    #[test]
+    fn proof90_sysfs_bool_and_diskutil_size_strict() {
+        assert_eq!(parse_sysfs_bool("1\n"), Some(true));
+        assert_eq!(parse_sysfs_bool("0"), Some(false));
+        for bad in ["\u{a0}1", "1 ", " 1\n", "1\n\n", "+1", "01"] {
+            assert_eq!(parse_sysfs_bool(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_diskutil_size("500.3", "GB"), Some(500_300_000_000));
+        assert_eq!(parse_diskutil_size("\u{a0}500.3", "GB"), None);
+        assert_eq!(parse_diskutil_size("500.3", "\u{a0}GB"), None);
+        assert_eq!(parse_diskutil_size("18446.744074", "PB"), None);
+    }
+    #[test]
+    fn proof90_fstab_and_mounts_strict() {
+        assert!(table::parse_fstab("UUID=x / ext4;rm defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x / ext4 defaults,defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x /mnt/../etc ext4 defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x // ext4 defaults 0 1\n").is_empty());
+        assert_eq!(table::parse_fstab("UUID=x / ext4 defaults 0 1\n").len(), 1);
+        let m = parse_proc_mounts("/dev/sda1 / ext4 ro 0 1\n/dev/sdb1 / ext4 rw 0 1\n");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].source, "/dev/sdb1");
+        assert!(!m[0].read_only);
+    }
+}
+
+#[cfg(test)]
+mod proof103_tests {
+    use super::*;
+    #[test]
+    fn proof103_validate_label_format_spoof_refused() {
+        for c in ['\u{034f}', '\u{202e}', '\u{180b}', '\u{fffc}', '\u{e0001}'] {
+            assert!(
+                validate_label(Some("ext4"), &format!("DATA{c}")).is_err(),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(validate_label(Some("ext4"), "DATA").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?}");
+            assert_eq!(sanitize_untrusted(&format!("a{c}b"), 80), "ab");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    #[test]
+    fn proof168_kernel_shape_exact() {
+        // block stat: single ASCII spaces, optional one trailing LF only.
+        assert_eq!(parse_block_stat("1 0 0 0 2 0 0 0 3\n"), Some((1, 2, 3)));
+        assert_eq!(parse_block_stat("  1 0 0 0 2 0 0 0 3"), Some((1, 2, 3)));
+        for bad in [
+            "1\t0 0 0 2 0 0 0 3",
+            "1\u{00a0}0 0 0 2 0 0 0 3",
+            "1 0 0 0 2 0 0 0 3 ",
+            "1 0 0 0 2 0 0 0 3\r\n",
+            "1 0 0 0 2 0 0 0 3\n4 0 0 0 5 0 0 0 6\n",
+            "1 0 0 0 2 0 0 0 3\n\n",
+        ] {
+            assert_eq!(parse_block_stat(bad), None, "{bad:?}");
+        }
+        // proc partitions/mounts: tab/NBSP/CR separators mint no record.
+        assert_eq!(
+            parse_proc_partitions("   8        0     100 sda\n").len(),
+            1
+        );
+        for bad in [
+            "8\t0 100 sda\n",
+            "8\u{00a0}0 100 sda\n",
+            "8 0 100 sda\r\n",
+            "8 0 100 sda \n",
+        ] {
+            assert!(parse_proc_partitions(bad).is_empty(), "{bad:?}");
+        }
+        assert_eq!(parse_proc_mounts("/dev/sda1 / ext4 rw 0 1\n").len(), 1);
+        for bad in [
+            "/dev/sda1\t/ ext4 rw 0 1\n",
+            "/dev/sda1\u{00a0}/ ext4 rw 0 1\n",
+            "/dev/sda1 / ext4 rw 0 1\r\n",
+            "/dev/sda1  / ext4 rw 0 1\n",
+            " /dev/sda1 / ext4 rw 0 1\n",
+        ] {
+            assert!(parse_proc_mounts(bad).is_empty(), "{bad:?}");
+        }
     }
 }

@@ -24,7 +24,9 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("{what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if text.chars().any(|c| c.is_control() || c == '|' || c == ';')
+        || crate::has_invisible_format(text)
+    {
         return Err(format!("{what} holds control or separator characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -39,9 +41,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
 }
 #[allow(dead_code)]
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -50,26 +50,29 @@ fn esc(text: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape %{hex} in file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of job_health file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return Err(format!("non-canonical escape {code:?} in job_health file")),
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 #[allow(dead_code)]
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
@@ -118,6 +121,18 @@ impl JobHealthEntry {
                 self.job
             ));
         }
+        if self.successes_30d > 0 && self.last_success_day == 0 {
+            return Err(format!(
+                "health job {:?} counts successes but no success day; refusing inconsistent facts",
+                self.job
+            ));
+        }
+        if self.failures_30d > 0 && self.last_failure_day == 0 {
+            return Err(format!(
+                "health job {:?} counts failures but no failure day; refusing inconsistent facts",
+                self.job
+            ));
+        }
         if self.target_free_pct > 100 {
             return Err(format!(
                 "health job {:?} target free {}% wants 0..=100; refusing",
@@ -135,7 +150,7 @@ impl JobHealthEntry {
             ));
         }
         let entry = JobHealthEntry {
-            job: parts[0].trim().into(),
+            job: parts[0].into(),
             last_success_day: num(parts[1], "job health last-success-day")?,
             last_failure_day: num(parts[2], "job health last-failure-day")?,
             successes_30d: num(parts[3], "job health successes-30d")?,
@@ -190,7 +205,9 @@ impl JobHealthEntry {
             score -= 20;
         }
         if today_day > 0 {
-            if self.last_success_day == 0 {
+            if self.last_success_day == 0 || self.last_success_day > today_day {
+                // Never succeeded, or success dated in the future:
+                // neither is evidence of a healthy job today.
                 score -= 30;
             } else if today_day.saturating_sub(self.last_success_day) > 7 {
                 score -= 20;
@@ -292,15 +309,18 @@ impl JobHealthBook {
     /// Entries: `job|last-success-day|last-failure-day|successes-30d|failures-30d|verify-age-days|drill-age-days|target-free-pct;...`.
     pub fn parse_spec(entries: &str) -> Result<JobHealthBook, String> {
         let mut book = JobHealthBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        // Whole-empty = no entries; empty entries between
+        // separators poison (proof153).
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("outcome:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 3 {
@@ -315,10 +335,16 @@ impl JobHealthBook {
             let entry = self
                 .entries
                 .iter_mut()
-                .find(|e| e.job.eq_ignore_ascii_case(parts[0].trim()))
+                .find(|e| e.job.eq_ignore_ascii_case(parts[0]))
                 .ok_or_else(|| format!("health job {:?} is not recorded; refusing", parts[0]))?;
-            match parts[1].trim() {
+            match parts[1] {
                 "success" => {
+                    if entry.successes_30d >= 10_000 {
+                        return Err(format!(
+                            "health job {:?} 30-day counts are implausible; refusing",
+                            entry.job
+                        ));
+                    }
                     if day < entry.last_success_day {
                         return Err(format!(
                             "health job {:?} success day {day} predates {}; refusing",
@@ -329,6 +355,12 @@ impl JobHealthBook {
                     entry.successes_30d = entry.successes_30d.saturating_add(1);
                 }
                 "failure" => {
+                    if entry.failures_30d >= 10_000 {
+                        return Err(format!(
+                            "health job {:?} 30-day counts are implausible; refusing",
+                            entry.job
+                        ));
+                    }
                     if day < entry.last_failure_day {
                         return Err(format!(
                             "health job {:?} failure day {day} predates {}; refusing",
@@ -377,6 +409,24 @@ impl JobHealthBook {
                     e.job,
                     score,
                     e.band(today_day)
+                ));
+            }
+            if e.last_success_day == 0 {
+                lines.push(format!(
+                    "never-succeeded: job {:?} has no recorded success",
+                    e.job
+                ));
+            }
+            if today_day > 0 && e.last_success_day > today_day {
+                lines.push(format!(
+                    "future-success: job {:?} last success day {} is after today ({today_day}); evidence is not trusted",
+                    e.job, e.last_success_day
+                ));
+            }
+            if today_day > 0 && e.last_failure_day > today_day {
+                lines.push(format!(
+                    "future-failure: job {:?} last failure day {} is after today ({today_day}); evidence is not trusted",
+                    e.job, e.last_failure_day
                 ));
             }
             if today_day > 0
@@ -536,7 +586,8 @@ pub fn load_job_health(dir: &Path) -> Result<Option<JobHealthBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -672,5 +723,59 @@ mod tests {
             assert!(save_job_health(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_never_succeeded_and_future_success_are_not_clean() {
+        let book = JobHealthBook::parse_spec("new|0|0|0|0|0|0|90").unwrap();
+        let f = book.findings(21_000).join("\n");
+        assert!(!f.contains("audit clean"), "{f}");
+        assert!(f.contains("never-succeeded"), "{f}");
+        let book = JobHealthBook::parse_spec("fut|99999|0|5|0|0|0|90").unwrap();
+        let f = book.findings(21_000).join("\n");
+        assert!(f.contains("future"), "{f}");
+        assert!(
+            book.entries[0].score(21_000) < 85,
+            "future success scored healthy"
+        );
+    }
+    #[test]
+    fn proof23_counts_without_outcome_day_refuse() {
+        assert!(JobHealthEntry::parse_spec("a|0|0|5|0|0|0|90").is_err());
+        assert!(JobHealthEntry::parse_spec("a|10|0|0|5|0|0|90").is_err());
+    }
+    #[test]
+    fn proof23_outcome_at_count_cap_does_not_corrupt_book() {
+        let mut book = JobHealthBook::parse_spec("a|10|0|10000|0|0|0|90").unwrap();
+        assert!(book.apply_record("outcome:a:success:11").is_err());
+        assert_eq!(
+            book.entries[0].successes_30d, 10_000,
+            "failed record mutated the book"
+        );
+        assert_eq!(book.entries[0].last_success_day, 10);
+        assert!(book.validate().is_ok());
+    }
+
+    #[test]
+    fn proof153_job_health_spec_exact_no_trim_repair() {
+        for bad in [
+            " documents|21000|0|1|0|1|1|50",
+            "documents| 21000|0|1|0|1|1|50",
+            "documents|21000|0|1|0|1|1|50 ",
+        ] {
+            assert!(JobHealthEntry::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobHealthBook::parse_spec("a|1|0|1|0|1|1|50;;b|1|0|1|0|1|1|50").is_err());
+        assert!(JobHealthBook::parse_spec("a|1|0|1|0|1|1|50; b|1|0|1|0|1|1|50").is_err());
+        let mut book = JobHealthBook::parse_spec("a|10|0|1|0|1|1|50").unwrap();
+        assert!(book.apply_record(" outcome:a:success:11").is_err());
+        assert!(book.apply_record("outcome: a:success:11").is_err());
+        assert!(book.apply_record("outcome:a: success:11").is_err());
+        assert!(book.apply_record("outcome:a:success: 11").is_err());
+        assert!(JobHealthEntry::parse_spec("a|10|0|1|0|1|1|50").is_ok());
     }
 }

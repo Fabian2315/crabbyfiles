@@ -736,11 +736,17 @@ impl Cea708Decoder {
 
 type Triplet = (bool, u8, u8, u8);
 
-fn parse_triplets(bytes: &[u8]) -> Vec<Triplet> {
-    bytes
+fn parse_triplets(bytes: &[u8]) -> Result<Vec<Triplet>, String> {
+    // The five marker bits must be all ones (as the raw
+    // triplet path already required): accepting a triplet
+    // without them decodes bytes that are not cc_data.
+    if bytes.chunks_exact(3).any(|t| t[0] & 0xF8 != 0xF8) {
+        return Err("cc_data triplet marker bits are not all ones".to_string());
+    }
+    Ok(bytes
         .chunks_exact(3)
         .map(|t| (t[0] & 0x04 != 0, t[0] & 0x03, t[1], t[2]))
-        .collect()
+        .collect())
 }
 
 /// Parse an A/53 `cc_data` structure, returning its
@@ -765,7 +771,7 @@ fn parse_a53_cc_data(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
         return Err("A/53 cc_data marker byte is not 0xFF".to_string());
     }
     let triplets = if process_cc {
-        parse_triplets(&payload[2..2 + cc_count * 3])
+        parse_triplets(&payload[2..2 + cc_count * 3])?
     } else {
         Vec::new()
     };
@@ -832,7 +838,7 @@ fn parse_cdp(payload: &[u8]) -> Result<(Vec<Triplet>, usize), String> {
                 if end > sections_end {
                     return Err("CDP ccdata section overruns the packet".to_string());
                 }
-                triplets = parse_triplets(&packet[pos + 2..end]);
+                triplets = parse_triplets(&packet[pos + 2..end])?;
                 pos = end;
             }
             0x73 => {
@@ -1705,5 +1711,20 @@ mod proof14_tests {
             d.feed_cdp(&packet, 0.0).is_err(),
             "duplicate ccdata section must refuse, not overwrite"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::test_fixtures::{a53, cdp};
+    use super::*;
+    #[test]
+    fn proof30_a53_marker_bits_validated() {
+        let mut d = Cea708Decoder::new();
+        // Triplet marker bits 00000 instead of 11111.
+        let payload = a53(&[[0x07, 0x00, 0x00]]);
+        assert!(d.feed_a53_cc_data(&payload, 0.0).is_err());
+        let mut d = Cea708Decoder::new();
+        assert!(d.feed_cdp(&cdp(&[[0x07, 0x00, 0x00]]), 0.0).is_err());
     }
 }

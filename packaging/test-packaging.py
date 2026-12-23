@@ -13,6 +13,12 @@ where:
   (catalog row removed, stale exe added to the .iss, dropped
   OpenWithProgids association, seized default handler) so the
   drift guard itself is tested, not just trusted;
+- packaging/test-checker-mutations.py runs here: every seeded
+  false-green mutation (android/examples/deps/workspace/brand/
+  icons + winget/nix/macos/shell-integration/suite-catalog/
+  release-facts) must be caught by its checker on a fixture
+  tree, with a pinned mutation-count floor so an emptied
+  harness cannot exit 0;
 - app_manifest.py check + check-generated pass (19 manifests,
   generated pair per app byte-diffed, suite-catalog/entry-point
   claims audit), and the drift gate fails on stale/missing/
@@ -3018,6 +3024,7 @@ def test_repeat_root():
         "brand/check-brand.py", "examples/check-examples.py",
         "packaging/aur/check-aur.py",
         "packaging/check-dependencies.py",
+        "packaging/check-release-facts.py",
         "packaging/check-suite-catalog.py",
         "packaging/check-workspace.py",
         "packaging/macos/check-macos.py",
@@ -3937,6 +3944,7 @@ def test_checker_hostile_round3(tmp):
     # repo) instead of refusing.
     for rel in ("packaging/aur/check-aur.py",
                 "packaging/check-dependencies.py",
+                "packaging/check-release-facts.py",
                 "packaging/check-suite-catalog.py",
                 "packaging/check-workspace.py",
                 "packaging/distro/check-doc-drift.py",
@@ -4356,6 +4364,31 @@ def test_checker_hostile_round4(tmp):
               f"(rc={r.returncode})")
 
 
+def test_checker_mutations():
+    # Seeded false-green mutations for the static checkers
+    # (proof25 + proof26). The harness asserts each clean
+    # fixture passes and each mutation fails its checker;
+    # pin the count floor so deleting mutations (or the
+    # harness quietly running none) cannot exit 0 here.
+    proc = run([sys.executable,
+                "packaging/test-checker-mutations.py"],
+               timeout=1800)
+    m = re.search(r"mutations: (\d+) false-green, (\d+) caught, "
+                  r"(\d+) total", proc.stdout)
+    ok = proc.returncode == 0 and m is not None \
+        and int(m.group(1)) == 0 \
+        and int(m.group(2)) == int(m.group(3)) \
+        and int(m.group(3)) >= 45 \
+        and "FALSE-GREEN" not in proc.stdout
+    check(ok, "checker mutation harness: all seeded "
+          "false-greens caught "
+          f"(rc={proc.returncode}, "
+          f"{m.group(0) if m else proc.stdout.strip()[-200:]})")
+    if not ok:
+        print(proc.stdout[-4000:])
+        print(proc.stderr[-2000:])
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -4376,6 +4409,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_checker_mutations()
         test_checker_hostile_round3(tmp)
         test_checker_hostile_round4(tmp)
         test_release_facts_secondary_counts(tmp)

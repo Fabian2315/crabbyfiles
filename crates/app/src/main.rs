@@ -120,7 +120,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui::{
     ContextMenu, HoverMap, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw,
-    TextField, Theme,
+    TextField, Theme, MAX_TABS,
 };
 
 mod a11y;
@@ -607,6 +607,15 @@ enum Focus {
     Rename,
 }
 
+/// Persisted scroll offset: finite, non-negative pixels.
+pub(crate) fn scroll_px_of(scroll: f32) -> u32 {
+    if scroll.is_finite() && scroll > 0.0 {
+        scroll.min((1 << 30) as f32) as u32
+    } else {
+        0
+    }
+}
+
 struct TabState {
     current: PathBuf,
     history: Vec<PathBuf>,
@@ -809,6 +818,19 @@ struct App {
     address_history_path: PathBuf,
     completion_cycle: Option<crabby_core::CompletionCycle>,
     properties: Option<PropertiesDlg>,
+    /// Folder customization (desktop.ini / .directory) for
+    /// child folders of recently loaded listings, keyed by
+    /// folder path: listing display names + custom-icon
+    /// badge. Bounded core scan on load completion; the real
+    /// folder name stays authoritative for operations, sort,
+    /// search, and rename.
+    folder_custom_cache:
+        std::collections::HashMap<PathBuf, crabby_core::folder_custom::FolderCustomization>,
+    /// Parents already scanned into `folder_custom_cache`
+    /// (listing loads + column ancestors), so column syncs do
+    /// not re-stat customization files every frame. Reloading
+    /// a folder as the current listing rescans it.
+    folder_custom_scanned: std::collections::HashSet<PathBuf>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
     /// Eased hover highlights keyed by surface (rows, buttons,
@@ -1047,6 +1069,8 @@ impl App {
             address_history_path: settings::address_history_path(),
             completion_cycle: None,
             properties: None,
+            folder_custom_cache: std::collections::HashMap::new(),
+            folder_custom_scanned: std::collections::HashSet::new(),
             last_click: None,
             hover: Point::ZERO,
             hover_anim: RefCell::new(HoverMap::new(settings.reduce_motion)),
@@ -1493,6 +1517,53 @@ impl App {
         changed
     }
 
+    /// Refresh the folder-customization cache for one loaded
+    /// listing: drop stale children of `parent`, insert the
+    /// bounded core scan of its child folders.
+    pub(crate) fn refresh_folder_custom_cache(&mut self, parent: &Path, child_dirs: &[PathBuf]) {
+        self.folder_custom_scanned.insert(parent.to_path_buf());
+        self.folder_custom_cache
+            .retain(|path, _| path.parent() != Some(parent));
+        for (path, custom) in crabby_core::folder_custom::scan_listing_customizations(child_dirs) {
+            self.folder_custom_cache.insert(path, custom);
+        }
+    }
+
+    /// Listing label for an entry: the folder's customized
+    /// display name (localized for the UI locale) when it has
+    /// a usable literal one, else the real name. Resource
+    /// references are never faked into a label.
+    pub(crate) fn entry_display_name(&self, entry: &Entry) -> String {
+        if entry.is_dir {
+            if let Some(custom) = self.folder_custom_cache.get(&entry.path) {
+                if let Some(name) = custom.resolved_display_name(&i18n::locale().tag()) {
+                    return name.to_string();
+                }
+            }
+        }
+        entry.name.clone()
+    }
+
+    /// Whether the folder carries a custom icon reference.
+    /// Presence only: icon files are classified in Properties,
+    /// never loaded for the listing badge.
+    pub(crate) fn entry_has_custom_icon(&self, entry: &Entry) -> bool {
+        entry.is_dir
+            && self
+                .folder_custom_cache
+                .get(&entry.path)
+                .is_some_and(|custom| custom.icon.is_some())
+    }
+
+    /// Small accent dot marking a custom icon reference,
+    /// drawn at the icon's lower-right corner.
+    pub(crate) fn draw_custom_icon_badge(&self, p: &mut Painter, entry: &Entry, cx: f32, cy: f32) {
+        if self.entry_has_custom_icon(entry) {
+            p.circle(Point::new(cx, cy), 4.0, self.theme.accent);
+            p.circle(Point::new(cx, cy), 1.8, self.theme.accent_text);
+        }
+    }
+
     /// Queue an async streaming load of the active tab/pane folder.
     /// Entries arrive in batches via poll_loader(); the UI thread
     /// never enumerates. A newer reload supersedes any in-flight one
@@ -1577,6 +1648,13 @@ impl App {
                     let _ = total;
                     state.load_error = None;
                     state.status = String::new();
+                    let child_dirs: Vec<PathBuf> = state
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                        .collect();
+                    self.refresh_folder_custom_cache(&path, &child_dirs);
                     self.load_done = true;
                     changed = true;
                     if is_active {
@@ -1819,6 +1897,18 @@ impl App {
     }
 
     pub(crate) fn navigate(&mut self, path: PathBuf) {
+        // A locked tab keeps its folder: navigating away opens
+        // the target in a new tab instead (the locked tab's
+        // history/selection/scroll are untouched).
+        if self
+            .tabs
+            .active_id()
+            .is_some_and(|id| self.tabs.is_locked(id))
+            && self.tab_ref().current != path
+        {
+            self.new_tab_at(path);
+            return;
+        }
         self.remember_current_folder_view();
         self.network.session = None;
         self.network.confirm_delete = None;
@@ -1833,11 +1923,11 @@ impl App {
         self.drag = None;
         {
             let tab = self.tab();
-            if tab.current != path {
-                tab.history.truncate(tab.hist_idx + 1);
-                tab.history.push(path.clone());
-                tab.hist_idx = tab.history.len() - 1;
-            }
+            // Shared core history model: branch truncation,
+            // same-folder dedupe, and the SESSION_HISTORY_CAP
+            // bound live in one place (the live history used to
+            // grow without bound in a long session).
+            crabby_core::history_navigate(&mut tab.history, &mut tab.hist_idx, path.clone());
             tab.current = path;
             tab.selected.clear();
             tab.anchor = None;
@@ -1864,12 +1954,11 @@ impl App {
         self.remember_current_folder_view();
         let target = {
             let tab = self.tab();
-            let next = tab.hist_idx as isize + delta;
-            if next < 0 || next as usize >= tab.history.len() {
+            let Some(landed) = crabby_core::history_step(&tab.history, &mut tab.hist_idx, delta)
+            else {
                 return;
-            }
-            tab.hist_idx = next as usize;
-            tab.current = tab.history[tab.hist_idx].clone();
+            };
+            tab.current = landed;
             tab.selected.clear();
             tab.anchor = None;
             tab.scroll = 0.0;
@@ -2016,6 +2105,9 @@ impl App {
             return;
         }
         if self.archive_prompt_text(text) {
+            return;
+        }
+        if self.archive_search_text(text) {
             return;
         }
         if self.network_paste(text) {
@@ -3362,11 +3454,17 @@ impl App {
                 entry.is_dir,
                 t,
             );
+            self.draw_custom_icon_badge(
+                p,
+                entry,
+                icon_x + 22.0,
+                y + (self.row_h() - 24.0) / 2.0 + 22.0,
+            );
             let spans = self.column_spans(list_x, w, rtl);
             let name_span = spans[0];
             // Keep the name clear of the next column.
             let name_avail = (name_span.width - 64.0).max(40.0);
-            let fitted_name = text.fit(&entry.name, t.font_size, name_avail);
+            let fitted_name = text.fit(&self.entry_display_name(entry), t.font_size, name_avail);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
@@ -3637,6 +3735,12 @@ impl App {
                         t,
                     );
                 }
+                self.draw_custom_icon_badge(
+                    p,
+                    entry,
+                    thumb_rect.right() - 6.0,
+                    thumb_rect.bottom() - 6.0,
+                );
                 let name_y = thumb_rect.bottom() + 16.0;
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                     let field = &self.rename.as_ref().unwrap().1;
@@ -3648,7 +3752,11 @@ impl App {
                         true,
                     );
                 } else {
-                    let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
+                    let name = text.fit(
+                        &self.entry_display_name(entry),
+                        t.font_size - 1.5,
+                        CELL_W - 18.0,
+                    );
                     let tw = text.width(&name, t.font_size - 1.5);
                     text.draw(p, &name, cell.center().x - tw / 2.0, name_y, 12.5, t.text);
                     if name_y + 12.0 <= cell.bottom() + 4.0 {
@@ -3678,6 +3786,20 @@ fn hidden_rect(right: f32, list_x: f32) -> Rect {
 
 /// Icon for a menu/command id, shared by the entry, background,
 /// and archive context menus.
+/// Background-menu label for a per-algorithm checksum-create
+/// item: names the manifest file and labels weak algorithms.
+pub(crate) fn checksum_menu_label(alg: crabby_core::ChecksumAlg) -> String {
+    let mut text = i18n::tf(
+        "menu.checksum_create_alg",
+        &[("name", alg.manifest_name()), ("algorithm", alg.label())],
+    );
+    if alg.is_weak() {
+        text.push(' ');
+        text.push_str(&i18n::t("checksum.weak_note"));
+    }
+    text
+}
+
 pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
     Some(match id {
         "open" | "arc-open" | "open-with" => MenuIcon::Open,
@@ -3972,6 +4094,46 @@ impl App {
                 item("treemap", i18n::t("menu.treemap"), ""),
                 item("name-audit", i18n::t("menu.name_audit"), ""),
                 item("checksum-create", i18n::t("menu.checksum_create"), ""),
+                item(
+                    "checksum-create-sha512",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha512),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha384",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha384),
+                    "",
+                ),
+                item(
+                    "checksum-create-blake2b512",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Blake2b512),
+                    "",
+                ),
+                item(
+                    "checksum-create-blake2s256",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Blake2s256),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha224",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha224),
+                    "",
+                ),
+                item(
+                    "checksum-create-sha1",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Sha1),
+                    "",
+                ),
+                item(
+                    "checksum-create-md5",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Md5),
+                    "",
+                ),
+                item(
+                    "checksum-create-crc32",
+                    checksum_menu_label(crabby_core::ChecksumAlg::Crc32),
+                    "",
+                ),
                 item("checksum-verify", i18n::t("menu.checksum_verify"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize_this"), ""),
@@ -4182,12 +4344,38 @@ impl App {
             "arc-extract-folder" => self.archive_extract(false, true),
             "arc-extract-all" => self.archive_extract(true, false),
             "arc-extract-all-folder" => self.archive_extract(true, true),
+            "arc-search" => self.archive_search_start(),
+            "arc-search-clear" => self.archive_search_clear(),
+            "arc-go-parent" => {
+                let idx = self.archive.session.as_ref().and_then(|s| {
+                    s.anchor
+                        .or_else(|| s.rows.iter().position(|r| s.selected.contains(&r.full)))
+                });
+                if let Some(idx) = idx {
+                    self.archive_go_parent(idx);
+                }
+            }
             "arc-up" => {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }
             "arc-close" => self.archive_close(),
-            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" | "name-audit"
-            | "checksum-create" | "checksum-verify" | "speed-test" => self.run_command(id, window),
+            "quick-look"
+            | "batch-rename"
+            | "nearby"
+            | "duplicates"
+            | "treemap"
+            | "name-audit"
+            | "checksum-create"
+            | "checksum-create-sha512"
+            | "checksum-create-sha384"
+            | "checksum-create-blake2b512"
+            | "checksum-create-blake2s256"
+            | "checksum-create-sha224"
+            | "checksum-create-sha1"
+            | "checksum-create-md5"
+            | "checksum-create-crc32"
+            | "checksum-verify"
+            | "speed-test" => self.run_command(id, window),
             _ => {}
         }
     }
@@ -4575,7 +4763,45 @@ impl App {
         self.sync_address();
         self.focus = Focus::None;
     }
+    /// Open `path` in a fresh tab (locked-tab navigation).
+    fn new_tab_at(&mut self, path: PathBuf) {
+        if self.tabs.tabs().len() >= MAX_TABS {
+            self.tab().status = "Tab limit reached — close a tab first".to_string();
+            return;
+        }
+        self.remember_current_folder_view();
+        // Same session cleanup as navigate(): leaving the
+        // locked folder's context abandons its network/archive
+        // sessions and drag state.
+        self.network.session = None;
+        self.network.confirm_delete = None;
+        if let Some(dlg) = &mut self.network.job {
+            dlg.abandoned = true;
+        }
+        self.archive.session = None;
+        self.tag_filter = None;
+        self.drag = None;
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let id = self.tabs.open(title);
+        self.states.insert(id, TabState::new(path.clone()));
+        self.apply_folder_view(&path);
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+        self.focus = Focus::None;
+        let here = path.display().to_string();
+        self.announce(here.clone(), false);
+        self.address_history.push(here);
+        let _ = self.address_history.save_to(&self.address_history_path);
+    }
     fn close_tab(&mut self, id: u64) {
+        if self.tabs.is_locked(id) {
+            self.tab().status = "Tab is locked — unlock it to close it".to_string();
+            return;
+        }
         if self.tabs.tabs().len() <= 1 {
             return;
         }
@@ -4587,7 +4813,12 @@ impl App {
             closed.history = state.history.clone();
             closed.hist_idx = state.hist_idx;
             closed.pinned = tab.map(|t| t.pinned).unwrap_or(false);
+            closed.locked = tab.map(|t| t.locked).unwrap_or(false);
             closed.title = tab.map(|t| t.title.clone());
+            closed.view_state.scroll_px = scroll_px_of(state.scroll);
+            let mut selected: Vec<PathBuf> = state.selected.iter().cloned().collect();
+            selected.sort();
+            closed.view_state.selected = selected;
             closed.normalize();
             self.closed_tabs.push(closed);
             if self.closed_tabs.len() > crabby_core::SESSION_CLOSED_CAP {
@@ -5250,20 +5481,22 @@ fn describe_undo(action: &ops::UndoAction) -> String {
                 ("to", &to.file_name().unwrap_or_default().to_string_lossy()),
             ],
         ),
-        ops::UndoAction::Move { from, to } => i18n::tf(
+        ops::UndoAction::Move { from, to, .. } => i18n::tf(
             "ops.undo_move",
             &[
                 ("from", &from.display().to_string()),
                 ("to", &to.display().to_string()),
             ],
         ),
-        ops::UndoAction::Copy { from, to } => i18n::tf(
-            "ops.undo_copy",
-            &[
-                ("from", &from.display().to_string()),
-                ("to", &to.display().to_string()),
-            ],
-        ),
+        ops::UndoAction::Copy { from, to, .. } | ops::UndoAction::CopyMerge { from, to, .. } => {
+            i18n::tf(
+                "ops.undo_copy",
+                &[
+                    ("from", &from.display().to_string()),
+                    ("to", &to.display().to_string()),
+                ],
+            )
+        }
         ops::UndoAction::Trash { original, .. } => i18n::tf(
             "ops.undo_delete",
             &[("path", &original.display().to_string())],

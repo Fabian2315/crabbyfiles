@@ -40,7 +40,7 @@ use crate::canvas::Canvas;
 use crate::imaging::is_consistent_canvas;
 
 /// Largest canvas (pixels) separation will process.
-pub const MAX_CMYK_PIXELS: usize = 33_554_432;
+pub const MAX_CMYK_PIXELS: usize = 16_777_216;
 /// Largest halftone cell (pixels per dot period).
 pub const MAX_HALFTONE_CELL: u32 = 64;
 
@@ -61,22 +61,37 @@ impl Cmyk {
 }
 
 fn clamp01(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
+    // Infinities clamp to the near bound (gcr=-inf is 0,
+    // not full GCR); only NaN uses the fallback.
+    if v.is_nan() {
         fallback
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+fn clamp_total(v: f32) -> f32 {
+    if v.is_nan() {
+        4.0
+    } else {
+        v.clamp(0.0, 4.0)
     }
 }
 
 /// Convert an ARGB colour to CMYK. `gcr` 0..=1: fraction
 /// of the common grey component moved to the black plate
 /// (1 = full GCR / naive K = min(C,M,Y); 0 = no black
-/// plate at all, CMY only). Alpha is ignored.
+/// plate at all, CMY only). The colour is composited
+/// over white paper by alpha first: transparent pixels
+/// lay down no ink, whatever RGB they store.
 pub fn rgb_to_cmyk(argb: u32, gcr: f32) -> Cmyk {
     let gcr = clamp01(gcr, 1.0);
-    let r = ((argb >> 16) & 0xff) as f32 / 255.0;
-    let g = ((argb >> 8) & 0xff) as f32 / 255.0;
-    let b = (argb & 0xff) as f32 / 255.0;
+    let a = (argb >> 24) as f32 / 255.0;
+    let mix = |shift: u32| {
+        let c = ((argb >> shift) & 0xff) as f32 / 255.0;
+        c * a + (1.0 - a)
+    };
+    let (r, g, b) = (mix(16), mix(8), mix(0));
     let (c0, m0, y0) = (1.0 - r, 1.0 - g, 1.0 - b);
     let grey = c0.min(m0).min(y0);
     let k = grey * gcr;
@@ -137,11 +152,7 @@ pub fn registration_black() -> Cmyk {
 /// are scaled down proportionally first (preserving hue),
 /// K only if K alone exceeds the limit.
 pub fn limit_total_ink(cmyk: Cmyk, max_total: f32) -> Cmyk {
-    let max_total = if max_total.is_finite() {
-        max_total.clamp(0.0, 4.0)
-    } else {
-        4.0
-    };
+    let max_total = clamp_total(max_total);
     let mut out = Cmyk {
         c: clamp01(cmyk.c, 0.0),
         m: clamp01(cmyk.m, 0.0),
@@ -217,11 +228,7 @@ pub fn separate(canvas: &Canvas, gcr: f32, max_total_ink: f32) -> Option<Separat
     let mut sums = [0f64; 4];
     let mut maxs = [0f32; 4];
     let (mut total_sum, mut max_total, mut over) = (0f64, 0f32, 0usize);
-    let limit = if max_total_ink.is_finite() {
-        max_total_ink.clamp(0.0, 4.0)
-    } else {
-        4.0
-    };
+    let limit = clamp_total(max_total_ink);
     for (i, &px) in canvas.pixels.iter().enumerate() {
         let raw = rgb_to_cmyk(px, gcr);
         if raw.total() > limit {
@@ -261,15 +268,28 @@ pub fn separate(canvas: &Canvas, gcr: f32, max_total_ink: f32) -> Option<Separat
     })
 }
 
+/// A plate pixel is an opaque grey (value = ink/channel
+/// x 255), as [`separate`]/[`split_channels`] emit. A
+/// forged non-grey or non-opaque plate must refuse, not
+/// be read by its blue channel alone (proof round 12).
+fn plate_ok(canvas: &Canvas) -> bool {
+    usable(canvas)
+        && canvas.pixels.iter().all(|&px| {
+            px >> 24 == 0xff
+                && (px >> 16) & 0xff == (px >> 8) & 0xff
+                && (px >> 8) & 0xff == px & 0xff
+        })
+}
+
 /// Recombine plates into an RGB proof (inverse of
 /// [`separate`] up to quantisation/ink limiting). All four
-/// plates must share dimensions.
+/// plates must share dimensions and be opaque greys.
 pub fn proof(sep: &Separations) -> Option<Canvas> {
     let (w, h) = (sep.c.width, sep.c.height);
-    if !usable(&sep.c)
+    if !plate_ok(&sep.c)
         || [(&sep.m), (&sep.y), (&sep.k)]
             .iter()
-            .any(|p| p.width != w || p.height != h || !usable(p))
+            .any(|p| p.width != w || p.height != h || !plate_ok(p))
     {
         return None;
     }
@@ -328,7 +348,7 @@ pub fn merge_channels(plates: &[Canvas; 4]) -> Option<Canvas> {
     let (w, h) = (plates[0].width, plates[0].height);
     if plates
         .iter()
-        .any(|p| p.width != w || p.height != h || !usable(p))
+        .any(|p| p.width != w || p.height != h || !plate_ok(p))
     {
         return None;
     }
@@ -341,7 +361,7 @@ pub fn merge_channels(plates: &[Canvas; 4]) -> Option<Canvas> {
         {
             px |= (plates[pi].pixels[i] & 0xff) << ch.shift();
         }
-        out.pixels[i] = px;
+        out.pixels[i] = if px >> 24 == 0 { 0 } else { px };
     }
     Some(out)
 }
@@ -386,7 +406,7 @@ pub fn halftone_plate(
     }
     let cell = cell.clamp(2, MAX_HALFTONE_CELL) as f32;
     let angle = if angle_deg.is_finite() {
-        angle_deg
+        angle_deg.rem_euclid(360.0)
     } else {
         0.0
     };
@@ -395,7 +415,14 @@ pub fn halftone_plate(
     let mut out = plate(plate_canvas);
     for y in 0..h {
         for x in 0..w {
-            let ink = (plate_canvas.pixels[y * w + x] & 0xff) as f32 / 255.0;
+            // Ink is plate luma weighted by alpha: a
+            // transparent plate pixel lays down nothing.
+            let px = plate_canvas.pixels[y * w + x];
+            let luma = (0.299 * ((px >> 16) & 0xff) as f32
+                + 0.587 * ((px >> 8) & 0xff) as f32
+                + 0.114 * (px & 0xff) as f32)
+                / 255.0;
+            let ink = luma * (px >> 24) as f32 / 255.0;
             let on = match method {
                 HalftoneMethod::DispersedDot => {
                     let t = (BAYER8[y % 8][x % 8] as f32 + 0.5) / 64.0;
