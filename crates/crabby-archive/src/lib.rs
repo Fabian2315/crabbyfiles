@@ -145,6 +145,8 @@ mod proof14;
 #[cfg(test)]
 mod proof15;
 #[cfg(test)]
+mod proof16;
+#[cfg(test)]
 mod proof2;
 #[cfg(test)]
 mod proof3;
@@ -977,7 +979,13 @@ pub struct EntryView {
 impl EntryView {
     /// Link or special entry: listed, never read/extracted/converted.
     pub fn is_refused_kind(&self) -> bool {
-        self.is_link || self.special.is_some()
+        // A stored link kind/target beside is_link=false
+        // is still a link claim: refused-kind surfaces
+        // must not read it as a regular file.
+        self.is_link
+            || self.special.is_some()
+            || self.link_kind.is_some()
+            || self.link_target.is_some()
     }
     /// Directory entry carrying payload bytes extraction/
     /// conversion would silently drop: declared data, or a
@@ -1031,7 +1039,7 @@ impl EntryView {
     /// names the refusal: internal links are refused too (see
     /// `is_link`), so this never widens what may extract.
     pub fn link_escape(&self) -> Option<LinkEscape> {
-        if !self.is_link {
+        if !self.is_link && self.link_kind.is_none() && self.link_target.is_none() {
             return None;
         }
         Some(match &self.link_target {
@@ -1967,8 +1975,7 @@ impl PreparedQuery {
                     // matching) extension, not trimmed away.
                     let ext = ext.strip_prefix('.').unwrap_or(ext);
                     if ext.is_empty()
-                        || ext.starts_with('.')
-                        || ext.ends_with('.')
+                        || ext.contains('.')
                         || ext.contains(['*', '?', '/', '\\', ':'])
                     {
                         // `ext:` names no extension; treat it
@@ -2024,7 +2031,7 @@ impl PreparedQuery {
             QueryToken::Kind(kind) => match *kind {
                 "dir" => entry.is_dir,
                 "file" => !entry.is_dir && !entry.is_refused_kind(),
-                "link" => entry.is_link,
+                "link" => entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some(),
                 _ => entry.special.is_some(),
             },
             QueryToken::Size(op, threshold, remainder) => match *op {
@@ -5460,9 +5467,18 @@ impl ArchiveDoc {
                 .filter_map(|&i| self.entries.get(i))
                 .filter(|e| !e.is_dir)
                 .filter(|e| {
-                    e.detail
-                        .strip_prefix("mode ")
-                        .and_then(|rest| rest.split_whitespace().next())
+                    // Detail is listing-controlled: case/
+                    // punctuation spellings of the mode
+                    // claim must not hide the warning.
+                    let detail = e.detail.trim();
+                    let rest = detail
+                        .get(..4)
+                        .filter(|head| head.eq_ignore_ascii_case("mode"))
+                        .map(|_| detail[4..].trim_start_matches([' ', ':', '=']));
+                    rest.and_then(|rest| rest.split_whitespace().next())
+                        .filter(|mode| {
+                            !mode.is_empty() && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                        })
                         .and_then(|mode| u32::from_str_radix(mode, 8).ok())
                         .is_some_and(|mode| mode & 0o111 != 0)
                 })
@@ -5487,7 +5503,8 @@ impl ArchiveDoc {
         if entry.is_dir {
             return true;
         }
-        if entry.detail.contains("lists only") {
+        let detail = entry.detail.to_ascii_lowercase();
+        if detail.contains("lists only") || detail.contains("list only") {
             return false;
         }
         match self.format {
@@ -5500,9 +5517,15 @@ impl ArchiveDoc {
                     "Copy" | "LZMA" | "LZMA2" | "Deflate" | "bzip2" | "Delta" | "AES-256"
                 )
             }),
-            ArchiveKind::Core(ArchiveFormat::Rar) => {
-                !entry.method.starts_with("RAR method") && !entry.method.contains("(unknown)")
-            }
+            // Allowlist, not denylist: empty/lowercase/
+            // unknown spellings are not readable methods
+            // any surface may plan around. Labels are the
+            // exact ones rar_entry_views/cab listing emit.
+            ArchiveKind::Core(ArchiveFormat::Rar) => matches!(
+                entry.method.as_str(),
+                "Stored" | "RAR fastest" | "RAR fast" | "RAR normal" | "RAR good" | "RAR best"
+            ),
+            ArchiveKind::Cab => matches!(entry.method.as_str(), "stored" | "MSZIP"),
             _ => true,
         }
     }
@@ -5577,7 +5600,7 @@ impl ArchiveDoc {
                 plan.files += 1;
                 plan.total_unpacked = plan.total_unpacked.saturating_add(entry.size);
             }
-            if entry.is_link {
+            if entry.is_link || entry.link_kind.is_some() || entry.link_target.is_some() {
                 plan.problems.push(format!(
                     "{}; links are never carried into a new archive",
                     link_refusal(entry)
@@ -5931,6 +5954,10 @@ fn valid_prefs_key(key: &str) -> bool {
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !key
+            .as_bytes()
+            .windows(2)
+            .any(|w| matches!(w[0], b'_' | b'-' | b'.') && matches!(w[1], b'_' | b'-' | b'.'))
         && !(matches!(
             key.to_ascii_lowercase().as_str(),
             "format" | "level" | "sort" | "overwrite" | "recent"
@@ -6066,7 +6093,8 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                 // as duplicate scalars: two values for one
                 // future setting must fail closed, not be
                 // preserved for a later build to split on.
-                if prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES
+                if value.is_empty()
+                    || prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES
                     || prefs
                         .unknown_lines
                         .iter()
@@ -6156,9 +6184,9 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
                 "format" | "level" | "sort" | "overwrite" | "recent"
             )
         });
-        let key_ok = line
-            .split_once('=')
-            .is_some_and(|(k, v)| k.trim() == k && v.trim() == v && valid_prefs_key(k));
+        let key_ok = line.split_once('=').is_some_and(|(k, v)| {
+            k.trim() == k && v.trim() == v && !v.is_empty() && valid_prefs_key(k)
+        });
         let unknown_key = line
             .split_once('=')
             .map(|(k, _)| k.to_string())
@@ -6718,7 +6746,8 @@ fn expand_path(
     {
         let leaf = archive_name.rsplit('/').next().unwrap_or(archive_name);
         if archive_name.len() > 4096
-            || leaf.contains('\\')
+            || archive_name.contains('\\')
+            || unsafe_entry_name(archive_name)
             || unsafe_entry_name(leaf)
             || crate::analysis::windows_hostile_name(leaf)
         {

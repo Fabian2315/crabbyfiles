@@ -946,6 +946,25 @@ fn judge_extra_singletons(
                             "entry {name:?} {where_} extended-timestamp extra does not carry the times its flags claim"
                         ),
                     );
+                } else {
+                    // Carried times past the signed-32-bit
+                    // boundary wrap/clamp in readers storing
+                    // them in time_t/i32 (as gzip MTIME).
+                    let mut at = 1usize;
+                    for bit in 0..3 {
+                        if claimed & (1 << bit) != 0 {
+                            if u32le(body, at).is_some_and(|t| t > i32::MAX as u32) {
+                                f.warning(
+                                    "zip.ut-time-range",
+                                    format!(
+                                        "entry {name:?} {where_} extended-timestamp extra carries a time past the signed 32-bit boundary; readers wrap or clamp it"
+                                    ),
+                                );
+                                break;
+                            }
+                            at += 4;
+                        }
+                    }
                 }
             }
             0x000a => {
@@ -983,6 +1002,22 @@ fn judge_extra_singletons(
                         // value clamps/wraps in readers that
                         // apply it (zero is unset).
                         const MAX_FILETIME: u64 = (253_402_300_799 + 11_644_473_600) * 10_000_000;
+                        // Non-zero FILETIMEs before the
+                        // Unix epoch (1601..1970) clamp/wrap
+                        // to unset/negative in readers;
+                        // all-zero is the unset spelling.
+                        const UNIX_EPOCH_FILETIME: u64 = 11_644_473_600 * 10_000_000;
+                        if (0..3).any(|i| {
+                            u64le(body, sub + 4 + i * 8)
+                                .is_some_and(|t| t != 0 && t < UNIX_EPOCH_FILETIME)
+                        }) {
+                            f.warning(
+                                "zip.ntfs-filetime-range",
+                                format!(
+                                    "entry {name:?} {where_} NTFS extra FILETIME is before the Unix epoch; readers clamp or wrap it"
+                                ),
+                            );
+                        }
                         for i in 0..3 {
                             if u64le(body, sub + 4 + i * 8).is_some_and(|t| t > MAX_FILETIME) {
                                 f.warning(
@@ -1016,7 +1051,9 @@ fn judge_extra_singletons(
                         break;
                     }
                     match body.get(off) {
-                        Some(&size) if size <= 8 && off + 1 + size as usize <= body.len() => {
+                        Some(&size)
+                            if (1..=8).contains(&size) && off + 1 + size as usize <= body.len() =>
+                        {
                             let bytes = &body[off + 1..off + 1 + size as usize];
                             let value = bytes
                                 .iter()
@@ -1025,7 +1062,7 @@ fn judge_extra_singletons(
                             // -1 sentinel and non-canonical
                             // leading-zero encodings are
                             // identity claims readers split on.
-                            if value == u32::MAX as u64
+                            if value >= u32::MAX as u64
                                 || (size > 1 && bytes[size as usize - 1] == 0)
                             {
                                 malformed = true;
@@ -1135,6 +1172,16 @@ fn judge_extra_singletons(
                             body.len()
                         ),
                     );
+                } else if [0usize, 4]
+                    .iter()
+                    .any(|&at| u32le(body, at).is_some_and(|t| t > i32::MAX as u32))
+                {
+                    f.warning(
+                        "zip.unix-time-range",
+                        format!(
+                            "entry {name:?} {where_} Unix (0x000d) extra carries a time past the signed 32-bit boundary; readers wrap or clamp it"
+                        ),
+                    );
                 }
             }
             0x5855 => {
@@ -1154,6 +1201,16 @@ fn judge_extra_singletons(
                         format!(
                             "entry {name:?} {where_} Unix type-1 (0x5855) extra is {} byte(s)",
                             body.len()
+                        ),
+                    );
+                } else if [0usize, 4]
+                    .iter()
+                    .any(|&at| u32le(body, at).is_some_and(|t| t > i32::MAX as u32))
+                {
+                    f.warning(
+                        "zip.unix-time-range",
+                        format!(
+                            "entry {name:?} {where_} Unix type-1 (0x5855) extra carries a time past the signed 32-bit boundary; readers wrap or clamp it"
                         ),
                     );
                 }
@@ -1186,6 +1243,17 @@ fn judge_extra_singletons(
                         );
                     }
                     let mode = u16::from_be_bytes([body[4], body[5]]) as u32;
+                    // sizdev names a device; on any other
+                    // kind it is forged identity metadata.
+                    let sizdev = u32::from_be_bytes([body[6], body[7], body[8], body[9]]);
+                    if sizdev != 0 && !matches!(mode & 0o170000, 0o020000 | 0o060000) {
+                        f.warning(
+                            "zip.asi-sizdev",
+                            format!(
+                                "entry {name:?} {where_} ASi Unix extra carries a device number on a non-device mode"
+                            ),
+                        );
+                    }
                     if u16::from_be_bytes([body[10], body[11]]) == 0xffff
                         || u16::from_be_bytes([body[12], body[13]]) == 0xffff
                     {
@@ -2307,6 +2375,24 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                                     "zip.extra-local-mismatch",
                                     format!(
                                         "entry {name:?} extended-timestamp extra claims mtime in the local header only; directory readers see no timestamp"
+                                    ),
+                                );
+                            }
+                            // Ownership/mode/strong extras
+                            // present on one side only:
+                            // directory readers and streaming
+                            // readers see different identity
+                            // metadata. (Timestamp extras
+                            // have spec'd one-sided shapes;
+                            // name/comment twins are judged
+                            // by their own arms.)
+                            if matches!(tag, 0x000a | 0x7875 | 0x7855 | 0x756e | 0x0017)
+                                && central.is_empty() != local_b.is_empty()
+                            {
+                                f.warning(
+                                    "zip.extra-one-sided",
+                                    format!(
+                                        "entry {name:?} extra {tag:#06x} is present in only one header; readers split on the metadata"
                                     ),
                                 );
                             }
@@ -3476,8 +3562,7 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             // ids/dev numbers are u32 fields
                             // in every reader; a wider value
                             // overflowed/clamped there.
-                            let sentinel = matches!(key, "uid" | "gid")
-                                && pax_u64(value) == Some(u32::MAX as u64);
+                            let sentinel = pax_u64(value) == Some(u32::MAX as u64);
                             if sentinel || pax_u64(value).is_none_or(|v| v > u32::MAX as u64) {
                                 f.refusal(
                                     "tar.pax-bad-id",
@@ -3508,6 +3593,17 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         ("gname", "gid", &block[116..124]),
                     ] {
                         if let Some(owner) = records.get(name_key) {
+                            if owner
+                                .chars()
+                                .any(|c| c.is_control() || crate::is_invisible_format(c))
+                            {
+                                f.warning(
+                                    "tar.pax-owner-control",
+                                    format!(
+                                        "pax {name_key} override contains control/format characters; surfaces showing it repaint"
+                                    ),
+                                );
+                            }
                             if owner.is_empty() {
                                 f.refusal(
                                     "tar.pax-empty-owner",
@@ -4376,10 +4472,7 @@ pub fn audit_gzip(data: &[u8]) -> GzipAudit {
         // Control bytes (terminal escapes, forged lines) in
         // archive-controlled header metadata every surface
         // may show verbatim.
-        if data[start..*pos]
-            .iter()
-            .any(|&b| b < 0x20 && b != b'\t' || b == 0x7f)
-        {
+        if data[start..*pos].iter().any(|&b| b < 0x20 || b == 0x7f) {
             f.warning(
                 "gzip.field-control",
                 format!("{what} field contains control bytes"),
@@ -4972,6 +5065,19 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         // Header mtime range, as tar/pax times are bounded:
         // a 12-digit value past year 9999 overflowed or
         // clamped in readers.
+        // uid/gid 65535 is the -1/nobody sentinel in
+        // 16-bit readers and anything past it truncates
+        // there: identity claims readers split on.
+        if ar_decimal(&header[28..34]).is_some_and(|v| v >= 65_535)
+            || ar_decimal(&header[34..40]).is_some_and(|v| v >= 65_535)
+        {
+            f.warning(
+                "ar.owner-range",
+                format!(
+                    "member {raw_name:?} uid/gid field is the -1 sentinel or past 16-bit owner ids; readers truncate or split on the owner"
+                ),
+            );
+        }
         if ar_decimal(&header[16..28]).is_some_and(|v| v > 253_402_300_799) {
             f.warning(
                 "ar.header-field-range",
@@ -5792,6 +5898,17 @@ fn audit_cpio_odc(data: &[u8]) -> CpioAudit {
                 format!("entry {name:?} claims nlink 0; no real file has zero links"),
             );
         }
+        // odc uid/gid fields are wider than the 16-bit
+        // owner ids historical readers apply: 65535 is
+        // the -1 sentinel, past it truncates.
+        if uid >= 65_535 || gid >= 65_535 {
+            f.warning(
+                "cpio.owner-range",
+                format!(
+                    "entry {name:?} carries uid/gid at/past the 16-bit -1 sentinel; readers split on the owner"
+                ),
+            );
+        }
         if !matches!(mode & 0o170000, 0o020000 | 0o060000) && rdev != 0 {
             f.warning(
                 "cpio.rdev-fields",
@@ -6130,6 +6247,30 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             f.warning(
                 "cpio.owner-sentinel",
                 format!("entry {name:?} carries uid/gid -1 sentinel; readers split on the owner"),
+            );
+        }
+        // Identity/range fields beyond uid/gid: mtime past
+        // the signed boundary wraps, mode bits past
+        // st_mode truncate, ino u32::MAX is the -1
+        // sentinel (odc mtime/mode already judged).
+        if field(5).unwrap_or(0) > i32::MAX as u64 {
+            f.warning(
+                "cpio.mtime-range",
+                format!(
+                    "entry {name:?} mtime is past the signed 32-bit boundary; readers wrap or clamp it"
+                ),
+            );
+        }
+        if mode > 0o177777 {
+            f.warning(
+                "cpio.mode-range",
+                format!("entry {name:?} stores mode {mode:o} past st_mode; readers truncate it"),
+            );
+        }
+        if ino == u32::MAX as u64 {
+            f.warning(
+                "cpio.ino-sentinel",
+                format!("entry {name:?} carries inode -1 sentinel; hardlink identity is forged"),
             );
         }
         if header.starts_with(b"070701") && check != 0 {

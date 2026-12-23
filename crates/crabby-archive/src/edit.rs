@@ -162,6 +162,10 @@ impl EditPlan {
                 .is_none_or(|n| n != self.resulting.len())
             || self.renamed > self.kept
             || self.replaced > self.kept
+            || self
+                .renamed
+                .checked_add(self.replaced)
+                .is_none_or(|n| n > self.kept)
             || self.encrypted > self.kept
             // Kept + deleted are originals from one
             // listing, bounded by the listing cap.
@@ -286,10 +290,14 @@ impl EditReport {
         // A forged report whose verified count does not
         // describe its entry counts must not claim the
         // reopening verification it lacks.
-        let expected = self
-            .kept
-            .checked_add(self.added)
-            .filter(|_| self.renamed <= self.kept && self.replaced <= self.kept);
+        let expected = self.kept.checked_add(self.added).filter(|_| {
+            self.renamed <= self.kept
+                && self.replaced <= self.kept
+                && self
+                    .renamed
+                    .checked_add(self.replaced)
+                    .is_some_and(|n| n <= self.kept)
+        });
         // A zero-byte output, or decryption past the kept
         // count, cannot have been reopened and verified.
         // (A delete-everything edit legitimately verifies

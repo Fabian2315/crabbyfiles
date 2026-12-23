@@ -651,9 +651,23 @@ impl AgentApi {
         // them allowed either (edit may delete them, so it
         // is not blocked on this alone).
         let refused_kind = self.doc.entries.iter().any(|e| e.is_refused_kind());
+        // Unsafe/Windows-hostile/colliding names refuse
+        // whole-archive extract/convert verbs; the catalog
+        // must not call them allowed either.
+        let name_blocked = {
+            let mut folds = std::collections::HashSet::new();
+            self.doc.entries.iter().any(|e| {
+                crate::unsafe_entry_name(&e.name)
+                    || crate::analysis::windows_hostile_name(&crate::analysis::destination_key(
+                        &e.name,
+                    ))
+                    || !folds.insert(crate::analysis::destination_fold(&e.name))
+            })
+        };
         let split_probe = self.doc.probe.needs_other_volumes();
         let convert_blocked = encrypted_blocked
             || sensitive
+            || name_blocked
             || refused_kind
             || split_probe
             || self.doc.entries.is_empty()
@@ -672,8 +686,14 @@ impl AgentApi {
             .iter()
             .any(|e| e.split && self.doc.volume_count <= 1);
         let extract_blocked = sensitive
+            || name_blocked
             || refused_kind
             || encrypted_blocked
+            || self
+                .doc
+                .entries
+                .iter()
+                .any(|e| !self.doc.entry_method_readable(e) || e.dir_carries_payload())
             || split_fragment
             || split_probe
             || self.doc.entries.is_empty();

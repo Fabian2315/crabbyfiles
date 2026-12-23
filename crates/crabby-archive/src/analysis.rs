@@ -193,6 +193,10 @@ impl ListingHealth {
             && entries.is_some_and(|n| {
                 self.encrypted <= n
                     && self.unknown_encryption <= n
+                    && self
+                        .encrypted
+                        .checked_add(self.unknown_encryption)
+                        .is_some_and(|sum| sum <= n)
                     && self.links <= n
                     && self.special <= n
                     && self.split <= n
@@ -210,7 +214,12 @@ impl ListingHealth {
                 .largest
                 .iter()
                 .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size))
-                .is_some_and(|sum| sum <= self.total_unpacked)
+                .is_some_and(|sum| {
+                    sum <= self.total_unpacked
+                        // With every file listed in largest,
+                        // their sizes are the total.
+                        && (self.largest.len() != self.files || sum == self.total_unpacked)
+                })
             && (self.empty_files < self.files || self.total_unpacked == 0)
             && self.largest.iter().all(|(_, size)| {
                 *size > 0
