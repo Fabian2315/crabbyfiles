@@ -5901,13 +5901,212 @@ pub struct SmtpSendOptions {
 }
 
 impl SmtpSendOptions {
+    pub fn is_default(&self) -> bool {
+        *self == SmtpSendOptions::default()
+    }
+    /// Human-readable list of requested options, for compose
+    /// notes, queue status and refusal messages.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(notify) = &self.dsn_notify {
+            parts.push(format!(
+                "DSN notify {}",
+                notify.as_param().to_ascii_lowercase()
+            ));
+        }
+        if let Some(ret) = &self.dsn_ret {
+            parts.push(format!(
+                "DSN return {}",
+                ret.as_param().to_ascii_lowercase()
+            ));
+        }
+        if self.dsn_envid.is_some() {
+            parts.push("DSN envelope id".into());
+        }
+        if self.dsn_orcpt {
+            parts.push("DSN original-recipient".into());
+        }
+        if self.require_tls {
+            parts.push("require TLS".into());
+        }
+        if let Some(hold) = &self.future_release {
+            parts.push(match hold {
+                FutureRelease::HoldFor(secs) => format!("hold {secs}s"),
+                FutureRelease::HoldUntil(when) => format!("hold until {when}"),
+            });
+        }
+        if let Some(by) = &self.deliver_by {
+            parts.push(format!(
+                "deliver within {}s ({})",
+                by.seconds,
+                match by.mode {
+                    DeliverByMode::Return => "return",
+                    DeliverByMode::Notify => "notify",
+                }
+            ));
+        }
+        if let Some(priority) = self.mt_priority {
+            parts.push(format!("priority {priority}"));
+        }
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+    /// Strict bounded persistence form (`v1;key=value;...`),
+    /// stored on drafts and queued messages. The default
+    /// serializes to `v1` alone; callers store `None` for it.
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("v1");
+        if let Some(notify) = &self.dsn_notify {
+            out.push_str(";notify=");
+            out.push_str(&notify.as_param().to_ascii_lowercase());
+        }
+        if let Some(ret) = &self.dsn_ret {
+            out.push_str(";ret=");
+            out.push_str(&ret.as_param().to_ascii_lowercase());
+        }
+        if let Some(envid) = &self.dsn_envid {
+            // xtext, with the token separator also encoded.
+            out.push_str(";envid=");
+            out.push_str(&xtext_encode(envid).replace(';', "+3B"));
+        }
+        if self.dsn_orcpt {
+            out.push_str(";orcpt=1");
+        }
+        if self.require_tls {
+            out.push_str(";requiretls=1");
+        }
+        if let Some(hold) = &self.future_release {
+            match hold {
+                FutureRelease::HoldFor(secs) => out.push_str(&format!(";holdfor={secs}")),
+                FutureRelease::HoldUntil(when) => out.push_str(&format!(";holduntil={when}")),
+            }
+        }
+        if let Some(by) = &self.deliver_by {
+            out.push_str(&format!(
+                ";by={},{}{}",
+                by.seconds,
+                match by.mode {
+                    DeliverByMode::Return => "r",
+                    DeliverByMode::Notify => "n",
+                },
+                if by.trace { ",t" } else { "" }
+            ));
+        }
+        if let Some(priority) = self.mt_priority {
+            out.push_str(&format!(";priority={priority}"));
+        }
+        out
+    }
+    /// Parse the persistence form. Unknown/duplicate tokens,
+    /// out-of-range values and trailing garbage are refused
+    /// by name; nothing is clamped or dropped silently.
+    pub fn parse(text: &str) -> MailResult<SmtpSendOptions> {
+        if text.len() > 512 {
+            return invalid("stored send options are too long");
+        }
+        let mut tokens = text.split(';');
+        if tokens.next() != Some("v1") {
+            return invalid("stored send options have an unknown version");
+        }
+        let mut options = SmtpSendOptions::default();
+        let mut seen: Vec<&str> = Vec::new();
+        for token in tokens {
+            let Some((key, value)) = token.split_once('=') else {
+                return invalid(format!("stored send option {token:?} is malformed"));
+            };
+            if seen.contains(&key) {
+                return invalid(format!("stored send option {key:?} is duplicated"));
+            }
+            seen.push(key);
+            match key {
+                "notify" => {
+                    let mut notify = DsnNotify::default();
+                    for part in value.split(',') {
+                        match part {
+                            "success" => notify.success = true,
+                            "failure" => notify.failure = true,
+                            "delay" => notify.delay = true,
+                            "never" => notify.never = true,
+                            _ => {
+                                return invalid(format!(
+                                    "stored DSN notify value {part:?} is unknown"
+                                ))
+                            }
+                        }
+                    }
+                    options.dsn_notify = Some(notify);
+                }
+                "ret" => {
+                    options.dsn_ret = Some(match value {
+                        "full" => DsnRet::Full,
+                        "hdrs" => DsnRet::Headers,
+                        _ => return invalid(format!("stored DSN ret value {value:?} is unknown")),
+                    });
+                }
+                "envid" => options.dsn_envid = Some(xtext_decode(value)?),
+                "orcpt" if value == "1" => options.dsn_orcpt = true,
+                "requiretls" if value == "1" => options.require_tls = true,
+                "holdfor" => {
+                    let secs: u64 = value.parse().map_err(|_| {
+                        MailError::InvalidInput("stored holdfor is not a number".into())
+                    })?;
+                    options.future_release = Some(FutureRelease::HoldFor(secs));
+                }
+                "holduntil" => {
+                    options.future_release = Some(FutureRelease::HoldUntil(value.to_string()));
+                }
+                "by" => {
+                    let mut parts = value.split(',');
+                    let seconds: i64 =
+                        parts.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
+                            MailError::InvalidInput("stored deliver-by is malformed".into())
+                        })?;
+                    let mode = match parts.next() {
+                        Some("r") => DeliverByMode::Return,
+                        Some("n") => DeliverByMode::Notify,
+                        _ => return invalid("stored deliver-by mode is unknown"),
+                    };
+                    let trace = match parts.next() {
+                        None => false,
+                        Some("t") => true,
+                        _ => return invalid("stored deliver-by trace flag is unknown"),
+                    };
+                    if parts.next().is_some() {
+                        return invalid("stored deliver-by has extra fields");
+                    }
+                    options.deliver_by = Some(DeliverBy {
+                        seconds,
+                        mode,
+                        trace,
+                    });
+                }
+                "priority" => {
+                    options.mt_priority = Some(value.parse().map_err(|_| {
+                        MailError::InvalidInput("stored priority is not a number".into())
+                    })?);
+                }
+                _ => return invalid(format!("stored send option {key:?} is unknown")),
+            }
+        }
+        if options.future_release.is_some()
+            && seen.contains(&"holdfor")
+            && seen.contains(&"holduntil")
+        {
+            return invalid("stored send options carry both hold forms");
+        }
+        options.validate()?;
+        Ok(options)
+    }
     pub fn wants_dsn(&self) -> bool {
         self.dsn_notify.is_some()
             || self.dsn_ret.is_some()
             || self.dsn_envid.is_some()
             || self.dsn_orcpt
     }
-    fn validate(&self) -> MailResult<()> {
+    pub fn validate(&self) -> MailResult<()> {
         if let Some(notify) = &self.dsn_notify {
             notify.validate()?;
         }
@@ -5949,6 +6148,32 @@ pub fn xtext_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Strict inverse of [`xtext_encode`]: `+XX` hex escapes,
+/// printable ASCII otherwise; anything else is refused.
+pub fn xtext_decode(value: &str) -> MailResult<String> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                let hex = value
+                    .get(i + 1..i + 3)
+                    .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| MailError::InvalidInput("bad xtext escape".into()))?;
+                out.push(u8::from_str_radix(hex, 16).expect("hex checked"));
+                i += 3;
+            }
+            b if (0x21..=0x7e).contains(&b) && b != b'=' => {
+                out.push(b);
+                i += 1;
+            }
+            _ => return invalid("bad xtext character"),
+        }
+    }
+    String::from_utf8(out).map_err(|_| MailError::InvalidInput("xtext is not valid UTF-8".into()))
 }
 
 /// Envelope-address validation for SMTP submission,
@@ -7138,6 +7363,33 @@ fn ehlo_domain_for(email: &str) -> String {
         .to_string()
 }
 
+/// Insert the RFC 6710 `MT-PRIORITY` header at the end of
+/// the header block, unless one is already present (the
+/// caller's explicit header wins; envelope still carries
+/// the requested value). Raw messages here use LF endings
+/// from `build_raw`; CRLF input is preserved.
+pub fn with_mt_priority_header(raw: &str, priority: i8) -> String {
+    let (head, rest) = match raw.find("\r\n\r\n") {
+        Some(i) => (&raw[..i], &raw[i..]),
+        None => match raw.find("\n\n") {
+            Some(i) => (&raw[..i], &raw[i..]),
+            None => return raw.to_string(),
+        },
+    };
+    let has_header = head
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("mt-priority:"));
+    if has_header {
+        return raw.to_string();
+    }
+    let eol = if rest.starts_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    format!("{head}{eol}MT-PRIORITY: {priority}{rest}")
+}
+
 // ---------------------------------------------------------------- offline queue
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7201,6 +7453,13 @@ pub struct QueuedMessage {
     /// server draft instead of importing a duplicate.
     /// `None` for SMTP entries and never-imported mail.
     pub jmap_email_id: Option<String>,
+    /// Submission options requested at compose time (DSN,
+    /// REQUIRETLS, FUTURERELEASE, DELIVERBY, MT-PRIORITY).
+    /// Persisted with the entry and sent exactly as queued;
+    /// a server that does not advertise a requested
+    /// extension refuses the send by name and the entry
+    /// stays queued. Default = plain submission.
+    pub send_options: SmtpSendOptions,
 }
 
 impl QueuedMessage {
@@ -7211,19 +7470,49 @@ impl QueuedMessage {
         msg: &OutgoingMessage,
         now_unix: i64,
     ) -> MailResult<QueuedMessage> {
+        Self::new_with_options(
+            id,
+            account_id,
+            draft_id,
+            msg,
+            now_unix,
+            SmtpSendOptions::default(),
+        )
+    }
+
+    /// Queue with compose-time submission options. Options
+    /// are validated here so a bad request fails at queue
+    /// time, not after the undo window. A requested
+    /// MT-PRIORITY also adds the RFC 6710 message header
+    /// (unless the raw message already carries one), so
+    /// envelope and header agree.
+    pub fn new_with_options(
+        id: &str,
+        account_id: &str,
+        draft_id: &str,
+        msg: &OutgoingMessage,
+        now_unix: i64,
+        send_options: SmtpSendOptions,
+    ) -> MailResult<QueuedMessage> {
+        send_options.validate()?;
+        let mut raw_message = msg.build_raw()?;
+        if let Some(priority) = send_options.mt_priority {
+            raw_message = with_mt_priority_header(&raw_message, priority);
+        }
         Ok(QueuedMessage {
             id: id.to_string(),
             account_id: account_id.to_string(),
             draft_id: draft_id.to_string(),
             envelope_from: msg.from.email.clone(),
             recipients: msg.recipients(),
-            raw_message: msg.build_raw()?,
+            raw_message,
             queued_unix: now_unix,
             attempts: 0,
             next_attempt_unix: now_unix,
             state: QueueState::Queued,
             last_error: None,
             jmap_email_id: None,
+            send_options,
         })
     }
 
@@ -7257,6 +7546,7 @@ impl QueuedMessage {
         if self.raw_message.contains('\0') {
             return invalid("queued raw message contains NUL bytes");
         }
+        self.send_options.validate()?;
         Ok(())
     }
 
@@ -9409,7 +9699,12 @@ pub fn send_queued_with_client<T: Transport>(
         .map(|q| (q.id.clone(), q.draft_id.clone()))
         .collect();
     let report = drain_queue(&mut store.outbox_queue, account_id, now_unix, |entry| {
-        client.send(&entry.envelope_from, &entry.recipients, &entry.raw_message)
+        client.send_with_options(
+            &entry.envelope_from,
+            &entry.recipients,
+            &entry.raw_message,
+            &entry.send_options,
+        )
     });
     if let Some(sent_id) = store
         .system_folder(account_id, FolderKind::Sent)
@@ -13945,6 +14240,99 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn send_options_serialize_parse_round_trip_and_hostile() {
+        let full = SmtpSendOptions {
+            dsn_notify: Some(DsnNotify {
+                success: true,
+                delay: true,
+                ..Default::default()
+            }),
+            dsn_ret: Some(DsnRet::Full),
+            dsn_envid: Some("order 42;eu+west".into()),
+            dsn_orcpt: true,
+            require_tls: true,
+            future_release: Some(FutureRelease::HoldUntil("2030-01-01T00:00:00Z".into())),
+            deliver_by: Some(DeliverBy {
+                seconds: -60,
+                mode: DeliverByMode::Notify,
+                trace: true,
+            }),
+            mt_priority: Some(-9),
+        };
+        let text = full.serialize();
+        assert_eq!(SmtpSendOptions::parse(&text).unwrap(), full);
+        assert_eq!(
+            SmtpSendOptions::parse("v1").unwrap(),
+            SmtpSendOptions::default()
+        );
+        // Hostile / corrupt records are refused by name,
+        // never clamped or partially applied.
+        for bad in [
+            "",
+            "v2;requiretls=1",
+            "v1;bogus=1",
+            "v1;requiretls=1;requiretls=1",
+            "v1;requiretls=yes",
+            "v1;priority=99",
+            "v1;priority=high",
+            "v1;notify=success,never",
+            "v1;notify=maybe",
+            "v1;ret=everything",
+            "v1;envid=a+2",
+            "v1;envid=a b",
+            "v1;holdfor=-5",
+            "v1;holdfor=60;holduntil=2030-01-01T00:00:00Z",
+            "v1;holduntil=2030-13-01T00:00:00Z",
+            "v1;by=60,x",
+            "v1;by=999999999,r",
+            "v1;by=60,r,t,extra",
+            "v1;",
+            "v1;requiretls",
+        ] {
+            assert!(SmtpSendOptions::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(SmtpSendOptions::parse(&format!("v1;envid={}", "a".repeat(600))).is_err());
+        // Mutation sweep: no truncation of a valid record
+        // panics, and any that still parses re-serializes
+        // to a record that parses to the same value.
+        for cut in 0..text.len() {
+            if let Ok(parsed) = SmtpSendOptions::parse(&text[..cut]) {
+                assert_eq!(SmtpSendOptions::parse(&parsed.serialize()).unwrap(), parsed);
+            }
+        }
+    }
+
+    #[test]
+    fn queued_message_carries_options_and_priority_header() {
+        let options = SmtpSendOptions {
+            require_tls: true,
+            mt_priority: Some(5),
+            ..Default::default()
+        };
+        let queued =
+            QueuedMessage::new_with_options("q1", "acc", "d1", &outgoing(), 1000, options.clone())
+                .unwrap();
+        assert_eq!(queued.send_options, options);
+        assert!(
+            queued.raw_message.contains("MT-PRIORITY: 5"),
+            "{}",
+            queued.raw_message
+        );
+        assert!(queued.validate().is_ok());
+        // An explicit caller header wins; no duplicate added.
+        let raw = "Subject: x\nMT-PRIORITY: -3\n\nbody\n";
+        assert_eq!(with_mt_priority_header(raw, 5), raw);
+        // Invalid options fail at queue time.
+        let bad = SmtpSendOptions {
+            mt_priority: Some(42),
+            ..Default::default()
+        };
+        assert!(
+            QueuedMessage::new_with_options("q2", "acc", "d2", &outgoing(), 1000, bad).is_err()
+        );
+    }
+
     // ---------------- SMTP submission extensions ----------------
 
     /// Minimal SMTP mock advertising caller-chosen EHLO
@@ -15816,6 +16204,7 @@ mod tests {
             state: QueueState::Queued,
             last_error: None,
             jmap_email_id: None,
+            send_options: Default::default(),
         }];
         let report = drain_queue(&mut queue, "acc", 100, |_| {
             panic!("corrupt entry must never reach the sender")

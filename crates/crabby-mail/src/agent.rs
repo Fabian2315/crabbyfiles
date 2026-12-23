@@ -61,7 +61,7 @@ use crate::sieve::{
 use crate::threading::{plan_threads_from_messages, ThreadPlan, ThreadingConfig};
 use crate::{
     Address, Attachment, ComposeDraft, FolderKind, JmapVacation, MailStore, Message, OutboxEntry,
-    PendingJmapEdit, PendingVacation, SearchQuery,
+    OutgoingMessage, PendingJmapEdit, PendingVacation, QueuedMessage, SearchQuery,
 };
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -4650,6 +4650,27 @@ impl AgentApi {
         };
         match draft.queue_outbox(now) {
             Ok(entry) => {
+                // Persistent queued entry, mirroring the GUI,
+                // carrying any compose delivery options; the
+                // GUI sync cycle is what actually sends it.
+                let from = self.from_address(&draft.account_id);
+                let outgoing = OutgoingMessage::from_draft(&draft, from, now);
+                let queued = draft
+                    .parsed_send_options()
+                    .map_err(|e| format!("cannot queue: {e}"))
+                    .and_then(|options| {
+                        QueuedMessage::new_with_options(
+                            &format!("queue-{}", draft.id),
+                            &draft.account_id,
+                            &draft.id,
+                            &outgoing,
+                            now,
+                            options,
+                        )
+                        .map_err(|e| format!("cannot queue: {e}"))
+                    })?;
+                self.store.outbox_queue.retain(|q| q.id != queued.id);
+                self.store.outbox_queue.push(queued);
                 // Materialize into the Outbox as a queued message,
                 // mirroring the GUI; it is labelled queued.
                 if let Some(outbox) = self

@@ -679,10 +679,17 @@ reads the advertised limits (`FUTURERELEASE <max>`,
 `DELIVERBY [<min>]`); garbled/hostile limit values read as
 unknown rather than guessed. Every option is gated on its
 EHLO advertisement before `MAIL FROM` and reported on
-`SmtpReceipt`. Honest limits: protocol-layer only (no compose
-UI or outbox persistence for these options, same as DSN), the
-REQUIRETLS delivery guarantee belongs to the relay chain, and
-no real-provider proof yet.
+`SmtpReceipt`. Since 2026-12-23 these options (and DSN)
+are end to end: compose delivery chips (DSN / Require TLS /
+Priority / Hold / Deadline; `src/send_options.rs`), strict
+bounded persistence on drafts and queued messages (corrupt
+records park as Failed, never silently plain), the SMTP
+drain sends exactly the queued options, MT-PRIORITY adds
+the message header at queue time, and JMAP submission
+refuses non-default options by name. Honest limits: the
+REQUIRETLS delivery guarantee belongs to the relay chain,
+ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI field,
+chip screenshots are owed, and no real-provider proof yet.
 
 ## Sieve date extension (2026-12-22)
 

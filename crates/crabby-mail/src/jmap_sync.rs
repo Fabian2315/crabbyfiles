@@ -2338,6 +2338,16 @@ pub fn submit_jmap_queued(
         std::cell::RefCell::new(Vec::new());
     let learned_ref = &learned_drafts;
     let report = drain_queue(&mut store.outbox_queue, account_id, now_unix, |queued| {
+        // JMAP EmailSubmission has no DSN/REQUIRETLS/
+        // FUTURERELEASE/DELIVERBY/MT-PRIORITY envelope here:
+        // refuse by name and keep the mail queued rather
+        // than silently dropping requested options.
+        if !queued.send_options.is_default() {
+            return Err(MailError::Unsupported(format!(
+                "JMAP submission cannot honour the requested delivery options ({}); mail stays queued - send via an SMTP account or clear the options",
+                queued.send_options.describe()
+            )));
+        }
         let identity = identities
             .iter()
             .find(|i| i.email.eq_ignore_ascii_case(&queued.envelope_from))
@@ -3292,6 +3302,7 @@ mod tests {
             state: crate::QueueState::Queued,
             last_error: None,
             jmap_email_id: None,
+            send_options: Default::default(),
         });
         let transport = Scripted::new(vec![
             ("example.com/.well-known/jmap", response(200, SESSION_JSON)),
@@ -3391,6 +3402,7 @@ mod tests {
             state: crate::QueueState::Queued,
             last_error: None,
             jmap_email_id: None,
+            send_options: Default::default(),
         });
         let transport = Scripted::new(vec![(
             "example.com/.well-known/jmap",
@@ -4160,6 +4172,7 @@ mod tests {
             state: crate::QueueState::Queued,
             last_error: None,
             jmap_email_id: Some("e9".into()),
+            send_options: Default::default(),
         });
         let transport = Scripted::new(vec![
             ("example.com/.well-known/jmap", response(200, SESSION_JSON)),

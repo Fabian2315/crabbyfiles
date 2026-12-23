@@ -3932,13 +3932,20 @@ impl App {
             outgoing.autocrypt_header =
                 build_autocrypt_header(own, &from, self.key_manager.own_prefer_encrypt).ok();
         }
-        match QueuedMessage::new(
-            &format!("queue-{}", draft.id),
-            &self.account_id,
-            &draft.id,
-            &outgoing,
-            now_unix(),
-        ) {
+        let queued = draft
+            .parsed_send_options()
+            .map_err(|e| MailError::InvalidInput(e))
+            .and_then(|options| {
+                QueuedMessage::new_with_options(
+                    &format!("queue-{}", draft.id),
+                    &self.account_id,
+                    &draft.id,
+                    &outgoing,
+                    now_unix(),
+                    options,
+                )
+            });
+        match queued {
             Ok(queued) => {
                 self.store.outbox_queue.retain(|q| q.id != queued.id);
                 self.store.outbox_queue.push(queued);
@@ -4987,6 +4994,7 @@ fn vacation_card(w: f32, h: f32, local: bool) -> Rect {
     let cw = 640.0f32.min(w - 64.0);
     // Local form carries the repeat-window/addresses row.
     let ch = (if local { 640.0f32 } else { 560.0f32 }).min(h - 80.0);
+    let ch = (if local { 640.0f32 } else { 560.0 }).min(h - 80.0);
     Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
 }
 
@@ -5143,7 +5151,7 @@ fn compose_rects(card: Rect, attachment_count: usize) -> ([Rect; 6], [Rect; 4]) 
         row(120.0),
         row(166.0),
         row(212.0),
-        Rect::new(x, body_y, w, (card.bottom() - 76.0) - body_y),
+        Rect::new(x, body_y, w, (card.bottom() - 118.0) - body_y),
         Rect::new(x, card.y() + 266.0, w - 116.0, 38.0),
     ];
     let queue = Rect::new(
@@ -5166,6 +5174,21 @@ fn compose_pgp_rects(card: Rect) -> [Rect; 2] {
         Rect::new(x + 116.0, card.bottom() - 60.0, 104.0, 38.0),
         Rect::new(x + 228.0, card.bottom() - 60.0, 118.0, 38.0),
     ]
+}
+
+/// Delivery-option chips (DSN / Require TLS / Priority /
+/// Hold / Deadline) on their own row above the compose
+/// note, so the footer stays uncrowded.
+fn compose_delivery_rects(card: Rect) -> [Rect; 5] {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let chip_w = (w - 4.0 * 8.0) / 5.0;
+    let y = card.bottom() - 112.0;
+    let mut rects = [Rect::new(x, y, chip_w, 32.0); 5];
+    for (i, rect) in rects.iter_mut().enumerate() {
+        *rect = Rect::new(x + i as f32 * (chip_w + 8.0), y, chip_w, 32.0);
+    }
+    rects
 }
 
 /// Leap-16 PGP mode chip in the compose header (PGP/MIME
@@ -7500,6 +7523,27 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if on { Color::WHITE } else { t.text },
         );
     }
+    // Delivery-option chips: state lives on the draft, so a
+    // restored draft shows exactly what will be queued.
+    let (delivery_form, delivery_err) =
+        DeliveryOptionsForm::from_draft_text(draft.send_options.as_deref());
+    for (i, rect) in compose_delivery_rects(card).iter().enumerate() {
+        let on = delivery_form.chip_on(i);
+        p.rounded_rect(*rect, 9.0, if on { BRAND } else { t.control });
+        p.border(*rect, 9.0, 1.0, if on { BRAND } else { t.border });
+        text.draw_center(
+            p,
+            &text.fit(&delivery_form.chip_label(i), 12.0, rect.width() - 12.0),
+            rect.center().x,
+            rect.center().y + 4.5,
+            12.0,
+            if on { Color::WHITE } else { t.text },
+        );
+    }
+    let note = match &delivery_err {
+        Some(e) => format!("Stored delivery options are invalid: {e}"),
+        None => note,
+    };
     // Note sits in the gap above the footer buttons, full
     // card width (Leap-16: the old slot between Encrypt and
     // Save draft was ~20px and clipped to "Que...").
@@ -12556,6 +12600,19 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 "Remove attachment".into(),
             );
         }
+        let (delivery_form, _) = DeliveryOptionsForm::from_draft_text(
+            app.compose
+                .as_ref()
+                .and_then(|c| c.draft.send_options.as_deref()),
+        );
+        for (i, r) in compose_delivery_rects(card).iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("compose-delivery-{i}"),
+                delivery_form.chip_a11y_label(i),
+            );
+        }
         for (i, key) in ["discard", "save_draft", "queue_send", "attach"]
             .iter()
             .enumerate()
@@ -13682,6 +13739,23 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 };
             }
             return;
+        }
+        for (i, r) in compose_delivery_rects(card).iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.compose {
+                    let (mut form, err) =
+                        DeliveryOptionsForm::from_draft_text(state.draft.send_options.as_deref());
+                    if let Some(e) = err {
+                        state.note = format!(
+                            "Stored delivery options are invalid ({e}); fix or discard this draft - they will not be silently dropped."
+                        );
+                    } else {
+                        state.note = form.apply_chip(i);
+                        state.draft.set_send_options(&form.options, now_unix());
+                    }
+                }
+                return;
+            }
         }
         if buttons[0].contains(pt) {
             app.compose = None;

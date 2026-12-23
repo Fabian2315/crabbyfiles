@@ -181,6 +181,28 @@ version (currently 0.2.0, pre-release; packaging prep on
   navigation recording into the store, shell
   seeding/persistence adoption, executing extension code,
   and real-Windows Browser TLS proof remain owed.
+### Mail: SMTP submission options end to end (2026-12-23)
+- **Compose/outbox half of DSN + REQUIRETLS + FUTURERELEASE
+  + DELIVERBY + MT-PRIORITY** (AI-assisted, Roshan-directed;
+  chief lane 3), closing the owed half named in
+  `crates/crabby-mail/GAPS.md` (the protocol layer landed
+  2026-12-22). Strict bounded `SmtpSendOptions`
+  serialize/parse (unknown/duplicate/out-of-range refused
+  by name, mutation-tested), persisted on `ComposeDraft`
+  and `QueuedMessage` (old stores load as plain; a corrupt
+  queued record parks as Failed with the reason named,
+  never a silent plain send), compose delivery chips
+  (DSN / Require TLS / Priority / Hold / Deadline) over a
+  tested form model (`src/send_options.rs`) with a11y
+  labels, queueing carries options draft -> outbox on the
+  GUI, agent and vacation paths, the SMTP drain sends
+  exactly the queued options, MT-PRIORITY adds the
+  RFC 6710 message header at queue time, and JMAP
+  submission refuses non-default options by name leaving
+  mail queued. Honest limits: no real-provider proof,
+  chip screenshots (Light/Dark/Glass) owed,
+  ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI
+  field (they persist and send when set on the draft).
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
