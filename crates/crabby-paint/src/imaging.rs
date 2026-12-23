@@ -49,7 +49,7 @@
 use std::collections::HashMap;
 
 use crate::canvas::{clamp_or, Canvas, MAX_CANVAS_DIM};
-use crate::document::{sanitized_opacity, Selection};
+use crate::document::Selection;
 use crate::paint_ops::StrokePoint;
 use crate::palette::{color_distance, rgb_to_hsl};
 
@@ -494,17 +494,16 @@ fn set_sat(rgb: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 /// The blended RGB (0..=1 per channel) of `src` over `dst`
-/// under `mode`, before alpha compositing. Inputs clamp to
-/// 0..=1; non-finite inputs are treated as 0.
+/// under `mode`, before alpha compositing. Inputs outside
+/// 0..=1 read `[NaN; 3]` instead of clamping (proof21).
 pub fn extra_blend_rgb(mode: ExtraBlendMode, dst: [f32; 3], src: [f32; 3]) -> [f32; 3] {
-    let clean = |v: [f32; 3]| {
-        [
-            clamp_or(v[0], 0.0, 1.0, 0.0),
-            clamp_or(v[1], 0.0, 1.0, 0.0),
-            clamp_or(v[2], 0.0, 1.0, 0.0),
-        ]
-    };
-    let (dst, src) = (clean(dst), clean(src));
+    if dst
+        .iter()
+        .chain(src.iter())
+        .any(|v| !(0.0..=1.0).contains(v))
+    {
+        return [f32::NAN; 3];
+    }
     match mode {
         ExtraBlendMode::Hue => set_lum(
             set_sat(
@@ -536,11 +535,15 @@ pub fn extra_blend_rgb(mode: ExtraBlendMode, dst: [f32; 3], src: [f32; 3]) -> [f
 /// and the pixel's own alpha with the same W3C
 /// premultiplied formula as `document::blend_layer_pixel`
 /// (a transparent backdrop's stored RGB cannot contaminate
-/// the result; non-finite opacity means invisible).
+/// the result; opacity outside 0..=1 reads transparent
+/// black, proof21).
 pub fn blend_extra_pixel(dst: u32, src: u32, opacity: f32, mode: ExtraBlendMode) -> u32 {
-    let src_a = ((src >> 24) & 0xff) as f32 * sanitized_opacity(opacity);
+    if !(0.0..=1.0).contains(&opacity) {
+        return 0;
+    }
+    let src_a = ((src >> 24) & 0xff) as f32 * opacity;
     if src_a <= 0.5 {
-        return dst;
+        return if dst >> 24 == 0 { 0 } else { dst };
     }
     let a_s = src_a / 255.0;
     let a_b = ((dst >> 24) & 0xff) as f32 / 255.0;
@@ -1690,10 +1693,11 @@ mod tests {
             blend_extra_pixel(0xffc0c0c0, 0xff202020, 1.0, ExtraBlendMode::PinLight),
             0xff404040
         );
-        // Opacity 0 / NaN / transparent source: backdrop kept.
+        // Opacity 0 / transparent source: backdrop kept.
+        // NaN opacity refuses (proof21).
         for mode in ExtraBlendMode::ALL {
             assert_eq!(blend_extra_pixel(dst, 0xff00ff00, 0.0, mode), dst);
-            assert_eq!(blend_extra_pixel(dst, 0xff00ff00, f32::NAN, mode), dst);
+            assert_eq!(blend_extra_pixel(dst, 0xff00ff00, f32::NAN, mode), 0);
             assert_eq!(blend_extra_pixel(dst, 0x0000ff00, 1.0, mode), dst);
         }
         // Half opacity lands between backdrop and full blend.
@@ -1722,9 +1726,9 @@ mod tests {
         // Color with grey src desaturates to dst luminance.
         let out = extra_blend_rgb(ExtraBlendMode::Color, dst, [0.5, 0.5, 0.5]);
         assert!((out[0] - out[1]).abs() < 0.01 && (out[1] - out[2]).abs() < 0.01);
-        // Non-finite inputs never produce NaN channels.
+        // Out-of-range inputs refuse as NaN (proof21).
         let out = extra_blend_rgb(ExtraBlendMode::Hue, [f32::NAN, 2.0, -1.0], src);
-        assert!(out.iter().all(|c| c.is_finite()));
+        assert!(out.iter().all(|c| c.is_nan()));
     }
 
     #[test]

@@ -119,16 +119,6 @@ impl Rng {
     }
 }
 
-/// Sanitise a parameter: non-finite becomes `fallback`, then
-/// clamp into `lo..=hi` (assumes `lo <= hi`, both finite).
-fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 fn rgb(px: u32) -> [f32; 3] {
     // Fully transparent pixels are canonical transparent
     // black: stored RGB is invisible and must not drive
@@ -469,7 +459,10 @@ pub fn guided_filter_canvas(
 
 /// Guided feathering: refine a coarse alpha `mask` (values
 /// `0..=1`, canvas geometry) so its transition band snaps
-/// to the canvas's own edges. Returns the refined mask.
+/// to the canvas's own edges. Returns the refined mask, or
+/// `None` when the refinement overshoots `0..=1` by more
+/// than float dust (proof21: clamping reported a mask the
+/// filter never produced).
 pub fn guided_feather(canvas: &Canvas, mask: &[f32], radius: u32, eps: f32) -> Option<Vec<f32>> {
     let (w, h, n) = checked(canvas, MAX_LEAP15_PIXELS)?;
     if mask.len() != n || mask.iter().any(|v| !(0.0..=1.0).contains(v)) {
@@ -477,7 +470,19 @@ pub fn guided_feather(canvas: &Canvas, mask: &[f32], radius: u32, eps: f32) -> O
     }
     let guide = luma_field(canvas);
     let refined = guided_filter_field(&guide, mask, w, h, radius, eps)?;
-    Some(refined.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect())
+    mask_in_range(refined)
+}
+
+/// A refined alpha field, refused when it leaves `0..=1`
+/// by more than float dust; dust at the bounds is exact.
+fn mask_in_range(refined: Vec<f32>) -> Option<Vec<f32>> {
+    if refined
+        .iter()
+        .any(|v| !v.is_finite() || *v < -1e-6 || *v > 1.0 + 1e-6)
+    {
+        return None;
+    }
+    Some(refined.iter().map(|v| v.clamp(0.0, 1.0)).collect())
 }
 
 /// Detail enhancement: guided base layer plus `amount` times
@@ -2480,7 +2485,8 @@ pub fn bit_plane(canvas: &Canvas, bit: u32) -> Option<Canvas> {
 /// field (e.g. a coarse alpha matte or depth map) is
 /// bilinearly upsampled to the guide canvas geometry, then
 /// refined with the guided filter so its edges snap to the
-/// guide's structure. Output is clamped to `0..=1`.
+/// guide's structure. `None` when the refinement overshoots
+/// `0..=1` by more than float dust (proof21).
 pub fn guided_upsample(
     guide: &Canvas,
     low: &[f32],
@@ -2520,7 +2526,7 @@ pub fn guided_upsample(
     }
     let guide_luma = luma_field(guide);
     let refined = guided_filter_field(&guide_luma, &up, w, h, radius, eps)?;
-    Some(refined.iter().map(|v| sane(*v, 0.0, 1.0, 0.0)).collect())
+    mask_in_range(refined)
 }
 
 /// Density-driven Poisson-disk sampling over a canvas:

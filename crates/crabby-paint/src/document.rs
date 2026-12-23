@@ -162,13 +162,10 @@ impl BlendMode {
     }
 }
 
-/// Blend one layer pixel over the composite beneath it, honouring
-/// layer opacity (0..=1) and the layer pixel's own alpha.
-/// Layer opacity as actually applied: finite values clamp to
-/// 0..=1 and a non-finite opacity (hand-edited project, stray
-/// NaN through the pub field) means invisible rather than
-/// poisoning the composite -- a NaN here used to fall through
-/// every comparison and erase the backdrop to transparent.
+/// Layer opacity as a sanitised value, for callers who
+/// explicitly want clamping. Consumers refuse an opacity
+/// outside 0..=1 instead of applying this silently
+/// (proof21).
 pub fn sanitized_opacity(opacity: f32) -> f32 {
     if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
@@ -177,10 +174,18 @@ pub fn sanitized_opacity(opacity: f32) -> f32 {
     }
 }
 
+/// Blend one layer pixel over the composite beneath it,
+/// honouring layer opacity (0..=1) and the layer pixel's
+/// own alpha. An opacity outside 0..=1 reads transparent
+/// black (proof21) rather than a clamped/invisible blend
+/// reported as the requested one.
 pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u32 {
-    let src_a = ((src >> 24) & 0xff) as f32 * sanitized_opacity(opacity);
+    if !(0.0..=1.0).contains(&opacity) {
+        return 0;
+    }
+    let src_a = ((src >> 24) & 0xff) as f32 * opacity;
     if src_a <= 0.5 {
-        return dst;
+        return if dst >> 24 == 0 { 0 } else { dst };
     }
     if mode == BlendMode::Normal {
         let a = src_a.round() as u32;
@@ -215,9 +220,11 @@ pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u
 /// A non-destructive adjustment carried by an
 /// adjustment layer: at flatten time it transforms the
 /// composite of everything beneath it instead of contributing
-/// pixels of its own. Parameters are clamped by
-/// [`Adjustment::sanitized`] on every use, so a hand-edited
-/// project file or a stray NaN can never poison the composite.
+/// pixels of its own. [`Adjustment::sanitized`] clamps
+/// parameters for callers who explicitly want that;
+/// consumers refuse an adjustment whose parameters are
+/// outside their documented ranges instead of applying a
+/// sanitised different effect (proof21).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Adjustment {
     Invert,
@@ -388,6 +395,17 @@ impl Adjustment {
         }
     }
 
+    /// True when every parameter is already in its
+    /// documented range (hue shift: any finite angle, which
+    /// wraps exactly). The producer invariant consumers
+    /// require (proof21).
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            Adjustment::HueShift { degrees } => degrees.is_finite(),
+            other => other.sanitized() == other,
+        }
+    }
+
     /// True for kinds that read neighbouring pixels (or the
     /// whole histogram) and therefore only take effect through
     /// [`Adjustment::apply_to_canvas`]; `apply_pixel` is the
@@ -414,6 +432,11 @@ impl Adjustment {
     /// flattens to the same pixels the destructive button
     /// would have produced.
     pub fn apply_pixel(self, px: u32) -> u32 {
+        if !self.is_valid() {
+            // Refusal sentinel (proof21), not the sanitised
+            // effect and not identity.
+            return 0;
+        }
         // Fully transparent stays canonical transparent
         // black, matching the destructive Canvas ops
         // (proof round 5).
@@ -432,7 +455,7 @@ impl Adjustment {
                 | ((g.clamp(0.0, 255.0).round() as u32) << 8)
                 | (b.clamp(0.0, 255.0).round() as u32)
         };
-        match self.sanitized() {
+        match self {
             Adjustment::Invert => alpha | (!px & 0x00ff_ffff),
             Adjustment::Grayscale => {
                 let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).round();
@@ -513,30 +536,31 @@ impl Adjustment {
     /// used to clone and re-filter the whole composite on
     /// every flatten).
     fn is_identity(self) -> bool {
-        matches!(
-            self.sanitized(),
-            Adjustment::Saturation { scale: 1.0 }
-                | Adjustment::HueShift { degrees: 0.0 }
-                | Adjustment::Gamma { gamma: 1.0 }
-                | Adjustment::Levels {
-                    black: 0.0,
-                    white: 1.0
-                }
-                | Adjustment::BrightnessContrast {
-                    brightness: 0.0,
-                    contrast: 1.0
-                }
-                | Adjustment::Posterize { levels: 255 }
-                | Adjustment::Vignette { strength: 0.0, .. }
-        )
+        self.is_valid()
+            && matches!(
+                self.sanitized(),
+                Adjustment::Saturation { scale: 1.0 }
+                    | Adjustment::HueShift { degrees: 0.0 }
+                    | Adjustment::Gamma { gamma: 1.0 }
+                    | Adjustment::Levels {
+                        black: 0.0,
+                        white: 1.0
+                    }
+                    | Adjustment::BrightnessContrast {
+                        brightness: 0.0,
+                        contrast: 1.0
+                    }
+                    | Adjustment::Posterize { levels: 255 }
+                    | Adjustment::Vignette { strength: 0.0, .. }
+            )
     }
 
     pub fn apply_to_canvas(self, canvas: &mut Canvas) {
         let expected = (canvas.width as u64).checked_mul(canvas.height as u64);
-        if expected != Some(canvas.pixels.len() as u64) || self.is_identity() {
+        if expected != Some(canvas.pixels.len() as u64) || !self.is_valid() || self.is_identity() {
             return;
         }
-        match self.sanitized() {
+        match self {
             Adjustment::Blur => canvas.blur(),
             Adjustment::Sharpen => canvas.sharpen(),
             Adjustment::Emboss => canvas.emboss(),
@@ -582,7 +606,10 @@ impl Adjustment {
     /// as a layer pixel used to inflate alpha 128 -> 192
     /// under Multiply).
     fn composite_over(self, dst: &mut Canvas, layer: &Layer) {
-        let opacity = sanitized_opacity(layer.opacity);
+        if !self.is_valid() || !(0.0..=1.0).contains(&layer.opacity) {
+            return;
+        }
+        let opacity = layer.opacity;
         if opacity <= 0.0 {
             return;
         }
@@ -818,7 +845,9 @@ impl Layer {
             format!("{} adjustment", adjustment.label()),
             Canvas::new(width, height, 0x0000_0000),
         );
-        layer.adjustment = Some(adjustment.sanitized());
+        // Stored as given: sanitising here would hide an
+        // invalid adjustment from flatten's refusal.
+        layer.adjustment = Some(adjustment);
         layer
     }
     pub fn is_adjustment(&self) -> bool {
@@ -1195,12 +1224,12 @@ impl Layer {
     /// Effective opacity at canvas coordinates (mask sampled
     /// by position; outside the layer is unmasked).
     fn effective_opacity_at(&self, x: u32, y: u32) -> f32 {
-        sanitized_opacity(self.opacity) * self.mask_at(x, y) as f32 / 255.0
+        self.opacity * self.mask_at(x, y) as f32 / 255.0
     }
 
     /// Effective opacity of one pixel: layer opacity x mask.
     fn effective_opacity(&self, index: usize) -> f32 {
-        let opacity = sanitized_opacity(self.opacity);
+        let opacity = self.opacity;
         if self.has_mask() {
             // An index past this layer's mask (an adjustment
             // layer smaller than the composite beneath it)
@@ -1788,7 +1817,8 @@ impl Document {
     /// and can be hidden, masked, reordered or deleted without
     /// touching the layers below. False at the layer cap.
     pub fn add_adjustment_layer(&mut self, adjustment: Adjustment) -> bool {
-        if self.layers.len() >= MAX_LAYERS
+        if !adjustment.is_valid()
+            || self.layers.len() >= MAX_LAYERS
             || !self.within_pixel_budget(self.layers.len() + 1, self.width, self.height)
         {
             return false;
@@ -1811,7 +1841,7 @@ impl Document {
     /// default "<kind> adjustment" name, so a user-renamed
     /// layer (project files can carry any name) keeps its name.
     pub fn set_active_adjustment(&mut self, adjustment: Adjustment) -> bool {
-        if !self.normalize_active() {
+        if !adjustment.is_valid() || !self.normalize_active() {
             return false;
         }
         let layer = self.active_layer_mut();
@@ -1821,7 +1851,7 @@ impl Document {
         if layer.name == format!("{} adjustment", old.label()) {
             layer.name = format!("{} adjustment", adjustment.label());
         }
-        layer.adjustment = Some(adjustment.sanitized());
+        layer.adjustment = Some(adjustment);
         true
     }
 
@@ -1954,12 +1984,15 @@ impl Document {
         if !top.visible {
             return None; // removing a hidden layer is exact
         }
+        if !(0.0..=1.0).contains(&top.opacity) || top.adjustment.is_some_and(|a| !a.is_valid()) {
+            return Some("Cannot merge a layer with invalid opacity or adjustment parameters.");
+        }
         if !below.visible {
             return Some(
                 "Cannot merge into a hidden layer: the result would disappear. Show it first.",
             );
         }
-        if sanitized_opacity(below.opacity) != 1.0 {
+        if below.opacity != 1.0 {
             return Some("Cannot merge into a translucent layer: set its opacity to 100% first.");
         }
         if below.blend != BlendMode::Normal {
@@ -2075,6 +2108,19 @@ impl Document {
     /// the only copy on screen and deleting characters really
     /// removes glyphs. Export always uses plain `flatten`.
     pub fn flatten_excluding(&self, exclude: Option<(usize, u64)>) -> Canvas {
+        // A visible layer with invalid opacity/adjustment
+        // refuses the whole export (empty canvas, proof21)
+        // instead of flattening a clamped/sanitised image
+        // reported as the document. Hidden layers do not
+        // block it; invalid document dimensions already read
+        // as the empty canvas via `Canvas::new`.
+        if self.layers.iter().any(|layer| {
+            layer.visible
+                && (!(0.0..=1.0).contains(&layer.opacity)
+                    || layer.adjustment.is_some_and(|a| !a.is_valid()))
+        }) {
+            return Canvas::new(0, 0, 0);
+        }
         let mut out = Canvas::new(self.width, self.height, 0x0000_0000);
         for (li, layer) in self.layers.iter().enumerate() {
             if !layer.visible {
@@ -3071,7 +3117,7 @@ mod tests {
         }
         // Hue shift: red rotated 120 degrees is green, alpha kept,
         // grey is unchanged, full turn is identity (within HSV
-        // round-trip rounding), NaN sanitizes to identity.
+        // round-trip rounding); NaN refuses (0, proof21).
         let green = Adjustment::HueShift { degrees: 120.0 }.apply_pixel(RED);
         assert_eq!(green, 0xff00_ff00);
         assert_eq!(
@@ -3080,7 +3126,7 @@ mod tests {
         );
         assert_eq!(
             Adjustment::HueShift { degrees: f32::NAN }.apply_pixel(0xff10_243e),
-            0xff10_243e
+            0
         );
         assert_eq!(
             Adjustment::BrightnessContrast {
@@ -3576,24 +3622,20 @@ mod tests {
 
     #[test]
     fn hostile_opacity_and_mask_stamp_never_poison_or_hang() {
-        // NaN/inf opacity is invisible, not backdrop-erasing,
-        // for normal and non-normal blends alike.
-        for opacity in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
-            assert_eq!(
-                blend_layer_pixel(WHITE, RED, opacity, BlendMode::Normal),
-                WHITE
-            );
+        // Out-of-range opacity refuses (0 sentinel at pixel
+        // level; empty flatten, proof21).
+        for opacity in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 2.0] {
+            assert_eq!(blend_layer_pixel(WHITE, RED, opacity, BlendMode::Normal), 0);
             assert_eq!(
                 blend_layer_pixel(WHITE, RED, opacity, BlendMode::Multiply),
-                WHITE
+                0
             );
         }
-        assert_eq!(blend_layer_pixel(WHITE, RED, 2.0, BlendMode::Normal), RED);
         let mut doc = Document::new(4, 4, WHITE);
         doc.add_layer();
         doc.active_canvas_mut().clear(RED);
         doc.layers[1].opacity = f32::NAN;
-        assert_eq!(doc.flatten().get(1, 1), Some(WHITE));
+        assert_eq!((doc.flatten().width, doc.flatten().height), (0, 0));
         // NaN stamp: no mutation, no mask created.
         let layer = doc.active_layer_mut();
         assert_eq!(layer.paint_mask_stamp(f32::NAN, 1.0, 2.0, 0, 1.0), 0);
@@ -4233,12 +4275,11 @@ mod tests {
                 let out = chan(blend_layer_pixel(dst, 0xff80_8080, 1.0, mode)) as i32;
                 assert!((out - d as i32).abs() <= 1, "{mode:?} d={d} -> {out}");
             }
-            // Zero / hostile opacity never changes dst.
-            for opacity in [0.0, f32::NAN, f32::INFINITY, -1.0] {
-                assert_eq!(
-                    blend_layer_pixel(dst, RED, opacity, BlendMode::Multiply),
-                    dst
-                );
+            // Zero opacity keeps dst; hostile opacity
+            // refuses (proof21).
+            assert_eq!(blend_layer_pixel(dst, RED, 0.0, BlendMode::Multiply), dst);
+            for opacity in [f32::NAN, f32::INFINITY, -1.0] {
+                assert_eq!(blend_layer_pixel(dst, RED, opacity, BlendMode::Multiply), 0);
             }
         }
         // Overlay/HardLight neutral grey is exact at the

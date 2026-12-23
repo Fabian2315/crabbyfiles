@@ -181,12 +181,19 @@ mod tests {
         let identity = MeshWarp::new(2, 2);
         assert_eq!(identity.energy(), 0.0);
         assert_eq!(identity.max_displacement(), 0.0);
-        // Canvas dims past the canvas cap: no fold report.
+        // Canvas dims past the canvas cap: refusal sentinel,
+        // not an empty "no folds" report (proof21).
         let mut folded = MeshWarp::new(2, 2);
         folded.set_point(1, 0, -100.0, 0.0);
         assert!(!folded.folded_cells(100, 100).is_empty());
-        assert!(folded.folded_cells(8193, 100).is_empty());
-        assert!(folded.folded_cells(100, u32::MAX).is_empty());
+        assert_eq!(
+            folded.folded_cells(8193, 100),
+            vec![(usize::MAX, usize::MAX)]
+        );
+        assert_eq!(
+            folded.folded_cells(100, u32::MAX),
+            vec![(usize::MAX, usize::MAX)]
+        );
     }
     #[test]
     fn proof20_distance_field_forged_magnitude() {

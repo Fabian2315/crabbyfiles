@@ -178,30 +178,16 @@ fn canvas_consistent(canvas: &Canvas) -> bool {
         && canvas.pixels.len() as u64 == canvas.width as u64 * canvas.height as u64
 }
 
-/// Repair a canvas to the invariant: clamp dimensions and
-/// resize the pixel buffer (truncate / pad transparent).
-/// Most pixels the repair below will materialise: each
-/// side was capped separately, so a forged 65536x65536
-/// canvas with an empty buffer forced a 256 MiB
-/// allocation in `AgentApi::new` (proof round 14).
+/// Pixel cap for agent canvas work.
 pub const MAX_AGENT_CANVAS_PIXELS: u64 = 16_777_216;
 
-fn sanitize_canvas(canvas: &mut Canvas) {
-    canvas.width = canvas.width.clamp(1, MAX_AGENT_CANVAS_DIM);
-    canvas.height = canvas.height.clamp(1, MAX_AGENT_CANVAS_DIM);
-    // Only the repair allocation is capped: a canvas whose
-    // buffer already backs a larger geometry keeps it.
-    let declared = canvas.width as u64 * canvas.height as u64;
-    if declared > MAX_AGENT_CANVAS_PIXELS && canvas.pixels.len() as u64 != declared {
-        canvas.height = (MAX_AGENT_CANVAS_PIXELS / canvas.width as u64).max(1) as u32;
-    }
-    let want = canvas.width as usize * canvas.height as usize;
-    canvas.pixels.resize(want, 0);
-}
-
 impl AgentApi {
-    pub fn new(mut canvas: Canvas, permissions: AgentPermissions) -> Self {
-        sanitize_canvas(&mut canvas);
+    /// Wrap `canvas` as given (proof21): a hostile/inconsistent
+    /// canvas is preserved and reported by `health`, with
+    /// verbs refusing through `require_consistent`, instead
+    /// of being clamped/truncated/padded into a different
+    /// canvas that then reports healthy.
+    pub fn new(canvas: Canvas, permissions: AgentPermissions) -> Self {
         Self {
             canvas,
             history: History::default(),
@@ -613,6 +599,8 @@ impl AgentApi {
 
     /// Statistics of a procedural pattern field at canvas
     /// size (read-only; Leap-10), without rendering it.
+    /// Canvases past 256px on either axis refuse rather
+    /// than reporting preview-size statistics (proof21).
     /// `pattern` is a `PatternKind` name ("clouds", "marble",
     /// "wood", "checker", "bricks", "cells", "cracks",
     /// "ridged", "warped").
@@ -631,12 +619,12 @@ impl AgentApi {
         }
         let kind = PatternKind::from_name(pattern)
             .ok_or_else(|| format!("unknown pattern {:?}", sanitize(pattern, 16)))?;
+        if self.canvas.width > 256 || self.canvas.height > 256 {
+            return Err("canvas too large for pattern stats".into());
+        }
         let mut spec = PatternSpec::new(kind, seed);
         spec.scale = scale;
-        // Preview at a bounded size: statistics, not pixels.
-        let width = self.canvas.width.min(256);
-        let height = self.canvas.height.min(256);
-        let field = procedural::pattern_field(&spec, width, height)
+        let field = procedural::pattern_field(&spec, self.canvas.width, self.canvas.height)
             .ok_or_else(|| String::from("canvas size cannot be pattern-planned"))?;
         procedural::field_stats(&field).ok_or_else(|| "pattern field has no finite samples".into())
     }
@@ -656,12 +644,11 @@ impl AgentApi {
         self.require_consistent()?;
         let mesh = MeshWarp::from_displacements(cols, rows, displacements)
             .ok_or_else(|| String::from("displacement count does not match the mesh grid"))?;
-        Ok((
-            mesh.energy(),
-            mesh.max_displacement(),
-            mesh.folded_cells(self.canvas.width, self.canvas.height)
-                .len(),
-        ))
+        let folded = mesh.folded_cells(self.canvas.width, self.canvas.height);
+        if folded == [(usize::MAX, usize::MAX)] {
+            return Err("mesh does not span the canvas".into());
+        }
+        Ok((mesh.energy(), mesh.max_displacement(), folded.len()))
     }
 
     /// Harris corners of the canvas (read-only; Leap-11
@@ -671,6 +658,10 @@ impl AgentApi {
             return Err("permission denied: agent may not read the canvas".into());
         }
         self.require_consistent()?;
+        if !(0.0..=1.0).contains(&threshold) || !(1..=register::MAX_CORNERS).contains(&max_corners)
+        {
+            return Err("corner threshold/count out of range".into());
+        }
         Ok(register::harris_corners(
             &self.canvas,
             threshold,
@@ -769,15 +760,19 @@ impl AgentApi {
             return Err("permission denied: agent may not read the canvas".into());
         }
         self.require_consistent()?;
-        let corners = register::harris_corners(&self.canvas, 0.01, max_corners.min(512));
+        if !(1..=512).contains(&max_corners) {
+            return Err("max_corners out of range".into());
+        }
+        let corners = register::harris_corners(&self.canvas, 0.01, max_corners);
         let points: Vec<(f32, f32)> = corners.iter().map(|c| (c.x as f32, c.y as f32)).collect();
         let tri = triangulate::delaunay(&points)
             .ok_or_else(|| String::from("corner set is not triangulable"))?;
-        Ok((
-            tri.points.len(),
-            tri.triangles.len(),
-            tri.min_angle_degrees().unwrap_or(0.0),
-        ))
+        // No triangles means no minimum angle; reporting
+        // 0.0 fabricated a degenerate triangulation.
+        let min_angle = tri
+            .min_angle_degrees()
+            .ok_or_else(|| String::from("corner set has no triangles"))?;
+        Ok((tri.points.len(), tri.triangles.len(), min_angle))
     }
 
     /// Noise and sharpness summary (read-only; Leap-13):
@@ -929,7 +924,9 @@ impl AgentApi {
         if self.canvas.width > 256 || self.canvas.height > 256 {
             return Err("canvas too large for stipple report".into());
         }
-        let count = count.clamp(1, 512);
+        if !(1..=512).contains(&count) {
+            return Err("stipple count out of range".into());
+        }
         let points = leap15::stipple_points(&self.canvas, count, 16, 1.0, 42)
             .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
         leap15::sample_report(
@@ -1734,8 +1731,8 @@ impl AgentApi {
             );
             return Err("nothing to undo".into());
         }
-        // A host-pushed history entry may be inconsistent.
-        sanitize_canvas(&mut self.canvas);
+        // History refuses inconsistent snapshots/current
+        // canvases, so no repair is needed here (proof21).
         self.redo_depth = self.redo_depth.saturating_add(1);
         self.log(
             now,
@@ -1759,7 +1756,6 @@ impl AgentApi {
             );
             return Err("nothing to redo".into());
         }
-        sanitize_canvas(&mut self.canvas);
         self.redo_depth = self.redo_depth.saturating_sub(1);
         self.log(
             now,
@@ -2042,7 +2038,7 @@ impl AgentApi {
                 return Err("heads must be \"end\", \"start\" or \"both\"".into());
             }
         };
-        if !width.is_finite() || width <= 0.0 || width > 256.0 {
+        if !(0.5..=256.0).contains(&width) {
             self.log(
                 now,
                 "draw_arrow",
@@ -2050,7 +2046,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("arrow width must be finite and within 0..=256".into());
+            return Err("arrow width must be finite and within 0.5..=256".into());
         }
         if x0 == x1 && y0 == y1 {
             self.log(
@@ -2063,9 +2059,24 @@ impl AgentApi {
             return Err("arrow start and end must differ".into());
         }
         let mut probe = self.canvas.clone();
-        studio::arrow_shape(
-            &mut probe, x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, 0.0, 0.0, heads, color,
-        );
+        // Explicit default head size; a shaft too short for
+        // it refuses instead of drawing a clamped head and
+        // reporting success (proof21).
+        let head_len = (width * 4.0).max(10.0);
+        let head_half = (width * 2.0).max(5.0);
+        if !studio::arrow_shape(
+            &mut probe, x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, head_len, head_half,
+            heads, color,
+        ) {
+            self.log(
+                now,
+                "draw_arrow",
+                "refused: arrow head does not fit the shaft".into(),
+                false,
+                "no state changed",
+            );
+            return Err("arrow head does not fit the shaft".into());
+        }
         let changed = self.commit_if_changed(probe);
         self.log(
             now,
@@ -2093,7 +2104,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<usize, String> {
         self.gate("draw_bezier", confirmed, now)?;
-        if !width.is_finite() || width <= 0.0 || width > 256.0 {
+        if !(0.5..=256.0).contains(&width) {
             self.log(
                 now,
                 "draw_bezier",
@@ -2101,7 +2112,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("curve width must be finite and within 0..=256".into());
+            return Err("curve width must be finite and within 0.5..=256".into());
         }
         let mut probe = self.canvas.clone();
         let segments = studio::draw_quadratic_bezier(
@@ -2164,9 +2175,18 @@ impl AgentApi {
                         .into(),
                 );
             }
+        };
+        if !mode.is_valid() {
+            self.log(
+                now,
+                "stamp_symmetric",
+                "refused: radial sectors out of range".into(),
+                false,
+                "no state changed",
+            );
+            return Err("radial sectors must be within 2..=16".into());
         }
-        .sanitized();
-        if !radius.is_finite() || radius <= 0.0 || radius > studio::MAX_STUDIO_RADIUS {
+        if !(0.5..=studio::MAX_STUDIO_RADIUS).contains(&radius) {
             self.log(
                 now,
                 "stamp_symmetric",
@@ -2174,7 +2194,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err("stamp radius must be finite and within 0..=256".into());
+            return Err("stamp radius must be finite and within 0.5..=256".into());
         }
         let mut probe = self.canvas.clone();
         let stamps = studio::stamp_symmetric(
@@ -2475,14 +2495,17 @@ mod tests {
 
     #[test]
     fn inconsistent_canvas_never_panics() {
-        // Hand-built hostile geometry is repaired on entry...
+        // Hand-built hostile geometry is preserved and
+        // reported, not repaired into a healthy canvas
+        // (proof21).
         let hostile = Canvas {
             width: 65_536,
             height: 65_536,
             pixels: Vec::new(),
         };
         let api = AgentApi::new(hostile, AgentPermissions::default());
-        assert_eq!(api.info().unwrap().width, MAX_AGENT_CANVAS_DIM);
+        assert!(!api.health().unwrap().consistent);
+        assert!(api.info().is_err());
         // ...and post-construction mutation via public fields
         // is refused on every verb instead of indexing panics.
         let mut api = control_api();

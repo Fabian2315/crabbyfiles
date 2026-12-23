@@ -617,11 +617,12 @@ mod tests {
         // Cube strictness.
         assert!(parse_cube(&format!("LUT_1D_SIZE 2\n{text}")).is_err());
         assert!(parse_cube(&text.replace("DOMAIN_MAX 2 2 2", "DOMAIN_MAX 2 2 2 2")).is_err());
-        // Tone: NaNs do not hide a valid curve; inf clamps near.
+        // Tone: hostile points refuse the whole curve
+        // (proof21); they are not dropped to reveal another.
         let mut pts = vec![(f32::NAN, f32::NAN); 64];
         pts.extend([(0.0, 0.0), (1.0, 0.5)]);
         let curve = ToneCurve::new(&pts);
-        assert!((curve.eval(1.0) - 0.5).abs() < 1e-6);
+        assert!(curve.points().is_empty() && curve.eval(1.0).is_nan());
         let mut c = canvas(1, 1, vec![CLEAR_RED]);
         let invert: [[u8; 256]; 3] =
             std::array::from_fn(|_| std::array::from_fn(|i| 255 - i as u8));
@@ -635,13 +636,19 @@ mod tests {
         assert!(apply_channel_luts(&mut bad, &invert).is_none());
         assert_eq!(bad.pixels[0], 0xff00_0000, "unmutated");
         let mut c = canvas(1, 1, vec![0xff40_4040]);
-        apply_gains(&mut c, [f32::INFINITY, 1.0, 1.0]).unwrap();
-        assert_eq!((c.pixels[0] >> 16) & 0xff, 255, "inf gain is max gain");
-        let mapped = tone_map_rgb([3.0e38, f32::INFINITY, 0.5], ToneMapOperator::Reinhard(8.0));
+        assert!(apply_gains(&mut c, [f32::INFINITY, 1.0, 1.0]).is_none());
+        assert_eq!(c.pixels[0], 0xff40_4040, "inf gain refuses");
+        // Huge finite HDR maps near white; inf refuses.
+        let mapped = tone_map_rgb([3.0e38, 1.0e30, 0.5], ToneMapOperator::Reinhard(8.0));
         assert!(mapped
             .iter()
             .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(mapped[0] > 0.99 && mapped[1] > 0.99);
+        assert!(
+            tone_map_rgb([f32::INFINITY, 0.5, 0.5], ToneMapOperator::Reinhard(8.0))
+                .iter()
+                .all(|v| v.is_nan())
+        );
     }
 
     #[test]
