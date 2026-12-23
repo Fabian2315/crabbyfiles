@@ -5563,4 +5563,116 @@ mod gui_wiring_tests {
         assert!(!app.status.contains("Snoozed"), "{}", app.status);
         assert!(app.alarms[0].snooze_until_unix.is_none());
     }
+
+    // ---- proof23 main.rs forged-state wiring seeds:
+    // ---- each reproduced failing before its fix.
+
+    #[test]
+    fn proof23_demo_persist_never_overwrites_store() {
+        // Demo state is labelled not-persisted; a demo app
+        // that somehow carries a store path must not write
+        // seeded demo data over a real store.
+        let path = std::env::temp_dir().join(format!(
+            "crabby-clock-proof23-demo-{}.store",
+            std::process::id()
+        ));
+        std::fs::write(&path, "real store sentinel\n").unwrap();
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            None,
+        );
+        app.persist();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "real store sentinel\n"
+        );
+        assert!(app.status.to_lowercase().contains("demo"), "{}", app.status);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
+    }
+
+    #[test]
+    fn proof23_forged_selected_city_persist_refuses() {
+        // An out-of-range selected city wrote
+        // selected_city: None, silently clobbering the
+        // persisted choice on the next save.
+        let path = std::env::temp_dir().join(format!(
+            "crabby-clock-proof23-city-{}.store",
+            std::process::id()
+        ));
+        std::fs::write(&path, "real store sentinel\n").unwrap();
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            Some(path.clone()),
+            Some(DEMO_NOW_UNIX),
+        );
+        app.selected_city = usize::MAX;
+        app.store_unreadable = false;
+        app.persist();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "real store sentinel\n"
+        );
+        assert!(
+            app.status.to_lowercase().contains("not saved")
+                || app.status.to_lowercase().contains("not being saved"),
+            "{}",
+            app.status
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
+    }
+
+    #[test]
+    fn proof23_draw_forged_lap_index_zero_does_not_panic() {
+        // lap.index - 1 underflowed for a forged index-0 lap.
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.tab = 1;
+        app.stopwatch = Stopwatch::restore(
+            60_000,
+            None,
+            vec![crabby_clock::model::Lap {
+                index: 0,
+                lap_ms: 60_000,
+                total_ms: 60_000,
+            }],
+        );
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+    }
+
+    #[test]
+    fn proof23_draw_forged_focus_cycles_bounded() {
+        // cycles_before_long drove an unbounded dot loop and
+        // completed_in_set + 1 overflowed at u32::MAX.
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.tab = 4;
+        app.focus.cycles_before_long = 100_000;
+        app.focus.completed_in_set = u32::MAX;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+    }
 }
