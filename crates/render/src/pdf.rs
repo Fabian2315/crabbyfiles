@@ -11422,7 +11422,15 @@ fn evaluate_split_run<'a>(
     // past fifteen is not packed and not cached.
     dead_counts: &mut Vec<Option<[u64; 3]>>,
     budget: &mut u32,
-) -> bool {
+) -> (bool, bool) {
+    // The second value is whether the verdict was
+    // settled by the count prefilters alone
+    // (proof223 perf: a branch-and-bound symmetry
+    // class shares its remaining counts, so a
+    // prefilter-only verdict is every member's,
+    // while a candidate passing the prefilters
+    // makes the verdict depend on the member's
+    // own segment texts).
     // A run spelling a target/family base exactly or
     // one edit away, plus its tail, misses at most
     // one distinct character of that base; the
@@ -11450,7 +11458,7 @@ fn evaluate_split_run<'a>(
             ^ packed_counts[2].wrapping_mul(0x94d0_49bb_1331_11eb);
         let slot = ((hash ^ (hash >> 33)) as usize) & (dead_counts.len() - 1);
         if dead_counts[slot] == Some(packed_counts) {
-            return false;
+            return (false, true);
         }
         slot
     } else if packable {
@@ -11548,7 +11556,7 @@ fn evaluate_split_run<'a>(
         // (proof197).
         if *budget < 64 {
             *budget = 0;
-            return true;
+            return (true, false);
         }
         *budget -= 64;
         let (transitions, accept, initial, base_len) = candidate.pattern.get_or_insert_with(|| {
@@ -11561,7 +11569,7 @@ fn evaluate_split_run<'a>(
             *initial,
             *base_len,
         ) {
-            return true;
+            return (true, false);
         }
         dead_runs.insert(key);
     }
@@ -11609,7 +11617,7 @@ fn evaluate_split_run<'a>(
         };
         if *budget < 64 {
             *budget = 0;
-            return true;
+            return (true, false);
         }
         *budget -= 64;
         let (transitions, accept, initial, base_len) = candidate
@@ -11622,7 +11630,7 @@ fn evaluate_split_run<'a>(
             *initial,
             *base_len,
         ) {
-            return true;
+            return (true, false);
         }
         dead_runs.insert(key);
     }
@@ -11632,7 +11640,7 @@ fn evaluate_split_run<'a>(
         }
         dead_counts[dead_slot] = Some(packed_counts);
     }
-    false
+    (false, prefilter_only)
 }
 
 /// A canonicalised name with a contiguous segment
@@ -12258,6 +12266,26 @@ fn permuted_segment_predefined_name(
             );
         }
         body_counts.resize(segment_id_map.len(), 0);
+        // Each distinct segment's character-count
+        // profile id (proof223 perf, see the
+        // branch-and-bound symmetry collapse below):
+        // segments spelling the same character
+        // counts -- the rotations of a repeated
+        // custom segment, say -- share a profile,
+        // settled once over the distinct texts by
+        // their exact count pairs.
+        let mut profile_ids: Vec<u32> = vec![0; segment_id_map.len()];
+        {
+            let mut profile_map: std::collections::HashMap<
+                &[(usize, u32)],
+                u32,
+                std::hash::BuildHasherDefault<FastHasher>,
+            > = std::collections::HashMap::default();
+            for (id, pairs) in distinct_count_pairs.iter().enumerate() {
+                let next = profile_map.len() as u32;
+                profile_ids[id] = *profile_map.entry(pairs.as_slice()).or_insert(next);
+            }
+        }
         // Per segment id, its multiset-hash terms for
         // the window body and the trailing digit run
         // (encoded apart, as the exact key was).
@@ -12349,6 +12377,38 @@ fn permuted_segment_predefined_name(
         let mut bb_letter_prefix: Vec<u32> = Vec::new();
         let mut bb_skipped: Vec<usize> = Vec::new();
         let mut bb_stack: Vec<(usize, u8, usize, usize, u32, u32, bool)> = Vec::new();
+        // Symmetry-collapse scratch (proof223 perf,
+        // see the branch-and-bound setup below):
+        // each ordered position's count-profile
+        // type, the previous ordered position of the
+        // same profile, the type totals, the
+        // path decisions (1 skip, 2 keep), the
+        // kept count per type along the path
+        // (maintained as keeps branch and undo, so
+        // a charging leaf reads it whole) and the
+        // types occurring more than once, the only
+        // ones whose multiplicity differs from one.
+        let mut bb_ordered_types: Vec<usize> = Vec::new();
+        let mut bb_prev_same: Vec<usize> = Vec::new();
+        let mut bb_type_ids: Vec<u32> = Vec::new();
+        let mut bb_type_totals: Vec<u32> = Vec::new();
+        let mut bb_type_last: Vec<usize> = Vec::new();
+        let mut bb_decisions: Vec<u8> = Vec::new();
+        let mut bb_type_kept: Vec<u32> = Vec::new();
+        let mut bb_dup_types: Vec<usize> = Vec::new();
+        let mut bb_ordered_seen: Vec<u32> = Vec::new();
+        let mut bb_member_decisions: Vec<u8> = Vec::new();
+        let mut bb_member_kept: Vec<u32> = Vec::new();
+        let mut bb_member_stack: Vec<(usize, u8)> = Vec::new();
+        let mut bb_member_skipped: Vec<usize> = Vec::new();
+        // Branch-and-bound charges by exact window
+        // facts (proof223 perf, see the setup
+        // below): direct-mapped, four ways, exact
+        // key compared whole.
+        let mut bb_charges: Vec<
+            Option<(u64, Box<[u32]>, [u32; 36], u64, u32, u32, usize, u32, u32)>,
+        > = Vec::new();
+        let mut bb_key_profiles: Vec<u32> = Vec::new();
         for li in 0..letter_positions.len() {
             // The window absorbs the digit-only run
             // before its first letter segment.
@@ -12913,7 +12973,9 @@ fn permuted_segment_predefined_name(
                             &mut dead_runs,
                             &mut dead_counts,
                             &mut budget,
-                        ) {
+                        )
+                        .0
+                        {
                             return true;
                         }
                     }
@@ -12949,11 +13011,14 @@ fn permuted_segment_predefined_name(
                 // being accepted unchecked, while a
                 // genuinely custom many-distinct-segment
                 // name whose runs only fail the count
-                // bounds keeps (proof198). The skip
-                // combinations are generated in the same
-                // order the nested per-count enumerations
-                // generated them, so the budget charges
-                // the same evaluations in the same order.
+                // bounds keeps (proof198). Combinations
+                // differing only in which copies of a
+                // character-count profile are kept are
+                // collapsed to one canonical
+                // representative charged the whole
+                // class's multiplicity, so the budget
+                // total is the enumeration's own (see
+                // the branch-and-bound setup below).
                 let window_edges = [
                     segment_ids[start_seg],
                     segment_ids[end_seg],
@@ -13130,17 +13195,162 @@ fn permuted_segment_predefined_name(
                     // evaluated: a pruned combination
                     // failed its letter, count or mask
                     // gate before any charge.
+                    // Segments spelling the same
+                    // character counts collapse further
+                    // (proof223 perf: a decoy window
+                    // repeats the rotations of one
+                    // custom segment, and combinations
+                    // differing only in which copies
+                    // of a count profile are kept spell
+                    // the same remaining counts and
+                    // letters, yet each was branched
+                    // through whole). Only the
+                    // canonical representative -- for
+                    // each profile, its kept copies
+                    // are its first copies in the
+                    // ordered positions, so no copy is
+                    // kept behind a skipped copy of
+                    // the same profile -- is branched.
+                    // The class either charges whole
+                    // or not at all: every prune on a
+                    // member's path (a keep past the
+                    // letter cap or a letter bound, a
+                    // letter range missing every
+                    // candidate, a lost character no
+                    // candidate of a reachable count
+                    // covers, a forced-keep remainder
+                    // past a bound) already settles
+                    // that the shared remaining counts
+                    // fail their leaf gates, and a
+                    // member whose leaf charges meets
+                    // no prune, its intermediate kept
+                    // counts being part of the shared
+                    // remainder's. At a charging leaf
+                    // the representative is evaluated:
+                    // a verdict settled by the count
+                    // prefilters alone is every
+                    // member's, and the class is
+                    // charged its multiplicity whole
+                    // (see the leaf); a candidate past
+                    // the prefilters makes the verdict
+                    // depend on each member's segment
+                    // texts, and the other members are
+                    // generated and evaluated there
+                    // one by one. Either way the
+                    // evaluations and the total budget
+                    // charged per window are the
+                    // enumeration's own; only the
+                    // order of charges inside the
+                    // window moves, and a run claims
+                    // or fails closed on the budget
+                    // exactly when the enumeration did
+                    // -- completing every charge fits
+                    // the budget or it does not,
+                    // whatever order they fall in, and
+                    // a claim found is a claim either
+                    // way.
                     let span = skip_end.saturating_sub(skip_start);
-                    // Set up the branch and bound only
-                    // when some skip count can run
-                    // (proof223 perf: the setup sorted
-                    // and allocated per window even when
-                    // every gate failed, which millions
-                    // of decoy windows pay for no
-                    // combination at all).
-                    if (1..=28usize).any(|skips| {
+                    // A window whose skippable segments
+                    // spell the same count profiles in
+                    // the same order, under the same
+                    // remaining counts, letters, digits,
+                    // mask, segment count and skip
+                    // gates, charges the branch and
+                    // bound exactly what its first
+                    // occurrence charged, when every
+                    // charging leaf of that occurrence
+                    // was settled by the count
+                    // prefilters alone (proof223 perf:
+                    // a decoy window repeats the
+                    // rotations of one custom segment,
+                    // whose texts differ while their
+                    // profiles do not, so the dead
+                    // sequence and multiset caches keyed
+                    // by segment text miss at every
+                    // occurrence and the whole setup
+                    // and search rerun). The classes,
+                    // their remaining counts and their
+                    // leaf gates are functions of those
+                    // facts alone, and a prefilter-only
+                    // verdict is a function of the
+                    // remaining counts alone, so no
+                    // member text is consulted; a leaf
+                    // past the prefilters is never
+                    // cached. On a hit the charge is
+                    // deducted whole, failing closed
+                    // exactly when the enumeration's
+                    // own charges would have exhausted
+                    // the budget inside this window,
+                    // there being no claim among them.
+                    let bb_runnable = (1..=28usize).any(|skips| {
                         skip_gates[skips] && window_segments >= skips + 2 && span >= skips
-                    }) {
+                    });
+                    let mut bb_gate_mask = 0u32;
+                    for skips in 1..29usize {
+                        if skip_gates[skips] {
+                            bb_gate_mask |= 1u32 << skips;
+                        }
+                    }
+                    bb_key_profiles.clear();
+                    let mut bb_key_hash = window_mask
+                        ^ (u64::from(run_letters) << 40)
+                        ^ (u64::from(eval_digits) << 20)
+                        ^ (window_segments as u64)
+                        ^ (u64::from(bb_gate_mask) << 48);
+                    if bb_runnable {
+                        for offset in 0..span {
+                            let profile = profile_ids
+                                [segment_ids[letter_positions[skip_start + offset]] as usize];
+                            bb_key_profiles.push(profile);
+                            bb_key_hash = (bb_key_hash ^ u64::from(profile + 1))
+                                .wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                        for count in eval_counts {
+                            bb_key_hash = (bb_key_hash ^ u64::from(*count))
+                                .wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                    let bb_charge_slot = (((bb_key_hash ^ (bb_key_hash >> 33)) as usize)
+                        & (sequence_slots / 4 - 1))
+                        * 4;
+                    let bb_cached_charge = if bb_runnable && !bb_charges.is_empty() {
+                        bb_charges[bb_charge_slot..bb_charge_slot + 4]
+                            .iter()
+                            .find_map(|entry| match entry {
+                                Some((
+                                    hash,
+                                    profiles,
+                                    counts,
+                                    mask,
+                                    letters,
+                                    digits,
+                                    segments_count,
+                                    gate_mask,
+                                    charge,
+                                )) if *hash == bb_key_hash
+                                    && &**profiles == &bb_key_profiles[..]
+                                    && counts == eval_counts
+                                    && *mask == window_mask
+                                    && *letters == run_letters
+                                    && *digits == eval_digits
+                                    && *segments_count == window_segments
+                                    && *gate_mask == bb_gate_mask =>
+                                {
+                                    Some(*charge)
+                                }
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
+                    let mut bb_all_prefilter = true;
+                    let bb_budget_before = budget;
+                    if let Some(charge) = bb_cached_charge {
+                        if charge > budget {
+                            return true;
+                        }
+                        budget -= charge;
+                    } else if bb_runnable {
                         bb_order.clear();
                         bb_order.extend(0..span);
                         // Letter counts by offset first,
@@ -13168,11 +13378,55 @@ fn permuted_segment_predefined_name(
                         });
                         bb_ordered_pairs.clear();
                         bb_ordered_digits.clear();
-                        for &offset in &bb_order {
+                        // Count-profile types of the
+                        // ordered positions, settled in
+                        // the same pass (proof223 perf,
+                        // see the symmetry collapse
+                        // above): the type totals feed
+                        // the leaf multiplicity and the
+                        // previous copy of each position
+                        // gates its keep branch.
+                        bb_ordered_types.clear();
+                        bb_prev_same.clear();
+                        bb_type_ids.clear();
+                        bb_type_totals.clear();
+                        bb_type_last.clear();
+                        bb_ordered_seen.clear();
+                        bb_dup_types.clear();
+                        let mut has_duplicates = false;
+                        for (index, &offset) in bb_order.iter().enumerate() {
                             let position = letter_positions[skip_start + offset];
-                            bb_ordered_pairs
-                                .push(&distinct_count_pairs[segment_ids[position] as usize][..]);
+                            let id = segment_ids[position];
+                            bb_ordered_pairs.push(&distinct_count_pairs[id as usize][..]);
                             bb_ordered_digits.push(segment_facts[position].digits);
+                            let profile = profile_ids[id as usize];
+                            match bb_type_ids.iter().position(|&known| known == profile) {
+                                Some(kind) => {
+                                    has_duplicates = true;
+                                    if bb_type_totals[kind] == 1 {
+                                        bb_dup_types.push(kind);
+                                    }
+                                    bb_ordered_types.push(kind);
+                                    bb_prev_same.push(bb_type_last[kind]);
+                                    bb_ordered_seen.push(bb_type_totals[kind]);
+                                    bb_type_totals[kind] += 1;
+                                    bb_type_last[kind] = index;
+                                }
+                                None => {
+                                    bb_ordered_types.push(bb_type_ids.len());
+                                    bb_prev_same.push(usize::MAX);
+                                    bb_ordered_seen.push(0);
+                                    bb_type_ids.push(profile);
+                                    bb_type_totals.push(1);
+                                    bb_type_last.push(index);
+                                }
+                            }
+                        }
+                        if has_duplicates {
+                            bb_decisions.clear();
+                            bb_decisions.resize(span, 0);
+                            bb_type_kept.clear();
+                            bb_type_kept.resize(bb_type_totals.len(), 0);
                         }
                         // The ordered letter counts are
                         // the same counts sorted largest
@@ -13189,6 +13443,17 @@ fn permuted_segment_predefined_name(
                         let ordered_letters = &bb_ordered_letters;
                         let ordered_digits = &bb_ordered_digits;
                         let letter_prefix = &bb_letter_prefix;
+                        let ordered_types = &bb_ordered_types;
+                        let prev_same = &bb_prev_same;
+                        let type_totals = &bb_type_totals;
+                        let decisions = &mut bb_decisions;
+                        let type_kept = &mut bb_type_kept;
+                        let dup_types = &bb_dup_types;
+                        let ordered_seen = &bb_ordered_seen;
+                        let member_decisions = &mut bb_member_decisions;
+                        let member_kept = &mut bb_member_kept;
+                        let member_stack = &mut bb_member_stack;
+                        let member_skipped = &mut bb_member_skipped;
                         let base_letters = run_letters - letter_prefix[span];
                         let base_digits = eval_digits - ordered_digits.iter().sum::<u32>();
                         let mut base_counts = *eval_counts;
@@ -13345,7 +13610,22 @@ fn permuted_segment_predefined_name(
                                         possible_mask |= 1u64 << count_index;
                                     }
                                     skipped_offsets.pop();
+                                    if has_duplicates {
+                                        decisions[index] = 0;
+                                    }
+                                    // Canonical representative
+                                    // only (proof223 perf,
+                                    // see above): a copy
+                                    // behind a skipped copy
+                                    // of the same profile is
+                                    // never kept, so each
+                                    // keep-count per distinct
+                                    // segment is branched
+                                    // once, not once per
+                                    // choice of copies.
                                     let keep_possible = kept < need_keep_total
+                                        && (prev_same[index] == usize::MAX
+                                            || decisions[prev_same[index]] == 2)
                                         && base_letters + kept_letters + ordered_letters[index]
                                             <= letter_cap
                                         && ordered_pairs[index].iter().all(
@@ -13358,6 +13638,10 @@ fn permuted_segment_predefined_name(
                                             },
                                         );
                                     if keep_possible {
+                                        if has_duplicates {
+                                            decisions[index] = 2;
+                                            type_kept[ordered_types[index]] += 1;
+                                        }
                                         for (count_index, count) in ordered_pairs[index] {
                                             kept_counts[*count_index] += *count;
                                         }
@@ -13383,6 +13667,10 @@ fn permuted_segment_predefined_name(
                                     continue;
                                 }
                                 if stage == 2 {
+                                    if has_duplicates {
+                                        decisions[index] = 0;
+                                        type_kept[ordered_types[index]] -= 1;
+                                    }
                                     for (count_index, count) in ordered_pairs[index] {
                                         kept_counts[*count_index] -= *count;
                                     }
@@ -13497,7 +13785,7 @@ fn permuted_segment_predefined_name(
                                             }
                                             budget -= 1;
                                             let skipped_offsets = &*skipped_offsets;
-                                            if evaluate_split_run(
+                                            let (claimed, prefilter_only) = evaluate_split_run(
                                                 &|| {
                                                     let mut skipped = [usize::MAX; 28];
                                                     for (slot, offset) in
@@ -13523,8 +13811,192 @@ fn permuted_segment_predefined_name(
                                                 &mut dead_runs,
                                                 &mut dead_counts,
                                                 &mut budget,
-                                            ) {
+                                            );
+                                            if claimed {
                                                 return true;
+                                            }
+                                            if !prefilter_only {
+                                                bb_all_prefilter = false;
+                                            }
+                                            // The rest of this
+                                            // leaf's symmetry
+                                            // class (proof223
+                                            // perf, see above).
+                                            // A prefilter-only
+                                            // verdict is settled
+                                            // by the shared
+                                            // remaining counts, so
+                                            // every other member
+                                            // charges its leaf
+                                            // unit and nothing
+                                            // more: the class
+                                            // multiplicity, the
+                                            // product over profiles
+                                            // of copies choose
+                                            // kept copies, capped
+                                            // past the budget, is
+                                            // charged whole here,
+                                            // and a class the
+                                            // budget cannot cover
+                                            // fails closed exactly
+                                            // as its members did
+                                            // one by one. A
+                                            // candidate past the
+                                            // prefilters makes the
+                                            // verdict depend on
+                                            // each member's own
+                                            // segment texts, so
+                                            // the other members
+                                            // are generated and
+                                            // evaluated one by
+                                            // one below, each
+                                            // charged its leaf
+                                            // unit and its own
+                                            // pattern charges,
+                                            // exactly as the
+                                            // uncollapsed search
+                                            // charged them; the
+                                            // budget bounds how
+                                            // many are generated
+                                            // before failing
+                                            // closed.
+                                            if has_duplicates {
+                                                if prefilter_only {
+                                                    let cap = u64::from(budget) + 2;
+                                                    let mut multiplicity = 1u64;
+                                                    for kind in dup_types {
+                                                        let total = type_totals[*kind];
+                                                        let kept_of_kind = type_kept[*kind];
+                                                        let choose =
+                                                            kept_of_kind.min(total - kept_of_kind);
+                                                        let mut binomial = 1u128;
+                                                        for step in 1..=choose {
+                                                            binomial = binomial
+                                                                * u128::from(total - choose + step)
+                                                                / u128::from(step);
+                                                            if binomial >= u128::from(cap) {
+                                                                break;
+                                                            }
+                                                        }
+                                                        multiplicity = multiplicity
+                                                            .saturating_mul(
+                                                                binomial.min(u128::from(cap))
+                                                                    as u64,
+                                                            )
+                                                            .min(cap);
+                                                        if multiplicity >= cap {
+                                                            break;
+                                                        }
+                                                    }
+                                                    if multiplicity - 1 > u64::from(budget) {
+                                                        return true;
+                                                    }
+                                                    budget -= (multiplicity - 1) as u32;
+                                                } else {
+                                                    member_decisions.clear();
+                                                    member_decisions.resize(span, 0);
+                                                    member_kept.clear();
+                                                    member_kept.resize(type_totals.len(), 0);
+                                                    member_stack.clear();
+                                                    member_stack.push((0, 0));
+                                                    while let Some((position, stage)) =
+                                                        member_stack.pop()
+                                                    {
+                                                        if stage == 2 {
+                                                            member_kept[ordered_types[position]] -=
+                                                                1;
+                                                            member_decisions[position] = 0;
+                                                            continue;
+                                                        }
+                                                        if stage == 1 {
+                                                            if member_kept[ordered_types[position]]
+                                                                < type_kept[ordered_types[position]]
+                                                            {
+                                                                member_decisions[position] = 2;
+                                                                member_kept
+                                                                    [ordered_types[position]] += 1;
+                                                                member_stack.push((position, 2));
+                                                                member_stack
+                                                                    .push((position + 1, 0));
+                                                            }
+                                                            continue;
+                                                        }
+                                                        if position == span {
+                                                            if member_decisions[..] == decisions[..]
+                                                            {
+                                                                continue;
+                                                            }
+                                                            if budget == 0 {
+                                                                return true;
+                                                            }
+                                                            budget -= 1;
+                                                            member_skipped.clear();
+                                                            for (member_position, decision) in
+                                                                member_decisions.iter().enumerate()
+                                                            {
+                                                                if *decision == 1 {
+                                                                    member_skipped.push(
+                                                                        order[member_position],
+                                                                    );
+                                                                }
+                                                            }
+                                                            let member_skipped = &*member_skipped;
+                                                            if evaluate_split_run(
+                                                                &|| {
+                                                                    let mut skipped =
+                                                                        [usize::MAX; 28];
+                                                                    for (slot, offset) in
+                                                                        member_skipped
+                                                                            .iter()
+                                                                            .enumerate()
+                                                                    {
+                                                                        skipped[slot] =
+                                                                            letter_positions
+                                                                                [skip_start
+                                                                                    + offset];
+                                                                    }
+                                                                    segments[start_seg..=end_seg]
+                                                                        .iter()
+                                                                        .enumerate()
+                                                                        .filter(|(offset, _)| {
+                                                                            !skipped.contains(
+                                                                                &(start_seg
+                                                                                    + offset),
+                                                                            )
+                                                                        })
+                                                                        .map(|(_, segment)| {
+                                                                            *segment
+                                                                        })
+                                                                        .collect()
+                                                                },
+                                                                &remaining_counts,
+                                                                remaining_letters,
+                                                                remaining_digits,
+                                                                &mut targets,
+                                                                &mut families,
+                                                                &mut dead_runs,
+                                                                &mut dead_counts,
+                                                                &mut budget,
+                                                            )
+                                                            .0
+                                                            {
+                                                                return true;
+                                                            }
+                                                            continue;
+                                                        }
+                                                        member_stack.push((position, 1));
+                                                        let kind = ordered_types[position];
+                                                        let remaining_after = type_totals[kind]
+                                                            - ordered_seen[position]
+                                                            - 1;
+                                                        if remaining_after
+                                                            >= type_kept[kind] - member_kept[kind]
+                                                        {
+                                                            member_decisions[position] = 1;
+                                                            member_stack.push((position + 1, 0));
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -13549,6 +14021,9 @@ fn permuted_segment_predefined_name(
                                     }
                                 }
                                 skipped_offsets.push(order[index]);
+                                if has_duplicates {
+                                    decisions[index] = 1;
+                                }
                                 stack.push((
                                     index + 1,
                                     0,
@@ -13559,6 +14034,26 @@ fn permuted_segment_predefined_name(
                                     lost,
                                 ));
                             }
+                        }
+                        if bb_all_prefilter {
+                            if bb_charges.is_empty() {
+                                bb_charges.resize_with(sequence_slots, || None);
+                            }
+                            let way = bb_charges[bb_charge_slot..bb_charge_slot + 4]
+                                .iter()
+                                .position(Option::is_none)
+                                .unwrap_or(((bb_key_hash >> 40) & 3) as usize);
+                            bb_charges[bb_charge_slot + way] = Some((
+                                bb_key_hash,
+                                bb_key_profiles.clone().into_boxed_slice(),
+                                *eval_counts,
+                                window_mask,
+                                run_letters,
+                                eval_digits,
+                                window_segments,
+                                bb_gate_mask,
+                                bb_budget_before - budget,
+                            ));
                         }
                     }
                     if window_key_possible {
