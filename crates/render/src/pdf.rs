@@ -10045,6 +10045,51 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         bool,
         std::hash::BuildHasherDefault<FastHasher>,
     > = std::collections::HashMap::default();
+    // Neighbour-independent extraction predicates
+    // by segment, piece and source (proof223 perf:
+    // the gated-candidate cache above keys on the
+    // neighbour triple, so a repeated long segment
+    // beside rotating neighbours re-ran the whole
+    // gating loop at every triple, although only
+    // the further-bigram check consults the
+    // neighbours -- through the boundary bigrams
+    // its removal opens. The remaining-spelled,
+    // multi-piece, subsumption, sole-remainder and
+    // strong-cover predicates consult the segment
+    // text, the other segments' counts and the
+    // shortish list, all fixed for a segment text
+    // in this name; excluding this occurrence from
+    // the shortish list changes a scan only for a
+    // unique shortish segment text, which is
+    // likewise fixed per text. Each predicate is
+    // settled once per segment text and reused at
+    // every neighbour triple, exactly as the
+    // triple cache reuses the whole verdict).
+    let spelled_cache: std::cell::RefCell<
+        std::collections::HashMap<
+            (String, String, String),
+            [Option<bool>; 4],
+            std::hash::BuildHasherDefault<FastHasher>,
+        >,
+    > = std::cell::RefCell::new(std::collections::HashMap::default());
+    let cached_spelled = |segment: &str,
+                          piece: &str,
+                          source: &str,
+                          slot: usize,
+                          compute: &dyn Fn() -> bool|
+     -> bool {
+        let key = (segment.to_string(), piece.to_string(), source.to_string());
+        if let Some(cached) = spelled_cache
+            .borrow()
+            .get(&key)
+            .and_then(|slots| slots[slot])
+        {
+            return cached;
+        }
+        let result = compute();
+        spelled_cache.borrow_mut().entry(key).or_insert([None; 4])[slot] = Some(result);
+        result
+    };
     for (index, segment) in segments.iter().enumerate() {
         if segment.len() <= 4 {
             continue;
@@ -10510,13 +10555,16 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
         // inside a segment, across a boundary between
         // two of them, or across the boundary the
         // excluded segment's removal opens.
-        let mut bigram_cache: std::collections::HashMap<u16, bool> =
-            std::collections::HashMap::new();
+        // Direct-mapped by alnum pair (proof223
+        // perf: a default-hasher map lookup per
+        // source bigram of every piece of every
+        // gated segment cost more than the verdict).
+        let mut bigram_cache = [0i8; 1296];
         let mut other_spells = |bigram: u16| {
-            if let Some(spelled) = bigram_cache.get(&bigram) {
-                return *spelled;
-            }
             let slot = alnum_index((bigram >> 8) as u8) * 36 + alnum_index((bigram & 0xff) as u8);
+            if bigram_cache[slot] != 0 {
+                return bigram_cache[slot] > 0;
+            }
             let spelled = (0..8).any(|variant| {
                 let excluded_within = u32::from(
                     segment_bigrams[index][variant]
@@ -10537,7 +10585,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                         && index + 1 < segments.len()
                         && boundary(index - 1, index + 1) == bigram)
             });
-            bigram_cache.insert(bigram, spelled);
+            bigram_cache[slot] = if spelled { 1 } else { -1 };
             spelled
         };
         // How much of a piece's source name the other
@@ -10585,20 +10633,21 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                     // exactly the other segments' material
                     // (proof208: `oma` leaving `r` and `n`
                     // spelled no further bigram).
-                    let remaining_spelled =
-                        source.match_indices(piece.as_str()).any(|(start, _)| {
-                            let remaining: Vec<u8> = source[..start]
-                                .bytes()
-                                .chain(source[start + piece.len()..].bytes())
-                                .collect();
-                            if remaining.is_empty() {
-                                return false;
-                            }
-                            let mut remaining_counts = [0u32; 36];
-                            for byte in &remaining {
-                                remaining_counts[alnum_index(*byte)] += 1;
-                            }
-                            (0..36).all(|i| remaining_counts[i] <= other_single_counts[i])
+                    let spelled = cached_spelled(segment, piece, source, 0, &|| {
+                        let remaining_spelled =
+                            source.match_indices(piece.as_str()).any(|(start, _)| {
+                                let remaining: Vec<u8> = source[..start]
+                                    .bytes()
+                                    .chain(source[start + piece.len()..].bytes())
+                                    .collect();
+                                if remaining.is_empty() {
+                                    return false;
+                                }
+                                let mut remaining_counts = [0u32; 36];
+                                for byte in &remaining {
+                                    remaining_counts[alnum_index(*byte)] += 1;
+                                }
+                                (0..36).all(|i| remaining_counts[i] <= other_single_counts[i])
                     || (other_total as usize == remaining.len()
                         && remaining_counts == other_counts)
                     // Or exactly a sole shortish
@@ -10617,25 +10666,30 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                     sole,
                                 )
                         }))
-                        });
-                    // Or short pieces, several of them
-                    // edited, spelling the remaining
-                    // material whole (proof214: four
-                    // two-character edited pieces
-                    // spelled no further bigram of their
-                    // source, so the piece they complete
-                    // was gated on nothing and the
-                    // cross-source claim escaped; the
-                    // cover is memoised, and the
-                    // short-piece filter above already
-                    // settled it for this piece).
-                    let multi_spelled = sub_pieces.contains(piece)
-                        && source.match_indices(piece.as_str()).any(|(offset, _)| {
-                            let remaining =
-                                format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
-                            multi_piece_remaining(piece, source, &remaining)
-                        });
-                    further_bigram || remaining_spelled || multi_spelled
+                            });
+                        // Or short pieces, several of them
+                        // edited, spelling the remaining
+                        // material whole (proof214: four
+                        // two-character edited pieces
+                        // spelled no further bigram of their
+                        // source, so the piece they complete
+                        // was gated on nothing and the
+                        // cross-source claim escaped; the
+                        // cover is memoised, and the
+                        // short-piece filter above already
+                        // settled it for this piece).
+                        let multi_spelled = sub_pieces.contains(piece)
+                            && source.match_indices(piece.as_str()).any(|(offset, _)| {
+                                let remaining = format!(
+                                    "{}{}",
+                                    &source[..offset],
+                                    &source[offset + piece.len()..]
+                                );
+                                multi_piece_remaining(piece, source, &remaining)
+                            });
+                        remaining_spelled || multi_spelled
+                    });
+                    further_bigram || spelled
                 };
                 if gated {
                     any_gated = true;
@@ -10676,28 +10730,31 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
             // `kata` on roman, beside the exact
             // custom tail) is no cross-source claim.
             let remaining_spelled_by_segments = |source: &String| {
-                if shortish_distinct > 144 && short_segments.is_empty() {
-                    return false;
-                }
-                source.match_indices(piece.as_str()).any(|(offset, _)| {
-                    let remaining =
-                        format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
-                    !remaining.is_empty()
-                        && ((shortish_distinct <= 144
-                            && shortish_segments.iter().any(|(position, sole)| {
-                                *position != index
-                                    && (sole.len() >= 2
-                                        || (9..=13)
-                                            .contains(&remaining.len().saturating_sub(sole.len())))
-                                    && sole_near(&remaining, sole)
-                                    && remainder_matches(&remaining, sole)
-                            }))
-                            || short_piece_segments
-                                .iter()
-                                .filter(|(other, _)| remaining.contains(other))
-                                .map(|(_, count)| *count)
-                                .sum::<usize>()
-                                >= if remaining.len() <= 2 { 1 } else { 2 })
+                cached_spelled(segment, piece, source, 1, &|| {
+                    if shortish_distinct > 144 && short_segments.is_empty() {
+                        return false;
+                    }
+                    source.match_indices(piece.as_str()).any(|(offset, _)| {
+                        let remaining =
+                            format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
+                        !remaining.is_empty()
+                            && ((shortish_distinct <= 144
+                                && shortish_segments.iter().any(|(position, sole)| {
+                                    *position != index
+                                        && (sole.len() >= 2
+                                            || (9..=13).contains(
+                                                &remaining.len().saturating_sub(sole.len()),
+                                            ))
+                                        && sole_near(&remaining, sole)
+                                        && remainder_matches(&remaining, sole)
+                                }))
+                                || short_piece_segments
+                                    .iter()
+                                    .filter(|(other, _)| remaining.contains(other))
+                                    .map(|(_, count)| *count)
+                                    .sum::<usize>()
+                                    >= if remaining.len() <= 2 { 1 } else { 2 })
+                    })
                 })
             };
             // Only gated sources whose remaining
@@ -10754,6 +10811,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 && segment.len() >= piece.len() + 2
                 && shortish_distinct <= 144
                 && gated_sources.iter().any(|source| {
+                    cached_spelled(segment, piece, source, 2, &|| {
                     source.match_indices(piece.as_str()).any(|(offset, _)| {
                         let remaining =
                             format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
@@ -10806,6 +10864,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                             }) || ((extraction_cost <= 64 || few_short_pieces)
                                 && sub_pieces.contains(piece)
                                 && multi_piece_remaining(piece, source, &remaining)))
+                    })
                     })
                 })
             {
@@ -10868,6 +10927,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                 // piece beside it still passes).
                 if !short_segment && remaining_len > 0 {
                     let strong_cover = sources.iter().any(|source| {
+                        cached_spelled(segment, &piece, source, 3, &|| {
                         source.match_indices(piece.as_str()).any(|(offset, _)| {
                             let remaining =
                                 format!("{}{}", &source[..offset], &source[offset + piece.len()..]);
@@ -10964,6 +11024,7 @@ fn predefined_cmap_name_inner(name: &str, extraction_budget: &mut usize) -> bool
                                                 && sole_near(&remaining, sole)
                                                 && remainder_matches(&remaining, sole))
                                     }))
+                        })
                         })
                     });
                     if !strong_cover {
@@ -12196,7 +12257,6 @@ fn permuted_segment_predefined_name(
         // window).
         let mut dead_windows: Vec<Option<(u64, u32, u32, u32, [u32; 6])>> = Vec::new();
         let mut dead_compare_a: Vec<u32> = Vec::new();
-        let mut dead_compare_b: Vec<u32> = Vec::new();
         // Dead windows by exact segment-id sequence
         // in a direct-mapped cache (proof219 perf:
         // the doubled decoy keeps spell the same
@@ -12210,7 +12270,13 @@ fn permuted_segment_predefined_name(
         // comparison, and a miss still falls through
         // to the multiset key above, so no dead
         // verdict is carried to a different window).
-        let mut dead_sequences: Vec<Option<(u64, u32, Box<[u32]>)>> = Vec::new();
+        // Dead sequences by their range in the
+        // segment ids, not a copied sequence
+        // (proof223 perf, as dead profiles: copying
+        // and allocating the sequence at every dead
+        // window cost more than the verdict; the
+        // hit still compares the exact sequence).
+        let mut dead_sequences: Vec<Option<(u64, u32, u32, u32)>> = Vec::new();
         // Direct-mapped and exact-keyed, so the
         // slot count only trades collisions against
         // the zeroing cost of the slot array itself
@@ -12455,10 +12521,35 @@ fn permuted_segment_predefined_name(
         // facts (proof223 perf, see the setup
         // below): direct-mapped, four ways, exact
         // key compared whole.
+        // Charges keyed beside the skippable range
+        // whose profile multiset they charge, not a
+        // copied profile list (proof223 perf:
+        // cloning and allocating the span's profiles
+        // at every miss cost more than the charge;
+        // a hit still compares the exact multiset
+        // over that range).
         let mut bb_charges: Vec<
-            Option<(u64, Box<[u32]>, [u32; 36], u64, u32, u32, usize, u32, u32)>,
+            Option<(u64, u32, u32, [u32; 36], u64, u32, u32, usize, u32, u32)>,
         > = Vec::new();
         let mut bb_key_profiles: Vec<u32> = Vec::new();
+        // Profile-multiset comparison scratch
+        // (proof223 perf, see the charge key below):
+        // generation-stamped signed counts, so a
+        // candidate entry's profiles are settled
+        // against this window's without sorting
+        // either side at every window.
+        let mut bb_profile_counts: Vec<(u32, i32)> = vec![(0, 0); profile_count];
+        let mut bb_profile_generation: u32 = 0;
+        let mut bb_profile_touched: Vec<u32> = Vec::new();
+        // Spelling-distribution scratch, rows
+        // re-zeroed only for present letters when
+        // the histogram fallback builds it
+        // (proof223 perf: zeroing both arrays whole
+        // at every window setup).
+        let mut dead_id_counts: Vec<(u32, i32)> = vec![(0, 0); segment_id_map.len()];
+        let mut dead_id_generation: u32 = 0;
+        let mut bb_spelling = [0u32; 36];
+        let mut bb_count_hist = [[0u16; 16]; 36];
         for li in 0..letter_positions.len() {
             // The window absorbs the digit-only run
             // before its first letter segment.
@@ -12778,10 +12869,12 @@ fn permuted_segment_predefined_name(
                         .any(|entry| {
                             matches!(
                                 entry,
-                                Some((hash, offsets, sequence))
+                                Some((hash, offsets, known_start, known_end))
                                     if *hash == window_hash
                                         && *offsets == sequence_offsets
-                                        && &**sequence == &segment_ids[start_seg..=end_seg]
+                                        && segment_ids[*known_start as usize
+                                            ..=*known_end as usize]
+                                            == segment_ids[start_seg..=end_seg]
                             )
                         });
                 // A window whose mask misses every base
@@ -13141,31 +13234,67 @@ fn permuted_segment_predefined_name(
                                 {
                                     return false;
                                 }
-                                dead_compare_a.clear();
-                                dead_compare_a.extend_from_slice(
-                                    &segment_ids[known_start as usize..=known_letter_end as usize],
-                                );
-                                dead_compare_a.sort_unstable();
-                                dead_compare_b.clear();
-                                dead_compare_b.extend_from_slice(
-                                    &segment_ids[start_seg..=letter_positions[lj]],
-                                );
-                                dead_compare_b.sort_unstable();
-                                if dead_compare_a != dead_compare_b {
-                                    return false;
+                                // Exact body multiset
+                                // against the maintained
+                                // body counts, and exact
+                                // trailing multiset, by
+                                // stamped signed counts
+                                // (proof223 perf: sorting
+                                // both windows' segment
+                                // ids at every hash hit
+                                // cost more than the dead
+                                // verdict it confirmed).
+                                dead_id_generation += 1;
+                                if dead_id_generation == u32::MAX {
+                                    dead_id_counts.iter_mut().for_each(|entry| entry.0 = 0);
+                                    dead_id_generation = 1;
                                 }
                                 dead_compare_a.clear();
-                                dead_compare_a.extend_from_slice(
-                                    &segment_ids
-                                        [known_letter_end as usize + 1..=known_end as usize],
-                                );
-                                dead_compare_a.sort_unstable();
-                                dead_compare_b.clear();
-                                dead_compare_b.extend_from_slice(
-                                    &segment_ids[letter_positions[lj] + 1..=end_seg],
-                                );
-                                dead_compare_b.sort_unstable();
-                                dead_compare_a == dead_compare_b
+                                for id in
+                                    &segment_ids[known_start as usize..=known_letter_end as usize]
+                                {
+                                    let slot = &mut dead_id_counts[*id as usize];
+                                    if slot.0 != dead_id_generation {
+                                        *slot = (dead_id_generation, 0);
+                                        dead_compare_a.push(*id);
+                                    }
+                                    slot.1 += 1;
+                                }
+                                if dead_compare_a.len() != body_distinct.len()
+                                    || dead_compare_a.iter().any(|id| {
+                                        dead_id_counts[*id as usize].1
+                                            != body_counts[*id as usize] as i32
+                                    })
+                                {
+                                    return false;
+                                }
+                                dead_id_generation += 1;
+                                if dead_id_generation == u32::MAX {
+                                    dead_id_counts.iter_mut().for_each(|entry| entry.0 = 0);
+                                    dead_id_generation = 1;
+                                }
+                                dead_compare_a.clear();
+                                for id in
+                                    &segment_ids[known_letter_end as usize + 1..=known_end as usize]
+                                {
+                                    let slot = &mut dead_id_counts[*id as usize];
+                                    if slot.0 != dead_id_generation {
+                                        *slot = (dead_id_generation, 0);
+                                        dead_compare_a.push(*id);
+                                    }
+                                    slot.1 += 1;
+                                }
+                                for id in &segment_ids[letter_positions[lj] + 1..=end_seg] {
+                                    let slot = &mut dead_id_counts[*id as usize];
+                                    if slot.0 != dead_id_generation {
+                                        *slot = (dead_id_generation, 0);
+                                        dead_compare_a.push(*id);
+                                    }
+                                    slot.1 -= 1;
+                                }
+                                dead_compare_a
+                                    .iter()
+                                    .all(|id| dead_id_counts[*id as usize].1 == 0)
                             });
                     if dead {
                         if dead_sequences.is_empty() {
@@ -13178,7 +13307,8 @@ fn permuted_segment_predefined_name(
                         dead_sequences[sequence_slot + way] = Some((
                             window_hash,
                             sequence_offsets,
-                            segment_ids[start_seg..=end_seg].into(),
+                            start_seg as u32,
+                            end_seg as u32,
                         ));
                     }
                     dead
@@ -13388,49 +13518,99 @@ fn permuted_segment_predefined_name(
                         // past the prefilters is still
                         // never cached, so no member
                         // text is consulted on a hit.
-                        bb_key_profiles.sort_unstable();
+                        // The multiset hash is a sum
+                        // over profiles and the counts
+                        // hash packs pairs, so neither
+                        // sorts nor streams a word per
+                        // count at every window
+                        // (proof223 perf: sorting the
+                        // span's profiles and hashing
+                        // thirty-six counts at every
+                        // runnable window cost more
+                        // than the lookup they fed; a
+                        // hit still compares the exact
+                        // multiset and counts whole).
+                        let mut profile_hash = (span as u64) << 40;
                         for profile in &bb_key_profiles {
-                            bb_key_hash = (bb_key_hash ^ u64::from(profile + 1))
-                                .wrapping_mul(0x0000_0100_0000_01b3);
+                            profile_hash =
+                                profile_hash.wrapping_add(splitmix(u64::from(profile + 1)));
                         }
-                        for count in eval_counts {
-                            bb_key_hash = (bb_key_hash ^ u64::from(*count))
+                        bb_key_hash ^= profile_hash;
+                        for pair in eval_counts.chunks_exact(2) {
+                            bb_key_hash = (bb_key_hash
+                                ^ (u64::from(pair[0]) | (u64::from(pair[1]) << 32)))
                                 .wrapping_mul(0x0000_0100_0000_01b3);
                         }
                     }
                     let bb_charge_slot = (((bb_key_hash ^ (bb_key_hash >> 33)) as usize)
                         & (sequence_slots / 4 - 1))
                         * 4;
-                    let bb_cached_charge = if bb_runnable && !bb_charges.is_empty() {
-                        bb_charges[bb_charge_slot..bb_charge_slot + 4]
-                            .iter()
-                            .find_map(|entry| match entry {
-                                Some((
-                                    hash,
-                                    profiles,
-                                    counts,
-                                    mask,
-                                    letters,
-                                    digits,
-                                    segments_count,
-                                    gate_mask,
-                                    charge,
-                                )) if *hash == bb_key_hash
-                                    && &**profiles == &bb_key_profiles[..]
-                                    && counts == eval_counts
-                                    && *mask == window_mask
-                                    && *letters == run_letters
-                                    && *digits == eval_digits
-                                    && *segments_count == window_segments
-                                    && *gate_mask == bb_gate_mask =>
-                                {
-                                    Some(*charge)
+                    let mut bb_cached_charge = None;
+                    if bb_runnable && !bb_charges.is_empty() {
+                        for entry in &bb_charges[bb_charge_slot..bb_charge_slot + 4] {
+                            let Some((
+                                hash,
+                                known_skip_start,
+                                known_skip_end,
+                                counts,
+                                mask,
+                                letters,
+                                digits,
+                                segments_count,
+                                gate_mask,
+                                charge,
+                            )) = entry
+                            else {
+                                continue;
+                            };
+                            if *hash != bb_key_hash
+                                || counts != eval_counts
+                                || *mask != window_mask
+                                || *letters != run_letters
+                                || *digits != eval_digits
+                                || *segments_count != window_segments
+                                || *gate_mask != bb_gate_mask
+                                || (*known_skip_end - *known_skip_start) as usize != span
+                            {
+                                continue;
+                            }
+                            // Exact profile multiset,
+                            // by stamped signed counts
+                            // (proof223 perf, see
+                            // `bb_profile_counts`).
+                            bb_profile_generation += 1;
+                            if bb_profile_generation == u32::MAX {
+                                bb_profile_counts.iter_mut().for_each(|entry| entry.0 = 0);
+                                bb_profile_generation = 1;
+                            }
+                            bb_profile_touched.clear();
+                            for profile in &bb_key_profiles {
+                                let slot = &mut bb_profile_counts[*profile as usize];
+                                if slot.0 != bb_profile_generation {
+                                    *slot = (bb_profile_generation, 0);
+                                    bb_profile_touched.push(*profile);
                                 }
-                                _ => None,
-                            })
-                    } else {
-                        None
-                    };
+                                slot.1 += 1;
+                            }
+                            for position in *known_skip_start as usize..*known_skip_end as usize {
+                                let profile =
+                                    profile_ids[segment_ids[letter_positions[position]] as usize];
+                                let slot = &mut bb_profile_counts[profile as usize];
+                                if slot.0 != bb_profile_generation {
+                                    *slot = (bb_profile_generation, 0);
+                                    bb_profile_touched.push(profile);
+                                }
+                                slot.1 -= 1;
+                            }
+                            if bb_profile_touched
+                                .iter()
+                                .all(|profile| bb_profile_counts[*profile as usize].1 == 0)
+                            {
+                                bb_cached_charge = Some(*charge);
+                                break;
+                            }
+                        }
+                    }
                     let mut bb_all_prefilter = true;
                     let bb_budget_before = budget;
                     if let Some(charge) = bb_cached_charge {
@@ -13459,11 +13639,29 @@ fn permuted_segment_predefined_name(
                         bb_ordered_letters.extend((0..span).map(|offset| {
                             segment_facts[letter_positions[skip_start + offset]].letters
                         }));
-                        bb_order.sort_unstable_by(|&a, &b| {
-                            bb_ordered_letters[b]
-                                .cmp(&bb_ordered_letters[a])
-                                .then(a.cmp(&b))
-                        });
+                        // Insertion sort: the span is
+                        // small and the key is a letter
+                        // count with the offset breaking
+                        // ties (proof223 perf: the
+                        // general sort's overhead at
+                        // every window setup cost more
+                        // than the comparisons).
+                        for index in 1..span {
+                            let offset = bb_order[index];
+                            let letters = bb_ordered_letters[offset];
+                            let mut at = index;
+                            while at > 0 {
+                                let prev = bb_order[at - 1];
+                                if bb_ordered_letters[prev] > letters
+                                    || (bb_ordered_letters[prev] == letters && prev < offset)
+                                {
+                                    break;
+                                }
+                                bb_order[at] = prev;
+                                at -= 1;
+                            }
+                            bb_order[at] = offset;
+                        }
                         bb_ordered_pairs.clear();
                         bb_ordered_digits.clear();
                         // Count-profile types of the
@@ -13531,16 +13729,14 @@ fn permuted_segment_predefined_name(
                         // sorting them again at every
                         // window setup cost more than
                         // reading them in order).
-                        for index in 0..span {
-                            bb_ordered_letters[index] = segment_facts
-                                [letter_positions[skip_start + bb_order[index]]]
-                                .letters;
-                        }
                         bb_letter_prefix.clear();
                         bb_letter_prefix.resize(span + 1, 0);
                         for index in 0..span {
-                            bb_letter_prefix[index + 1] =
-                                bb_letter_prefix[index] + bb_ordered_letters[index];
+                            let letters = segment_facts
+                                [letter_positions[skip_start + bb_order[index]]]
+                                .letters;
+                            bb_ordered_letters[index] = letters;
+                            bb_letter_prefix[index + 1] = bb_letter_prefix[index] + letters;
                         }
                         let order = &bb_order;
                         let ordered_pairs = &bb_ordered_pairs;
@@ -13611,9 +13807,35 @@ fn permuted_segment_predefined_name(
                         // and an allowance past the
                         // histogram falls back to the sorted
                         // counts for that letter).
-                        let mut spelling = [0u32; 36];
-                        let mut count_hist = [[0u16; 16]; 36];
-                        if present != 0 {
+                        // The spelling distribution is
+                        // the skippable histogram the
+                        // gate already maintains, plus
+                        // the edge segment when it is
+                        // skippable (proof223 perf:
+                        // rebuilding it from the ordered
+                        // pairs at every window setup
+                        // repeated that maintenance; a
+                        // count past the histogram, in
+                        // the interior or the edge,
+                        // falls back to the pairs pass
+                        // and the sorted counts below).
+                        let edge_pairs: &[(usize, u32)] = if skip_end == lj + 1 {
+                            &distinct_count_pairs[segment_ids[letter_positions[lj]] as usize]
+                        } else {
+                            &[]
+                        };
+                        let hist_exact = !skippable_hist_overflow
+                            && edge_pairs.iter().all(|(_, count)| *count < 16);
+                        let spelling = &mut bb_spelling;
+                        let count_hist = &mut bb_count_hist;
+                        if present != 0 && !hist_exact {
+                            let mut rows = present;
+                            while rows != 0 {
+                                let row = rows.trailing_zeros() as usize;
+                                rows &= rows - 1;
+                                spelling[row] = 0;
+                                count_hist[row] = [0; 16];
+                            }
                             for pairs in ordered_pairs {
                                 for (count_index, count) in *pairs {
                                     if *count_index >= 10 {
@@ -13635,7 +13857,23 @@ fn permuted_segment_predefined_name(
                                 break;
                             }
                             let allowance = bound_max[index] - base_counts[index];
-                            let take = if allowance < 16 {
+                            let take = if hist_exact {
+                                let edge_count = edge_pairs
+                                    .iter()
+                                    .find(|(count_index, _)| *count_index == index)
+                                    .map_or(0, |(_, count)| *count);
+                                spelling[index] = skippable_hist[index][1..].iter().sum::<u32>()
+                                    + u32::from(edge_count > 0);
+                                let (mut remaining, mut take) = (allowance, 0usize);
+                                for value in 1..=allowance.min(15) {
+                                    let available = skippable_hist[index][value as usize]
+                                        + u32::from(edge_count == value);
+                                    let taken = available.min(remaining / value);
+                                    take += taken as usize;
+                                    remaining -= taken * value;
+                                }
+                                take
+                            } else if allowance < 16 {
                                 let (mut remaining, mut take) = (allowance, 0usize);
                                 for value in 1..=allowance {
                                     let taken = u32::from(count_hist[index][value as usize])
@@ -13676,12 +13914,15 @@ fn permuted_segment_predefined_name(
                         // was rescanned from the counts
                         // at every skip count of every
                         // window).
-                        let mut eval_mask = 0u64;
-                        for index in 0..36 {
-                            if eval_counts[index] > 0 {
-                                eval_mask |= 1u64 << index;
-                            }
-                        }
+                        // The window mask is exactly
+                        // the characters the window's
+                        // counts spell (body mask plus
+                        // trailing digit mask), so it
+                        // is the possible mask whole
+                        // (proof223 perf: rescanning
+                        // thirty-six counts at every
+                        // window setup).
+                        let eval_mask = window_mask;
                         for skips in 1..=28usize {
                             if !skip_gates[skips]
                                 || window_segments < skips + 2
@@ -14149,7 +14390,8 @@ fn permuted_segment_predefined_name(
                                 .unwrap_or(((bb_key_hash >> 40) & 3) as usize);
                             bb_charges[bb_charge_slot + way] = Some((
                                 bb_key_hash,
-                                bb_key_profiles.clone().into_boxed_slice(),
+                                skip_start as u32,
+                                skip_end as u32,
                                 *eval_counts,
                                 window_mask,
                                 run_letters,
@@ -14185,7 +14427,8 @@ fn permuted_segment_predefined_name(
                         dead_sequences[sequence_slot + way] = Some((
                             window_hash,
                             sequence_offsets,
-                            segment_ids[start_seg..=end_seg].into(),
+                            start_seg as u32,
+                            end_seg as u32,
                         ));
                     }
                 }
