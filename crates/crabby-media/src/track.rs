@@ -768,11 +768,13 @@ fn clap_fits_canvas(
 /// keeping its crop inside its own item's canvas (the
 /// largest `ispe` when no association ties it to an
 /// item). Every `iloc` entry names a declared item and
-/// locates its payload inside this file (or `idat`):
-/// external data references and item-offset construction
-/// are unverifiable here, and only a payload-less
-/// derivation (`iden`/`tmap`/`sato`) may state no
-/// extents. A `pitm` primary item, when present, is
+/// locates its payload inside this file (or `idat`),
+/// outside container structure (`ftyp`/`meta`, box
+/// headers), with no zero-length or within-item
+/// overlapping extents: external data references and
+/// item-offset construction are unverifiable here, and
+/// only a payload-less derivation (`iden`/`tmap`/`sato`)
+/// may state no extents. A `pitm` primary item, when present, is
 /// exact and displayable: one box, a declared item that
 /// is neither hidden (the `infe` flag bit tiles and
 /// metadata carry), metadata, auxiliary, nor thumbnail,
@@ -799,9 +801,21 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut iloc_items: Vec<IlocItem> = Vec::new();
     let mut saw_iloc = false;
     let mut idat: Option<(usize, usize)> = None;
+    // Byte ranges that are container structure, not item
+    // payload: the whole ftyp/meta boxes, and every other
+    // top-level box's header. A file-offset iloc extent
+    // intersecting one claims structure bytes as coded
+    // data (the idat payload inside meta excepted: it is
+    // real item data however addressed).
+    let mut structure: Vec<(usize, usize)> = Vec::new();
     let mut at = 0usize;
     while at < bytes.len() {
         let (kind, payload, box_end) = isobmff_box(bytes, at, bytes.len())?;
+        if kind == b"ftyp" || kind == b"meta" {
+            structure.push((at, box_end));
+        } else {
+            structure.push((at, payload));
+        }
         if kind == b"meta" {
             // Full box: version/flags precede the children.
             if bytes.get(payload) != Some(&0) {
@@ -1386,15 +1400,22 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     // Every iloc entry names a declared item and locates
     // its payload inside this file: file-offset extents
-    // within the bytes (offset 0 is the ftyp, not item
-    // data), idat extents within a present idat. An
-    // external data reference or item-offset construction
-    // points at payload this walk cannot see, and an
-    // entry stating no extents locates nothing — except
-    // a payload-less derivation (iden/tmap/sato), whose
-    // data is its dimg input. (A single zero-length
-    // extent's semantics are not pinned; only a primary
-    // item's total payload must be non-empty, below.)
+    // within the bytes and outside container structure
+    // (ftyp/meta, top-level box headers — structure bytes
+    // claimed as coded data are where a decoder and this
+    // walk disagree; the idat payload is real item data
+    // however addressed), idat extents within a present
+    // idat. An external data reference or item-offset
+    // construction points at payload this walk cannot
+    // see, and an entry stating no extents locates
+    // nothing — except a payload-less derivation
+    // (iden/tmap/sato), whose data is its dimg input. A
+    // zero-length extent locates nothing either, alone
+    // or mixed with real extents, and one item's extents
+    // partition its payload: overlapping extents state
+    // the same bytes twice. (Distinct items sharing
+    // extents is legitimate — shared tiles/metadata —
+    // and is not refused.)
     for (item_id, construction, data_reference, extents) in &iloc_items {
         let item_type = &items[item_at(*item_id)?].1;
         if *data_reference != 0 {
@@ -1404,22 +1425,43 @@ fn isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
         for &(offset, length) in extents {
+            if length == 0 {
+                return None;
+            }
             let limit = match construction {
-                0 => {
-                    if offset == 0 && length > 0 {
-                        return None;
-                    }
-                    bytes.len() as u64
-                }
+                0 => bytes.len() as u64,
                 1 => {
                     let (idat_start, idat_end) = idat?;
                     (idat_end - idat_start) as u64
                 }
                 _ => return None,
             };
-            if offset.checked_add(length).is_none_or(|end| end > limit) {
+            let end = offset.checked_add(length)?;
+            if end > limit {
                 return None;
             }
+            if *construction == 0 {
+                let in_idat = idat.is_some_and(|(start, idat_end)| {
+                    offset >= start as u64 && end <= idat_end as u64
+                });
+                if !in_idat
+                    && structure
+                        .iter()
+                        .any(|&(start, stop)| offset < stop as u64 && (start as u64) < end)
+                {
+                    return None;
+                }
+            }
+        }
+        // Extents are bounds-checked above, so ends cannot
+        // overflow here.
+        let mut sorted: Vec<(u64, u64)> = extents.clone();
+        sorted.sort_unstable();
+        if sorted
+            .windows(2)
+            .any(|pair| pair[1].0 < pair[0].0 + pair[0].1)
+        {
+            return None; // overlapping extents within one item
         }
     }
     // The pitm primary item, when present, is the item a
@@ -7252,6 +7294,213 @@ mod proof223b_tests {
                 )
                 .is_none(),
                 "reserved infe flags {flags:#x}"
+            );
+        }
+    }
+
+    // ---- proof226 seeded helpers ----
+    /// 1 coded master, 2 coded, 3 Exif. `extra` is raw
+    /// meta children (e.g. an `idat`); mdat is 9 bytes.
+    fn p226_heic(extra: &[u8], iloc: &[(u16, u16, u16, &[(u32, u32)])]) -> Vec<u8> {
+        let items = [
+            (1u16, b"hvc1" as &[u8; 4], 0u8),
+            (2, b"hvc1", 0),
+            (3, b"Exif", 1),
+        ];
+        p_heic(
+            &items,
+            None,
+            None,
+            extra,
+            &ispe(640, 480),
+            &[],
+            Some(iloc),
+            b"hevc-data",
+        )
+    }
+    fn p226_find(bytes: &[u8], needle: &[u8]) -> u32 {
+        bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("needle present") as u32
+    }
+
+    #[test]
+    fn proof226_heif_iloc_extents_not_in_box_structure() {
+        // A file-offset extent locates item payload, not
+        // container structure: bytes inside ftyp/meta (or
+        // a top-level box header) read as coded data are
+        // where a decoder and this walk disagree about
+        // what the item is. ftyp is 24 bytes, meta follows.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        let valid = p226_heic(&[], ok);
+        assert!(
+            cover_from("image/heic", &valid).is_some(),
+            "valid mdat extent"
+        );
+        let mdat_at = p226_find(&valid, b"mdat") + 4; // payload start
+        for (offset, length, label) in [
+            (8, 9, "extent inside ftyp payload"),
+            (16, 9, "extent spanning ftyp into meta header"),
+            (24, 9, "extent at meta box header"),
+            (40, 9, "extent inside meta structure"),
+            (mdat_at - 8, 8, "extent over mdat box header"),
+            (mdat_at - 4, 9, "extent spanning mdat header into payload"),
+        ] {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(offset, length)])];
+            assert!(
+                cover_from("image/heic", &p226_heic(&[], iloc)).is_none(),
+                "{label}"
+            );
+        }
+        // The idat payload inside meta is real item data,
+        // however it is addressed: a file-offset extent
+        // wholly inside it reads the same bytes a decoder
+        // reads, so it stays accepted; one spanning out of
+        // idat into meta structure does not.
+        let idat = bx(b"idat", b"exif-data");
+        let with_idat = p226_heic(&idat, ok);
+        let idat_at = p226_find(&with_idat, b"exif-data");
+        let in_idat: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(idat_at, 9)])];
+        assert!(
+            cover_from("image/heic", &p226_heic(&idat, in_idat)).is_some(),
+            "file-offset extent wholly inside idat payload"
+        );
+        let spanning: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(idat_at + 5, 9)])];
+        assert!(
+            cover_from("image/heic", &p226_heic(&idat, spanning)).is_none(),
+            "extent spanning idat payload into meta structure"
+        );
+    }
+
+    #[test]
+    fn proof226_heif_iloc_zero_length_extents_refused() {
+        // A zero-length extent locates no payload: mixed
+        // with real extents it is a degenerate claim no
+        // encoder emits (and some readers give length 0 a
+        // rest-of-file meaning this walk does not), and
+        // alone it is an item claiming data it does not
+        // locate, like extent_count 0. Splitting one
+        // payload across two real extents stays valid.
+        let ok: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, &[(u32::MAX, 9)])];
+        assert!(
+            cover_from("image/heic", &p226_heic(&[], ok)).is_some(),
+            "valid"
+        );
+        let idat = bx(b"idat", b"exif-data");
+        for (extra, iloc, label) in [
+            (
+                &[][..],
+                &[(1u16, 0u16, 0u16, &[(u32::MAX, 9), (u32::MAX, 0)][..])][..],
+                "zero-length extent after real extent",
+            ),
+            (
+                &[][..],
+                &[(1u16, 0u16, 0u16, &[(u32::MAX, 0), (u32::MAX, 9)][..])][..],
+                "zero-length extent before real extent",
+            ),
+            (
+                &[][..],
+                &[(2u16, 0u16, 0u16, &[(u32::MAX, 0)][..])][..],
+                "non-primary single zero-length extent",
+            ),
+            (
+                &idat[..],
+                &[(3u16, 1u16, 0u16, &[(0, 4), (4, 0)][..])][..],
+                "idat zero-length extent mixed with real",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(extra, iloc)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof226_heif_iloc_within_item_overlap_refused() {
+        // One item's extents partition its payload:
+        // overlapping extents state the same bytes twice
+        // (a small file claiming a payload many times its
+        // size), which no encoder emits. Adjacent and
+        // out-of-order disjoint extents stay valid.
+        // Probe with two extents so meta (and so mdat) sits
+        // where it will in the two-extent files below.
+        let probe: &[(u16, u16, u16, &[(u32, u32)])] =
+            &[(1, 0, 0, &[(u32::MAX, 4), (u32::MAX, 5)])];
+        let mdat_at = p226_find(&p226_heic(&[], probe), b"mdat") + 4;
+        for (extents, label) in [
+            (&[(mdat_at, 4), (mdat_at + 4, 5)][..], "adjacent extents"),
+            (
+                &[(mdat_at + 4, 5), (mdat_at, 4)][..],
+                "out-of-order disjoint extents",
+            ),
+        ] {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, extents)];
+            assert!(
+                cover_from("image/heic", &p226_heic(&[], iloc)).is_some(),
+                "{label}"
+            );
+        }
+        for (extents, label) in [
+            (
+                &[(mdat_at, 9), (mdat_at, 9)][..],
+                "duplicated extent within item",
+            ),
+            (
+                &[(mdat_at, 9), (mdat_at + 4, 5)][..],
+                "contained extent within item",
+            ),
+            (
+                &[(mdat_at, 6), (mdat_at + 4, 5)][..],
+                "partially overlapping extents within item",
+            ),
+        ] {
+            let iloc: &[(u16, u16, u16, &[(u32, u32)])] = &[(1, 0, 0, extents)];
+            assert!(
+                cover_from("image/heic", &p226_heic(&[], iloc)).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof226_heif_iloc_cross_item_sharing_and_duplicate_entries() {
+        // Deliberately NOT pinned: distinct items sharing
+        // extents. Shared tiles/metadata are legitimate
+        // HEIF (proof225's valid table already overlaps a
+        // coded item and Exif), and both items read the
+        // same bytes a decoder reads. A duplicate iloc
+        // entry for one item, agreeing or not, is already
+        // refused by parse_iloc; pin that here.
+        let shared: &[(u16, u16, u16, &[(u32, u32)])] = &[
+            (1, 0, 0, &[(u32::MAX, 9)]),
+            (2, 0, 0, &[(u32::MAX, 9)]),
+            (3, 0, 0, &[(u32::MAX, 4)]),
+        ];
+        assert!(
+            cover_from("image/heic", &p226_heic(&[], shared)).is_some(),
+            "cross-item shared extents stay accepted"
+        );
+        for (iloc, label) in [
+            (
+                &[
+                    (1u16, 0u16, 0u16, &[(u32::MAX, 9)][..]),
+                    (1, 0, 0, &[(u32::MAX, 9)][..]),
+                ][..],
+                "duplicate iloc entry, agreeing",
+            ),
+            (
+                &[
+                    (1u16, 0u16, 0u16, &[(u32::MAX, 9)][..]),
+                    (1, 0, 0, &[(u32::MAX, 4)][..]),
+                ][..],
+                "duplicate iloc entry, conflicting",
+            ),
+        ] {
+            assert!(
+                cover_from("image/heic", &p226_heic(&[], iloc)).is_none(),
+                "{label}"
             );
         }
     }
