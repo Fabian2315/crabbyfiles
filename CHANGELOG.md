@@ -188,6 +188,24 @@ version (currently 0.2.0, pre-release; packaging prep on
   shelf UI and file actions remain owed, no extension
   code executes, real-Windows proof still owed.
 
+### Office: text + information function completion (2026-12-23)
+- **ASC/DBCS/JIS, BAHTTEXT, NUMBERVALUE, PHONETIC, CELL,
+  ERROR.TYPE, INFO, ISERR, ISEVEN, ISODD, SHEET and SHEETS
+  now evaluate** (AI-assisted, Roshan-directed; chief
+  lane 4), completing Excel's text and information
+  categories (all fourteen names were previously absent).
+  Full/half-width conversion incl. katakana dakuten
+  decomposition/recombination, Thai baht spelling with
+  million grouping and satang, locale-independent
+  NUMBERVALUE (spaces ignored, group-after-decimal
+  refused, trailing percents), CELL/INFO/SHEET(S) answered
+  from the sheet/workbook model, elementwise broadcast;
+  NUMBERVALUE/SHEET/SHEETS carry `_xlfn.`/`COM.MICROSOFT.`
+  spellings, the rest are bare. Honest limits: no
+  phonetic-guide storage (PHONETIC returns the cell text),
+  CELL filename/INFO directory empty and origin $A:$A$1
+  (no saved-path/startup/scroll state in the model),
+  Excel/LibreOffice recalculation unverified.
 ### Clock: NOAA solar-time verification (2026-12-23)
 
 - Use date-specific solar terms and refine sunrise and sunset at

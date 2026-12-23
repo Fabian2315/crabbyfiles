@@ -19,7 +19,10 @@ ERF/ERFC, plus legacy NORMSDIST/CHIDIST/TDIST-style
 names),
 odd-coupon, AMORLINC/AMORDEGRC), the Bessel +
 bitwise engineering family (BESSELI/J/K/Y,
-BITAND/BITOR/BITXOR/BITLSHIFT/BITRSHIFT),
+BITAND/BITOR/BITXOR/BITLSHIFT/BITRSHIFT) and the
+text + information completion (ASC/DBCS/JIS, BAHTTEXT,
+NUMBERVALUE, PHONETIC, CELL, ERROR.TYPE, INFO, ISERR,
+ISEVEN, ISODD, SHEET, SHEETS),
 and decks with layouts,
 REGEXTEST/REGEXEXTRACT/REGEXREPLACE and the
 COMPLEX/IM* complex-number family, and decks with layouts,

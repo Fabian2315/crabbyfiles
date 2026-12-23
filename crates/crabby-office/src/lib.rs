@@ -89,6 +89,7 @@ pub mod solver;
 pub mod sparklines;
 pub mod spill;
 pub mod subtotals;
+pub mod text_info_funcs;
 pub mod text_boxes;
 pub mod theme_variants;
 pub mod tracked_changes;

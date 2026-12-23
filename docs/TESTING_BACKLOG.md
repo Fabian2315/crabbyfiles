@@ -6417,6 +6417,19 @@ app, the testing still owed before the app can be called done.
       dispatch into the model, and Roshan's real-Windows
       Browser TLS ROOT-store retest (not claimed here).
 
+## Office text + information functions (2026-12-23, chief lane 4)
+- [ ] Excel/LibreOffice recalculation check for the
+      ASC/DBCS/JIS, BAHTTEXT, NUMBERVALUE, PHONETIC,
+      CELL, ERROR.TYPE, INFO, ISERR, ISEVEN, ISODD,
+      SHEET and SHEETS family, especially PHONETIC with
+      no furigana entered, BAHTTEXT satang rounding
+      halves and million-group เอ็ด corners, NUMBERVALUE
+      exponent/sign-only text, CELL width/format codes
+      and cross-sheet address form, INFO release/system
+      wording, and SHEET() with no argument.
+- [ ] Real Windows/macOS proof and GUI function-picker
+      entry for the family.
+
 ## Office engineering functions (2026-12-23, chief lane 4)
 - [ ] Excel/LibreOffice recalculation check for the
       BESSELI/BESSELJ/BESSELK/BESSELY and BITAND/BITOR/

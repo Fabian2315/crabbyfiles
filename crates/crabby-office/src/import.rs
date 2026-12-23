@@ -3696,6 +3696,9 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "PERMUTATIONA",
                     "AGGREGATE",
                     "MUNIT",
+                    "NUMBERVALUE",
+                    "SHEET",
+                    "SHEETS",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4995,6 +4998,9 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "PERMUTATIONA",
                     "AGGREGATE",
                     "MUNIT",
+                    "NUMBERVALUE",
+                    "SHEET",
+                    "SHEETS",
                 ]
                 .into_iter()
                 .find(|name| {

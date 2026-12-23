@@ -1365,3 +1365,32 @@ function-picker entry; no real Windows/macOS proof.
   refusals, one-row CHISQ.TEST df, non-numeric pairs in
   CHISQ.TEST) unverified (testing backlog); no GUI
   function-picker entry; no real Windows/macOS proof.
+- Text + information completion (chief lane 4,
+  2026-12-23): `ASC`/`DBCS`/`JIS`, `BAHTTEXT`,
+  `NUMBERVALUE`, `PHONETIC`, `CELL`, `ERROR.TYPE`,
+  `INFO`, `ISERR`, `ISEVEN`, `ISODD`, `SHEET` and
+  `SHEETS` as real evaluated functions (previously
+  absent; with the existing text and IS* families this
+  completes Excel's text and information categories).
+  `src/text_info_funcs.rs` plus reference-aware dispatch
+  in `sheet.rs`: full/half-width conversion incl.
+  katakana dakuten decomposition/recombination, Thai
+  baht spelling (million grouping, เอ็ด/ยี่สิบ/สิบ
+  irregulars, satang rounding), NUMBERVALUE separator
+  rules (spaces ignored, group-after-decimal and second
+  decimal refused, trailing percents divide by 100),
+  ISEVEN/ISODD truncation, ERROR.TYPE codes 1-8.
+  CELL/INFO/SHEET(S) answer from the sheet/workbook
+  model (tab order from workbook recalc). Elementwise
+  broadcast; NUMBERVALUE/SHEET/SHEETS `_xlfn.`/
+  `COM.MICROSOFT.` stripped back on import, rest bare.
+  Still open: no phonetic-guide storage, so PHONETIC
+  returns the cell text itself; CELL filename and INFO
+  directory are empty and INFO origin is $A:$A$1 (no
+  saved-path/startup-directory/scroll state in the
+  model), CELL width is approximate character units
+  from pixel width, cross-sheet CELL format/width
+  refuse `#VALUE!` (linked snapshot is values-only);
+  Excel/LibreOffice recalculation of edge semantics
+  unverified (testing backlog); no GUI function-picker
+  entry; no real Windows/macOS proof.

@@ -6701,6 +6701,17 @@ fn is_elementwise_function(name: &str) -> bool {
             | "ISERROR"
             | "ISNA"
             | "ISLOGICAL"
+            | "ISERR"
+            | "ISEVEN"
+            | "ISODD"
+            | "ERROR.TYPE"
+            | "ASC"
+            | "DBCS"
+            | "JIS"
+            | "BAHTTEXT"
+            | "NUMBERVALUE"
+            | "PHONETIC"
+            | "INFO"
             | "NOT"
             | "VALUE"
             | "TEXT"
@@ -9138,7 +9149,7 @@ impl Sheet {
                 };
                 return Ok(CellValue::Text(array_to_text(&grid, format == 1)?));
             }
-            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "ISLOGICAL" => {
+            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "ISLOGICAL" | "ISERR" => {
                 // Information functions never propagate the
                 // inspected value's error: ISERROR(1/0) is TRUE
                 // and ISNUMBER(1/0) is FALSE, as in Excel.
@@ -9155,6 +9166,7 @@ impl Sheet {
                     "ISTEXT" => matches!(v, CellValue::Text(_)),
                     "ISERROR" => matches!(v, CellValue::Error(_)),
                     "ISNA" => matches!(v, CellValue::Error(e) if e == "#N/A"),
+                    "ISERR" => matches!(v, CellValue::Error(e) if e != "#N/A"),
                     _ => matches!(v, CellValue::Bool(_)),
                 }));
             }
@@ -10276,6 +10288,271 @@ impl Sheet {
                 } else {
                     Err("#NUM!".into())
                 };
+            }
+            "ASC" | "DBCS" | "JIS" | "BAHTTEXT" | "NUMBERVALUE" | "ISEVEN" | "ISODD" => {
+                // Text/information completion (chief lane 4,
+                // 2026-12-23): width conversion, BAHTTEXT,
+                // NUMBERVALUE, ISEVEN/ISODD in
+                // `text_info_funcs`; broadcasts elementwise.
+                // A missing (,,) argument reads as empty
+                // (NUMBERVALUE separators take defaults).
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    if matches!(arg, Expr::Missing) {
+                        values.push(CellValue::Empty);
+                    } else {
+                        values.push(self.eval(arg, visiting)?);
+                    }
+                }
+                return crate::text_info_funcs::eval_text_info(name, &values);
+            }
+            "ERROR.TYPE" => {
+                // Like the IS* family, the inspected error
+                // is data, never propagated.
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let v = match self.eval(&args[0], visiting) {
+                    Ok(v) => v,
+                    Err(e) => CellValue::Error(e),
+                };
+                return crate::text_info_funcs::error_type(&v);
+            }
+            "PHONETIC" => {
+                // No phonetic-guide (furigana) storage exists
+                // in the sheet model, so the cell text itself
+                // is returned (Excel's behaviour when no
+                // phonetic information was entered; backlog
+                // to verify). Non-text is #VALUE!.
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                return match self.eval(&args[0], visiting)? {
+                    CellValue::Text(s) => Ok(CellValue::Text(s)),
+                    CellValue::Empty => Ok(CellValue::Text(String::new())),
+                    CellValue::Error(e) => Err(e),
+                    _ => Err("#VALUE!".into()),
+                };
+            }
+            "INFO" => {
+                // Environment facts from the sheet model
+                // only: no startup directory or scroll
+                // origin is stored (directory is empty,
+                // origin is $A:$A$1), recalculation is
+                // always automatic, release is this crate's
+                // version (not an Excel version claim), and
+                // system/osversion name the real host.
+                // The removed memavail/memused/totmem
+                // keywords are #N/A, as in modern Excel;
+                // an unknown keyword is #VALUE!.
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let keyword = self.eval(&args[0], visiting)?.display().to_ascii_lowercase();
+                let order_len = if self.workbook_order.is_empty() {
+                    1
+                } else {
+                    self.workbook_order.len()
+                };
+                return Ok(match keyword.as_str() {
+                    "directory" => CellValue::Text(String::new()),
+                    "numfile" => CellValue::Number(order_len as f64),
+                    "origin" => CellValue::Text("$A:$A$1".into()),
+                    "osversion" => CellValue::Text(format!(
+                        "{} {}",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    )),
+                    "recalc" => CellValue::Text("Automatic".into()),
+                    "release" => CellValue::Text(env!("CARGO_PKG_VERSION").into()),
+                    "system" => CellValue::Text(
+                        match std::env::consts::OS {
+                            "windows" => "pcdos",
+                            "macos" => "mac",
+                            other => other,
+                        }
+                        .into(),
+                    ),
+                    "memavail" | "memused" | "totmem" => {
+                        return Err("#N/A".into());
+                    }
+                    _ => return Err("#VALUE!".into()),
+                });
+            }
+            "SHEET" | "SHEETS" => {
+                // SHEET([value]): 1-based tab position of a
+                // sheet name / reference / this sheet when
+                // omitted; an unknown name is #N/A.
+                // SHEETS([reference]): tab count, or the
+                // span of a 3-D reference. Tab order comes
+                // from workbook recalc; before any recalc
+                // only this sheet is known.
+                if args.len() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let order: Vec<String> = if self.workbook_order.is_empty() {
+                    vec![self.name.clone()]
+                } else {
+                    self.workbook_order.clone()
+                };
+                let position = |sheet: &str| {
+                    order
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(sheet))
+                        .map(|i| i as f64 + 1.0)
+                };
+                let Some(arg) = args.first().filter(|a| !matches!(a, Expr::Missing)) else {
+                    return Ok(CellValue::Number(if name == "SHEETS" {
+                        order.len() as f64
+                    } else {
+                        position(&self.name).unwrap_or(1.0)
+                    }));
+                };
+                if name == "SHEETS" {
+                    return match arg {
+                        Expr::Range3d(first, last, ..) => {
+                            match (position(first), position(last)) {
+                                (Some(a), Some(b)) => {
+                                    Ok(CellValue::Number((a - b).abs() + 1.0))
+                                }
+                                _ => Err("#REF!".into()),
+                            }
+                        }
+                        Expr::Ref(..)
+                        | Expr::Range(..)
+                        | Expr::Name(..)
+                        | Expr::SpillRef(..) => Ok(CellValue::Number(1.0)),
+                        _ => Err("#VALUE!".into()),
+                    };
+                }
+                let sheet = match arg {
+                    Expr::Ref(sheet, _)
+                    | Expr::Range(sheet, ..)
+                    | Expr::Name(sheet, _)
+                    | Expr::SpillRef(sheet, _) => {
+                        sheet.clone().unwrap_or_else(|| self.name.clone())
+                    }
+                    Expr::Range3d(first, ..) => first.clone(),
+                    Expr::Str(s) => s.clone(),
+                    _ => return Err("#VALUE!".into()),
+                };
+                return match position(&sheet) {
+                    Some(n) => Ok(CellValue::Number(n)),
+                    None => Err("#N/A".into()),
+                };
+            }
+            "CELL" => {
+                // CELL(info_type[, reference]): formatting /
+                // position facts about the reference's
+                // top-left cell (the host formula cell when
+                // omitted), from the sheet model: address,
+                // col, row, contents, type (b/l/v), format
+                // code for the five NumFmt kinds, width in
+                // approximate character units (pixel width
+                // / 12, rounded), filename empty (no saved
+                // path in the model, as Excel shows for an
+                // unsaved workbook), and color/parentheses/
+                // prefix/protect at their model values (no
+                // colour-negative format, parenthesis
+                // format, label prefix or lock state
+                // exists). A cross-sheet reference answers
+                // address/col/row/contents/type/filename;
+                // format/width there are #VALUE! (the linked
+                // snapshot carries values only). An unknown
+                // info_type is #VALUE!.
+                if args.is_empty() || args.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let info = self.eval(&args[0], visiting)?.display().to_ascii_lowercase();
+                if !matches!(
+                    info.as_str(),
+                    "address"
+                        | "col"
+                        | "color"
+                        | "contents"
+                        | "filename"
+                        | "format"
+                        | "parentheses"
+                        | "prefix"
+                        | "protect"
+                        | "row"
+                        | "type"
+                        | "width"
+                ) {
+                    return Err("#VALUE!".into());
+                }
+                let (qualifier, addr) = match args.get(1) {
+                    None | Some(Expr::Missing) => {
+                        (None, host_cell().unwrap_or(self.selected))
+                    }
+                    Some(Expr::Ref(sheet, a)) => (sheet.clone(), *a),
+                    Some(Expr::Range(sheet, a, _)) => (sheet.clone(), *a),
+                    Some(Expr::SpillRef(sheet, a)) => (sheet.clone(), *a),
+                    Some(Expr::Range3d(first, _, a, _)) => (Some(first.clone()), *a),
+                    Some(Expr::Name(sheet, n)) => {
+                        let named = self.lookup_name(sheet.as_deref(), n)?;
+                        match named {
+                            Some(named) => (sheet.clone(), named.lo),
+                            None => return Err("#NAME?".into()),
+                        }
+                    }
+                    Some(_) => return Err("#VALUE!".into()),
+                };
+                let cross = qualifier
+                    .as_deref()
+                    .is_some_and(|s| !s.eq_ignore_ascii_case(&self.name));
+                return Ok(match info.as_str() {
+                    "address" => CellValue::Text(match &qualifier {
+                        Some(sheet) if cross => {
+                            format!("'{}'!${}${}", sheet.replace('\'', "''"), CellAddr::col_letters(addr.col), addr.row + 1)
+                        }
+                        _ => format!("${}${}", CellAddr::col_letters(addr.col), addr.row + 1),
+                    }),
+                    "col" => CellValue::Number(addr.col as f64 + 1.0),
+                    "row" => CellValue::Number(addr.row as f64 + 1.0),
+                    "color" | "parentheses" | "protect" => CellValue::Number(0.0),
+                    "prefix" | "filename" => CellValue::Text(String::new()),
+                    "contents" => self.eval_ref(&qualifier, addr, visiting)?,
+                    "type" => CellValue::Text(
+                        match self.eval_ref(&qualifier, addr, visiting)? {
+                            CellValue::Empty => "b",
+                            CellValue::Text(_) => "l",
+                            _ => "v",
+                        }
+                        .into(),
+                    ),
+                    "format" => {
+                        if cross {
+                            return Err("#VALUE!".into());
+                        }
+                        let fmt = self
+                            .cells
+                            .get(&addr)
+                            .map(|c| c.format.num_fmt)
+                            .unwrap_or(NumFmt::General);
+                        CellValue::Text(
+                            match fmt {
+                                NumFmt::General => "G",
+                                NumFmt::Fixed2 => "F2",
+                                NumFmt::Percent => "P1",
+                                NumFmt::Currency => "C2",
+                                NumFmt::Thousands => ",0",
+                            }
+                            .into(),
+                        )
+                    }
+                    "width" => {
+                        if cross {
+                            return Err("#VALUE!".into());
+                        }
+                        CellValue::Number(
+                            (f64::from(self.col_width(addr.col)) / 12.0)
+                                .round()
+                                .max(1.0),
+                        )
+                    }
+                    _ => unreachable!(),
+                });
             }
             "BESSELI" | "BESSELJ" | "BESSELK" | "BESSELY" | "BITAND" | "BITOR" | "BITXOR"
             | "BITLSHIFT" | "BITRSHIFT" => {
@@ -17985,6 +18262,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_information_completion_sheet_level() {
+        // Chief lane 4, 2026-12-23: ASC/DBCS/JIS,
+        // BAHTTEXT, NUMBERVALUE, PHONETIC, CELL,
+        // ERROR.TYPE, INFO, ISERR, ISEVEN, ISODD, SHEET,
+        // SHEETS through the formula engine.
+        let mut s = Sheet::new("Data");
+        s.set(CellAddr::parse("A1").unwrap(), "42");
+        s.set(CellAddr::parse("A2").unwrap(), "hello");
+        s.set_format(
+            CellAddr::parse("A1").unwrap(),
+            CellFormat {
+                num_fmt: NumFmt::Fixed2,
+                ..Default::default()
+            },
+        );
+        let cases: &[(&str, CellValue)] = &[
+            ("=ASC(\"Ｅｘｃｅｌ\")", CellValue::Text("Excel".into())),
+            ("=JIS(\"Excel\")", CellValue::Text("Ｅｘｃｅｌ".into())),
+            ("=DBCS(\"ｶﾀｶﾅ\")", CellValue::Text("カタカナ".into())),
+            (
+                "=BAHTTEXT(1234)",
+                CellValue::Text("หนึ่งพันสองร้อยสามสิบสี่บาทถ้วน".into()),
+            ),
+            ("=NUMBERVALUE(\"2.500,27\",\",\",\".\")", CellValue::Number(2500.27)),
+            ("=PHONETIC(A2)", CellValue::Text("hello".into())),
+            ("=ISERR(1/0)", CellValue::Bool(true)),
+            ("=ISERR(NA())", CellValue::Bool(false)),
+            ("=ISERR(5)", CellValue::Bool(false)),
+            ("=ISEVEN(4)", CellValue::Bool(true)),
+            ("=ISODD(4)", CellValue::Bool(false)),
+            ("=ERROR.TYPE(1/0)", CellValue::Number(2.0)),
+            ("=ERROR.TYPE(NA())", CellValue::Number(7.0)),
+            ("=ERROR.TYPE(5)", CellValue::Error("#N/A".into())),
+            ("=CELL(\"address\",B3)", CellValue::Text("$B$3".into())),
+            ("=CELL(\"col\",B3)", CellValue::Number(2.0)),
+            ("=CELL(\"row\",B3)", CellValue::Number(3.0)),
+            ("=CELL(\"contents\",A1)", CellValue::Number(42.0)),
+            ("=CELL(\"type\",A1)", CellValue::Text("v".into())),
+            ("=CELL(\"type\",A2)", CellValue::Text("l".into())),
+            ("=CELL(\"type\",Z9)", CellValue::Text("b".into())),
+            ("=CELL(\"format\",A1)", CellValue::Text("F2".into())),
+            ("=CELL(\"format\",A2)", CellValue::Text("G".into())),
+            ("=CELL(\"filename\",A1)", CellValue::Text(String::new())),
+            ("=CELL(\"protect\",A1)", CellValue::Number(0.0)),
+            ("=CELL(\"bogus\",A1)", CellValue::Error("#VALUE!".into())),
+            ("=INFO(\"recalc\")", CellValue::Text("Automatic".into())),
+            ("=INFO(\"numfile\")", CellValue::Number(1.0)),
+            ("=INFO(\"origin\")", CellValue::Text("$A:$A$1".into())),
+            ("=INFO(\"memavail\")", CellValue::Error("#N/A".into())),
+            ("=INFO(\"bogus\")", CellValue::Error("#VALUE!".into())),
+            ("=SHEET()", CellValue::Number(1.0)),
+            ("=SHEET(\"Data\")", CellValue::Number(1.0)),
+            ("=SHEET(\"Nope\")", CellValue::Error("#N/A".into())),
+            ("=SHEETS()", CellValue::Number(1.0)),
+            ("=SHEETS(A1:B2)", CellValue::Number(1.0)),
+        ];
+        for (i, (formula, want)) in cases.iter().enumerate() {
+            let addr = CellAddr::new(3, i as u32);
+            s.set(addr, *formula);
+            assert_eq!(&s.value(addr), want, "{formula}");
+        }
+        // CELL with omitted reference is the host cell.
+        s.set(CellAddr::parse("E7").unwrap(), "=CELL(\"address\")");
+        assert_eq!(val(&s, "E7"), CellValue::Text("$E$7".into()));
+        // Workbook tab order drives SHEET/SHEETS/INFO.
+        s.workbook_order = vec!["Cover".into(), "Data".into(), "Calc".into()];
+        s.set(CellAddr::parse("F1").unwrap(), "=SHEET()");
+        s.set(CellAddr::parse("F2").unwrap(), "=SHEET(\"Calc\")");
+        s.set(CellAddr::parse("F3").unwrap(), "=SHEETS()");
+        s.set(CellAddr::parse("F4").unwrap(), "=SHEETS(Cover:Calc!A1)");
+        s.set(CellAddr::parse("F5").unwrap(), "=INFO(\"numfile\")");
+        assert_eq!(num(&s, "F1"), 2.0);
+        assert_eq!(num(&s, "F2"), 3.0);
+        assert_eq!(num(&s, "F3"), 3.0);
+        assert_eq!(num(&s, "F4"), 3.0);
+        assert_eq!(num(&s, "F5"), 3.0);
+        // Elementwise broadcast with an error cell.
+        s.set(CellAddr::parse("G1").unwrap(), "2");
+        s.set(CellAddr::parse("G2").unwrap(), "=1/0");
+        s.set(CellAddr::parse("G3").unwrap(), "3");
+        s.set(CellAddr::parse("H1").unwrap(), "=ISEVEN(G1:G3)");
+        assert_eq!(val(&s, "H1"), CellValue::Bool(true));
+        assert_eq!(val(&s, "H2"), CellValue::Error("#DIV/0!".into()));
+        assert_eq!(val(&s, "H3"), CellValue::Bool(false));
+        s.set(CellAddr::parse("I1").unwrap(), "=ERROR.TYPE(G1:G3)");
+        assert_eq!(val(&s, "I1"), CellValue::Error("#N/A".into()));
+        assert_eq!(val(&s, "I2"), CellValue::Number(2.0));
+    }
     #[test]
     fn top_colour_dynamic_filters_model_and_own_format() {
         let mut s = Sheet::new("Data");

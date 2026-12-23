@@ -1682,6 +1682,14 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "PERMUTATIONA"
                         | "AGGREGATE"
                         | "MUNIT"
+                        // 2013 text/information names (chief
+                        // lane 4, 2026-12-23); ASC/DBCS/JIS/
+                        // BAHTTEXT/PHONETIC/CELL/ERROR.TYPE/
+                        // INFO/ISERR/ISEVEN/ISODD are legacy
+                        // and stay bare.
+                        | "NUMBERVALUE"
+                        | "SHEET"
+                        | "SHEETS"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2247,6 +2255,11 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "PERMUTATIONA" => "COM.MICROSOFT.PERMUTATIONA",
                         "AGGREGATE" => "COM.MICROSOFT.AGGREGATE",
                         "MUNIT" => "COM.MICROSOFT.MUNIT",
+                        // 2013 text/information names, same
+                        // rule (recalculation unverified).
+                        "NUMBERVALUE" => "COM.MICROSOFT.NUMBERVALUE",
+                        "SHEET" => "COM.MICROSOFT.SHEET",
+                        "SHEETS" => "COM.MICROSOFT.SHEETS",
                         _ => &upper,
                     });
                     i = next;

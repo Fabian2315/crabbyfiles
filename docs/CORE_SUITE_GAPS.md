@@ -8,6 +8,28 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Office/Sheets text + information functions (2026-12-23, chief lane 4)
+
+- Closed: `ASC`/`DBCS`/`JIS`, `BAHTTEXT`, `NUMBERVALUE`,
+  `PHONETIC`, `CELL`, `ERROR.TYPE`, `INFO`, `ISERR`,
+  `ISEVEN`, `ISODD`, `SHEET` and `SHEETS` were absent
+  (zero occurrences), completing Excel's text and
+  information categories beside the existing text/IS*
+  families. Now real evaluated functions
+  (`text_info_funcs.rs` + reference-aware dispatch in
+  `sheet.rs`): full/half-width + katakana dakuten
+  conversion, Thai baht/satang spelling, NUMBERVALUE
+  separator rules, CELL/INFO/SHEET(S) from the
+  sheet/workbook model, elementwise broadcast,
+  NUMBERVALUE/SHEET/SHEETS `_xlfn.`/`COM.MICROSOFT.`
+  spellings, rest bare. VM tests only.
+- Still open: no phonetic-guide storage (PHONETIC
+  returns the cell text), CELL filename / INFO directory
+  empty and INFO origin fixed (no saved-path/startup/
+  scroll state), Excel/LibreOffice recalculation of edge
+  semantics unverified, no GUI function-picker entry,
+  no real Windows/macOS proof.
+
 ## Office/Sheets engineering functions (2026-12-23, chief lane 4)
 
 - Closed: `BESSELI`/`BESSELJ`/`BESSELK`/`BESSELY` and
