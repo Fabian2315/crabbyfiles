@@ -840,7 +840,10 @@ impl CalendarEvent {
     pub fn duration_secs(&self) -> Option<i64> {
         match (self.start, self.end) {
             (Some(start), Some(end))
-                if start.utc == end.utc && start.validate().is_ok() && end.validate().is_ok() =>
+                if start.utc == end.utc
+                    && start.validate().is_ok()
+                    && end.validate().is_ok()
+                    && end >= start =>
             {
                 Some(start.seconds_until(&end))
             }
@@ -936,7 +939,10 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
     }
     if let (Some(start), Some(end)) = (event.start, event.end) {
         if end < start {
-            event.warnings.push("DTEND is before DTSTART".into());
+            // Refused, not warned-and-kept: a negative
+            // duration event is malformed, and every
+            // downstream consumer would have to guess.
+            return Err("DTEND is before DTSTART".into());
         }
     }
     if event.uid.is_empty() {

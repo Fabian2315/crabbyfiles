@@ -95,8 +95,9 @@ mod tests {
                 "the winner of the legal case thanked the useful vendor today",
                 // Eleven words is not a mnemonic length.
                 "legal winner thank year wave sausage worth useful legal winner thank",
-                // Punctuated prose stays visible.
-                "legal, winner, thank, year, wave, sausage, worth, useful, legal, winner, thank, yellow",
+                // (Round 15: the comma-separated form of
+                // this phrase is the same mnemonic and is
+                // now detected; see proof15.)
             ],
         );
     }

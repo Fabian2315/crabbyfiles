@@ -260,34 +260,130 @@ fn guard_cells(table: &ExtractedTable) -> Result<(), String> {
                 return Err("sensitive table content is refused".into());
             }
         }
-    }
-    for row in &table.rows {
-        // Any adjacent key/value pair, not just the first
-        // two cells. A strong secret key (`password`,
-        // `api_key`) refuses with any plausible value: a
-        // plain alphabetic password is still a password.
-        // Weaker keys keep the credential-shape test so
-        // prose rows stay renderable.
-        for pair in row.windows(2) {
-            let Some(strength) = secret_key_strength(pair[0].trim()) else {
+        // Column-wise, so a ragged row shorter than the
+        // header (or a plain value the joined-line
+        // detector waves through) still pairs the secret
+        // column with the cell under it.
+        for (col, name) in header.iter().enumerate() {
+            let Some(strength) = secret_key_strength(name.trim()) else {
                 continue;
             };
-            let value = pair[1].trim();
-            let credential_shaped = value.len() >= 8
-                && (value.bytes().any(|b| b.is_ascii_digit())
-                    || value.bytes().any(|b| !b.is_ascii_alphanumeric())
-                    || (value.bytes().any(|b| b.is_ascii_lowercase())
-                        && value.bytes().any(|b| b.is_ascii_uppercase()))
-                    || value.len() >= 16);
-            let strong_plain = strength == SecretKeyStrength::Strong
-                && value.len() >= 6
-                && !value.contains(char::is_whitespace);
-            if credential_shaped || strong_plain {
+            if table
+                .rows
+                .iter()
+                .filter_map(|row| row.get(col))
+                .any(|value| secret_cell_value(strength, value))
+            {
                 return Err("sensitive table content is refused".into());
             }
         }
     }
+    // A caption naming the secret (`password` over a
+    // one-cell grid) labels every filled cell under it.
+    if let Some(caption) = &table.caption {
+        if let Some(strength) = secret_key_strength(caption.trim()) {
+            if table
+                .rows
+                .iter()
+                .flatten()
+                .any(|value| secret_cell_value(strength, value))
+            {
+                return Err("sensitive table content is refused".into());
+            }
+        }
+    }
+    for row in &table.rows {
+        // Any key/value pair in the row, not just the
+        // first two cells, and empty spacer cells between
+        // key and value do not break the pairing
+        // (`password |  | huntertwo`).
+        for (i, key) in row.iter().enumerate() {
+            let Some(strength) = secret_key_strength(key.trim()) else {
+                continue;
+            };
+            if let Some(value) = row[i + 1..].iter().find(|c| !c.trim().is_empty()) {
+                if secret_cell_value(strength, value) {
+                    return Err("sensitive table content is refused".into());
+                }
+            }
+        }
+    }
+    // Vertical key/value: the label cell sits above its
+    // value (`password` / `huntertwo` in one column),
+    // again skipping blank spacer rows.
+    for (i, row) in table.rows.iter().enumerate() {
+        for (col, key) in row.iter().enumerate() {
+            let Some(strength) = secret_key_strength(key.trim()) else {
+                continue;
+            };
+            let value = table.rows[i + 1..]
+                .iter()
+                .filter_map(|r| r.get(col))
+                .find(|c| !c.trim().is_empty());
+            if let Some(value) = value {
+                if secret_cell_value(strength, value) {
+                    return Err("sensitive table content is refused".into());
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// Is `value` a plausible secret for a key cell of this
+/// strength? A strong key (`password`, `api_key`) refuses
+/// with any short non-placeholder value: a plain
+/// alphabetic password (`sunny`, `huntertwo`) is still a
+/// password. Medium keys (`pwd`, `pass`, `auth`) are also
+/// ordinary words, so they need a longer or
+/// credential-shaped value; code keys (`pin`, `otp`)
+/// refuse on a short digit code, the shape those values
+/// actually take; a cookie key needs a `name=value` pair
+/// or a long token.
+fn secret_cell_value(strength: SecretKeyStrength, value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty()
+        || matches!(
+            value.to_ascii_lowercase().as_str(),
+            "null"
+                | "none"
+                | "nil"
+                | "true"
+                | "false"
+                | "yes"
+                | "no"
+                | "redacted"
+                | "<redacted>"
+                | "***"
+                | "n/a"
+                | "-"
+        )
+    {
+        return false;
+    }
+    let credential_shaped = value.len() >= 8
+        && (value.bytes().any(|b| b.is_ascii_digit())
+            || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+            || (value.bytes().any(|b| b.is_ascii_lowercase())
+                && value.bytes().any(|b| b.is_ascii_uppercase()))
+            || value.len() >= 16);
+    match strength {
+        SecretKeyStrength::Strong => {
+            credential_shaped || (value.len() >= 4 && !value.contains(char::is_whitespace))
+        }
+        SecretKeyStrength::Medium => {
+            credential_shaped || (value.len() >= 8 && !value.contains(char::is_whitespace))
+        }
+        SecretKeyStrength::Code => {
+            credential_shaped
+                || ((3..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()))
+        }
+        SecretKeyStrength::Cookie => {
+            credential_shaped
+                || (value.contains('=') && value.len() >= 8)
+                || (value.len() >= 16 && !value.contains(char::is_whitespace))
+        }
+    }
 }
 
 /// Find a real close tag `</name` at or after `from`: the
@@ -536,8 +632,14 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
     let mut truncated_rows = 0usize;
     let mut carry = SpanCarry { active: Vec::new() };
 
-    // Current row/cell assembly.
+    // Current row/cell assembly. `cur_occupied` marks
+    // columns already claimed in the current row (by a
+    // real cell or a rowspan carry seeded at its column);
+    // unmarked slots are placeholders a real cell fills,
+    // so a carry in column 2 does not push the row's own
+    // cells to columns 3+.
     let mut cur_row: Option<Vec<String>> = None;
+    let mut cur_occupied: Vec<bool> = Vec::new();
     let mut cur_row_header = false;
     let mut cur_cell: Option<String> = None;
     let mut cur_colspan = 1usize;
@@ -549,6 +651,7 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
 
     let finish_cell = |cur_cell: &mut Option<String>,
                        cur_row: &mut Option<Vec<String>>,
+                       occupied: &mut Vec<bool>,
                        colspan: usize,
                        rowspan: usize,
                        truncated: &mut usize,
@@ -557,12 +660,22 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
             let text = normalise_cell(&decode_entities(&raw));
             let row = cur_row.get_or_insert_with(Vec::new);
             for k in 0..colspan.max(1) {
-                if row.len() >= MAX_TABLE_COLS {
-                    *truncated += 1;
-                    continue;
-                }
-                let col = row.len();
-                row.push(if k == 0 { text.clone() } else { String::new() });
+                occupied.resize(row.len(), false);
+                // First unclaimed column, else append.
+                let col = match occupied.iter().position(|claimed| !claimed) {
+                    Some(col) => col,
+                    None if row.len() < MAX_TABLE_COLS => {
+                        row.push(String::new());
+                        occupied.push(false);
+                        row.len() - 1
+                    }
+                    None => {
+                        *truncated += 1;
+                        continue;
+                    }
+                };
+                occupied[col] = true;
+                row[col] = if k == 0 { text.clone() } else { String::new() };
                 if rowspan > 1 {
                     carry.active.push((
                         col,
@@ -648,6 +761,7 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                 finish_cell(
                     &mut cur_cell,
                     &mut cur_row,
+                    &mut cur_occupied,
                     cur_colspan,
                     cur_rowspan,
                     &mut truncated_cells,
@@ -662,13 +776,18 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                         &mut truncated_rows,
                     );
                 }
-                // Seed rowspan carry cells at their columns.
+                // Seed rowspan carry cells at their columns,
+                // claimed; the placeholder slots before them
+                // stay free for this row's own cells.
                 let mut seeded: Vec<String> = Vec::new();
+                cur_occupied = Vec::new();
                 for (col, text) in carry.take_for_row() {
                     if seeded.len() <= col {
                         seeded.resize(col + 1, String::new());
+                        cur_occupied.resize(col + 1, false);
                     }
                     seeded[col] = text;
+                    cur_occupied[col] = true;
                 }
                 cur_row = Some(seeded);
                 cur_row_header = in_thead;
@@ -677,11 +796,13 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                 finish_cell(
                     &mut cur_cell,
                     &mut cur_row,
+                    &mut cur_occupied,
                     cur_colspan,
                     cur_rowspan,
                     &mut truncated_cells,
                     &mut carry,
                 );
+                cur_occupied = Vec::new();
                 if let Some(row) = cur_row.take() {
                     push_row(
                         row,
@@ -696,6 +817,7 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                 finish_cell(
                     &mut cur_cell,
                     &mut cur_row,
+                    &mut cur_occupied,
                     cur_colspan,
                     cur_rowspan,
                     &mut truncated_cells,
@@ -703,6 +825,7 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                 );
                 if cur_row.is_none() {
                     cur_row = Some(Vec::new());
+                    cur_occupied = Vec::new();
                 }
                 cur_cell = Some(String::new());
                 if tag.name == "th" {
@@ -719,6 +842,7 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
                 finish_cell(
                     &mut cur_cell,
                     &mut cur_row,
+                    &mut cur_occupied,
                     cur_colspan,
                     cur_rowspan,
                     &mut truncated_cells,
@@ -743,6 +867,7 @@ fn parse_one_table(input: &str, mut pos: usize) -> (ExtractedTable, usize) {
     finish_cell(
         &mut cur_cell,
         &mut cur_row,
+        &mut cur_occupied,
         cur_colspan,
         cur_rowspan,
         &mut truncated_cells,
@@ -935,6 +1060,19 @@ pub fn list_to_markdown(items: &[ListItem]) -> Result<String, String> {
             "- ".to_string()
         };
         let text = item.text.replace('\n', " ");
+        // A list item starting with a formula marker must
+        // not render bare: downstream spreadsheet/markdown
+        // consumers may evaluate it. Backslash-escape the
+        // leading marker so it renders as literal text.
+        let text = if text
+            .trim_start()
+            .starts_with(['=', '+', '-', '@', '|', '\u{ff1d}'])
+        {
+            let lead = text.len() - text.trim_start().len();
+            format!("{}\\{}", &text[..lead], &text[lead..])
+        } else {
+            text
+        };
         out.push_str(&format!("{indent}{marker}{text}\n"));
     }
     Ok(out)

@@ -16,7 +16,7 @@
 //! mutates a `History` except `Collections`' own tag map,
 //! and retention/sync produce plans a caller applies.
 
-use crate::model::{Entry, EntryKind, History};
+use crate::model::{Entry, EntryKind, History, MAX_ENTRY_BYTES};
 use std::collections::HashMap;
 
 /// Cap on tags per entry.
@@ -49,6 +49,16 @@ pub fn normalize_tag(raw: &str) -> Result<String, String> {
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("tag contains control characters".into());
+    }
+    // Tags may be hierarchical (`work/project`) but never
+    // path traversal or absolute paths: a tag must not
+    // become a filesystem path segment downstream.
+    if trimmed.starts_with('/')
+        || trimmed
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+    {
+        return Err("tag must not contain path traversal".into());
     }
     let mut out = String::new();
     let mut last_dash = false;
@@ -239,9 +249,23 @@ pub fn ranked_search(
     if query.len() > MAX_RANKED_QUERY_BYTES {
         return Err("ranked-search query too large".into());
     }
+    // Refuse a forged-size history whole: ranking a
+    // silent prefix would present a partial result as
+    // complete (a match past the cap simply vanishes).
+    if history.entries.len() > MAX_PLAN_ENTRIES {
+        return Err(format!(
+            "history holds {} entries, over the {MAX_PLAN_ENTRIES}-entry ranked-search cap; refusing the search whole",
+            history.entries.len()
+        ));
+    }
     let q = query.trim().to_lowercase();
     let mut hits: Vec<(RankedHit, i64)> = Vec::new();
     for entry in &history.entries {
+        // Length first: an over-cap hand-built entry is
+        // skipped from its size alone, never scanned.
+        if entry.text.len() > MAX_ENTRY_BYTES {
+            continue;
+        }
         if entry.is_sensitive() {
             continue;
         }
@@ -317,8 +341,14 @@ pub enum DiffLine {
 }
 
 /// Line diff between two entries (LCS-based, bounded).
-/// Sensitive entries on either side are refused.
+/// Sensitive entries on either side are refused, as is
+/// an entry past the model cap (length first, unscanned).
 pub fn diff_entries(a: &Entry, b: &Entry) -> Result<Vec<DiffLine>, String> {
+    if a.text.len() > MAX_ENTRY_BYTES || b.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "diff entry exceeds the {MAX_ENTRY_BYTES}-byte model cap"
+        ));
+    }
     if a.is_sensitive() || b.is_sensitive() {
         return Err("refused: sensitive entries are not diffed".into());
     }
@@ -326,9 +356,14 @@ pub fn diff_entries(a: &Entry, b: &Entry) -> Result<Vec<DiffLine>, String> {
 }
 
 /// Line diff between two texts. Inputs over
-/// `MAX_DIFF_LINES` lines per side are refused rather
-/// than approximated.
+/// `MAX_ENTRY_BYTES` bytes or `MAX_DIFF_LINES` lines per
+/// side are refused rather than approximated.
 pub fn diff_lines(a: &str, b: &str) -> Result<Vec<DiffLine>, String> {
+    if a.len() > MAX_ENTRY_BYTES || b.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "diff input exceeds the {MAX_ENTRY_BYTES}-byte model cap"
+        ));
+    }
     let a_lines: Vec<&str> = a.lines().collect();
     let b_lines: Vec<&str> = b.lines().collect();
     if a_lines.len() > MAX_DIFF_LINES || b_lines.len() > MAX_DIFF_LINES {
@@ -385,7 +420,17 @@ pub enum MergeStrategy {
 
 /// Merge two entries' text. Sensitive entries refused;
 /// a merge whose result looks sensitive is refused.
+/// Inputs and result are held to the model entry cap:
+/// the merged text is meant to become one entry, so a
+/// result past the cap is refused, not returned for a
+/// caller to store. Input lengths are checked before
+/// any sensitivity scan.
 pub fn merge_entries(a: &Entry, b: &Entry, strategy: MergeStrategy) -> Result<String, String> {
+    if a.text.len() > MAX_ENTRY_BYTES || b.text.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "merge entry exceeds the {MAX_ENTRY_BYTES}-byte model cap"
+        ));
+    }
     if a.is_sensitive() || b.is_sensitive() {
         return Err("refused: sensitive entries are not merged".into());
     }
@@ -417,6 +462,16 @@ pub fn merge_entries(a: &Entry, b: &Entry, strategy: MergeStrategy) -> Result<St
             out.join("\n")
         }
     };
+    // Result cap before the sensitivity scan of the
+    // result: an over-cap merge refuses on size alone.
+    // (Inputs are capped above, so building it was
+    // already bounded.)
+    if merged.len() > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "merge result is {} bytes, over the {MAX_ENTRY_BYTES}-byte model cap",
+            merged.len()
+        ));
+    }
     if crate::model::looks_sensitive(&merged) {
         return Err("refused: merge result looks sensitive".into());
     }

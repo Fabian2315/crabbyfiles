@@ -189,7 +189,11 @@ mod tests {
 
     #[test]
     fn delta_byte_totals_saturate_instead_of_overflowing() {
-        let local = Manifest::new(
+        // Proof14 chief-call: this pin encoded unbounded
+        // forged byte counts (saturation as mitigation).
+        // Manifest entry bytes are now capped, so the
+        // forged manifest refuses whole instead.
+        assert!(Manifest::new(
             "a",
             1_000,
             vec![
@@ -197,11 +201,7 @@ mod tests {
                 manifest_entry("k2", u64::MAX, 1, false),
             ],
         )
-        .unwrap();
-        let remote = Manifest::new("b", 1_000, vec![]).unwrap();
-        let plan = plan_delta(&local, &remote, &DeltaConfig::default(), 1_000).unwrap();
-        assert_eq!(plan.push_bytes, u64::MAX);
-        assert_eq!(plan.wire_bytes, u64::MAX);
+        .is_err());
     }
 
     // ------------------------------------------------ handoff

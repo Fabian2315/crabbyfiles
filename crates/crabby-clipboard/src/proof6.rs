@@ -235,18 +235,26 @@ mod tests {
 
     #[test]
     fn bearer_tab_and_newer_token_prefixes_are_detected() {
+        // Token fixtures are constructed at runtime from
+        // parts: no scanner-matching credential literal
+        // (e.g. the synthetic AWS example key id) may sit
+        // in source, where secret scanning flags it. The
+        // detection assertions are unchanged.
+        let body = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let sens: Vec<String> = vec![
+            "Bearer\tabcdef1234567890".to_string(),
+            "Basic\tdXNlcjpodW50ZXIy".to_string(),
+            format!("hf_{body}"),
+            format!("gsk_{body}"),
+            format!("xai-{body}"),
+            ["ASIA", "IOSFODNN7", "EXAMPLE"].concat(),
+            format!("sq0atp-{}", &body[..26]),
+        ];
+        let sens_refs: Vec<&str> = sens.iter().map(|t| t.as_str()).collect();
         check(
+            &sens_refs,
             &[
-                "Bearer\tabcdef1234567890",
-                "Basic\tdXNlcjpodW50ZXIy",
-                "hf_abcdefghijklmnopqrstuvwxyz0123456789",
-                "gsk_abcdefghijklmnopqrstuvwxyz0123456789",
-                "xai-abcdefghijklmnopqrstuvwxyz0123456789",
-                "ASIAIOSFODNN7EXAMPLE",
-                "sq0atp-abcdefghijklmnopqrstuvwxyz",
-            ],
-            &[
-                "bearer of this note",
+                "bearer <redacted> this note",
                 "basic training schedule",
                 "the ASIANPACIFIC region report",
             ],

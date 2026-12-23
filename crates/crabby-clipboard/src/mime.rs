@@ -367,8 +367,10 @@ pub struct NegotiatedMime {
 /// highest quality, then most specific range, then
 /// earliest offered (server preference). `q=0` means
 /// "not acceptable" and excludes even via wildcard, per
-/// RFC 9110. Returns `None` when nothing offered is
-/// acceptable.
+/// RFC 9110. A wildcard on the offered side (`*/*`,
+/// `text/*`) is a range, not a concrete format a peer
+/// can send, so it is never chosen. Returns `None` when
+/// nothing offered is acceptable.
 pub fn negotiate_mime(
     accept_header: &str,
     offered: &[&str],
@@ -384,6 +386,12 @@ pub fn negotiate_mime(
     let mut best: Option<(u32, u32, usize)> = None; // (quality, specificity, index)
     let mut refused = Vec::new();
     for (idx, mime) in offered_mimes.iter().enumerate() {
+        // Wildcard offered formats are ranges, not
+        // concrete formats: never negotiated, never
+        // reported refused.
+        if mime.essence.ends_with("/*") {
+            continue;
+        }
         // Most specific matching range decides quality.
         let mut chosen: Option<(u32, u32)> = None; // (specificity, quality)
         for entry in &accept {

@@ -164,12 +164,33 @@ impl QueryNode {
                     // `kind:url`, quotes, parens) or a
                     // phrase carrying a quote refuses
                     // validation instead of silently
-                    // changing semantics when saved.
+                    // changing semantics when saved. A
+                    // colon is grammar only when the
+                    // parser would read it as a field
+                    // filter (or refuse the field value):
+                    // unknown `x:y` words are literal
+                    // terms (`12:30`, URLs), so those
+                    // validate and render as themselves.
+                    // The check runs on the rendered word
+                    // (prefixes gain their `*`), which is
+                    // what the parser would see.
                     let representable = match node {
                         QueryNode::Phrase(_) => !text.contains('"') && !text.contains('\\'),
                         _ => {
+                            let rendered = match node {
+                                QueryNode::Prefix(_) => format!("{text}*"),
+                                _ => text.clone(),
+                            };
+                            let colon_is_literal = match rendered.split_once(':') {
+                                None => true,
+                                Some((field, value)) => {
+                                    matches!(parse_field(field, value), Ok(None))
+                                }
+                            };
                             !text.contains(char::is_whitespace)
-                                && !text.contains(['"', '(', ')', '*', ':'])
+                                && !text.contains(['"', '(', ')', '*'])
+                                && !text.starts_with('-')
+                                && colon_is_literal
                                 && !matches!(
                                     text.to_ascii_uppercase().as_str(),
                                     "AND" | "OR" | "NOT"

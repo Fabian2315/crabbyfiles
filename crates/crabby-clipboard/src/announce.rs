@@ -228,6 +228,15 @@ pub fn sanitize_spoken(text: &str, max_chars: usize) -> String {
                                // Bounded scan: a whitespace/control flood must not
                                // be walked whole to reach spoken text past it.
     let scan_cap = max_chars.saturating_mul(8).saturating_add(1024);
+    // Strip ANSI escape sequences whole first: removing
+    // only the ESC byte would leave `[31m` to be spoken.
+    let stripped;
+    let text = if text.contains('\u{1b}') {
+        stripped = crate::paste::strip_ansi_escapes(text).0;
+        &stripped
+    } else {
+        text
+    };
     for c in text.chars().take(scan_cap) {
         let spoofing = c.is_control()
             || matches!(

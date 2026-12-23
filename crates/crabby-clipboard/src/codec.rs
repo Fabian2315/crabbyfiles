@@ -307,6 +307,16 @@ pub fn ascii85_decode(text: &str) -> Result<Vec<u8>, String> {
             return Err("ascii85 group overflows 32 bits".into());
         }
         let full = (n as u32).to_be_bytes();
+        if group < 5 {
+            // A short final group is canonical only when
+            // re-encoding its bytes reproduces it exactly:
+            // `!!` is one zero byte, `!#` merely decodes
+            // to one under 'u'-padding and is refused.
+            let canonical = ascii85_encode(&full[..group - 1])?;
+            if canonical.as_bytes() != &bytes[i..i + group] {
+                return Err("non-canonical ascii85 final group".into());
+            }
+        }
         out.extend_from_slice(&full[..group - 1]);
         i += group;
         check_output(out.len())?;
@@ -399,6 +409,11 @@ pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
 
 /// Strict quoted-printable decode: `=XX` hex, soft breaks
 /// `=\r\n` / `=\n`; a bare `=` or bad hex is an error.
+/// Literal bytes must be RFC 2045 printable ASCII (plus
+/// space/tab and line breaks): raw non-ASCII (`é`) or
+/// control bytes (ESC) are what `=XX` exists to encode,
+/// and accepting them raw would let two spellings of the
+/// same payload through a strict decoder.
 pub fn quoted_printable_decode(text: &str) -> Result<Vec<u8>, String> {
     check_input(text.as_bytes())?;
     check_output(text.len())?;
@@ -423,9 +438,25 @@ pub fn quoted_printable_decode(text: &str) -> Result<Vec<u8>, String> {
                     i += 3;
                 }
             }
-            b => {
+            b'\r' => {
+                // Only as part of a CRLF line break.
+                if bytes.get(i + 1) != Some(&b'\n') {
+                    return Err("bare CR in quoted-printable input".into());
+                }
+                out.extend_from_slice(b"\r\n");
+                i += 2;
+            }
+            b if (33..=60).contains(&b)
+                || (62..=126).contains(&b)
+                || matches!(b, b' ' | b'\t' | b'\n') =>
+            {
                 out.push(b);
                 i += 1;
+            }
+            b => {
+                return Err(format!(
+                    "raw byte 0x{b:02X} is not valid quoted-printable; it must be =XX-encoded"
+                ));
             }
         }
     }
@@ -571,6 +602,15 @@ pub fn punycode_decode(label: &str) -> Result<String, String> {
         Some(pos) => (&label[..pos], &label[pos + 1..]),
         None => ("", label),
     };
+    // The delimiter follows a non-empty basic string;
+    // `-9ca` (empty basic) is a non-canonical spelling,
+    // not a label to reinterpret. An empty remainder
+    // (`example-`) is the canonical all-ASCII form the
+    // encoder emits (RFC 3492 delimiter after the basic
+    // code points), so it decodes to the basic string.
+    if label.contains('-') && basic.is_empty() {
+        return Err("non-canonical punycode delimiter".into());
+    }
     if basic.chars().any(|c| c.is_control()) {
         return Err("punycode label contains control characters".into());
     }
@@ -726,7 +766,9 @@ pub fn idna_label_decode(label: &str) -> Result<String, String> {
 /// Named entities this codec knows (a practical subset:
 /// markup, Latin-1 letters/symbols, common punctuation and
 /// maths). Numeric references cover everything else.
-const NAMED_ENTITIES: &[(&str, char)] = &[
+/// Shared with the HTML sanitiser in `rich`, so both
+/// decode the same named set.
+pub(crate) const NAMED_ENTITIES: &[(&str, char)] = &[
     ("amp", '&'),
     ("lt", '<'),
     ("gt", '>'),

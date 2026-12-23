@@ -134,9 +134,14 @@ pub struct ExportOutcome {
     pub exported: usize,
     /// Sensitive entries withheld (never exported).
     pub withheld_sensitive: usize,
-    /// Entries not examined/exported because the export
-    /// scan/output byte budget ran out; the export is a
-    /// prefix of the history, never silently partial.
+    /// Entries not exported for non-privacy reasons:
+    /// past the examined cap or the scan/output byte
+    /// budget (the export is then a prefix of the
+    /// history), or empty/whitespace/duplicate-text
+    /// entries import could never round-trip. Never
+    /// silently partial: exported + withheld_sensitive
+    /// + truncated accounts for every entry examined
+    /// or skipped by a cap.
     pub truncated: usize,
 }
 
@@ -154,7 +159,10 @@ impl std::fmt::Debug for ExportOutcome {
 }
 
 /// Export history newest-first. Sensitive entries are
-/// withheld in every format; see module docs.
+/// withheld in every format, as are empty/whitespace
+/// and duplicate-text entries (counted in `truncated`),
+/// so `exported` is exactly what an import round-trip
+/// adds; see module docs.
 pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome {
     let mut exported = 0usize;
     let mut withheld_sensitive = 0usize;
@@ -171,13 +179,17 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
         ExportFormat::Text => (0usize, 8usize),
     };
     let mut visible = Vec::new();
+    // Texts already exported: a duplicate-text entry
+    // would import as a duplicate, not a new entry, so
+    // exporting it would overstate the round-trip count.
+    let mut exported_texts: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // Examined cap: flagged-sensitive entries skip the
     // byte charge, so a forged history of them must
     // still stop somewhere and report truncation.
     const MAX_EXPORT_EXAMINED: usize = 10_000;
     for (index, entry) in history.entries.iter().enumerate() {
         if index >= MAX_EXPORT_EXAMINED {
-            truncated = history.entries.len() - index;
+            truncated += history.entries.len() - index;
             break;
         }
         if entry.sensitive {
@@ -187,8 +199,18 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
         // Length first: an over-cap hand-built entry is
         // truncated from its size alone, never scanned.
         if entry.text.len() > MAX_ENTRY_BYTES {
-            truncated = history.entries.len() - index;
+            truncated += history.entries.len() - index;
             break;
+        }
+        // Empty/whitespace and duplicate-text entries
+        // cannot round-trip (import refuses the first,
+        // dedupes the second), so they are withheld and
+        // counted in `truncated`, not `exported` — and
+        // charged no output budget. A duplicate of an
+        // exported text is non-sensitive by construction.
+        if entry.text.trim().is_empty() || exported_texts.contains(entry.text.as_str()) {
+            truncated += 1;
+            continue;
         }
         // The charge estimates escaped output size so a
         // history of control characters cannot amplify
@@ -205,7 +227,7 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
             .saturating_add(escape_extra)
             .saturating_add(framing);
         if charged.saturating_add(cost) > MAX_EXPORT_BYTES {
-            truncated = history.entries.len() - index;
+            truncated += history.entries.len() - index;
             break;
         }
         charged = charged.saturating_add(cost);
@@ -213,6 +235,7 @@ pub fn export_history(history: &History, format: ExportFormat) -> ExportOutcome 
             withheld_sensitive += 1;
         } else {
             exported += 1;
+            exported_texts.insert(entry.text.as_str());
             visible.push(entry);
         }
     }

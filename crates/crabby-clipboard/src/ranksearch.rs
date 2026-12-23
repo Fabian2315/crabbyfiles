@@ -348,7 +348,10 @@ fn search_index(
     phrases: &[Vec<String>],
     limit: usize,
 ) -> Result<Bm25Report, String> {
-    let limit = limit.clamp(1, MAX_BM25_HITS);
+    if limit == 0 {
+        return Err("limit must be at least 1".into());
+    }
+    let limit = limit.min(MAX_BM25_HITS);
     // Resolve each query term to (vocab term, distance,
     // weight): exact if present, else typo expansions.
     let mut resolved: Vec<(String, Vec<(String, usize, f64)>)> = Vec::new();

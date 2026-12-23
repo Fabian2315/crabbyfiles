@@ -134,12 +134,18 @@ fn escape_html_attr(text: &str, out: &mut String) {
     }
 }
 
-/// Decode the entity forms that can hide a URL scheme or a
-/// quote: numeric (decimal/hex, semicolon optional as browsers
-/// accept) and the small named set relevant to URLs. Unknown
-/// entities are left as-is; the output escaper then renders
-/// the `&` inert. Single pass, so `&amp;#106;` decodes once to
-/// `&#106;` and is *not* re-decoded into `j`.
+/// Decode entities: numeric (decimal/hex, semicolon
+/// optional as browsers accept), the named forms that can
+/// hide a URL scheme or a quote, and the common named
+/// entities (`&copy;`, `&nbsp;`, Latin-1, punctuation —
+/// the `codec` table), so text is normalised to the
+/// characters it denotes instead of double-escaping to
+/// `&amp;copy;`. Unknown entities are left as-is; the
+/// output escaper then renders the `&` inert. Single
+/// pass, so `&amp;#106;` decodes once to `&#106;` and is
+/// *not* re-decoded into `j`. A semicolon is required
+/// for named entities, so `?a=1&copy=2` in a URL is a
+/// query parameter, not a copyright sign.
 fn decode_url_entities(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = String::with_capacity(value.len());
@@ -181,17 +187,19 @@ fn decode_url_entities(value: &str) -> String {
             if name_len == 0 || rest.as_bytes().get(name_len) != Some(&b';') {
                 None
             } else {
-                match &rest[..name_len] {
-                    "amp" => Some(('&', name_len + 2)),
-                    "lt" => Some(('<', name_len + 2)),
-                    "gt" => Some(('>', name_len + 2)),
-                    "quot" => Some(('"', name_len + 2)),
-                    "apos" => Some(('\'', name_len + 2)),
-                    "colon" => Some((':', name_len + 2)),
-                    "Tab" => Some(('\t', name_len + 2)),
-                    "NewLine" => Some(('\n', name_len + 2)),
-                    _ => None,
-                }
+                let name = &rest[..name_len];
+                let decoded = match name {
+                    "colon" => Some(':'),
+                    "Tab" => Some('\t'),
+                    "NewLine" => Some('\n'),
+                    "sol" => Some('/'),
+                    "bsol" => Some('\\'),
+                    _ => crate::codec::NAMED_ENTITIES
+                        .iter()
+                        .find(|(entity, _)| *entity == name)
+                        .map(|(_, ch)| *ch),
+                };
+                decoded.map(|c| (c, name_len + 2))
             }
         };
         match decoded {
