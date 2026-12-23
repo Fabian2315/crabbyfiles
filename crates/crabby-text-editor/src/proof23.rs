@@ -705,10 +705,9 @@ mod tests {
         // A bare-Command-shaped item carrying `disabled`
         // skipped the disabled handling (literal branch
         // only) and became runnable.
-        let result = Json::parse(
-            r#"[{"title":"Fix","command":"fix.it","disabled":{"reason":"no"}}]"#,
-        )
-        .unwrap();
+        let result =
+            Json::parse(r#"[{"title":"Fix","command":"fix.it","disabled":{"reason":"no"}}]"#)
+                .unwrap();
         let parsed = parse_code_actions(&result).unwrap();
         assert_eq!(parsed.actions.len(), 1);
         assert!(
@@ -814,7 +813,10 @@ mod tests {
             "<?xml foo?><a/>",
             "<?xml?><a/>",
         ] {
-            assert!(!check_xml(text).valid, "garbage accepted as valid: {text:?}");
+            assert!(
+                !check_xml(text).valid,
+                "garbage accepted as valid: {text:?}"
+            );
         }
         // Guards: real declarations still pass.
         assert!(check_xml("<?xml version=\"1.0\"?><a/>").valid);
@@ -872,7 +874,13 @@ mod tests {
             Integrated::Refused,
             "dependency cycle buffered forever"
         );
-        for dep in [Id { actor: 2, seq: u64::MAX }, Id { actor: 2, seq: 0 }] {
+        for dep in [
+            Id {
+                actor: 2,
+                seq: u64::MAX,
+            },
+            Id { actor: 2, seq: 0 },
+        ] {
             assert_eq!(
                 crdt.integrate(Op::Insert {
                     id: Id { actor: 3, seq: 1 },
@@ -904,5 +912,4 @@ mod tests {
         assert!(Crdt::decode_op(&line).is_none());
         assert_fast(t, "decode_op digit flood");
     }
-
 }

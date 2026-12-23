@@ -566,6 +566,32 @@ impl Crdt {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
         }
+        // Impossible / cyclic dependencies (proof23 batch
+        // 2): a dependency on seq 0 or u64::MAX can never
+        // integrate, and a cycle through pending ops waits
+        // on itself forever. Both buffered permanently,
+        // occupying MAX_PENDING slots.
+        if let Some(dep) = op.dependency() {
+            if dep.seq == 0 || dep.seq == u64::MAX {
+                self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                return Integrated::Refused;
+            }
+            let mut cursor = dep;
+            for _ in 0..=self.pending.len() {
+                if cursor == op.id() {
+                    self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                    return Integrated::Refused;
+                }
+                match self
+                    .pending
+                    .get(&cursor)
+                    .and_then(|pending| pending.dependency())
+                {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
+        }
         // Dependency seen but absent as an element: it was
         // garbage-collected (or never was an element). An
         // insert anchored on it can never drain — buffering
@@ -997,13 +1023,22 @@ impl Crdt {
         // anchor with an ignored seq, trim-repaired
         // whitespace) let one op travel under many spellings.
         fn canonical_u64(s: &str) -> Option<u64> {
+            // Length before scanning (proof23 batch 2): a
+            // canonical u64 is at most 20 digits.
             if s.is_empty()
+                || s.len() > 20
                 || !s.bytes().all(|b| b.is_ascii_digit())
                 || (s.len() > 1 && s.starts_with('0'))
             {
                 return None;
             }
             s.parse().ok()
+        }
+        // A canonical op line is well under 200 bytes; cap
+        // before collecting fields (proof23 batch 2: a
+        // space flood allocated a field vec per space).
+        if line.len() > 256 {
+            return None;
         }
         let fields: Vec<&str> = line.split(' ').collect();
         if fields.iter().any(|f| f.is_empty()) {

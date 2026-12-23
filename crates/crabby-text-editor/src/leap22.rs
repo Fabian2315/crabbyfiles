@@ -1366,8 +1366,10 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
             Some(b'{') | Some(b'[') => {
                 // String-aware skip (proof16: braces inside
                 // nested strings broke the record, dropping
-                // level/msg to a generic fallback).
-                let mut depth = 0usize;
+                // level/msg to a generic fallback). Bracket
+                // TYPES must match (proof23 batch 2: `{]`
+                // closed cleanly by depth counting alone).
+                let mut stack: Vec<u8> = Vec::new();
                 while i < bytes.len() {
                     match bytes[i] {
                         b'"' => {
@@ -1385,19 +1387,24 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
                             }
                             continue;
                         }
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => depth = depth.saturating_sub(1),
+                        b'{' => stack.push(b'}'),
+                        b'[' => stack.push(b']'),
+                        b'}' | b']' => {
+                            if stack.pop() != Some(bytes[i]) {
+                                return None;
+                            }
+                        }
                         _ => {}
                     }
                     i += 1;
-                    if depth == 0 {
+                    if stack.is_empty() {
                         break;
                     }
-                    if depth > MAX_BRACE_DEPTH {
+                    if stack.len() > MAX_BRACE_DEPTH {
                         return None;
                     }
                 }
-                if depth != 0 {
+                if !stack.is_empty() {
                     return None;
                 }
                 "<nested>".into()
@@ -1408,7 +1415,16 @@ fn parse_json_line(line: &str) -> Option<(LogRecord, bool)> {
                     .iter()
                     .take_while(|&&b| b != b',' && b != b'}')
                     .count();
-                line[start..i].trim().into()
+                let scalar = line[start..i].trim();
+                // Scalars must be JSON scalars (proof23
+                // batch 2: empty/`nul`/`01` values presented
+                // as a clean structured record).
+                if !matches!(scalar, "true" | "false" | "null")
+                    && !crate::leap17::valid_json_number(scalar)
+                {
+                    return None;
+                }
+                scalar.into()
             }
             None => return None,
         };
@@ -1680,6 +1696,9 @@ pub fn fingerprint_message(message: &str) -> String {
             // only the privatekey/signingkey compounds were
             // known, so these passed through).
             "private",
+            "csrf",
+            "xsrf",
+            "jwt",
             "sshkey",
             "gpgkey",
             "deploykey",
@@ -1690,7 +1709,7 @@ pub fn fingerprint_message(message: &str) -> String {
         .any(|word| norm.contains(word))
             || matches!(
                 norm.as_str(),
-                "pwd" | "auth" | "bearer" | "basic" | "key" | "pin"
+                "pwd" | "auth" | "bearer" | "basic" | "key" | "pin" | "pass"
             )
             || ["pass", "pwd", "auth", "pin"]
                 .iter()
@@ -1707,7 +1726,12 @@ pub fn fingerprint_message(message: &str) -> String {
             .trim_matches(|c| matches!(c, ',' | ';' | ':' | '"' | '\'' | '<' | '>' | '(' | ')'))
             .to_ascii_lowercase();
         match scheme.as_str() {
-            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" => Some(false),
+            // Token/ApiKey/HMAC are common real schemes
+            // (proof23 batch 2: unlisted schemes were
+            // redacted as if they were the secret, and the
+            // credential after them leaked).
+            "bearer" | "basic" | "negotiate" | "ntlm" | "oauth" | "oauth2" | "token" | "apikey"
+            | "api-key" | "hmac" | "signature" | "jwt" => Some(false),
             "digest" | "hoba" | "mutual" | "vapid" | "aws4-hmac-sha256" | "scram-sha-1"
             | "scram-sha-256" => Some(true),
             _ => None,
@@ -1772,11 +1796,14 @@ pub fn fingerprint_message(message: &str) -> String {
             let mut out = String::with_capacity(span.len());
             let mut rest = span;
             loop {
-                let (pair, sep, tail) = match rest.find(['&', ';']) {
+                // Comma-joined pairs too (proof23 batch 2:
+                // `user=alice,password=…` in one token never
+                // reached this scanner).
+                let (pair, sep, tail) = match rest.find(['&', ';', ',']) {
                     Some(i) => (&rest[..i], Some(&rest[i..i + 1]), &rest[i + 1..]),
                     None => (rest, None, ""),
                 };
-                match pair.split_once('=') {
+                match pair.split_once(['=', ':']) {
                     Some((key, _)) if sensitive_key(key) => {
                         out.push_str(key);
                         out.push_str("=<redacted>");
@@ -1795,7 +1822,11 @@ pub fn fingerprint_message(message: &str) -> String {
         }
         let query_start = match text.find('?') {
             Some(i) => Some(i + 1),
-            None if (text.contains('&') || text.contains(';')) && text.contains('=') => Some(0),
+            None if (text.contains(['&', ';', ','])
+                && (text.contains('=') || text.contains(':'))) =>
+            {
+                Some(0)
+            }
             None => None,
         };
         if let Some(start) = query_start {
@@ -1926,7 +1957,7 @@ pub fn fingerprint_message(message: &str) -> String {
             || raw_t.starts_with("//")
             || raw_t.contains('?')
             || raw_t.contains('#')
-            || ((raw_t.contains('&') || raw_t.contains(';')) && raw_t.contains('='))
+            || (raw_t.contains(['&', ';', ',']) && (raw_t.contains('=') || raw_t.contains(':')))
         {
             owned = redact_json_pairs(&redact_url_parts(raw_t));
             &owned

@@ -1686,13 +1686,28 @@ pub fn parse_code_actions(result: &Json) -> Result<CodeActions, String> {
         if matches!(item.get("command"), Some(Json::Str(_)))
             && matches!(item.get("edit"), None | Some(Json::Null))
         {
+            // A `disabled` field on the bare-Command shape
+            // still disables it (proof23 batch 2: only the
+            // literal branch examined it, so a
+            // server-disabled action became runnable).
+            let disabled_reason = match item.get("disabled") {
+                None | Some(Json::Null) => None,
+                Some(disabled) => Some(
+                    disabled
+                        .get("reason")
+                        .and_then(Json::as_str)
+                        .map(sanitize_server_text)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| "disabled by the language server".to_string()),
+                ),
+            };
             match parse_lsp_command(item) {
                 Some(command) if !command.title.is_empty() => out.actions.push(CodeAction {
                     title: command.title.clone(),
                     kind: None,
                     edit: None,
                     command: Some(command),
-                    disabled_reason: None,
+                    disabled_reason,
                     is_preferred: false,
                 }),
                 _ => out.skipped += 1,

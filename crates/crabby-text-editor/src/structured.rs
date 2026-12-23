@@ -1234,6 +1234,12 @@ pub fn validate_json(text: &str) -> StructuredReport {
             stats.keys = count_keys(&value);
             let mut dupes = Vec::new();
             stats.duplicate_keys = collect_dupes(&value, &mut dupes);
+            if stats.duplicate_keys > dupes.len() {
+                // Paths past the diagnostic cap were dropped
+                // (proof23 batch 2: the sink never saw them,
+                // so the report claimed truncated=false).
+                sink.truncated = true;
+            }
             for path in dupes {
                 sink.warn(
                     DiagKind::DuplicateKey,
@@ -1433,6 +1439,29 @@ pub fn check_xml(text: &str) -> StructuredReport {
                             .is_some_and(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
                         {
                             sink.error(DiagKind::Syntax, pos, "malformed processing instruction");
+                        } else if target == "xml" && pos == 0 {
+                            // XML declaration requires a
+                            // version pseudo-attribute
+                            // (proof23 batch 2: `<?xml foo?>`
+                            // and `<?xml?>` were valid).
+                            let rest = body[target.len()..].trim_start();
+                            let version_ok =
+                                rest.strip_prefix("version")
+                                    .map(str::trim_start)
+                                    .and_then(|r| r.strip_prefix('='))
+                                    .map(str::trim_start)
+                                    .is_some_and(|r| {
+                                        (r.starts_with("\"1.0\"")
+                                            || r.starts_with("'1.0'")
+                                            || r.starts_with("\"1.1\"")
+                                            || r.starts_with("'1.1'"))
+                                            && r[5..].chars().next().is_none_or(|c| {
+                                                matches!(c, ' ' | '\t' | '\r' | '\n')
+                                            })
+                                    });
+                            if !version_ok {
+                                sink.error(DiagKind::Syntax, pos, "malformed XML declaration");
+                            }
                         }
                         pos += 2 + end + 2;
                     }
@@ -1449,6 +1478,19 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "DOCTYPE after root element");
                 }
                 saw_doctype = true;
+                // DOCTYPE requires whitespace + a name, and
+                // its content must be valid XML chars
+                // (proof23 batch 2: `<!DOCTYPE>` and a
+                // control char in the subset were valid).
+                let after = &text[pos + 9..];
+                let name_ok = after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                    && !read_xml_name(after.trim_start(), 0).0.is_empty();
+                if !name_ok {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
                 // Skip to '>', tolerating an internal subset [ … ].
                 let mut i = pos + 9;
                 let mut bracket = 0i32;
@@ -1465,6 +1507,10 @@ pub fn check_xml(text: &str) -> StructuredReport {
                     sink.error(DiagKind::Syntax, pos, "unterminated DOCTYPE");
                     break;
                 }
+                if bracket < 0 {
+                    sink.error(DiagKind::Syntax, pos, "malformed DOCTYPE declaration");
+                }
+                check_xml_chars(&mut sink, &text[pos..=i], pos);
                 pos = i + 1;
             } else if text[pos..].starts_with("<!") {
                 sink.error(DiagKind::Syntax, pos, "unsupported markup declaration");
