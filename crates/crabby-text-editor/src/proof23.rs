@@ -616,4 +616,293 @@ mod tests {
         let out = merge3("a\n", "a", "a\n", &MergeOptions::default()).unwrap();
         assert_eq!(out.text, "a");
     }
+    // ---- second batch: late audit handoffs ----
+
+    #[test]
+    fn proof23_fingerprint_unknown_auth_schemes_redacted() {
+        use crate::leap22::fingerprint_message;
+        // Schemes outside the known list (Token, ApiKey,
+        // HMAC are common real ones): the scheme word was
+        // redacted as if it were the secret and the actual
+        // credential after it passed through.
+        let s = secret();
+        for msg in [
+            format!("Authorization: Token {s}"),
+            format!("Authorization=Token {s}"),
+            format!("Authorization: ApiKey {s}"),
+            format!("Authorization: HMAC {s}"),
+        ] {
+            let fp = fingerprint_message(&msg);
+            assert!(!fp.contains("hunter"), "unknown scheme leaked: {fp}");
+        }
+    }
+
+    #[test]
+    fn proof23_fingerprint_comma_joined_pairs_redacted() {
+        use crate::leap22::fingerprint_message;
+        // Comma-joined pairs in one whitespace-free token
+        // never reached the pair scanner (only &, ;, ?, #
+        // triggered it), and the first-separator split saw
+        // only the innocent first key.
+        let s = secret();
+        for msg in [
+            format!("user=alice,password={s}"),
+            format!("{{user:alice,password:{s}}}"),
+            format!("a=1,api_key={s},b=2"),
+        ] {
+            let fp = fingerprint_message(&msg);
+            assert!(!fp.contains("hunter"), "comma pair leaked: {fp}");
+        }
+    }
+
+    #[test]
+    fn proof23_fingerprint_pass_jwt_csrf_keys_redacted() {
+        use crate::leap22::fingerprint_message;
+        // Bare `pass` matched only as a suffix of a longer
+        // key; jwt/csrf/xsrf were unknown (`jwt=<jwt>` also
+        // defeated the bare-JWT mask, which needs eyJ at
+        // the token start).
+        let s = secret();
+        for key in ["pass", "jwt", "csrf", "xsrf", "csrf_token"] {
+            let fp = fingerprint_message(&format!("{key}={s}"));
+            assert!(!fp.contains("hunter"), "{key} leaked: {fp}");
+        }
+    }
+
+    #[test]
+    fn proof23_leap22_json_log_malformed_values_not_structured() {
+        use crate::leap22::parse_log;
+        // Scalar values were taken as raw text with no
+        // validation and nested brackets matched by depth
+        // only: malformed JSON presented as a clean
+        // structured Error record with no diagnostics.
+        for line in [
+            r#"{"level":"error","msg":"boom","x":}"#,
+            r#"{"level":"error","msg":"boom","x":nul}"#,
+            r#"{"level":"error","msg":"boom","x":{]}"#,
+            r#"{"level":"error","msg":"boom","x":01}"#,
+        ] {
+            let out = parse_log(line, 2026).unwrap();
+            assert_eq!(out.records.len(), 1);
+            assert!(
+                out.records[0].message != "boom" || !out.diagnostics.is_empty(),
+                "malformed JSON presented as structured: {line} -> {:?}",
+                out.records[0]
+            );
+        }
+        // Guard: well-formed scalars still parse structured.
+        let out = parse_log(
+            r#"{"level":"error","msg":"boom","x":1.5e3,"y":true,"z":null}"#,
+            2026,
+        )
+        .unwrap();
+        assert_eq!(out.records[0].message, "boom");
+    }
+
+    #[test]
+    fn proof23_lsp_disabled_bare_command_not_runnable() {
+        use crate::lsp::{parse_code_actions, Json};
+        // A bare-Command-shaped item carrying `disabled`
+        // skipped the disabled handling (literal branch
+        // only) and became runnable.
+        let result = Json::parse(
+            r#"[{"title":"Fix","command":"fix.it","disabled":{"reason":"no"}}]"#,
+        )
+        .unwrap();
+        let parsed = parse_code_actions(&result).unwrap();
+        assert_eq!(parsed.actions.len(), 1);
+        assert!(
+            parsed.actions[0].disabled_reason.is_some(),
+            "disabled bare command became runnable"
+        );
+    }
+
+    #[test]
+    fn proof23_agent_read_gate_refusals_audited() {
+        use crate::agent::{AgentApi, AgentPermissions};
+        use crate::Editor;
+        // can_read-gated &mut verbs audited successes and
+        // content refusals but left no trail on permission
+        // denial, so the audit falsely showed no attempt.
+        let perms = AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(Editor::new(), perms);
+        let now = 1_700_000_000;
+        assert!(api.emmet_expand("div", now).is_err());
+        assert!(api.fuzzy_rank_tabs("x", now).is_err());
+        assert!(api.quickfix_parse("x", now).is_err());
+        assert!(api.keymap_plan("default", "x", now).is_err());
+        assert!(api.macro_plan("", "x", 1, now).is_err());
+        for action in [
+            "emmet_expand",
+            "fuzzy_rank_tabs",
+            "quickfix_parse",
+            "keymap_plan",
+            "macro_plan",
+        ] {
+            assert!(
+                api.audit().iter().any(|e| e.action == action && !e.ok),
+                "{action} refusal not audited: {:?}",
+                api.audit()
+            );
+        }
+    }
+
+    #[test]
+    fn proof23_agent_transform_noop_preserves_selection() {
+        use crate::agent::{AgentApi, AgentPermissions};
+        use crate::{Document, Editor};
+        // Document-scoped transform verbs collapsed the
+        // selection before delegating and never restored
+        // it, even when nothing changed (selection loss is
+        // not undoable).
+        let mut editor = Editor::new();
+        editor.tabs[0] =
+            Document::from_path(std::path::PathBuf::from("/tmp/a.txt"), "a\nb\n".into());
+        editor.tabs[0].anchor = 0;
+        editor.tabs[0].cursor = 2;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor, perms);
+        let now = 1_700_000_000;
+        assert_eq!(api.trim_trailing_whitespace(0, true, now).unwrap(), 0);
+        assert_eq!(
+            (api.editor.tabs[0].anchor, api.editor.tabs[0].cursor),
+            (0, 2),
+            "no-op trim destroyed the selection"
+        );
+        assert_eq!(api.remove_duplicate_lines(0, true, now).unwrap(), 0);
+        assert_eq!(
+            (api.editor.tabs[0].anchor, api.editor.tabs[0].cursor),
+            (0, 2),
+            "no-op dedupe destroyed the selection"
+        );
+    }
+
+    #[test]
+    fn proof23_structured_validate_json_dupe_truncation_reported() {
+        use crate::structured::validate_json;
+        // 201 duplicates: only 200 paths retained, but the
+        // report claimed truncated=false because the sink
+        // never saw a 201st diagnostic.
+        let mut text = String::from("{");
+        for i in 0..202 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str("\"d\":1");
+        }
+        text.push('}');
+        let report = validate_json(&text);
+        assert_eq!(report.stats.duplicate_keys, 201);
+        assert!(report.truncated, "dropped duplicate diagnostics unreported");
+    }
+
+    #[test]
+    fn proof23_structured_xml_doctype_and_declaration_garbage() {
+        use crate::structured::check_xml;
+        // DOCTYPE was skipped blindly to '>' (no whitespace
+        // + name, no char validation) and the XML
+        // declaration's pseudo-attributes were unchecked.
+        for text in [
+            "<!DOCTYPE><a/>",
+            "<!DOCTYPE a [\u{1}]><a/>",
+            "<?xml foo?><a/>",
+            "<?xml?><a/>",
+        ] {
+            assert!(!check_xml(text).valid, "garbage accepted as valid: {text:?}");
+        }
+        // Guards: real declarations still pass.
+        assert!(check_xml("<?xml version=\"1.0\"?><a/>").valid);
+        assert!(check_xml("<!DOCTYPE a [ <!ENTITY x 'y'> ]><a/>").valid);
+    }
+
+    #[test]
+    fn proof23_session_phantom_tab_records_do_not_starve_budgets() {
+        use crate::session::SessionState;
+        // Folds records for nonexistent tabs consumed the
+        // total fold budget and were dropped at apply
+        // time, starving the real tab's record.
+        let entries: Vec<String> = (0..4096).map(|i| format!("{i}:1")).collect();
+        let entries = entries.join(",");
+        let mut text = String::from("crabby-text-editor-session 1\ntab\t/a\t0\t0\n");
+        for idx in 120..128 {
+            text.push_str(&format!("folds\t{idx}\t{entries}\n"));
+        }
+        text.push_str("folds\t0\t0:abc\n");
+        let state = SessionState::parse(&text).unwrap();
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(
+            state.tabs[0].folds,
+            vec![(0, 0xabc)],
+            "phantom fold records starved the real tab"
+        );
+    }
+
+    #[test]
+    fn proof23_crdt_pending_cycle_and_impossible_dependency_refused() {
+        use crate::crdt::{Crdt, Id, Integrated, Op};
+        // A 2-cycle buffered forever (each waits on the
+        // other), as did a dependency on seq u64::MAX / 0,
+        // which can never integrate. Only self-dependency
+        // was refused (proof22).
+        let mut crdt = Crdt::new(9);
+        let a = Id { actor: 1, seq: 1 };
+        let b = Id { actor: 1, seq: 2 };
+        assert_eq!(
+            crdt.integrate(Op::Insert {
+                id: a,
+                after: Some(b),
+                ch: 'a',
+                ts: 1,
+            }),
+            Integrated::Buffered
+        );
+        assert_eq!(
+            crdt.integrate(Op::Insert {
+                id: b,
+                after: Some(a),
+                ch: 'b',
+                ts: 2,
+            }),
+            Integrated::Refused,
+            "dependency cycle buffered forever"
+        );
+        for dep in [Id { actor: 2, seq: u64::MAX }, Id { actor: 2, seq: 0 }] {
+            assert_eq!(
+                crdt.integrate(Op::Insert {
+                    id: Id { actor: 3, seq: 1 },
+                    after: Some(dep),
+                    ch: 'x',
+                    ts: 3,
+                }),
+                Integrated::Refused,
+                "impossible dependency {dep:?} buffered"
+            );
+        }
+    }
+
+    #[test]
+    fn proof23_crdt_decode_op_huge_line_capped() {
+        use crate::crdt::Crdt;
+        // decode_op collected every whitespace field (and
+        // scanned every digit) before any length cap: a
+        // hostile wire line allocated ~16 bytes per space.
+        // Guard at safe test sizes (the allocation bound
+        // is not timing-observable without gigabytes); the
+        // fix caps line/field length before scanning.
+        let line = " ".repeat(20_000_000);
+        let t = Instant::now();
+        assert!(Crdt::decode_op(&line).is_none());
+        assert_fast(t, "decode_op space flood");
+        let line = format!("i {} 1 -1 0 97 1", "1".repeat(20_000_000));
+        let t = Instant::now();
+        assert!(Crdt::decode_op(&line).is_none());
+        assert_fast(t, "decode_op digit flood");
+    }
+
 }
