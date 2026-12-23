@@ -1022,6 +1022,12 @@ impl VersionVector17 {
             && self.entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
     }
     pub fn get(&self, node: u32) -> u64 {
+        // A forged (non-normalised) vector reads 0 rather
+        // than the first duplicate's counter, and the
+        // length cap is charged before any scan (proof 23).
+        if !self.valid() {
+            return 0;
+        }
         self.entries
             .iter()
             .find(|&&(n, _)| n == node)
@@ -1031,7 +1037,9 @@ impl VersionVector17 {
         if !self.valid() {
             return None;
         }
-        let next = self.get(node).saturating_add(1);
+        // Saturation claimed a new version that did not
+        // advance; refuse at u64::MAX instead.
+        let next = self.get(node).checked_add(1)?;
         let mut entries = self.entries.clone();
         entries.push((node, next));
         *self = VersionVector17::normalised(&entries)?;
@@ -1507,8 +1515,14 @@ impl SnowflakeLayout17 {
         sequence_bits: 12,
     };
     pub fn valid(&self) -> bool {
+        // Bound each width before summing: forged
+        // u32::MAX widths overflowed the sum (panic in
+        // debug, wrap-to-valid in release) in the very
+        // function meant to refuse them (proof 23).
         self.worker_bits >= 1
             && self.sequence_bits >= 1
+            && self.worker_bits <= 40
+            && self.sequence_bits <= 40
             && self.worker_bits + self.sequence_bits <= 40
             && bounded_unix_ms17(self.epoch_ms)
     }

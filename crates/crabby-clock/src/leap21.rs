@@ -1333,6 +1333,23 @@ pub struct QueueMetrics21 {
     pub prob_wait: f64,
 }
 
+/// Queue metrics with every field finite; a subnormal
+/// service-arrival gap made w overflow to inf inside a
+/// Some struct (proof 23).
+fn queue_metrics21(metrics: QueueMetrics21) -> Option<QueueMetrics21> {
+    [
+        metrics.utilisation,
+        metrics.mean_in_system,
+        metrics.mean_in_queue,
+        metrics.mean_system_time,
+        metrics.mean_wait_time,
+        metrics.prob_wait,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    .then_some(metrics)
+}
+
 fn rates_ok21(arrival: f64, service: f64) -> bool {
     positive21(arrival, 1.0e12) && positive21(service, 1.0e12)
 }
@@ -1351,7 +1368,7 @@ pub fn mm1_metrics21(arrival: f64, service: f64) -> Option<QueueMetrics21> {
     // tiny rho, and arrival / (service * (service-arrival))
     // underflows its denominator at subnormal rates.
     let wq = rho / (service - arrival);
-    Some(QueueMetrics21 {
+    queue_metrics21(QueueMetrics21 {
         utilisation: rho,
         mean_in_system: arrival * w,
         mean_in_queue: arrival * wq,
@@ -1389,7 +1406,10 @@ pub fn mm1_wait_quantile21(arrival: f64, service: f64, p: f64) -> Option<f64> {
 
 /// Offered load in erlangs, `arrival / service`.
 pub fn offered_load_erlangs21(arrival: f64, service: f64) -> Option<f64> {
-    rates_ok21(arrival, service).then_some(arrival / service)
+    if !rates_ok21(arrival, service) {
+        return None;
+    }
+    ok21(arrival / service)
 }
 
 /// Erlang B blocking probability for `servers` trunks at
@@ -1433,7 +1453,7 @@ pub fn mmc_metrics21(arrival: f64, service: f64, servers: u32) -> Option<QueueMe
     let prob_wait = erlang_c21(servers, offered)?;
     let wq = prob_wait / (servers as f64 * service - arrival);
     let w = wq + 1.0 / service;
-    Some(QueueMetrics21 {
+    queue_metrics21(QueueMetrics21 {
         utilisation: offered / servers as f64,
         mean_in_system: arrival * w,
         mean_in_queue: arrival * wq,
@@ -1607,7 +1627,7 @@ pub fn allen_cunneen_mean_wait21(
         return None;
     }
     let metrics = mmc_metrics21(arrival, service, servers)?;
-    Some(metrics.mean_wait_time * (ca2 + cs2) / 2.0)
+    ok21(metrics.mean_wait_time * (ca2 + cs2) / 2.0)
 }
 
 /// Little's law: mean number `L = lambda W`.
@@ -1623,7 +1643,7 @@ pub fn littles_law_time21(mean_number: f64, arrival: f64) -> Option<f64> {
     if !nonnegative21(mean_number, 1.0e12) || !positive21(arrival, 1.0e12) {
         return None;
     }
-    Some(mean_number / arrival)
+    ok21(mean_number / arrival)
 }
 
 /// Finite-capacity M/M/1/K results (capacity includes the
@@ -2177,7 +2197,8 @@ impl Bathtub21 {
         if !positive21(t, 1.0e15) || !nonnegative21(self.constant_rate, 1.0e6) {
             return None;
         }
-        Some(self.infant.hazard21(t)? + self.constant_rate + self.wear_out.hazard21(t)?)
+        // Individually finite hazards can sum to inf.
+        ok21(self.infant.hazard21(t)? + self.constant_rate + self.wear_out.hazard21(t)?)
     }
 
     /// Survival to time `t`: `exp(-H(t))` with cumulative
@@ -2238,7 +2259,7 @@ pub fn age_replacement_cost_rate21(
     if expected_length <= 0.0 {
         return None;
     }
-    Some(expected_cost / expected_length)
+    ok21(expected_cost / expected_length)
 }
 
 /// Cost rate of run-to-failure (no preventive replacement):
@@ -2248,7 +2269,7 @@ pub fn run_to_failure_cost_rate21(life: Weibull21, failure_cost: f64) -> Option<
     if !positive21(failure_cost, 1.0e15) {
         return None;
     }
-    Some(failure_cost / life.mean21()?)
+    ok21(failure_cost / life.mean21()?)
 }
 
 /// Near-optimal age-replacement interval by a bounded
@@ -2363,7 +2384,10 @@ pub fn renewal_expected21(t: f64, mean_life: f64, variance_life: f64) -> Option<
     }
     let value =
         t / mean_life + (variance_life - mean_life * mean_life) / (2.0 * mean_life * mean_life);
-    Some(value.max(0.0))
+    // The zero clamp applies only to a finite negative:
+    // f64::max(NaN, 0.0) silently claimed zero expected
+    // replacements at overflow extremes (proof 23).
+    ok21(value).map(|v| v.max(0.0))
 }
 
 /// Burn-in decision helper: conditional survival through a
@@ -2670,8 +2694,13 @@ impl LoraConfig21 {
     /// Symbol duration in milliseconds, `2^SF / BW`.
     /// SF7 at 125 kHz is 1.024 ms; SF12 is 32.768 ms.
     pub fn symbol_ms21(&self) -> Option<f64> {
-        self.valid21()
-            .then_some((1u32 << self.spreading_factor) as f64 / self.bandwidth_hz * 1_000.0)
+        // then_some evaluated the shift eagerly: a forged
+        // spreading factor >= 32 panicked before the
+        // validity guard could refuse it (proof 23).
+        if !self.valid21() {
+            return None;
+        }
+        ok21((1u32 << self.spreading_factor) as f64 / self.bandwidth_hz * 1_000.0)
     }
 
     /// Payload symbol count for `payload_bytes` by the
@@ -2880,7 +2909,12 @@ pub fn resampled_frames21(input_frames: u64, from_rate_hz: f64, to_rate_hz: f64)
 
 /// Video frame duration in milliseconds at `fps`.
 pub fn frame_duration_ms21(fps: f64) -> Option<f64> {
-    positive21(fps, 10_000.0).then_some(1_000.0 / fps)
+    if !positive21(fps, 10_000.0) {
+        return None;
+    }
+    // Subnormal fps overflowed the duration to inf and
+    // poisoned the whole frame-timing cluster (proof 23).
+    ok21(1_000.0 / fps)
 }
 
 /// Exposure time in milliseconds from shutter angle:
@@ -2890,7 +2924,7 @@ pub fn shutter_exposure_ms21(shutter_angle_deg: f64, fps: f64) -> Option<f64> {
     if !finite_in21(shutter_angle_deg, 0.0, 360.0) {
         return None;
     }
-    Some(shutter_angle_deg / 360.0 * frame_duration_ms21(fps)?)
+    ok21(shutter_angle_deg / 360.0 * frame_duration_ms21(fps)?)
 }
 
 /// Shutter angle from exposure time, the inverse.
@@ -2921,7 +2955,7 @@ pub fn ms_until_vsync21(refresh_hz: f64, phase_ms: f64) -> Option<f64> {
         return None;
     }
     let into = phase_ms.rem_euclid(period);
-    Some(if into == 0.0 { 0.0 } else { period - into })
+    ok21(if into == 0.0 { 0.0 } else { period - into })
 }
 
 /// Whole refresh intervals a render taking `render_ms`
@@ -2932,14 +2966,18 @@ pub fn frame_intervals_spanned21(render_ms: f64, refresh_hz: f64) -> Option<u64>
         return None;
     }
     let period = frame_duration_ms21(refresh_hz)?;
-    Some((render_ms / period).ceil() as u64)
+    let intervals = (render_ms / period).ceil();
+    if !intervals.is_finite() || intervals < 1.0 || intervals > u64::MAX as f64 {
+        return None;
+    }
+    Some(intervals as u64)
 }
 
 /// Effective display frame rate when each frame takes
 /// `render_ms` on a `refresh_hz` display.
 pub fn effective_fps21(render_ms: f64, refresh_hz: f64) -> Option<f64> {
     let intervals = frame_intervals_spanned21(render_ms, refresh_hz)?;
-    Some(refresh_hz / intervals as f64)
+    ok21(refresh_hz / intervals as f64)
 }
 
 /// Total input-lag budget in milliseconds: the sum of
@@ -2962,7 +3000,12 @@ pub fn input_lag_total_ms21(components_ms: &[f64]) -> Option<f64> {
 /// 5G NR slot duration in milliseconds for numerology
 /// `mu` (0..=5): `1 / 2^mu` ms, 14 symbols per slot.
 pub fn nr_slot_duration_ms21(numerology: u32) -> Option<f64> {
-    (numerology <= 5).then_some(1.0 / (1u32 << numerology) as f64)
+    // Guard before shifting: then_some shifted eagerly
+    // and panicked at numerology >= 32 (proof 23).
+    if numerology > 5 {
+        return None;
+    }
+    Some(1.0 / (1u32 << numerology) as f64)
 }
 
 /// 5G NR symbol duration in microseconds (slot / 14,
@@ -2974,7 +3017,10 @@ pub fn nr_symbol_duration_us21(numerology: u32) -> Option<f64> {
 /// Subcarrier spacing in kHz for NR numerology `mu`:
 /// `15 * 2^mu` kHz.
 pub fn nr_subcarrier_spacing_khz21(numerology: u32) -> Option<f64> {
-    (numerology <= 5).then_some(15.0 * (1u32 << numerology) as f64)
+    if numerology > 5 {
+        return None;
+    }
+    Some(15.0 * (1u32 << numerology) as f64)
 }
 
 // ---------- traffic-signal timing ----------
@@ -3001,7 +3047,7 @@ impl SignalPhase21 {
         {
             return None;
         }
-        Some(self.flow_veh_h / self.saturation_flow_veh_h)
+        ok21(self.flow_veh_h / self.saturation_flow_veh_h)
     }
 }
 
@@ -3041,7 +3087,18 @@ pub fn green_splits_secs21(
     let mut ratios = Vec::with_capacity(phases.len());
     let mut min_total = 0.0;
     for phase in phases {
-        ratios.push(phase.flow_ratio21()?);
+        // Raw quotient, not flow_ratio21: an overflowing
+        // ratio is rescaled in the log domain below
+        // (proof 11), while flow_ratio21 itself now
+        // refuses non-finite results (proof 23). Field
+        // ranges still gate here.
+        if !nonnegative21(phase.flow_veh_h, 1.0e6)
+            || !positive21(phase.saturation_flow_veh_h, 1.0e6)
+            || !nonnegative21(phase.min_green_secs, 600.0)
+        {
+            return None;
+        }
+        ratios.push(phase.flow_veh_h / phase.saturation_flow_veh_h);
         min_total += phase.min_green_secs;
     }
     if min_total > available {
@@ -3140,7 +3197,7 @@ pub fn degree_of_saturation21(flow_veh_h: f64, capacity_veh_h: f64) -> Option<f6
     if !nonnegative21(flow_veh_h, 1.0e6) || !positive21(capacity_veh_h, 1.0e6) {
         return None;
     }
-    Some(flow_veh_h / capacity_veh_h)
+    ok21(flow_veh_h / capacity_veh_h)
 }
 
 /// HCM uniform delay in seconds per vehicle:
@@ -3181,7 +3238,7 @@ pub fn incremental_delay_secs21(
         return None;
     }
     let term = 8.0 * k_factor * i_factor * degree_x / (capacity_veh_h * period_hours);
-    Some(900.0 * period_hours * ((degree_x - 1.0) + ((degree_x - 1.0).powi(2) + term).sqrt()))
+    ok21(900.0 * period_hours * ((degree_x - 1.0) + ((degree_x - 1.0).powi(2) + term).sqrt()))
 }
 
 /// Signalised-intersection level of service by control

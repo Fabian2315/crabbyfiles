@@ -2886,7 +2886,9 @@ pub fn mutation_selection_balance_recessive23(
     if !nonnegative23(mutation_rate, 1.0) || !positive23(selection_coeff, 100.0) {
         return None;
     }
-    ok23((mutation_rate / selection_coeff).sqrt())
+    // A balance above 1 is not a frequency (proof 23).
+    let balance = (mutation_rate / selection_coeff).sqrt();
+    (balance <= 1.0).then(|| ok23(balance)).flatten()
 }
 
 /// Mutation-selection balance for a deleterious dominant
@@ -2898,7 +2900,8 @@ pub fn mutation_selection_balance_dominant23(
     if !nonnegative23(mutation_rate, 1.0) || !positive23(selection_coeff, 100.0) {
         return None;
     }
-    ok23(mutation_rate / selection_coeff)
+    let balance = mutation_rate / selection_coeff;
+    (balance <= 1.0).then(|| ok23(balance)).flatten()
 }
 
 /// Hardy-Weinberg genotype frequencies `(AA, Aa, aa)` for
